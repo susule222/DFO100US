@@ -48,19 +48,22 @@ const (
 	CmdAradAdventurePartySet    uint16 = 1795 // 0x703 (0x140fa7105): set expedition/adventure party
 	CmdAradAdventureFormation   uint16 = 1798 // 0x706 (0x140fa6d67): save 0x49-byte party formation
 	CmdAradAdventureMercRecruit uint16 = 1799 // 0x707 (0x140f9eee0): recruit/rename mercenary
-	CmdAradAdventureModeToggle  uint16 = 1800 // 0x708 (0x140f9eb50): query/toggle adventure mode
-	CmdAradAdventureAction1     uint16 = 1801 // 0x709 (0x140fa722d): adventure slot action
-	CmdAradAdventureAction2     uint16 = 1802 // 0x70a (0x140f9f960): adventure cancel/action
-	CmdAradAdventureRewardClaim uint16 = 1805 // 0x70d (0x140f9f870): claim adventure reward
-	CmdAradAdventureTutorial    uint16 = 1832 // 0x728 (0x140b7e77d): complete/ack adventure tutorial
-	CmdAradAdventureSubjugStop  uint16 = 1834 // 0x72a (0x140f9f7f0): stop subjugation/expedition slot
-	CmdAradAdventureSubjugClaim uint16 = 1835 // 0x72b (0x140f9f420): claim completed subjugation/expedition
-	CmdAradAdventureSubjugStart uint16 = 1836 // 0x72c (0x140f9ebb0): start subjugation/expedition slot
-	CmdAradAdventureSync        uint16 = 1876 // 0x754 (0x140f9fab1): request Arad Adventure state refresh
-	NotiAradAdventureTutorial   uint16 = 1873 // 0x751 (0x140b7d8d0): adventure tutorial state (u32 + u8)
-	NotiAradAdventureNotice     uint16 = 1894 // 0x766 (0x140b7e150): adventure notice flag (u8)
-	NotiAradAdventureBoard      uint16 = 1969 // 0x7b1 (0x140f9faf0): adventure/subjugation board (u32 + 0x1f50B)
-	NotiAradAdventureMercs      uint16 = 1970 // 0x7b2 (0x140f9fbe0): mercenary/dungeon entrance table (0x800B)
+	CmdAradAdventureModeToggle   uint16 = 1800 // 0x708 (0x140f9eb50): query/toggle adventure mode
+	CmdAradAdventureAction1      uint16 = 1801 // 0x709 (0x140fa722d): mercenary summon (ruby_1/ruby_10/gold_10)
+	CmdAradAdventureMercSummon   uint16 = CmdAradAdventureAction1
+	CmdAradAdventureAction2      uint16 = 1802 // 0x70a (0x140f9f960): adventure cancel/action
+	CmdAradAdventureRewardClaim  uint16 = 1805 // 0x70d (0x140f9f870): claim adventure reward
+	CmdAradAdventureTutorial     uint16 = 1832 // 0x728 (0x140b7e77d): complete/ack adventure tutorial
+	CmdAradAdventureSubjugStop   uint16 = 1834 // 0x72a (0x140f9f7f0): stop subjugation/expedition slot
+	CmdAradAdventureSubjugClaim  uint16 = 1835 // 0x72b (0x140f9f420): claim completed subjugation/expedition
+	CmdAradAdventureSubjugStart  uint16 = 1836 // 0x72c (0x140f9ebb0): start subjugation/expedition slot
+	CmdAradAdventureSync         uint16 = 1876 // 0x754 (0x140f9fab1): request Arad Adventure state refresh
+	NotiAradAdventureTutorial    uint16 = 1873 // 0x751 (0x140b7d8d0): adventure tutorial state (u32 + u8)
+	NotiAradAdventureMercList    uint16 = 1882 // 0x75a (0x140fa0bd0): mercenary roster (u32 mode + u32 count + count*0x45B)
+	NotiAradAdventureSummonInfo  uint16 = 1883 // 0x75b (0x140fa0b10): grow capsules, weekly gold count, first-free flag (11B)
+	NotiAradAdventureNotice      uint16 = 1894 // 0x766 (0x140b7e150): adventure notice flag (u8)
+	NotiAradAdventureBoard       uint16 = 1969 // 0x7b1 (0x140f9faf0): adventure/subjugation board (u32 + 0x1f50B)
+	NotiAradAdventureMercs       uint16 = 1970 // 0x7b2 (0x140f9fbe0): mercenary/dungeon entrance table (0x800B)
 
 	// Legacy Arad Adventure / Expedition tab (0x142854350)
 	// Note: 1438 is CmdStoryDigestUpdate (cinematics.go), NOT an Explorer Club command.
@@ -93,7 +96,18 @@ const (
 	AradAdventureSlotStride     = 0xc8
 	AradAdventureSlotsPerTab    = 10
 	AradAdventureMercsSize      = 0x800
+	AradAdventureMercRecordSize = 0x45
 	SquadSaveBlobSize           = 0x213
+
+	// Mercenary Summon modes (CMD 1801 u32 arg @ 0x141222df1..0x141222e48)
+	AradMercSummonRuby1  uint32 = 0
+	AradMercSummonRuby10 uint32 = 1
+	AradMercSummonGold10 uint32 = 2
+
+	// Mercenary Summon failure codes (ACK 1801 @ 0x141223171)
+	AradMercSummonErrGeneric      uint16 = 0x0003
+	AradMercSummonErrWeeklyLimit  uint16 = 0x00f6
+	AradMercSummonErrInsufficient uint16 = 0x010f
 )
 
 // AdventureCollectionEntry encodes one 52-byte (0x34) Character Collection entry
@@ -791,4 +805,105 @@ func DecodeAdventureCharOrder(p []byte) (mode, flag byte, names []string, err er
 		rest = next
 	}
 	return mode, flag, names, nil
+}
+
+// DecodeAradAdventureMercSummon decodes CMD 1801 (0x709, 0x140fa7220):
+// u32 summonType (0=ruby_1, 1=ruby_10, 2=gold_10), Blowfish-padded on the wire.
+func DecodeAradAdventureMercSummon(p []byte) (uint32, error) {
+	if len(p) < 4 {
+		return 0, fmt.Errorf("short CMD 1801 payload: %d", len(p))
+	}
+	return binary.LittleEndian.Uint32(p[0:4]), nil
+}
+
+// AradMercSummonResult represents one 17-byte entry in ACK 1801 (0x140f9ec60).
+type AradMercSummonResult struct {
+	MercUID     uint32
+	Grade       uint32
+	Job         uint32
+	GrowType    uint32
+	IsDuplicate bool
+}
+
+// EncodeAradAdventureMercSummonAck encodes ACK 1801 (0x709, 0x140f9ec60):
+// u8 1 + u32 count + count * (u32 mercUID, u32 grade, u32 job, u32 growType, u8 isDuplicate).
+func EncodeAradAdventureMercSummonAck(results []AradMercSummonResult) []byte {
+	p := make([]byte, 1, 5+len(results)*17)
+	p[0] = 1
+	p = add32(p, uint32(len(results)))
+	for _, r := range results {
+		p = add32(p, r.MercUID)
+		p = add32(p, r.Grade)
+		p = add32(p, r.Job)
+		p = add32(p, r.GrowType)
+		var dup byte
+		if r.IsDuplicate {
+			dup = 1
+		}
+		p = append(p, dup)
+	}
+	return p
+}
+
+// AradMercRecord encodes one 0x45-byte (69-byte) mercenary record in NOTI 1882 (0x140fa0bd0).
+type AradMercRecord struct {
+	ServerFlag  byte
+	CharID      uint32
+	MercUID     uint32
+	Name        string
+	Grade       uint32
+	Job         int8
+	GrowType    int8
+	Level       uint32
+	Exp         uint32
+	CombatPower uint32
+}
+
+// EncodeAradAdventureMercList encodes NOTI 1882 (0x75a, 0x140fa0bd0):
+// u32 mode (0=full replace, 1=incremental add/update) + u32 count + count * 0x45 bytes.
+func EncodeAradAdventureMercList(mode uint32, mercs []AradMercRecord) []byte {
+	p := make([]byte, 0, 8+len(mercs)*AradAdventureMercRecordSize)
+	p = add32(p, mode)
+	p = add32(p, uint32(len(mercs)))
+	for _, m := range mercs {
+		var rec [AradAdventureMercRecordSize]byte
+		rec[0] = m.ServerFlag
+		binary.LittleEndian.PutUint32(rec[1:5], m.CharID)
+		binary.LittleEndian.PutUint32(rec[5:9], m.MercUID)
+		name := []byte(m.Name)
+		if len(name) > 29 {
+			name = name[:29]
+		}
+		copy(rec[9:39], name)
+		binary.LittleEndian.PutUint32(rec[0x27:0x2b], m.Grade)
+		rec[0x2b] = byte(m.Job)
+		rec[0x2c] = byte(m.GrowType)
+		lvl := m.Level
+		if lvl == 0 {
+			lvl = 1
+		}
+		binary.LittleEndian.PutUint32(rec[0x2d:0x31], lvl)
+		binary.LittleEndian.PutUint32(rec[0x31:0x35], m.Exp)
+		binary.LittleEndian.PutUint32(rec[0x35:0x39], m.CombatPower)
+		p = append(p, rec[:]...)
+	}
+	return p
+}
+
+// EncodeAradAdventureSummonInfo encodes NOTI 1883 (0x75b, 0x140fa0b10), exact 11 bytes:
+// u32 growCapsules, u32 weeklyGoldPickCount, u8 tutorialFlag, u8 firstFreeUsed, u8 connectRewardClaimed.
+func EncodeAradAdventureSummonInfo(growCapsules, weeklyGoldCount uint32, tutorialDone, firstFreeUsed, connectRewardClaimed bool) []byte {
+	var b [11]byte
+	binary.LittleEndian.PutUint32(b[0:4], growCapsules)
+	binary.LittleEndian.PutUint32(b[4:8], weeklyGoldCount)
+	if tutorialDone {
+		b[8] = 1
+	}
+	if firstFreeUsed {
+		b[9] = 1
+	}
+	if connectRewardClaimed {
+		b[10] = 1
+	}
+	return b[:]
 }

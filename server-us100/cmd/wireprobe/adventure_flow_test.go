@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"dfolan/internal/catalog"
 	"dfolan/internal/character"
@@ -197,17 +198,19 @@ func TestAdventureOverviewShopBuyClubNameCollectionCapsuleAndDungeonClear(t *tes
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
 
-	// 1. Login entry packets push all 8-tab restore NOTIs (1331, 1884, 2175, 1969, 1970, 1888, 1889)
+	// 1. Login entry packets push all 8-tab restore NOTIs (1331, 1884, 2175, 1969, 1970, 1882, 1883, 1888, 1889)
 	// and seed Lv.100 hero's Club Level (>= 10) + ConsecutiveLoginDays = 1.
 	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
-	if len(entryPkts) != 7 ||
+	if len(entryPkts) != 9 ||
 		entryPkts[0].ID != protocol.NotiAdventureOverview ||
 		entryPkts[1].ID != protocol.NotiAdventureSpecialShop ||
 		entryPkts[2].ID != protocol.NotiAdventureAchievements ||
 		entryPkts[3].ID != protocol.NotiAradAdventureBoard ||
 		entryPkts[4].ID != protocol.NotiAradAdventureMercs ||
-		entryPkts[5].ID != protocol.NotiSquadClear ||
-		entryPkts[6].ID != protocol.NotiSquadSync {
+		entryPkts[5].ID != protocol.NotiAradAdventureMercList ||
+		entryPkts[6].ID != protocol.NotiAradAdventureSummonInfo ||
+		entryPkts[7].ID != protocol.NotiSquadClear ||
+		entryPkts[8].ID != protocol.NotiSquadSync {
 		t.Fatalf("unexpected entry packets: %+v", entryPkts)
 	}
 	if len(entryPkts[3].Payload) != 4+protocol.AradAdventureBoardSize {
@@ -602,5 +605,163 @@ func TestAdventureAllEightModulesDeepFunctionality(t *testing.T) {
 	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdSquadQuery, nil, later)
 	if err != nil || len(plan) != 3 || string(plan[2].Payload) != string(wantSync) {
 		t.Fatalf("CMD 1810 persisted sync mismatch: err=%v payload=%x", err, plan[2].Payload)
+	}
+}
+
+func TestAradAdventureMercSummon(t *testing.T) {
+	ctx := context.Background()
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	now := time.Date(2026, 11, 29, 7, 3, 0, 0, time.UTC)
+
+	findPkt := func(plan []outboundPacket, kind byte, id uint16) (outboundPacket, bool) {
+		for _, p := range plan {
+			if p.Kind == kind && p.ID == id {
+				return p, true
+			}
+		}
+		return outboundPacket{}, false
+	}
+
+	// 1. Live-capture free first-time 10+1 gem summon:
+	// CMD 1801 payload 01000000000000000000000000000000 (Blowfish 16B padded, summonType=1).
+	freeReq := make([]byte, 16)
+	binary.LittleEndian.PutUint32(freeReq[0:4], protocol.AradMercSummonRuby10)
+	plan, _, err := ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("live-free-10"), freeReq, now)
+	if err != nil {
+		t.Fatalf("free 10+1 summon error: %v", err)
+	}
+	ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureAction1)
+	if !ok {
+		t.Fatalf("missing ACK 1801 in plan: %+v", plan)
+	}
+	if len(ack.Payload) != 1+4+11*17 || ack.Payload[0] != 1 {
+		t.Fatalf("unexpected ACK 1801 payload: len=%d first=%d want=%d", len(ack.Payload), ack.Payload[0], 1+4+11*17)
+	}
+	if cnt := binary.LittleEndian.Uint32(ack.Payload[1:5]); cnt != 11 {
+		t.Fatalf("expected 11 summon results, got %d", cnt)
+	}
+	infoPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || len(infoPkt.Payload) != 11 || infoPkt.Payload[9] != 1 {
+		t.Fatalf("expected NOTI 1883 with firstFreeUsed=1, got ok=%v payload=%x", ok, infoPkt.Payload)
+	}
+	listPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureMercList)
+	if !ok || len(listPkt.Payload) < 8+protocol.AradAdventureMercRecordSize {
+		t.Fatalf("expected NOTI 1882 with summoned mercs, got ok=%v len=%d", ok, len(listPkt.Payload))
+	}
+
+	// Entry restore must also emit persisted NOTI 1882 and NOTI 1883.
+	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
+	entryInfo, ok := findPkt(entryPkts, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || len(entryInfo.Payload) != 11 || entryInfo.Payload[9] != 1 {
+		t.Fatalf("entry restore missing NOTI 1883 firstFreeUsed=1: ok=%v payload=%x", ok, entryInfo.Payload)
+	}
+	entryList, ok := findPkt(entryPkts, 0, protocol.NotiAradAdventureMercList)
+	if !ok || binary.LittleEndian.Uint32(entryList.Payload[4:8]) == 0 {
+		t.Fatalf("entry restore missing persisted mercs in NOTI 1882: ok=%v", ok)
+	}
+
+	// Second click of ruby_10 with 0 Gems/Tickets must be refused with 0x010f (insufficient).
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("second-free-10"), freeReq, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("second ruby_10 returned unexpected err: %v", err)
+	}
+	ack, ok = findPkt(plan, 1, protocol.CmdAradAdventureAction1)
+	if !ok || len(ack.Payload) != 3 || ack.Payload[0] != 0 || binary.LittleEndian.Uint16(ack.Payload[1:3]) != protocol.AradMercSummonErrInsufficient {
+		t.Fatalf("expected refusal 0x010f, got %x", ack.Payload)
+	}
+
+	// 2. Gold 10+1 summon (summonType=2): requires 100,000 Gold, enforces weekly limit 1.
+	goldReq := make([]byte, 16)
+	binary.LittleEndian.PutUint32(goldReq[0:4], protocol.AradMercSummonGold10)
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("gold-short"), goldReq, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("short gold summon err: %v", err)
+	}
+	if ack, _ := findPkt(plan, 1, protocol.CmdAradAdventureAction1); len(ack.Payload) != 3 || binary.LittleEndian.Uint16(ack.Payload[1:3]) != protocol.AradMercSummonErrInsufficient {
+		t.Fatalf("expected insufficient gold refusal 0x010f, got %x", ack.Payload)
+	}
+
+	// Seed 500,000 Gold, 3 Summon Tickets (10316385), and 15 Adventure Rubies (10316361).
+	savedChar, _, err := store.CommitCharacterEvent(ctx, acctID, ws.role.ID, ws.role.ConfigVersion, "seed-summon-currency", "test_seed", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, err
+		}
+		b.Gold = 500_000
+		b.Items = append(b.Items,
+			inventory.BagItem{Slot: 16, Template: 10316385, Amount: 3},
+			inventory.BagItem{Slot: 17, Template: 10316361, Amount: 15},
+		)
+		ns, err := inventory.SaveBag(current.State, b)
+		return ns, json.RawMessage(`{}`), err
+	})
+	if err != nil {
+		t.Fatalf("commit seed currency: %v", err)
+	}
+	savedChar.WireID = ws.role.WireID
+	ws.role = savedChar
+
+	// Space 0x2a restore must report both Rubies (10316361=15) and Tickets (10316385=3).
+	// 10316361 = 0x009d6a29 (actually 10316361 = 0x009d6a49 LE [49 6a 9d 00]), 10316385 = 0x009d6a61 LE [61 6a 9d 00].
+	var rubyLE, ticketLE [4]byte
+	binary.LittleEndian.PutUint32(rubyLE[:], 10316361)
+	binary.LittleEndian.PutUint32(ticketLE[:], 10316385)
+	if djRestore, err := danjiSpaceRestorePayload(ws.role.State); err != nil || !bytes.Contains(djRestore, rubyLE[:]) || !bytes.Contains(djRestore, ticketLE[:]) {
+		t.Fatalf("expected Space 0x2a to mirror ruby (10316361) & ticket (10316385): err=%v len=%d", err, len(djRestore))
+	}
+
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("gold-ok"), goldReq, now.Add(3*time.Second))
+	if err != nil {
+		t.Fatalf("gold 10+1 summon error: %v", err)
+	}
+	if ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureAction1); !ok || len(ack.Payload) != 1+4+11*17 || ack.Payload[0] != 1 {
+		t.Fatalf("expected 11-entry gold summon ACK, got ok=%v len=%d", ok, len(ack.Payload))
+	}
+	afterGoldBag, _ := inventory.ReadBag(ws.role.State)
+	if afterGoldBag.Gold != 400_000 {
+		t.Fatalf("expected Gold 400000 after 100000 deduction, got %d", afterGoldBag.Gold)
+	}
+	if invPkt, ok := findPkt(plan, 0, 14); !ok || len(invPkt.Payload) == 0 {
+		t.Fatalf("expected NOTI 14 gold update packet")
+	}
+
+	// Second gold summon same week must fail with weekly limit 0x00f6.
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("gold-limit"), goldReq, now.Add(4*time.Second))
+	if err != nil {
+		t.Fatalf("second gold summon err: %v", err)
+	}
+	if ack, _ := findPkt(plan, 1, protocol.CmdAradAdventureAction1); len(ack.Payload) != 3 || binary.LittleEndian.Uint16(ack.Payload[1:3]) != protocol.AradMercSummonErrWeeklyLimit {
+		t.Fatalf("expected weekly limit refusal 0x00f6, got %x", ack.Payload)
+	}
+
+	// 3. Ruby 1x (summonType=0) consumes Ticket first (3 -> 2), leaving Rubies at 15.
+	ruby1Req := make([]byte, 16)
+	binary.LittleEndian.PutUint32(ruby1Req[0:4], protocol.AradMercSummonRuby1)
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("ruby-1-ticket"), ruby1Req, now.Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("ruby_1 ticket summon err: %v", err)
+	}
+	if ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureAction1); !ok || len(ack.Payload) != 1+4+17 || ack.Payload[0] != 1 {
+		t.Fatalf("expected 22-byte ruby_1 ACK, got ok=%v len=%d", ok, len(ack.Payload))
+	}
+	afterTicketBag, _ := inventory.ReadBag(ws.role.State)
+	if got := bagTemplateTotal(afterTicketBag, 10316385); got != 2 {
+		t.Fatalf("expected 2 tickets remaining, got %d", got)
+	}
+	if got := bagTemplateTotal(afterTicketBag, 10316361); got != 15 {
+		t.Fatalf("expected 15 rubies untouched when ticket available, got %d", got)
+	}
+
+	// 4. Paid Ruby 10+1 (tickets only has 2 < 10 -> consumes 10 Rubies: 15 -> 5).
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("ruby-10-paid"), freeReq, now.Add(6*time.Second))
+	if err != nil {
+		t.Fatalf("paid ruby_10 summon err: %v", err)
+	}
+	if ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureAction1); !ok || len(ack.Payload) != 1+4+11*17 || ack.Payload[0] != 1 {
+		t.Fatalf("expected 192-byte ruby_10 ACK, got ok=%v len=%d", ok, len(ack.Payload))
+	}
+	afterRubyBag, _ := inventory.ReadBag(ws.role.State)
+	if got := bagTemplateTotal(afterRubyBag, 10316361); got != 5 {
+		t.Fatalf("expected 5 rubies remaining, got %d", got)
 	}
 }

@@ -181,14 +181,33 @@ func danjiStatusOnEntry(store *storage.Store, account int64) ([]byte, error) {
 	return protocol.DanjiStatus(stack, 0, danjiAnimLevel(stack)), nil
 }
 
-func isAccountEventSpace2AItem(tpl uint32) bool {
-	return tpl == danjiPotTemplate || tpl == ev4189CoinItem || tpl == ev4189AltCoinItem
+// Account-event Space 0x2a extra items (aradadventure/aradadvinfo.evt [pick item]):
+// Adventure Rubies (gems) and Mercenary Summon Tickets read by GetItemCount / 0x140fa4450.
+var aradAdventureSpace2AItems = []uint32{
+	10316361, // Adventure Ruby (Special Shop 3)
+	10316410, // Adventure Ruby (alt/event)
+	10316385, // Mercenary Summon Ticket (tutorial / limit dungeon)
+	10316892, // Mercenary Summon Ticket
+	50051939, // Mercenary Summon Ticket
+	50080946, // Mercenary Summon Ticket
 }
 
-func danjiPotTotal(b inventory.Bag) uint32 {
+func isAccountEventSpace2AItem(tpl uint32) bool {
+	if tpl == danjiPotTemplate || tpl == ev4189CoinItem || tpl == ev4189AltCoinItem {
+		return true
+	}
+	for _, id := range aradAdventureSpace2AItems {
+		if tpl == id {
+			return true
+		}
+	}
+	return false
+}
+
+func bagTemplateTotal(b inventory.Bag, tpl uint32) uint32 {
 	var total uint64
 	for _, it := range b.Items {
-		if it.Template == danjiPotTemplate {
+		if it.Template == tpl {
 			total += uint64(it.Amount)
 		}
 	}
@@ -196,6 +215,10 @@ func danjiPotTotal(b inventory.Bag) uint32 {
 		return 0xffffffff
 	}
 	return uint32(total)
+}
+
+func danjiPotTotal(b inventory.Bag) uint32 {
+	return bagTemplateTotal(b, danjiPotTemplate)
 }
 
 func capsuleCoinTotal(b inventory.Bag) uint32 {
@@ -212,9 +235,9 @@ func capsuleCoinTotal(b inventory.Bag) uint32 {
 }
 
 // danjiSpaceRestorePayload builds NOTI 13 for inventory space 0x2a (42, global
-// 0x149788e68, [stack in account inventory]), which both the DANJI UI
-// (590004385) and Event 4189 Neo Capsule Machine (590005793, 0x140242445 /
-// 0x140242e7a) query via GetItemCount(0x143b1e470).
+// 0x149788e68, [stack in account inventory]), which the DANJI UI (590004385),
+// Event 4189 Neo Capsule Machine (590005793), and Arad Adventure Summon UI
+// (0x140fa4450) query for Rubies & Summon Tickets.
 func danjiSpaceRestorePayload(state json.RawMessage) ([]byte, error) {
 	b, err := inventory.ReadBag(state)
 	if err != nil {
@@ -227,12 +250,19 @@ func danjiSpaceRestorePayload(state json.RawMessage) ([]byte, error) {
 	if n := capsuleCoinTotal(b); n > 0 {
 		rows = append(rows, protocol.OrdinaryItem(1, ev4189CoinItem, n))
 	}
+	for i, tpl := range aradAdventureSpace2AItems {
+		if n := bagTemplateTotal(b, tpl); n > 0 {
+			rows = append(rows, protocol.OrdinaryItem(uint16(2+i), tpl, n))
+		}
+	}
 	return protocol.US224DanjiInventory(rows)
 }
 
 // danjiSpaceUpdatePayload builds NOTI 14 for inventory space 0x2a (42) after
-// DANJI pot or Event 4189 capsule coin acquisition/consumption, clearing slot 0
-// or slot 1 when its count hits 0.
+// DANJI pot, capsule coin, or Arad Adventure ruby/ticket mutation, clearing
+// slot counts when they hit 0. Slot 0..1 are always emitted for DANJI/Capsule;
+// slots 2..7 are emitted only for present Adventure rubies/tickets or when they
+// need an update, keeping DANJI/Event-4189 2-row updates compact.
 func danjiSpaceUpdatePayload(b inventory.Bag) ([]byte, error) {
 	row0 := protocol.EmptySlotItem(0)
 	if n := danjiPotTotal(b); n > 0 {
@@ -242,7 +272,36 @@ func danjiSpaceUpdatePayload(b inventory.Bag) ([]byte, error) {
 	if n := capsuleCoinTotal(b); n > 0 {
 		row1 = protocol.OrdinaryItem(1, ev4189CoinItem, n)
 	}
-	return protocol.US224DanjiInventory([][protocol.CurrentItemRecordSize]byte{row0, row1})
+	rows := [][protocol.CurrentItemRecordSize]byte{row0, row1}
+	for i, tpl := range aradAdventureSpace2AItems {
+		if n := bagTemplateTotal(b, tpl); n > 0 {
+			rows = append(rows, protocol.OrdinaryItem(uint16(2+i), tpl, n))
+		}
+	}
+	return protocol.US224DanjiInventory(rows)
+}
+
+func aradAdventureSpace2AUpdatePayload(b inventory.Bag) ([]byte, error) {
+	rows := make([][protocol.CurrentItemRecordSize]byte, 0, 2+len(aradAdventureSpace2AItems))
+	if n := danjiPotTotal(b); n > 0 {
+		rows = append(rows, protocol.OrdinaryItem(0, danjiPotTemplate, n))
+	} else {
+		rows = append(rows, protocol.EmptySlotItem(0))
+	}
+	if n := capsuleCoinTotal(b); n > 0 {
+		rows = append(rows, protocol.OrdinaryItem(1, ev4189CoinItem, n))
+	} else {
+		rows = append(rows, protocol.EmptySlotItem(1))
+	}
+	for i, tpl := range aradAdventureSpace2AItems {
+		slot := uint16(2 + i)
+		if n := bagTemplateTotal(b, tpl); n > 0 {
+			rows = append(rows, protocol.OrdinaryItem(slot, tpl, n))
+		} else {
+			rows = append(rows, protocol.EmptySlotItem(slot))
+		}
+	}
+	return protocol.US224DanjiInventory(rows)
 }
 
 func cryptoRandUint32(bound uint32) uint32 {

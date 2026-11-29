@@ -245,13 +245,119 @@ type persistedAdventureClub struct {
 	ClaimedChallenges    map[uint32]uint32                        `json:"claimed_challenges,omitempty"`
 	MainChallengeID      uint32                                   `json:"main_challenge_id"`
 	SquadRaw             []byte                                   `json:"squad_raw,omitempty"`
-	SquadCharSlots       []protocol.SquadSlot                     `json:"squad_char_slots,omitempty"`
-	SquadAPCSlots        []protocol.SquadSlot                     `json:"squad_apc_slots,omitempty"`
-	AradTabs             [2]protocol.AradAdventureTabState        `json:"arad_tabs,omitempty"`
-	AradFormation        []byte                                   `json:"arad_formation,omitempty"`
-	AradMercRecruits     map[uint32]string                        `json:"arad_merc_recruits,omitempty"`
-	AradTutorialDone     bool                                     `json:"arad_tutorial_done"`
-	AradTotalRuns        uint32                                   `json:"arad_total_runs"`
+	SquadCharSlots            []protocol.SquadSlot                     `json:"squad_char_slots,omitempty"`
+	SquadAPCSlots             []protocol.SquadSlot                     `json:"squad_apc_slots,omitempty"`
+	AradTabs                  [2]protocol.AradAdventureTabState        `json:"arad_tabs,omitempty"`
+	AradFormation             []byte                                   `json:"arad_formation,omitempty"`
+	AradMercRecruits          map[uint32]string                        `json:"arad_merc_recruits,omitempty"`
+	AradMercs                 []persistedAradMerc                      `json:"arad_mercs,omitempty"`
+	AradNextMercUID           uint32                                   `json:"arad_next_merc_uid,omitempty"`
+	AradGrowCapsules          uint32                                   `json:"arad_grow_capsules,omitempty"`
+	AradWeeklyGoldSummonCount uint32                                   `json:"arad_weekly_gold_summon_count,omitempty"`
+	AradFirstFreeSummonUsed   bool                                     `json:"arad_first_free_summon_used,omitempty"`
+	AradTutorialDone          bool                                     `json:"arad_tutorial_done"`
+	AradTotalRuns             uint32                                   `json:"arad_total_runs"`
+}
+
+type persistedAradMerc struct {
+	UID      uint32 `json:"uid"`
+	Job      int8   `json:"job"`
+	GrowType int8   `json:"grow_type"`
+	Grade    uint32 `json:"grade"`
+	Level    uint32 `json:"level"`
+	Exp      uint32 `json:"exp,omitempty"`
+	Power    uint32 `json:"power,omitempty"`
+	Name     string `json:"name,omitempty"`
+}
+
+// Exact US100 Script.pvf aradadventure/aradadvinfo.evt [mercenary] constants.
+const (
+	aradMercWeeklyGoldLimit    uint32 = 1
+	aradMercGoldSummonCost     uint32 = 100000
+	aradMercGrowCapsuleCap     uint32 = 10000
+	aradMercGrowCapsuleBlockAt uint32 = 9869 // 0x268d client guard @ 0x141222abd
+)
+
+var (
+	aradMercGradeRates        = [4]uint32{8100, 1720, 150, 30}
+	aradMercGradeAntievil     = [4]uint32{6127, 8918, 11990, 14970}
+	aradMercDuplicateCapsules = [4]uint32{1, 4, 8, 12}
+	aradMercSummonTicketIDs   = []uint32{50080946, 50051939, 10316892, 10316385}
+	aradMercSummonRubyIDs     = []uint32{10316361, 10316410}
+)
+
+type aradMercDef struct {
+	ID       uint32
+	Job      int8
+	GrowType int8
+}
+
+// Exact 63 mercenary (ID, Job, GrowType) classes from US100 Script.pvf
+// (aradadventure/activescript.lst & activeobject/character/normal/*.evt).
+var aradMercPool = []aradMercDef{
+	{ID: 0, Job: 0, GrowType: 1},   // swordman_weaponmaster
+	{ID: 1, Job: 0, GrowType: 2},   // swordman_draklord
+	{ID: 2, Job: 0, GrowType: 3},   // swordman_bloodevil
+	{ID: 3, Job: 0, GrowType: 4},   // swordman_asura
+	{ID: 4, Job: 0, GrowType: 5},   // swordman_swordghost
+	{ID: 5, Job: 11, GrowType: 1},  // atswordman_majesty
+	{ID: 6, Job: 11, GrowType: 2},  // atswordman_nemesis
+	{ID: 7, Job: 11, GrowType: 3},  // atswordman_deicide
+	{ID: 8, Job: 11, GrowType: 4},  // atswordman_vagabond
+	{ID: 9, Job: 7, GrowType: 1},   // atfighter_nenmaster
+	{ID: 10, Job: 7, GrowType: 2},  // atfighter_striker
+	{ID: 11, Job: 7, GrowType: 3},  // atfighter_street
+	{ID: 12, Job: 7, GrowType: 4},  // atfighter_grab
+	{ID: 13, Job: 1, GrowType: 1},  // fighter_nenmaster
+	{ID: 14, Job: 1, GrowType: 2},  // fighter_striker
+	{ID: 15, Job: 1, GrowType: 3},  // fighter_street
+	{ID: 16, Job: 1, GrowType: 4},  // fighter_grab
+	{ID: 17, Job: 2, GrowType: 1},  // gunner_raven
+	{ID: 18, Job: 2, GrowType: 2},  // gunner_destroyer
+	{ID: 19, Job: 2, GrowType: 3},  // gunner_prime
+	{ID: 20, Job: 2, GrowType: 4},  // gunner_commander
+	{ID: 21, Job: 5, GrowType: 1},  // atgunner_crimsonrose
+	{ID: 22, Job: 5, GrowType: 2},  // atgunner_stormtrooper
+	{ID: 23, Job: 5, GrowType: 3},  // atgunner_optimus
+	{ID: 24, Job: 5, GrowType: 4},  // atgunner_freyja
+	{ID: 25, Job: 8, GrowType: 1},  // atmage_elemental
+	{ID: 26, Job: 8, GrowType: 2},  // atmage_glacial
+	{ID: 27, Job: 8, GrowType: 3},  // atmage_blood
+	{ID: 28, Job: 8, GrowType: 4},  // atmage_wind
+	{ID: 29, Job: 8, GrowType: 5},  // atmage_dimention
+	{ID: 30, Job: 3, GrowType: 1},  // mage_elemental
+	{ID: 31, Job: 3, GrowType: 2},  // mage_summon
+	{ID: 32, Job: 3, GrowType: 3},  // mage_battle
+	{ID: 33, Job: 3, GrowType: 4},  // mage_witch
+	{ID: 34, Job: 3, GrowType: 5},  // mage_hekate
+	{ID: 35, Job: 4, GrowType: 1},  // priest_saint
+	{ID: 36, Job: 4, GrowType: 2},  // priest_justice
+	{ID: 37, Job: 4, GrowType: 3},  // priest_exorcist
+	{ID: 38, Job: 4, GrowType: 4},  // priest_avenger
+	{ID: 39, Job: 14, GrowType: 1}, // atpriest_seraphim
+	{ID: 40, Job: 14, GrowType: 2}, // atpriest_inferno
+	{ID: 41, Job: 14, GrowType: 3}, // atpriest_shaman
+	{ID: 42, Job: 14, GrowType: 4}, // atpriest_redeemer
+	{ID: 43, Job: 6, GrowType: 1},  // thief_logue
+	{ID: 44, Job: 6, GrowType: 2},  // thief_necro
+	{ID: 45, Job: 6, GrowType: 3},  // thief_kuno
+	{ID: 46, Job: 6, GrowType: 4},  // thief_shadow
+	{ID: 47, Job: 12, GrowType: 1}, // knight_gaia
+	{ID: 48, Job: 12, GrowType: 2}, // knight_devilqueen
+	{ID: 49, Job: 12, GrowType: 3}, // knight_savior
+	{ID: 50, Job: 12, GrowType: 4}, // knight_dreadnought
+	{ID: 51, Job: 13, GrowType: 1}, // lancer_vanguard
+	{ID: 52, Job: 13, GrowType: 2}, // lancer_duelist
+	{ID: 53, Job: 13, GrowType: 3}, // lancer_dragonian
+	{ID: 54, Job: 13, GrowType: 4}, // lancer_dark
+	{ID: 55, Job: 15, GrowType: 1}, // gunblader_godfather
+	{ID: 56, Job: 15, GrowType: 2}, // gunblader_requiem
+	{ID: 57, Job: 15, GrowType: 3}, // gunblader_untouchable
+	{ID: 58, Job: 15, GrowType: 4}, // gunblader_pathfinder
+	{ID: 59, Job: 10, GrowType: 1}, // creator
+	{ID: 60, Job: 9, GrowType: 1},  // darknight
+	{ID: 61, Job: 11, GrowType: 5}, // atswordman_blade
+	{ID: 62, Job: 2, GrowType: 5},  // gunner_assault
 }
 
 func isAdventureCommand(id uint16) bool {
@@ -576,6 +682,117 @@ func buildAradAdventureMercEntries(st persistedAdventureClub, collection []proto
 	return entries
 }
 
+func buildAradAdventureMercListRecords(st persistedAdventureClub) []protocol.AradMercRecord {
+	if len(st.AradMercs) == 0 {
+		return nil
+	}
+	out := make([]protocol.AradMercRecord, 0, len(st.AradMercs))
+	for _, m := range st.AradMercs {
+		if m.UID == 0 {
+			continue
+		}
+		grade := m.Grade
+		if grade >= uint32(len(aradMercGradeAntievil)) {
+			grade = uint32(len(aradMercGradeAntievil) - 1)
+		}
+		power := m.Power
+		if power == 0 {
+			power = aradMercGradeAntievil[grade]
+		}
+		lvl := m.Level
+		if lvl == 0 {
+			lvl = 1
+		}
+		name := m.Name
+		if st.AradMercRecruits != nil {
+			if renamed, ok := st.AradMercRecruits[m.UID]; ok && renamed != "" {
+				name = renamed
+			}
+		}
+		out = append(out, protocol.AradMercRecord{
+			ServerFlag:  0,
+			CharID:      0,
+			MercUID:     m.UID,
+			Name:        name,
+			Grade:       grade,
+			Job:         m.Job,
+			GrowType:    m.GrowType,
+			Level:       lvl,
+			Exp:         m.Exp,
+			CombatPower: power,
+		})
+	}
+	return out
+}
+
+func buildAradAdventureSummonInfoPayload(st persistedAdventureClub) []byte {
+	return protocol.EncodeAradAdventureSummonInfo(
+		st.AradGrowCapsules,
+		st.AradWeeklyGoldSummonCount,
+		st.AradTutorialDone,
+		st.AradFirstFreeSummonUsed,
+		true,
+	)
+}
+
+func rollAradMercGrade(nextRand func(uint32) uint32) uint32 {
+	var total uint32
+	for _, w := range aradMercGradeRates {
+		total += w
+	}
+	r := nextRand(total)
+	var acc uint32
+	for grade, w := range aradMercGradeRates {
+		acc += w
+		if r < acc {
+			return uint32(grade)
+		}
+	}
+	return 0
+}
+
+func consumeBagItemsByPriority(bag *inventory.Bag, templateIDs []uint32, need uint32) ([]uint16, bool) {
+	if need == 0 {
+		return nil, true
+	}
+	if bag == nil {
+		return nil, false
+	}
+	var total uint64
+	for _, tpl := range templateIDs {
+		total += uint64(bagTemplateTotal(*bag, tpl))
+	}
+	if total < uint64(need) {
+		return nil, false
+	}
+	rem := need
+	var emptied []uint16
+	for _, tpl := range templateIDs {
+		if rem == 0 {
+			break
+		}
+		for i := 0; i < len(bag.Items) && rem > 0; {
+			if bag.Items[i].Template != tpl || bag.Items[i].Amount == 0 {
+				i++
+				continue
+			}
+			take := bag.Items[i].Amount
+			if take > rem {
+				take = rem
+			}
+			bag.Items[i].Amount -= take
+			rem -= take
+			if bag.Items[i].Amount == 0 {
+				emptied = append(emptied, bag.Items[i].Slot)
+				bag.Items = append(bag.Items[:i], bag.Items[i+1:]...)
+				continue
+			}
+			i++
+		}
+	}
+	return emptied, rem == 0
+}
+
 func challengeProgressValue(def adventureChallengeDef, st persistedAdventureClub, collection []protocol.AdventureCollectionEntry) uint32 {
 	switch def.Kind {
 	case "login_days":
@@ -753,6 +970,7 @@ func loadAdventureClub(ctx context.Context, store *storage.Store, account int64,
 	if st.WeekKey != curWeek {
 		st.WeekKey = curWeek
 		st.WeeklyClears = nil
+		st.AradWeeklyGoldSummonCount = 0
 		dirty = true
 	}
 	if dirty {
@@ -878,6 +1096,18 @@ func adventurePacketsOnEntry(store *storage.Store, account int64, actorID uint16
 			Payload: protocol.EncodeAradAdventureMercs(buildAradAdventureMercEntries(st, collection)),
 		},
 		{
+			Name:    "arad_adventure_merc_list_restored",
+			Kind:    0,
+			ID:      protocol.NotiAradAdventureMercList,
+			Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st)),
+		},
+		{
+			Name:    "arad_adventure_summon_info_restored",
+			Kind:    0,
+			ID:      protocol.NotiAradAdventureSummonInfo,
+			Payload: buildAradAdventureSummonInfoPayload(st),
+		},
+		{
 			Name:    "adventure_squad_clear",
 			Kind:    0,
 			ID:      protocol.NotiSquadClear,
@@ -980,7 +1210,7 @@ func (w *worldSession) deliverAdventureShopItem(ctx context.Context, template, a
 			out = append(out, outboundPacket{"adventure_shop_inventory", 0, 14, upd})
 		}
 		if isAccountEventSpace2AItem(template) {
-			if djUpd, djErr := danjiSpaceUpdatePayload(bag); djErr == nil {
+			if djUpd, djErr := aradAdventureSpace2AUpdatePayload(bag); djErr == nil {
 				out = append(out, outboundPacket{"adventure_shop_space2a", 0, 14, djUpd})
 			}
 		}
@@ -1029,6 +1259,92 @@ func (w *worldSession) deliverAdventureShopItem(ctx context.Context, template, a
 
 func adventureRefusal(code uint16) []byte {
 	return []byte{0, byte(code), byte(code >> 8)}
+}
+
+func (w *worldSession) deductAradSummonCost(ctx context.Context, rawFrame []byte, now time.Time, goldCost uint32, itemGroups [][]uint32, itemNeed uint32) ([]outboundPacket, uint16, error) {
+	if w == nil || w.characters == nil || w.role.ID == 0 {
+		return nil, protocol.AradMercSummonErrGeneric, fmt.Errorf("missing character")
+	}
+	if goldCost == 0 && itemNeed == 0 {
+		return nil, 0, nil
+	}
+	eventKey := adventureCommandEventKey("arad_merc_summon_cost", rawFrame, fmt.Sprintf("%d:%d:%d", goldCost, itemNeed, now.UnixNano()))
+	var (
+		emptied      []uint16
+		usedSpace2A  bool
+		insufficient bool
+	)
+	saved, _, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "arad_merc_summon_cost", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		bag, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, err
+		}
+		if goldCost > 0 {
+			if bag.Gold < goldCost {
+				insufficient = true
+				return nil, nil, fmt.Errorf("insufficient gold: have %d need %d", bag.Gold, goldCost)
+			}
+			bag.Gold -= goldCost
+		}
+		if itemNeed > 0 {
+			paid := false
+			for _, grp := range itemGroups {
+				if slots, ok := consumeBagItemsByPriority(&bag, grp, itemNeed); ok {
+					emptied = slots
+					paid = true
+					usedSpace2A = true
+					break
+				}
+			}
+			if !paid {
+				insufficient = true
+				return nil, nil, fmt.Errorf("insufficient summon tickets or rubies (need %d)", itemNeed)
+			}
+		}
+		nextState, err := inventory.SaveBag(current.State, bag)
+		if err != nil {
+			return nil, nil, err
+		}
+		receipt, err := json.Marshal(map[string]any{"gold": goldCost, "item_need": itemNeed})
+		return nextState, receipt, err
+	})
+	if err != nil {
+		if insufficient {
+			return nil, protocol.AradMercSummonErrInsufficient, err
+		}
+		return nil, protocol.AradMercSummonErrGeneric, err
+	}
+	saved.WireID = w.role.WireID
+	w.role = saved
+
+	var out []outboundPacket
+	if bag, err := inventory.ReadBag(saved.State); err == nil {
+		rows := append([][protocol.CurrentItemRecordSize]byte(nil), bag.Rows()...)
+		if len(emptied) > 0 {
+			occupied := make(map[uint16]bool, len(rows))
+			for _, r := range rows {
+				occupied[binary.LittleEndian.Uint16(r[0:2])] = true
+			}
+			for _, s := range emptied {
+				if !occupied[s] {
+					rows = append(rows, protocol.EmptySlotItem(s))
+					occupied[s] = true
+				}
+			}
+			sort.Slice(rows, func(i, j int) bool {
+				return binary.LittleEndian.Uint16(rows[i][0:2]) < binary.LittleEndian.Uint16(rows[j][0:2])
+			})
+		}
+		if upd, err := protocol.US224InventoryUpdate(rows); err == nil {
+			out = append(out, outboundPacket{Name: "arad_summon_inventory_sync", Kind: 0, ID: 14, Payload: upd})
+		}
+		if usedSpace2A {
+			if djUpd, djErr := aradAdventureSpace2AUpdatePayload(bag); djErr == nil {
+				out = append(out, outboundPacket{Name: "arad_summon_space2a_sync", Kind: 0, ID: 14, Payload: djUpd})
+			}
+		}
+	}
+	return out, 0, nil
 }
 
 func (w *worldSession) handleAdventureCommand(ctx context.Context, cmdID uint16, plaintext []byte, now time.Time) ([]outboundPacket, map[string]any, error) {
@@ -1702,7 +2018,150 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			{Name: "arad_merc_recruit_ack", Kind: 1, ID: protocol.CmdAradAdventureMercRecruit, Payload: protocol.AradAdventureBattleClaimAck(1, 0, mercID, 0, 0, 0)},
 		}, map[string]any{"merc_id": mercID, "name": mercName}, nil
 
-	case protocol.CmdAradAdventureModeToggle, protocol.CmdAradAdventureAction1, protocol.CmdAradAdventureAction2:
+	case protocol.CmdAradAdventureAction1:
+		summonType, derr := protocol.DecodeAradAdventureMercSummon(plaintext)
+		if derr != nil || summonType > protocol.AradMercSummonGold10 {
+			return []outboundPacket{
+				{Name: "arad_merc_summon_refused", Kind: 1, ID: cmdID, Payload: adventureRefusal(protocol.AradMercSummonErrGeneric)},
+			}, map[string]any{"reason": "invalid summon mode", "mode": summonType}, nil
+		}
+		if st.AradGrowCapsules >= aradMercGrowCapsuleBlockAt {
+			return []outboundPacket{
+				{Name: "arad_merc_summon_refused", Kind: 1, ID: cmdID, Payload: adventureRefusal(protocol.AradMercSummonErrGeneric)},
+			}, map[string]any{"reason": "grow capsules near cap", "capsules": st.AradGrowCapsules}, nil
+		}
+
+		var (
+			summonCount int
+			goldCost    uint32
+			itemNeed    uint32
+			usedFree    bool
+		)
+		switch summonType {
+		case protocol.AradMercSummonRuby1:
+			summonCount = 1
+			itemNeed = 1
+		case protocol.AradMercSummonRuby10:
+			summonCount = 11
+			if !st.AradFirstFreeSummonUsed {
+				usedFree = true
+			} else {
+				itemNeed = 10
+			}
+		case protocol.AradMercSummonGold10:
+			summonCount = 11
+			if st.AradWeeklyGoldSummonCount >= aradMercWeeklyGoldLimit {
+				return []outboundPacket{
+					{Name: "arad_merc_summon_refused", Kind: 1, ID: cmdID, Payload: adventureRefusal(protocol.AradMercSummonErrWeeklyLimit)},
+				}, map[string]any{"reason": "weekly gold summon limit reached", "count": st.AradWeeklyGoldSummonCount}, nil
+			}
+			goldCost = aradMercGoldSummonCost
+		}
+
+		costPackets, errCode, cerr := w.deductAradSummonCost(
+			ctx, rawFrame, now, goldCost,
+			[][]uint32{aradMercSummonTicketIDs, aradMercSummonRubyIDs},
+			itemNeed,
+		)
+		if cerr != nil {
+			return []outboundPacket{
+				{Name: "arad_merc_summon_refused", Kind: 1, ID: cmdID, Payload: adventureRefusal(errCode)},
+			}, map[string]any{"reason": cerr.Error(), "mode": summonType, "code": errCode}, nil
+		}
+
+		if usedFree {
+			st.AradFirstFreeSummonUsed = true
+		}
+		if summonType == protocol.AradMercSummonGold10 {
+			st.AradWeeklyGoldSummonCount++
+		}
+
+		type mercKey struct {
+			job  int8
+			grow int8
+		}
+		ownedIdx := make(map[mercKey]int, len(st.AradMercs))
+		for i, m := range st.AradMercs {
+			ownedIdx[mercKey{job: m.Job, grow: m.GrowType}] = i
+			if m.UID >= st.AradNextMercUID {
+				st.AradNextMercUID = m.UID
+			}
+		}
+
+		results := make([]protocol.AradMercSummonResult, 0, summonCount)
+		for i := 0; i < summonCount; i++ {
+			pick := aradMercPool[cryptoRandUint32(uint32(len(aradMercPool)))]
+			grade := rollAradMercGrade(cryptoRandUint32)
+			key := mercKey{job: pick.Job, grow: pick.GrowType}
+			idx, exists := ownedIdx[key]
+			if !exists {
+				st.AradNextMercUID++
+				uid := st.AradNextMercUID
+				st.AradMercs = append(st.AradMercs, persistedAradMerc{
+					UID:      uid,
+					Job:      pick.Job,
+					GrowType: pick.GrowType,
+					Grade:    grade,
+					Level:    1,
+					Power:    aradMercGradeAntievil[grade],
+				})
+				ownedIdx[key] = len(st.AradMercs) - 1
+				results = append(results, protocol.AradMercSummonResult{
+					MercUID:     uid,
+					Grade:       grade,
+					Job:         uint32(uint8(pick.Job)),
+					GrowType:    uint32(uint8(pick.GrowType)),
+					IsDuplicate: false,
+				})
+			} else if grade > st.AradMercs[idx].Grade {
+				st.AradMercs[idx].Grade = grade
+				st.AradMercs[idx].Power = aradMercGradeAntievil[grade]
+				results = append(results, protocol.AradMercSummonResult{
+					MercUID:     st.AradMercs[idx].UID,
+					Grade:       grade,
+					Job:         uint32(uint8(pick.Job)),
+					GrowType:    uint32(uint8(pick.GrowType)),
+					IsDuplicate: false,
+				})
+			} else {
+				capGain := aradMercDuplicateCapsules[grade]
+				if st.AradGrowCapsules+capGain > aradMercGrowCapsuleCap {
+					st.AradGrowCapsules = aradMercGrowCapsuleCap
+				} else {
+					st.AradGrowCapsules += capGain
+				}
+				results = append(results, protocol.AradMercSummonResult{
+					MercUID:     st.AradMercs[idx].UID,
+					Grade:       grade,
+					Job:         uint32(uint8(pick.Job)),
+					GrowType:    uint32(uint8(pick.GrowType)),
+					IsDuplicate: true,
+				})
+			}
+		}
+
+		if err := saveAdventureClub(store, w.account, st); err != nil {
+			return nil, nil, err
+		}
+
+		plan := make([]outboundPacket, 0, len(costPackets)+3)
+		plan = append(plan, costPackets...)
+		plan = append(plan,
+			outboundPacket{Name: "arad_adventure_merc_list_updated", Kind: 0, ID: protocol.NotiAradAdventureMercList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st))},
+			outboundPacket{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
+			outboundPacket{Name: "arad_merc_summon_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeAradAdventureMercSummonAck(results)},
+		)
+		return plan, map[string]any{
+			"mode":         summonType,
+			"count":        len(results),
+			"free":         usedFree,
+			"gold_cost":    goldCost,
+			"item_need":    itemNeed,
+			"mercs_total":  len(st.AradMercs),
+			"grow_capsule": st.AradGrowCapsules,
+		}, nil
+
+	case protocol.CmdAradAdventureModeToggle, protocol.CmdAradAdventureAction2:
 		return []outboundPacket{
 			{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(uint32(now.Unix()), st.AradTabs)},
 			{Name: "arad_adventure_action_ack", Kind: 1, ID: cmdID, Payload: []byte{1}},
@@ -1740,6 +2199,8 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		return []outboundPacket{
 			{Name: "arad_adventure_board_sync", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(uint32(now.Unix()), st.AradTabs)},
 			{Name: "arad_adventure_mercs_sync", Kind: 0, ID: protocol.NotiAradAdventureMercs, Payload: protocol.EncodeAradAdventureMercs(buildAradAdventureMercEntries(st, collection))},
+			{Name: "arad_adventure_merc_list_sync", Kind: 0, ID: protocol.NotiAradAdventureMercList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st))},
+			{Name: "arad_adventure_summon_info_sync", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
 		}, map[string]any{}, nil
 
 	case protocol.CmdAdventureExpeditionSet:
