@@ -1357,6 +1357,64 @@ func main() {
 					continue
 				}
 				if frame.Type == 1 && frame.ID == protocol.CmdNPCShopBuybackList {
+					if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+						continue
+					}
+					plan, err := worldState.handleNPCShopBuybackList()
+					if err != nil {
+						event(map[string]any{"kind": "npc_shop_buyback_list_error", "character_id": selectedCharacterID, "reason": err.Error()})
+						continue
+					}
+					for _, p := range plan {
+						if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+							return
+						}
+						event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+					}
+					continue
+				}
+				if frame.Type == 1 && frame.ID == protocol.CmdNPCShopBuyback {
+					if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+						continue
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					plan, code, err := worldState.handleNPCShopBuyback(ctx, frame.Raw, plaintext)
+					cancel()
+					if err != nil {
+						event(map[string]any{"kind": "npc_shop_buyback_refused", "character_id": selectedCharacterID, "code": code, "reason": err.Error()})
+						if sendPayload(1, protocol.CmdNPCShopBuyback, protocol.NPCShopBuybackRefused(code)) != nil {
+							return
+						}
+						continue
+					}
+					for _, p := range plan {
+						if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+							return
+						}
+						event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+					}
+					continue
+				}
+				if frame.Type == 1 && frame.ID == protocol.CmdNPCShopSell {
+					if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+						continue
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					plan, code, err := worldState.handleNPCShopSell(ctx, wearService, frame.Raw, plaintext, time.Now())
+					cancel()
+					if err != nil {
+						event(map[string]any{"kind": "npc_shop_sell_refused", "character_id": selectedCharacterID, "code": code, "reason": err.Error()})
+						if sendPayload(1, protocol.CmdNPCShopSell, protocol.NPCShopSellRefused(code)) != nil {
+							return
+						}
+						continue
+					}
+					for _, p := range plan {
+						if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+							return
+						}
+						event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+					}
 					continue
 				}
 				if frame.Type == 1 && frame.ID == protocol.CmdNPCShopLimits {

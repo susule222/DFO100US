@@ -22,7 +22,17 @@ import (
 //go:embed npcshops_us100.json.gz
 var npcShopsCatalogGZ []byte
 
-const npcShopLimitsTable = "npc_shop_limits_v224"
+const (
+	npcShopLimitsTable   = "npc_shop_limits_v224"
+	npcShopBuybackTable  = "npc_shop_buyback_v224"
+	npcShopBuybackMaxLen = 12
+)
+
+type npcShopSellEntry struct {
+	Price         uint32 `json:"p,omitempty"` // net [price] + [add price], clamped >= 0
+	MaxDurability uint32 `json:"d,omitempty"` // [durability] for equipment (0 if none)
+	Unsellable    bool   `json:"u,omitempty"` // blocked by US100 sell rules ([trade delete], [quest], avatar/title/creature)
+}
 
 type npcShopMaterialCost struct {
 	ID    uint32 `json:"id"`
@@ -55,6 +65,7 @@ type npcShopCatalog struct {
 	Source     string                      `json:"source"`
 	Shops      map[uint32]npcShopEntry     `json:"shops"`
 	Items      map[uint32]npcShopItemEntry `json:"items"`
+	Sell       map[uint32]npcShopSellEntry `json:"sell,omitempty"`
 	npcToShops map[uint32][]uint32
 }
 
@@ -682,6 +693,954 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 			ID:      protocol.CmdNPCShopLimits,
 			Payload: w.buildNPCShopLimitsPayload(req.NPCID, now),
 		})
+	}
+	return out, 0, nil
+}
+
+// maxBagGoldForLevel returns the US100 maximum carried inventory gold for a
+// character level from PVF etc/goldlimitbylevel.etc (highest security tier col 2,
+// matching DFO_unpacked.exe 0x143f05620).
+func maxBagGoldForLevel(level byte) uint32 {
+	lowLevels := [...]uint32{
+		100_000,   // Lv 1
+		200_000,   // Lv 2
+		300_000,   // Lv 3
+		500_000,   // Lv 4
+		700_000,   // Lv 5
+		1_000_000, // Lv 6
+		1_200_000, // Lv 7
+		1_500_000, // Lv 8
+		1_800_000, // Lv 9
+		2_200_000, // Lv 10
+		2_700_000, // Lv 11
+		3_100_000, // Lv 12
+		3_800_000, // Lv 13
+		4_400_000, // Lv 14
+		5_100_000, // Lv 15
+		6_000_000, // Lv 16
+		6_900_000, // Lv 17
+		7_800_000, // Lv 18
+		8_900_000, // Lv 19
+	}
+	switch {
+	case level == 0:
+		return 400_000_000
+	case level <= 19:
+		return lowLevels[level-1]
+	case level <= 24:
+		return 30_000_000
+	case level <= 29:
+		return 60_000_000
+	case level <= 34:
+		return 100_000_000
+	case level <= 39:
+		return 150_000_000
+	case level <= 44:
+		return 200_000_000
+	case level <= 46:
+		return 250_000_000
+	case level <= 54:
+		return 300_000_000
+	case level <= 59:
+		return 350_000_000
+	case level <= 89:
+		return 400_000_000
+	case level <= 99:
+		return 600_000_000
+	default:
+		return 800_000_000
+	}
+}
+
+// calcUS100SellPrice reproduces DFO_unpacked.exe 0x1451d89b0 using the live
+// US100 sell rate table (0x14ab85850 slot 0 = 200) and float scale (0x1464bfc24 = 0.001f):
+//   - Stackables & zero-durability items (maxDur == 0): int((200 * 0.001f) * basePrice)
+//   - Durability equipment (maxDur > 0): int(((min(curDur, maxDur) / maxDur) * 0.001f) * (200 * basePrice))
+func calcUS100SellPrice(basePrice, curDur, maxDur uint32) uint32 {
+	if basePrice == 0 {
+		return 0
+	}
+	const rate float32 = 200.0
+	const scale float32 = 0.001
+	if maxDur == 0 {
+		v := (rate * scale) * float32(basePrice)
+		if v < 0 {
+			return 0
+		}
+		return uint32(v)
+	}
+	dur := curDur
+	if dur > maxDur {
+		dur = maxDur
+	}
+	ratio := float32(dur) / float32(maxDur)
+	v := (ratio * scale) * (rate * float32(basePrice))
+	if v < 0 {
+		return 0
+	}
+	return uint32(v)
+}
+
+type persistedBuybackItem struct {
+	Price       uint32                            `json:"price"`
+	Space       byte                              `json:"space"`
+	OrigSlot    uint16                            `json:"orig_slot,omitempty"`
+	IsEquipment bool                              `json:"is_equipment,omitempty"`
+	Template    uint32                            `json:"template"`
+	Amount      uint32                            `json:"amount"`
+	Equip       *inventory.BagEquipment           `json:"equip,omitempty"`
+	Row         [protocol.CurrentItemRecordSize]byte `json:"row"`
+}
+
+func inferStackTypeFromSlot(rules inventory.BagRules, slot uint16) string {
+	for typ, rng := range rules.Slots {
+		if slot >= rng[0] && slot <= rng[1] {
+			return typ
+		}
+	}
+	return "[throw]"
+}
+
+func (w *worldSession) loadNPCShopBuyback() []persistedBuybackItem {
+	var list []persistedBuybackItem
+	if w == nil || w.characters == nil || w.characters.Store == nil || w.role.ID == 0 {
+		return nil
+	}
+	_, _ = w.characters.Store.Database().Get(npcShopBuybackTable, fmt.Sprintf("char:%d", w.role.ID), &list)
+	return list
+}
+
+func (w *worldSession) saveNPCShopBuyback(list []persistedBuybackItem) error {
+	if w == nil || w.characters == nil || w.characters.Store == nil || w.role.ID == 0 {
+		return nil
+	}
+	if len(list) > npcShopBuybackMaxLen {
+		list = list[:npcShopBuybackMaxLen]
+	}
+	return w.characters.Store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put(npcShopBuybackTable, fmt.Sprintf("char:%d", w.role.ID), list)
+	})
+}
+
+func (w *worldSession) characterLevel(state json.RawMessage) byte {
+	if w != nil && w.level > 0 {
+		return w.level
+	}
+	var meta struct {
+		Level byte `json:"level"`
+	}
+	if len(state) > 0 && json.Unmarshal(state, &meta) == nil && meta.Level > 0 {
+		return meta.Level
+	}
+	return 100
+}
+
+func (c *npcShopCatalog) sellMeta(template uint32) (npcShopSellEntry, bool) {
+	if c == nil || template == 0 {
+		return npcShopSellEntry{}, false
+	}
+	e, ok := c.Sell[template]
+	return e, ok
+}
+
+func canSellItemTemplate(cat *npcShopCatalog, template uint32) bool {
+	if template == 0 {
+		return false
+	}
+	if inventory.IsAvatarTemplate(template) || inventory.IsCreatureTemplate(template) {
+		return false
+	}
+	if meta, ok := cat.sellMeta(template); ok && meta.Unsellable {
+		return false
+	}
+	return true
+}
+
+func buildStackableBuybackRow(slot uint16, template, amount uint32) [protocol.CurrentItemRecordSize]byte {
+	var row [protocol.CurrentItemRecordSize]byte
+	binary.LittleEndian.PutUint16(row[0:2], slot)
+	binary.LittleEndian.PutUint32(row[2:6], template)
+	binary.LittleEndian.PutUint32(row[6:10], amount)
+	return row
+}
+
+// handleNPCShopSell processes CMD 22 (0x16) for both single-item NPC sell
+// (0x144917ae0) and multi-item quick/batch sell (0x144917c9b).
+//
+// Enforces US100 client sell rules (DFO_unpacked.exe 0x14325e6d0, 0x143b090c0,
+// 0x143ad6ad0, 0x143acb930, 0x1451d89b0):
+//   - Blocks safety-locked items (Alt+Click lock), Neo rental items, avatars,
+//     titles, creatures, quest stackables, and [attach type] [trade delete] items (refuse 0xeb).
+//   - Computes exact unit sell price from PVF [price]+[add price] (or rarity-5 formula)
+//     at 20% rate, scaled by durability ratio for durability-bearing equipment.
+//   - Enforces level-based inventory gold cap from etc/goldlimitbylevel.etc (refuse 0x16).
+//   - Records sold items in the character's Buyback list for CMD 309 / NOTI 292 / CMD 310.
+func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.WearService, rawFrame, plaintext []byte, now time.Time) ([]outboundPacket, uint16, error) {
+	if w == nil || w.characters == nil || w.role.ID == 0 {
+		return nil, 4, fmt.Errorf("world session not ready for npc shop sell")
+	}
+	req, err := protocol.DecodeNPCShopSellRequest(plaintext)
+	if err != nil {
+		return nil, 4, err
+	}
+	type spaceSlotKey struct {
+		space byte
+		slot  uint16
+	}
+	seen := make(map[spaceSlotKey]bool, len(req.Items))
+	for _, it := range req.Items {
+		if it.Amount == 0 {
+			return nil, 4, fmt.Errorf("invalid zero sell amount at space=%d slot=%d", it.Space, it.Slot)
+		}
+		k := spaceSlotKey{space: it.Space, slot: it.Slot}
+		if seen[k] {
+			return nil, 4, fmt.Errorf("duplicate sell target space=%d slot=%d", it.Space, it.Slot)
+		}
+		seen[k] = true
+		if it.Space == 1 {
+			return nil, 0xeb, fmt.Errorf("avatars cannot be sold to npc shops")
+		}
+		if it.Space != 0 && it.Space != 3 && it.Space != protocol.CreatureSpace && it.Space != protocol.InsigniaSpace && it.Space != protocol.TalismanSpace {
+			return nil, 0xeb, fmt.Errorf("unsupported sell inventory space %d", it.Space)
+		}
+	}
+
+	cat := loadNPCShopCatalog()
+	eventKey := fmt.Sprintf("npc_sell/%d/%x", w.role.ID, sha256.Sum256(rawFrame))
+	nowUnix := now.Unix()
+
+	var (
+		refuseCode     uint16
+		afterGold      uint32
+		totalGoldGain  uint64
+		soldOut        []protocol.NPCShopSoldItem
+		buybackAdded   []persistedBuybackItem
+		emptiedSpace0  []uint16
+		touchedSpaces  = make(map[byte]bool)
+		syncSpace2A    bool
+		afterRows0     [][protocol.CurrentItemRecordSize]byte
+		afterRows7     [][protocol.CurrentItemRecordSize]byte
+		afterRows25    [][protocol.CurrentItemRecordSize]byte
+		afterRows2B    [][protocol.CurrentItemRecordSize]byte
+	)
+
+	saved, applied, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-npc-shop-sell-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		bag, err := inventory.ReadBag(current.State)
+		if err != nil {
+			refuseCode = 4
+			return nil, nil, err
+		}
+		locked := make(map[spaceSlotKey]bool)
+		for _, lk := range bag.LockedItemEntries(nowUnix) {
+			locked[spaceSlotKey{space: lk.Space, slot: lk.Slot}] = true
+		}
+
+		soldOut = soldOut[:0]
+		buybackAdded = buybackAdded[:0]
+		emptiedSpace0 = emptiedSpace0[:0]
+		for k := range touchedSpaces {
+			delete(touchedSpaces, k)
+		}
+		syncSpace2A = false
+		totalGoldGain = 0
+
+		checkEquipSell := func(eq inventory.BagEquipment, wantAmt uint32) (uint32, error) {
+			if wantAmt != 1 {
+				refuseCode = 4
+				return 0, fmt.Errorf("equipment sell amount must be 1, got %d", wantAmt)
+			}
+			if eq.RentalUntil > 0 {
+				refuseCode = 0xeb
+				return 0, fmt.Errorf("rental equipment %d cannot be sold", eq.Template)
+			}
+			if !canSellItemTemplate(cat, eq.Template) {
+				refuseCode = 0xeb
+				return 0, fmt.Errorf("equipment %d is unsellable by rule", eq.Template)
+			}
+			meta, _ := cat.sellMeta(eq.Template)
+			return calcUS100SellPrice(meta.Price, uint32(eq.Durability), meta.MaxDurability), nil
+		}
+
+		checkStackSell := func(tmpl, have, wantAmt uint32) (uint32, error) {
+			if wantAmt > have {
+				refuseCode = 4
+				return 0, fmt.Errorf("insufficient item %d count: have %d want %d", tmpl, have, wantAmt)
+			}
+			if !canSellItemTemplate(cat, tmpl) {
+				refuseCode = 0xeb
+				return 0, fmt.Errorf("item %d is unsellable by rule", tmpl)
+			}
+			meta, _ := cat.sellMeta(tmpl)
+			unit := calcUS100SellPrice(meta.Price, 0, 0)
+			gain64 := uint64(unit) * uint64(wantAmt)
+			if gain64 > 0xffffffff {
+				refuseCode = 0x16
+				return 0, fmt.Errorf("sell price overflow for item %d", tmpl)
+			}
+			return uint32(gain64), nil
+		}
+
+		for _, reqItem := range req.Items {
+			if locked[spaceSlotKey{space: reqItem.Space, slot: reqItem.Slot}] {
+				refuseCode = 0xeb
+				return nil, nil, fmt.Errorf("cannot sell safety-locked item at space=%d slot=%d", reqItem.Space, reqItem.Slot)
+			}
+			touchedSpaces[reqItem.Space] = true
+			switch reqItem.Space {
+			case 0:
+				found := false
+				for i, it := range bag.Items {
+					if it.Slot == reqItem.Slot {
+						gain, serr := checkStackSell(it.Template, it.Amount, reqItem.Amount)
+						if serr != nil {
+							return nil, nil, serr
+						}
+						totalGoldGain += uint64(gain)
+						if isAccountEventSpace2AItem(it.Template) {
+							syncSpace2A = true
+						}
+						buybackAdded = append(buybackAdded, persistedBuybackItem{
+							Price:    gain,
+							Space:    0,
+							OrigSlot: it.Slot,
+							Template: it.Template,
+							Amount:   reqItem.Amount,
+							Row:      buildStackableBuybackRow(it.Slot, it.Template, reqItem.Amount),
+						})
+						if it.Amount == reqItem.Amount {
+							bag.Items = append(bag.Items[:i], bag.Items[i+1:]...)
+							emptiedSpace0 = append(emptiedSpace0, reqItem.Slot)
+						} else {
+							bag.Items[i].Amount -= reqItem.Amount
+						}
+						found = true
+						break
+					}
+				}
+				if !found {
+					for i, eq := range bag.Equipment {
+						if eq.Slot == reqItem.Slot {
+							gain, serr := checkEquipSell(eq, reqItem.Amount)
+							if serr != nil {
+								return nil, nil, serr
+							}
+							totalGoldGain += uint64(gain)
+							eqCopy := eq
+							eqCopy.ItemLock = 0
+							eqCopy.UnlockAt = 0
+							eqCopy.SortLocked = false
+							buybackAdded = append(buybackAdded, persistedBuybackItem{
+								Price:       gain,
+								Space:       0,
+								IsEquipment: true,
+								Template:    eq.Template,
+								Amount:      1,
+								Equip:       &eqCopy,
+								Row:         inventory.EquipmentRow(eqCopy),
+							})
+							bag.Equipment = append(bag.Equipment[:i], bag.Equipment[i+1:]...)
+							emptiedSpace0 = append(emptiedSpace0, reqItem.Slot)
+							found = true
+							break
+						}
+					}
+				}
+				if !found {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("sell slot %d is empty in space 0", reqItem.Slot)
+				}
+			case 3:
+				found := false
+				for i, eq := range bag.Worn {
+					if eq.Slot == reqItem.Slot {
+						gain, serr := checkEquipSell(eq, reqItem.Amount)
+						if serr != nil {
+							return nil, nil, serr
+						}
+						totalGoldGain += uint64(gain)
+						eqCopy := eq
+						eqCopy.ItemLock = 0
+						eqCopy.UnlockAt = 0
+						eqCopy.SortLocked = false
+						buybackAdded = append(buybackAdded, persistedBuybackItem{
+							Price:       gain,
+							Space:       0, // buyback restores worn gear into bag space 0
+							IsEquipment: true,
+							Template:    eq.Template,
+							Amount:      1,
+							Equip:       &eqCopy,
+							Row:         inventory.EquipmentRow(eqCopy),
+						})
+						bag.Worn = append(bag.Worn[:i], bag.Worn[i+1:]...)
+						found = true
+						break
+					}
+				}
+				if !found {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("sell worn slot %d is empty", reqItem.Slot)
+				}
+			case protocol.CreatureSpace:
+				found := false
+				for _, cr := range bag.Creatures {
+					if cr.Slot == reqItem.Slot {
+						refuseCode = 0xeb
+						return nil, nil, fmt.Errorf("creature %d cannot be sold", cr.Template)
+					}
+				}
+				for i, ca := range bag.CreatureArtifacts {
+					if ca.Slot == reqItem.Slot {
+						gain, serr := checkEquipSell(ca, reqItem.Amount)
+						if serr != nil {
+							return nil, nil, serr
+						}
+						totalGoldGain += uint64(gain)
+						caCopy := ca
+						caCopy.ItemLock = 0
+						caCopy.UnlockAt = 0
+						buybackAdded = append(buybackAdded, persistedBuybackItem{
+							Price:       gain,
+							Space:       protocol.CreatureSpace,
+							IsEquipment: true,
+							Template:    ca.Template,
+							Amount:      1,
+							Equip:       &caCopy,
+							Row:         inventory.EquipmentRow(caCopy),
+						})
+						bag.CreatureArtifacts = append(bag.CreatureArtifacts[:i], bag.CreatureArtifacts[i+1:]...)
+						found = true
+						break
+					}
+				}
+				if !found {
+					for i, ci := range bag.CreatureItems {
+						if ci.Slot == reqItem.Slot {
+							gain, serr := checkStackSell(ci.Template, ci.Amount, reqItem.Amount)
+							if serr != nil {
+								return nil, nil, serr
+							}
+							totalGoldGain += uint64(gain)
+							buybackAdded = append(buybackAdded, persistedBuybackItem{
+								Price:    gain,
+								Space:    protocol.CreatureSpace,
+								Template: ci.Template,
+								Amount:   reqItem.Amount,
+								Row:      buildStackableBuybackRow(ci.Slot, ci.Template, reqItem.Amount),
+							})
+							if ci.Amount == reqItem.Amount {
+								bag.CreatureItems = append(bag.CreatureItems[:i], bag.CreatureItems[i+1:]...)
+							} else {
+								bag.CreatureItems[i].Amount -= reqItem.Amount
+							}
+							found = true
+							break
+						}
+					}
+				}
+				if !found {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("sell creature slot %d is empty", reqItem.Slot)
+				}
+			case protocol.InsigniaSpace:
+				found := false
+				for i, ins := range bag.Insignias {
+					if ins.Slot == reqItem.Slot {
+						gain, serr := checkEquipSell(ins, reqItem.Amount)
+						if serr != nil {
+							return nil, nil, serr
+						}
+						totalGoldGain += uint64(gain)
+						insCopy := ins
+						insCopy.ItemLock = 0
+						insCopy.UnlockAt = 0
+						buybackAdded = append(buybackAdded, persistedBuybackItem{
+							Price:       gain,
+							Space:       protocol.InsigniaSpace,
+							IsEquipment: true,
+							Template:    ins.Template,
+							Amount:      1,
+							Equip:       &insCopy,
+							Row:         inventory.EquipmentRow(insCopy),
+						})
+						bag.Insignias = append(bag.Insignias[:i], bag.Insignias[i+1:]...)
+						found = true
+						break
+					}
+				}
+				if !found {
+					for i, gm := range bag.Gems {
+						if gm.Slot == reqItem.Slot {
+							gain, serr := checkStackSell(gm.Template, gm.Amount, reqItem.Amount)
+							if serr != nil {
+								return nil, nil, serr
+							}
+							totalGoldGain += uint64(gain)
+							buybackAdded = append(buybackAdded, persistedBuybackItem{
+								Price:    gain,
+								Space:    protocol.InsigniaSpace,
+								Template: gm.Template,
+								Amount:   reqItem.Amount,
+								Row:      buildStackableBuybackRow(gm.Slot, gm.Template, reqItem.Amount),
+							})
+							if gm.Amount == reqItem.Amount {
+								bag.Gems = append(bag.Gems[:i], bag.Gems[i+1:]...)
+							} else {
+								bag.Gems[i].Amount -= reqItem.Amount
+							}
+							found = true
+							break
+						}
+					}
+				}
+				if !found {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("sell insignia/gem slot %d is empty", reqItem.Slot)
+				}
+			case protocol.TalismanSpace:
+				if reqItem.Slot >= inventory.EquippedRuneStart {
+					refuseCode = 0xeb
+					return nil, nil, fmt.Errorf("cannot sell equipped rune slot %d", reqItem.Slot)
+				}
+				found := false
+				for i, tl := range bag.Talismans {
+					if tl.Slot == reqItem.Slot {
+						gain, serr := checkEquipSell(tl, reqItem.Amount)
+						if serr != nil {
+							return nil, nil, serr
+						}
+						totalGoldGain += uint64(gain)
+						tlCopy := tl
+						tlCopy.ItemLock = 0
+						tlCopy.UnlockAt = 0
+						buybackAdded = append(buybackAdded, persistedBuybackItem{
+							Price:       gain,
+							Space:       protocol.TalismanSpace,
+							IsEquipment: true,
+							Template:    tl.Template,
+							Amount:      1,
+							Equip:       &tlCopy,
+							Row:         inventory.EquipmentRow(tlCopy),
+						})
+						bag.Talismans = append(bag.Talismans[:i], bag.Talismans[i+1:]...)
+						found = true
+						break
+					}
+				}
+				if !found {
+					for i, rn := range bag.Runes {
+						if rn.Slot == reqItem.Slot {
+							gain, serr := checkStackSell(rn.Template, rn.Amount, reqItem.Amount)
+							if serr != nil {
+								return nil, nil, serr
+							}
+							totalGoldGain += uint64(gain)
+							buybackAdded = append(buybackAdded, persistedBuybackItem{
+								Price:    gain,
+								Space:    protocol.TalismanSpace,
+								Template: rn.Template,
+								Amount:   reqItem.Amount,
+								Row:      buildStackableBuybackRow(rn.Slot, rn.Template, reqItem.Amount),
+							})
+							if rn.Amount == reqItem.Amount {
+								bag.Runes = append(bag.Runes[:i], bag.Runes[i+1:]...)
+							} else {
+								bag.Runes[i].Amount -= reqItem.Amount
+							}
+							found = true
+							break
+						}
+					}
+				}
+				if !found {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("sell talisman/rune slot %d is empty", reqItem.Slot)
+				}
+			}
+			soldOut = append(soldOut, protocol.NPCShopSoldItem{
+				Space:  reqItem.Space,
+				Slot:   reqItem.Slot,
+				Amount: reqItem.Amount,
+			})
+		}
+
+		goldCap := uint64(maxBagGoldForLevel(w.characterLevel(current.State)))
+		nextGold64 := uint64(bag.Gold) + totalGoldGain
+		if nextGold64 > goldCap || nextGold64 > 0xffffffff {
+			refuseCode = 0x16
+			return nil, nil, fmt.Errorf("gold cap exceeded: have %d + gain %d > cap %d", bag.Gold, totalGoldGain, goldCap)
+		}
+		bag.Gold = uint32(nextGold64)
+		afterGold = bag.Gold
+		if touchedSpaces[0] {
+			afterRows0 = bag.Rows()
+		}
+		if touchedSpaces[protocol.CreatureSpace] {
+			afterRows7 = bag.CreatureRows()
+		}
+		if touchedSpaces[protocol.InsigniaSpace] {
+			afterRows25 = bag.InsigniaRows()
+		}
+		if touchedSpaces[protocol.TalismanSpace] {
+			afterRows2B = bag.TalismanRows()
+		}
+
+		nextState, err := inventory.SaveBag(current.State, bag)
+		if err != nil {
+			refuseCode = 4
+			return nil, nil, err
+		}
+		receipt, err := json.Marshal(map[string]any{
+			"npc_id":     req.NPCID,
+			"shop_id":    req.ShopID,
+			"sold_count": len(soldOut),
+			"gold_gain":  totalGoldGain,
+			"gold_after": afterGold,
+		})
+		return nextState, receipt, err
+	})
+	if err != nil {
+		if refuseCode == 0 {
+			refuseCode = 4
+		}
+		return nil, refuseCode, err
+	}
+	if !applied {
+		return nil, 4, fmt.Errorf("duplicate npc shop sell event")
+	}
+
+	saved.WireID = w.role.WireID
+	w.role = saved
+
+	// Prepend newly sold items into Buyback list (newest first, capped at 12).
+	if len(buybackAdded) > 0 {
+		existing := w.loadNPCShopBuyback()
+		updated := make([]persistedBuybackItem, 0, len(buybackAdded)+len(existing))
+		for i := len(buybackAdded) - 1; i >= 0; i-- {
+			updated = append(updated, buybackAdded[i])
+		}
+		updated = append(updated, existing...)
+		_ = w.saveNPCShopBuyback(updated)
+	}
+
+	// ACK 22 MUST precede NOTI 14 so the client's ACK 22 handler (0x1434c22c0)
+	// still finds each slot locally when logging/removing it and updating gold.
+	out := []outboundPacket{
+		{Name: "npc_shop_sell_ack", Kind: 1, ID: protocol.CmdNPCShopSell, Payload: protocol.NPCShopSellSuccess(afterGold, soldOut)},
+	}
+	if touchedSpaces[0] {
+		syncRows := append([][protocol.CurrentItemRecordSize]byte(nil), afterRows0...)
+		if len(emptiedSpace0) > 0 {
+			occupied := make(map[uint16]bool, len(syncRows))
+			for _, r := range syncRows {
+				occupied[binary.LittleEndian.Uint16(r[0:2])] = true
+			}
+			for _, s := range emptiedSpace0 {
+				if !occupied[s] {
+					syncRows = append(syncRows, protocol.EmptySlotItem(s))
+					occupied[s] = true
+				}
+			}
+			sort.Slice(syncRows, func(i, j int) bool {
+				return binary.LittleEndian.Uint16(syncRows[i][0:2]) < binary.LittleEndian.Uint16(syncRows[j][0:2])
+			})
+		}
+		if upd, uerr := protocol.US224InventoryUpdate(syncRows); uerr == nil {
+			out = append(out, outboundPacket{Name: "npc_shop_sell_inventory_sync", Kind: 0, ID: 14, Payload: upd})
+		}
+	}
+	if syncSpace2A {
+		if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
+			if djUpd, djErr := danjiSpaceUpdatePayload(afterBag); djErr == nil {
+				out = append(out, outboundPacket{Name: "npc_shop_sell_space2a_sync", Kind: 0, ID: 14, Payload: djUpd})
+			}
+		}
+	}
+	if touchedSpaces[protocol.CreatureSpace] {
+		if ciPayload, cerr := inventory.CreatureInfoPayload(saved.State); cerr == nil && len(ciPayload) > 0 {
+			out = append(out, outboundPacket{Name: "npc_shop_sell_creature_info_sync", Kind: 0, ID: protocol.NotiCreatureInfo, Payload: ciPayload})
+		}
+		if upd, uerr := protocol.US224InventorySpaceUpdate(protocol.CreatureSpace, afterRows7); uerr == nil {
+			out = append(out, outboundPacket{Name: "npc_shop_sell_creature_sync", Kind: 0, ID: 14, Payload: upd})
+		}
+	}
+	if touchedSpaces[protocol.InsigniaSpace] {
+		if upd, uerr := protocol.US224InventorySpaceUpdate(protocol.InsigniaSpace, afterRows25); uerr == nil {
+			out = append(out, outboundPacket{Name: "npc_shop_sell_insignia_sync", Kind: 0, ID: 14, Payload: upd})
+		}
+	}
+	if touchedSpaces[protocol.TalismanSpace] {
+		if upd, uerr := protocol.US224InventorySpaceUpdate(protocol.TalismanSpace, afterRows2B); uerr == nil {
+			out = append(out, outboundPacket{Name: "npc_shop_sell_talisman_sync", Kind: 0, ID: 14, Payload: upd})
+		}
+	}
+	if touchedSpaces[3] {
+		if b, berr := inventory.ReadBag(saved.State); berr == nil {
+			wornRows := make([][protocol.CurrentItemRecordSize]byte, 0, len(b.WornAvatars)+len(b.Worn))
+			for _, item := range b.WornAvatars {
+				wornRows = append(wornRows, inventory.EquipmentRow(item))
+			}
+			for _, item := range b.Worn {
+				wornRows = append(wornRows, inventory.EquipmentRow(item))
+			}
+			if upd, uerr := protocol.US224WornUpdate(wornRows); uerr == nil {
+				out = append(out, outboundPacket{Name: "npc_shop_sell_worn_sync", Kind: 0, ID: 14, Payload: upd})
+			}
+			if wear != nil && wear.Catalog != nil && saved.WireID != 0 && saved.WireID != 0xffff {
+				if fameBody, ferr := protocol.AdventurerFameUpdate(saved.WireID, wear.Catalog.BagAdventurerFame(b)); ferr == nil {
+					out = append(out, outboundPacket{Name: "adventurer_fame_updated", Kind: 0, ID: protocol.AdventurerFameNotiID, Payload: fameBody})
+				}
+			}
+		}
+		if w.activeDungeon == nil && !w.selectingDungeon && saved.WireID != 0 && saved.WireID != 0xffff && saved.Name != "" && w.characters != nil {
+			if appearanceBody, aerr := w.characters.EntryBasicProbe(saved, w.channelCtx); aerr == nil {
+				out = append(out, outboundPacket{Name: "town_appearance_updated", Kind: 0, ID: 2, Payload: appearanceBody})
+			}
+		}
+	}
+	return out, 0, nil
+}
+
+// handleNPCShopBuybackList answers CMD 309 (0x135) with NOTI 292 (0x124),
+// populating the NPC shop's Buyback tab (handler 0x143507fe0).
+func (w *worldSession) handleNPCShopBuybackList() ([]outboundPacket, error) {
+	if w == nil || w.role.ID == 0 {
+		return nil, fmt.Errorf("world session not ready for buyback list")
+	}
+	list := w.loadNPCShopBuyback()
+	entries := make([]protocol.NPCShopBuybackEntry, 0, len(list))
+	for _, it := range list {
+		entries = append(entries, protocol.NPCShopBuybackEntry{
+			Price: it.Price,
+			Row:   it.Row,
+		})
+	}
+	payload, err := protocol.NPCShopBuybackList(entries)
+	if err != nil {
+		return nil, err
+	}
+	return []outboundPacket{
+		{Name: "npc_shop_buyback_list", Kind: 0, ID: protocol.NotiNPCShopBuybackList, Payload: payload},
+	}, nil
+}
+
+func findFreeEquipBagSlot(bag inventory.Bag, rules inventory.BagRules) (uint16, bool) {
+	start := rules.EquipmentSlots[0]
+	end := rules.EquipmentSlots[1]
+	if start == 0 {
+		start = 9
+		end = 64
+	}
+	end += bag.ExpandedSlots
+	occupied := make(map[uint16]bool, len(bag.Equipment)+len(bag.Items))
+	for _, eq := range bag.Equipment {
+		occupied[eq.Slot] = true
+	}
+	for _, it := range bag.Items {
+		occupied[it.Slot] = true
+	}
+	for s := start; s <= end; s++ {
+		if !occupied[s] {
+			return s, true
+		}
+	}
+	return 0, false
+}
+
+// handleNPCShopBuyback processes CMD 310 (0x136, handler 0x1434b8650):
+// restores a previously sold item from the character's Buyback list for its exact sell price.
+func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plaintext []byte) ([]outboundPacket, uint16, error) {
+	if w == nil || w.characters == nil || w.loot == nil || w.role.ID == 0 {
+		return nil, 3, fmt.Errorf("world session not ready for buyback")
+	}
+	req, err := protocol.DecodeNPCShopBuybackRequest(plaintext)
+	if err != nil {
+		return nil, 3, err
+	}
+	list := w.loadNPCShopBuyback()
+	idx := int(req.Index)
+	if idx < 0 || idx >= len(list) {
+		return nil, 3, fmt.Errorf("buyback index %d out of range (%d)", idx, len(list))
+	}
+	entry := list[idx]
+
+	eventKey := fmt.Sprintf("npc_buyback/%d/%x", w.role.ID, sha256.Sum256(rawFrame))
+	var (
+		refuseCode uint16
+		targetSlot uint16
+		afterRows0 [][protocol.CurrentItemRecordSize]byte
+		spaceRows  [][protocol.CurrentItemRecordSize]byte
+	)
+
+	saved, applied, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-npc-shop-buyback-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		bag, err := inventory.ReadBag(current.State)
+		if err != nil {
+			refuseCode = 3
+			return nil, nil, err
+		}
+		if bag.Gold < entry.Price {
+			refuseCode = 0x46
+			return nil, nil, fmt.Errorf("insufficient gold for buyback: have %d need %d", bag.Gold, entry.Price)
+		}
+		bag.Gold -= entry.Price
+
+		switch entry.Space {
+		case 0:
+			if entry.IsEquipment && entry.Equip != nil {
+				slot, ok := findFreeEquipBagSlot(bag, w.loot.BagRules)
+				if !ok {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("equipment bag is full")
+				}
+				restored := *entry.Equip
+				restored.Slot = slot
+				bag.Equipment = append(bag.Equipment, restored)
+				targetSlot = slot
+			} else {
+				cat := loadNPCShopCatalog()
+				shopEntry := cat.Items[entry.Template]
+				if shopEntry.StackType == "" && entry.OrigSlot > 0 {
+					shopEntry.StackType = inferStackTypeFromSlot(w.loot.BagRules, entry.OrigSlot)
+				}
+				local := catalog.LootCatalog{
+					Source: w.loot.Catalog.Source,
+					Items: map[uint32]catalog.LootItem{
+						entry.Template: shopCatalogLootEntry(w.loot.Catalog, w.loot.BagRules, entry.Template, shopEntry, entry.Amount),
+					},
+				}
+				var slot uint16
+				bag, slot, err = bag.Add(local, w.loot.BagRules, entry.Template, entry.Amount)
+				if err != nil {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("restore buyback stackable %d: %w", entry.Template, err)
+				}
+				targetSlot = slot
+			}
+			afterRows0 = bag.Rows()
+		case protocol.CreatureSpace:
+			if entry.IsEquipment {
+				var added []uint16
+				bag, added, err = bag.AddCreatureArtifacts([]uint32{entry.Template})
+				if err != nil || len(added) == 0 {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("restore buyback artifact %d: %v", entry.Template, err)
+				}
+				targetSlot = added[0]
+			} else {
+				var slot uint16
+				bag, slot, err = bag.AddCreatureItems(entry.Template, entry.Amount)
+				if err != nil {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("restore buyback creature item %d: %w", entry.Template, err)
+				}
+				targetSlot = slot
+			}
+			spaceRows = bag.CreatureRows()
+		case protocol.InsigniaSpace:
+			if entry.IsEquipment {
+				var added []uint16
+				bag, added, err = bag.AddInsignias([]uint32{entry.Template})
+				if err != nil || len(added) == 0 {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("restore buyback insignia %d: %v", entry.Template, err)
+				}
+				targetSlot = added[0]
+			} else {
+				var slot uint16
+				bag, slot, err = bag.AddGems(entry.Template, entry.Amount)
+				if err != nil {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("restore buyback gem %d: %w", entry.Template, err)
+				}
+				targetSlot = slot
+			}
+			spaceRows = bag.InsigniaRows()
+		case protocol.TalismanSpace:
+			if entry.IsEquipment {
+				var added []uint16
+				bag, added, err = bag.AddTalismans([]uint32{entry.Template})
+				if err != nil || len(added) == 0 {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("restore buyback talisman %d: %v", entry.Template, err)
+				}
+				if entry.Equip != nil {
+					for i := range bag.Talismans {
+						if bag.Talismans[i].Slot == added[0] {
+							bag.Talismans[i].RuneSockets = entry.Equip.RuneSockets
+							break
+						}
+					}
+				}
+				targetSlot = added[0]
+			} else {
+				var added []uint16
+				bag, added, err = bag.AddRunes(entry.Template, entry.Amount)
+				if err != nil || len(added) == 0 {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("restore buyback rune %d: %v", entry.Template, err)
+				}
+				targetSlot = added[0]
+			}
+			spaceRows = bag.TalismanRows()
+		default:
+			refuseCode = 3
+			return nil, nil, fmt.Errorf("unsupported buyback space %d", entry.Space)
+		}
+
+		nextState, err := inventory.SaveBag(current.State, bag)
+		if err != nil {
+			refuseCode = 3
+			return nil, nil, err
+		}
+		receipt, err := json.Marshal(map[string]any{
+			"npc_id":   req.NPCID,
+			"index":    req.Index,
+			"template": entry.Template,
+			"amount":   entry.Amount,
+			"price":    entry.Price,
+			"slot":     targetSlot,
+		})
+		return nextState, receipt, err
+	})
+	if err != nil {
+		if refuseCode == 0 {
+			refuseCode = 3
+		}
+		return nil, refuseCode, err
+	}
+	if !applied {
+		return nil, 3, fmt.Errorf("duplicate buyback event")
+	}
+
+	saved.WireID = w.role.WireID
+	w.role = saved
+
+	// Remove bought-back entry from the character's buyback list.
+	remaining := append(append([]persistedBuybackItem(nil), list[:idx]...), list[idx+1:]...)
+	_ = w.saveNPCShopBuyback(remaining)
+
+	out := []outboundPacket{
+		{Name: "npc_shop_buyback_ack", Kind: 1, ID: protocol.CmdNPCShopBuyback, Payload: protocol.NPCShopBuybackSuccess(targetSlot)},
+	}
+	if entry.Space == 0 {
+		if upd, uerr := protocol.US224InventoryUpdate(afterRows0); uerr == nil {
+			out = append(out, outboundPacket{Name: "npc_shop_buyback_inventory_sync", Kind: 0, ID: 14, Payload: upd})
+		}
+		if isAccountEventSpace2AItem(entry.Template) {
+			if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
+				if djUpd, djErr := danjiSpaceUpdatePayload(afterBag); djErr == nil {
+					out = append(out, outboundPacket{Name: "npc_shop_buyback_space2a_sync", Kind: 0, ID: 14, Payload: djUpd})
+				}
+			}
+		}
+	} else if len(spaceRows) > 0 {
+		if entry.Space == protocol.CreatureSpace {
+			if ciPayload, cerr := inventory.CreatureInfoPayload(saved.State); cerr == nil && len(ciPayload) > 0 {
+				out = append(out, outboundPacket{Name: "npc_shop_buyback_creature_info_sync", Kind: 0, ID: protocol.NotiCreatureInfo, Payload: ciPayload})
+			}
+		}
+		if upd, uerr := protocol.US224InventorySpaceUpdate(entry.Space, spaceRows); uerr == nil {
+			out = append(out, outboundPacket{Name: "npc_shop_buyback_space_sync", Kind: 0, ID: 14, Payload: upd})
+		}
 	}
 	return out, 0, nil
 }

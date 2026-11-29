@@ -7,14 +7,17 @@ import (
 
 // Verified US100 NPC shop opcodes from DFO_unpacked.exe:
 //   - CMD 21  (0x15, sender 0x144909d30..0x14490a235) / ACK 21  (handler 0x14349cc90): buy item from NPC shop
-//   - CMD 22  (0x16, sender 0x144917ae0..0x144917bb4) / ACK 22  (handler 0x1434c22c0): sell item to NPC shop
-//   - CMD 309 (0x135, sender 0x14315dedf..0x14315def4): query NPC shop buyback list
+//   - CMD 22  (0x16, senders 0x144917ae0 & 0x144917c9b) / ACK 22 (handler 0x1434c22c0): single & batch sell items to NPC shop
+//   - CMD 309 (0x135, sender 0x14315deef) / NOTI 292 (0x124, handler 0x143507fe0): query & push NPC shop buyback list
+//   - CMD 310 (0x136, senders 0x144909eea & 0x14490a4f0) / ACK 310 (handler 0x1434b8650): buy back sold item from NPC shop
 //   - CMD 707 (0x2c3, sender 0x14314eee0..0x14314ef1a) / ACK 707 (handler 0x1434c4590): query NPC shop purchase limits
 const (
-	CmdNPCShopBuy         uint16 = 21
-	CmdNPCShopSell        uint16 = 22
-	CmdNPCShopBuybackList uint16 = 309
-	CmdNPCShopLimits      uint16 = 707
+	CmdNPCShopBuy          uint16 = 21
+	CmdNPCShopSell         uint16 = 22
+	NotiNPCShopBuybackList uint16 = 292
+	CmdNPCShopBuybackList  uint16 = 309
+	CmdNPCShopBuyback      uint16 = 310
+	CmdNPCShopLimits       uint16 = 707
 )
 
 // NPCShopBuyRequest is the decoded CMD 21 (0x15) payload sent at 0x14490a1c8..0x14490a235:
@@ -125,4 +128,153 @@ func NPCShopLimitsSuccess(charAccum, acctAccum, charPeriodic, acctPeriodic []NPC
 		}
 	}
 	return p
+}
+
+// NPCShopSellItem is one inventory entry requested for sale in CMD 22 (0x16).
+// Both single-item sell (0x144917ae0) and multi-item quick/batch sell (0x144917c9b)
+// serialize each entry as: u8 Space, u16 Slot, u32 Amount, u32 Tag.
+type NPCShopSellItem struct {
+	Space  byte
+	Slot   uint16
+	Amount uint32
+	Tag    uint32
+}
+
+// NPCShopSellRequest is the decoded CMD 22 (0x16) payload:
+//
+//	[0..3]  u32 NPCID
+//	[4..7]  u32 ShopID (or 0xffffffff)
+//	[8]     u8  Count
+//	[9..]   Count * 11-byte NPCShopSellItem entries
+type NPCShopSellRequest struct {
+	NPCID  uint32
+	ShopID uint32
+	Items  []NPCShopSellItem
+}
+
+func DecodeNPCShopSellRequest(p []byte) (NPCShopSellRequest, error) {
+	var r NPCShopSellRequest
+	if len(p) < 9 {
+		return r, fmt.Errorf("npc shop sell requires at least 9 bytes, got %d", len(p))
+	}
+	r.NPCID = binary.LittleEndian.Uint32(p[0:4])
+	r.ShopID = binary.LittleEndian.Uint32(p[4:8])
+	count := int(p[8])
+	if count == 0 {
+		return r, fmt.Errorf("npc shop sell has zero items")
+	}
+	need := 9 + count*11
+	if len(p) < need {
+		return r, fmt.Errorf("npc shop sell with %d item(s) requires %d bytes, got %d", count, need, len(p))
+	}
+	r.Items = make([]NPCShopSellItem, 0, count)
+	off := 9
+	for i := 0; i < count; i++ {
+		r.Items = append(r.Items, NPCShopSellItem{
+			Space:  p[off],
+			Slot:   binary.LittleEndian.Uint16(p[off+1 : off+3]),
+			Amount: binary.LittleEndian.Uint32(p[off+3 : off+7]),
+			Tag:    binary.LittleEndian.Uint32(p[off+7 : off+11]),
+		})
+		off += 11
+	}
+	return r, nil
+}
+
+// NPCShopSoldItem is one removed/decremented slot echoed back in ACK 22 (0x16).
+type NPCShopSoldItem struct {
+	Space  byte
+	Slot   uint16
+	Amount uint32
+}
+
+// NPCShopSellSuccess encodes ACK 22 (0x16, handler 0x1434c22c0):
+//
+//	u8  ok = 1
+//	u32 newGold
+//	u32 len(sold)
+//	len(sold) * (u8 Space, u16 Slot, u32 Amount)
+func NPCShopSellSuccess(newGold uint32, sold []NPCShopSoldItem) []byte {
+	p := make([]byte, 0, 1+8+len(sold)*7)
+	p = append(p, 1)
+	p = add32(p, newGold)
+	p = add32(p, uint32(len(sold)))
+	for _, it := range sold {
+		p = append(p, it.Space)
+		p = add16(p, it.Slot)
+		p = add32(p, it.Amount)
+	}
+	return p
+}
+
+// NPCShopSellRefused encodes a failed ACK 22 (0x16, handler 0x1434c25f9):
+//
+//	u8  ok = 0
+//	u16 code (0xeb=cannot sell item [dstr 0x7bde], 0x3c=personal shop open [0x53f], 0x16/0x04=generic error).
+func NPCShopSellRefused(code uint16) []byte {
+	return add16([]byte{0}, code)
+}
+
+// NPCShopBuybackEntry is one sold item entry in NOTI 292 (0x124, handler 0x143507fe0).
+type NPCShopBuybackEntry struct {
+	Price uint32
+	Row   [CurrentItemRecordSize]byte
+}
+
+// NPCShopBuybackList encodes NOTI 292 (0x124, handler 0x143507fe0):
+//
+//	u8 count
+//	count * (u32 price + 0xb1-byte US224 item row)
+func NPCShopBuybackList(entries []NPCShopBuybackEntry) ([]byte, error) {
+	const rowSize = 0xb1
+	if len(entries) > 255 {
+		return nil, fmt.Errorf("too many buyback entries: %d", len(entries))
+	}
+	p := make([]byte, 0, 1+len(entries)*(4+rowSize))
+	p = append(p, byte(len(entries)))
+	for _, e := range entries {
+		for _, tail := range e.Row[rowSize:] {
+			if tail != 0 {
+				return nil, fmt.Errorf("unsupported US224 item tail in NPCShopBuybackList")
+			}
+		}
+		p = add32(p, e.Price)
+		p = append(p, e.Row[:rowSize]...)
+	}
+	return p, nil
+}
+
+// NPCShopBuybackRequest is the decoded CMD 310 (0x136, senders 0x144909eea & 0x14490a4f0):
+//
+//	[0]    u8  Index (0-based index into the NOTI 292 buyback list)
+//	[1..4] u32 NPCID
+type NPCShopBuybackRequest struct {
+	Index byte
+	NPCID uint32
+}
+
+func DecodeNPCShopBuybackRequest(p []byte) (NPCShopBuybackRequest, error) {
+	var r NPCShopBuybackRequest
+	if len(p) < 5 {
+		return r, fmt.Errorf("npc shop buyback requires at least 5 bytes, got %d", len(p))
+	}
+	r.Index = p[0]
+	r.NPCID = binary.LittleEndian.Uint32(p[1:5])
+	return r, nil
+}
+
+// NPCShopBuybackSuccess encodes ACK 310 (0x136, handler 0x1434b8650):
+//
+//	u8  ok = 1
+//	u16 targetSlot
+func NPCShopBuybackSuccess(slot uint16) []byte {
+	return add16([]byte{1}, slot)
+}
+
+// NPCShopBuybackRefused encodes a failed ACK 310 (0x136, handler 0x1434b8925):
+//
+//	u8  ok = 0
+//	u16 code (3=unknown item [0xb48d], 4=bag full [0xb48c], 0x46=insufficient gold [0xb48b]).
+func NPCShopBuybackRefused(code uint16) []byte {
+	return add16([]byte{0}, code)
 }
