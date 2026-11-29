@@ -26,7 +26,13 @@ func (w *worldSession) pickup(p []byte) ([]outboundPacket, error) {
 	if e != nil {
 		return nil, e
 	}
-	update, e := protocol.US224InventoryUpdate(b.Rows())
+	rows := b.Rows()
+	if inventory.IsAccountCubeOrSoul(receipt.Award.Template) && w.loot.Store != nil && w.account != 0 {
+		if mats, merr := w.loot.Store.AccountMaterials(w.account); merr == nil {
+			rows = inventory.MergeAccountCubeSoulRows(rows, mats)
+		}
+	}
+	update, e := protocol.US224InventoryUpdate(rows)
 	if e != nil {
 		return nil, e
 	}

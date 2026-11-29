@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"time"
 )
 
 //go:embed magicseal_us100.json.gz
@@ -322,7 +323,14 @@ func (w *worldSession) handleUnsealMagicSealWithRNG(ctx context.Context, rawFram
 			return nil, nil, fmt.Errorf("equipment not found at bag slot %d", req.TargetSlot)
 		}
 		eq := bag.Equipment[eqIdx]
-		if eq.ItemLock == 1 || eq.ItemLock == 2 {
+		nowUnix := time.Now().Unix()
+		lockedSpace0 := make(map[uint16]bool)
+		for _, lk := range bag.LockedItemEntries(nowUnix) {
+			if lk.Space == 0 {
+				lockedSpace0[lk.Slot] = true
+			}
+		}
+		if lockedSpace0[req.TargetSlot] {
 			return nil, nil, fmt.Errorf("safety-locked equipment cannot be unsealed")
 		}
 		if eq.MagicSeal != nil && len(eq.MagicSeal.Options) > 0 {
@@ -335,6 +343,9 @@ func (w *worldSession) handleUnsealMagicSealWithRNG(ctx context.Context, rawFram
 
 		syncRows = syncRows[:0]
 		if req.ScrollSlot != protocol.MagicSealScrollNone {
+			if lockedSpace0[req.ScrollSlot] {
+				return nil, nil, fmt.Errorf("safety-locked unseal scroll cannot be consumed")
+			}
 			itemIdx := -1
 			for i := range bag.Items {
 				if bag.Items[i].Slot == req.ScrollSlot {

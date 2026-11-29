@@ -86,6 +86,17 @@ func AccountCubeSoulSlot(template uint32) (uint16, bool) {
 	return slot, ok
 }
 
+// AccountCubeSoulTemplate returns the Cube Fragment or Soul template ID mapped
+// to a fixed Space 0 (0x23) slot (363..374).
+func AccountCubeSoulTemplate(slot uint16) (uint32, bool) {
+	for tpl, s := range accountCubeSoulSlots {
+		if s == slot {
+			return tpl, true
+		}
+	}
+	return 0, false
+}
+
 // IsCubeFragment reports whether template is one of the 6 Cube Fragments.
 func IsCubeFragment(template uint32) bool {
 	switch template {

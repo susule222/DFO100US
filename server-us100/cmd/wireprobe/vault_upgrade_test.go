@@ -140,7 +140,7 @@ func TestVaultUpgradeShopPurchaseSafe1Safe2AndAccountVault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BootstrapAll failed after upgrades: %v", err)
 	}
-	if len(v1Payload) != 5 || v1Payload[0] != protocol.PersonalVaultSpace || binary.LittleEndian.Uint16(v1Payload[1:3]) != 40 {
+	if len(v1Payload) != 6 || v1Payload[0] != protocol.PersonalVaultSpace || binary.LittleEndian.Uint16(v1Payload[1:3]) != 40 || v1Payload[5] != 0 {
 		t.Fatalf("unexpected Safe I restore: %x", v1Payload)
 	}
 	if len(v2Payload) != 5 || v2Payload[0] != protocol.PersonalVault2Space || binary.LittleEndian.Uint16(v2Payload[1:3]) != 24 {

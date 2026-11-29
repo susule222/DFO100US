@@ -2136,7 +2136,7 @@ func main() {
 						continue
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					plan, meta, err := worldState.handleAdventureCommand(ctx, frame.ID, plaintext, time.Now())
+					plan, meta, err := worldState.handleAdventureCommandWithRaw(ctx, frame.ID, frame.Raw, plaintext, time.Now())
 					cancel()
 					if err != nil {
 						event(map[string]any{"kind": "adventure_command_error", "cmd": frame.ID, "character_id": selectedCharacterID, "error": err.Error()})

@@ -14,6 +14,9 @@ Root causes verified from live US100 Script.pvf + DFO_unpacked.exe:
      `[open visible event] 602`) was also absent from map/common/(r)gate_seria.map and
      had blank localization keys (`name_100001400`, `field_role_name_100001400`,
      `role_name1_100001400`, `role_name2_100001400`) in string/npc.uv.str.
+  3. Event 500 (Anvil of Souls / 灵魂石的洗礼) is active on the server, but its
+     Seria's Room NPC 100000592 (Npc/100000592_event_Npc_Illusion.npc, shop 500000086,
+     `[open visible event] 500`) was absent from map/common/(r)gate_seria.map.
 
 This tool patches all three PVF entries cleanly via `pvfmerge` (preserving exact 5-byte
 binary script cells and UTF-16LE NUL terminators), verifies every token and string on
@@ -47,6 +50,7 @@ TARGET_ENTRIES = (MAP_ENTRY, HIMAN_NPC_ENTRY, NPC_STR_ENTRY)
 HIMAN_NPC_ID = 100000827
 HIMAN_TARGET_EVENT_ID = 614
 LIA_LAB_NPC_ID = 500000169
+SOUL_ANVIL_NPC_ID = 100000592
 
 # Non-overlapping, walkable positions inside map/common/(r)gate_seria.map:
 #   Seria (2) at (555,146), Storage (22) at (367,200), PostBox (32) at (866,190),
@@ -54,6 +58,7 @@ LIA_LAB_NPC_ID = 500000169
 SERIA_EVENT_NPCS: tuple[tuple[int, str, int, int, int], ...] = (
     (HIMAN_NPC_ID, '[left]', 715, 225, 0),
     (LIA_LAB_NPC_ID, '[right]', 250, 265, 0),
+    (SOUL_ANVIL_NPC_ID, '[left]', 805, 290, 0),
 )
 
 NPC_STRING_PATCHES: dict[str, str] = {
@@ -372,7 +377,7 @@ def apply_staged_if_pending() -> str | None:
         raise RuntimeError('应用暂存的赛丽亚房间活动 NPC Script.pvf 补丁后校验和不匹配')
     STAGE_MANIFEST.unlink(missing_ok=True)
     staged_pvf.unlink(missing_ok=True)
-    return '已自动应用赛丽亚房间活动 NPC 补丁至 Script.pvf（希曼·斯特拉 + 莉亚魔盒实验室）'
+    return '已自动应用赛丽亚房间活动 NPC 补丁至 Script.pvf（希曼·斯特拉 + 莉亚魔盒实验室 + 灵魂石的洗礼）'
 
 
 def main() -> int:

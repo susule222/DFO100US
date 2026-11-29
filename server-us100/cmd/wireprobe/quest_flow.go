@@ -66,6 +66,7 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	// shows quest 3149 crediting 4300 gold with no items and no NOTI13, so the
 	// on-screen number stayed put until the next relog.
 	if len(result.Receipt.Items) > 0 || result.Receipt.Gold > 0 || result.Receipt.Consumed {
+		prevBag, _ := inventory.ReadBag(w.role.State)
 		bag, e := inventory.ReadBag(result.Role.State)
 		if e != nil {
 			return nil, e
@@ -81,11 +82,12 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 			return nil, e
 		}
 		plan = append(plan, outboundPacket{"quest_inventory_committed", 0, 13, body})
-		var sync2A, syncAvatars, syncCreatures, syncInsignias, syncTalismans bool
+		var touched2A []uint32
+		var syncAvatars, syncCreatures, syncInsignias, syncTalismans bool
 		for _, it := range result.Receipt.Items {
 			tpl := it.Template
 			if isAccountEventSpace2AItem(tpl) {
-				sync2A = true
+				touched2A = append(touched2A, tpl)
 			}
 			if inventory.IsAvatarTemplate(tpl) {
 				syncAvatars = true
@@ -100,8 +102,9 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 				syncTalismans = true
 			}
 		}
-		if sync2A {
-			if djUpd, djErr := danjiSpaceUpdatePayload(bag); djErr == nil {
+		changed2A := space2ADeltaTemplates(prevBag, bag)
+		if len(touched2A) > 0 || len(changed2A) > 0 {
+			if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, append(changed2A, touched2A...)...); djErr == nil {
 				plan = append(plan, outboundPacket{"quest_space2a_updated", 0, 14, djUpd})
 			}
 		}
@@ -130,11 +133,11 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 		}
 	}
 	plan = append(plan, outboundPacket{"quest_experience", 0, 37, experience}, outboundPacket{"quest_triggers_updated", 0, 291, triggers}, outboundPacket{"completed_quests_updated", 0, 342, completed})
-	if result.Receipt.Awakening > 0 && w.characters != nil {
+	if (result.Receipt.Awakening > 0 || result.Receipt.TP > 0) && w.characters != nil {
 		if skillsBody, serr := w.characters.EntrySkills(result.Role); serr == nil {
 			plan = append(plan, outboundPacket{"quest_awakening_skills_updated", 0, 19, skillsBody})
 		}
-		if w.activeDungeon == nil && !w.selectingDungeon && result.Role.WireID != 0 && result.Role.WireID != 0xffff && result.Role.Name != "" {
+		if result.Receipt.Awakening > 0 && w.activeDungeon == nil && !w.selectingDungeon && result.Role.WireID != 0 && result.Role.WireID != 0xffff && result.Role.Name != "" {
 			if appearanceBody, aerr := w.characters.EntryBasicProbe(result.Role, w.channelCtx); aerr == nil {
 				plan = append(plan, outboundPacket{"quest_awakening_appearance_updated", 0, 2, appearanceBody})
 			}

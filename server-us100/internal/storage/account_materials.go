@@ -28,6 +28,37 @@ func (s *Store) AccountMaterials(account int64) (map[uint32]uint32, error) {
 	return out, nil
 }
 
+func applyMaterialDeltasTx(tx *db100.Tx, account int64, currentMat map[uint32]uint32, deltas map[uint32]int64) (map[uint32]uint32, error) {
+	changed := false
+	for tpl, delta := range deltas {
+		if tpl == 0 || delta == 0 {
+			continue
+		}
+		if currentMat == nil {
+			currentMat = map[uint32]uint32{}
+		}
+		next := int64(currentMat[tpl]) + delta
+		if next < 0 {
+			return nil, fmt.Errorf("insufficient account material %d", tpl)
+		}
+		if next > math.MaxUint32 {
+			return nil, fmt.Errorf("account material %d overflow", tpl)
+		}
+		if next == 0 {
+			delete(currentMat, tpl)
+		} else {
+			currentMat[tpl] = uint32(next)
+		}
+		changed = true
+	}
+	if changed {
+		if e := tx.Put(accountMaterialsTable, idKey(account), currentMat); e != nil {
+			return nil, e
+		}
+	}
+	return currentMat, nil
+}
+
 // CommitCharacterEventWithMaterials commits a character state mutation and
 // account-shared material warehouse deltas atomically in one db100 transaction.
 func (s *Store) CommitCharacterEventWithMaterials(
@@ -35,6 +66,33 @@ func (s *Store) CommitCharacterEventWithMaterials(
 	account, id int64,
 	version, key, model string,
 	apply func(Character) (json.RawMessage, json.RawMessage, map[uint32]uint32, error),
+) (Character, map[uint32]uint32, bool, error) {
+	if apply == nil {
+		return Character{}, nil, false, fmt.Errorf("invalid character material event")
+	}
+	return s.CommitCharacterEventWithMaterialDeltas(ctx, account, id, version, key, model, func(role Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+		state, outcome, deltas, e := apply(role)
+		if e != nil {
+			return nil, nil, nil, e
+		}
+		signed := make(map[uint32]int64, len(deltas))
+		for tpl, d := range deltas {
+			if tpl != 0 && d != 0 {
+				signed[tpl] = int64(d)
+			}
+		}
+		return state, outcome, signed, nil
+	})
+}
+
+// CommitCharacterEventWithMaterialDeltas commits a character state mutation and
+// signed (credit or debit) account-shared material deltas atomically in one
+// db100 transaction.
+func (s *Store) CommitCharacterEventWithMaterialDeltas(
+	ctx context.Context,
+	account, id int64,
+	version, key, model string,
+	apply func(Character, map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error),
 ) (Character, map[uint32]uint32, bool, error) {
 	var role Character
 	decoded, e := hex.DecodeString(version)
@@ -78,26 +136,20 @@ func (s *Store) CommitCharacterEventWithMaterials(
 		if e != nil {
 			return e
 		}
-		state, outcome, deltas, e := apply(role)
+		snapshot := make(map[uint32]uint32, len(currentMat))
+		for k, v := range currentMat {
+			snapshot[k] = v
+		}
+		state, outcome, deltas, e := apply(role, snapshot)
 		if e != nil {
 			return e
 		}
 		if !json.Valid(state) || !json.Valid(outcome) {
 			return fmt.Errorf("invalid event JSON")
 		}
-		for tpl, delta := range deltas {
-			if tpl == 0 || delta == 0 {
-				continue
-			}
-			if uint64(currentMat[tpl])+uint64(delta) > math.MaxUint32 {
-				return fmt.Errorf("account material %d overflow", tpl)
-			}
-			currentMat[tpl] += delta
-		}
-		if len(deltas) > 0 {
-			if e = tx.Put(accountMaterialsTable, idKey(account), currentMat); e != nil {
-				return e
-			}
+		currentMat, e = applyMaterialDeltasTx(tx, account, currentMat, deltas)
+		if e != nil {
+			return e
 		}
 		rec := eventRow{CharacterID: id, EventKey: key, ConfigVersion: version, Model: model, Outcome: outcome, CreatedAt: nowStamp()}
 		if e = tx.Put("character_events", eventKey(id, key), rec); e != nil {

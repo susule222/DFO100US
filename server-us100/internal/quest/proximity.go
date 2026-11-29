@@ -61,7 +61,7 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 			continue
 		}
 		en := x.Entries[uint32(q.ID)]
-		if en == nil || !en.Implemented || q.ProgressModel != en.Model {
+		if en == nil || !en.Implemented || en.Unverified != "" || q.ProgressModel != en.Model {
 			continue
 		}
 		satisfied := false
@@ -111,10 +111,14 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 					return advanced, e
 				}
 			}
+			var acctMats map[uint32]uint32
+			if s.Store != nil && role.AccountID != 0 {
+				acctMats, _ = s.Store.AccountMaterials(role.AccountID)
+			}
 			if en.Model == CollectItems {
-				_, satisfied = takeItems(bag, collection(s.Catalog.Quests[uint32(q.ID)]))
+				_, _, satisfied = takeItemsWithAccountMaterials(bag, acctMats, collection(s.Catalog.Quests[uint32(q.ID)]))
 			} else {
-				_, satisfied = takeItems(bag, en.Seek.Items)
+				_, _, satisfied = takeItemsWithAccountMaterials(bag, acctMats, en.Seek.Items)
 				satisfied = satisfied && nearNPC(en.NPC, at, locate)
 			}
 		}

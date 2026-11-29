@@ -404,11 +404,17 @@ def migrate_account_data(src_username, dst_username, backup=True):
     _move_exact('danji_stack_v224', _merge_danji)
     _move_exact('account_basic_keys_v224')
     _move_exact('account_game_options_v224')
+    _move_exact('adventure_club_v224', _fix_acct_field)
+    _move_exact('account_vaults', _fix_acct_field)
+    _move_exact('account_seen_cinematics_v224')
+    _move_exact('skin_storage_acct_v224')
 
     # 3. Prefix-keyed account tables (key == "<account_id>/...")
     for tname in (
         'character_options_v224',
+        'character_options_aura_v1',
         'character_target_equipment_v224',
+        'skin_storage_v224',
         'neo_daily_claims',
         'cashshop_receipts',
         'premium_cart_receipts',
@@ -430,6 +436,15 @@ def migrate_account_data(src_username, dst_username, backup=True):
             moved += 1
         if moved:
             stats['tables_moved'][tname] = moved
+
+    # 3b. "account:<account_id>"-keyed tables (preserving "char:<char_id>" rows)
+    src_acct_k = f'account:{src_id}'
+    dst_acct_k = f'account:{dst_id}'
+    for tname in ('event_ui_state', 'npc_shop_limits_v224'):
+        tbl = tables.get(tname)
+        if isinstance(tbl, dict) and src_acct_k in tbl:
+            tbl[dst_acct_k] = tbl.pop(src_acct_k)
+            stats['tables_moved'][tname] = 1
 
     # 4. admin_grants audit records
     grants = tables.get('admin_grants')

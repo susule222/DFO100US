@@ -82,9 +82,10 @@ func TestAllNonEpicQuestsUnblocked(t *testing.T) {
 		if en.Implemented && en.RewardUsable && en.GrowUsable && en.Unverified == "" {
 			continue
 		}
-		// Only creature-evolution / creature-level restricted quests and quests
-		// referencing removed [main quest] parents stay unverified.
-		if en.Unverified == "[creature kind]" || en.Unverified == "[creature level]" || en.Unverified == "[main quest]" {
+		// Only creature-evolution / creature-level restricted quests, quests
+		// referencing removed [main quest] parents, and expired historical
+		// [event] quests stay unverified.
+		if en.Unverified == "[creature kind]" || en.Unverified == "[creature level]" || en.Unverified == "[main quest]" || en.Unverified == "[event]" {
 			continue
 		}
 		blocked[id] = fmt.Sprintf("grade=%s kind=%s impl=%v reward=%v grow=%v unverified=%q",
@@ -93,10 +94,16 @@ func TestAllNonEpicQuestsUnblocked(t *testing.T) {
 	if len(blocked) > 0 {
 		t.Fatalf("expected all non-epic non-creature quests to be unblocked, still blocked (%d): %v", len(blocked), blocked)
 	}
-	for _, want := range []uint32{355, 2702, 6423, 7017, 9690, 12476, 13031, 13747} {
+	for _, want := range []uint32{355, 2702, 6423, 7017, 13036, 12476, 13031, 13747} {
 		en := idx.Entries[want]
 		if en == nil || !en.Implemented || !en.RewardUsable || !en.GrowUsable || en.Unverified != "" {
 			t.Fatalf("expected non-epic quest %d unblocked, got %+v", want, en)
+		}
+	}
+	for _, expired := range []uint32{9644, 9649, 9700, 8568, 9590, 9690} {
+		en := idx.Entries[expired]
+		if en == nil || en.Unverified != "[event]" {
+			t.Fatalf("expected historical event quest %d gated with [event], got %+v", expired, en)
 		}
 	}
 }
@@ -164,14 +171,19 @@ func TestNonEpicQuestLifecycleEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify Available() includes representative non-epic grades.
+	// Verify Available() includes representative non-epic grades and excludes expired event quests.
 	avail, err := svc.Available(ctx, role)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []uint32{2702, 649, 2674, 355, 3102, 13742, 8568, 6171, 9590} {
+	for _, want := range []uint32{2702, 649, 2674, 355, 3102, 13742, 6171} {
 		if !slices.Contains(avail, want) {
 			t.Fatalf("expected non-epic quest %d in Available(), got len=%d", want, len(avail))
+		}
+	}
+	for _, blocked := range []uint32{9644, 9649, 9700, 8568, 9590} {
+		if slices.Contains(avail, blocked) {
+			t.Fatalf("expected expired event quest %d excluded from Available()", blocked)
 		}
 	}
 
@@ -243,34 +255,10 @@ func TestNonEpicQuestLifecycleEndToEnd(t *testing.T) {
 	}
 	role = fin3102.Role
 
-	// 5. [daily] [condition under clear] sub=6 with wildcard dungeon=-1 + [limit dungeon index]=[4130]: Q8568.
-	//    AND [side] [clear elvenmere dungeon]: Q13742.
-	if _, err := svc.Accept(ctx, role, 8568); err != nil {
-		t.Fatalf("Accept 8568: %v", err)
-	}
+	// 5. [side] [clear elvenmere dungeon]: Q13742.
 	if _, err := svc.Accept(ctx, role, 13742); err != nil {
 		t.Fatalf("Accept 13742: %v", err)
 	}
-	// Clearing an unrelated dungeon (e.g. 999) must NOT advance 8568.
-	wrongRun := &dungeon.Session{
-		RunID:      "000000000000000000000000000000b1",
-		Loaded:     true,
-		Definition: catalog.DungeonDefinition{ID: 999},
-		Room:       catalog.DungeonRoom{Map: 99901, Boss: true},
-		Monsters:   []protocol.DungeonMonster{{Entity: 4096, Rank: 3}},
-		Dead:       map[uint16]bool{4096: true},
-	}
-	_ = wrongRun.BossCheck(protocol.BossCheckRequest{Actor: role.WireID, Target: 4096}, role.WireID)
-	active, err := svc.MapClear(ctx, role, wrongRun, qc.Source.Checksum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, q := range active {
-		if q.ID == 8568 && q.Progress == 0 {
-			t.Fatalf("Q8568 must not advance on unrelated dungeon 999")
-		}
-	}
-	// Clearing dungeon 4130 advances Q8568 (to 0) and Q13742 (to 0).
 	clear4130 := &dungeon.Session{
 		RunID:      "000000000000000000000000000000b2",
 		Loaded:     true,
@@ -280,29 +268,18 @@ func TestNonEpicQuestLifecycleEndToEnd(t *testing.T) {
 		Dead:       map[uint16]bool{4096: true},
 	}
 	_ = clear4130.BossCheck(protocol.BossCheckRequest{Actor: role.WireID, Target: 4096}, role.WireID)
-	active, err = svc.MapClear(ctx, role, clear4130, qc.Source.Checksum)
+	active, err := svc.MapClear(ctx, role, clear4130, qc.Source.Checksum)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ready8568, ready13742 bool
+	var ready13742 bool
 	for _, q := range active {
-		if q.ID == 8568 && q.Progress == 0 {
-			ready8568 = true
-		}
 		if q.ID == 13742 && q.Progress == 0 {
 			ready13742 = true
 		}
 	}
-	if !ready8568 || !ready13742 {
-		t.Fatalf("expected 8568 (%v) and 13742 (%v) ready after dungeon clear", ready8568, ready13742)
-	}
-	fin8568, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: 8568, Option: 1, RewardSelection: 65535})
-	if err != nil || !fin8568.Applied {
-		t.Fatalf("Finish 8568 failed: err=%v applied=%v", err, fin8568.Applied)
-	}
-	role = fin8568.Role
-	if len(fin8568.Receipt.Items) == 0 || fin8568.Receipt.Items[0].Template != 50030406 || fin8568.Receipt.Items[0].Amount != 2 {
-		t.Fatalf("expected Q8568 reward 50030406 x2, got %+v", fin8568.Receipt.Items)
+	if !ready13742 {
+		t.Fatalf("expected 13742 ready after dungeon clear")
 	}
 	fin13742, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: 13742, Option: 1, RewardSelection: 65535})
 	if err != nil || !fin13742.Applied {
@@ -334,29 +311,7 @@ func TestNonEpicQuestLifecycleEndToEnd(t *testing.T) {
 	}
 	role = fin6171.Role
 
-	// 7. [normaly repeat]: Q9590 can be completed, stays available, and can be re-accepted & finished again.
-	for round := 1; round <= 2; round++ {
-		if _, err := svc.Accept(ctx, role, 9590); err != nil {
-			t.Fatalf("round %d Accept 9590: %v", round, err)
-		}
-		if _, err := svc.RefreshLedger(ctx, role); err != nil {
-			t.Fatal(err)
-		}
-		fin, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: 9590, Option: 1, RewardSelection: 0})
-		if err != nil || !fin.Applied {
-			t.Fatalf("round %d Finish 9590 failed: err=%v applied=%v", round, err, fin.Applied)
-		}
-		role = fin.Role
-		availAfter, err := svc.Available(ctx, role)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Contains(availAfter, 9590) {
-			t.Fatalf("round %d expected repeatable quest 9590 to stay in Available()", round)
-		}
-	}
-
-	// 8. [achievement] awakening quest (Q159 for Priest Grow=4, Q3427..Q158 pre-completed)
+	// 7. [achievement] awakening quest (Q159 for Priest Grow=4, Q3427..Q158 pre-completed)
 	//    and [auto daily mission] -4/-2 5-cell hunt quest (Q13036, Lv.50-53).
 	var priestProf byte
 	for k, v := range prof.Professions {
@@ -475,13 +430,13 @@ func TestDailyQuestResetsNextDay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Q8568 completed on an earlier UTC day must reappear in Available() and be re-acceptable.
+	// Q13036 completed on an earlier UTC day must reappear in Available() and be re-acceptable.
 	if err := store.Database().Mutate(func(tx *db100.Tx) error {
-		return tx.Put("character_quests", fmt.Sprintf("%d/%d", role.ID, 8568), map[string]any{
+		return tx.Put("character_quests", fmt.Sprintf("%d/%d", role.ID, 13036), map[string]any{
 			"character_id":   role.ID,
-			"quest_id":       8568,
+			"quest_id":       13036,
 			"config_version": qc.Source.Checksum,
-			"progress_model": ClearDungeon,
+			"progress_model": HuntMonster,
 			"status":         "completed",
 			"completed_at":   "2020-01-01T00:00:00Z",
 		})
@@ -492,29 +447,125 @@ func TestDailyQuestResetsNextDay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(avail, 8568) {
-		t.Fatalf("expected yesterday's daily quest 8568 to be offered again today")
+	if !slices.Contains(avail, 13036) {
+		t.Fatalf("expected yesterday's daily quest 13036 to be offered again today")
 	}
-	if qs, err := svc.Accept(ctx, role, 8568); err != nil || qs.Status != "accepted" || qs.Progress != 1 {
-		t.Fatalf("re-Accept 8568 after daily reset failed: qs=%+v err=%v", qs, err)
+	if qs, err := svc.Accept(ctx, role, 13036); err != nil || qs.Status != "accepted" || qs.Progress == 0 {
+		t.Fatalf("re-Accept 13036 after daily reset failed: qs=%+v err=%v", qs, err)
 	}
 
 	// Complete today -> should NOT appear in Available() or re-accept on the same UTC day.
-	if _, err := store.CompleteQuestObjective(ctx, role.AccountID, role.ID, 8568, qc.Source.Checksum, ClearDungeon); err != nil {
+	if _, err := store.CompleteQuestObjective(ctx, role.AccountID, role.ID, 13036, qc.Source.Checksum, HuntMonster); err != nil {
 		t.Fatal(err)
 	}
-	fin, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: 8568, Option: 1, RewardSelection: 65535})
+	fin, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: 13036, Option: 1, RewardSelection: 65535})
 	if err != nil || !fin.Applied {
-		t.Fatalf("Finish 8568 failed: err=%v applied=%v", err, fin.Applied)
+		t.Fatalf("Finish 13036 failed: err=%v applied=%v", err, fin.Applied)
 	}
 	availToday, err := svc.Available(ctx, fin.Role)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if slices.Contains(availToday, 8568) {
-		t.Fatalf("expected daily quest 8568 finished today not to be re-offered on same UTC day")
+	if slices.Contains(availToday, 13036) {
+		t.Fatalf("expected daily quest 13036 finished today not to be re-offered on same UTC day")
 	}
-	if _, err := svc.Accept(ctx, fin.Role, 8568); err == nil {
-		t.Fatalf("expected same-day re-accept of daily quest 8568 to be refused")
+	if _, err := svc.Accept(ctx, fin.Role, 13036); err == nil {
+		t.Fatalf("expected same-day re-accept of daily quest 13036 to be refused")
+	}
+}
+
+func TestExpiredEventQuestsFilteredFromAvailableAcceptAndActive(t *testing.T) {
+	ctx := context.Background()
+	store, svc, prof, progSvc, qc := setupNonEpicQuestHarness(t)
+	accID, err := store.DevelopmentAccount(ctx, "expired_event_filter_tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0 := prof.Professions[0]
+	rawState, _ := json.Marshal(character.State{
+		Level:         50,
+		Experience:    progSvc.Catalog.Thresholds[48],
+		SourceSHA256:  p0.RawSHA256,
+		Attributes:    p0.InitialAttributes,
+		InitialSkills: p0.InitialSkills,
+	})
+	rawState, _ = inventory.SaveBag(rawState, inventory.Bag{Version: "ordinary-bag-v1"})
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "LegacySaveRole",
+		Profession:    0,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-complete 13741 and accept valid quest 13742.
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		if e := tx.Put("character_quests", fmt.Sprintf("%d/%d", role.ID, 13741), map[string]any{
+			"character_id":   role.ID,
+			"quest_id":       13741,
+			"config_version": qc.Source.Checksum,
+			"status":         "completed",
+			"completed_at":   "2026-11-28T00:00:00Z",
+		}); e != nil {
+			return e
+		}
+		for _, legacyID := range []uint32{9644, 9649, 9700} {
+			initial, model, e := InitialProgress(qc.Quests[legacyID])
+			if e != nil {
+				return e
+			}
+			if e := tx.Put("character_quests", fmt.Sprintf("%d/%d", role.ID, legacyID), map[string]any{
+				"character_id":   role.ID,
+				"quest_id":       legacyID,
+				"config_version": qc.Source.Checksum,
+				"progress_model": model,
+				"progress":       initial,
+				"status":         "accepted",
+			}); e != nil {
+				return e
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Accept(ctx, role, 13742); err != nil {
+		t.Fatalf("Accept 13742: %v", err)
+	}
+
+	avail, err := svc.Available(ctx, role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, blocked := range []uint32{9644, 9649, 9700, 8568, 9590, 9690} {
+		if slices.Contains(avail, blocked) {
+			t.Fatalf("expected expired event quest %d excluded from Available()", blocked)
+		}
+	}
+
+	for _, blocked := range []uint16{9644, 9649, 9700} {
+		if _, err := svc.Accept(ctx, role, blocked); err == nil {
+			t.Fatalf("expected Accept(%d) to reject expired [event] quest", blocked)
+		}
+	}
+
+	active, err := svc.Active(ctx, role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found13742 bool
+	for _, q := range active {
+		if q.ID == 13742 {
+			found13742 = true
+		}
+		if q.ID == 9644 || q.ID == 9649 || q.ID == 9700 {
+			t.Fatalf("expected legacy expired event quest %d filtered from Active(), got %+v", q.ID, active)
+		}
+	}
+	if !found13742 {
+		t.Fatalf("expected valid accepted quest 13742 in Active(), got %+v", active)
 	}
 }

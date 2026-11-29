@@ -771,18 +771,18 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 	if upd, err := protocol.US224InventoryUpdate(syncRows); err == nil {
 		out = append(out, outboundPacket{Name: "npc_shop_inventory_sync", Kind: 0, ID: 14, Payload: upd})
 	}
-	syncSpace2A := isAccountEventSpace2AItem(req.ItemTemplate)
-	if !syncSpace2A {
-		for _, mu := range matUpdates {
-			if isAccountEventSpace2AItem(mu.Template) {
-				syncSpace2A = true
-				break
-			}
+	var touched2A []uint32
+	if isAccountEventSpace2AItem(req.ItemTemplate) {
+		touched2A = append(touched2A, req.ItemTemplate)
+	}
+	for _, mu := range matUpdates {
+		if isAccountEventSpace2AItem(mu.Template) {
+			touched2A = append(touched2A, mu.Template)
 		}
 	}
-	if syncSpace2A {
+	if len(touched2A) > 0 {
 		if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
-			if djUpd, djErr := danjiSpaceUpdatePayload(afterBag); djErr == nil {
+			if djUpd, djErr := danjiSpaceUpdatePayloadFor(afterBag, touched2A...); djErr == nil {
 				out = append(out, outboundPacket{Name: "npc_shop_space2a_sync", Kind: 0, ID: 14, Payload: djUpd})
 			}
 		}
@@ -1053,7 +1053,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 		buybackAdded   []persistedBuybackItem
 		emptiedBySpace = make(map[byte][]uint16)
 		touchedSpaces  = make(map[byte]bool)
-		syncSpace2A    bool
+		soldSpace2A    []uint32
 		afterRows0     [][protocol.CurrentItemRecordSize]byte
 		afterRows7     [][protocol.CurrentItemRecordSize]byte
 		afterRows25    [][protocol.CurrentItemRecordSize]byte
@@ -1083,7 +1083,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 		for k := range touchedSpaces {
 			delete(touchedSpaces, k)
 		}
-		syncSpace2A = false
+		soldSpace2A = soldSpace2A[:0]
 		totalGoldGain = 0
 
 		checkEquipSell := func(eq inventory.BagEquipment, wantAmt uint32) (uint32, error) {
@@ -1139,7 +1139,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 						}
 						totalGoldGain += uint64(gain)
 						if isAccountEventSpace2AItem(it.Template) {
-							syncSpace2A = true
+							soldSpace2A = append(soldSpace2A, it.Template)
 						}
 						buybackAdded = append(buybackAdded, persistedBuybackItem{
 							Price:    gain,
@@ -1522,9 +1522,9 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 			out = append(out, outboundPacket{Name: "npc_shop_sell_inventory_sync", Kind: 0, ID: 14, Payload: upd})
 		}
 	}
-	if syncSpace2A {
+	if len(soldSpace2A) > 0 {
 		if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
-			if djUpd, djErr := danjiSpaceUpdatePayload(afterBag); djErr == nil {
+			if djUpd, djErr := danjiSpaceUpdatePayloadFor(afterBag, soldSpace2A...); djErr == nil {
 				out = append(out, outboundPacket{Name: "npc_shop_sell_space2a_sync", Kind: 0, ID: 14, Payload: djUpd})
 			}
 		}
@@ -1856,7 +1856,7 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 		}
 		if isAccountEventSpace2AItem(entry.Template) {
 			if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
-				if djUpd, djErr := danjiSpaceUpdatePayload(afterBag); djErr == nil {
+				if djUpd, djErr := danjiSpaceUpdatePayloadFor(afterBag, entry.Template); djErr == nil {
 					out = append(out, outboundPacket{Name: "npc_shop_buyback_space2a_sync", Kind: 0, ID: 14, Payload: djUpd})
 				}
 			}

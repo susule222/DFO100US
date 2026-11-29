@@ -20,13 +20,18 @@ func IsVaultSpace(space byte) bool {
 }
 
 // US224PersonalVaultRestore encodes NOTI 13 space 2 (Personal Safe I / 安全I),
-// verified at DFO_unpacked.exe 0x1434fc079..0x1434fc0dc:
-//   u8 space=0x02, u16 slotCapacity, u16 itemCount, itemCount * 0xb1 bytes.
+// verified at DFO_unpacked.exe 0x1434fc079..0x1434fc0dc and trailing Space 2
+// call 0x1434fcfa9..0x1434fcfb8 -> 0x143803410 @ 0x1438034c9:
+//   u8 space=0x02, u16 slotCapacity, u16 itemCount, itemCount * 0xb1 bytes, u8 0.
 func US224PersonalVaultRestore(slots uint16, rows [][CurrentItemRecordSize]byte) ([]byte, error) {
 	if slots == 0 {
 		return nil, fmt.Errorf("vault capacity must select a valid client grade")
 	}
-	return us224OrdinaryList(add16([]byte{PersonalVaultSpace}, slots), rows)
+	p, err := us224OrdinaryList(add16([]byte{PersonalVaultSpace}, slots), rows)
+	if err != nil {
+		return nil, err
+	}
+	return append(p, 0), nil
 }
 
 // EmptyPersonalVault encodes an empty NOTI 13 space 2 payload.

@@ -59,6 +59,7 @@ const (
 	CmdAradAdventureSubjugStart  uint16 = 1836 // 0x72c (0x140f9ebb0): start subjugation/expedition slot
 	CmdAradAdventureSync         uint16 = 1876 // 0x754 (0x140f9fab1): request Arad Adventure state refresh
 	NotiAradAdventureTutorial    uint16 = 1873 // 0x751 (0x140b7d8d0): adventure tutorial state (u32 + u8)
+	NotiAradAdventureRegions     uint16 = 1881 // 0x759 (0x140fa0690): Arad Adventure regions, daily limit count, and 3 recommended traits per region
 	NotiAradAdventureMercList    uint16 = 1882 // 0x75a (0x140fa0bd0): mercenary roster (u32 mode + u32 count + count*0x45B)
 	NotiAradAdventureSummonInfo  uint16 = 1883 // 0x75b (0x140fa0b10): grow capsules, weekly gold count, first-free flag (11B)
 	NotiAradAdventureNotice      uint16 = 1894 // 0x766 (0x140b7e150): adventure notice flag (u8)
@@ -95,9 +96,10 @@ const (
 	AradAdventureBoardSize      = 0x1f50
 	AradAdventureSlotStride     = 0xc8
 	AradAdventureSlotsPerTab    = 10
-	AradAdventureMercsSize      = 0x800
-	AradAdventureMercRecordSize = 0x45
-	SquadSaveBlobSize           = 0x213
+	AradAdventureMercsSize        = 0x800
+	AradAdventureMercRecordSize   = 0x45
+	AradAdventureRegionRecordSize = 15
+	SquadSaveBlobSize             = 0x213
 
 	// Mercenary Summon modes (CMD 1801 u32 arg @ 0x141222df1..0x141222e48)
 	AradMercSummonRuby1  uint32 = 0
@@ -906,4 +908,32 @@ func EncodeAradAdventureSummonInfo(growCapsules, weeklyGoldCount uint32, tutoria
 		b[10] = 1
 	}
 	return b[:]
+}
+
+// AradAdventureRegionState encodes one 15-byte region entry in NOTI 1881 (0x759, 0x140fa0690).
+type AradAdventureRegionState struct {
+	RegionID         uint32
+	NormalClearStage uint32
+	HardClearStage   uint32
+	Traits           [3]byte
+}
+
+// EncodeAradAdventureRegions encodes NOTI 1881 (0x759, 0x140fa0690):
+// u32 limitRegionID ([mgr+0x8a0]), u32 limitDailyCleared ([mgr+0x8a4]),
+// u32 reserved1 ([mgr+0x8a8]), u32 reserved2 ([mgr+0x8ac]), u32 count,
+// followed by count * (u32 regionID, u32 normalClear, u32 hardClear, u8 trait0, u8 trait1, u8 trait2).
+func EncodeAradAdventureRegions(limitRegionID, limitDailyCleared, reserved1, reserved2 uint32, regions []AradAdventureRegionState) []byte {
+	p := make([]byte, 0, 20+len(regions)*AradAdventureRegionRecordSize)
+	p = add32(p, limitRegionID)
+	p = add32(p, limitDailyCleared)
+	p = add32(p, reserved1)
+	p = add32(p, reserved2)
+	p = add32(p, uint32(len(regions)))
+	for _, r := range regions {
+		p = add32(p, r.RegionID)
+		p = add32(p, r.NormalClearStage)
+		p = add32(p, r.HardClearStage)
+		p = append(p, r.Traits[0], r.Traits[1], r.Traits[2])
+	}
+	return p
 }

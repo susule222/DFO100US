@@ -223,6 +223,17 @@ class AccountAuthAndDbGateTests(unittest.TestCase):
                 'us224_account_materials': {'41': {'3034': 5}},
                 'danji_stack_v224': {'41': {'stack': 123}},
                 'character_options_v224': {'41/48': {'opt': 1}},
+                'character_options_aura_v1': {'41/48': {'aura': 1}},
+                'skin_storage_v224': {'41/48': {'skins': [101]}},
+                'skin_storage_acct_v224': {'41': {'acct_skins': [202]}},
+                'adventure_club_v224': {'41': {'account_id': 41, 'club_level': 12}},
+                'account_vaults': {'41': {'account_id': 41, 'level': 3}},
+                'account_seen_cinematics_v224': {'41': {'seen': [1, 2]}},
+                'event_ui_state': {'account:41': {'ev392_day': 2}},
+                'npc_shop_limits_v224': {
+                    'account:41': {'1001': 1},
+                    'char:47': {'2002': 3},
+                },
                 'neo_daily_claims': {'41/2026-11-27': {'character_id': 48}},
                 'cashshop_receipts': {'41/buy64/48/abc': {'Account': 41, 'Character': 48}},
                 'admin_grants': {'g1': {'account_id': 41, 'request': {'account_id': 41}}},
@@ -244,6 +255,18 @@ class AccountAuthAndDbGateTests(unittest.TestCase):
         self.assertIn('42', doc['tables']['danji_stack_v224'])
         self.assertEqual(doc['tables']['danji_stack_v224']['42']['stack'], 123)
         self.assertIn('42/48', doc['tables']['character_options_v224'])
+        self.assertIn('42/48', doc['tables']['character_options_aura_v1'])
+        self.assertIn('42/48', doc['tables']['skin_storage_v224'])
+        self.assertIn('42', doc['tables']['skin_storage_acct_v224'])
+        self.assertEqual(doc['tables']['adventure_club_v224']['42']['account_id'], 42)
+        self.assertEqual(doc['tables']['adventure_club_v224']['42']['club_level'], 12)
+        self.assertEqual(doc['tables']['account_vaults']['42']['account_id'], 42)
+        self.assertIn('42', doc['tables']['account_seen_cinematics_v224'])
+        self.assertEqual(doc['tables']['event_ui_state']['account:42']['ev392_day'], 2)
+        self.assertNotIn('account:41', doc['tables']['event_ui_state'])
+        self.assertEqual(doc['tables']['npc_shop_limits_v224']['account:42']['1001'], 1)
+        self.assertNotIn('account:41', doc['tables']['npc_shop_limits_v224'])
+        self.assertEqual(doc['tables']['npc_shop_limits_v224']['char:47']['2002'], 3)
         self.assertIn('42/2026-11-27', doc['tables']['neo_daily_claims'])
         self.assertEqual(doc['tables']['cashshop_receipts']['42/buy64/48/abc']['Account'], 42)
         self.assertEqual(doc['tables']['admin_grants']['g1']['account_id'], 42)

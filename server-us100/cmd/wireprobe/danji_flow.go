@@ -258,12 +258,35 @@ func danjiSpaceRestorePayload(state json.RawMessage) ([]byte, error) {
 	return protocol.US224DanjiInventory(rows)
 }
 
+// space2ADeltaTemplates returns every Space 0x2a account-item template whose total count changed
+// between prev and next.
+func space2ADeltaTemplates(prev, next inventory.Bag) []uint32 {
+	var changed []uint32
+	if danjiPotTotal(prev) != danjiPotTotal(next) {
+		changed = append(changed, danjiPotTemplate)
+	}
+	if capsuleCoinTotal(prev) != capsuleCoinTotal(next) {
+		changed = append(changed, ev4189CoinItem)
+	}
+	for _, tpl := range aradAdventureSpace2AItems {
+		if bagTemplateTotal(prev, tpl) != bagTemplateTotal(next, tpl) {
+			changed = append(changed, tpl)
+		}
+	}
+	return changed
+}
+
 // danjiSpaceUpdatePayload builds NOTI 14 for inventory space 0x2a (42) after
-// DANJI pot, capsule coin, or Arad Adventure ruby/ticket mutation, clearing
-// slot counts when they hit 0. Slot 0..1 are always emitted for DANJI/Capsule;
-// slots 2..7 are emitted only for present Adventure rubies/tickets or when they
-// need an update, keeping DANJI/Event-4189 2-row updates compact.
+// DANJI pot or capsule coin mutation, preserving present Adventure rubies/tickets
+// in slots 2..7 while keeping DANJI/Event-4189 2-row updates compact.
 func danjiSpaceUpdatePayload(b inventory.Bag) ([]byte, error) {
+	return danjiSpaceUpdatePayloadFor(b)
+}
+
+// danjiSpaceUpdatePayloadFor builds NOTI 14 for inventory space 0x2a (42), clearing
+// slot 0..1 whenever 0 and clearing any touched Adventure ruby/ticket slots (2..7)
+// whose count dropped to 0.
+func danjiSpaceUpdatePayloadFor(b inventory.Bag, touched ...uint32) ([]byte, error) {
 	row0 := protocol.EmptySlotItem(0)
 	if n := danjiPotTotal(b); n > 0 {
 		row0 = protocol.OrdinaryItem(0, danjiPotTemplate, n)
@@ -272,10 +295,22 @@ func danjiSpaceUpdatePayload(b inventory.Bag) ([]byte, error) {
 	if n := capsuleCoinTotal(b); n > 0 {
 		row1 = protocol.OrdinaryItem(1, ev4189CoinItem, n)
 	}
+	var touchedSet map[uint32]bool
+	if len(touched) > 0 {
+		touchedSet = make(map[uint32]bool, len(touched))
+		for _, tpl := range touched {
+			if tpl != 0 {
+				touchedSet[tpl] = true
+			}
+		}
+	}
 	rows := [][protocol.CurrentItemRecordSize]byte{row0, row1}
 	for i, tpl := range aradAdventureSpace2AItems {
+		slot := uint16(2 + i)
 		if n := bagTemplateTotal(b, tpl); n > 0 {
-			rows = append(rows, protocol.OrdinaryItem(uint16(2+i), tpl, n))
+			rows = append(rows, protocol.OrdinaryItem(slot, tpl, n))
+		} else if touchedSet[tpl] {
+			rows = append(rows, protocol.EmptySlotItem(slot))
 		}
 	}
 	return protocol.US224DanjiInventory(rows)

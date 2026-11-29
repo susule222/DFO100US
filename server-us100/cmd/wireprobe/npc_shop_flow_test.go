@@ -207,7 +207,7 @@ func TestNPCShopSellRulesBatchAndBuyback(t *testing.T) {
 			{Slot: 11, Template: 400090164, Durability: 30},                                         // dur 30/60 -> 800 gold
 			{Slot: 12, Template: 101011213, Durability: 45},                                         // [price]=190800 + [add price]=-190800 = 0 gold (sellable for 0)
 			{Slot: 13, Template: 400090164, Durability: 60, ItemLock: 1},                            // safety-locked -> refuse 0xeb
-			{Slot: 14, Template: 400090164, Durability: 60, RentalUntil: now.Add(time.Hour).Unix()}, // rental -> refuse 0xeb
+			{Slot: 14, Template: 400090164, Durability: 60, RentalUntil: 9999999999}, // rental -> refuse 0xeb
 			{Slot: 15, Template: 101010938, Durability: 45},                                         // [trade delete] -> refuse 0xeb
 			{Slot: 16, Template: 100331498, Durability: 0},                                          // [title name] -> refuse 0xeb
 		},
@@ -373,5 +373,82 @@ func TestNPCShopSellRulesBatchAndBuyback(t *testing.T) {
 	}), now)
 	if capErr == nil || capCode != 0x16 {
 		t.Fatalf("expected gold cap refusal (0x16), got code=0x%x err=%v", capCode, capErr)
+	}
+}
+
+func TestNPCShopSoulAnvilIllusionNPC(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "soul_anvil_shop.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "soul-anvil-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	bag := inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Gold:    50000,
+	}
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), bag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "SoulAnvilBuyer",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rules, err := inventory.LoadBagRules(filepath.Join("..", "..", "configs", "us100", "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Catalog: lootCat, BagRules: rules},
+	}
+
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+	// 1. Query limits on Event 500 Anvil of Souls NPC (100000592).
+	limPkts, npcID, err := w.handleNPCShopLimits(makeNPCLimitsCMD(100000592), now)
+	if err != nil || npcID != 100000592 || len(limPkts) != 1 || limPkts[0].ID != protocol.CmdNPCShopLimits {
+		t.Fatalf("handleNPCShopLimits(100000592) failed: pkts=%+v npc=%d err=%v", limPkts, npcID, err)
+	}
+
+	// 2. Buy Soul Stone (50060799, qty 1) from shop 500000086 for 10,000 Gold.
+	buyPkts, code, err := w.handleNPCShopBuy(ctx, nil, []byte("raw-buy-50060799"), makeNPCBuyCMD(50060799, 1, 500000086, 100000592, 0), now)
+	if err != nil || code != 0 || len(buyPkts) < 2 {
+		t.Fatalf("buy 50060799 failed: pkts=%+v code=%d err=%v", buyPkts, code, err)
+	}
+	afterBag, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterBag.Gold != 40000 {
+		t.Fatalf("gold after buying 50060799=%d, want 40000", afterBag.Gold)
+	}
+	if got := countMaterialInBag(afterBag, 50060799); got != 1 {
+		t.Fatalf("Soul Stone 50060799 count=%d, want 1", got)
 	}
 }

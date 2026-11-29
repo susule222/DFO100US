@@ -64,7 +64,7 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 		}
 		if (r.SourceList == 0 || r.DestinationList == 0) && (isAccountEventSpace2AItem(r.SourceItem) || isAccountEventSpace2AItem(r.DestinationItem)) {
 			if bagAfter, berr := inventory.ReadBag(saved.State); berr == nil {
-				if djUpd, djErr := danjiSpaceUpdatePayload(bagAfter); djErr == nil {
+				if djUpd, djErr := danjiSpaceUpdatePayloadFor(bagAfter, r.SourceItem, r.DestinationItem); djErr == nil {
 					plan = append(plan, outboundPacket{"vault_space2a_updated", 0, 14, djUpd})
 				}
 			}

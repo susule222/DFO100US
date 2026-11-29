@@ -108,7 +108,7 @@ func TestBagAdventurerFameCharacter48LoadoutAndFullSystems(t *testing.T) {
 	bag := Bag{
 		Version: "ordinary-bag-v1",
 		Worn: []BagEquipment{
-			{Slot: 12, Template: 101010938, RentalUntil: 1798173456},
+			{Slot: 12, Template: 101010938, RentalUntil: 9999999999},
 			{Slot: 13, Template: 500330547},
 			{Slot: 26, Template: 500990710, CreatureID: 1},
 			{Slot: 14, Template: 100080927},

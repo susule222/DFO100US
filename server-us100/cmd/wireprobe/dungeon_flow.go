@@ -557,6 +557,26 @@ func (w *worldSession) selectDungeon(p []byte) (*dungeon.Session, []outboundPack
 			return nil, nil, storage.ErrFatigueExhausted
 		}
 	}
+	var seed uint32
+	if e = binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
+		return nil, nil, e
+	}
+	if ev := w.eventPolicy(); ev.HellParty.Enabled {
+		s.AssignRandomHell(seed, ev.HellParty.TriggerChance, ev.HellParty.MinDungeonLevel)
+	}
+	w.dungeonStatusSynced = false
+	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: s.Monsters})
+	if e != nil {
+		return nil, nil, e
+	}
+	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
+	if w.soloPartyBootstrap {
+		party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
+		if e != nil {
+			return nil, nil, e
+		}
+		plan = append(plan, outboundPacket{"solo_party_initialized", 0, 9, party})
+	}
 	var dailyLimitPackets []outboundPacket
 	if limit := dungeonDailyLimit(r.ID); limit > 0 {
 		remain := byte(0)
@@ -579,26 +599,6 @@ func (w *worldSession) selectDungeon(p []byte) (*dungeon.Session, []outboundPack
 			ID:      protocol.NotiDungeonDailyEnterCount,
 			Payload: protocol.DungeonDailyEnterCount(r.ID, remain, remain),
 		}}
-	}
-	var seed uint32
-	if e = binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
-		return nil, nil, e
-	}
-	if ev := w.eventPolicy(); ev.HellParty.Enabled {
-		s.AssignRandomHell(seed, ev.HellParty.TriggerChance, ev.HellParty.MinDungeonLevel)
-	}
-	w.dungeonStatusSynced = false
-	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: s.Monsters})
-	if e != nil {
-		return nil, nil, e
-	}
-	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
-	if w.soloPartyBootstrap {
-		party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
-		if e != nil {
-			return nil, nil, e
-		}
-		plan = append(plan, outboundPacket{"solo_party_initialized", 0, 9, party})
 	}
 	plan = append(plan, dailyLimitPackets...)
 	plan = append(plan, []outboundPacket{

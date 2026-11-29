@@ -735,6 +735,21 @@ func buildAradAdventureSummonInfoPayload(st persistedAdventureClub) []byte {
 	)
 }
 
+func buildAradAdventureRegionsPayload(_ persistedAdventureClub) []byte {
+	regions := make([]protocol.AradAdventureRegionState, 0, 8)
+	for r := uint32(1); r <= 8; r++ {
+		regions = append(regions, protocol.AradAdventureRegionState{
+			RegionID: r,
+			Traits: [3]byte{
+				byte(1 + (r-1)%14),
+				byte(15 + (r-1)%5),
+				byte(20 + (r-1)%4),
+			},
+		})
+	}
+	return protocol.EncodeAradAdventureRegions(1, 0, 0, 0, regions)
+}
+
 func rollAradMercGrade(nextRand func(uint32) uint32) uint32 {
 	var total uint32
 	for _, w := range aradMercGradeRates {
@@ -1096,6 +1111,12 @@ func adventurePacketsOnEntry(store *storage.Store, account int64, actorID uint16
 			Payload: protocol.EncodeAradAdventureMercs(buildAradAdventureMercEntries(st, collection)),
 		},
 		{
+			Name:    "arad_adventure_regions_restored",
+			Kind:    0,
+			ID:      protocol.NotiAradAdventureRegions,
+			Payload: buildAradAdventureRegionsPayload(st),
+		},
+		{
 			Name:    "arad_adventure_merc_list_restored",
 			Kind:    0,
 			ID:      protocol.NotiAradAdventureMercList,
@@ -1130,74 +1151,107 @@ func adventureCommandEventKey(prefix string, rawFrame []byte, fallback string) s
 	return fmt.Sprintf("%s:%s", prefix, fallback)
 }
 
+func aradAdventureRewardClaimOnce(ctx context.Context, store *storage.Store, role storage.Character, cmdID uint16, rawFrame []byte) bool {
+	if len(rawFrame) == 0 || store == nil || role.ID == 0 {
+		return true
+	}
+	eventKey := adventureCommandEventKey(fmt.Sprintf("arad_adventure_claim_%d", cmdID), rawFrame, "")
+	_, applied, err := store.CommitCharacterEvent(ctx, role.AccountID, role.ID, role.ConfigVersion, eventKey, "arad_adventure_claim", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		return current.State, json.RawMessage(`{}`), nil
+	})
+	if err != nil {
+		return false
+	}
+	return applied
+}
+
 func (w *worldSession) deliverAdventureShopItem(ctx context.Context, template, amount uint32, rawFrame []byte, now time.Time) ([]outboundPacket, bool, error) {
 	if w == nil || w.characters == nil || w.loot == nil || w.role.ID == 0 {
 		return nil, false, fmt.Errorf("missing character or loot service")
 	}
 	eventKey := adventureCommandEventKey("adventure_shop_buy", rawFrame, fmt.Sprintf("%d:%d:%d", template, amount, now.UnixNano()))
-	saved, applied, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "adventure_shop_buy", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
-		bag, err := inventory.ReadBag(current.State)
-		if err != nil {
-			return nil, nil, err
-		}
-		switch {
-		case inventory.IsAvatarTemplate(template):
-			ids := make([]uint32, amount)
-			for i := range ids {
-				ids[i] = template
+	var (
+		saved      storage.Character
+		finalMats  map[uint32]uint32
+		applied    bool
+		err        error
+	)
+	if inventory.IsAccountCubeOrSoul(template) {
+		saved, finalMats, applied, err = w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "adventure_shop_buy", func(current storage.Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+			if amount == 0 {
+				return nil, nil, nil, fmt.Errorf("invalid adventure shop quantity")
 			}
-			bag, _, err = bag.AddAvatars(ids)
-		case inventory.IsCreatureTemplate(template):
-			ids := make([]uint32, amount)
-			for i := range ids {
-				ids[i] = template
+			receipt, rerr := json.Marshal(map[string]any{"template": template, "amount": amount})
+			if rerr != nil {
+				return nil, nil, nil, rerr
 			}
-			bag, _, err = bag.AddCreatures(ids)
-		case inventory.IsCreatureArtifactTemplate(template):
-			ids := make([]uint32, amount)
-			for i := range ids {
-				ids[i] = template
+			return current.State, receipt, map[uint32]int64{template: int64(amount)}, nil
+		})
+	} else {
+		saved, applied, err = w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "adventure_shop_buy", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+			bag, err := inventory.ReadBag(current.State)
+			if err != nil {
+				return nil, nil, err
 			}
-			bag, _, err = bag.AddCreatureArtifacts(ids)
-		case inventory.IsCreatureStackableTemplate(template):
-			bag, _, err = bag.AddCreatureItems(template, amount)
-		case inventory.IsInsigniaTemplate(template):
-			ids := make([]uint32, amount)
-			for i := range ids {
-				ids[i] = template
+			switch {
+			case inventory.IsAvatarTemplate(template):
+				ids := make([]uint32, amount)
+				for i := range ids {
+					ids[i] = template
+				}
+				bag, _, err = bag.AddAvatars(ids)
+			case inventory.IsCreatureTemplate(template):
+				ids := make([]uint32, amount)
+				for i := range ids {
+					ids[i] = template
+				}
+				bag, _, err = bag.AddCreatures(ids)
+			case inventory.IsCreatureArtifactTemplate(template):
+				ids := make([]uint32, amount)
+				for i := range ids {
+					ids[i] = template
+				}
+				bag, _, err = bag.AddCreatureArtifacts(ids)
+			case inventory.IsCreatureStackableTemplate(template):
+				bag, _, err = bag.AddCreatureItems(template, amount)
+			case inventory.IsInsigniaTemplate(template):
+				ids := make([]uint32, amount)
+				for i := range ids {
+					ids[i] = template
+				}
+				bag, _, err = bag.AddInsignias(ids)
+			case inventory.IsFlagGemTemplate(template):
+				bag, _, err = bag.AddGems(template, amount)
+			case inventory.IsTalismanTemplate(template):
+				ids := make([]uint32, amount)
+				for i := range ids {
+					ids[i] = template
+				}
+				bag, _, err = bag.AddTalismans(ids)
+			case inventory.IsRuneTemplate(template):
+				bag, _, err = bag.AddRunes(template, amount)
+			case inventory.IsKnownOrdinaryEquipment(template):
+				bag, _, err = bag.AddRawEquipment(w.loot.BagRules.EquipmentSlots, template, inventory.OrdinaryEquipmentDurability(template), amount)
+			default:
+				local := catalog.LootCatalog{
+					Source: w.loot.Catalog.Source,
+					Items: map[uint32]catalog.LootItem{
+						template: localCatalogEntry(w.loot.Catalog, template, amount),
+					},
+				}
+				bag, _, err = bag.Add(local, w.loot.BagRules, template, amount)
 			}
-			bag, _, err = bag.AddInsignias(ids)
-		case inventory.IsFlagGemTemplate(template):
-			bag, _, err = bag.AddGems(template, amount)
-		case inventory.IsTalismanTemplate(template):
-			ids := make([]uint32, amount)
-			for i := range ids {
-				ids[i] = template
+			if err != nil {
+				return nil, nil, err
 			}
-			bag, _, err = bag.AddTalismans(ids)
-		case inventory.IsRuneTemplate(template):
-			bag, _, err = bag.AddRunes(template, amount)
-		case inventory.IsKnownOrdinaryEquipment(template):
-			bag, _, err = bag.AddRawEquipment(w.loot.BagRules.EquipmentSlots, template, inventory.OrdinaryEquipmentDurability(template), amount)
-		default:
-			local := catalog.LootCatalog{
-				Source: w.loot.Catalog.Source,
-				Items: map[uint32]catalog.LootItem{
-					template: localCatalogEntry(w.loot.Catalog, template, amount),
-				},
+			nextState, err := inventory.SaveBag(current.State, bag)
+			if err != nil {
+				return nil, nil, err
 			}
-			bag, _, err = bag.Add(local, w.loot.BagRules, template, amount)
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		nextState, err := inventory.SaveBag(current.State, bag)
-		if err != nil {
-			return nil, nil, err
-		}
-		receipt, err := json.Marshal(map[string]any{"template": template, "amount": amount})
-		return nextState, receipt, err
-	})
+			receipt, err := json.Marshal(map[string]any{"template": template, "amount": amount})
+			return nextState, receipt, err
+		})
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -1206,7 +1260,11 @@ func (w *worldSession) deliverAdventureShopItem(ctx context.Context, template, a
 
 	var out []outboundPacket
 	if bag, err := inventory.ReadBag(saved.State); err == nil {
-		if upd, err := protocol.US224InventoryUpdate(bag.Rows()); err == nil {
+		rows := bag.Rows()
+		if len(finalMats) > 0 {
+			rows = inventory.MergeAccountCubeSoulRows(rows, finalMats)
+		}
+		if upd, err := protocol.US224InventoryUpdate(rows); err == nil {
 			out = append(out, outboundPacket{"adventure_shop_inventory", 0, 14, upd})
 		}
 		if isAccountEventSpace2AItem(template) {
@@ -1261,12 +1319,12 @@ func adventureRefusal(code uint16) []byte {
 	return []byte{0, byte(code), byte(code >> 8)}
 }
 
-func (w *worldSession) deductAradSummonCost(ctx context.Context, rawFrame []byte, now time.Time, goldCost uint32, itemGroups [][]uint32, itemNeed uint32) ([]outboundPacket, uint16, error) {
+func (w *worldSession) deductAradSummonCost(ctx context.Context, rawFrame []byte, now time.Time, goldCost uint32, itemGroups [][]uint32, itemNeed uint32) ([]outboundPacket, bool, uint16, error) {
 	if w == nil || w.characters == nil || w.role.ID == 0 {
-		return nil, protocol.AradMercSummonErrGeneric, fmt.Errorf("missing character")
+		return nil, false, protocol.AradMercSummonErrGeneric, fmt.Errorf("missing character")
 	}
 	if goldCost == 0 && itemNeed == 0 {
-		return nil, 0, nil
+		return nil, true, 0, nil
 	}
 	eventKey := adventureCommandEventKey("arad_merc_summon_cost", rawFrame, fmt.Sprintf("%d:%d:%d", goldCost, itemNeed, now.UnixNano()))
 	var (
@@ -1274,7 +1332,7 @@ func (w *worldSession) deductAradSummonCost(ctx context.Context, rawFrame []byte
 		usedSpace2A  bool
 		insufficient bool
 	)
-	saved, _, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "arad_merc_summon_cost", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+	saved, applied, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "arad_merc_summon_cost", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		bag, err := inventory.ReadBag(current.State)
 		if err != nil {
 			return nil, nil, err
@@ -1310,9 +1368,9 @@ func (w *worldSession) deductAradSummonCost(ctx context.Context, rawFrame []byte
 	})
 	if err != nil {
 		if insufficient {
-			return nil, protocol.AradMercSummonErrInsufficient, err
+			return nil, false, protocol.AradMercSummonErrInsufficient, err
 		}
-		return nil, protocol.AradMercSummonErrGeneric, err
+		return nil, false, protocol.AradMercSummonErrGeneric, err
 	}
 	saved.WireID = w.role.WireID
 	w.role = saved
@@ -1344,7 +1402,7 @@ func (w *worldSession) deductAradSummonCost(ctx context.Context, rawFrame []byte
 			}
 		}
 	}
-	return out, 0, nil
+	return out, applied, 0, nil
 }
 
 func (w *worldSession) handleAdventureCommand(ctx context.Context, cmdID uint16, plaintext []byte, now time.Time) ([]outboundPacket, map[string]any, error) {
@@ -1970,8 +2028,11 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		}, map[string]any{"runs": st.AradTotalRuns}, nil
 
 	case protocol.CmdAradAdventureBattleClaim:
-		oldCoins, newCoins := grantAdventureCoins(&st, aradAdventureBattleCoins)
-		_ = saveAdventureClub(store, w.account, st)
+		var oldCoins, newCoins uint32
+		if aradAdventureRewardClaimOnce(ctx, store, w.role, cmdID, rawFrame) {
+			oldCoins, newCoins = grantAdventureCoins(&st, aradAdventureBattleCoins)
+			_ = saveAdventureClub(store, w.account, st)
+		}
 		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
 		plan := make([]outboundPacket, 0, 5)
 		if newCoins > oldCoins {
@@ -2058,7 +2119,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			goldCost = aradMercGoldSummonCost
 		}
 
-		costPackets, errCode, cerr := w.deductAradSummonCost(
+		costPackets, applied, errCode, cerr := w.deductAradSummonCost(
 			ctx, rawFrame, now, goldCost,
 			[][]uint32{aradMercSummonTicketIDs, aradMercSummonRubyIDs},
 			itemNeed,
@@ -2067,6 +2128,17 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			return []outboundPacket{
 				{Name: "arad_merc_summon_refused", Kind: 1, ID: cmdID, Payload: adventureRefusal(errCode)},
 			}, map[string]any{"reason": cerr.Error(), "mode": summonType, "code": errCode}, nil
+		}
+		if !applied {
+			plan := make([]outboundPacket, 0, len(costPackets)+3)
+			plan = append(plan, costPackets...)
+			plan = append(plan,
+				outboundPacket{Name: "arad_adventure_regions_updated", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
+				outboundPacket{Name: "arad_adventure_merc_list_updated", Kind: 0, ID: protocol.NotiAradAdventureMercList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st))},
+				outboundPacket{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
+				outboundPacket{Name: "arad_merc_summon_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeAradAdventureMercSummonAck(nil)},
+			)
+			return plan, map[string]any{"mode": summonType, "replayed": true}, nil
 		}
 
 		if usedFree {
@@ -2147,6 +2219,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		plan := make([]outboundPacket, 0, len(costPackets)+3)
 		plan = append(plan, costPackets...)
 		plan = append(plan,
+			outboundPacket{Name: "arad_adventure_regions_updated", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
 			outboundPacket{Name: "arad_adventure_merc_list_updated", Kind: 0, ID: protocol.NotiAradAdventureMercList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st))},
 			outboundPacket{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
 			outboundPacket{Name: "arad_merc_summon_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeAradAdventureMercSummonAck(results)},
@@ -2168,8 +2241,11 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		}, map[string]any{"bytes": len(plaintext)}, nil
 
 	case protocol.CmdAradAdventureRewardClaim:
-		oldCoins, newCoins := grantAdventureCoins(&st, adventureChallengeCoinBonus)
-		_ = saveAdventureClub(store, w.account, st)
+		var oldCoins, newCoins uint32
+		if aradAdventureRewardClaimOnce(ctx, store, w.role, cmdID, rawFrame) {
+			oldCoins, newCoins = grantAdventureCoins(&st, adventureChallengeCoinBonus)
+			_ = saveAdventureClub(store, w.account, st)
+		}
 		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
 		plan := make([]outboundPacket, 0, 4)
 		if newCoins > oldCoins {
@@ -2181,6 +2257,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			})
 		}
 		plan = append(plan,
+			outboundPacket{Name: "arad_adventure_regions_updated", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
 			outboundPacket{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(uint32(now.Unix()), st.AradTabs)},
 			outboundPacket{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
 			outboundPacket{Name: "arad_reward_claim_ack", Kind: 1, ID: protocol.CmdAradAdventureRewardClaim, Payload: protocol.AradAdventureRewardClaimAck(adventureChallengeCoinBonus)},
@@ -2197,6 +2274,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 
 	case protocol.CmdAradAdventureSync:
 		return []outboundPacket{
+			{Name: "arad_adventure_regions_sync", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
 			{Name: "arad_adventure_board_sync", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(uint32(now.Unix()), st.AradTabs)},
 			{Name: "arad_adventure_mercs_sync", Kind: 0, ID: protocol.NotiAradAdventureMercs, Payload: protocol.EncodeAradAdventureMercs(buildAradAdventureMercEntries(st, collection))},
 			{Name: "arad_adventure_merc_list_sync", Kind: 0, ID: protocol.NotiAradAdventureMercList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st))},
@@ -2209,9 +2287,12 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		}, map[string]any{"bytes": len(plaintext)}, nil
 
 	case protocol.CmdAdventureExpeditionRun:
-		st.AradTotalRuns++
-		oldCoins, newCoins := grantAdventureCoins(&st, aradAdventureExpedCoins)
-		_ = saveAdventureClub(store, w.account, st)
+		var oldCoins, newCoins uint32
+		if aradAdventureRewardClaimOnce(ctx, store, w.role, cmdID, rawFrame) {
+			st.AradTotalRuns++
+			oldCoins, newCoins = grantAdventureCoins(&st, aradAdventureExpedCoins)
+			_ = saveAdventureClub(store, w.account, st)
+		}
 		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
 		plan := make([]outboundPacket, 0, 3)
 		if newCoins > oldCoins {

@@ -68,7 +68,11 @@ func (s *Service) SettleSeekAndMeetNPC(ctx context.Context, role storage.Charact
 	if err != nil {
 		return err
 	}
-	if _, enough := takeItems(bag, seek.Items); !enough {
+	var acctMats map[uint32]uint32
+	if s.Store != nil && role.AccountID != 0 {
+		acctMats, _ = s.Store.AccountMaterials(role.AccountID)
+	}
+	if _, _, enough := takeItemsWithAccountMaterials(bag, acctMats, seek.Items); !enough {
 		return fmt.Errorf("required quest items missing")
 	}
 	settled, e := s.Store.SettleQuestObjective(ctx, role.AccountID, role.ID, id, s.Catalog.Source.Checksum, SeekAndMeetNPC)

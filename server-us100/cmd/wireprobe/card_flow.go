@@ -4,6 +4,9 @@ import (
 	"context"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
+	"dfolan/internal/loot"
+	"dfolan/internal/storage"
 	"encoding/binary"
 	"fmt"
 	"time"
@@ -50,6 +53,46 @@ func (w *worldSession) cardStage(id uint16, p []byte) ([]outboundPacket, error) 
 	}
 	return []outboundPacket{{"card_layout_ack", 1, 70, protocol.CardLayout()}}, nil
 }
+func (w *worldSession) cardGrantPackets(ctx context.Context, role storage.Character, items []loot.CardItem, ack outboundPacket) ([]outboundPacket, error) {
+	var acctMats map[uint32]uint32
+	if w.loot != nil && w.loot.Store != nil && role.AccountID != 0 {
+		if mats, err := w.loot.Store.AccountMaterials(role.AccountID); err == nil {
+			acctMats = mats
+		}
+	}
+	bagPayload, e := w.loot.BootstrapWithAccountMaterials(role, acctMats)
+	if e != nil {
+		return nil, e
+	}
+	out := []outboundPacket{{"card_inventory_committed", 0, 13, bagPayload}}
+	if bag, err := inventory.ReadBag(role.State); err == nil {
+		hasTalisman := false
+		for _, it := range items {
+			if inventory.IsTalismanTemplate(it.Template) || inventory.IsRuneTemplate(it.Template) {
+				hasTalisman = true
+				break
+			}
+		}
+		if hasTalisman {
+			if talInv, terr := protocol.US224TalismanRestore(bag.TalismanRows()); terr == nil {
+				out = append(out, outboundPacket{"card_talismans_committed", 0, 13, talInv})
+			}
+		}
+		now := time.Now().Unix()
+		locks := bag.LockedItemEntries(now)
+		if w.vaults != nil {
+			locks = append(locks, w.vaults.LockedItemEntries(ctx, role, now)...)
+		}
+		if len(locks) > 0 {
+			if lockBody, lockErr := protocol.ItemLockListNoti(locks); lockErr == nil {
+				out = append(out, outboundPacket{"card_item_locks_restored", 0, protocol.NotiItemLockList, lockBody})
+			}
+		}
+	}
+	out = append(out, ack)
+	return out, nil
+}
+
 func (w *worldSession) grantFreeCard(index byte) ([]outboundPacket, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -59,12 +102,12 @@ func (w *worldSession) grantFreeCard(index byte) ([]outboundPacket, error) {
 	}
 	w.role = role
 	w.cardReceipt = &receipt
-	bag, e := w.loot.Bootstrap(role)
-	if e != nil {
-		return nil, e
-	}
-	return []outboundPacket{{"card_inventory_committed", 0, 13, bag}, {"card_selection_ack", 1, 71, w.cardSnapshot()}}, nil
+	granted := make([]loot.CardItem, 0, len(w.cardPlan.Items)+len(w.cardPlan.NeoItems))
+	granted = append(granted, w.cardPlan.Items...)
+	granted = append(granted, w.cardPlan.NeoItems...)
+	return w.cardGrantPackets(ctx, role, granted, outboundPacket{"card_selection_ack", 1, 71, w.cardSnapshot()})
 }
+
 func (w *worldSession) grantPaidCard(index byte) ([]outboundPacket, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -74,11 +117,7 @@ func (w *worldSession) grantPaidCard(index byte) ([]outboundPacket, error) {
 	}
 	w.role = role
 	w.paidCardReceipt = &receipt
-	bag, e := w.loot.Bootstrap(role)
-	if e != nil {
-		return nil, e
-	}
-	return []outboundPacket{{"card_inventory_committed", 0, 13, bag}, {"card_selection_ack", 1, 71, w.cardSnapshot()}}, nil
+	return w.cardGrantPackets(ctx, role, w.cardPlan.PaidItems, outboundPacket{"card_selection_ack", 1, 71, w.cardSnapshot()})
 }
 func (w *worldSession) cardPick(p []byte) ([]outboundPacket, error) {
 	if e := w.cardsReady(); e != nil {

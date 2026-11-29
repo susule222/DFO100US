@@ -5,6 +5,7 @@ import (
 	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/storage"
 	"sort"
+	"strings"
 )
 
 // CharacterFilter represents one (job, growType, awakeningStep) 3-tuple from
@@ -47,6 +48,8 @@ type Entry struct {
 
 // These source sections require state/effects that the quest transaction
 // does not own yet. Never treat an unrelated NPC conversation as proof.
+// Historical seasonal [event] quests are also gated here because their
+// limited-time event NPCs, drops, and dungeons are absent in US100.
 func unverifiedSection(d catalog.QuestDefinition) string {
 	for _, name := range []string{"[creature kind]", "[creature level]"} {
 		for _, t := range d.Script.Cells {
@@ -54,6 +57,15 @@ func unverifiedSection(d catalog.QuestDefinition) string {
 				return name
 			}
 		}
+	}
+	for _, t := range cells(d.Script.Cells, "[event]") {
+		if t.Type == 0 && t.Value != 0 {
+			return "[event]"
+		}
+	}
+	normPath := strings.ToLower(strings.ReplaceAll(d.Script.Path, "\\", "/"))
+	if strings.Contains(normPath, "/event/") {
+		return "[event]"
 	}
 	return ""
 }

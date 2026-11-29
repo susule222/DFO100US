@@ -330,9 +330,13 @@ func (s *Service) Active(ctx context.Context, role storage.Character) ([]protoco
 	if e != nil {
 		return nil, e
 	}
+	idx := s.Index()
 	out := []protocol.ActiveQuest{}
 	for _, q := range states {
 		if q.Status != "accepted" {
+			continue
+		}
+		if en := idx.Entries[uint32(q.ID)]; en != nil && en.Unverified == "[event]" {
 			continue
 		}
 		d, ok := s.Catalog.Quests[uint32(q.ID)]

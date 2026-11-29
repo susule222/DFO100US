@@ -105,12 +105,25 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 	if role.ConfigVersion != w.loot.Catalog.Source.Checksum {
 		return fmt.Errorf("inventory source mismatch")
 	}
+	var acctMats map[uint32]uint32
+	if w.loot.Store != nil {
+		ctxM, cancelM := context.WithTimeout(context.Background(), 5*time.Second)
+		migratedRole, mats, merr := inventory.MigrateBagCubes(ctxM, w.loot.Store, role)
+		cancelM()
+		if merr == nil {
+			role = migratedRole
+			acctMats = mats
+		}
+	}
 	prevBag, _ := inventory.ReadBag(w.role.State)
 	bag, err := inventory.ReadBag(role.State)
 	if err != nil {
 		return err
 	}
 	rows := bag.Rows()
+	if len(acctMats) > 0 {
+		rows = inventory.MergeAccountCubeSoulRows(rows, acctMats)
+	}
 	presentSpace0 := make(map[uint16]bool, len(rows))
 	for _, r := range rows {
 		presentSpace0[binary.LittleEndian.Uint16(r[:])] = true
@@ -137,8 +150,8 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 	if err = send(0, 14, payload); err != nil {
 		return err
 	}
-	if danjiPotTotal(bag) != danjiPotTotal(prevBag) || capsuleCoinTotal(bag) != capsuleCoinTotal(prevBag) {
-		if djUpd, djErr := danjiSpaceUpdatePayload(bag); djErr == nil {
+	if changed2A := space2ADeltaTemplates(prevBag, bag); len(changed2A) > 0 {
+		if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, changed2A...); djErr == nil {
 			if err = send(0, 14, djUpd); err != nil {
 				return err
 			}
@@ -296,6 +309,22 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 				return err
 			}
 			event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
+		}
+	} else if nextState.Level != prevState.Level || nextState.Advancement != prevState.Advancement || nextState.Awakening != prevState.Awakening {
+		for _, pkt := range w.levelUpStatusPackets() {
+			if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+				return err
+			}
+			event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
+		}
+	}
+	if nextState.Level != prevState.Level && w.characters != nil && role.WireID != 0 && role.WireID != 0xffff {
+		fame := w.characters.Equipment.AdventurerFame(role.State)
+		if fameBody, ferr := protocol.AdventurerFameUpdate(role.WireID, fame); ferr == nil {
+			if err = send(0, protocol.AdventurerFameNotiID, fameBody); err != nil {
+				return err
+			}
+			event(map[string]any{"kind": "gm_fame_update_sent", "character_id": id, "fame": fame})
 		}
 	}
 	if w.characters != nil && (nextState.Level != prevState.Level || nextState.Advancement != prevState.Advancement || nextState.Awakening != prevState.Awakening || nextState.SkillPoints != prevState.SkillPoints || nextState.TechniquePoints != prevState.TechniquePoints) {

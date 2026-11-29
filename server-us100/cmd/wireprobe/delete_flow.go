@@ -43,8 +43,10 @@ func deleteInventoryItems(
 	deleted := make([]protocol.DeletedItem, 0, len(req.Items))
 	key := fmt.Sprintf("delete18/%d/%x", role.ID, sha256.Sum256(rawFrame))
 	now := time.Now().Unix()
+	var touched2A []uint32
 
 	saved, _, err := store.CommitCharacterEvent(ctx, account, role.ID, role.ConfigVersion, key, "US224-item-delete-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		touched2A = touched2A[:0]
 		b, e := inventory.ReadBag(current.State)
 		if e != nil {
 			return nil, nil, e
@@ -71,6 +73,9 @@ func deleteInventoryItems(
 						}
 						if it.Amount < want.Count {
 							return nil, nil, fmt.Errorf("slot %d has %d, cannot delete %d", want.Slot, it.Amount, want.Count)
+						}
+						if isAccountEventSpace2AItem(it.Template) {
+							touched2A = append(touched2A, it.Template)
 						}
 						if it.Amount == want.Count {
 							b.Items = append(b.Items[:i], b.Items[i+1:]...)
@@ -299,7 +304,9 @@ func deleteInventoryItems(
 		}
 	}
 	if req.Space == 0 {
-		if djUpd, djErr := danjiSpaceUpdatePayload(bag); djErr == nil {
+		prevBag, _ := inventory.ReadBag(role.State)
+		touched := append(touched2A, space2ADeltaTemplates(prevBag, bag)...)
+		if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, touched...); djErr == nil {
 			plan = append(plan, outboundPacket{"delete_space2a_updated", 0, 14, djUpd})
 		}
 	}

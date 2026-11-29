@@ -28,8 +28,8 @@ class TestFixSeriaEventNPCs(unittest.TestCase):
         ]
         raw = b''.join(struct.pack('<Bi', t['type'], t['value']) for t in tokens)
         patched, added = mod.patch_gate_seria_map_bytes(raw, tokens)
-        self.assertEqual(added, [100000827, 500000169])
-        self.assertEqual(len(patched), len(raw) + 2 * 25)
+        self.assertEqual(added, [100000827, 500000169, 100000592])
+        self.assertEqual(len(patched), len(raw) + 3 * 25)
         # Verify [/NPC] remains at the tail
         self.assertEqual(patched[-5:], struct.pack('<Bi', 3, 43304144))
 

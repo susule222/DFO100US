@@ -1059,15 +1059,17 @@ func finalizeBoosterPackets(
 		plan = append(plan, outboundPacket{"booster_open_ack", 1, 160, ack})
 	}
 	plan = append(plan, outboundPacket{"booster_inventory_restored", 0, 13, inv})
-	syncSpace2A := isAccountEventSpace2AItem(box)
+	var touched2A []uint32
+	if isAccountEventSpace2AItem(box) {
+		touched2A = append(touched2A, box)
+	}
 	for _, a := range awards {
 		if isAccountEventSpace2AItem(a.Template) {
-			syncSpace2A = true
-			break
+			touched2A = append(touched2A, a.Template)
 		}
 	}
-	if syncSpace2A {
-		if djUpd, djErr := danjiSpaceUpdatePayload(bag); djErr == nil {
+	if len(touched2A) > 0 {
+		if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, touched2A...); djErr == nil {
 			plan = append(plan, outboundPacket{"booster_space2a_updated", 0, 14, djUpd})
 		}
 	}

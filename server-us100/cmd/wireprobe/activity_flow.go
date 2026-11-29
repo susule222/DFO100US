@@ -437,10 +437,21 @@ func (w *worldSession) grantActivityReward(ctx context.Context, eventKey, model 
 		return nil, nil
 	}
 	if hasBagChange {
+		var acctMats map[uint32]uint32
+		if template > 0 && amount > 0 && inventory.IsAccountCubeOrSoul(template) {
+			if migratedRole, mats, merr := inventory.MigrateBagCubes(ctx, w.characters.Store, saved); merr == nil {
+				saved = migratedRole
+				acctMats = mats
+			}
+		}
 		saved.WireID = w.role.WireID
 		w.role = saved
 		if bag, err := inventory.ReadBag(saved.State); err == nil {
-			if upd, err := protocol.US224InventoryUpdate(bag.Rows()); err == nil {
+			rows := bag.Rows()
+			if len(acctMats) > 0 {
+				rows = inventory.MergeAccountCubeSoulRows(rows, acctMats)
+			}
+			if upd, err := protocol.US224InventoryUpdate(rows); err == nil {
 				out = append(out, outboundPacket{"activity_reward_inventory", 0, 14, upd})
 			}
 			if template > 0 && amount > 0 {

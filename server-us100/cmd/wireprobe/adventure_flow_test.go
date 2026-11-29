@@ -198,20 +198,41 @@ func TestAdventureOverviewShopBuyClubNameCollectionCapsuleAndDungeonClear(t *tes
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
 
-	// 1. Login entry packets push all 8-tab restore NOTIs (1331, 1884, 2175, 1969, 1970, 1882, 1883, 1888, 1889)
+	// 1. Login entry packets push all 8-tab restore NOTIs (1331, 1884, 2175, 1969, 1970, 1881, 1882, 1883, 1888, 1889)
 	// and seed Lv.100 hero's Club Level (>= 10) + ConsecutiveLoginDays = 1.
 	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
-	if len(entryPkts) != 9 ||
+	if len(entryPkts) != 10 ||
 		entryPkts[0].ID != protocol.NotiAdventureOverview ||
 		entryPkts[1].ID != protocol.NotiAdventureSpecialShop ||
 		entryPkts[2].ID != protocol.NotiAdventureAchievements ||
 		entryPkts[3].ID != protocol.NotiAradAdventureBoard ||
 		entryPkts[4].ID != protocol.NotiAradAdventureMercs ||
-		entryPkts[5].ID != protocol.NotiAradAdventureMercList ||
-		entryPkts[6].ID != protocol.NotiAradAdventureSummonInfo ||
-		entryPkts[7].ID != protocol.NotiSquadClear ||
-		entryPkts[8].ID != protocol.NotiSquadSync {
+		entryPkts[5].ID != protocol.NotiAradAdventureRegions ||
+		entryPkts[6].ID != protocol.NotiAradAdventureMercList ||
+		entryPkts[7].ID != protocol.NotiAradAdventureSummonInfo ||
+		entryPkts[8].ID != protocol.NotiSquadClear ||
+		entryPkts[9].ID != protocol.NotiSquadSync {
 		t.Fatalf("unexpected entry packets: %+v", entryPkts)
+	}
+	wantRegionsLen := 20 + 8*protocol.AradAdventureRegionRecordSize
+	if len(entryPkts[5].Payload) != wantRegionsLen {
+		t.Fatalf("NOTI 1881 len=%d want %d", len(entryPkts[5].Payload), wantRegionsLen)
+	}
+	if limitRegion := binary.LittleEndian.Uint32(entryPkts[5].Payload[0:4]); limitRegion != 1 {
+		t.Fatalf("NOTI 1881 limitRegionID=%d want 1", limitRegion)
+	}
+	if regionCount := binary.LittleEndian.Uint32(entryPkts[5].Payload[16:20]); regionCount != 8 {
+		t.Fatalf("NOTI 1881 regionCount=%d want 8", regionCount)
+	}
+	for r := uint32(1); r <= 8; r++ {
+		off := 20 + int(r-1)*protocol.AradAdventureRegionRecordSize
+		if gotID := binary.LittleEndian.Uint32(entryPkts[5].Payload[off : off+4]); gotID != r {
+			t.Fatalf("NOTI 1881 region[%d].ID=%d want %d", r-1, gotID, r)
+		}
+		t0, t1, t2 := entryPkts[5].Payload[off+12], entryPkts[5].Payload[off+13], entryPkts[5].Payload[off+14]
+		if t0 < 1 || t0 > 14 || t1 < 15 || t1 > 19 || t2 < 20 || t2 > 23 {
+			t.Fatalf("NOTI 1881 region[%d] invalid PVF traits (%d,%d,%d)", r, t0, t1, t2)
+		}
 	}
 	if len(entryPkts[3].Payload) != 4+protocol.AradAdventureBoardSize {
 		t.Fatalf("NOTI 1969 len=%d want %d", len(entryPkts[3].Payload), 4+protocol.AradAdventureBoardSize)
@@ -644,6 +665,19 @@ func TestAradAdventureMercSummon(t *testing.T) {
 	if !ok || len(infoPkt.Payload) != 11 || infoPkt.Payload[9] != 1 {
 		t.Fatalf("expected NOTI 1883 with firstFreeUsed=1, got ok=%v payload=%x", ok, infoPkt.Payload)
 	}
+	idxOf := func(plan []outboundPacket, kind byte, id uint16) int {
+		for i, p := range plan {
+			if p.Kind == kind && p.ID == id {
+				return i
+			}
+		}
+		return -1
+	}
+	regIdx := idxOf(plan, 0, protocol.NotiAradAdventureRegions)
+	listIdx := idxOf(plan, 0, protocol.NotiAradAdventureMercList)
+	if regIdx < 0 || listIdx < 0 || regIdx >= listIdx {
+		t.Fatalf("expected NOTI 1881 before NOTI 1882 on CMD 1801, got regIdx=%d listIdx=%d", regIdx, listIdx)
+	}
 	listPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureMercList)
 	if !ok || len(listPkt.Payload) < 8+protocol.AradAdventureMercRecordSize {
 		t.Fatalf("expected NOTI 1882 with summoned mercs, got ok=%v len=%d", ok, len(listPkt.Payload))
@@ -763,5 +797,19 @@ func TestAradAdventureMercSummon(t *testing.T) {
 	afterRubyBag, _ := inventory.ReadBag(ws.role.State)
 	if got := bagTemplateTotal(afterRubyBag, 10316361); got != 5 {
 		t.Fatalf("expected 5 rubies remaining, got %d", got)
+	}
+
+	// 5. CMD 1805 (tab open / reward claim) must emit NOTI 1881 before NOTI 1969 and keep ACK 1805 last.
+	claimPlan, _, err := ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureRewardClaim, []byte("tab-open-1805"), nil, now.Add(7*time.Second))
+	if err != nil {
+		t.Fatalf("CMD 1805 err: %v", err)
+	}
+	claimRegIdx := idxOf(claimPlan, 0, protocol.NotiAradAdventureRegions)
+	claimBoardIdx := idxOf(claimPlan, 0, protocol.NotiAradAdventureBoard)
+	if claimRegIdx < 0 || claimBoardIdx < 0 || claimRegIdx >= claimBoardIdx {
+		t.Fatalf("expected NOTI 1881 before NOTI 1969 on CMD 1805, got regIdx=%d boardIdx=%d", claimRegIdx, claimBoardIdx)
+	}
+	if last := claimPlan[len(claimPlan)-1]; last.Kind != 1 || last.ID != protocol.CmdAradAdventureRewardClaim {
+		t.Fatalf("expected ACK 1805 last, got %+v", last)
 	}
 }
