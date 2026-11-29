@@ -940,19 +940,20 @@ func (w *worldSession) onInteractiveEventClear(now time.Time) []outboundPacket {
 // onInteractiveEventLevelUp advances Event 392 Mission 1 ("升级!", target=1)
 // whenever a character gains a level from combat, dungeon clear, quest reward, or GM.
 func (w *worldSession) onInteractiveEventLevelUp(now time.Time) []outboundPacket {
+	out := w.levelUpStatusPackets()
 	if w == nil || w.account == 0 {
-		return nil
+		return out
 	}
 	if !w.eventPolicy().DailyChallenge.Enabled {
-		return nil
+		return out
 	}
 	st := w.loadEventUIState(now)
 	if st.Ev392SelectedMission != 1 || st.Ev392DailyClaimed || st.Ev392Progress >= ev392DailyTargets[0] {
-		return nil
+		return out
 	}
 	st.Ev392Progress++
 	_ = w.saveEventUIState(st)
-	return []outboundPacket{ev392StatusPacket(st)}
+	return append(out, ev392StatusPacket(st))
 }
 
 // onInteractiveEventQuestFinish advances Event 392 Mission 4 ("完成有限任务!", target=1)

@@ -66,7 +66,7 @@ func TestCompleteEntryPreflight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids := []uint16{4, 2, 2, 19, 13, 173, 23, 24, 36, 124}
+	ids := []uint16{4, 2, 2, 19, 13, 173, 23, 24, 36, 124, 33}
 	if len(prepared) != len(ids) {
 		t.Fatalf("entry frame count=%d", len(prepared))
 	}

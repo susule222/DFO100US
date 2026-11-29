@@ -82,5 +82,8 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 		}
 		plan = append(plan, outboundPacket{"skill_state_restored", 0, 19, restore})
 	}
+	if id == 29 {
+		plan = append(plan, statusRecalcPacket("skill_status_recalculated"))
+	}
 	return plan, nil
 }

@@ -115,6 +115,7 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"completed_quests_restored", 0, 342, p.CompletedQuests},
 		{"available_quests_restored", 0, 21, p.AvailableQuests},
 		{"entry_stat_resend_sent", 0, 2, p.statResend()},
+		{"entry_status_recalculated", 0, protocol.NotiBasePercentStatusRefresh, p.statusRefresh()},
 		{"worn_equipment_visuals_restored", 0, 14, p.WornUpdate},
 	}
 }
@@ -124,6 +125,13 @@ func (p entryPayloads) statResend() []byte {
 		return p.StatResend
 	}
 	return p.Stat
+}
+
+func (p entryPayloads) statusRefresh() []byte {
+	if len(p.Skills) == 0 && len(p.Addition) == 0 {
+		return nil
+	}
+	return protocol.BasePercentStatusRefresh()
 }
 
 // Prepare every frame before the first write. In particular, a missing cipher

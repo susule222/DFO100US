@@ -548,8 +548,17 @@ func TestInteractiveEventStepByStepProgressionAndClaims(t *testing.T) {
 		t.Fatalf("Ev392 day2 re-select mission 1 failed: %+v err=%v", pkts, err)
 	}
 	lvlPkts := w.onInteractiveEventLevelUp(day2)
-	if len(lvlPkts) != 1 || lvlPkts[0].ID != protocol.NotiEv392OneDayPlan || lvlPkts[0].Payload[2] != 1 {
-		t.Fatalf("Ev392 level-up hook should emit NOTI 1789 with progress=1, got %+v", lvlPkts)
+	var gotEv392, gotStatus bool
+	for _, p := range lvlPkts {
+		if p.ID == protocol.NotiEv392OneDayPlan && len(p.Payload) > 2 && p.Payload[2] == 1 {
+			gotEv392 = true
+		}
+		if p.ID == protocol.NotiBasePercentStatusRefresh {
+			gotStatus = true
+		}
+	}
+	if !gotEv392 || (w.role.ID != 0 && w.role.WireID != 0 && w.role.WireID != 0xffff && !gotStatus) {
+		t.Fatalf("Ev392 level-up hook should emit NOTI 1789 with progress=1 (and NOTI 33 when role wired), got %+v", lvlPkts)
 	}
 	// Once completed (1/1), switching away must be refused
 	if swPkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(392, 1, 4), day2); err != nil || swPkts[0].Name != "event_392_already_selected" {

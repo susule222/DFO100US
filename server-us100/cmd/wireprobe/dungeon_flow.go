@@ -490,6 +490,7 @@ func (w *worldSession) selectDungeon(p []byte) (*dungeon.Session, []outboundPack
 	if ev := w.eventPolicy(); ev.HellParty.Enabled {
 		s.AssignRandomHell(seed, ev.HellParty.TriggerChance, ev.HellParty.MinDungeonLevel)
 	}
+	w.dungeonStatusSynced = false
 	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: s.Monsters})
 	if e != nil {
 		return nil, nil, e
@@ -534,6 +535,10 @@ func (w *worldSession) finishDungeonLoading(p []byte) ([]outboundPacket, error) 
 			return nil, err
 		}
 		plan = append(plan, outboundPacket{"dungeon_experience_restored", 0, 37, p})
+	}
+	if !w.dungeonStatusSynced {
+		w.dungeonStatusSynced = true
+		plan = append(plan, statusRecalcPacket("dungeon_entry_status_recalculated"))
 	}
 	if w.fatigue != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -583,6 +588,7 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	if e != nil {
 		return nil, e
 	}
+	w.dungeonStatusSynced = false
 	return []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}, {"dungeon_return_users", 0, 24, area}}, nil
 }
 

@@ -120,3 +120,76 @@ func TestActorWornAndAppearanceCloneLookUS224(t *testing.T) {
 		t.Fatalf("slot 9 mode-0 extra emblem len=%d want=0", got)
 	}
 }
+
+func TestActorWornCombatModifiersAndStatusRefreshUS224(t *testing.T) {
+	if NotiBasePercentStatusRefresh != 33 {
+		t.Fatalf("NotiBasePercentStatusRefresh=%d want=33", NotiBasePercentStatusRefresh)
+	}
+	if got := BasePercentStatusRefresh(); !bytes.Equal(got, []byte{100}) {
+		t.Fatalf("BasePercentStatusRefresh=%x want=64", got)
+	}
+
+	baseItem := ActorWornUS224{
+		Slot:       12,
+		Template:   101010938,
+		Durability: 45,
+		Upgrade:    7,
+	}
+	baseRaw, err := appendActorWornUS224(nil, []ActorWornUS224{baseItem})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	modItem := baseItem
+	modItem.EnchantCard = 490001234
+	modItem.EnchantUpgrade = 2
+	modItem.AmplifyType = 1
+	modItem.AmplifyValue = 345
+	modItem.RuneSockets = [3]byte{11, 22, 33}
+	modItem.SortLocked = true
+	modItem.MagicSeal = &ActorMagicSeal{
+		Options: []ActorMagicSealOption{
+			{ID: 5, Ratio1: 12, Ratio2: 34},
+			{ID: 9, Ratio1: 56, Ratio2: 78},
+		},
+		RerollCount: 3,
+	}
+	modRaw, err := appendActorWornUS224(nil, []ActorWornUS224{modItem})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Extra bytes vs zero-modifier item:
+	// - 2 magic seal options * 3B + RerollCount (1B) + MagicSealExtraNone (1B) = +8B
+	// - non-zero RuneSockets adds 5B payload after the u32(5) length = +5B
+	wantDelta := 8 + 5
+	if len(modRaw) != len(baseRaw)+wantDelta {
+		t.Fatalf("modified worn len=%d want=%d (base=%d + %d)", len(modRaw), len(baseRaw)+wantDelta, len(baseRaw), wantDelta)
+	}
+
+	var wantEnchant [8]byte
+	binary.LittleEndian.PutUint32(wantEnchant[0:4], 490001234)
+	wantEnchant[4] = 2
+	wantEnchant[5] = 1
+	binary.LittleEndian.PutUint16(wantEnchant[6:8], 345)
+	if !bytes.Contains(modRaw, wantEnchant[:]) {
+		t.Fatalf("serialized EnchantCard/Upgrade/Amplify %x missing from %x", wantEnchant, modRaw)
+	}
+
+	wantMagicSeal := []byte{2, 5, 12, 34, 9, 56, 78, 3, MagicSealExtraNone}
+	if !bytes.Contains(modRaw, wantMagicSeal) {
+		t.Fatalf("serialized MagicSeal %x missing from %x", wantMagicSeal, modRaw)
+	}
+
+	wantRunes := []byte{5, 0, 0, 0, 11, 22, 33, 0, 0}
+	if !bytes.Contains(modRaw, wantRunes) {
+		t.Fatalf("serialized RuneSockets %x missing from %x", wantRunes, modRaw)
+	}
+
+	// SortLocked sits in the 5-byte block right after the 5-byte u8*3+u16 footer.
+	sealIdx := bytes.Index(modRaw, wantMagicSeal)
+	sortLockOffset := sealIdx + len(wantMagicSeal) + 5 + 4
+	if modRaw[sortLockOffset] != 1 {
+		t.Fatalf("SortLocked byte=%d want=1", modRaw[sortLockOffset])
+	}
+}

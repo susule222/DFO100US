@@ -160,7 +160,7 @@ func TestEntryAdditionStatsUS100IncludesAllWornAvatarsAndSpecialSlots(t *testing
 		{Slot: 26, Template: 500990710, Avatar: false, CreatureID: 1},
 		{Slot: 27, Template: 501000001, Avatar: false},
 		{Slot: 31, Template: 100350001, Avatar: false},
-		{Slot: 33, Template: 100401044, Avatar: false},
+		{Slot: 33, Template: 100401044, Avatar: false, RuneSockets: inventory.DefaultTalismanRuneSockets},
 	}
 	wantFame := (*inventory.EquipmentCatalog)(nil).AdventurerFame(role.State)
 	want, err := protocol.UserInfoAdditionWithWornUS224(

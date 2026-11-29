@@ -36,11 +36,12 @@ type worldSession struct {
 	loot               *loot.Service
 	drops              *loot.Session
 	deathSent          map[uint16]bool
-	activeDungeon      *dungeon.Session
-	selectingDungeon   bool
-	wornScenePending   bool
-	completionSent     bool
-	resultSent         bool
+	activeDungeon       *dungeon.Session
+	selectingDungeon    bool
+	wornScenePending    bool
+	dungeonStatusSynced bool
+	completionSent      bool
+	resultSent          bool
 	cardPlan           *loot.CardPlan
 	cardScrolled       bool
 	cardLayoutSent     bool
@@ -77,6 +78,7 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 	w.role, w.level, w.state = role, state.Level, saved
 	w.activeDungeon = nil
 	w.wornScenePending = true
+	w.dungeonStatusSynced = false
 	w.soloPartyReady = false
 	w.selectingDungeon = false
 	w.completionSent = false

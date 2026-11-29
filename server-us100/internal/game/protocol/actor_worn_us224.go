@@ -7,14 +7,32 @@ import "fmt"
 // creature 26, artifacts 27..29, charm 30, insignia 31, creature skin 32,
 // talismans 33..35) using a different schema from mode 0 and the 177-byte
 // Space 3 record.
+type ActorMagicSealOption struct {
+	ID     byte
+	Ratio1 byte
+	Ratio2 byte
+}
+
+type ActorMagicSeal struct {
+	Options     []ActorMagicSealOption
+	RerollCount byte
+}
+
 type ActorWornUS224 struct {
-	Slot          uint16
-	Template      uint32
-	CloneTemplate uint32 // avatar slots 0..11: secondary appearance template (0x1434eafcb -> SetCloneAvatar 0x14400a340)
-	Durability    uint16
-	Upgrade       byte
-	Avatar        bool
-	CreatureID    uint32 // slot 26 ([creature], type 0x1a at 0x1434eb0b1 -> 0x14391da90)
+	Slot           uint16
+	Template       uint32
+	CloneTemplate  uint32 // avatar slots 0..11: secondary appearance template (0x1434eafcb -> SetCloneAvatar 0x14400a340)
+	Durability     uint16
+	Upgrade        byte
+	Avatar         bool
+	CreatureID     uint32 // slot 26 ([creature], type 0x1a at 0x1434eb0b1 -> 0x14391da90)
+	EnchantCard    uint32
+	EnchantUpgrade byte
+	AmplifyType    byte
+	AmplifyValue   uint16
+	RuneSockets    [3]byte
+	MagicSeal      *ActorMagicSeal
+	SortLocked     bool
 }
 
 func appendActorWornUS224(p []byte, worn []ActorWornUS224) ([]byte, error) {
@@ -49,8 +67,8 @@ func appendActorWornUS224(p []byte, worn []ActorWornUS224) ([]byte, error) {
 			// calls 0x143a4cd70(emblemVec, lookTemplate, 3) -> reads u32 emblemLen + bytes.
 			p = add32(p, 0)
 		}
-		p = add32(p, 0) // 0x1434eaffa -> [rbp-0x4c]
-		p = add16(append(p, 0, 0), 0)
+		p = add32(p, w.EnchantCard) // 0x1434eaffa -> [rbp-0x4c]
+		p = add16(append(p, w.EnchantUpgrade, w.AmplifyType), w.AmplifyValue)
 		if w.Avatar {
 			// 0x1434eb03d / 0x1434eb060 -> 0x143ad3a70 ([item+0x828] <= 0xb:
 			// slots 0..11 including [aurora avatar]=9 and [weapon avatar]=10).
@@ -64,14 +82,35 @@ func appendActorWornUS224(p []byte, worn []ActorWornUS224) ([]byte, error) {
 		}
 		p = append(p, 0) // zero option rows
 		p = add32(p, 0)
-		p = append(p, 0) // nested auxiliary-option count
+		if w.MagicSeal != nil && len(w.MagicSeal.Options) > 0 {
+			count := len(w.MagicSeal.Options)
+			if count > 255 {
+				count = 255
+			}
+			p = append(p, byte(count))
+			for _, opt := range w.MagicSeal.Options[:count] {
+				p = append(p, opt.ID, opt.Ratio1, opt.Ratio2)
+			}
+			p = append(p, w.MagicSeal.RerollCount, MagicSealExtraNone)
+		} else {
+			p = append(p, 0) // nested auxiliary-option count
+		}
 		p = add16(append(p, 0, 0, 0), 0)
-		p = append(p, 0, 0, 0, 0, 0)
+		var sortLock byte
+		if w.SortLocked {
+			sortLock = 1
+		}
+		p = append(p, 0, 0, 0, 0, sortLock)
 		// 2.24 reads ten length-prefixed optional payloads, interspersed
 		// with three byte flags and one scalar. Zero lengths, not raw structs.
 		p = add32(add32(p, 0), 0)
 		p = append(p, 0)
-		for i := 0; i < 4; i++ {
+		if w.RuneSockets != [3]byte{} {
+			p = append(add32(p, 5), w.RuneSockets[0], w.RuneSockets[1], w.RuneSockets[2], 0, 0)
+		} else {
+			p = add32(p, 0)
+		}
+		for i := 0; i < 3; i++ {
 			p = add32(p, 0)
 		}
 		p = add32(p, 0) // scalar

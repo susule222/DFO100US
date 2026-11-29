@@ -144,6 +144,8 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	w.role, w.level = result.Role, experience[0]
 	if w.level > previousLevel {
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+	} else if result.Receipt.Awakening > 0 {
+		plan = append(plan, w.levelUpStatusPackets()...)
 	}
 	plan = append(plan, w.onInteractiveEventQuestFinish(time.Now())...)
 	available, e := w.availableQuestPayload(ctx)

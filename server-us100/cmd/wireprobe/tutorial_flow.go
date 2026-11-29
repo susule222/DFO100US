@@ -89,6 +89,7 @@ func (w *worldSession) selectTutorial(requested uint32) (*dungeon.Session, []out
 		return nil, nil, e
 	}
 	w.inTutorial = true
+	w.dungeonStatusSynced = false
 	return s, []outboundPacket{
 		{"tutorial_select_ack", 1, 16, protocol.DungeonSelectAckUS100()},
 		{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: requested, Maze: s.Maze.Index, Boss: s.Maze.Boss})},

@@ -322,6 +322,7 @@ func handleUpgradeItem(
 				plan = append(plan, outboundPacket{"upgrade_fame_updated", 0, protocol.AdventurerFameNotiID, fameBody})
 			}
 		}
+		plan = append(plan, statusRecalcPacket("upgrade_status_recalculated"))
 	}
 	return saved, plan, res, nil
 }

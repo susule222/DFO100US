@@ -108,6 +108,7 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 			Durability:    item.Durability,
 			Upgrade:       item.EffectiveUpgrade(),
 			Avatar:        true,
+			SortLocked:    item.SortLocked,
 		})
 	}
 	for _, item := range bag.Worn {
@@ -121,13 +122,33 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 		if item.Slot < 12 || item.Slot >= 36 || item.Template == 0 || item.Template == 0xffffffff {
 			continue
 		}
+		var magicSeal *protocol.ActorMagicSeal
+		if item.MagicSeal != nil && len(item.MagicSeal.Options) > 0 {
+			opts := make([]protocol.ActorMagicSealOption, len(item.MagicSeal.Options))
+			for i, opt := range item.MagicSeal.Options {
+				opts[i] = protocol.ActorMagicSealOption{
+					ID:     opt.ID,
+					Ratio1: opt.Ratio1,
+					Ratio2: opt.Ratio2,
+				}
+			}
+			magicSeal = &protocol.ActorMagicSeal{
+				Options:     opts,
+				RerollCount: item.MagicSeal.RerollCount,
+			}
+		}
 		worn = append(worn, protocol.ActorWornUS224{
-			Slot:       item.Slot,
-			Template:   item.Template,
-			Durability: item.Durability,
-			Upgrade:    item.EffectiveUpgrade(),
-			Avatar:     false,
-			CreatureID: item.CreatureID,
+			Slot:         item.Slot,
+			Template:     item.Template,
+			Durability:   item.Durability,
+			Upgrade:      item.EffectiveUpgrade(),
+			Avatar:       false,
+			CreatureID:   item.CreatureID,
+			AmplifyType:  item.AmplifyType,
+			AmplifyValue: item.AmplifyValue,
+			RuneSockets:  item.RuneSockets,
+			MagicSeal:    magicSeal,
+			SortLocked:   item.SortLocked,
 		})
 	}
 	sort.Slice(worn, func(i, j int) bool { return worn[i].Slot < worn[j].Slot })

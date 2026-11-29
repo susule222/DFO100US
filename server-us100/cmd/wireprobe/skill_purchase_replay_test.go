@@ -57,8 +57,8 @@ func TestUS100FiveSkillPurchaseReplay(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if len(plan) != 2 || plan[0].ID != 29 || plan[1].ID != 19 || plan[0].Payload[0] != 1 {
-			t.Fatal("missing success or skill-tree refresh")
+		if len(plan) != 3 || plan[0].ID != 29 || plan[1].ID != 19 || plan[2].ID != 33 || plan[0].Payload[0] != 1 {
+			t.Fatal("missing success, skill-tree refresh, or status recalc")
 		}
 		row, e := store.LiveCharacter(1, 1)
 		if e != nil {
@@ -164,7 +164,7 @@ func TestUS100BaseSlayerSpeedSlashAndNormalWavePurchaseReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("live SpeedSlash+NormalWave purchase rejected: %v", err)
 	}
-	if len(plan) != 2 || plan[0].ID != 29 || plan[0].Payload[0] != 1 || plan[1].ID != 19 {
+	if len(plan) != 3 || plan[0].ID != 29 || plan[0].Payload[0] != 1 || plan[1].ID != 19 || plan[2].ID != 33 {
 		t.Fatalf("unexpected plan: %+v", plan)
 	}
 	row, err := cs.Store.LiveCharacter(1, 1)
