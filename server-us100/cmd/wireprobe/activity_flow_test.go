@@ -235,7 +235,7 @@ func TestActiveEventsCalendarHUDAndLiveActivation(t *testing.T) {
 		}
 		cnt := int(binary.LittleEndian.Uint16(evBytes[0:2]))
 		off := 2
-		var saw388, saw131, saw4189 bool
+		var saw115, saw388, saw131, saw4189 bool
 		for i := 0; i < cnt; i++ {
 			evID := binary.LittleEndian.Uint16(evBytes[off : off+2])
 			off += 2
@@ -243,6 +243,8 @@ func TestActiveEventsCalendarHUDAndLiveActivation(t *testing.T) {
 			off++
 			if hasDetail == 0 {
 				switch evID {
+				case protocol.EventIDFatigueExpress:
+					saw115 = true
 				case eventIDMiningMission:
 					saw388 = true
 				case eventIDMileageShop:
@@ -279,6 +281,9 @@ func TestActiveEventsCalendarHUDAndLiveActivation(t *testing.T) {
 		}
 		if !saw388 {
 			t.Fatalf("expected companion Event 388 in NOTI 108 when SeriaWelcomeEnabled is true")
+		}
+		if !saw115 {
+			t.Fatalf("expected Event 115 (FP Express) in NOTI 108")
 		}
 		if !saw4189 {
 			t.Fatalf("expected Event 4189 (Neo Capsule Machine) in NOTI 108")

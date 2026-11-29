@@ -19,7 +19,8 @@ import (
 //   - NOTI 2222 (0x8ae, 0x140421120): Event 520 Reverse Hot Time state (12 bytes)
 //   - NOTI 2338 (0x922, 0x1401f3e80): Event 4189 Neo Capsule Machine state (72 bytes)
 const (
-	EventIDCapsuleDraw uint16 = 4189 // 0x105d: Neo: Awakened Ones Capsule Machine (Dawn Seria NPC 500000209)
+	EventIDFatigueExpress uint16 = 115  // 0x73: FP Express (2x FP / 2x EXP toggle, 0x143565587)
+	EventIDCapsuleDraw    uint16 = 4189 // 0x105d: Neo: Awakened Ones Capsule Machine (Dawn Seria NPC 500000209)
 
 	CmdUseStackableAction uint16 = 507 // 0x1fb: special [action type] stackable use (0x143a01190)
 	CmdRequestEventGift   uint16 = 643 // 0x283: CMDPACKET_REQUEST_EVENT_GIFT (0x142fae080 / 0x142fad4e0)

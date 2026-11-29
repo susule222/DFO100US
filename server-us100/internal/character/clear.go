@@ -46,7 +46,7 @@ func (s *ProgressionService) Clear(ctx context.Context, role storage.Character, 
 	if e != nil {
 		return fail(e)
 	}
-	expMult := s.expMultiplier(ctx, role, now)
+	expMult := s.expMultiplier(ctx, role, now, !run.Definition.NoFatigue)
 	saved, applied, e := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, s.Catalog.Source.Checksum, key, s.Rules.Model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		gain, e := progression.DungeonClear(s.Catalog, run.Definition, 0, rank)
 		if e != nil {

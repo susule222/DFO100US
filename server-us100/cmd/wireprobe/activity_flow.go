@@ -112,6 +112,13 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time) ([]byte, error) 
 			EventID:   protocol.EventIDCapsuleDraw,
 			HasDetail: false,
 		},
+		// Event 115 (0x73): enables FP Express ("启用2倍FP与2倍经验", 0x143565587)
+		// for both Neo Premium and non-Premium players when paired with NOTI 476
+		// without adding an unlocalized calendar row.
+		{
+			EventID:   protocol.EventIDFatigueExpress,
+			HasDetail: false,
+		},
 	}
 	if pol.ExpEventEnabled && pol.ExpMultiplier > 1.0 {
 		entries = append(entries, makeEntry(

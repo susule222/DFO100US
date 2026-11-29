@@ -1652,6 +1652,25 @@ func main() {
 					}
 					continue
 				}
+				if frame.Type == 1 && frame.ID == protocol.CmdFatigueExpress && bootstrapped && verified && worldState != nil && worldState.role.ID == selectedCharacterID {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					plan, enabled, err := worldState.toggleFatigueExpress(ctx, plaintext, time.Now())
+					cancel()
+					if err != nil {
+						event(map[string]any{"kind": "fatigue_express_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+						if sendPayload(1, protocol.CmdFatigueExpress, protocol.FatigueExpressAck(false, 1)) != nil {
+							return
+						}
+						continue
+					}
+					for _, p := range plan {
+						if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+							return
+						}
+						event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID, "enabled": enabled})
+					}
+					continue
+				}
 				if frame.Type == 1 && frame.ID == protocol.CmdUpgradeItem && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					saved, plan, res, err := handleUpgradeItem(ctx, characters.Store, wearService, ticketCatalog, developmentAccount, worldState.role, frame.Raw, plaintext, nil)
@@ -2858,6 +2877,7 @@ func main() {
 					// multiplayer world will allocate its own unique actor IDs.
 					profile.ActorServerID = role.WireID
 					var fatiguePayload []byte
+					var fatigueExpressPayload []byte
 					if fatigueService != nil {
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 						fp, err := fatigueService.State(ctx, developmentAccount, role.ID, time.Now())
@@ -2872,6 +2892,7 @@ func main() {
 							event(map[string]any{"kind": "fatigue_restore_error", "error": err.Error()})
 							continue
 						}
+						fatigueExpressPayload = protocol.FatigueExpressStatus(fp.Express, 100)
 						event(map[string]any{"kind": "fatigue_restored", "character_id": role.ID, "state": fp})
 					}
 					if questService != nil {
@@ -3056,7 +3077,7 @@ func main() {
 							continue
 						}
 					}
-					plan := entryPayloads{Select: payload, Basic: basic, Addition: addition, Stat: statProbe, StatResend: statResend, Vault: vaultPayload, Vault2: vault2Payload, AccountVault: accountVaultPayload, UserArea: userArea, Area: areaPayload, Fatigue: fatiguePayload, AccountOptions: accountOptionsPayload}
+					plan := entryPayloads{Select: payload, Basic: basic, Addition: addition, Stat: statProbe, StatResend: statResend, Vault: vaultPayload, Vault2: vault2Payload, AccountVault: accountVaultPayload, UserArea: userArea, Area: areaPayload, Fatigue: fatiguePayload, FatigueExpress: fatigueExpressPayload, AccountOptions: accountOptionsPayload}
 					if characters != nil {
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 						migratedRole, accountMats, matErr := inventory.MigrateBagCubes(ctx, characters.Store, role)

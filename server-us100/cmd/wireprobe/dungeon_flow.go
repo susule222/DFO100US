@@ -549,7 +549,11 @@ func (w *worldSession) finishDungeonLoading(p []byte) ([]outboundPacket, error) 
 		}
 		plan = append(plan, outboundPacket{"dungeon_fatigue_updated", 0, 36, p})
 		if charged {
-			plan = append(plan, w.onInteractiveEventFatigue(time.Now(), 1)...)
+			spent := fp.LastCharged
+			if spent == 0 {
+				spent = 1
+			}
+			plan = append(plan, w.onInteractiveEventFatigue(time.Now(), spent)...)
 		}
 	}
 	return plan, nil
@@ -809,4 +813,25 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 		return nil, nil, e
 	}
 	return next, []outboundPacket{{"dungeon_move_ack", 1, 45, []byte{1}}, {"dungeon_next_map_sent", 0, 29, body}}, nil
+}
+
+func (w *worldSession) toggleFatigueExpress(ctx context.Context, p []byte, now time.Time) ([]outboundPacket, bool, error) {
+	if w == nil || w.role.ID == 0 || w.fatigue == nil {
+		return nil, false, fmt.Errorf("fatigue express requires active character and fatigue service")
+	}
+	if w.activeDungeon != nil {
+		return nil, false, fmt.Errorf("cannot toggle fatigue express inside an active dungeon")
+	}
+	enabled, err := protocol.DecodeFatigueExpress(p)
+	if err != nil {
+		return nil, false, err
+	}
+	fp, err := w.fatigue.SetExpress(ctx, w.account, w.role.ID, enabled, now)
+	if err != nil {
+		return nil, false, err
+	}
+	return []outboundPacket{
+		{"fatigue_express_ack", 1, protocol.CmdFatigueExpress, protocol.FatigueExpressAck(true, 0)},
+		{"fatigue_express_updated", 0, protocol.NotiFatigueExpress, protocol.FatigueExpressStatus(fp.Express, 100)},
+	}, fp.Express, nil
 }

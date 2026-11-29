@@ -24,15 +24,21 @@ type ProgressionService struct {
 	Fatigue     *FatigueService
 }
 
-func (s *ProgressionService) expMultiplier(ctx context.Context, role storage.Character, now time.Time) float64 {
+func (s *ProgressionService) expMultiplier(ctx context.Context, role storage.Character, now time.Time, allowExpress bool) float64 {
 	ev := events.LoadBestEffort(s.EventsPath)
 	var used uint16
-	if s.Fatigue != nil && ev.Fatigue.BurningEnabled {
+	var express bool
+	if s.Fatigue != nil && (ev.Fatigue.BurningEnabled || allowExpress) {
 		if fp, err := s.Fatigue.State(ctx, role.AccountID, role.ID, now); err == nil {
 			used = fp.Used
+			express = fp.Express
 		}
 	}
-	return ev.EffectiveExpMultiplier(used)
+	mult := ev.EffectiveExpMultiplier(used)
+	if allowExpress && express {
+		mult *= 2.0
+	}
+	return mult
 }
 
 func (s *ProgressionService) Monster(ctx context.Context, role storage.Character, run *dungeon.Session, entity uint16) (storage.Character, bool, error) {
@@ -58,7 +64,7 @@ func (s *ProgressionService) Monster(ctx context.Context, role storage.Character
 	if monster.NonCombat {
 		return role, false, nil
 	}
-	expMult := s.expMultiplier(ctx, role, time.Now())
+	expMult := s.expMultiplier(ctx, role, time.Now(), !run.Definition.NoFatigue)
 	key := fmt.Sprintf("monster:%s:%d:%d", run.RunID, run.Room.Map, entity)
 	return s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, s.Catalog.Source.Checksum, key, s.Rules.Model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		var state State

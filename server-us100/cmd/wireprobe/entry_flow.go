@@ -20,7 +20,7 @@ type preparedPacket struct {
 	Raw []byte
 }
 type entryPayloads struct {
-	Select, Basic, Addition, Skills, Vault, Vault2, AccountVault, UserArea, Area, Fatigue, Complete []byte
+	Select, Basic, Addition, Skills, Vault, Vault2, AccountVault, UserArea, Area, Fatigue, FatigueExpress, Complete []byte
 	Experience, CompletedQuests, Inventory                                    []byte
 	DanjiInventory                                                            []byte
 	Avatars                                                                   []byte
@@ -109,6 +109,7 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"user_area_sent", 0, 23, p.UserArea},
 		{"town_entry_probe_sent", 0, 24, p.Area},
 		{"fatigue_sent", 0, 36, p.Fatigue},
+		{"fatigue_express_initialized", 0, protocol.NotiFatigueExpress, p.FatigueExpress},
 		{"enter_gameworld_complete_sent", 0, 124, p.Complete},
 		{"entry_experience_restored", 0, 37, p.Experience},
 		{"completed_quests_restored", 0, 342, p.CompletedQuests},

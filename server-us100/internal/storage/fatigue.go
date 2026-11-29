@@ -11,10 +11,12 @@ import (
 )
 
 type FatigueState struct {
-	Day     string `json:"day"`
-	Used    uint16 `json:"used"`
-	Limit   uint16 `json:"limit"`
-	UsedMax uint16 `json:"used_max"`
+	Day         string `json:"day"`
+	Used        uint16 `json:"used"`
+	Limit       uint16 `json:"limit"`
+	UsedMax     uint16 `json:"used_max"`
+	Express     bool   `json:"express,omitempty"`
+	LastCharged uint16 `json:"-"`
 }
 
 type fatigueRow struct {
@@ -23,6 +25,7 @@ type fatigueRow struct {
 	Used        int    `json:"used"`
 	DailyLimit  int    `json:"daily_limit"`
 	UsedMax     int    `json:"used_max"`
+	Express     bool   `json:"express,omitempty"`
 	UpdatedAt   string `json:"updated_at"`
 }
 
@@ -71,7 +74,7 @@ func rolloverFatigueTx(tx *db100.Tx, account, id int64, day string, limit uint16
 	if e = tx.Put("character_fatigue", idKey(id), r); e != nil {
 		return out, e
 	}
-	out.Day, out.Used, out.Limit, out.UsedMax = r.Day, uint16(r.Used), uint16(r.DailyLimit), uint16(r.UsedMax)
+	out.Day, out.Used, out.Limit, out.UsedMax, out.Express = r.Day, uint16(r.Used), uint16(r.DailyLimit), uint16(r.UsedMax), r.Express
 	// The stored daily limit is the base for this reset day. Derive the
 	// entitlement inside the same account/room transaction, never as a refill.
 	var ends map[byte]int64
@@ -128,12 +131,16 @@ func (s *Store) ConsumeRoomFatigueAt(ctx context.Context, account, id int64, day
 		if cost > 0 && out.Used >= out.Limit {
 			return ErrFatigueExhausted // rolls the rollover back, as the old tx did
 		}
+		if cost > 0 && out.Express {
+			cost *= 2
+		}
 		// A room is affordable whenever some fatigue remains. Clamp at zero;
 		// configurable costs never wrap the unsigned wire counters.
 		if remaining := int(out.Limit) - int(out.Used); int(cost) > remaining && cost > 0 {
 			cost = uint16(remaining)
 		}
 		out.Used += cost
+		out.LastCharged = cost
 		if out.Used > out.UsedMax {
 			out.UsedMax = out.Used
 		}
@@ -174,4 +181,35 @@ func (s *Store) LoadFatigueAt(ctx context.Context, account, id int64, day string
 		return e
 	})
 	return out.displayable(), e
+}
+
+// SetFatigueExpress persists the character's FP Express (2x FP / 2x EXP) toggle
+// inside the character_fatigue record and returns the updated FatigueState.
+func (s *Store) SetFatigueExpress(ctx context.Context, account, id int64, day string, limit uint16, enabled bool, now time.Time) (FatigueState, error) {
+	var out FatigueState
+	if limit == 0 {
+		return out, errors.New("zero fatigue limit")
+	}
+	e := s.db.Mutate(func(tx *db100.Tx) error {
+		state, e := rolloverFatigueTx(tx, account, id, day, limit, now)
+		if e != nil {
+			return e
+		}
+		var r fatigueRow
+		if _, e = tx.Get("character_fatigue", idKey(id), &r); e != nil {
+			return e
+		}
+		r.Express = enabled
+		r.UpdatedAt = nowStamp()
+		if e = tx.Put("character_fatigue", idKey(id), r); e != nil {
+			return e
+		}
+		state.Express = enabled
+		out = state
+		return nil
+	})
+	if e != nil {
+		return out, e
+	}
+	return out.displayable(), nil
 }

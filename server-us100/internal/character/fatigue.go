@@ -67,6 +67,9 @@ func (s *FatigueService) EffectiveRoomCost(exempt bool) uint16 {
 func (s *FatigueService) State(ctx context.Context, account, id int64, now time.Time) (storage.FatigueState, error) {
 	return s.Store.LoadFatigueAt(ctx, account, id, s.day(now), s.effectiveLimit(now), now)
 }
+func (s *FatigueService) SetExpress(ctx context.Context, account, id int64, enabled bool, now time.Time) (storage.FatigueState, error) {
+	return s.Store.SetFatigueExpress(ctx, account, id, s.day(now), s.effectiveLimit(now), enabled, now)
+}
 func (s *FatigueService) EnterRoom(ctx context.Context, account, id int64, run string, room uint32, exempt bool, now time.Time) (storage.FatigueState, bool, error) {
 	cost := s.EffectiveRoomCost(exempt)
 	return s.Store.ConsumeRoomFatigueAt(ctx, account, id, s.day(now), s.effectiveLimit(now), run, room, cost, now)
