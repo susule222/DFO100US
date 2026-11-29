@@ -235,6 +235,9 @@ func deleteInventoryItems(
 				DeleteType: want.DeleteType,
 			})
 		}
+		if req.Space == 1 {
+			b.PruneMissingCloneAppearances()
+		}
 
 		state, e := inventory.SaveBag(current.State, b)
 		if e != nil {
@@ -301,4 +304,36 @@ func deleteInventoryItems(
 		}
 	}
 	return saved, plan, req.Space, 0, nil
+}
+
+func wornCloneAppearanceChanged(prevState, nextState json.RawMessage) bool {
+	prevBag, err := inventory.ReadBag(prevState)
+	if err != nil {
+		return false
+	}
+	nextBag, err := inventory.ReadBag(nextState)
+	if err != nil {
+		return false
+	}
+	prevClones := make(map[uint16]uint32, len(prevBag.WornAvatars))
+	for _, av := range prevBag.WornAvatars {
+		if av.CloneTemplate != 0 {
+			prevClones[av.Slot] = av.CloneTemplate
+		}
+	}
+	nextClones := make(map[uint16]uint32, len(nextBag.WornAvatars))
+	for _, av := range nextBag.WornAvatars {
+		if av.CloneTemplate != 0 {
+			nextClones[av.Slot] = av.CloneTemplate
+		}
+	}
+	if len(prevClones) != len(nextClones) {
+		return true
+	}
+	for slot, tmpl := range prevClones {
+		if nextClones[slot] != tmpl {
+			return true
+		}
+	}
+	return false
 }

@@ -102,9 +102,10 @@ class GameFonts:
         return core.read(path) if path.exists() else {}
     def originals_dir(self):
         cache=self.root/'originals'
+        shared_originals=core.ROOT/'runtime'/'atelier-fonts'/'originals'
         for n,h in ORIGINAL.items():
             if (cache/n).is_file() and core.digest(cache/n)==h:continue
-            p=next((p for p in (self.originals/n,self.folder/n) if p.is_file() and core.digest(p)==h),None)
+            p=next((p for p in (self.originals/n,shared_originals/n,self.folder/n) if p.is_file() and core.digest(p)==h),None)
             if not p:raise ValueError('缺少与 100US 清单一致的原版字体：'+n)
             core.file_copy(p,cache/n)
         return cache

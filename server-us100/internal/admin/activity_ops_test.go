@@ -150,4 +150,35 @@ func TestActivityContractMileageAndClaimOps(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected duplicate daily_checkin claim to be rejected")
 	}
+
+	// 5. Activity claim routes multi-space items (avatar / creature / insignia / gem / rune) properly.
+	if _, applied, err := svc.ApplyOp(ctx, CharacterOp{
+		ID:          "op-claim-multispace",
+		AccountID:   acctID,
+		CharacterID: role.ID,
+		Action:      "activity_claim",
+		ActivityKey: "multispace_pack",
+		RewardItems: []storage.GrantItem{
+			{Template: 29201, Amount: 1},     // avatar -> Space 1
+			{Template: 63000, Amount: 1},     // creature -> Space 7
+			{Template: 100380017, Amount: 1}, // insignia -> Space 0x25
+			{Template: 90000, Amount: 2},     // gem -> Space 0x25
+			{Template: 10321814, Amount: 3},  // rune -> Space 0x2b
+		},
+		Reason: "multi-space activity reward",
+	}); err != nil || !applied {
+		t.Fatalf("multi-space activity claim failed: applied=%v err=%v", applied, err)
+	}
+	updatedRole, err := store.LiveCharacter(acctID, role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bag, err := inventory.ReadBag(updatedRole.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bag.Avatars) != 1 || len(bag.Creatures) != 1 || len(bag.Insignias) != 1 || len(bag.Gems) != 1 || len(bag.Runes) != 3 {
+		t.Fatalf("expected multi-space rewards routed cleanly, got avatars=%d creatures=%d insignias=%d gems=%d runes=%d",
+			len(bag.Avatars), len(bag.Creatures), len(bag.Insignias), len(bag.Gems), len(bag.Runes))
+	}
 }

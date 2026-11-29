@@ -23,7 +23,54 @@ func (s *Service) deliverActivityItem(bag inventory.Bag, tpl, qty uint32) (inven
 	if s.Awarder == nil {
 		return bag, fmt.Errorf("inventory awarder not configured")
 	}
-	if inventory.IsTalismanTemplate(tpl) {
+	switch {
+	case inventory.IsAvatarTemplate(tpl):
+		if qty > uint32(inventory.AvatarBagCapacity) {
+			return bag, fmt.Errorf("invalid avatar award quantity %d", qty)
+		}
+		ids := make([]uint32, qty)
+		for i := range ids {
+			ids[i] = tpl
+		}
+		next, _, addErr := bag.AddAvatars(ids)
+		return next, addErr
+	case inventory.IsCreatureTemplate(tpl):
+		if qty > uint32(inventory.CreatureBagCapacity) {
+			return bag, fmt.Errorf("invalid creature award quantity %d", qty)
+		}
+		ids := make([]uint32, qty)
+		for i := range ids {
+			ids[i] = tpl
+		}
+		next, _, addErr := bag.AddCreatures(ids)
+		return next, addErr
+	case inventory.IsCreatureArtifactTemplate(tpl):
+		if qty > uint32(inventory.CreatureBagCapacity) {
+			return bag, fmt.Errorf("invalid creature artifact award quantity %d", qty)
+		}
+		ids := make([]uint32, qty)
+		for i := range ids {
+			ids[i] = tpl
+		}
+		next, _, addErr := bag.AddCreatureArtifacts(ids)
+		return next, addErr
+	case inventory.IsCreatureStackableTemplate(tpl):
+		next, _, addErr := bag.AddCreatureItems(tpl, qty)
+		return next, addErr
+	case inventory.IsInsigniaTemplate(tpl):
+		if qty > uint32(inventory.InsigniaBagCapacity) {
+			return bag, fmt.Errorf("invalid insignia award quantity %d", qty)
+		}
+		ids := make([]uint32, qty)
+		for i := range ids {
+			ids[i] = tpl
+		}
+		next, _, addErr := bag.AddInsignias(ids)
+		return next, addErr
+	case inventory.IsFlagGemTemplate(tpl):
+		next, _, addErr := bag.AddGems(tpl, qty)
+		return next, addErr
+	case inventory.IsTalismanTemplate(tpl):
 		if qty > uint32(inventory.TalismanSlotCount) {
 			return bag, fmt.Errorf("invalid talisman award quantity %d", qty)
 		}
@@ -32,6 +79,9 @@ func (s *Service) deliverActivityItem(bag inventory.Bag, tpl, qty uint32) (inven
 			ids[i] = tpl
 		}
 		next, _, addErr := bag.AddTalismans(ids)
+		return next, addErr
+	case inventory.IsRuneTemplate(tpl):
+		next, _, addErr := bag.AddRunes(tpl, qty)
 		return next, addErr
 	}
 	if _, ok := s.Awarder.Catalog.Items[tpl]; ok {

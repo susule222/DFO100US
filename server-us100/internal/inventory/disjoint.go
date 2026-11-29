@@ -159,6 +159,7 @@ func DisjointBag(b Bag, c *EquipmentCatalog, req protocol.DisjointRequest) (Bag,
 			return b, nil, nil, fmt.Errorf("disjoint avatar slot missing")
 		}
 		next.Avatars = kept
+		next.PruneMissingCloneAppearances()
 	}
 
 	yields := map[uint32]uint32{}

@@ -1514,6 +1514,13 @@ func main() {
 						}
 						continue
 					}
+					if space == 1 && wornCloneAppearanceChanged(worldState.role.State, saved.State) &&
+						worldState.activeDungeon == nil && !worldState.selectingDungeon &&
+						saved.WireID != 0 && saved.WireID != 0xffff && saved.Name != "" {
+						if appearanceBody, aerr := characters.EntryBasicProbe(saved, worldState.channelCtx); aerr == nil {
+							plan = append(plan, outboundPacket{"town_appearance_updated", 0, 2, appearanceBody})
+						}
+					}
 					worldState.role = saved
 					for _, p := range plan {
 						if sendPayload(p.Kind, p.ID, p.Payload) != nil {
@@ -3116,6 +3123,10 @@ func main() {
 							ids, qe := questService.Completed(ctx, role)
 							if qe == nil {
 								plan.CompletedQuests, qe = protocol.CompletedQuests(ids)
+								if worldState != nil {
+									worldState.lastSyncedCompletedQuests = len(ids)
+									worldState.lastSyncedCompletedInit = true
+								}
 							}
 							if qe == nil {
 								available, ae := questService.Available(ctx, role)
@@ -3222,6 +3233,11 @@ func main() {
 					if worldState != nil {
 						worldState.lastSyncedCera = cera
 						worldState.lastSyncedMileage = entryMileage
+						worldState.lastSyncedPremium = make(map[byte]uint64, len(premiums))
+						for _, v := range premiums {
+							worldState.lastSyncedPremium[v.Kind] = v.Seconds
+						}
+						worldState.lastSyncedPremiumInit = true
 						ctxDM, cancelDM := context.WithTimeout(context.Background(), 5*time.Second)
 						entryDailyMileage = worldState.dailyMileage(ctxDM, time.Now())
 						cancelDM()

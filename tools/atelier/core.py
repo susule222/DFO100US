@@ -922,10 +922,10 @@ def default_events_policy(active=False):
             'unstable_rift_bonus': bool(active),
         },
         'extra': {
-            'daily_checkin_enabled': True,
-            'seria_welcome_enabled': True,
-            'returnee_care_enabled': True,
-            'otp_security_enabled': True,
+            'daily_checkin_enabled': bool(active),
+            'seria_welcome_enabled': bool(active),
+            'returnee_care_enabled': bool(active),
+            'otp_security_enabled': bool(active),
             'pcbang_bonus_enabled': False,
         },
     }

@@ -79,9 +79,9 @@ EXTRA_ACTIVITY_CARDS = (
     },
     {
         'key': 'wisdom_sprint_pack',
-        'policy_field': 'daily_checkin_enabled',
+        'policy_field': None,
         'title': '100级智慧的引导冲刺补给（按日）',
-        'desc': '炉岩核 ×60 · 协调结晶体 ×40 · 金币 +300,000（每日一次）',
+        'desc': '炉岩核 ×60 · 协调结晶体 ×40 · 金币 +300,000 · 积分 +10（每日一次）',
         'per_day': True,
         'reward_gold': 300000,
         'reward_mileage': 10,
@@ -91,13 +91,49 @@ EXTRA_ACTIVITY_CARDS = (
     },
 )
 
+TABLE_STYLE = """
+QTableWidget {
+    background-color: #121019;
+    color: #f4efe6;
+    gridline-color: rgba(212, 175, 55, 0.16);
+    border: 1px solid rgba(212, 175, 55, 0.28);
+    border-radius: 8px;
+    selection-background-color: rgba(212, 175, 55, 0.28);
+    selection-color: #ffffff;
+}
+QHeaderView::section {
+    background-color: #1c1826;
+    color: #ffd700;
+    border: none;
+    border-bottom: 1px solid rgba(212, 175, 55, 0.35);
+    padding: 6px 8px;
+    font-weight: bold;
+    font-size: 12px;
+}
+"""
+
+
+def _current_weekly_cycle_key(reset_weekday: int = 2, today: datetime.date | None = None) -> str:
+    """Return reset-day-anchored week key matching Go events.Policy.WeeklyCycleKey (0=Sun..2=Tue..6=Sat)."""
+    d = today or datetime.date.today()
+    go_wd = (d.weekday() + 1) % 7  # Python Mon=0..Sun=6 -> Go Sun=0..Sat=6
+    rw = max(0, min(6, int(reset_weekday)))
+    diff = (go_wd - rw + 7) % 7
+    anchor = d - datetime.timedelta(days=diff)
+    return f'week-{anchor.isoformat()}'
+
 
 def _scroll_container(widget: QWidget) -> QScrollArea:
     sc = QScrollArea()
     sc.setWidgetResizable(True)
     sc.setFrameShape(QFrame.NoFrame)
-    sc.setStyleSheet('QScrollArea{background:transparent;border:none;}')
-    widget.setStyleSheet('background:transparent;')
+    sc.viewport().setObjectName('ActivityScrollViewport')
+    sc.setStyleSheet(
+        'QScrollArea{background:transparent;border:none;}'
+        'QWidget#ActivityScrollViewport{background:transparent;}'
+    )
+    widget.setObjectName('ActivityScrollBody')
+    widget.setStyleSheet('QWidget#ActivityScrollBody{background:transparent;}')
     sc.setWidget(widget)
     return sc
 
@@ -144,6 +180,10 @@ class ActivityCenterPage(QWidget):
         self._policy: dict = core.default_events_policy(active=False)
         self._policy_exists: bool = False
         self._last_job_id: str = ''
+        self._poll_attempts: int = 0
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(500)
+        self._poll_timer.timeout.connect(self._poll_receipt)
         self._contract_labels: Dict[int, QLabel] = {}
         self._extra_chks: Dict[str, QCheckBox] = {}
         self._claim_status_lbls: Dict[str, QLabel] = {}
@@ -367,7 +407,7 @@ class ActivityCenterPage(QWidget):
         lay.addWidget(c1)
 
         # 2. Daily Challenge (PVF etc/dailychallengetable.etc)
-        c2, l2 = _make_card('每日挑战自动发奖（dailychallengetable.etc）', '当日击杀与通关达标后自动直发背包（NOTI 14）并累加商城积分（NOTI 53）')
+        c2, l2 = _make_card('每日挑战自动发奖（dailychallengetable.etc）', '当日击杀与通关达标后自动直发背包（NOTI 14）并累加商城积分（NOTI 524）')
         g2 = QGridLayout()
         self.daily_chk = QCheckBox('开启每日挑战系统')
         self.daily_kill_spin = QSpinBox()
@@ -441,7 +481,7 @@ class ActivityCenterPage(QWidget):
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(12)
 
-        c1, l1 = _make_card('商城积分（Mileage）获取规则（NOTI 53 实时同步）', '通关地下城自动累计积分、商城消费 CERA 按比例返还积分')
+        c1, l1 = _make_card('商城积分（Mileage）获取规则（NOTI 413 / 524 实时同步）', '通关地下城自动累计积分、商城消费 CERA 按比例返还积分')
         g1 = QGridLayout()
         self.mileage_chk = QCheckBox('开启商城积分活动')
         self.mileage_clear_spin = QSpinBox()
@@ -480,8 +520,9 @@ class ActivityCenterPage(QWidget):
         l1.addLayout(g1)
         lay.addWidget(c1)
 
-        c2, l2 = _make_card('US100 积分商城兑换（etc/mileageshop.etc）', '扣除账号积分并直接发入当前角色背包，游戏在线时实时同步 NOTI 14 与 NOTI 53')
+        c2, l2 = _make_card('US100 积分商城兑换（etc/mileageshop.etc）', '扣除账号积分并直接发入当前角色背包，游戏在线时实时同步 NOTI 14 与 NOTI 413')
         self.mileage_table = QTableWidget(len(core.MILEAGE_SHOP_ITEMS), 5)
+        self.mileage_table.setStyleSheet(TABLE_STYLE)
         self.mileage_table.setHorizontalHeaderLabels(['模板 ID', '商品名称', '数量', '所需积分', '来源说明'])
         self.mileage_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.mileage_table.setSelectionMode(QTableWidget.SingleSelection)
@@ -570,19 +611,36 @@ class ActivityCenterPage(QWidget):
         lay.addWidget(c1)
 
         # Section B: Operational activity toggles + direct claim
-        c2, l2 = _make_card('其他官方运营活动（登录器随时开关 & 一键领取）', '每日签到、赛丽亚的欢迎、回归关怀、OTP 安全认证与 100 级冲刺补给，发奖直入背包并实时同步')
+        c2, l2 = _make_card(
+            '其他官方运营活动（登录器随时开关 & 额外补给一键领取）',
+            '勾选「启用」并保存后：游戏内自动推送对应活动图标与登录自动奖励；右侧按钮可为当前角色额外一键领取登录器专属补给并实时同步',
+        )
         for spec in EXTRA_ACTIVITY_CARDS:
             row_frame = QFrame()
-            row_frame.setStyleSheet('QFrame{background:rgba(24,20,36,0.65);border:1px solid rgba(212,175,55,0.22);border-radius:8px;}')
+            row_frame.setObjectName('ActivityExtraRow')
+            row_frame.setStyleSheet(
+                'QFrame#ActivityExtraRow{background:rgba(24,20,36,0.65);border:1px solid rgba(212,175,55,0.22);border-radius:8px;}'
+            )
             rl = QHBoxLayout(row_frame)
             rl.setContentsMargins(12, 8, 12, 8)
             rl.setSpacing(10)
 
-            pf = spec['policy_field']
-            if pf not in self._extra_chks:
+            pf = spec.get('policy_field')
+            if pf and pf not in self._extra_chks:
                 chk = QCheckBox('启用')
+                chk.setMinimumWidth(56)
                 self._extra_chks[pf] = chk
                 rl.addWidget(chk)
+            else:
+                tag = QLabel('常驻')
+                tag.setAlignment(Qt.AlignCenter)
+                tag.setMinimumWidth(56)
+                tag.setStyleSheet(
+                    'font-size:11px;font-weight:bold;color:#ffe285;'
+                    'background:rgba(212,175,55,0.16);border:1px solid rgba(212,175,55,0.38);'
+                    'border-radius:5px;padding:2px 6px;'
+                )
+                rl.addWidget(tag)
 
             info = QVBoxLayout()
             info.setSpacing(2)
@@ -601,6 +659,7 @@ class ActivityCenterPage(QWidget):
 
             btn_claim = QPushButton('🎁 立即领取')
             btn_claim.setObjectName('GoldBtn')
+            btn_claim.setMinimumWidth(116)
             btn_claim.clicked.connect(lambda checked=False, s=spec: self.claim_extra_activity(s))
             rl.addWidget(btn_claim)
             l2.addWidget(row_frame)
@@ -683,7 +742,7 @@ class ActivityCenterPage(QWidget):
         ex = p.get('extra') or {}
         self.pcbang_chk.setChecked(bool(ex.get('pcbang_bonus_enabled')))
         for field, chk in self._extra_chks.items():
-            chk.setChecked(bool(ex.get(field, True)))
+            chk.setChecked(bool(ex.get(field, False)))
 
     def collect_policy(self) -> dict:
         extra = {field: chk.isChecked() for field, chk in self._extra_chks.items()}
@@ -743,20 +802,39 @@ class ActivityCenterPage(QWidget):
             'extra': extra,
         }
 
+    def _count_active_toggles(self, p: dict) -> int:
+        fp = p.get('fatigue') or {}
+        ct = p.get('contracts') or {}
+        ex = p.get('extra') or {}
+        return sum(1 for v in (
+            p.get('exp_event_enabled'), p.get('drop_event_enabled'), p.get('card_event_enabled'),
+            fp.get('weekend_double'), fp.get('burning_enabled'), fp.get('zero_cost'), int(fp.get('bonus_limit', 0)) > 0,
+            (p.get('mileage') or {}).get('enabled'), (p.get('hell_party') or {}).get('enabled'),
+            (p.get('daily_challenge') or {}).get('enabled'), (p.get('weekly_dungeon') or {}).get('enabled'),
+            ct.get('growth_drop_bonus'), ct.get('gabriel_bonus'), ct.get('unstable_rift_bonus'),
+            ex.get('daily_checkin_enabled'), ex.get('seria_welcome_enabled'),
+            ex.get('returnee_care_enabled'), ex.get('otp_security_enabled'), ex.get('pcbang_bonus_enabled'),
+        ) if v)
+
     def refresh_state(self):
         if not self._roles:
             self.refresh_roles()
-        p = self.collect_policy()
-        active_count = sum(1 for v in (
-            p['exp_event_enabled'], p['drop_event_enabled'], p['card_event_enabled'],
-            p['fatigue']['weekend_double'], p['fatigue']['burning_enabled'], p['fatigue']['zero_cost'],
-            p['mileage']['enabled'], p['hell_party']['enabled'],
-            p['daily_challenge']['enabled'], p['weekly_dungeon']['enabled'],
-            p['extra'].get('pcbang_bonus_enabled', False),
-        ) if v)
+        ui_policy = self.collect_policy()
+        saved_policy = self._policy if self._policy_exists else ui_policy
+        active_count = self._count_active_toggles(saved_policy)
+        dirty = self._policy_exists and (ui_policy != self._policy)
         if self._policy_exists:
-            self.badge_events_state.setText(f'已启用 {active_count} 项热活动')
-            self.badge_events_state.setStyleSheet('font-size:15px;font-weight:bold;color:#4ade80;border:none;background:transparent;')
+            if active_count == 0:
+                txt = '原版默认（全部关闭）'
+                col = '#cbd5e1'
+            else:
+                txt = f'已启用 {active_count} 项热活动'
+                col = '#4ade80'
+            if dirty:
+                txt += ' · 有未保存修改'
+                col = '#fbbf24'
+            self.badge_events_state.setText(txt)
+            self.badge_events_state.setStyleSheet(f'font-size:15px;font-weight:bold;color:{col};border:none;background:transparent;')
         else:
             self.badge_events_state.setText('未保存（原版默认）')
             self.badge_events_state.setStyleSheet('font-size:15px;font-weight:bold;color:#cbd5e1;border:none;background:transparent;')
@@ -770,8 +848,11 @@ class ActivityCenterPage(QWidget):
         dk = prog['daily_kills'] if prog['day'] == today else 0
         dc = prog['daily_clears'] if prog['day'] == today else 0
         self.badge_daily.setText(f'{dk} 杀 / {dc} 通关')
-        wl = int(p['weekly_dungeon']['weekly_limit'])
-        self.badge_weekly.setText(f"{prog['weekly_clears']}/{wl} 周常 · {prog['total_hell_clears']} 深渊")
+        wd_cfg = ui_policy.get('weekly_dungeon') or {}
+        wl = int(wd_cfg.get('weekly_limit', 6))
+        cur_week = _current_weekly_cycle_key(int(wd_cfg.get('reset_weekday', 2)))
+        wc = prog['weekly_clears'] if prog.get('week') == cur_week else 0
+        self.badge_weekly.setText(f"{wc}/{wl} 周常 · {prog['total_hell_clears']} 深渊")
 
         contracts = core.account_contracts()
         for kind, lbl in self._contract_labels.items():
@@ -803,54 +884,80 @@ class ActivityCenterPage(QWidget):
     def _enqueue_and_track(self, action: str, payload: dict, reason: str):
         job_id = core.submit_op(action, payload, reason=reason)
         self._last_job_id = job_id
-        self.result_lbl.setText(f'已提交在线操作（{job_id[:8]}），等待网关执行…')
-        self.host.statusBar().showMessage(f'已提交：{reason}')
-        QTimer.singleShot(1200, lambda jid=job_id: self._poll_receipt(jid))
+        self._poll_attempts = 0
+        gw = core.gateway()
+        if gw is not None:
+            self.result_lbl.setText(f'已提交在线操作（{job_id[:8]}），等待网关执行…')
+            self.host.statusBar().showMessage(f'已提交：{reason}')
+            self._poll_timer.start()
+        else:
+            self._poll_timer.stop()
+            self.result_lbl.setText(
+                f'已排队（{job_id[:8]}），当前网关离线；请先在主页启动网关或进入游戏后自动生效。'
+            )
+            self.host.statusBar().showMessage(f'已排队（网关离线）：{reason}')
         return job_id
 
-    def _poll_receipt(self, job_id: str):
-        status, data = core.read_job(job_id)
+    def _poll_receipt(self, job_id: str | None = None):
+        target = job_id or self._last_job_id
+        if not target:
+            self._poll_timer.stop()
+            return
+        status, data = core.read_job(target)
         if status == 'receipts' and isinstance(data, dict):
+            self._poll_timer.stop()
             if data.get('error'):
-                self.result_lbl.setText(f"操作失败：{data['error']}")
+                err_msg = str(data['error'])
+                self.result_lbl.setText(f'操作失败：{err_msg}')
+                self.host.statusBar().showMessage(f'活动中心操作失败：{err_msg}')
+                QMessageBox.warning(self, '活动中心操作未完成', err_msg)
             elif isinstance(data.get('op_receipt'), dict):
-                self.result_lbl.setText(data['op_receipt'].get('summary') or '操作已完成。')
+                summary = data['op_receipt'].get('summary') or '操作已完成。'
+                self.result_lbl.setText(f'✔ {summary}')
+                self.host.statusBar().showMessage(summary)
             else:
-                self.result_lbl.setText('操作已完成。')
+                self.result_lbl.setText('✔ 操作已完成。')
             self.refresh_state()
+            return
+        self._poll_attempts += 1
+        if self._poll_attempts >= 24:  # ~12s online wait cap
+            self._poll_timer.stop()
+            if core.gateway() is None:
+                self.result_lbl.setText(f'操作已排队（{target[:8]}），网关当前离线，启动网关后将自动执行。')
+            else:
+                self.result_lbl.setText(f'操作仍在队列中（{target[:8]}），可稍后点击「刷新状态」确认。')
 
-    def save_policy(self):
-        pol = self.collect_policy()
+    def _save_and_sync_policy(self, pol: dict, sync_reason: str, saved_prefix: str):
         path = core.save_events_policy(pol)
         self._policy = pol
         self._policy_exists = True
+        gw = core.gateway()
         rid = self.selected_role_id()
         if rid:
-            self._enqueue_and_track('refresh_sync', {'character_id': rid}, '活动配置保存并实时同步')
-        self.result_lbl.setText(f'活动配置已保存至 {path.name}，网关热生效！')
-        self.host.statusBar().showMessage('服务器活动配置已保存并热生效。')
+            self._enqueue_and_track('refresh_sync', {'character_id': rid}, sync_reason)
+        if gw is not None and rid:
+            self.result_lbl.setText(f'{saved_prefix}（{path.name}），正在同步在线网关…')
+        elif gw is not None:
+            self.result_lbl.setText(f'{saved_prefix}（{path.name}），网关已热加载生效！')
+        else:
+            self.result_lbl.setText(f'{saved_prefix}（{path.name}）；当前网关离线，下次启动网关时自动生效。')
+        self.host.statusBar().showMessage(f'{saved_prefix}（{path.name}）。')
         self.refresh_state()
 
+    def save_policy(self):
+        pol = self.collect_policy()
+        self._save_and_sync_policy(pol, '活动配置保存并实时同步', '活动配置已保存')
+
     def apply_recommended_preset(self):
-        self._policy = core.default_events_policy(active=True)
-        path = core.save_events_policy(self._policy)
-        self._policy_exists = True
+        pol = core.default_events_policy(active=True)
+        self._save_and_sync_policy(pol, '一键开启推荐活动并实时同步', '已应用推荐全开预设')
         self._load_policy_into_ui()
-        rid = self.selected_role_id()
-        if rid:
-            self._enqueue_and_track('refresh_sync', {'character_id': rid}, '一键开启推荐活动并实时同步')
-        self.result_lbl.setText(f'已应用推荐全开预设并写入 {path.name}！')
         self.refresh_state()
 
     def reset_to_vanilla(self):
-        self._policy = core.default_events_policy(active=False)
-        path = core.save_events_policy(self._policy)
-        self._policy_exists = True
+        pol = core.default_events_policy(active=False)
+        self._save_and_sync_policy(pol, '恢复原版默认活动并实时同步', '已关闭全部活动并恢复原版默认')
         self._load_policy_into_ui()
-        rid = self.selected_role_id()
-        if rid:
-            self._enqueue_and_track('refresh_sync', {'character_id': rid}, '恢复原版默认活动并实时同步')
-        self.result_lbl.setText(f'已关闭全部活动并恢复原版默认（{path.name}）。')
         self.refresh_state()
 
     def _toggle_global_drop(self, enable: bool):
@@ -909,7 +1016,8 @@ class ActivityCenterPage(QWidget):
         rid = self.selected_role_id()
         if not rid:
             raise ValueError('请先在游戏内创建角色。')
-        chk = self._extra_chks.get(spec['policy_field'])
+        pf = spec.get('policy_field')
+        chk = self._extra_chks.get(pf) if pf else None
         if chk is not None and not chk.isChecked():
             raise ValueError(f"活动「{spec['title']}」当前处于关闭状态，请先勾选启用。")
         payload = {

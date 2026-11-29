@@ -51,12 +51,15 @@ type worldSession struct {
 	channelCtx         [2]byte
 	gateSet            gateSetOptions
 	eventsPath         string
-	lastSyncedCera     uint64
-	lastSyncedMileage  uint64
-	lastSyncedFatigue  [3]uint16
-	lastSyncedPremium  string
-	lastSyncedEvents   string
-	eventLastTickAt    time.Time
+	lastSyncedCera        uint64
+	lastSyncedMileage     uint64
+	lastSyncedFatigue     [3]uint16
+	lastSyncedPremium     map[byte]uint64
+	lastSyncedPremiumInit bool
+	lastSyncedEvents          string
+	lastSyncedCompletedQuests int
+	lastSyncedCompletedInit   bool
+	eventLastTickAt           time.Time
 }
 
 func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition) error {

@@ -298,12 +298,20 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
 		}
 	}
-	if w.characters != nil && (nextState.Level != prevState.Level || nextState.Advancement != prevState.Advancement || nextState.SkillPoints != prevState.SkillPoints || nextState.TechniquePoints != prevState.TechniquePoints) {
+	if w.characters != nil && (nextState.Level != prevState.Level || nextState.Advancement != prevState.Advancement || nextState.Awakening != prevState.Awakening || nextState.SkillPoints != prevState.SkillPoints || nextState.TechniquePoints != prevState.TechniquePoints) {
 		if skillPayload, err := w.characters.EntrySkills(role); err == nil {
 			if err = send(0, 19, skillPayload); err != nil {
 				return err
 			}
-			event(map[string]any{"kind": "gm_skills_update_sent", "character_id": id, "advancement": nextState.Advancement})
+			event(map[string]any{"kind": "gm_skills_update_sent", "character_id": id, "advancement": nextState.Advancement, "awakening": nextState.Awakening})
+		}
+		if nextState.Awakening != prevState.Awakening && w.activeDungeon == nil && !w.selectingDungeon && role.WireID != 0 && role.WireID != 0xffff && role.Name != "" {
+			if appearanceBody, aerr := w.characters.EntryBasicProbe(role, w.channelCtx); aerr == nil {
+				if err = send(0, 2, appearanceBody); err != nil {
+					return err
+				}
+				event(map[string]any{"kind": "town_appearance_updated", "character_id": id, "awakening": nextState.Awakening})
+			}
 		}
 	}
 	if w.quests != nil {
@@ -326,6 +334,16 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 					return err
 				}
 			}
+			if w.lastSyncedCompletedInit && len(done) > w.lastSyncedCompletedQuests {
+				for _, pkt := range w.onInteractiveEventQuestFinish(time.Now()) {
+					if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+						return err
+					}
+					event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
+				}
+			}
+			w.lastSyncedCompletedQuests = len(done)
+			w.lastSyncedCompletedInit = true
 		}
 		if available, err := w.quests.Available(ctx, role); err == nil && w.level > 0 {
 			if p, err := protocol.AvailableQuests(w.level, available); err == nil {
@@ -361,16 +379,38 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			}
 		}
 		if entries, perr := w.loot.Store.NeoPremiumSeconds(account); perr == nil {
-			sig, _ := json.Marshal(entries)
-			if len(entries) > 0 && string(sig) != w.lastSyncedPremium {
-				for _, v := range entries {
-					msg := binary.LittleEndian.AppendUint64([]byte{2, 0, v.Kind}, v.Seconds)
+			cur := make(map[byte]uint64, len(entries))
+			for _, v := range entries {
+				cur[v.Kind] = v.Seconds
+			}
+			var changedKinds []byte
+			if !w.lastSyncedPremiumInit {
+				for k := range cur {
+					changedKinds = append(changedKinds, k)
+				}
+			} else {
+				for k, sec := range cur {
+					if prevSec, ok := w.lastSyncedPremium[k]; !ok || prevSec != sec {
+						changedKinds = append(changedKinds, k)
+					}
+				}
+				for k, prevSec := range w.lastSyncedPremium {
+					if prevSec > 0 && cur[k] == 0 {
+						changedKinds = append(changedKinds, k)
+					}
+				}
+			}
+			if len(changedKinds) > 0 {
+				sort.Slice(changedKinds, func(i, j int) bool { return changedKinds[i] < changedKinds[j] })
+				for _, k := range changedKinds {
+					msg := binary.LittleEndian.AppendUint64([]byte{2, 0, k}, cur[k])
 					if err = send(0, 66, msg); err != nil {
 						return err
 					}
 				}
-				w.lastSyncedPremium = string(sig)
 			}
+			w.lastSyncedPremium = cur
+			w.lastSyncedPremiumInit = true
 		}
 	}
 	if w.fatigue != nil {

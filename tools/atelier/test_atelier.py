@@ -54,7 +54,10 @@ class Checks(unittest.TestCase):
 
     def test_warm_login_and_duplicate_guard(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(core,'ROOT',Path(tmp)), \
-             patch.object(core,'gateway',return_value={'launcher_gm':True}), \
+             patch.object(core,'db_exists',return_value=True), \
+             patch.object(core,'active_account',return_value='demo'), \
+             patch.object(core,'account_id',return_value=1), \
+             patch.object(core,'gateway',return_value={'launcher_gm':True,'account':'demo'}), \
              patch.object(core.subprocess,'Popen') as popen:
             (Path(tmp)/'runtime').mkdir()
             with patch.object(core,'client_up',return_value=True):

@@ -1085,6 +1085,21 @@ func (b Bag) EffectiveCloneTemplate(item BagEquipment) uint32 {
 	return item.CloneTemplate
 }
 
+// PruneMissingCloneAppearances clears CloneTemplate on any worn Clone Avatar
+// whose copied source avatar is no longer present in the Avatar Bag (space 1),
+// preventing stale clone IDs from resurrecting if the template is re-acquired.
+// Returns true if any worn Clone Avatar was modified.
+func (b *Bag) PruneMissingCloneAppearances() bool {
+	changed := false
+	for idx := range b.WornAvatars {
+		if b.WornAvatars[idx].CloneTemplate != 0 && !b.HasAvatarTemplate(b.WornAvatars[idx].CloneTemplate) {
+			b.WornAvatars[idx].CloneTemplate = 0
+			changed = true
+		}
+	}
+	return changed
+}
+
 // AddAvatars places one or more avatar templates into free slots in space 1
 // (slots 0..AvatarBagCapacity-1). Refuses atomically if the avatar bag is full.
 func (b Bag) AddAvatars(ids []uint32) (Bag, []uint16, error) {

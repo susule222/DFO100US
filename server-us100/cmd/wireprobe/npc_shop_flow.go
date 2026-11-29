@@ -864,6 +864,31 @@ func buildStackableBuybackRow(slot uint16, template, amount uint32) [protocol.Cu
 	return row
 }
 
+func appendEmptiedSlots(rows [][protocol.CurrentItemRecordSize]byte, emptied []uint16) [][protocol.CurrentItemRecordSize]byte {
+	syncRows := append([][protocol.CurrentItemRecordSize]byte(nil), rows...)
+	if len(emptied) == 0 {
+		return syncRows
+	}
+	occupied := make(map[uint16]bool, len(syncRows))
+	for _, r := range syncRows {
+		occupied[binary.LittleEndian.Uint16(r[0:2])] = true
+	}
+	added := false
+	for _, s := range emptied {
+		if !occupied[s] {
+			syncRows = append(syncRows, protocol.EmptySlotItem(s))
+			occupied[s] = true
+			added = true
+		}
+	}
+	if added {
+		sort.Slice(syncRows, func(i, j int) bool {
+			return binary.LittleEndian.Uint16(syncRows[i][0:2]) < binary.LittleEndian.Uint16(syncRows[j][0:2])
+		})
+	}
+	return syncRows
+}
+
 // handleNPCShopSell processes CMD 22 (0x16) for both single-item NPC sell
 // (0x144917ae0) and multi-item quick/batch sell (0x144917c9b).
 //
@@ -915,7 +940,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 		totalGoldGain  uint64
 		soldOut        []protocol.NPCShopSoldItem
 		buybackAdded   []persistedBuybackItem
-		emptiedSpace0  []uint16
+		emptiedBySpace = make(map[byte][]uint16)
 		touchedSpaces  = make(map[byte]bool)
 		syncSpace2A    bool
 		afterRows0     [][protocol.CurrentItemRecordSize]byte
@@ -937,7 +962,9 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 
 		soldOut = soldOut[:0]
 		buybackAdded = buybackAdded[:0]
-		emptiedSpace0 = emptiedSpace0[:0]
+		for k := range emptiedBySpace {
+			delete(emptiedBySpace, k)
+		}
 		for k := range touchedSpaces {
 			delete(touchedSpaces, k)
 		}
@@ -1009,7 +1036,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 						})
 						if it.Amount == reqItem.Amount {
 							bag.Items = append(bag.Items[:i], bag.Items[i+1:]...)
-							emptiedSpace0 = append(emptiedSpace0, reqItem.Slot)
+							emptiedBySpace[0] = append(emptiedBySpace[0], reqItem.Slot)
 						} else {
 							bag.Items[i].Amount -= reqItem.Amount
 						}
@@ -1039,7 +1066,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 								Row:         inventory.EquipmentRow(eqCopy),
 							})
 							bag.Equipment = append(bag.Equipment[:i], bag.Equipment[i+1:]...)
-							emptiedSpace0 = append(emptiedSpace0, reqItem.Slot)
+							emptiedBySpace[0] = append(emptiedBySpace[0], reqItem.Slot)
 							found = true
 							break
 						}
@@ -1050,6 +1077,15 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 					return nil, nil, fmt.Errorf("sell slot %d is empty in space 0", reqItem.Slot)
 				}
 			case 3:
+				if reqItem.Slot >= 33 && reqItem.Slot <= 35 {
+					runeBase := inventory.EquippedRuneStart + (reqItem.Slot-33)*3
+					for _, rn := range bag.Runes {
+						if rn.Slot >= runeBase && rn.Slot < runeBase+3 {
+							refuseCode = 0xeb
+							return nil, nil, fmt.Errorf("cannot sell worn talisman at slot %d with socketed rune at slot %d", reqItem.Slot, rn.Slot)
+						}
+					}
+				}
 				found := false
 				for i, eq := range bag.Worn {
 					if eq.Slot == reqItem.Slot {
@@ -1072,6 +1108,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 							Row:         inventory.EquipmentRow(eqCopy),
 						})
 						bag.Worn = append(bag.Worn[:i], bag.Worn[i+1:]...)
+						emptiedBySpace[3] = append(emptiedBySpace[3], reqItem.Slot)
 						found = true
 						break
 					}
@@ -1108,6 +1145,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 							Row:         inventory.EquipmentRow(caCopy),
 						})
 						bag.CreatureArtifacts = append(bag.CreatureArtifacts[:i], bag.CreatureArtifacts[i+1:]...)
+						emptiedBySpace[protocol.CreatureSpace] = append(emptiedBySpace[protocol.CreatureSpace], reqItem.Slot)
 						found = true
 						break
 					}
@@ -1129,6 +1167,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 							})
 							if ci.Amount == reqItem.Amount {
 								bag.CreatureItems = append(bag.CreatureItems[:i], bag.CreatureItems[i+1:]...)
+								emptiedBySpace[protocol.CreatureSpace] = append(emptiedBySpace[protocol.CreatureSpace], reqItem.Slot)
 							} else {
 								bag.CreatureItems[i].Amount -= reqItem.Amount
 							}
@@ -1163,6 +1202,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 							Row:         inventory.EquipmentRow(insCopy),
 						})
 						bag.Insignias = append(bag.Insignias[:i], bag.Insignias[i+1:]...)
+						emptiedBySpace[protocol.InsigniaSpace] = append(emptiedBySpace[protocol.InsigniaSpace], reqItem.Slot)
 						found = true
 						break
 					}
@@ -1184,6 +1224,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 							})
 							if gm.Amount == reqItem.Amount {
 								bag.Gems = append(bag.Gems[:i], bag.Gems[i+1:]...)
+								emptiedBySpace[protocol.InsigniaSpace] = append(emptiedBySpace[protocol.InsigniaSpace], reqItem.Slot)
 							} else {
 								bag.Gems[i].Amount -= reqItem.Amount
 							}
@@ -1222,6 +1263,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 							Row:         inventory.EquipmentRow(tlCopy),
 						})
 						bag.Talismans = append(bag.Talismans[:i], bag.Talismans[i+1:]...)
+						emptiedBySpace[protocol.TalismanSpace] = append(emptiedBySpace[protocol.TalismanSpace], reqItem.Slot)
 						found = true
 						break
 					}
@@ -1243,6 +1285,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 							})
 							if rn.Amount == reqItem.Amount {
 								bag.Runes = append(bag.Runes[:i], bag.Runes[i+1:]...)
+								emptiedBySpace[protocol.TalismanSpace] = append(emptiedBySpace[protocol.TalismanSpace], reqItem.Slot)
 							} else {
 								bag.Runes[i].Amount -= reqItem.Amount
 							}
@@ -1328,22 +1371,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 		{Name: "npc_shop_sell_ack", Kind: 1, ID: protocol.CmdNPCShopSell, Payload: protocol.NPCShopSellSuccess(afterGold, soldOut)},
 	}
 	if touchedSpaces[0] {
-		syncRows := append([][protocol.CurrentItemRecordSize]byte(nil), afterRows0...)
-		if len(emptiedSpace0) > 0 {
-			occupied := make(map[uint16]bool, len(syncRows))
-			for _, r := range syncRows {
-				occupied[binary.LittleEndian.Uint16(r[0:2])] = true
-			}
-			for _, s := range emptiedSpace0 {
-				if !occupied[s] {
-					syncRows = append(syncRows, protocol.EmptySlotItem(s))
-					occupied[s] = true
-				}
-			}
-			sort.Slice(syncRows, func(i, j int) bool {
-				return binary.LittleEndian.Uint16(syncRows[i][0:2]) < binary.LittleEndian.Uint16(syncRows[j][0:2])
-			})
-		}
+		syncRows := appendEmptiedSlots(afterRows0, emptiedBySpace[0])
 		if upd, uerr := protocol.US224InventoryUpdate(syncRows); uerr == nil {
 			out = append(out, outboundPacket{Name: "npc_shop_sell_inventory_sync", Kind: 0, ID: 14, Payload: upd})
 		}
@@ -1359,18 +1387,27 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 		if ciPayload, cerr := inventory.CreatureInfoPayload(saved.State); cerr == nil && len(ciPayload) > 0 {
 			out = append(out, outboundPacket{Name: "npc_shop_sell_creature_info_sync", Kind: 0, ID: protocol.NotiCreatureInfo, Payload: ciPayload})
 		}
-		if upd, uerr := protocol.US224InventorySpaceUpdate(protocol.CreatureSpace, afterRows7); uerr == nil {
-			out = append(out, outboundPacket{Name: "npc_shop_sell_creature_sync", Kind: 0, ID: 14, Payload: upd})
+		syncRows := appendEmptiedSlots(afterRows7, emptiedBySpace[protocol.CreatureSpace])
+		if len(syncRows) > 0 {
+			if upd, uerr := protocol.US224InventorySpaceUpdate(protocol.CreatureSpace, syncRows); uerr == nil {
+				out = append(out, outboundPacket{Name: "npc_shop_sell_creature_sync", Kind: 0, ID: 14, Payload: upd})
+			}
 		}
 	}
 	if touchedSpaces[protocol.InsigniaSpace] {
-		if upd, uerr := protocol.US224InventorySpaceUpdate(protocol.InsigniaSpace, afterRows25); uerr == nil {
-			out = append(out, outboundPacket{Name: "npc_shop_sell_insignia_sync", Kind: 0, ID: 14, Payload: upd})
+		syncRows := appendEmptiedSlots(afterRows25, emptiedBySpace[protocol.InsigniaSpace])
+		if len(syncRows) > 0 {
+			if upd, uerr := protocol.US224InventorySpaceUpdate(protocol.InsigniaSpace, syncRows); uerr == nil {
+				out = append(out, outboundPacket{Name: "npc_shop_sell_insignia_sync", Kind: 0, ID: 14, Payload: upd})
+			}
 		}
 	}
 	if touchedSpaces[protocol.TalismanSpace] {
-		if upd, uerr := protocol.US224InventorySpaceUpdate(protocol.TalismanSpace, afterRows2B); uerr == nil {
-			out = append(out, outboundPacket{Name: "npc_shop_sell_talisman_sync", Kind: 0, ID: 14, Payload: upd})
+		syncRows := appendEmptiedSlots(afterRows2B, emptiedBySpace[protocol.TalismanSpace])
+		if len(syncRows) > 0 {
+			if upd, uerr := protocol.US224InventorySpaceUpdate(protocol.TalismanSpace, syncRows); uerr == nil {
+				out = append(out, outboundPacket{Name: "npc_shop_sell_talisman_sync", Kind: 0, ID: 14, Payload: upd})
+			}
 		}
 	}
 	if touchedSpaces[3] {
@@ -1382,8 +1419,11 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 			for _, item := range b.Worn {
 				wornRows = append(wornRows, inventory.EquipmentRow(item))
 			}
-			if upd, uerr := protocol.US224WornUpdate(wornRows); uerr == nil {
-				out = append(out, outboundPacket{Name: "npc_shop_sell_worn_sync", Kind: 0, ID: 14, Payload: upd})
+			wornRows = appendEmptiedSlots(wornRows, emptiedBySpace[3])
+			if len(wornRows) > 0 {
+				if upd, uerr := protocol.US224WornUpdate(wornRows); uerr == nil {
+					out = append(out, outboundPacket{Name: "npc_shop_sell_worn_sync", Kind: 0, ID: 14, Payload: upd})
+				}
 			}
 			if wear != nil && wear.Catalog != nil && saved.WireID != 0 && saved.WireID != 0xffff {
 				if fameBody, ferr := protocol.AdventurerFameUpdate(saved.WireID, wear.Catalog.BagAdventurerFame(b)); ferr == nil {
@@ -1524,6 +1564,17 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 					refuseCode = 4
 					return nil, nil, fmt.Errorf("restore buyback artifact %d: %v", entry.Template, err)
 				}
+				if entry.Equip != nil {
+					for i := range bag.CreatureArtifacts {
+						if bag.CreatureArtifacts[i].Slot == added[0] {
+							bag.CreatureArtifacts[i].Durability = entry.Equip.Durability
+							bag.CreatureArtifacts[i].Upgrade = entry.Equip.Upgrade
+							bag.CreatureArtifacts[i].AmplifyType = entry.Equip.AmplifyType
+							bag.CreatureArtifacts[i].AmplifyValue = entry.Equip.AmplifyValue
+							break
+						}
+					}
+				}
 				targetSlot = added[0]
 			} else {
 				var slot uint16
@@ -1542,6 +1593,17 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 				if err != nil || len(added) == 0 {
 					refuseCode = 4
 					return nil, nil, fmt.Errorf("restore buyback insignia %d: %v", entry.Template, err)
+				}
+				if entry.Equip != nil {
+					for i := range bag.Insignias {
+						if bag.Insignias[i].Slot == added[0] {
+							bag.Insignias[i].Durability = entry.Equip.Durability
+							bag.Insignias[i].Upgrade = entry.Equip.Upgrade
+							bag.Insignias[i].AmplifyType = entry.Equip.AmplifyType
+							bag.Insignias[i].AmplifyValue = entry.Equip.AmplifyValue
+							break
+						}
+					}
 				}
 				targetSlot = added[0]
 			} else {

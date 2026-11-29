@@ -415,4 +415,57 @@ func TestActiveEventsCalendarHUDAndLiveActivation(t *testing.T) {
 	if !saw413 {
 		t.Fatalf("expected NOTI 413 on GM Mileage top-up")
 	}
+
+	// Verify live contract deactivation (single kind & full clear) emits NOTI 66 with seconds=0.
+	if err := store.ExtendPremiumContracts(ctx, acctID, map[byte]int64{
+		storage.ConquerorContractKind: 7,
+		storage.TacticianContractKind: 7,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var addPkts []outboundPacket
+	if err := w.syncGrantedBag(acctID, role.ID, func(kind byte, id uint16, payload []byte) error {
+		addPkts = append(addPkts, outboundPacket{Kind: kind, ID: id, Payload: append([]byte(nil), payload...)})
+		return nil
+	}, func(map[string]any) {}); err != nil {
+		t.Fatal(err)
+	}
+	// Now clear all contracts on the account (simulating Activity Center "清除全部契约").
+	if _, err := store.ApplyAdminOp(ctx, storage.AdminOpRequest{
+		ID:          "test-clear-all-contracts",
+		AccountID:   acctID,
+		CharacterID: role.ID,
+		Operator:    "test",
+		Reason:      "clear contracts",
+		Request:     json.RawMessage(`{"action":"contract","contract_kind":255,"contract_days":0}`),
+	}, func(atx *storage.AdminTx, _ *storage.Character) (json.RawMessage, json.RawMessage, error) {
+		for _, k := range []byte{storage.NeoPremiumPlusKind, storage.ConquerorContractKind, storage.TacticianContractKind} {
+			if _, err := atx.SetAccountPremiumContract(k, 0, time.Now().Unix()); err != nil {
+				return nil, nil, err
+			}
+		}
+		return nil, json.RawMessage(`{}`), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var clearPkts []outboundPacket
+	if err := w.syncGrantedBag(acctID, role.ID, func(kind byte, id uint16, payload []byte) error {
+		clearPkts = append(clearPkts, outboundPacket{Kind: kind, ID: id, Payload: append([]byte(nil), payload...)})
+		return nil
+	}, func(map[string]any) {}); err != nil {
+		t.Fatal(err)
+	}
+	clearedKinds := map[byte]bool{}
+	for _, p := range clearPkts {
+		if p.Kind == 0 && p.ID == 66 && len(p.Payload) == 11 && p.Payload[0] == 2 && p.Payload[1] == 0 {
+			if sec := binary.LittleEndian.Uint64(p.Payload[3:11]); sec == 0 {
+				clearedKinds[p.Payload[2]] = true
+			}
+		}
+	}
+	for _, want := range []byte{storage.NeoPremiumPlusKind, storage.ConquerorContractKind, storage.TacticianContractKind} {
+		if !clearedKinds[want] {
+			t.Fatalf("expected NOTI 66 seconds=0 for cleared contract kind %d, got %+v", want, clearedKinds)
+		}
+	}
 }

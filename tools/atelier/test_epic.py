@@ -243,9 +243,37 @@ class EpicChecks(unittest.TestCase):
             # Toggle global drop shortcut
             ap._toggle_global_drop(True)
             self.assertTrue((self.data/'global_drop.json').is_file())
+            # Verify scroll container styles are scoped (never leak background:transparent to GoldBtn children)
+            for idx in range(ap.tabs.count()):
+                sc=ap.tabs.widget(idx)
+                body=sc.widget()
+                self.assertEqual(body.objectName(),'ActivityScrollBody')
+                self.assertIn('QWidget#ActivityScrollBody',body.styleSheet())
+            # Reset to vanilla truly disables all 4 extra operational activities
+            ap.reset_to_vanilla()
+            van=core.read(self.data/'events.json')
+            self.assertFalse(van['extra']['daily_checkin_enabled'])
+            self.assertFalse(van['extra']['seria_welcome_enabled'])
+            self.assertFalse(van['extra']['returnee_care_enabled'])
+            self.assertFalse(van['extra']['otp_security_enabled'])
+            self.assertIn('原版默认',ap.badge_events_state.text())
+            self.assertIn('离线',ap.result_lbl.text())
+            # 5th card (wisdom_sprint_pack) remains claimable even when daily_checkin is disabled
+            cards=__import__('activity_page').EXTRA_ACTIVITY_CARDS
+            self.assertIsNone(cards[4]['policy_field'])
+            ap.claim_extra_activity(cards[4])
+            # Weekly KPI resets to 0 when stored progress is from a previous week
+            with patch.object(core,'activity_progress',return_value={
+                'day':'2020-01-01','daily_kills':99,'daily_clears':9,
+                'daily_kill_claimed':True,'daily_clear_claimed':True,
+                'week':'week-2020-01-07','weekly_clears':6,
+                'total_kills':99,'total_clears':9,'total_hell_clears':3,'claims':{},
+            }):
+                ap.refresh_state()
+                self.assertTrue(ap.badge_weekly.text().startswith('0/6 周常'))
         jobs=[core.read(p) for p in (self.data/'pending').glob('*.json')]
         actions=sorted(d['action'] for d in jobs)
-        self.assertEqual(actions,['activity_claim','contract','mileage_redeem','refresh_sync'])
+        self.assertEqual(actions,['activity_claim','activity_claim','contract','mileage_redeem','refresh_sync','refresh_sync'])
 
 
 if __name__=='__main__':unittest.main()

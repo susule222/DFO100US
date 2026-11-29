@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"fmt"
@@ -92,6 +93,18 @@ func (s *disjointSession) handle(service *inventory.WearService, w *worldSession
 			return nil, err
 		}
 		plan = append(plan, outboundPacket{"account_materials_updated", 0, 1140, matBody})
+	}
+
+	if req.Space == 1 && wornCloneAppearanceChanged(w.role.State, saved.State) &&
+		w.activeDungeon == nil && !w.selectingDungeon &&
+		saved.WireID != 0 && saved.WireID != 0xffff && saved.Name != "" {
+		charSvc := w.characters
+		if charSvc == nil {
+			charSvc = &character.Service{Equipment: service.Catalog, Store: service.Store}
+		}
+		if appearanceBody, aerr := charSvc.EntryBasicProbe(saved, w.channelCtx); aerr == nil {
+			plan = append(plan, outboundPacket{"town_appearance_updated", 0, 2, appearanceBody})
+		}
 	}
 
 	w.role = saved
