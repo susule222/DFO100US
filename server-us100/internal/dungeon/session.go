@@ -34,7 +34,7 @@ type Session struct {
 // AssignRandomHell picks a non-start combat room as a native NOTI 28 Random Hell
 // room according to the configured trigger chance (0..100) and minimum level.
 func (s *Session) AssignRandomHell(seed uint32, chance, minLevel int) bool {
-	if s == nil || chance <= 0 || int(s.Definition.BasisLevel) < minLevel {
+	if s == nil || s.Definition.IsLostLand() || chance <= 0 || int(s.Definition.BasisLevel) < minLevel {
 		return false
 	}
 	if chance < 100 && int(seed%100) >= chance {
@@ -242,11 +242,11 @@ func (s *Session) Move(c catalog.DungeonCatalog, target [2]byte) (*Session, erro
 	if s.Completed() || s.completionTarget != 0 {
 		return nil, fmt.Errorf("boss completion is pending or already accepted")
 	}
-	if !s.RoomCleared() {
+	if !s.Loaded || (!s.Definition.MoveEvenEnemy && !s.RoomCleared()) {
 		return nil, fmt.Errorf("current room not loaded or still has live enemies")
 	}
 	dx, dy := int(target[0])-int(s.Room.X), int(target[1])-int(s.Room.Y)
-	if dx*dx+dy*dy != 1 {
+	if dx*dx+dy*dy != 1 && !s.Definition.AllowsWarp([2]byte{s.Room.X, s.Room.Y}, target) {
 		return nil, fmt.Errorf("target is not adjacent")
 	}
 	var room *catalog.DungeonRoom
@@ -431,7 +431,7 @@ func fixedMonsters(script catalog.ScriptRecord, basis uint32) ([]protocol.Dungeo
 		if !active {
 			continue
 		}
-		if cell.Type != 0 || cell.Value != 0 && cell.Value != 100 {
+		if cell.Type != 0 || (cell.Value != 0 && cell.Value != 100 && cell.Value != 150 && cell.Value != 151) {
 			return nil, fmt.Errorf("unresolved monster team")
 		}
 		teams = append(teams, cell.Value)

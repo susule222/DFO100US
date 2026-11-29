@@ -99,6 +99,47 @@ func main() {
 				}
 			}
 		}
+		addedDungeons := 0
+		if *ids != "" {
+			var extraIDs []uint32
+			for _, s := range strings.Split(*ids, ",") {
+				s = strings.TrimSpace(s)
+				if s == "" {
+					continue
+				}
+				v, err := strconv.ParseUint(s, 10, 32)
+				if err != nil {
+					log.Fatal(err)
+				}
+				extraIDs = append(extraIDs, uint32(v))
+			}
+			extra, err := catalog.ImportDungeons(a, extraIDs)
+			if err != nil {
+				log.Fatal(err)
+			}
+			for id, d := range extra.Dungeons {
+				if _, exists := c.Dungeons[id]; !exists {
+					addedDungeons++
+				}
+				c.Dungeons[id] = d
+			}
+			for mid, mrec := range extra.Maps {
+				if _, exists := c.Maps[mid]; !exists {
+					addedMaps++
+				}
+				c.Maps[mid] = mrec
+			}
+			for _, id := range extraIDs {
+				d := c.Dungeons[id]
+				m, err := dungeon.EntryMaze(d, func(uint16) bool { return false })
+				if err != nil {
+					log.Fatalf("dungeon %d entry maze: %v", id, err)
+				}
+				if err := dungeon.CheckEntryRoute(c, d, *m); err != nil {
+					log.Fatalf("dungeon %d check entry route: %v", id, err)
+				}
+			}
+		}
 		b, e := json.Marshal(c)
 		if e != nil {
 			log.Fatal(e)
@@ -106,7 +147,7 @@ func main() {
 		if e = os.WriteFile(*dest, b, 0600); e != nil {
 			log.Fatal(e)
 		}
-		log.Printf("refreshed source=%s dungeons=%d maps=%d (+%d maps, +%d expanded routes)", c.Source.Checksum, len(c.Dungeons), len(c.Maps), addedMaps, addedRoutes)
+		log.Printf("refreshed source=%s dungeons=%d (+%d dungeons) maps=%d (+%d maps, +%d expanded routes)", c.Source.Checksum, len(c.Dungeons), addedDungeons, len(c.Maps), addedMaps, addedRoutes)
 		return
 	}
 	var list []uint32

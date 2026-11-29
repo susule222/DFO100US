@@ -217,3 +217,15 @@ func TestSourceTeamsReachNativeSpawnReader(t *testing.T) {
 		t.Fatal("source teams do not match native reader")
 	}
 }
+
+func TestDungeonDailyEnterCount(t *testing.T) {
+	if NotiDungeonDailyEnterCount != 537 {
+		t.Fatalf("unexpected opcode: %d", NotiDungeonDailyEnterCount)
+	}
+	if got := hex.EncodeToString(DungeonDailyEnterCount(4000, 1, 1)); got != "a00f00000101" {
+		t.Fatalf("4000 (1,1): got %s, want a00f00000101", got)
+	}
+	if got := hex.EncodeToString(DungeonDailyEnterCount(4000, 0, 0)); got != "a00f00000000" {
+		t.Fatalf("4000 (0,0): got %s, want a00f00000000", got)
+	}
+}

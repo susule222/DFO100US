@@ -32,7 +32,10 @@ func CheckEntryRoute(c catalog.DungeonCatalog, d catalog.DungeonDefinition, m ca
 		}
 	}
 	start, boss := [2]int{int(m.Start[0]), int(m.Start[1])}, [2]int{int(m.Boss[0]), int(m.Boss[1])}
-	if !coords[start] || !coords[boss] {
+	if !coords[start] {
+		return fmt.Errorf("start outside room set")
+	}
+	if !d.MovableEvenBossDie && !d.IsLostLand() && !coords[boss] {
 		return fmt.Errorf("start or boss outside room set")
 	}
 	q := [][2]int{start}
@@ -43,6 +46,15 @@ func CheckEntryRoute(c catalog.DungeonCatalog, d catalog.DungeonDefinition, m ca
 			if coords[next] && !seen[next] {
 				seen[next] = true
 				q = append(q, next)
+			}
+		}
+		for _, w := range d.Warps {
+			if (w.From[0] == int8(q[i][0]) && w.From[1] == int8(q[i][1])) || (w.From[0] == -1 && w.From[1] == -1) {
+				next := [2]int{int(w.To[0]), int(w.To[1])}
+				if coords[next] && !seen[next] {
+					seen[next] = true
+					q = append(q, next)
+				}
 			}
 		}
 	}

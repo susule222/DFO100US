@@ -20,12 +20,35 @@ type DungeonMaze struct {
 	Rooms             []DungeonRoom `json:"rooms"`
 	Pending           []string      `json:"pending,omitempty"`
 }
+type DungeonWarp struct {
+	From [2]int8 `json:"from"`
+	To   [2]byte `json:"to"`
+}
 type DungeonDefinition struct {
 	ID                       uint32       `json:"id"`
 	Script                   ScriptRecord `json:"script"`
 	MinimumLevel, BasisLevel uint32
 	Tutorial, NoFatigue      bool
+	DungeonType              string        `json:"dungeon_type,omitempty"`
+	MoveEvenEnemy            bool          `json:"move_even_enemy,omitempty"`
+	MovableEvenBossDie       bool          `json:"movable_even_boss_die,omitempty"`
+	DontKillMobWhenBossDie   bool          `json:"dont_kill_mob_when_boss_die,omitempty"`
+	Warps                    []DungeonWarp `json:"warps,omitempty"`
 	Mazes                    []DungeonMaze `json:"mazes"`
+}
+
+func (d DungeonDefinition) IsLostLand() bool {
+	return d.DungeonType == "lost land"
+}
+
+func (d DungeonDefinition) AllowsWarp(from, to [2]byte) bool {
+	fx, fy := int8(from[0]), int8(from[1])
+	for _, w := range d.Warps {
+		if w.To == to && (w.From == [2]int8{fx, fy} || w.From == [2]int8{-1, -1}) {
+			return true
+		}
+	}
+	return false
 }
 type DungeonCatalog struct {
 	Source   pvf.ArchiveSnapshot          `json:"source"`
@@ -49,6 +72,45 @@ func dungeonPair(c []pvf.Token) (r [2]byte, e error) {
 	}
 	return r, nil
 }
+func parseDungeonWarps(cells []pvf.Token) []DungeonWarp {
+	var warps []DungeonWarp
+	inBlock := false
+	hasSrc := false
+	var src [2]int8
+	for i := 0; i < len(cells); i++ {
+		if cells[i].Type != 3 {
+			continue
+		}
+		switch cells[i].Text {
+		case "[warp map condition]":
+			inBlock = true
+			hasSrc = false
+		case "[/warp map condition]":
+			inBlock = false
+			hasSrc = false
+		case "[source grid pos]":
+			if !inBlock || i+2 >= len(cells) || cells[i+1].Type != 0 || cells[i+2].Type != 0 {
+				continue
+			}
+			x, y := cells[i+1].Value, cells[i+2].Value
+			if x >= -1 && x <= 127 && y >= -1 && y <= 127 {
+				src = [2]int8{int8(x), int8(y)}
+				hasSrc = true
+			}
+		case "[dest grid pos]":
+			if !inBlock || !hasSrc || i+2 >= len(cells) || cells[i+1].Type != 0 || cells[i+2].Type != 0 {
+				continue
+			}
+			x, y := cells[i+1].Value, cells[i+2].Value
+			if x >= 0 && x <= 255 && y >= 0 && y <= 255 {
+				warps = append(warps, DungeonWarp{From: src, To: [2]byte{byte(x), byte(y)}})
+				hasSrc = false
+			}
+		}
+	}
+	return warps
+}
+
 func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 	d := DungeonDefinition{ID: id, Script: s}
 	for _, pair := range []struct {
@@ -67,6 +129,23 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 			d.NoFatigue = d.NoFatigue || c.Text == "[no fatigue]"
 		}
 	}
+	if v := sectionCells(s.Cells, "[dungeon type]"); len(v) == 1 && v[0].Type == 6 {
+		d.DungeonType = v[0].Text
+	}
+	for _, pair := range []struct {
+		name string
+		dst  *bool
+	}{
+		{"[move map even enemy]", &d.MoveEvenEnemy},
+		{"[movable even boss die]", &d.MovableEvenBossDie},
+		{"[dont kill mob when boss die]", &d.DontKillMobWhenBossDie},
+	} {
+		v := sectionCells(s.Cells, pair.name)
+		if len(v) == 1 && v[0].Type == 0 && v[0].Value == 1 {
+			*pair.dst = true
+		}
+	}
+	d.Warps = parseDungeonWarps(s.Cells)
 	for i := 0; i < len(s.Cells); i++ {
 		if s.Cells[i].Type != 3 || s.Cells[i].Text != "[maze info]" {
 			continue

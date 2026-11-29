@@ -8,6 +8,11 @@ import (
 // BossCheck may precede the target death. Retain its identity and wait for
 // the actual room reports; do not manufacture story-dummy or actor deaths.
 func (s *Session) BossCheck(r protocol.BossCheckRequest, actor uint16) error {
+	if s != nil && s.Loaded && r.Actor == actor && (s.Definition.MovableEvenBossDie || s.Definition.IsLostLand()) {
+		// Forgotten Land has regional bosses rather than a single run-ending boss room;
+		// killing one does not complete or end the exploration run.
+		return nil
+	}
 	if s == nil || !s.Loaded || r.Actor != actor || !s.Room.Boss || [2]byte{s.Room.X, s.Room.Y} != s.Maze.Boss {
 		return fmt.Errorf("boss check requires the owned loaded boss room")
 	}

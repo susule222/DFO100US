@@ -66,13 +66,14 @@ func (w *worldSession) checkTownGate() error {
 func (w *worldSession) enterSelectPlan() []outboundPacket {
 	parts := w.gatePackets()
 	if w.gateSet.ReferenceOrder {
-		// 0164 -> license/guild -> 0005 -> 0017 -> 0003 -> 001A -> 001B -> 0009
-		plan := make([]outboundPacket, 0, 9)
+		// 0164 -> license/guild -> 0005 -> daily limits -> 0017 -> 0003 -> 001A -> 001B -> 0009
+		plan := make([]outboundPacket, 0, 10)
 		plan = append(plan, parts.gateAck...)
 		plan = append(plan, parts.finishedQuests...)
 		plan = append(plan, parts.license...)
 		plan = append(plan, parts.guild...)
 		plan = append(plan, parts.permissions...)
+		plan = append(plan, parts.dailyLimits...)
 		plan = append(plan, parts.area...)
 		plan = append(plan, parts.userState)
 		plan = append(plan, parts.udpHost)
@@ -80,15 +81,16 @@ func (w *worldSession) enterSelectPlan() []outboundPacket {
 		plan = append(plan, parts.party...)
 		return plan
 	}
-	// Proven order: 0003 -> 001A -> license/guild -> 0164 -> 0005 -> 0017 ->
+	// Proven order: 0003 -> 001A -> license/guild -> 0164 -> 0005 -> daily limits -> 0017 ->
 	// 0009 -> 001B.
-	plan := make([]outboundPacket, 0, 9)
+	plan := make([]outboundPacket, 0, 10)
 	plan = append(plan, parts.gateAck...)
 	plan = append(plan, parts.userState, parts.udpHost)
 	plan = append(plan, parts.license...)
 	plan = append(plan, parts.guild...)
 	plan = append(plan, parts.finishedQuests...)
 	plan = append(plan, parts.permissions...)
+	plan = append(plan, parts.dailyLimits...)
 	plan = append(plan, parts.area...)
 	plan = append(plan, parts.party...)
 	plan = append(plan, parts.enterSelect...)
@@ -104,6 +106,7 @@ type gatePacketParts struct {
 	guild          []outboundPacket
 	finishedQuests []outboundPacket
 	permissions    []outboundPacket
+	dailyLimits    []outboundPacket
 	area           []outboundPacket
 	party          []outboundPacket
 	enterSelect    []outboundPacket
@@ -150,6 +153,7 @@ func (w *worldSession) gatePackets() gatePacketParts {
 			parts.enterSelect = []outboundPacket{{"dungeon_selection_sent", 0, 27, w.enterSelectBody()}}
 		}
 		parts.permissions = w.sourceGatePermissions()
+		parts.dailyLimits = w.gateDailyLimits(time.Now())
 		return parts
 	}
 	// The two license-dungeon packets (S0/02FD, S0/02FE) used to be sent for
@@ -253,6 +257,7 @@ func (w *worldSession) gatePackets() gatePacketParts {
 			parts.permissions = []outboundPacket{{"dungeon_permission_sent", 0, 5, p}}
 		}
 	}
+	parts.dailyLimits = w.gateDailyLimits(time.Now())
 	// USER_AREA with area = 0xFF is what the reference sends between the
 	// permission rows and ENTER_SELECT, and it documents it as the signal that
 	// raises the dungeon selection screen: "Force area 0xFF for select UI (doc:
@@ -344,6 +349,75 @@ func (w *worldSession) sourceGatePermissions() []outboundPacket {
 		return nil
 	}
 	return []outboundPacket{{"dungeon_gate_permissions", 0, 5, body}}
+}
+
+const forgottenLandDungeonID uint32 = 4000
+
+func dungeonDailyLimit(id uint32) uint16 {
+	if id == forgottenLandDungeonID {
+		return 1
+	}
+	return 0
+}
+
+func (w *worldSession) dailyLimitDay(now time.Time) string {
+	if w != nil && w.fatigue != nil {
+		return w.fatigue.Day(now)
+	}
+	local := now.In(time.Local)
+	if local.Hour() < 6 {
+		local = local.AddDate(0, 0, -1)
+	}
+	return local.Format("2006-01-02")
+}
+
+func (w *worldSession) gateDailyLimits(now time.Time) []outboundPacket {
+	if w == nil {
+		return nil
+	}
+	ids := w.selectWorldmapDungeons()
+	if len(ids) == 0 {
+		return nil
+	}
+	day := w.dailyLimitDay(now)
+	seen := map[uint32]bool{}
+	var out []outboundPacket
+	for _, id := range ids {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		limit := dungeonDailyLimit(id)
+		if limit == 0 {
+			continue
+		}
+		var used uint16
+		if w.service != nil && w.service.Store != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			u, err := w.service.Store.LoadDungeonDailyUsed(ctx, w.account, w.role.ID, id, day)
+			cancel()
+			if err != nil {
+				log.Printf("daily dungeon limit lookup (%d): %v", id, err)
+				continue
+			}
+			used = u
+		}
+		remain := byte(0)
+		if used < limit {
+			r := limit - used
+			if r > 255 {
+				r = 255
+			}
+			remain = byte(r)
+		}
+		out = append(out, outboundPacket{
+			Name:    "dungeon_daily_enter_count",
+			Kind:    0,
+			ID:      protocol.NotiDungeonDailyEnterCount,
+			Payload: protocol.DungeonDailyEnterCount(id, remain, remain),
+		})
+	}
+	return out
 }
 
 func gateRows(c *catalog.DungeonCatalog, gate uint32, level byte, status map[uint16]string) []protocol.DungeonPermissionRow {
@@ -483,6 +557,29 @@ func (w *worldSession) selectDungeon(p []byte) (*dungeon.Session, []outboundPack
 			return nil, nil, storage.ErrFatigueExhausted
 		}
 	}
+	var dailyLimitPackets []outboundPacket
+	if limit := dungeonDailyLimit(r.ID); limit > 0 {
+		remain := byte(0)
+		if w.service != nil && w.service.Store != nil {
+			used, err := w.service.Store.ConsumeDungeonDailyEntry(ctx, w.account, w.role.ID, r.ID, w.dailyLimitDay(time.Now()), limit)
+			if err != nil {
+				return nil, nil, err
+			}
+			if used < limit {
+				diff := limit - used
+				if diff > 255 {
+					diff = 255
+				}
+				remain = byte(diff)
+			}
+		}
+		dailyLimitPackets = []outboundPacket{{
+			Name:    "dungeon_daily_enter_count",
+			Kind:    0,
+			ID:      protocol.NotiDungeonDailyEnterCount,
+			Payload: protocol.DungeonDailyEnterCount(r.ID, remain, remain),
+		}}
+	}
 	var seed uint32
 	if e = binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
 		return nil, nil, e
@@ -503,6 +600,7 @@ func (w *worldSession) selectDungeon(p []byte) (*dungeon.Session, []outboundPack
 		}
 		plan = append(plan, outboundPacket{"solo_party_initialized", 0, 9, party})
 	}
+	plan = append(plan, dailyLimitPackets...)
 	plan = append(plan, []outboundPacket{
 		{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss, HasRandomHell: s.HasHellRoom, RandomHell: s.HellRoom})},
 		{"dungeon_start_map_sent", 0, 29, start},

@@ -242,6 +242,17 @@ func DecodeDungeonSelection(p []byte) (r DungeonSelection, e error) {
 // is the separate CANCEL_ITEMTRADE message.
 func DungeonSelectAckUS100() []byte { return []byte{1} }
 
+// NotiDungeonDailyEnterCount is S0/0219 (537, 0x1434f2e40): updates per-dungeon
+// remaining character and account daily entry counts shown in the selection
+// tooltip (GlobalString 0xbb8a) and checked before CMD 16.
+const NotiDungeonDailyEnterCount = 537
+
+// DungeonDailyEnterCount encodes NOTI 537: u32 dungeon_id | u8 char_remain | u8 account_remain.
+func DungeonDailyEnterCount(dungeonID uint32, charRemain, accountRemain byte) []byte {
+	p := add32(nil, dungeonID)
+	return append(p, charRemain, accountRemain)
+}
+
 type DungeonInfoState struct {
 	ID               uint32
 	Difficulty, Maze byte
@@ -333,7 +344,7 @@ func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byt
 	p = append(p, byte(len(monsters)))
 	seen := make(map[uint16]bool, len(monsters))
 	for _, m := range monsters {
-		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || m.Rank > 3 || (m.Team != 0 && m.Team != 100) {
+		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || m.Rank > 3 || (m.Team != 0 && m.Team != 100 && m.Team != 150 && m.Team != 151) {
 			return nil, fmt.Errorf("invalid monster identity")
 		}
 		seen[m.Entity] = true
