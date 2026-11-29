@@ -172,6 +172,18 @@ def _findings() -> list[tuple[str, str]]:
         s_pdir = ROOT / 'plugins' / 'server'
         s_dlls = [p.name for p in s_pdir.glob('*.dll') if not p.name.startswith('_')] if s_pdir.is_dir() else []
         out.append((OK, 'external DLL plugins: client=%d (enabled=%s), server=%d' % (len(c_dlls), plugins_enabled, len(s_dlls))))
+        try:
+            import us100_net_isolate as net_iso
+            expected_rules = net_iso.expected_rule_names(directory)
+            installed_rules = net_iso.list_existing_rules()
+            missing_rules = [r for r in expected_rules if r not in installed_rules]
+            hosts_ok, hosts_cnt = net_iso.hosts_sinkhole_active()
+            if not missing_rules and hosts_ok:
+                out.append((OK, 'public-network isolation active (%d firewall rules, %d hosts loopback entries)' % (len(installed_rules), hosts_cnt)))
+            else:
+                out.append((WARN, 'public-network isolation incomplete (missing_rules=%d, hosts_ok=%s) — run tools/us100_net_isolate.py --apply' % (len(missing_rules), hosts_ok)))
+        except Exception:
+            pass
 
     # --- server binary and freshness ------------------------------------
     if not SERVER_BIN.is_file():
