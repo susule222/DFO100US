@@ -29,8 +29,13 @@ func DecodePositionRequest(p []byte) (PositionRequest, error) {
 // AreaChangeRequest is the current native 146d07599..146d07676 sequence.
 // The three flag meanings remain separate from destination authorization.
 const (
+	// CmdSeriaReturnTown is CMD/ACK 1418 (0x58a), emitted when walking into
+	// Seria's Room's bottom exit trigger. Handler 0x1434b7270 reads u8(1) + u32le(town)
+	// and initiates CMD 36 with Flag=5, TailFlags=[0, 0] to exit Seria's Room.
+	CmdSeriaReturnTown uint16 = 1418
+
 	// AreaChangeFlagSeriaWarp is the native CMD 36 flag (0x05) emitted by
-	// Seria's Room's right-side Warp Gate ("传送阵") UI menu.
+	// Seria's Room's right-side Warp Gate ("传送阵") UI menu and by ACK 1418 return exit.
 	AreaChangeFlagSeriaWarp byte = 5
 )
 
@@ -82,4 +87,16 @@ func AreaChangeFailure(code uint16, town, area uint32) ([]byte, error) {
 		return nil, fmt.Errorf("missing native area refusal code")
 	}
 	return add32(add32(add16([]byte{0}, code), town), area), nil
+}
+
+// SeriaReturnTownSuccess encodes ACK 1418 (0x58a, handler 0x1434b7270):
+// u8(1) + u32le(town) instructing the client which town entry in its Seria
+// return list to transition into via CMD 36.
+func SeriaReturnTownSuccess(town uint32) []byte {
+	return add32([]byte{1}, town)
+}
+
+// SeriaReturnTownRefused encodes ACK 1418 failure (u8(0) + u16(code)).
+func SeriaReturnTownRefused(code uint16) []byte {
+	return Refusal(code)
 }

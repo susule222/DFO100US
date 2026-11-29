@@ -108,12 +108,14 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	}
 	adjacent := false
 	seriaWarp := false
-	// Seria's Room right-side Warp Gate ("传送阵", CMD 36 Flag == 5) teleports
-	// directly from any Seria's Room to any valid catalog destination whose
-	// level and quest requirements are satisfied. Check this BEFORE normal
-	// src.Portals so dedicated Seria's Rooms with exit portals (e.g. 51/0 -> 51/1)
-	// still honor Warp Gate proximity, clear Return, and clamp landing coords.
-	if isSeriaRoomArea(src) && r.Flag == protocol.AreaChangeFlagSeriaWarp {
+	seriaReturnCrossArea := false
+	atReturnWarp := src.SeriaReturnWarp && inReturnWarpBoundsWithMargin(src, old.X, old.Y, s.Rules.PortalMargin)
+	// Seria's Room right-side Warp Gate ("传送阵", CMD 36 Flag == 5, TailFlags[0] == 5)
+	// teleports directly from any Seria's Room to any valid catalog destination whose
+	// level and quest requirements are satisfied. Notice that bottom-exit return warps
+	// triggered by ACK 1418 also carry Flag == 5 (with TailFlags[0] == 0), so distinguish
+	// them via TailFlags[0] and return-warp proximity.
+	if isSeriaRoomArea(src) && (r.TailFlags[0] == protocol.AreaChangeFlagSeriaWarp || (r.Flag == protocol.AreaChangeFlagSeriaWarp && !atReturnWarp)) {
 		if !s.Rules.RequirePortalProximity || nearSeriaWarpGate(src, old.X, old.Y, s.Rules.PortalMargin) {
 			adjacent = true
 			seriaWarp = true
@@ -127,25 +129,25 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 			}
 		}
 	}
-	// A source Seria return warp targets the saved origin, never an arbitrary
-	// client-selected map. Its animated portal condition remains explicit.
-	if old.Return != nil && src.SeriaReturnWarp && r.Flag != protocol.AreaChangeFlagSeriaWarp && old.Return.Town == r.Town && old.Return.Area == r.Area {
-		if !s.Rules.RequirePortalProximity {
-			adjacent = true
-		} else {
-			for _, rect := range src.ReturnWarpBounds {
-				if Contains(rect, old.X, old.Y, s.Rules.PortalMargin) {
-					adjacent = true
-				}
+	// A source Seria return warp targets the saved origin town (either the exact saved
+	// origin area or that town's Seria-door entry area such as area 0). Its bottom
+	// portal condition remains explicit.
+	if old.Return != nil && src.SeriaReturnWarp && !seriaWarp && r.TailFlags[0] != protocol.AreaChangeFlagSeriaWarp && old.Return.Town == r.Town {
+		inReturnBounds := !s.Rules.RequirePortalProximity || atReturnWarp
+		if inReturnBounds {
+			if old.Return.Area == r.Area {
+				adjacent = true
+				// The Seria map selector may supply its generic animation landing
+				// point (live17: 746,157), which is outside this source town's
+				// walkable geometry. Restore this character's validated saved
+				// origin instead. Destination/portal ownership is still checked.
+				next.X, next.Y = old.Return.X, old.Return.Y
+				next.Return = nil
+			} else if r.Area == 0 || areaHasPortalTo(dest, src.Town, src.Area) {
+				adjacent = true
+				seriaReturnCrossArea = true
+				next.Return = nil
 			}
-		}
-		if adjacent {
-			// The Seria map selector may supply its generic animation landing
-			// point (live17: 746,157), which is outside this source town's
-			// walkable geometry. Restore this character's validated saved
-			// origin instead. Destination/portal ownership is still checked.
-			next.X, next.Y = old.Return.X, old.Return.Y
-			next.Return = nil
 		}
 	}
 	if !adjacent {
@@ -156,7 +158,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	// (e.g. Elvengard 38/0 -> 38/3 lands inside return portal [207,134,120,40]
 	// slightly above walkable [207,165,120,30]). Clamp legitimate portal landings
 	// onto the nearest walkable point while still rejecting arbitrary far-out coordinates.
-	if !Walkable(dest, next.X, next.Y) && (seriaWarp || nearDestinationEntry(dest, next.X, next.Y)) {
+	if !Walkable(dest, next.X, next.Y) && (seriaWarp || seriaReturnCrossArea || nearDestinationEntry(dest, next.X, next.Y)) {
 		if sx, sy, ok := nearestWalkable(dest, int32(next.X), int32(next.Y)); ok {
 			next.X, next.Y = sx, sy
 		}
@@ -407,12 +409,37 @@ func areaHasPortalTo(a catalog.WorldArea, town, area uint32) bool {
 }
 
 func inReturnWarpBounds(a catalog.WorldArea, x, y uint16) bool {
+	return inReturnWarpBoundsWithMargin(a, x, y, 0)
+}
+
+func inReturnWarpBoundsWithMargin(a catalog.WorldArea, x, y, margin uint16) bool {
 	for _, rw := range a.ReturnWarpBounds {
-		if Contains(rw, x, y, 0) {
+		if Contains(rw, x, y, margin) {
 			return true
 		}
 	}
 	return false
+}
+
+// SeriaReturnTown resolves the destination town for CMD 1418 (0x58a) when exiting
+// Seria's Room via its bottom exit trigger.
+func (s *Service) SeriaReturnTown(pos storage.WorldPosition) (uint32, error) {
+	src, ok := s.Catalog.Areas[catalog.AreaKey(pos.Town, pos.Area)]
+	if !ok || !isSeriaRoomArea(src) {
+		return 0, errors.New("not in a Seria room")
+	}
+	if src.SeriaReturnWarp && pos.Return != nil && pos.Return.Town != 0 {
+		return pos.Return.Town, nil
+	}
+	for _, p := range src.Portals {
+		if p.Town != 0 {
+			return p.Town, nil
+		}
+	}
+	if pos.Town != 0 {
+		return pos.Town, nil
+	}
+	return 0, errors.New("seria return town unresolved")
 }
 
 // nearSeriaWarpGate reports whether (x, y) is near the right-side Warp Gate

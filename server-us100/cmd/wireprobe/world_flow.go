@@ -234,3 +234,16 @@ func (w *worldSession) settleProximityObjectives(ctx context.Context, send func(
 	event(map[string]any{"kind": "quest_proximity_advanced", "character_id": w.role.ID, "quests": advanced, "position": w.state.Position})
 	return nil
 }
+
+func (w *worldSession) handleSeriaReturnTown(send func(byte, uint16, []byte) error, event func(map[string]any)) error {
+	if w.role.ID == 0 {
+		return errors.New("seria return town before character selection")
+	}
+	town, err := w.service.SeriaReturnTown(w.state.Position)
+	if err != nil {
+		event(map[string]any{"kind": "seria_return_town_refused", "character_id": w.role.ID, "position": w.state.Position, "reason": err.Error()})
+		return send(1, protocol.CmdSeriaReturnTown, protocol.SeriaReturnTownRefused(4))
+	}
+	event(map[string]any{"kind": "seria_return_town_sent", "character_id": w.role.ID, "town": town, "position": w.state.Position})
+	return send(1, protocol.CmdSeriaReturnTown, protocol.SeriaReturnTownSuccess(town))
+}

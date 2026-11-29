@@ -30,4 +30,10 @@ func TestUserAreaNativeReaderSequence(t *testing.T) {
 	if e != nil || hex.EncodeToString(p) != "0007002600000003000000" {
 		t.Fatalf("area refusal %x %v", p, e)
 	}
+	if got := hex.EncodeToString(SeriaReturnTownSuccess(40)); got != "0128000000" {
+		t.Fatalf("seria return town success %s", got)
+	}
+	if got := hex.EncodeToString(SeriaReturnTownRefused(4)); got != "000400" {
+		t.Fatalf("seria return town refused %s", got)
+	}
 }

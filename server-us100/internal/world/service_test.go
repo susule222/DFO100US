@@ -377,3 +377,94 @@ func TestSeriaRoomWarpGateTransitions(t *testing.T) {
 		t.Fatalf("dedicated Seria Flag=5 warp did not clamp onto walkable 51/1: %+v", gotDedicated)
 	}
 }
+
+func TestSeriaReturnTownAndBottomExit(t *testing.T) {
+	cat, err := catalog.LoadWorld("../../configs/us100/world.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "seria_bottom.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	acctID, err := store.DevelopmentAccount(ctx, "seria-bottom-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Returner",
+		ConfigVersion: cat.Source.Checksum,
+		State:         []byte(`{"level":30}`),
+	}, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AcceptQuest(ctx, acctID, role.ID, 3156, cat.Source.Checksum, 1, 100, nil, 0, "test-model"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitQuestReward(ctx, acctID, role.ID, 3156, cat.Source.Checksum, "test-model", "test-reward", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		return cur.State, json.RawMessage(`{}`), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	owner := QuestAccess{Account: acctID, Character: role.ID}
+	s := Service{Store: store, Catalog: cat, Rules: Rules{RequirePortalProximity: true, PortalMargin: 32}}
+
+	// 1. Return town resolution inside 38/1 (shared Seria's Room) from West Coast 40/0.
+	seriaFrom40 := storage.WorldPosition{
+		Town:   38,
+		Area:   1,
+		X:      544,
+		Y:      363,
+		Return: &storage.WorldReturn{Town: 40, Area: 0, X: 541, Y: 174},
+	}
+	town, err := s.SeriaReturnTown(seriaFrom40)
+	if err != nil || town != 40 {
+		t.Fatalf("SeriaReturnTown(38/1 -> 40) got town=%d err=%v", town, err)
+	}
+
+	// 2. Client emits CMD 36 (Flag=5, TailFlags=[0,0]) after ACK 1418 when walking
+	//    into 38/1's bottom ReturnWarpBounds [472, 323, 150, 40]. Must restore Return (40/0).
+	out, err := s.Transition(30, seriaFrom40, protocol.AreaChangeRequest{
+		Town:         40,
+		Area:         0,
+		X:            541,
+		Y:            174,
+		Flag:         protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 38,
+		PreviousArea: 1,
+	}, owner)
+	if err != nil || out.Town != 40 || out.Area != 0 || out.X != 541 || out.Y != 174 || out.Return != nil {
+		t.Fatalf("Seria bottom exit 38/1 -> 40/0 failed: out=%+v err=%v", out, err)
+	}
+
+	// 3. When saved Return was a non-gate area (40/7) and client return list exits to
+	//    West Coast area 0 (40/0), CMD 36 (Flag=5, TailFlags=[0,0]) must succeed.
+	seriaFrom40_7 := storage.WorldPosition{
+		Town:   38,
+		Area:   1,
+		X:      544,
+		Y:      311,
+		Return: &storage.WorldReturn{Town: 40, Area: 7, X: 500, Y: 200},
+	}
+	out40_0, err := s.Transition(30, seriaFrom40_7, protocol.AreaChangeRequest{
+		Town:         40,
+		Area:         0,
+		X:            541,
+		Y:            174,
+		Flag:         protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 38,
+		PreviousArea: 1,
+	}, owner)
+	if err != nil || out40_0.Town != 40 || out40_0.Area != 0 || out40_0.Return != nil || !Walkable(cat.Areas["40/0"], out40_0.X, out40_0.Y) {
+		t.Fatalf("Seria bottom exit 38/1 (from 40/7) -> 40/0 failed: out=%+v err=%v", out40_0, err)
+	}
+
+	// 4. SeriaReturnTown fails outside Seria's Room.
+	if _, err := s.SeriaReturnTown(storage.WorldPosition{Town: 40, Area: 0, X: 541, Y: 180}); err == nil {
+		t.Fatal("expected SeriaReturnTown error outside Seria's Room")
+	}
+}

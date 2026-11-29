@@ -2810,6 +2810,20 @@ func main() {
 					event(map[string]any{"kind": "story_pause_restored", "character_id": worldState.role.ID, "state": r.State, "story_kind": r.Kind})
 					continue
 				}
+				if worldState != nil && bootstrapped && frame.Type == 1 && frame.ID == protocol.CmdSeriaReturnTown {
+					if worldState.activeDungeon != nil {
+						event(map[string]any{"kind": "dungeon_world_request_pending", "id": frame.ID, "origin_preserved": true})
+						continue
+					}
+					if !verified {
+						event(map[string]any{"kind": "world_rejected", "id": frame.ID, "error": "checksum rejected"})
+						continue
+					}
+					if e := worldState.handleSeriaReturnTown(sendPayload, event); e != nil {
+						event(map[string]any{"kind": "world_error", "id": frame.ID, "error": e.Error()})
+					}
+					continue
+				}
 				if worldState != nil && bootstrapped && (frame.ID == 35 || frame.ID == 36) {
 					if worldState.activeDungeon != nil {
 						event(map[string]any{"kind": "dungeon_world_request_pending", "id": frame.ID, "origin_preserved": true})
