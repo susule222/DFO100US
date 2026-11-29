@@ -162,18 +162,19 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 }
 
 type BagEquipment struct {
-	RentalUntil  int64   `json:"neo_rental_until,omitempty"`
-	Slot         uint16  `json:"slot"`
-	Template     uint32  `json:"template"`
-	Durability   uint16  `json:"durability"`
-	CreatureID   uint32  `json:"creature_id,omitempty"`
-	Upgrade      byte    `json:"upgrade,omitempty"`
-	AmplifyType  byte    `json:"amplify_type,omitempty"`
-	AmplifyValue uint16  `json:"amplify_value,omitempty"`
-	RuneSockets  [3]byte `json:"rune_sockets,omitempty"`
-	SortLocked   bool    `json:"sort_locked,omitempty"`
-	ItemLock     byte    `json:"item_lock,omitempty"`
-	UnlockAt     int64   `json:"unlock_at,omitempty"`
+	RentalUntil   int64   `json:"neo_rental_until,omitempty"`
+	Slot          uint16  `json:"slot"`
+	Template      uint32  `json:"template"`
+	CloneTemplate uint32  `json:"clone_template,omitempty"`
+	Durability    uint16  `json:"durability"`
+	CreatureID    uint32  `json:"creature_id,omitempty"`
+	Upgrade       byte    `json:"upgrade,omitempty"`
+	AmplifyType   byte    `json:"amplify_type,omitempty"`
+	AmplifyValue  uint16  `json:"amplify_value,omitempty"`
+	RuneSockets   [3]byte `json:"rune_sockets,omitempty"`
+	SortLocked    bool    `json:"sort_locked,omitempty"`
+	ItemLock      byte    `json:"item_lock,omitempty"`
+	UnlockAt      int64   `json:"unlock_at,omitempty"`
 }
 
 // Has reports whether equipment template id exists in the loaded equipment catalog.

@@ -521,6 +521,58 @@ func (s *WearService) moveOrdinary(role storage.Character, r protocol.ItemMoveRe
 			}
 			*rows = kept
 		}
+		// Mirror native CUser::EquipItem (DFO_unpacked.exe 0x143c7d273..0x143c7d574)
+		// and CUser::UnequipItem (0x143c7b6a2) clone-avatar rules:
+		//   - Clone Avatar equipped over a worn regular Avatar -> clones its template ID.
+		//   - Clone Avatar equipped over a worn Clone Avatar -> inherits its CloneTemplate.
+		//   - Clone Avatar equipped onto an empty slot -> transparent (CloneTemplate = 0).
+		//   - Any Avatar unequipped to / moved within Space 1 -> CloneTemplate = 0.
+		if r.SourceList == 1 && r.DestinationList == 3 {
+			if a != nil {
+				if IsCloneAvatarTemplate(a.Template) {
+					if z != nil {
+						if IsCloneAvatarTemplate(z.Template) {
+							a.CloneTemplate = z.CloneTemplate
+						} else {
+							a.CloneTemplate = z.Template
+						}
+					} else {
+						a.CloneTemplate = 0
+					}
+				} else {
+					a.CloneTemplate = 0
+				}
+			}
+			if z != nil {
+				z.CloneTemplate = 0
+			}
+		} else if r.SourceList == 3 && r.DestinationList == 1 {
+			if z != nil {
+				if IsCloneAvatarTemplate(z.Template) {
+					if a != nil {
+						if IsCloneAvatarTemplate(a.Template) {
+							z.CloneTemplate = a.CloneTemplate
+						} else {
+							z.CloneTemplate = a.Template
+						}
+					} else {
+						z.CloneTemplate = 0
+					}
+				} else {
+					z.CloneTemplate = 0
+				}
+			}
+			if a != nil {
+				a.CloneTemplate = 0
+			}
+		} else {
+			if a != nil {
+				a.CloneTemplate = 0
+			}
+			if z != nil {
+				z.CloneTemplate = 0
+			}
+		}
 		replaceAvatar(r.SourceList, r.SourceSlot, z)
 		replaceAvatar(r.DestinationList, r.DestinationSlot, a)
 		return SaveBag(role.State, b)

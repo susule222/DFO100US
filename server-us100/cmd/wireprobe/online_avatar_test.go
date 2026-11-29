@@ -4,6 +4,7 @@ import (
 	"context"
 	"dfolan/internal/admin"
 	"dfolan/internal/catalog"
+	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
@@ -166,5 +167,204 @@ func TestOnlineAvatarGrantPushAndEquip(t *testing.T) {
 		if gotCount := plan[4].Payload[eqCountOffset]; gotCount != step.want {
 			t.Fatalf("step %d: mode-0 appearance count=%d want=%d", i, gotCount, step.want)
 		}
+	}
+}
+
+func TestCloneAvatarEquipInheritUnequipAndReloginAppearance(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "clone_avatar.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	accID, err := store.DevelopmentAccount(ctx, "cloneuser")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join("..", "..", "configs", "us100")
+	charCat, err := catalog.LoadCharacters(filepath.Join(cfg, "characters.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gear, err := inventory.LoadEquipmentCatalog(filepath.Join(cfg, "equipment.generated.json"), charCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules, err := inventory.LoadBagRules(filepath.Join(cfg, "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wearRules, err := inventory.LoadWearRules(filepath.Join(cfg, "rules.wear.json"), charCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	charSvc := &character.Service{
+		Store:     store,
+		Catalog:   charCat,
+		Rules:     character.Rules{MaxCharacters: 4, InitialLevel: 1},
+		Equipment: gear,
+		V224:      true,
+	}
+	wearSvc := &inventory.WearService{
+		Store:       store,
+		Catalog:     gear,
+		Professions: charCat,
+		BagRules:    bagRules,
+		Rules:       wearRules,
+	}
+	prof := charCat.Professions[0]
+	initState, err := json.Marshal(character.State{
+		Level:         1,
+		Attributes:    prof.InitialAttributes,
+		InitialSkills: prof.InitialSkills,
+		SourceSHA256:  prof.RawSHA256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "CloneHero",
+		Profession:    0,
+		ConfigVersion: charCat.Source.Checksum,
+		State:         initState,
+	}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 10
+
+	// Seed avatar bag with 1 regular waist avatar (101530876) and 2 clone waist avatars (42613, 42614).
+	seedBag := inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Avatars: []inventory.BagEquipment{
+			{Slot: 0, Template: 101530876},
+			{Slot: 1, Template: 42613},
+			{Slot: 2, Template: 42614},
+		},
+	}
+	if role, _, err = store.CommitCharacterEvent(ctx, accID, role.ID, role.ConfigVersion, "seed-clone-avatars", "test-seed", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		raw, err := inventory.SaveBag(current.State, seedBag)
+		return raw, json.RawMessage(`{}`), err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 10
+
+	w := worldSession{
+		role:       role,
+		characters: charSvc,
+		channelCtx: [2]byte{1, 10},
+	}
+	var moves equipmentSession
+
+	sendMove := func(srcList byte, srcSlot uint16, srcItem uint32, dstList byte, dstSlot uint16, dstItem uint32) []outboundPacket {
+		t.Helper()
+		p := make([]byte, 29)
+		p[0] = srcList
+		binary.LittleEndian.PutUint16(p[1:], srcSlot)
+		binary.LittleEndian.PutUint32(p[3:], srcItem)
+		binary.LittleEndian.PutUint32(p[7:], 1)
+		p[11] = dstList
+		binary.LittleEndian.PutUint16(p[12:], dstSlot)
+		binary.LittleEndian.PutUint32(p[14:], dstItem)
+		binary.LittleEndian.PutUint32(p[22:], 0xffffffff)
+		plan, err := moves.handle(wearSvc, &w, p, p)
+		if err != nil {
+			t.Fatalf("CMD19 (%d:%d[%d] -> %d:%d[%d]) failed: %v", srcList, srcSlot, srcItem, dstList, dstSlot, dstItem, err)
+		}
+		return plan
+	}
+
+	mode0SlotLook := func(payload []byte) (slot byte, item, look uint32) {
+		t.Helper()
+		eqCountOffset := 138 + len(w.role.Name) + 5
+		if payload[eqCountOffset] != 1 {
+			t.Fatalf("mode-0 appearance count=%d want=1", payload[eqCountOffset])
+		}
+		row := payload[eqCountOffset+1 : eqCountOffset+1+31]
+		return row[0], binary.LittleEndian.Uint32(row[1:5]), binary.LittleEndian.Uint32(row[22:26])
+	}
+
+	// 1. Equip regular avatar 101530876 into worn slot 7.
+	plan := sendMove(1, 0, 101530876, 3, 7, 0)
+	if slot, item, look := mode0SlotLook(plan[4].Payload); slot != 7 || item != 101530876 || look != 0 {
+		t.Fatalf("after regular equip: slot=%d item=%d look=%d", slot, item, look)
+	}
+
+	// 2. Equip clone avatar 42613 over worn regular avatar 101530876 -> clones 101530876!
+	plan = sendMove(1, 1, 42613, 3, 7, 101530876)
+	bag, err := inventory.ReadBag(w.role.State)
+	if err != nil || len(bag.WornAvatars) != 1 || bag.WornAvatars[0].Template != 42613 || bag.WornAvatars[0].CloneTemplate != 101530876 {
+		t.Fatalf("after clone equip: worn=%+v err=%v", bag.WornAvatars, err)
+	}
+	if slot, item, look := mode0SlotLook(plan[4].Payload); slot != 7 || item != 42613 || look != 101530876 {
+		t.Fatalf("live NOTI 2 mode-0 after clone equip: slot=%d item=%d look=%d want=(7,42613,101530876)", slot, item, look)
+	}
+
+	// Verify re-login NOTI 2 mode-1 (EntryAdditionStatsUS100) carries CloneTemplate=101530876 at wornRow+24..28.
+	addBody, err := charSvc.EntryAdditionStatsUS100(w.role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wornCountOff := 42 + 89 + 1
+	if addBody[wornCountOff] != 1 {
+		t.Fatalf("mode-1 worn count=%d want=1", addBody[wornCountOff])
+	}
+	mode1Row := addBody[wornCountOff+1 : wornCountOff+1+107]
+	if mode1Row[0] != 7 || binary.LittleEndian.Uint32(mode1Row[1:5]) != 42613 || binary.LittleEndian.Uint32(mode1Row[24:28]) != 101530876 {
+		t.Fatalf("mode-1 worn row mismatch: slot=%d tpl=%d clone=%d", mode1Row[0], binary.LittleEndian.Uint32(mode1Row[1:5]), binary.LittleEndian.Uint32(mode1Row[24:28]))
+	}
+
+	// Verify character select NOTI 2 mode-2 carries CloneItem=101530876.
+	rosterBody, err := charSvc.List(ctx, accID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Header(15) + slot(2) + nameLen(4) + name + 6B + 8B -> eqCount
+	rosterEqCountOff := 15 + 2 + 4 + len(w.role.Name) + 6 + 8
+	if rosterBody[rosterEqCountOff] != 1 {
+		t.Fatalf("mode-2 roster appearance count=%d want=1", rosterBody[rosterEqCountOff])
+	}
+	rosterRow := rosterBody[rosterEqCountOff+1 : rosterEqCountOff+1+31]
+	if rosterRow[0] != 7 || binary.LittleEndian.Uint32(rosterRow[1:5]) != 42613 || binary.LittleEndian.Uint32(rosterRow[22:26]) != 101530876 {
+		t.Fatalf("mode-2 roster row mismatch: slot=%d tpl=%d clone=%d", rosterRow[0], binary.LittleEndian.Uint32(rosterRow[1:5]), binary.LittleEndian.Uint32(rosterRow[22:26]))
+	}
+
+	// 3. Equip second clone avatar 42614 over worn clone avatar 42613 -> inherits 101530876, clears 42613 in bag!
+	plan = sendMove(1, 2, 42614, 3, 7, 42613)
+	bag, err = inventory.ReadBag(w.role.State)
+	if err != nil || bag.WornAvatars[0].Template != 42614 || bag.WornAvatars[0].CloneTemplate != 101530876 {
+		t.Fatalf("after clone-over-clone swap: worn=%+v err=%v", bag.WornAvatars, err)
+	}
+	for _, av := range bag.Avatars {
+		if av.Template == 42613 && av.CloneTemplate != 0 {
+			t.Fatalf("replaced clone avatar in bag retained CloneTemplate=%d", av.CloneTemplate)
+		}
+	}
+	if slot, item, look := mode0SlotLook(plan[4].Payload); slot != 7 || item != 42614 || look != 101530876 {
+		t.Fatalf("live NOTI 2 mode-0 after clone-over-clone: slot=%d item=%d look=%d", slot, item, look)
+	}
+
+	// 4. Unequip worn clone avatar 42614 to empty bag slot 0 (drag 3 -> 1) -> clears CloneTemplate!
+	plan = sendMove(3, 7, 42614, 1, 0, 0)
+	bag, err = inventory.ReadBag(w.role.State)
+	if err != nil || len(bag.WornAvatars) != 0 {
+		t.Fatalf("after unequip clone: worn=%+v err=%v", bag.WornAvatars, err)
+	}
+	for _, av := range bag.Avatars {
+		if av.CloneTemplate != 0 {
+			t.Fatalf("bag avatar retained CloneTemplate: %+v", av)
+		}
+	}
+
+	// 5. Re-equip clone avatar 42614 onto empty slot 7 -> transparent (CloneTemplate=0).
+	plan = sendMove(1, 0, 42614, 3, 7, 0)
+	if slot, item, look := mode0SlotLook(plan[4].Payload); slot != 7 || item != 42614 || look != 0 {
+		t.Fatalf("clone onto empty slot should be transparent: slot=%d item=%d look=%d", slot, item, look)
 	}
 }

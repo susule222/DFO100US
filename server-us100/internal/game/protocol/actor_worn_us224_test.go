@@ -68,3 +68,55 @@ func TestActorWornUS224EntryEquipmentAndSuffix(t *testing.T) {
 		}
 	}
 }
+
+func TestActorWornAndAppearanceCloneLookUS224(t *testing.T) {
+	// 1. Mode-1 (appendActorWornUS224):
+	//    - Non-aura avatar (slot 7): 107 bytes, CloneTemplate at row+24..28.
+	//    - Aura avatar (slot 9) with CloneTemplate > 0: 111 bytes (+4B u32(0) emblem len at row+28..32).
+	worn := []ActorWornUS224{
+		{Slot: 7, Template: 42613, CloneTemplate: 101530876, Avatar: true},
+		{Slot: 9, Template: 101590001, CloneTemplate: 501590378, Avatar: true},
+	}
+	raw, err := appendActorWornUS224(nil, worn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1B count + 107B slot7 + 111B slot9 + 13B shared tail = 232 bytes.
+	if len(raw) != 1+107+111+13 {
+		t.Fatalf("mode-1 worn len=%d want=%d", len(raw), 1+107+111+13)
+	}
+	row7 := raw[1 : 1+107]
+	if got := binary.LittleEndian.Uint32(row7[24:28]); got != 101530876 {
+		t.Fatalf("slot 7 mode-1 CloneTemplate=%d want=101530876", got)
+	}
+	row9 := raw[1+107 : 1+107+111]
+	if got := binary.LittleEndian.Uint32(row9[24:28]); got != 501590378 {
+		t.Fatalf("slot 9 mode-1 CloneTemplate=%d want=501590378", got)
+	}
+	if got := binary.LittleEndian.Uint32(row9[28:32]); got != 0 {
+		t.Fatalf("slot 9 mode-1 extra emblem len=%d want=0", got)
+	}
+
+	// 2. Mode-0 / Mode-2 (appendAppearanceRowsV224):
+	//    - Non-aura avatar (slot 7): 31 bytes, CloneItem at row+22..26.
+	//    - Aura avatar (slot 9) with CloneItem > 0: 35 bytes (+4B u32(0) emblem len at row+26..30).
+	app, err := appendAppearanceRowsV224(nil, []Equipment{
+		{Slot: 7, Item: 42613, CloneItem: 101530876},
+		{Slot: 9, Item: 101590001, CloneItem: 501590378},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(app) != 1+31+35 {
+		t.Fatalf("mode-0 appearance len=%d want=%d", len(app), 1+31+35)
+	}
+	if got := binary.LittleEndian.Uint32(app[1+22 : 1+26]); got != 101530876 {
+		t.Fatalf("slot 7 mode-0 CloneItem=%d want=101530876", got)
+	}
+	if got := binary.LittleEndian.Uint32(app[1+31+22 : 1+31+26]); got != 501590378 {
+		t.Fatalf("slot 9 mode-0 CloneItem=%d want=501590378", got)
+	}
+	if got := binary.LittleEndian.Uint32(app[1+31+26 : 1+31+30]); got != 0 {
+		t.Fatalf("slot 9 mode-0 extra emblem len=%d want=0", got)
+	}
+}

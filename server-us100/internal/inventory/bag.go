@@ -223,16 +223,22 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 		seen[i.Slot] = true
 	}
 	seenAvatar := map[uint16]bool{}
-	for _, i := range b.Avatars {
+	for idx, i := range b.Avatars {
 		if i.Slot >= AvatarBagCapacity || i.Template == 0 || seenAvatar[i.Slot] {
 			return b, fmt.Errorf("invalid saved avatar item")
+		}
+		if i.CloneTemplate != 0 {
+			b.Avatars[idx].CloneTemplate = 0
 		}
 		seenAvatar[i.Slot] = true
 	}
 	seen = map[uint16]bool{}
-	for _, i := range b.WornAvatars {
+	for idx, i := range b.WornAvatars {
 		if i.Slot > 11 || i.Template == 0 || seen[i.Slot] {
 			return b, fmt.Errorf("invalid saved worn avatar")
+		}
+		if i.CloneTemplate != 0 && (!IsCloneAvatarTemplate(i.Template) || IsCloneAvatarTemplate(i.CloneTemplate)) {
+			b.WornAvatars[idx].CloneTemplate = 0
 		}
 		seen[i.Slot] = true
 	}
@@ -1046,6 +1052,37 @@ func (b Bag) AvatarRows() [][protocol.CurrentItemRecordSize]byte {
 		rows = append(rows, EquipmentRow(a))
 	}
 	return rows
+}
+
+// HasAvatarTemplate reports whether the character currently holds at least one
+// copy of avatar template id in their Avatar Inventory (space 1).
+func (b Bag) HasAvatarTemplate(id uint32) bool {
+	if id == 0 {
+		return false
+	}
+	for _, a := range b.Avatars {
+		if a.Template == id {
+			return true
+		}
+	}
+	return false
+}
+
+// EffectiveCloneTemplate returns the cloned appearance template ID for a worn
+// Clone Avatar, or 0 if the item is not a Clone Avatar, has no valid cloned
+// look, or the cloned source avatar is no longer present in the Avatar Bag
+// (matching the native client rule: "如被复制的装扮消失，则重新登录后外观恢复透明").
+func (b Bag) EffectiveCloneTemplate(item BagEquipment) uint32 {
+	if item.CloneTemplate == 0 || item.CloneTemplate == 0xffffffff || item.CloneTemplate == 0xfffffffe {
+		return 0
+	}
+	if !IsCloneAvatarTemplate(item.Template) || IsCloneAvatarTemplate(item.CloneTemplate) {
+		return 0
+	}
+	if !b.HasAvatarTemplate(item.CloneTemplate) {
+		return 0
+	}
+	return item.CloneTemplate
 }
 
 // AddAvatars places one or more avatar templates into free slots in space 1

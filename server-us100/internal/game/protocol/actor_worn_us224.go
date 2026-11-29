@@ -8,12 +8,13 @@ import "fmt"
 // talismans 33..35) using a different schema from mode 0 and the 177-byte
 // Space 3 record.
 type ActorWornUS224 struct {
-	Slot       uint16
-	Template   uint32
-	Durability uint16
-	Upgrade    byte
-	Avatar     bool
-	CreatureID uint32 // slot 26 ([creature], type 0x1a at 0x1434eb0b1 -> 0x14391da90)
+	Slot          uint16
+	Template      uint32
+	CloneTemplate uint32 // avatar slots 0..11: secondary appearance template (0x1434eafcb -> SetCloneAvatar 0x14400a340)
+	Durability    uint16
+	Upgrade       byte
+	Avatar        bool
+	CreatureID    uint32 // slot 26 ([creature], type 0x1a at 0x1434eb0b1 -> 0x14391da90)
 }
 
 func appendActorWornUS224(p []byte, worn []ActorWornUS224) ([]byte, error) {
@@ -38,7 +39,17 @@ func appendActorWornUS224(p []byte, worn []ActorWornUS224) ([]byte, error) {
 		p = add16(append(p, w.Upgrade), w.Durability)
 		p = append(p, 0, 0)                // flags
 		p = append(p, make([]byte, 10)...) // ten one-byte item details
-		p = add32(add32(p, 0), 0)          // no secondary appearance template or extra data
+		var cloneLook uint32
+		if w.Avatar && w.CloneTemplate != 0 && w.CloneTemplate != 0xffffffff && w.CloneTemplate != 0xfffffffe {
+			cloneLook = w.CloneTemplate
+		}
+		p = add32(p, cloneLook) // 0x1434eafcb -> [rsp+0x78] -> 0x1434eba17 SetCloneAvatar(0x14400a340)
+		if cloneLook != 0 && w.Slot == 9 {
+			// 0x1434eafd0..0x1434eaff1: slot 9 ([aurora avatar]) with lookTemplate > 0
+			// calls 0x143a4cd70(emblemVec, lookTemplate, 3) -> reads u32 emblemLen + bytes.
+			p = add32(p, 0)
+		}
+		p = add32(p, 0) // 0x1434eaffa -> [rbp-0x4c]
 		p = add16(append(p, 0, 0), 0)
 		if w.Avatar {
 			// 0x1434eb03d / 0x1434eb060 -> 0x143ad3a70 ([item+0x828] <= 0xb:

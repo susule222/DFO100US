@@ -97,8 +97,9 @@ func CreateSuccess(slot uint16, name string) []byte { return addName(add16([]byt
 func Refusal(code uint16) []byte                    { return add16([]byte{0}, code) }
 
 type Equipment struct {
-	Slot byte
-	Item uint32
+	Slot      byte
+	Item      uint32
+	CloneItem uint32
 }
 type CharacterRow struct {
 	Slot             uint16

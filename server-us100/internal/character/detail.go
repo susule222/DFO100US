@@ -102,11 +102,12 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 			continue
 		}
 		worn = append(worn, protocol.ActorWornUS224{
-			Slot:       item.Slot,
-			Template:   item.Template,
-			Durability: item.Durability,
-			Upgrade:    item.EffectiveUpgrade(),
-			Avatar:     true,
+			Slot:          item.Slot,
+			Template:      item.Template,
+			CloneTemplate: bag.EffectiveCloneTemplate(item),
+			Durability:    item.Durability,
+			Upgrade:       item.EffectiveUpgrade(),
+			Avatar:        true,
 		})
 	}
 	for _, item := range bag.Worn {

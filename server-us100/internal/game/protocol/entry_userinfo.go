@@ -65,10 +65,11 @@ func WithUserInfoContext(payload []byte, context [2]byte) []byte {
 // by native helper 0x143803660 (shared by NOTI 2 mode 0 at 0x14380848a and
 // NOTI 2 mode 2 roster row parser at 0x143807725):
 //
-//	u8 count, followed by 31 bytes per visual slot (when dyeLen == 0 and
-//	lookTemplate == 0):
+//	u8 count, followed by 31 bytes per visual slot (plus an extra u32(0) emblem
+//	length immediately after lookTemplate when slot == 9 and lookTemplate > 0):
 //	  u8 slot, u32 itemID, u32 dyeLen(0), u8 upgradeFlag(0), u8(0), u8(0),
-//	  [10]byte(0), u32 lookTemplate(0), u32(0), u8(0).
+//	  [10]byte(0), u32 lookTemplate, [u32(0) if slot==9 && lookTemplate>0],
+//	  u32(0), u8(0).
 func appendAppearanceRowsV224(p []byte, equipment []Equipment) ([]byte, error) {
 	if len(equipment) > mode0AppearanceSlotLimit {
 		return nil, fmt.Errorf("mode-0 appearance row count %d exceeds %d", len(equipment), mode0AppearanceSlotLimit)
@@ -87,7 +88,16 @@ func appendAppearanceRowsV224(p []byte, equipment []Equipment) ([]byte, error) {
 		p = add32(p, 0) // 0x143a4cdb0 -> 0x144e6eda0: dye length 0
 		p = append(p, 0, 0, 0)
 		p = append(p, make([]byte, 10)...)
-		p = add32(p, 0) // look template (0 keeps default -1 and skips slot-9 emblem read at 0x14380384c)
+		var lookTemplate uint32
+		if eq.Slot < 12 && eq.CloneItem != 0 && eq.CloneItem != 0xffffffff && eq.CloneItem != 0xfffffffe {
+			lookTemplate = eq.CloneItem
+		}
+		p = add32(p, lookTemplate) // 0x143803843 -> [userInfo + slot*4 + 0x144] (CTownUser clone appearance)
+		if lookTemplate != 0 && eq.Slot == 9 {
+			// 0x143803848..0x143803866: slot 9 ([aurora avatar]) with lookTemplate > 0
+			// calls 0x143a4cd70(emblemVec, lookTemplate, 3) -> reads u32 emblemLen + bytes.
+			p = add32(p, 0)
+		}
 		p = add32(p, 0)
 		p = append(p, 0)
 	}

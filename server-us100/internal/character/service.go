@@ -335,15 +335,22 @@ func (s *Service) isAuraExplicitlyHidden(accountID, charID int64) bool {
 }
 
 func mode0Appearance(bag inventory.Bag) []protocol.Equipment {
-	bySlot := map[byte]uint32{}
+	bySlot := map[byte]protocol.Equipment{}
 	for _, item := range bag.WornAvatars {
 		if (item.Slot <= 11 || item.Slot == 26 || item.Slot == 32) && item.Template != 0 {
-			bySlot[byte(item.Slot)] = item.Template
+			bySlot[byte(item.Slot)] = protocol.Equipment{
+				Slot:      byte(item.Slot),
+				Item:      item.Template,
+				CloneItem: bag.EffectiveCloneTemplate(item),
+			}
 		}
 	}
 	for _, item := range bag.Worn {
 		if (item.Slot == 12 || item.Slot == 13 || item.Slot == 26 || item.Slot == 32) && item.Template != 0 {
-			bySlot[byte(item.Slot)] = item.Template
+			bySlot[byte(item.Slot)] = protocol.Equipment{
+				Slot: byte(item.Slot),
+				Item: item.Template,
+			}
 		}
 	}
 	if len(bySlot) == 0 {
@@ -356,7 +363,7 @@ func mode0Appearance(bag inventory.Bag) []protocol.Equipment {
 	sort.Ints(slots)
 	out := make([]protocol.Equipment, 0, len(slots))
 	for _, slot := range slots {
-		out = append(out, protocol.Equipment{Slot: byte(slot), Item: bySlot[byte(slot)]})
+		out = append(out, bySlot[byte(slot)])
 	}
 	return out
 }
