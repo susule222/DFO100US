@@ -29,11 +29,40 @@ const (
 	CmdAdventureWeeklyConfig uint16 = 783 // 0x30f (0x141faf335): save 5 pinned weekly dungeon column IDs
 
 	// Squad / Elite Characters (0x1400090db..0x14000914b)
-	CmdSquadSave  uint16 = 1718 // 0x6b6 (0x141199c90): save elite squad slots
-	CmdSquadQuery uint16 = 1810 // 0x712 (0x141199de0): query elite squad
-	NotiSquadSync uint16 = 1889 // 0x761 (0x14119aa70): refresh Squad tab UI in window 0x199
+	CmdSquadSave    uint16 = 1718 // 0x6b6 (0x141199c90): save elite squad slots (0x213 bytes)
+	CmdSquadQuery   uint16 = 1810 // 0x712 (0x141199de0): query elite squad
+	NotiSquadMember uint16 = 1887 // 0x75f (0x14119ab80): elite squad member update
+	NotiSquadClear  uint16 = 1888 // 0x760 (0x14119ab00): clear elite squad map before sync
+	NotiSquadSync   uint16 = 1889 // 0x761 (0x14119aa70): refresh Squad tab UI in window 0x199
 
-	// Arad Adventure / Expedition tab (0x142854350)
+	// Explorer Club Achievements & Main Challenge (0x140773c3f..0x140779010)
+	CmdAdventureAchievementClaim   uint16 = 1982 // 0x7be (0x140777b30): claim achievement/challenge reward
+	CmdAdventureMainChallengeSet   uint16 = 1983 // 0x7bf (0x1407784e0): pin/set Main Challenge on Tab 1
+	NotiAdventureAchievements      uint16 = 2175 // 0x87f (0x140778540): local account achievements/challenges sync
+	NotiAdventureAchievementsOther uint16 = 2176 // 0x880 (0x140778560): inspected player achievements sync
+	NotiAdventureAchievementStage  uint16 = 2177 // 0x881 (0x140779010): achievement stage/point toast
+
+	// Arad Adventure 2020 (Tab 5: 冒险 — 佣兵/冒险团出征/讨伐战, 0x140f9..0x140fb & 0x140b7..)
+	CmdAradAdventureBattleStart uint16 = 1793 // 0x701 (0x140f9f6e0): start adventure dungeon/battle
+	CmdAradAdventureBattleClaim uint16 = 1794 // 0x702 (0x140f9efd0): claim adventure battle reward
+	CmdAradAdventurePartySet    uint16 = 1795 // 0x703 (0x140fa7105): set expedition/adventure party
+	CmdAradAdventureFormation   uint16 = 1798 // 0x706 (0x140fa6d67): save 0x49-byte party formation
+	CmdAradAdventureMercRecruit uint16 = 1799 // 0x707 (0x140f9eee0): recruit/rename mercenary
+	CmdAradAdventureModeToggle  uint16 = 1800 // 0x708 (0x140f9eb50): query/toggle adventure mode
+	CmdAradAdventureAction1     uint16 = 1801 // 0x709 (0x140fa722d): adventure slot action
+	CmdAradAdventureAction2     uint16 = 1802 // 0x70a (0x140f9f960): adventure cancel/action
+	CmdAradAdventureRewardClaim uint16 = 1805 // 0x70d (0x140f9f870): claim adventure reward
+	CmdAradAdventureTutorial    uint16 = 1832 // 0x728 (0x140b7e77d): complete/ack adventure tutorial
+	CmdAradAdventureSubjugStop  uint16 = 1834 // 0x72a (0x140f9f7f0): stop subjugation/expedition slot
+	CmdAradAdventureSubjugClaim uint16 = 1835 // 0x72b (0x140f9f420): claim completed subjugation/expedition
+	CmdAradAdventureSubjugStart uint16 = 1836 // 0x72c (0x140f9ebb0): start subjugation/expedition slot
+	CmdAradAdventureSync        uint16 = 1876 // 0x754 (0x140f9fab1): request Arad Adventure state refresh
+	NotiAradAdventureTutorial   uint16 = 1873 // 0x751 (0x140b7d8d0): adventure tutorial state (u32 + u8)
+	NotiAradAdventureNotice     uint16 = 1894 // 0x766 (0x140b7e150): adventure notice flag (u8)
+	NotiAradAdventureBoard      uint16 = 1969 // 0x7b1 (0x140f9faf0): adventure/subjugation board (u32 + 0x1f50B)
+	NotiAradAdventureMercs      uint16 = 1970 // 0x7b2 (0x140f9fbe0): mercenary/dungeon entrance table (0x800B)
+
+	// Legacy Arad Adventure / Expedition tab (0x142854350)
 	// Note: 1438 is CmdStoryDigestUpdate (cinematics.go), NOT an Explorer Club command.
 	CmdAdventureExpeditionSet  uint16 = 1452 // 0x5ac (0x142856970): party/expedition ack
 	CmdAdventureExpeditionRun  uint16 = 1453 // 0x5ad (0x142855fc0): run/claim expedition
@@ -46,6 +75,10 @@ const (
 //   AdventurerInfo: 0x2574 bytes (0x141fa0930 + 0x141fae0e0..0x141fae604)
 //   CollectionEntry: 0x34 (52) bytes (0x141fa0fe0)
 //   LevelExpBlob: 0x28 (40) bytes (0x141fad500..0x141fad651)
+//   DetailEntryBlob: 0x81 (129) bytes (0x141fa2da0..0x141fa2f82)
+//   AradAdventureBoard: 0x1f50 (2 * 0xfa8) bytes (0x140f9faf0)
+//   AradAdventureMercs: 0x800 (256 * 8) bytes (0x140f9fbe0)
+//   SquadSaveBlob: 0x213 (531) bytes (0x14119bd10 / 0x1411a19ec)
 const (
 	AdventurerInfoBlobSize      = 0x2574
 	AdventureCollectionSlotSize = 0x34
@@ -54,6 +87,13 @@ const (
 	AdventureShopBuyMaxEntries  = 512
 	AdventureMarkerMaxSlots     = 20
 	AdventureLevelExpBlobSize   = 0x28
+	AdventureDetailBlobSize     = 0x81
+	AradAdventureTabSize        = 0xfa8
+	AradAdventureBoardSize      = 0x1f50
+	AradAdventureSlotStride     = 0xc8
+	AradAdventureSlotsPerTab    = 10
+	AradAdventureMercsSize      = 0x800
+	SquadSaveBlobSize           = 0x213
 )
 
 // AdventureCollectionEntry encodes one 52-byte (0x34) Character Collection entry
@@ -104,6 +144,55 @@ type AdventureShopPurchase struct {
 	BoughtCount  uint32
 }
 
+// AdventureDetailEntry is one entry in the Explorer Club detail map read in
+// NOTI 1331 (0x141fac42b..0x141fac47a) and ACK 1395 (0x141fa2daa..0x141fa2df9):
+// u8 key + u32 len(0x81) + [0x81]byte.
+type AdventureDetailEntry struct {
+	Key  byte
+	Data [AdventureDetailBlobSize]byte
+}
+
+// AdventureAchievementRecord represents one (id, progress, rewardState) triple
+// read by NOTI 2175 (0x140778580), ACK 1395 (0x141fa3c95), and ACK 1982 (0x140777b30).
+type AdventureAchievementRecord struct {
+	ID          uint32
+	Progress    uint32
+	RewardState uint32
+}
+
+// AdventureAchievementSnapshot encodes the exact payload consumed by 0x140778580:
+//   u32 len(LevelAchievements) + N * (u32 id, u32 progress, u32 state)
+//   u32 len(Challenges)        + M * (u32 id, u32 progress, u32 state)
+//   u32 MainChallengeID        (stored at [achMgr + 0xb8])
+//   u16 MainChallengeExtra     (stored at [achMgr + 0xbc])
+type AdventureAchievementSnapshot struct {
+	LevelAchievements  []AdventureAchievementRecord
+	Challenges         []AdventureAchievementRecord
+	MainChallengeID    uint32
+	MainChallengeExtra uint16
+}
+
+// EncodeAdventureAchievements encodes NOTI 2175 (0x87f), NOTI 2176 (0x880),
+// and the mandatory achievements trailer of ACK 1395 (0x141fa3c95 -> 0x140778580).
+func EncodeAdventureAchievements(s AdventureAchievementSnapshot) []byte {
+	p := make([]byte, 0, 4+len(s.LevelAchievements)*12+4+len(s.Challenges)*12+6)
+	p = add32(p, uint32(len(s.LevelAchievements)))
+	for _, r := range s.LevelAchievements {
+		p = add32(p, r.ID)
+		p = add32(p, r.Progress)
+		p = add32(p, r.RewardState)
+	}
+	p = add32(p, uint32(len(s.Challenges)))
+	for _, r := range s.Challenges {
+		p = add32(p, r.ID)
+		p = add32(p, r.Progress)
+		p = add32(p, r.RewardState)
+	}
+	p = add32(p, s.MainChallengeID)
+	p = add16(p, s.MainChallengeExtra)
+	return p
+}
+
 // AdventureOverview is the full Explorer Club state payload encoded into
 // NOTI 1331 (0x141fac2c0) and ACK 1395 (0x141fa2c40).
 type AdventureOverview struct {
@@ -112,14 +201,23 @@ type AdventureOverview struct {
 	Flags                [4]byte
 	ExtraU32             uint32
 	ClubName             string // max 16 bytes (0x141fa2d6f: maxLen 0x11)
-	ClubLevel            uint32 // 1..50
+	ClubLevel            uint32 // 1..60
 	ClubExp              uint64
+	ConsecutiveLoginDays uint32    // AdventurerInfo+0x0014 -> [rsi+0x140]
+	ContentMastery       [7]uint32 // 0=OptDungeon, 1=Arena, 2=Fiend, 3=Prey, 4=Sirocco, 5=Ozma, 6=Extra
 	Collection           []AdventureCollectionEntry
 	Shops                [AdventureShopSlotCount]AdventureShopBalance
 	Purchases            []AdventureShopPurchase
 	Markers              [AdventureMarkerMaxSlots][3]byte
+	MarkerClears         [AdventureMarkerMaxSlots]uint32
 	GrowthCapsuleExp     uint64
 	GrowthCapsuleClaimed uint32
+	ExtraStat            uint32 // AdventurerInfo+0x2570 -> [rsi+0x1c8]
+	DetailEntries        []AdventureDetailEntry
+	HonorRankID          uint32 // trailing u32 -> [rsi+0x1c4]
+	EmblemFrame          uint16 // trailing u16 -> [rsi+0x1c0]
+	EmblemType           byte   // trailing u8  -> [rsi+0x1c2]
+	Achievements         AdventureAchievementSnapshot
 }
 
 // EncodeAdventurerInfoBlob builds the exact 0x2574-byte (9,588-byte) AdventurerInfo
@@ -132,6 +230,14 @@ func EncodeAdventurerInfoBlob(o AdventureOverview) []byte {
 	}
 	binary.LittleEndian.PutUint32(blob[0x0000:0x0004], lvl)
 	binary.LittleEndian.PutUint64(blob[0x0008:0x0010], o.ClubExp)
+
+	// Tab 1 Basic Info: Content Mastery counts (0x141cbf750..0x141cbf8b0) &
+	// Consecutive Login Days (0x141ccc37f: [rbx+0x140] == AdventurerInfo+0x14).
+	binary.LittleEndian.PutUint32(blob[0x0010:0x0014], o.ContentMastery[0]) // Optimal Dungeon Clears -> +0x13c
+	binary.LittleEndian.PutUint32(blob[0x0014:0x0018], o.ConsecutiveLoginDays)
+	binary.LittleEndian.PutUint32(blob[0x0020:0x0024], o.ContentMastery[2]) // Fiend War -> +0x14c
+	binary.LittleEndian.PutUint32(blob[0x0024:0x0028], o.ContentMastery[3]) // Prey-Isys Raid -> +0x150
+	binary.LittleEndian.PutUint32(blob[0x002c:0x0030], o.ContentMastery[1]) // Arena / PvP -> +0x158
 
 	colCount := len(o.Collection)
 	if colCount > AdventureCollectionMaxSlots {
@@ -162,7 +268,7 @@ func EncodeAdventurerInfoBlob(o AdventureOverview) []byte {
 		binary.LittleEndian.PutUint32(blob[off+4:off+8], o.Purchases[i].BoughtCount)
 	}
 
-	// 20 collection slot markers at +0x24c0 (default index 0..19 per 0x141fae5b0).
+	// 20 slot markers / weekly dungeon descriptors at +0x24c0 (default index 0..19 per 0x141fae5b0).
 	for i := 0; i < AdventureMarkerMaxSlots; i++ {
 		off := 0x24c0 + i*3
 		m := o.Markers[i]
@@ -175,10 +281,22 @@ func EncodeAdventurerInfoBlob(o AdventureOverview) []byte {
 	// Growth Capsule accumulated EXP and claimed count (+0x2500, +0x2508).
 	binary.LittleEndian.PutUint64(blob[0x2500:0x2508], o.GrowthCapsuleExp)
 	binary.LittleEndian.PutUint32(blob[0x2508:0x250c], o.GrowthCapsuleClaimed)
+
+	// Content Mastery 4..6 (Sirocco, Ozma, 7th) at +0x2510, +0x2514, +0x251c.
+	binary.LittleEndian.PutUint32(blob[0x2510:0x2514], o.ContentMastery[4])
+	binary.LittleEndian.PutUint32(blob[0x2514:0x2518], o.ContentMastery[5])
+	binary.LittleEndian.PutUint32(blob[0x251c:0x2520], o.ContentMastery[6])
+
+	// 20 weekly dungeon clear counters paired with Markers at +0x2520..+0x256f (0x141fa31a6..0x141fa35c1).
+	for i := 0; i < AdventureMarkerMaxSlots; i++ {
+		off := 0x2520 + i*4
+		binary.LittleEndian.PutUint32(blob[off:off+4], o.MarkerClears[i])
+	}
+	binary.LittleEndian.PutUint32(blob[0x2570:0x2574], o.ExtraStat)
 	return blob
 }
 
-// AdventureOverviewBody encodes the shared body of NOTI 1331 (0x141fac2c0) and
+// AdventureOverviewBody encodes NOTI 1331 (0x141fac2c0) and the prefix of
 // ACK 1395 (0x141fa2c40, after the leading result=1 byte).
 func AdventureOverviewBody(o AdventureOverview) []byte {
 	blob := EncodeAdventurerInfoBlob(o)
@@ -186,7 +304,11 @@ func AdventureOverviewBody(o AdventureOverview) []byte {
 	if len(nameBytes) > 16 {
 		nameBytes = nameBytes[:16]
 	}
-	p := make([]byte, 0, 14+4+len(blob)+4+len(nameBytes)+9)
+	detailCount := len(o.DetailEntries)
+	if detailCount > 255 {
+		detailCount = 255
+	}
+	p := make([]byte, 0, 14+4+len(blob)+4+len(nameBytes)+2+detailCount*(1+4+AdventureDetailBlobSize)+7)
 	p = add16(p, o.ActorID)
 	p = add32(p, o.CreatedDate)
 	p = append(p, o.Flags[0], o.Flags[1], o.Flags[2], o.Flags[3])
@@ -197,20 +319,33 @@ func AdventureOverviewBody(o AdventureOverview) []byte {
 	// READ_STR (0x144e6eec0, maxLen=0x11): u32 len + bytes.
 	p = add32(p, uint32(len(nameBytes)))
 	p = append(p, nameBytes...)
-	// Detail map count (u16 = 0), trailing u32, u16, u8.
-	p = add16(p, 0)
-	p = add32(p, 0)
-	p = add16(p, 0)
-	p = append(p, 0)
+	// Detail map: u16 count + count*(u8 key + u32 0x81 + [0x81]byte).
+	p = add16(p, uint16(detailCount))
+	for i := 0; i < detailCount; i++ {
+		e := o.DetailEntries[i]
+		p = append(p, e.Key)
+		p = add32(p, AdventureDetailBlobSize)
+		p = append(p, e.Data[:]...)
+	}
+	// Trailing fields read at 0x141fa2f9b..0x141fa2fb4 / 0x141fac603..0x141fac61c:
+	// u32 HonorRankID ([rsi+0x1c4]), u16 EmblemFrame ([rsi+0x1c0]), u8 EmblemType ([rsi+0x1c2]).
+	p = add32(p, o.HonorRankID)
+	p = add16(p, o.EmblemFrame)
+	p = append(p, o.EmblemType)
 	return p
 }
 
-// AdventureOverviewAck encodes ACK 1395 (type=1, id=1395).
+// AdventureOverviewAck encodes ACK 1395 (type=1, id=1395, 0x141fa2c40):
+//   u8 1 + AdventureOverviewBody(o) + EncodeAdventureAchievements(o.Achievements).
+// Note: ACK 1395 invokes 0x140778580(cl=0) at 0x141fa3c95 immediately after reading
+// AdventureOverviewBody; omitting the Achievements trailer triggers CMD 217 overflow.
 func AdventureOverviewAck(o AdventureOverview) []byte {
 	body := AdventureOverviewBody(o)
-	p := make([]byte, 1+len(body))
-	p[0] = 1
-	copy(p[1:], body)
+	ach := EncodeAdventureAchievements(o.Achievements)
+	p := make([]byte, 0, 1+len(body)+len(ach))
+	p = append(p, 1)
+	p = append(p, body...)
+	p = append(p, ach...)
 	return p
 }
 
@@ -446,4 +581,214 @@ func AdventureExpeditionRunAck(val uint32) []byte {
 // AdventureExpeditionSyncAck encodes ACK 1700 (0x142857d90): u8 1 + u8 state.
 func AdventureExpeditionSyncAck(state byte) []byte {
 	return []byte{1, state}
+}
+
+// DecodeAdventureAchievementClaim decodes CMD 1982 (0x7be, 0x140ade177/0x140ade2d4):
+// u32 mode (1=achievement level, 2=challenge), u32 targetID.
+func DecodeAdventureAchievementClaim(p []byte) (mode, targetID uint32, err error) {
+	if len(p) < 8 {
+		return 0, 0, fmt.Errorf("short CMD 1982 payload: %d", len(p))
+	}
+	return binary.LittleEndian.Uint32(p[0:4]), binary.LittleEndian.Uint32(p[4:8]), nil
+}
+
+// AdventureAchievementClaimAck encodes ACK 1982 (0x7be, 0x140777b30):
+//   u8 1 + u32 len(levelAch) + N*(u32 id, u32 progress, u32 state)
+//        + u32 len(challenges) + M*(u32 id, u32 progress, u32 state).
+func AdventureAchievementClaimAck(levelAch, challenges []AdventureAchievementRecord) []byte {
+	p := make([]byte, 0, 1+4+len(levelAch)*12+4+len(challenges)*12)
+	p = append(p, 1)
+	p = add32(p, uint32(len(levelAch)))
+	for _, r := range levelAch {
+		p = add32(p, r.ID)
+		p = add32(p, r.Progress)
+		p = add32(p, r.RewardState)
+	}
+	p = add32(p, uint32(len(challenges)))
+	for _, r := range challenges {
+		p = add32(p, r.ID)
+		p = add32(p, r.Progress)
+		p = add32(p, r.RewardState)
+	}
+	return p
+}
+
+// DecodeAdventureMainChallengeSet decodes CMD 1983 (0x7bf, 0x140536b97): u32 challengeID.
+func DecodeAdventureMainChallengeSet(p []byte) (uint32, error) {
+	if len(p) < 4 {
+		return 0, fmt.Errorf("short CMD 1983 payload: %d", len(p))
+	}
+	return binary.LittleEndian.Uint32(p[0:4]), nil
+}
+
+// AdventureMainChallengeSetAck encodes ACK 1983 (0x7bf, 0x1407784e0): u8 1 + u32 challengeID.
+func AdventureMainChallengeSetAck(challengeID uint32) []byte {
+	p := make([]byte, 1, 5)
+	p[0] = 1
+	return add32(p, challengeID)
+}
+
+// AdventureAchievementStageNoti encodes NOTI 2177 (0x881, 0x140779010): u16 a, u16 b.
+func AdventureAchievementStageNoti(a, b uint16) []byte {
+	p := make([]byte, 0, 4)
+	p = add16(p, a)
+	p = add16(p, b)
+	return p
+}
+
+// AradAdventureSlotState describes one 0xc8-byte (200-byte) slot inside one
+// 0xfa8-byte tab of NOTI 1969 (0x140f9faf0 / 0x140fa3270 / 0x140fa6980).
+type AradAdventureSlotState struct {
+	AreaID    uint32 // +0x00 (matched by 0x140fa32c3)
+	State     uint32 // +0x3c (0=idle, 1=running, 2=completed/claimable per 0x140fa737d & 0x140fa6ec5)
+	Flag      uint32 // +0x44 (1=stoppable per 0x140fa7074)
+	StartTime uint32 // +0x04
+	EndTime   uint32 // +0x08
+	RewardCnt uint32 // +0x0c
+}
+
+// AradAdventureTabState describes one 0xfa8-byte tab in NOTI 1969 (tab 0=Adventure, tab 1=Subjugation).
+type AradAdventureTabState struct {
+	TabID uint32 // +0x00 (matched by 0x140fa3288)
+	Slots [AradAdventureSlotsPerTab]AradAdventureSlotState
+}
+
+// EncodeAradAdventureBoard encodes NOTI 1969 (0x7b1, 0x140f9faf0):
+//   u32 seasonOrTick (stored at [mgr+0x30f4]) + 2 * 0xfa8-byte tab structs (= 8020 bytes total).
+func EncodeAradAdventureBoard(seasonOrTick uint32, tabs [2]AradAdventureTabState) []byte {
+	p := make([]byte, 4+AradAdventureBoardSize)
+	binary.LittleEndian.PutUint32(p[0:4], seasonOrTick)
+	for t := 0; t < 2; t++ {
+		base := 4 + t*AradAdventureTabSize
+		tabID := tabs[t].TabID
+		if tabID == 0 {
+			tabID = uint32(t + 1)
+		}
+		binary.LittleEndian.PutUint32(p[base:base+4], tabID)
+		for s := 0; s < AradAdventureSlotsPerTab; s++ {
+			st := tabs[t].Slots[s]
+			if st.AreaID == 0 {
+				continue
+			}
+			// Slot array begins at tab + 0x10, stride 0xc8 (0x140fa32bf / 0x140fa6eb1).
+			off := base + 0x10 + s*AradAdventureSlotStride
+			binary.LittleEndian.PutUint32(p[off+0x00:off+0x04], st.AreaID)
+			binary.LittleEndian.PutUint32(p[off+0x04:off+0x08], st.StartTime)
+			binary.LittleEndian.PutUint32(p[off+0x08:off+0x0c], st.EndTime)
+			binary.LittleEndian.PutUint32(p[off+0x0c:off+0x10], st.RewardCnt)
+			binary.LittleEndian.PutUint32(p[off+0x3c:off+0x40], st.State)
+			binary.LittleEndian.PutUint32(p[off+0x44:off+0x48], st.Flag)
+		}
+	}
+	return p
+}
+
+// EncodeAradAdventureMercs encodes NOTI 1970 (0x7b2, 0x140f9fbe0): exact 0x800 (2048) bytes.
+func EncodeAradAdventureMercs(entries [][2]uint32) []byte {
+	p := make([]byte, AradAdventureMercsSize)
+	for i, e := range entries {
+		if i >= AradAdventureMercsSize/8 {
+			break
+		}
+		off := i * 8
+		binary.LittleEndian.PutUint32(p[off:off+4], e[0])
+		binary.LittleEndian.PutUint32(p[off+4:off+8], e[1])
+	}
+	return p
+}
+
+// AradAdventureBattleClaimAck encodes ACK 1794 / ACK 1799 (0x140f9efd0 / 0x140f9eee0):
+//   u8 1 + u8 a + u8 b + u32 v1 + u32 v2 + u32 v3 + u32 v4 (19 bytes).
+func AradAdventureBattleClaimAck(a, b byte, v1, v2, v3, v4 uint32) []byte {
+	p := make([]byte, 0, 19)
+	p = append(p, 1, a, b)
+	p = add32(p, v1)
+	p = add32(p, v2)
+	p = add32(p, v3)
+	p = add32(p, v4)
+	return p
+}
+
+// AradAdventureRewardClaimAck encodes ACK 1805 (0x70d, 0x140f9f870): u8 1 + u32 value.
+func AradAdventureRewardClaimAck(val uint32) []byte {
+	p := make([]byte, 1, 5)
+	p[0] = 1
+	return add32(p, val)
+}
+
+// AradAdventureTutorialNoti encodes NOTI 1873 (0x751, 0x140b7d8d0): u32 id + u8 flag.
+func AradAdventureTutorialNoti(id uint32, flag byte) []byte {
+	p := add32(make([]byte, 0, 5), id)
+	return append(p, flag)
+}
+
+// AradAdventureNoticeNoti encodes NOTI 1894 (0x766, 0x140b7e150): u8 flag.
+func AradAdventureNoticeNoti(flag byte) []byte {
+	return []byte{flag}
+}
+
+// DecodeAradAdventureSubjugPair decodes CMD 1834 / CMD 1835 (0x140fa7085 / 0x140fa6ec1):
+// u32 tabID, u32 areaID.
+func DecodeAradAdventureSubjugPair(p []byte) (tabID, areaID uint32, err error) {
+	if len(p) < 8 {
+		return 0, 0, fmt.Errorf("short subjugation pair payload: %d", len(p))
+	}
+	return binary.LittleEndian.Uint32(p[0:4]), binary.LittleEndian.Uint32(p[4:8]), nil
+}
+
+// DecodeAradAdventureSubjugStart decodes CMD 1836 (0x72c, 0x140fa71bd):
+// u8 tabID, u32 areaID, u32 durationOrMode.
+func DecodeAradAdventureSubjugStart(p []byte) (tabID byte, areaID, mode uint32, err error) {
+	if len(p) < 9 {
+		return 0, 0, 0, fmt.Errorf("short CMD 1836 payload: %d", len(p))
+	}
+	return p[0], binary.LittleEndian.Uint32(p[1:5]), binary.LittleEndian.Uint32(p[5:9]), nil
+}
+
+// DecodeSquadSave decodes CMD 1718 (0x6b6, 0x14119bd10 / 0x1411a19ec, 0x213 bytes):
+//   [+0x10..+0x12]: u8[3] isAPC (1 = APC slot, 0 = account character slot)
+//   [+0x17..+0x22]: u32[3] apcID (when isAPC[i] == 1)
+//   [+0x27..+0x32]: u32[3] charSlotIdx (when isAPC[i] == 0, 0xFFFFFFFF = empty)
+// Returns primary (character slots) and secondary (APC slots) ready for NOTI 1889.
+func DecodeSquadSave(p []byte) (charSlots, apcSlots []SquadSlot, err error) {
+	if len(p) < 0x33 {
+		return nil, nil, fmt.Errorf("short CMD 1718 payload: %d", len(p))
+	}
+	for i := 0; i < 3; i++ {
+		slotType := uint16(i + 1)
+		isAPC := p[0x10+i]
+		apcID := binary.LittleEndian.Uint32(p[0x17+i*4 : 0x1b+i*4])
+		charIdx := binary.LittleEndian.Uint32(p[0x27+i*4 : 0x2b+i*4])
+		if isAPC != 0 && apcID > 0 && apcID <= 0xFF {
+			apcSlots = append(apcSlots, SquadSlot{SlotIdx: byte(apcID), SlotType: slotType})
+		} else if isAPC == 0 && charIdx != 0xFFFFFFFF && charIdx <= 0xFF {
+			charSlots = append(charSlots, SquadSlot{SlotIdx: byte(charIdx), SlotType: slotType})
+		}
+	}
+	return charSlots, apcSlots, nil
+}
+
+// SquadMemberNoti encodes NOTI 1887 (0x75f, 0x14119ab80): u16 slotIdx (3 = reset/default).
+func SquadMemberNoti(slotIdx uint16) []byte {
+	return add16(make([]byte, 0, 2), slotIdx)
+}
+
+// DecodeAdventureCharOrder decodes CMD 782 (0x30e, 0x141faec6d):
+// u8 mode, u8 flag, u8 count + count * (u32 len + bytes).
+func DecodeAdventureCharOrder(p []byte) (mode, flag byte, names []string, err error) {
+	if len(p) < 3 {
+		return 0, 0, nil, fmt.Errorf("short CMD 782 payload: %d", len(p))
+	}
+	mode, flag, count := p[0], p[1], int(p[2])
+	rest := p[3:]
+	names = make([]string, 0, count)
+	for i := 0; i < count && len(rest) >= 4; i++ {
+		s, next, derr := decodeAdventureString(rest)
+		if derr != nil {
+			break
+		}
+		names = append(names, s)
+		rest = next
+	}
+	return mode, flag, names, nil
 }
