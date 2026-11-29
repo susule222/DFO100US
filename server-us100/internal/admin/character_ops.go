@@ -51,16 +51,18 @@ type CharacterOp struct {
 	TP         *int    `json:"tp,omitempty"`
 	SyncSP     bool    `json:"sync_sp,omitempty"`
 
-	// advancement
+	// advancement / awakening
 	Advancement int  `json:"advancement,omitempty"`
+	Awakening   *int `json:"awakening,omitempty"`
 	ResetSkills bool `json:"reset_skills,omitempty"`
 
 	// bag
-	Op       string `json:"op,omitempty"`
-	Slot     uint16 `json:"slot,omitempty"`
-	List     string `json:"list,omitempty"` // items | equipment
-	Amount   uint32 `json:"amount,omitempty"`
-	Category string `json:"category,omitempty"`
+	Op            string `json:"op,omitempty"`
+	Slot          uint16 `json:"slot,omitempty"`
+	List          string `json:"list,omitempty"` // items | equipment | avatars | creatures | creature_artifacts | creature_items | insignias | gems | talismans | runes
+	Amount        uint32 `json:"amount,omitempty"`
+	Category      string `json:"category,omitempty"`
+	ExpandedSlots uint16 `json:"expanded_slots,omitempty"`
 
 	// quest
 	QuestID     uint16 `json:"quest_id,omitempty"`
@@ -87,6 +89,8 @@ type OpReceipt struct {
 	SP             uint16 `json:"sp,omitempty"`
 	TP             uint16 `json:"tp,omitempty"`
 	Advancement    byte   `json:"advancement,omitempty"`
+	Awakening      byte   `json:"awakening,omitempty"`
+	ExpandedSlots  uint16 `json:"expanded_slots,omitempty"`
 	Affected       int    `json:"affected,omitempty"`
 	RelogHint      bool   `json:"relog_hint,omitempty"`
 }
@@ -400,11 +404,17 @@ func (s *Service) execAdvancement(role *storage.Character, op CharacterOp) (json
 	if op.Advancement < 0 || op.Advancement > 5 {
 		return nil, nil, fmt.Errorf("转职分支编号必须在 0 到 5 之间")
 	}
+	if op.Awakening != nil && (*op.Awakening < 0 || *op.Awakening > 3) {
+		return nil, nil, fmt.Errorf("觉醒阶段必须在 0 到 3 之间")
+	}
 	var state character.State
 	if err := json.Unmarshal(role.State, &state); err != nil {
 		return nil, nil, err
 	}
 	state.Advancement = byte(op.Advancement)
+	if op.Awakening != nil {
+		state.Awakening = byte(*op.Awakening)
+	}
 	if op.ResetSkills {
 		state.LearnedSkills = [2]map[uint16]byte{}
 		state.SkillSlots = [2]map[uint16]uint16{}
@@ -418,6 +428,10 @@ func (s *Service) execAdvancement(role *storage.Character, op CharacterOp) (json
 		return nil, nil, err
 	}
 	summary := fmt.Sprintf("转职分支 → %d", state.Advancement)
+	if op.Awakening != nil {
+		awakNames := [...]string{"未觉醒", "一次觉醒", "二次觉醒", "三次觉醒"}
+		summary += fmt.Sprintf(" · 觉醒 → %s", awakNames[state.Awakening])
+	}
 	if op.ResetSkills {
 		summary += fmt.Sprintf("（已重置技能，SP %d）", state.SkillPoints[0])
 	}
@@ -429,6 +443,7 @@ func (s *Service) execAdvancement(role *storage.Character, op CharacterOp) (json
 		Level:       state.Level,
 		SP:          state.SkillPoints[0],
 		Advancement: state.Advancement,
+		Awakening:   state.Awakening,
 		RelogHint:   true,
 	}
 	b, err := json.Marshal(rec)
@@ -477,30 +492,57 @@ func (s *Service) execBag(role *storage.Character, op CharacterOp) (json.RawMess
 		}
 
 	case "delete_slot":
-		if op.Slot == 0 {
-			return nil, nil, fmt.Errorf("invalid bag slot 0")
-		}
-		if op.List == "" || op.List == "items" {
-			kept := bag.Items[:0]
-			for _, it := range bag.Items {
-				if it.Slot == op.Slot {
-					affected++
-					continue
-				}
-				kept = append(kept, it)
-			}
-			bag.Items = kept
-		}
-		if affected == 0 && (op.List == "" || op.List == "equipment") {
-			kept := bag.Equipment[:0]
-			for _, eq := range bag.Equipment {
+		delEquip := func(src []inventory.BagEquipment) ([]inventory.BagEquipment, int) {
+			kept := src[:0]
+			n := 0
+			for _, eq := range src {
 				if eq.Slot == op.Slot {
-					affected++
+					n++
 					continue
 				}
 				kept = append(kept, eq)
 			}
-			bag.Equipment = kept
+			return kept, n
+		}
+		delItem := func(src []inventory.BagItem) ([]inventory.BagItem, int) {
+			kept := src[:0]
+			n := 0
+			for _, it := range src {
+				if it.Slot == op.Slot {
+					n++
+					continue
+				}
+				kept = append(kept, it)
+			}
+			return kept, n
+		}
+		switch op.List {
+		case "avatars":
+			bag.Avatars, affected = delEquip(bag.Avatars)
+		case "creatures":
+			bag.Creatures, affected = delEquip(bag.Creatures)
+		case "creature_artifacts":
+			bag.CreatureArtifacts, affected = delEquip(bag.CreatureArtifacts)
+		case "creature_items":
+			bag.CreatureItems, affected = delItem(bag.CreatureItems)
+		case "insignias":
+			bag.Insignias, affected = delEquip(bag.Insignias)
+		case "gems":
+			bag.Gems, affected = delItem(bag.Gems)
+		case "talismans":
+			bag.Talismans, affected = delEquip(bag.Talismans)
+		case "runes":
+			bag.Runes, affected = delItem(bag.Runes)
+		default:
+			if op.Slot == 0 {
+				return nil, nil, fmt.Errorf("invalid bag slot 0")
+			}
+			if op.List == "" || op.List == "items" {
+				bag.Items, affected = delItem(bag.Items)
+			}
+			if affected == 0 && (op.List == "" || op.List == "equipment") {
+				bag.Equipment, affected = delEquip(bag.Equipment)
+			}
 		}
 		if affected == 0 {
 			return nil, nil, fmt.Errorf("槽位 %d 为空或不存在", op.Slot)
@@ -580,6 +622,26 @@ func (s *Service) execBag(role *storage.Character, op CharacterOp) (json.RawMess
 			}
 			bag.Items = kept
 			summary = fmt.Sprintf("已清空 %s 栏 (%d 格)", op.Category, affected)
+		case "avatars":
+			affected = len(bag.Avatars)
+			bag.Avatars = nil
+			summary = fmt.Sprintf("已清空装扮栏 (%d 件，保留已穿戴时装)", affected)
+		case "creatures":
+			affected = len(bag.Creatures) + len(bag.CreatureArtifacts) + len(bag.CreatureItems)
+			bag.Creatures = nil
+			bag.CreatureArtifacts = nil
+			bag.CreatureItems = nil
+			summary = fmt.Sprintf("已清空宠物栏 (%d 项)", affected)
+		case "insignias":
+			affected = len(bag.Insignias) + len(bag.Gems)
+			bag.Insignias = nil
+			bag.Gems = nil
+			summary = fmt.Sprintf("已清空勋章与守护珠栏 (%d 项)", affected)
+		case "talismans":
+			affected = len(bag.Talismans) + len(bag.Runes)
+			bag.Talismans = nil
+			bag.Runes = nil
+			summary = fmt.Sprintf("已清空护石与符文栏 (%d 项)", affected)
 		case "all":
 			affected = len(bag.Equipment) + len(bag.Items)
 			bag.Equipment = nil
@@ -587,6 +649,22 @@ func (s *Service) execBag(role *storage.Character, op CharacterOp) (json.RawMess
 			summary = fmt.Sprintf("已清空全部背包物品 (%d 项，保留金币与已穿戴装备)", affected)
 		default:
 			return nil, nil, fmt.Errorf("unknown bag category %q", op.Category)
+		}
+
+	case "expand":
+		target := op.ExpandedSlots
+		if target == 0 {
+			target = inventory.MaxExpandedInventorySlots
+		}
+		if target%8 != 0 || target > inventory.MaxExpandedInventorySlots {
+			return nil, nil, fmt.Errorf("物品栏扩展格数必须为 8 或 %d", inventory.MaxExpandedInventorySlots)
+		}
+		if bag.ExpandedSlots >= target {
+			summary = fmt.Sprintf("物品栏已处于扩展状态（每页 %d 格）", 40+int(bag.ExpandedSlots))
+		} else {
+			bag.ExpandedSlots = target
+			affected = int(target)
+			summary = fmt.Sprintf("物品栏已扩展至 %d 格/页（+%d 格）", 40+int(bag.ExpandedSlots), bag.ExpandedSlots)
 		}
 
 	case "sort":
@@ -684,13 +762,14 @@ func (s *Service) execBag(role *storage.Character, op CharacterOp) (json.RawMess
 		return nil, nil, err
 	}
 	rec := OpReceipt{
-		ID:          op.ID,
-		Action:      "bag",
-		Op:          op.Op,
-		CharacterID: role.ID,
-		GoldAfter:   bag.Gold,
-		Affected:    affected,
-		Summary:     summary,
+		ID:            op.ID,
+		Action:        "bag",
+		Op:            op.Op,
+		CharacterID:   role.ID,
+		GoldAfter:     bag.Gold,
+		ExpandedSlots: bag.ExpandedSlots,
+		Affected:      affected,
+		Summary:       summary,
 	}
 	b, err := json.Marshal(rec)
 	return newState, b, err

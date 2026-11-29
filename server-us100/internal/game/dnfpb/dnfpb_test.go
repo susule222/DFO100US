@@ -79,7 +79,7 @@ func TestCmdDecodersAndPrecheckLogin(t *testing.T) {
 		t.Fatalf("unexpected DeleteItemsReq: %+v", req)
 	}
 
-	if got := PrecheckResponse(0); len(got) != 4 || binary.LittleEndian.Uint32(got) != 0 {
+	if got := PrecheckResponse(1); len(got) != 4 || got[0] != 1 || binary.LittleEndian.Uint32(got) != 1 {
 		t.Fatalf("PrecheckResponse mismatch: %x", got)
 	}
 	login := LoginAckPayload(1700000000)

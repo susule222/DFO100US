@@ -149,14 +149,24 @@ class EpicChecks(unittest.TestCase):
         with patch.object(w,'start_work') as start:
             w.srv_start_btn.click()
             self.assertTrue(start.called)
-        # Simulate online gateway -> start disabled, stop/restart enabled
-        with patch.object(core,'gateway',return_value={'address':'127.0.0.2:55555','pid':4321,'launcher_gm':True,'online_item_grants':True,'character_gm':True}):
+        # Simulate online gateway with refactored US100 v2.24 network stack -> start disabled, stop/restart enabled
+        with patch.object(core,'gateway',return_value={
+            'address':'127.0.0.2:55555','pid':4321,'account':'tester',
+            'dynamic_keys':True,'channel_refresh_address':'0.0.0.0:7001',
+            'channels':[{'id':1},{'id':10}],'nudp_address':'0.0.0.0:55556',
+            'webauth_address':'0.0.0.0:55557',
+            'launcher_gm':True,'online_item_grants':True,'character_gm':True,'avatar_gm':True,
+        }):
             w.refresh_status()
         self.assertFalse(w.srv_start_btn.isEnabled())
         self.assertTrue(w.srv_stop_btn.isEnabled())
         self.assertTrue(w.srv_restart_btn.isEnabled())
         self.assertIn('运行中',w.home_srv_badge.text())
         self.assertIn('55555',w.home_srv_detail.text())
+        self.assertIn('动态密钥',w.home_srv_detail.text())
+        self.assertIn('NUDP',w.home_srv_detail.text())
+        self.assertIn('WebAuth',w.home_srv_detail.text())
+        self.assertIn('2线',w.home_srv_detail.text())
         with patch.object(core,'client_up',return_value=False), patch.object(w,'start_work') as start:
             w.srv_stop_btn.click()
             self.assertIs(start.call_args.args[1],core.stop_server)
@@ -274,6 +284,53 @@ class EpicChecks(unittest.TestCase):
         jobs=[core.read(p) for p in (self.data/'pending').glob('*.json')]
         actions=sorted(d['action'] for d in jobs)
         self.assertEqual(actions,['activity_claim','activity_claim','contract','mileage_redeem','refresh_sync','refresh_sync'])
+
+    def test_new_server_multispace_grant_awakening_mileage_and_expand(self):
+        w=self.w
+        # 1. Verify newly supported US100 multi-space item categories are grantable in SQLite
+        for cat in ('creature','flag','flag gem','护石','rune','avatar emblem','时装-上衣'):
+            cnt=w.source.db.execute(
+                "select count(*) from item where g!='composed_set' and cat=? and grantmode>0",
+                (cat,),
+            ).fetchone()[0]
+            self.assertGreater(cnt,0,f'Expected grantable items for category {cat}')
+
+        # 2. Verify CharacterPage awakening, mileage, multi-space bag rows, and expand op
+        snap={
+            'id':71,'account_id':41,'name':'角色甲','profession':0,'level':100,'experience':999999,
+            'advancement':3,'awakening':2,'skill_points':[1000,1000],'technique_points':[50,50],
+            'attributes':{'[hp max]':8000},'cera':50000,'mileage':1200,'gold':100000,'expanded_slots':8,
+            'items':[{'slot':177,'Template':10165055,'Amount':1}],
+            'equipment':[],'worn':[],
+            'avatars':[{'slot':0,'template':40921,'durability':0}],
+            'creatures':[{'slot':0,'template':63000,'durability':0}],
+            'insignias':[{'slot':0,'template':100380017,'durability':0}],
+            'talismans':[{'slot':0,'template':100400000,'durability':0}],
+            'runes':[{'slot':80,'Template':10321814,'Amount':2}],
+            'quests':[],
+        }
+        orig_submit=core.submit_op
+        with patch.object(core,'character_snapshot',return_value=snap), \
+             patch.object(core,'submit_op',side_effect=lambda a,p,reason='':orig_submit(a,p,reason=reason,directory=self.data)), \
+             patch.object(QMessageBox,'question',return_value=QMessageBox.Yes):
+            w.switch_page(5)
+            cp=w.character_page
+            self.assertIn('二次觉醒',cp.badge_job.text())
+            self.assertIn('48格',cp.badge_bag.text())
+            self.assertIn('1,200',cp.mileage_now_lbl.text())
+            self.assertEqual(cp.bag_table.rowCount(),6)
+            cp.awakening_combo.setCurrentIndex(cp.awakening_combo.findData(3))
+            cp._apply_advancement()
+            cp.mileage_input.setText('500')
+            cp._apply_mileage()
+            cp._bag_expand()
+        jobs=[core.read(p) for p in (self.data/'pending').glob('*.json')]
+        adv_job=next(d for d in jobs if d['action']=='advancement')
+        self.assertEqual(adv_job['awakening'],3)
+        mile_job=next(d for d in jobs if d['action']=='currency')
+        self.assertEqual((mile_job['mileage_mode'],mile_job['mileage']),('add',500))
+        exp_job=next(d for d in jobs if d['action']=='bag')
+        self.assertEqual((exp_job['op'],exp_job['expanded_slots']),('expand',16))
 
 
 if __name__=='__main__':unittest.main()

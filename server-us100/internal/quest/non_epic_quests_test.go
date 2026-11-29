@@ -10,6 +10,7 @@ import (
 	"dfolan/internal/inventory"
 	"dfolan/internal/progression"
 	"dfolan/internal/storage"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -201,6 +202,13 @@ func TestNonEpicQuestLifecycleEndToEnd(t *testing.T) {
 	fin2702, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: 2702, Option: 1, RewardSelection: 65535})
 	if err != nil || !fin2702.Applied {
 		t.Fatalf("Finish 2702 failed: err=%v applied=%v", err, fin2702.Applied)
+	}
+	if fin2702.Receipt.ExpertJob != 1 {
+		t.Fatalf("Finish 2702 ExpertJob=%d, want 1", fin2702.Receipt.ExpertJob)
+	}
+	var ejState character.State
+	if err := json.Unmarshal(fin2702.Role.State, &ejState); err != nil || ejState.ExpertJob != 1 {
+		t.Fatalf("expected persisted State.ExpertJob=1 after 2702, got %+v err=%v", ejState.ExpertJob, err)
 	}
 	role = fin2702.Role
 
@@ -567,5 +575,90 @@ func TestExpiredEventQuestsFilteredFromAvailableAcceptAndActive(t *testing.T) {
 	}
 	if !found13742 {
 		t.Fatalf("expected valid accepted quest 13742 in Active(), got %+v", active)
+	}
+}
+
+func TestExpertJobQuestPersistsAndBackfillsEntryBasicProbe(t *testing.T) {
+	ctx := context.Background()
+	store, svc, prof, progSvc, qc := setupNonEpicQuestHarness(t)
+	accID, err := store.DevelopmentAccount(ctx, "expert_job_tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0 := prof.Professions[0]
+	initState := character.State{
+		Level:         25,
+		Experience:    progSvc.Catalog.Thresholds[23],
+		Advancement:   1,
+		SourceSHA256:  p0.RawSHA256,
+		Attributes:    p0.InitialAttributes,
+		InitialSkills: p0.InitialSkills,
+	}
+	rawState, _ := json.Marshal(initState)
+	rawState, _ = inventory.SaveBag(rawState, inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Items:   []inventory.BagItem{{Slot: 121, Template: 3037, Amount: 200}},
+	})
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "AnimatorFresh",
+		Profession:    0,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 10
+
+	// 1. Finishing Q2712 (Animator) sets Receipt.ExpertJob=4 and persists State.ExpertJob=4.
+	if _, err := svc.Accept(ctx, role, 2712); err != nil {
+		t.Fatalf("Accept 2712: %v", err)
+	}
+	if _, err := svc.RefreshLedger(ctx, role); err != nil {
+		t.Fatal(err)
+	}
+	fin2712, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: 2712, Option: 1, RewardSelection: 65535})
+	if err != nil || !fin2712.Applied || fin2712.Receipt.ExpertJob != 4 {
+		t.Fatalf("Finish 2712 failed: err=%v applied=%v expertJob=%d", err, fin2712.Applied, fin2712.Receipt.ExpertJob)
+	}
+	var st character.State
+	if err := json.Unmarshal(fin2712.Role.State, &st); err != nil || st.ExpertJob != 4 || st.ExpertJobExp != 0 {
+		t.Fatalf("expected State.ExpertJob=4 ExpertJobExp=0, got %d/%d err=%v", st.ExpertJob, st.ExpertJobExp, err)
+	}
+
+	// 2. Legacy character with State.ExpertJob=0 and completed quest 2712 gets ExpertJob=4 in EntryBasicProbe.
+	legacy, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "LegacyAnim",
+		Profession:    0,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.WireID = 11
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put("character_quests", fmt.Sprintf("%d/%d", legacy.ID, 2712), map[string]any{
+			"character_id":   legacy.ID,
+			"quest_id":       2712,
+			"config_version": qc.Source.Checksum,
+			"status":         "completed",
+			"completed_at":   "2026-11-29T12:28:52Z",
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	charSvc := &character.Service{Store: store, Catalog: prof}
+	noti2, err := charSvc.EntryBasicProbe(legacy, [2]byte{1, 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := noti2[201+len(legacy.Name)]; got != 4 {
+		t.Fatalf("legacy EntryBasicProbe expertJob at %d = %d, want 4", 201+len(legacy.Name), got)
+	}
+	if gotExp := binary.LittleEndian.Uint32(noti2[202+len(legacy.Name) : 206+len(legacy.Name)]); gotExp != 0 {
+		t.Fatalf("legacy EntryBasicProbe expertJobExp = %d, want 0", gotExp)
 	}
 }

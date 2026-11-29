@@ -34,6 +34,11 @@ func (a *Awarder) Grant(raw json.RawMessage, id, amount uint32) (json.RawMessage
 		return nil, r, e
 	}
 	switch {
+	case IsAvatarTemplate(id):
+		if amount == 0 || amount > uint32(AvatarBagCapacity) {
+			return nil, r, fmt.Errorf("invalid avatar award")
+		}
+		b, r.Slots, e = b.AddAvatars(repeatTemplate(id, amount))
 	case IsCreatureTemplate(id):
 		if amount == 0 || amount > uint32(CreatureSlotEnd-CreatureSlotStart+1) {
 			return nil, r, fmt.Errorf("invalid creature award")

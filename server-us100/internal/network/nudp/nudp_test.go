@@ -2,6 +2,7 @@ package nudp
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
 	"testing"
 	"time"
@@ -118,5 +119,80 @@ func TestRelayPeerToPeerLoopback(t *testing.T) {
 
 	if st := relay.Stats(); st.Relayed < 1 || st.ActivePeers != 2 {
 		t.Fatalf("unexpected relay stats: %+v", st)
+	}
+}
+
+func TestRelayRoomIsolationAndIdleEviction(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	relay, addr, err := ListenAndStart(ctx, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenAndStart: %v", err)
+	}
+	rAddr, err := net.ResolveUDPAddr("udp4", addr)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+
+	dial := func() *net.UDPConn {
+		c, err := net.DialUDP("udp4", nil, rAddr)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		return c
+	}
+	c1 := dial()
+	defer c1.Close()
+	c2 := dial()
+	defer c2.Close()
+	c3 := dial()
+	defer c3.Close()
+
+	registerRoom := func(c *net.UDPConn, peerID uint16, roomID uint32) {
+		var roomPayload [4]byte
+		binary.LittleEndian.PutUint32(roomPayload[:], roomID)
+		reg, _ := Frame{Type: TypeRegister, PeerID: peerID, Seq: 1, Payload: roomPayload[:]}.MarshalBinary()
+		if _, err := c.Write(reg); err != nil {
+			t.Fatalf("register peer %d: %v", peerID, err)
+		}
+		buf := make([]byte, MaxDatagramSize)
+		if _, err := c.Read(buf); err != nil {
+			t.Fatalf("read register ack %d: %v", peerID, err)
+		}
+	}
+
+	// Peers 1 and 2 share room 10; peer 3 is in room 20.
+	registerRoom(c1, 1, 10)
+	registerRoom(c2, 2, 10)
+	registerRoom(c3, 3, 20)
+
+	msg, _ := Frame{Type: TypeUnreliable, PeerID: 1, Seq: 1, Payload: []byte("room10-only")}.MarshalBinary()
+	if _, err := c1.Write(msg); err != nil {
+		t.Fatalf("write unreliable: %v", err)
+	}
+
+	buf2 := make([]byte, MaxDatagramSize)
+	n2, err := c2.Read(buf2)
+	if err != nil {
+		t.Fatalf("peer 2 expected same-room relay: %v", err)
+	}
+	if got, err := Deserialize(buf2[:n2]); err != nil || string(got.Payload) != "room10-only" {
+		t.Fatalf("unexpected peer 2 payload: %+v err=%v", got, err)
+	}
+
+	_ = c3.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	buf3 := make([]byte, MaxDatagramSize)
+	if n3, err := c3.Read(buf3); err == nil {
+		t.Fatalf("peer 3 in room 20 should not receive room 10 traffic (got %d bytes)", n3)
+	}
+
+	// Evict all idle peers when cutoff exceeds LastSeen.
+	if evicted := relay.EvictIdlePeers(time.Now().Add(10*time.Minute), 5*time.Minute); evicted != 3 {
+		t.Fatalf("EvictIdlePeers evicted %d want 3", evicted)
+	}
+	if st := relay.Stats(); st.ActivePeers != 0 {
+		t.Fatalf("expected 0 active peers after eviction, got %d", st.ActivePeers)
 	}
 }

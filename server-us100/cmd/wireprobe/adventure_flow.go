@@ -1346,8 +1346,15 @@ func buildAdventureOverviewPayload(store *storage.Store, account int64, actorID 
 //   - NOTI 1969 + NOTI 1970: Arad Adventure board, expeditions/subjugation, and mercs
 //   - NOTI 1888 + NOTI 1889: Elite Characters / Squad slots
 func adventurePacketsOnEntry(store *storage.Store, account int64, actorID uint16, now time.Time) []outboundPacket {
+	return adventurePacketsOnEntryWithContext(store, account, actorID, 1, nil, now)
+}
+
+func adventurePacketsOnEntryWithContext(store *storage.Store, account int64, actorID uint16, serverID byte, eq *inventory.EquipmentCatalog, now time.Time) []outboundPacket {
 	if store == nil {
 		return nil
+	}
+	if serverID == 0 {
+		serverID = 1
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1421,7 +1428,7 @@ func adventurePacketsOnEntry(store *storage.Store, account int64, actorID uint16
 			Name:    "arad_adventure_char_list_restored",
 			Kind:    0,
 			ID:      protocol.NotiAradAdventureCharList,
-			Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureCharListRecords(ctx, store, account, 1, nil, st)),
+			Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureCharListRecords(ctx, store, account, serverID, eq, st)),
 		},
 		{
 			Name:    "adventure_squad_clear",

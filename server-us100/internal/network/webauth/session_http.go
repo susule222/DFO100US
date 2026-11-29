@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -16,8 +17,12 @@ import (
 	"time"
 )
 
-// MaxSessionKeyRequestBytes matches the US100 HTTP /GetPCSessionKey.php 0x1FFF limit.
-const MaxSessionKeyRequestBytes = 0x1FFF
+const (
+	// MaxSessionKeyRequestBytes matches the US100 HTTP /GetPCSessionKey.php 0x1FFF limit.
+	MaxSessionKeyRequestBytes = 0x1FFF
+	defaultSessionTTL         = 15 * time.Minute
+	maxIssuedSessions         = 2048
+)
 
 // IssuedSession represents a short-lived PC session key grant.
 type IssuedSession struct {
@@ -79,7 +84,7 @@ func ListenAndStart(ctx context.Context, addr string, keys *KeyPair) (*Server, s
 	go func() {
 		err := s.http.Serve(ln)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			_ = err
+			log.Printf("webauth serve error: %v", err)
 		}
 	}()
 	return s, ln.Addr().String(), nil
@@ -90,10 +95,41 @@ func (s *Server) KeyPair() *KeyPair {
 	return s.keys
 }
 
+func (s *Server) pruneSessionsLocked(now time.Time) {
+	cutoff := now.Add(-defaultSessionTTL)
+	for tok, sess := range s.sessions {
+		if sess.IssuedAt.Before(cutoff) {
+			delete(s.sessions, tok)
+		}
+	}
+	for len(s.sessions) >= maxIssuedSessions {
+		var oldestTok string
+		var oldestAt time.Time
+		first := true
+		for tok, sess := range s.sessions {
+			if first || sess.IssuedAt.Before(oldestAt) {
+				oldestTok = tok
+				oldestAt = sess.IssuedAt
+				first = false
+			}
+		}
+		if oldestTok == "" {
+			break
+		}
+		delete(s.sessions, oldestTok)
+	}
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	s.mu.RLock()
+	s.mu.Lock()
+	cutoff := time.Now().UTC().Add(-defaultSessionTTL)
+	for tok, sess := range s.sessions {
+		if sess.IssuedAt.Before(cutoff) {
+			delete(s.sessions, tok)
+		}
+	}
 	count := len(s.sessions)
-	s.mu.RUnlock()
+	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":       true,
@@ -153,13 +189,15 @@ func (s *Server) handleGetPCSessionKey(w http.ResponseWriter, r *http.Request) {
 	var tokRaw [16]byte
 	_, _ = rand.Read(tokRaw[:])
 	token := hex.EncodeToString(tokRaw[:])
+	now := time.Now().UTC()
 	issued := IssuedSession{
 		Token:      token,
 		Account:    account,
 		SessionKey: base64.StdEncoding.EncodeToString(cipher),
-		IssuedAt:   time.Now().UTC(),
+		IssuedAt:   now,
 	}
 	s.mu.Lock()
+	s.pruneSessionsLocked(now)
 	s.sessions[token] = issued
 	s.mu.Unlock()
 

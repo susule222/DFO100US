@@ -1198,3 +1198,82 @@ func TestAradAdventureMyCharsAbilitiesPresetsAndManageFlows(t *testing.T) {
 		t.Fatalf("expected 3 grow capsules remaining in NOTI 1883, got ok=%v", ok)
 	}
 }
+
+func TestAdventurePacketsOnEntryWithContextUsesServerIDAndEquipment(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 40, 1)
+	now := time.Unix(1700000000, 0).UTC()
+
+	lootCat, err := catalog.LoadLoot("../../configs/us100/loot.generated.json")
+	if err != nil {
+		t.Fatalf("load loot catalog: %v", err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog("../../configs/us100/equipment.generated.json", lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatalf("load equipment catalog: %v", err)
+	}
+	ctx := context.Background()
+	worn := []inventory.BagEquipment{
+		{Slot: 13, Template: 500330547},
+		{Slot: 26, Template: 500990710, CreatureID: 1},
+		{Slot: 12, Template: 100050897, Upgrade: 15},
+		{Slot: 14, Template: 100050898, Upgrade: 15},
+		{Slot: 15, Template: 100050899, Upgrade: 15},
+		{Slot: 16, Template: 100050867, Upgrade: 15},
+		{Slot: 17, Template: 100050882, Upgrade: 15},
+		{Slot: 18, Template: 100050891, Upgrade: 15},
+		{Slot: 19, Template: 100050892, Upgrade: 15},
+		{Slot: 20, Template: 100050893, Upgrade: 15},
+		{Slot: 21, Template: 100050894, Upgrade: 15},
+		{Slot: 22, Template: 100050895, Upgrade: 15},
+	}
+	bag := inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Worn:    worn,
+		WornAvatars: []inventory.BagEquipment{
+			{Slot: 8, Template: 42215},
+			{Slot: 9, Template: 501590378},
+			{Slot: 10, Template: 501600810},
+			{Slot: 0, Template: 42601, CloneTemplate: 101550957},
+			{Slot: 1, Template: 42603, CloneTemplate: 101561096},
+			{Slot: 2, Template: 42605, CloneTemplate: 101570856},
+			{Slot: 3, Template: 42609, CloneTemplate: 101501116},
+			{Slot: 4, Template: 42611, CloneTemplate: 101511276},
+			{Slot: 5, Template: 42615, CloneTemplate: 101541032},
+			{Slot: 6, Template: 42607, CloneTemplate: 101520917},
+			{Slot: 7, Template: 42613, CloneTemplate: 101530876},
+		},
+	}
+	role, _, err := store.CommitCharacterEvent(ctx, acctID, ws.role.ID, ws.role.ConfigVersion, "test_equip_loadout", "test_equip", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		nextState, saveErr := inventory.SaveBag(current.State, bag)
+		if saveErr != nil {
+			return nil, nil, saveErr
+		}
+		return nextState, json.RawMessage(`{}`), nil
+	})
+	if err != nil {
+		t.Fatalf("update role inventory: %v", err)
+	}
+	wantPower := eqCat.AdventurerFame(role.State)
+	if wantPower <= aradMercGradeAntievil[0] {
+		t.Fatalf("test setup expected fame (%d) > fallback (%d)", wantPower, aradMercGradeAntievil[0])
+	}
+
+	pkts := adventurePacketsOnEntryWithContext(store, acctID, ws.role.WireID, 7, eqCat, now)
+	var charList *outboundPacket
+	for i := range pkts {
+		if pkts[i].Kind == 0 && pkts[i].ID == protocol.NotiAradAdventureCharList {
+			charList = &pkts[i]
+			break
+		}
+	}
+	if charList == nil || len(charList.Payload) < 8+protocol.AradAdventureMercRecordSize {
+		t.Fatalf("missing NOTI 1880 in entry packets: %v", charList)
+	}
+	rec := charList.Payload[8 : 8+protocol.AradAdventureMercRecordSize]
+	if gotServerID := rec[0]; gotServerID != 7 {
+		t.Fatalf("NOTI 1880 ServerFlag=%d want 7", gotServerID)
+	}
+	if gotPower := binary.LittleEndian.Uint32(rec[0x35:0x39]); gotPower != wantPower {
+		t.Fatalf("NOTI 1880 Power=%d want %d from EquipmentCatalog", gotPower, wantPower)
+	}
+}

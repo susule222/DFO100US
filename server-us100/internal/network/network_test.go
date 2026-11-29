@@ -106,7 +106,7 @@ func TestDynamicHandshakeAndRouterEndToEnd(t *testing.T) {
 		}
 		ck, _ := wire.CipherKeys(info.Keys)
 		p2, err := wire.DecryptPayload(ck, id2, c2)
-		if err != nil || len(p2) < 4 || binary.LittleEndian.Uint32(p2[:4]) != 0 {
+		if err != nil || len(p2) < 4 || p2[0] != 1 || binary.LittleEndian.Uint32(p2[:4]) != 1 {
 			t.Fatalf("ACK 1554 payload mismatch: %x err=%v", p2, err)
 		}
 
@@ -160,6 +160,162 @@ func TestDynamicHandshakeAndRouterEndToEnd(t *testing.T) {
 	if snap.ConnectionsTotal != 2 || snap.FramesIn < 6 || snap.FramesOut < 8 {
 		t.Fatalf("unexpected metrics snapshot: %+v", snap)
 	}
+	cancel()
+	wg.Wait()
+}
+
+func TestOutboundFilterAppliesToHandshakeAndSendBatch(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	srv := NewServer(ServerConfig{
+		ServerID:    1,
+		ChannelID:   1,
+		ChannelName: "Filter Test",
+		DynamicKeys: true,
+		RegisterRoutes: func(s *Session, r *Router) {
+			s.OutboundFilter = func(s *Session, kind byte, id uint16, payload []byte) (OutboundVerdict, []byte) {
+				if kind == KindCmd && id == dnfpb.CmdPrecheck {
+					return OutboundRewrite, []byte{1, 0xaa, 0, 0}
+				}
+				if kind == KindNoti && id == 9001 {
+					return OutboundDrop, nil
+				}
+				if kind == KindNoti && id == 9002 {
+					return OutboundRewrite, []byte{0xca, 0xfe}
+				}
+				return OutboundPass, nil
+			}
+			r.HandleCmd(dnfpb.CmdSelectCharacterList, func(s *Session, pkt Packet) error {
+				return s.SendBatch([]OutboundPacket{
+					{Name: "drop_me", Kind: KindNoti, ID: 9001, Payload: []byte{1, 2}},
+					{Name: "rewrite_me", Kind: KindNoti, ID: 9002, Payload: []byte{3, 4}},
+				}, nil)
+			})
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = srv.ServeAcceptLoop(ctx, ln)
+	}()
+
+	conn, err := net.DialTimeout("tcp4", ln.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	_, _, _, bannerRaw, err := readServerFrameFrom(conn)
+	if err != nil {
+		t.Fatalf("read banner: %v", err)
+	}
+	pbBytes, err := wire.DecodeChannelInfoBanner(bannerRaw)
+	if err != nil {
+		t.Fatalf("DecodeChannelInfoBanner: %v", err)
+	}
+	info, err := dnfpb.DecodeChannelInfoPB(pbBytes)
+	if err != nil {
+		t.Fatalf("DecodeChannelInfoPB: %v", err)
+	}
+	ck, _ := wire.CipherKeys(info.Keys)
+
+	cPrecheck, _ := wire.BuildClientFrame(info.Keys, KindCmd, dnfpb.CmdPrecheck, 1, nil)
+	if _, err := conn.Write(cPrecheck); err != nil {
+		t.Fatalf("write precheck: %v", err)
+	}
+	_, id2, c2, _, err := readServerFrameFrom(conn)
+	if err != nil || id2 != dnfpb.CmdPrecheck {
+		t.Fatalf("read precheck ack: id=%d err=%v", id2, err)
+	}
+	p2, _ := wire.DecryptPayload(ck, id2, c2)
+	if len(p2) < 4 || p2[0] != 1 || p2[1] != 0xaa {
+		t.Fatalf("expected OutboundRewrite on handshake ACK 1554, got %x", p2)
+	}
+
+	cBatch, _ := wire.BuildClientFrame(info.Keys, KindCmd, dnfpb.CmdSelectCharacterList, 2, nil)
+	if _, err := conn.Write(cBatch); err != nil {
+		t.Fatalf("write batch trigger: %v", err)
+	}
+	k3, id3, c3, _, err := readServerFrameFrom(conn)
+	if err != nil {
+		t.Fatalf("read batch frame: %v", err)
+	}
+	if k3 != KindNoti || id3 != 9002 {
+		t.Fatalf("expected dropped 9001 and delivered 9002, got kind=%d id=%d", k3, id3)
+	}
+	p3, _ := wire.DecryptPayload(ck, id3, c3)
+	if len(p3) < 2 || p3[0] != 0xca || p3[1] != 0xfe {
+		t.Fatalf("expected rewritten payload [cafe], got %x", p3)
+	}
+
+	_ = conn.Close()
+	cancel()
+	wg.Wait()
+}
+
+func TestStaticBannerOverrideExtractsSessionKeys(t *testing.T) {
+	keys := make([]byte, wire.ChannelBannerKeyBytes)
+	for i := range keys {
+		keys[i] = byte((i*7)%127 + 1)
+	}
+	banner, _, err := BuildChannelInfoFrame(5, 9, "Static Override", keys)
+	if err != nil {
+		t.Fatalf("BuildChannelInfoFrame: %v", err)
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	srv := NewServer(ServerConfig{
+		DynamicKeys:    false,
+		BannerOverride: banner,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = srv.ServeAcceptLoop(ctx, ln)
+	}()
+
+	conn, err := net.DialTimeout("tcp4", ln.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if _, _, _, _, err := readServerFrameFrom(conn); err != nil {
+		t.Fatalf("read static banner: %v", err)
+	}
+	cPrecheck, _ := wire.BuildClientFrame(keys, KindCmd, dnfpb.CmdPrecheck, 1, nil)
+	if _, err := conn.Write(cPrecheck); err != nil {
+		t.Fatalf("write precheck: %v", err)
+	}
+	_, id2, c2, _, err := readServerFrameFrom(conn)
+	if err != nil || id2 != dnfpb.CmdPrecheck {
+		t.Fatalf("read ACK 1554: id=%d err=%v", id2, err)
+	}
+	ck, _ := wire.CipherKeys(keys)
+	p2, err := wire.DecryptPayload(ck, id2, c2)
+	if err != nil || len(p2) < 4 || p2[0] != 1 {
+		t.Fatalf("static override decrypt/payload mismatch: %x err=%v", p2, err)
+	}
+
+	_ = conn.Close()
 	cancel()
 	wg.Wait()
 }

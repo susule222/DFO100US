@@ -150,6 +150,36 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 	if err = send(0, 14, payload); err != nil {
 		return err
 	}
+	if bag.ExpandedSlots != prevBag.ExpandedSlots && bag.ExpandedSlots > 0 {
+		if err = send(0, 66, protocol.InventoryExpandNoti(bag.ExpandedSlots)); err != nil {
+			return err
+		}
+		event(map[string]any{"kind": "gm_inventory_expanded_sent", "character_id": id, "expanded_slots": bag.ExpandedSlots})
+	}
+	if len(bag.Worn) != len(prevBag.Worn) {
+		presentWorn := make(map[uint16]bool, len(bag.Worn))
+		var wornRows [][protocol.CurrentItemRecordSize]byte
+		for _, eq := range bag.Worn {
+			presentWorn[eq.Slot] = true
+			wornRows = append(wornRows, inventory.EquipmentRow(eq))
+		}
+		for _, old := range prevBag.Worn {
+			if !presentWorn[old.Slot] {
+				wornRows = append(wornRows, protocol.EmptySlotItem(old.Slot))
+			}
+		}
+		if len(wornRows) > 0 {
+			sort.Slice(wornRows, func(i, j int) bool {
+				return binary.LittleEndian.Uint16(wornRows[i][:]) < binary.LittleEndian.Uint16(wornRows[j][:])
+			})
+			if wp, werr := protocol.US224WornUpdate(wornRows); werr == nil {
+				if err = send(0, 14, wp); err != nil {
+					return err
+				}
+				event(map[string]any{"kind": "gm_worn_update_sent", "character_id": id, "rows": len(wornRows)})
+			}
+		}
+	}
 	if changed2A := space2ADeltaTemplates(prevBag, bag); len(changed2A) > 0 {
 		if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, changed2A...); djErr == nil {
 			if err = send(0, 14, djUpd); err != nil {

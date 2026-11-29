@@ -37,9 +37,9 @@ func BuildChannelInfoFrame(serverID, channelID uint32, channelName string, keys 
 	return frame, keys, nil
 }
 
-// BuildPrecheckAck returns the US100 ACK 1554 precheck response payload.
+// BuildPrecheckAck returns the US100 ACK 1554 precheck OK response payload.
 func BuildPrecheckAck() []byte {
-	return dnfpb.PrecheckResponse(0)
+	return dnfpb.PrecheckResponse(1)
 }
 
 // BuildLoginAck returns the 40-byte flat US100 ACK 1 login response with live server time.
@@ -58,9 +58,9 @@ func RegisterDefaultHandshake(r *Router, nowFn func() time.Time) {
 		nowFn = time.Now
 	}
 	r.HandleCmd(dnfpb.CmdPrecheck, func(s *Session, pkt Packet) error {
-		return s.SendDirect(KindCmd, dnfpb.CmdPrecheck, BuildPrecheckAck())
+		return s.Send(KindCmd, dnfpb.CmdPrecheck, BuildPrecheckAck())
 	})
 	r.HandleCmd(dnfpb.CmdLogin, func(s *Session, pkt Packet) error {
-		return s.SendDirect(KindCmd, dnfpb.CmdLogin, BuildLoginAck(nowFn()))
+		return s.Send(KindCmd, dnfpb.CmdLogin, BuildLoginAck(nowFn()))
 	})
 }

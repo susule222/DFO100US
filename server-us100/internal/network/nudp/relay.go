@@ -2,11 +2,17 @@ package nudp
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	defaultPeerIdleTTL = 5 * time.Minute
+	maxTrackedPeers    = 4096
 )
 
 // RelayStats summarizes live NUDP relay traffic.
@@ -77,9 +83,26 @@ func (r *Relay) Stats() RelayStats {
 
 // Serve processes incoming UDP datagrams until ctx is canceled or conn closes.
 func (r *Relay) Serve(ctx context.Context) error {
+	done := make(chan struct{})
+	defer close(done)
+
 	go func() {
 		<-ctx.Done()
 		_ = r.conn.Close()
+	}()
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				r.EvictIdlePeers(now, defaultPeerIdleTTL)
+			}
+		}
 	}()
 
 	buf := make([]byte, MaxDatagramSize)
@@ -102,11 +125,50 @@ func (r *Relay) Serve(ctx context.Context) error {
 	}
 }
 
+// EvictIdlePeers removes peers whose last activity is older than ttl and returns the count evicted.
+func (r *Relay) EvictIdlePeers(now time.Time, ttl time.Duration) int {
+	if ttl <= 0 {
+		return 0
+	}
+	cutoff := now.Add(-ttl)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	evicted := 0
+	for id, p := range r.peers {
+		if p.LastSeenAt().Before(cutoff) {
+			delete(r.peers, id)
+			evicted++
+		}
+	}
+	return evicted
+}
+
 func (r *Relay) getOrRegisterPeer(id uint16, addr *net.UDPAddr, now time.Time) *Peer {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p, ok := r.peers[id]
 	if !ok {
+		if len(r.peers) >= maxTrackedPeers {
+			cutoff := now.Add(-defaultPeerIdleTTL)
+			var oldestID uint16
+			var oldestTime time.Time
+			hasOldest := false
+			for pid, cand := range r.peers {
+				seen := cand.LastSeenAt()
+				if seen.Before(cutoff) {
+					delete(r.peers, pid)
+					continue
+				}
+				if !hasOldest || seen.Before(oldestTime) {
+					oldestID = pid
+					oldestTime = seen
+					hasOldest = true
+				}
+			}
+			if len(r.peers) >= maxTrackedPeers && hasOldest {
+				delete(r.peers, oldestID)
+			}
+		}
 		p = NewPeer(id, addr, now)
 		r.peers[id] = p
 		return p
@@ -120,7 +182,23 @@ func (r *Relay) handleFrame(frame Frame, src net.Addr, udpAddr *net.UDPAddr) {
 	sender := r.getOrRegisterPeer(frame.PeerID, udpAddr, now)
 
 	switch frame.Type {
-	case TypeRegister, TypePing:
+	case TypeRegister:
+		if len(frame.Payload) >= 4 {
+			sender.SetRoom(binary.LittleEndian.Uint32(frame.Payload[:4]))
+		}
+		ackFrame := Frame{
+			Type:   TypeAck,
+			PeerID: frame.PeerID,
+			Seq:    frame.Seq,
+			Ack:    frame.Seq,
+		}
+		if raw, err := ackFrame.MarshalBinary(); err == nil {
+			if _, err := r.conn.WriteTo(raw, src); err == nil {
+				r.packetsOut.Add(1)
+				r.acksSent.Add(1)
+			}
+		}
+	case TypePing:
 		ackFrame := Frame{
 			Type:   TypeAck,
 			PeerID: frame.PeerID,
@@ -147,29 +225,33 @@ func (r *Relay) handleFrame(frame Frame, src net.Addr, udpAddr *net.UDPAddr) {
 			}
 		}
 		for _, inOrder := range ready {
-			r.broadcastToOthers(inOrder)
+			r.broadcastToOthers(sender, inOrder)
 		}
 	case TypeUnreliable:
-		r.broadcastToOthers(frame)
+		r.broadcastToOthers(sender, frame)
 	}
 }
 
-func (r *Relay) broadcastToOthers(frame Frame) {
+func (r *Relay) broadcastToOthers(sender *Peer, frame Frame) {
 	raw, err := frame.MarshalBinary()
 	if err != nil {
 		return
 	}
+	senderRoom := sender.Room()
 	r.mu.RLock()
-	targets := make([]*Peer, 0, len(r.peers))
+	targets := make([]*net.UDPAddr, 0, len(r.peers))
 	for id, p := range r.peers {
-		if id != frame.PeerID && p.Addr != nil {
-			targets = append(targets, p)
+		if id == frame.PeerID || p.Room() != senderRoom {
+			continue
+		}
+		if addr := p.Endpoint(); addr != nil {
+			targets = append(targets, addr)
 		}
 	}
 	r.mu.RUnlock()
 
-	for _, target := range targets {
-		if _, err := r.conn.WriteTo(raw, target.Addr); err == nil {
+	for _, addr := range targets {
+		if _, err := r.conn.WriteTo(raw, addr); err == nil {
 			r.packetsOut.Add(1)
 			r.relayed.Add(1)
 		}

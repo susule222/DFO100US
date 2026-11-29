@@ -388,6 +388,13 @@ func main() {
 	rosterMarkers := flag.Bool("roster-markers", false, "fill unknown roster fields with distinct markers (semantic recovery only)")
 	rosterLayoutProbe := flag.Bool("roster-layout-probe", false, "send explicit post-name roster bytes per row to bisect the portrait field (semantic recovery only)")
 	flag.Parse()
+	explicitFlags := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+	if !explicitFlags["dynamic-keys"] && (*fixture != "" || *responseFile != "") {
+		*dynamicKeys = false
+	}
 	if *rosterEquip != "" {
 		var slot, item int
 		if _, err := fmt.Sscanf(*rosterEquip, "%d:%d", &slot, &item); err == nil && slot >= 0 && slot < 24 {
@@ -1088,6 +1095,7 @@ func main() {
 		channelCtx := [2]byte{byte(serverID), byte(chID)}
 		peer := c.RemoteAddr().String()
 		keys := make([]byte, wire.SessionKeyBytes)
+		usingDynamicKeys := *dynamicKeys
 		if *dynamicKeys || len(chRaw) == 0 {
 			var seed []byte
 			if !*dynamicKeys {
@@ -1102,6 +1110,11 @@ func main() {
 			copy(keys, fullKeys[:wire.SessionKeyBytes])
 		} else {
 			copy(keys, defaultKeys)
+			if pbBytes, decErr := wire.DecodeChannelInfoBanner(chRaw); decErr == nil {
+				if info, pbErr := dnfpb.DecodeChannelInfoPB(pbBytes); pbErr == nil && len(info.Keys) >= wire.SessionKeyBytes {
+					copy(keys, info.Keys[:wire.SessionKeyBytes])
+				}
+			}
 		}
 		netMetrics.ConnectionsTotal.Add(1)
 		netMetrics.ConnectionsActive.Add(1)
@@ -3356,7 +3369,7 @@ func main() {
 						entryBoosters = lootService.Boosters
 					}
 					packets = append(packets, skinStoragePacketsOnEntry(characters.Store, entryBoosters, developmentAccount, role.ID)...)
-					packets = append(packets, adventurePacketsOnEntry(characters.Store, developmentAccount, role.WireID, time.Now())...)
+					packets = append(packets, adventurePacketsOnEntryWithContext(characters.Store, developmentAccount, role.WireID, byte(serverID), characters.Equipment, time.Now())...)
 					if body, ke := basicKeysOnEntry(characters.Store, developmentAccount); ke != nil {
 						event(map[string]any{"kind": "basic_keys_read_error", "error": ke.Error()})
 					} else if body != nil {
@@ -3700,7 +3713,7 @@ func main() {
 					}
 					continue
 				}
-				if response, ok := responses[frame.ID]; ok {
+				if response, ok := responses[frame.ID]; ok && !usingDynamicKeys {
 					if err := writeRawLocked(response); err != nil {
 						event(map[string]any{"kind": "write_error", "error": err.Error()})
 						return

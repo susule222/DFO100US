@@ -17,6 +17,11 @@ from epic_data import TYPES,RARITIES
 SLOTS={'[hat avatar]':'cap','[coat avatar]':'coat','[pants avatar]':'pants','[shoes avatar]':'shoes','[hair avatar]':'hair',
        '[breast avatar]':'neck','[face avatar]':'face','[waist avatar]':'belt','[skin avatar]':'skin',
        '[weapon avatar]':'weapon','[aurora avatar]':'aura'}
+# Equipment and stackable kinds routed directly by US100 inventory.Awarder.Grant
+# to dedicated spaces (Space 1 Avatar, Space 7 Creature, Space 0x25 Insignia/Gem,
+# Space 0x2b Talisman/Rune, Space 0 Emblem 289..360).
+SPECIAL_EQUIP_KINDS={'[creature]','[artifact red]','[artifact blue]','[artifact green]','[flag]','[talisman]'}
+SPECIAL_STACKABLE_KINDS={'[creature]','[creature expitem]','[feed]','[flag gem]','[rune]','[avatar emblem]'}
 SLOT_ZH=dict(zip('skin shoes pants coat belt neck face hair cap weapon aura'.split(),
                  '肤色 鞋子 下装 上衣 腰部 胸部 脸部 头发 帽子 武器装扮 光环'.split()))
 def dump(obj):return json.dumps(obj,ensure_ascii=False,separators=(',',':'))
@@ -113,11 +118,15 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
             mode=int(i in old and old[i][1]==path)
             if not mode and i not in stackids and g=='equipment' and i not in basegear and valid_gear(r,wear):
                 out.write(','+dump(dict(ID=i,Path=path,SHA256=r['SHA'],Fields=r['Fields'],reward_only=True)));extra+=1;mode=2
+            if not mode and i not in stackids and g=='equipment' and (k in SPECIAL_EQUIP_KINDS or k in SLOTS) and not r.get('Error') and i>0:
+                mode=2
             if not mode and g=='stackable' and k in groups and not r.get('Error') and i not in basegear and i>0 and r.get('Limit',0)>=0:
                 if i not in baseitems:
                     loot['items'][str(i)]=dict(id=i,kind='stackable',stackable_type=k,stack_limit=r.get('Limit',0),
                         reward_only=True,Weight=0,Rarity=max(0,r['Rarity']),Script=dict(path=path,sha256=r['SHA'],cells=[]))
                     ns+=1
+                mode=2
+            if not mode and g=='stackable' and k in SPECIAL_STACKABLE_KINDS and not r.get('Error') and i not in basegear and i>0 and r.get('Limit',0)>=0:
                 mode=2
             rarity_num=r['Rarity']
             rarity=RARITIES.get(rarity_num,'未标注')

@@ -277,3 +277,26 @@ func TestUserInfoNameHistoryUS224(t *testing.T) {
 		t.Fatal("accepted >=31-byte name")
 	}
 }
+
+func TestEntryBasicExpertJobFieldsUS224(t *testing.T) {
+	name := "Animator01"
+	p, err := UserInfoBasicProbe(EntryBasicProbe{
+		ActorServerID: 503,
+		Context:       [2]byte{4, 7},
+		ExpertJob:     4,
+		ExpertJobExp:  15,
+		Character:     CharacterRow{Name: name, Profession: 3, Level: 50},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := payloadWithoutNameV224 + len(name); len(p) != want {
+		t.Fatalf("payload len = %d, want %d", len(p), want)
+	}
+	if got := p[201+len(name)]; got != 4 {
+		t.Fatalf("expertJob byte at %d = %d, want 4", 201+len(name), got)
+	}
+	if got := binary.LittleEndian.Uint32(p[202+len(name) : 206+len(name)]); got != 15 {
+		t.Fatalf("expertJobExp at %d = %d, want 15", 202+len(name), got)
+	}
+}

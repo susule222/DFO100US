@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOpenSSLRSAChunkedRoundTrip(t *testing.T) {
@@ -81,5 +83,30 @@ func TestGetPCSessionKeyHTTPAndLimit(t *testing.T) {
 	respBig.Body.Close()
 	if respBig.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for >0x1FFF body, got %d", respBig.StatusCode)
+	}
+}
+
+func TestPruneSessionsLockedEvictsExpiredAndOverflow(t *testing.T) {
+	srv, err := NewServer(nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	now := time.Now().UTC()
+	srv.mu.Lock()
+	srv.sessions["expired"] = IssuedSession{Token: "expired", IssuedAt: now.Add(-defaultSessionTTL - time.Minute)}
+	for i := 0; i < maxIssuedSessions+5; i++ {
+		tok := "tok-" + strconv.Itoa(i)
+		srv.sessions[tok] = IssuedSession{Token: tok, IssuedAt: now.Add(time.Duration(i) * time.Millisecond)}
+	}
+	srv.pruneSessionsLocked(now.Add(maxIssuedSessions * time.Millisecond))
+	_, hasExpired := srv.sessions["expired"]
+	remaining := len(srv.sessions)
+	srv.mu.Unlock()
+
+	if hasExpired {
+		t.Fatalf("expected expired session to be pruned")
+	}
+	if remaining >= maxIssuedSessions {
+		t.Fatalf("expected remaining sessions < %d after prune, got %d", maxIssuedSessions, remaining)
 	}
 }

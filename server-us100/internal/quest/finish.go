@@ -18,6 +18,7 @@ type FinishReceipt struct {
 	Gold       uint32                   `json:"gold,omitempty"`
 	Awakening  byte                     `json:"awakening,omitempty"`
 	TP         uint16                   `json:"tp,omitempty"`
+	ExpertJob  byte                     `json:"expert_job,omitempty"`
 	Source     string                   `json:"source"`
 	Model      string                   `json:"model"`
 	Items      []inventory.AwardReceipt `json:"items,omitempty"`
@@ -108,10 +109,14 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 		}
 		var awakeningReward byte
 		var tpReward uint16
+		var expertJobReward byte
 		if percent {
 			reward = nil
 		} else if len(kind) == 1 && kind[0].Text == "[awakening type]" && len(d.RewardCells) == 1 && d.RewardCells[0].Type == 0 && d.RewardCells[0].Value > 0 {
 			awakeningReward = byte(d.RewardCells[0].Value)
+			reward = nil
+		} else if len(kind) == 1 && kind[0].Text == "[expert job]" && len(d.RewardCells) == 1 && d.RewardCells[0].Type == 0 && d.RewardCells[0].Value >= 1 && d.RewardCells[0].Value <= 4 {
+			expertJobReward = byte(d.RewardCells[0].Value)
 			reward = nil
 		} else if len(kind) == 1 {
 			switch kind[0].Text {
@@ -164,7 +169,8 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 			return nil, nil, nil, e
 		}
 		var grantedAwakening byte
-		if awakeningReward > state.Awakening || tpReward > 0 {
+		var grantedExpertJob byte
+		if awakeningReward > state.Awakening || tpReward > 0 || (expertJobReward > 0 && expertJobReward != state.ExpertJob) {
 			var doc map[string]json.RawMessage
 			if e := json.Unmarshal(saved.State, &doc); e != nil {
 				return nil, nil, nil, e
@@ -176,6 +182,15 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 				}
 				doc["awakening"] = rawAwak
 				grantedAwakening = awakeningReward
+			}
+			if expertJobReward > 0 && expertJobReward != state.ExpertJob {
+				rawEJ, e := json.Marshal(expertJobReward)
+				if e != nil {
+					return nil, nil, nil, e
+				}
+				doc["expert_job"] = rawEJ
+				doc["expert_job_exp"] = json.RawMessage("0")
+				grantedExpertJob = expertJobReward
 			}
 			if tpReward > 0 {
 				tp := state.TechniquePoints
@@ -237,7 +252,7 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 			}
 			items = append(items, item)
 		}
-		receipt, e := json.Marshal(FinishReceipt{Quest: r.ID, Experience: gain, Gold: gold, Awakening: grantedAwakening, TP: tpReward, Source: s.Catalog.Source.Checksum, Model: s.Progression.Rules.Model, Items: items, Consumed: consumed})
+		receipt, e := json.Marshal(FinishReceipt{Quest: r.ID, Experience: gain, Gold: gold, Awakening: grantedAwakening, TP: tpReward, ExpertJob: grantedExpertJob, Source: s.Catalog.Source.Checksum, Model: s.Progression.Rules.Model, Items: items, Consumed: consumed})
 		return saved.State, receipt, matDeltas, e
 	}, s.Index().Entries[uint32(r.ID)].Links)
 	if e != nil {

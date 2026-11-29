@@ -11,6 +11,7 @@
 再留下占着 7001 的孤儿服务端；客户端**不进** Job，退出时照旧保留。
 """
 import json
+import os
 import pathlib
 import shutil
 import struct
@@ -259,10 +260,11 @@ def main():
             return 1
     from atelier_runtime import current as atelier_generation
     atelier = atelier_generation()
+    webauth_host = os.environ.get('WEBAUTH_HOST', '127.0.0.1')
     cmd = [str(SERVER_BIN), '-output', str(OUT),
            '-game-listen', '%s:0' % LISTEN_HOST,
            '-nudp-listen', '%s:0' % LISTEN_HOST,
-           '-webauth-listen', '%s:0' % LISTEN_HOST,
+           '-webauth-listen', '%s:0' % webauth_host,
            '-account', ACCOUNT,
            '-launcher-gm', str(ROOT / 'runtime' / 'launcher-gm'),
            '-plugins-dir', str(ROOT / 'plugins' / 'server')]

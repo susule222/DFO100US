@@ -23,6 +23,13 @@ PROFESSION_INFO = {
     15: ('枪剑士', '[gun blader]', [(0, '未转职'), (1, '暗刃'), (2, '特工'), (3, '战线佣兵'), (4, '源能专家')]),
 }
 
+AWAKENING_OPTIONS = [
+    (0, '未觉醒'),
+    (1, '一次觉醒'),
+    (2, '二次觉醒'),
+    (3, '三次觉醒 (真·觉醒)'),
+]
+
 WORN_SLOT_NAMES = {
     12: '武器',
     13: '称号',
@@ -38,6 +45,15 @@ WORN_SLOT_NAMES = {
     23: '魔法石',
     24: '副武器',
     25: '耳环',
+    26: '宠物',
+    27: '宠物装备(红)',
+    28: '宠物装备(蓝)',
+    29: '宠物装备(绿)',
+    31: '公会勋章',
+    32: '宠物幻化',
+    33: '护石 1',
+    34: '护石 2',
+    35: '护石 3',
 }
 
 QUEST_GRADES = {
@@ -102,12 +118,37 @@ def advancement_name(prof_id, adv_id):
     return f'分支 {adv_id}'
 
 
+def awakening_name(awak_id):
+    for aid, label in AWAKENING_OPTIONS:
+        if aid == int(awak_id or 0):
+            return label
+    return f'觉醒 {awak_id}'
+
+
 def bag_section_label(slot, list_kind):
     slot = int(slot)
     if list_kind == 'worn':
         return '已穿戴'
     if list_kind == 'equipment':
         return '装备栏'
+    if list_kind == 'avatars':
+        return '装扮栏'
+    if list_kind == 'worn_avatars':
+        return '已穿戴时装'
+    if list_kind == 'creatures':
+        return '宠物栏'
+    if list_kind == 'creature_artifacts':
+        return '宠物装备'
+    if list_kind == 'creature_items':
+        return '宠物道具'
+    if list_kind == 'insignias':
+        return '勋章栏'
+    if list_kind == 'gems':
+        return '守护珠栏'
+    if list_kind == 'talismans':
+        return '护石栏'
+    if list_kind == 'runes':
+        return '符文栏'
     if 0 <= slot <= 8:
         return '快捷栏'
     if 65 <= slot <= 120:
@@ -120,6 +161,8 @@ def bag_section_label(slot, list_kind):
         return '副职业材料'
     if 289 <= slot <= 360:
         return '徽章栏'
+    if 363 <= slot <= 374:
+        return '晶体/灵魂'
     return '其他'
 
 

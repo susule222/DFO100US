@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 )
@@ -90,7 +91,7 @@ func TestRefactoredUS100NetworkCoreIntegration(t *testing.T) {
 	}
 	ck, _ := wire.CipherKeys(chInfo.Keys)
 	p2, err := wire.DecryptPayload(ck, id2, r2[wire.ServerHeaderSize:])
-	if err != nil || len(p2) < 4 || binary.LittleEndian.Uint32(p2[:4]) != 0 {
+	if err != nil || len(p2) < 4 || p2[0] != 1 || binary.LittleEndian.Uint32(p2[:4]) != 1 {
 		t.Fatalf("invalid ACK 1554 payload: %x err=%v", p2, err)
 	}
 
@@ -156,5 +157,33 @@ func TestRefactoredUS100NetworkCoreIntegration(t *testing.T) {
 	}
 	if err := wire.ValidateSessionKeys(waKeys); err != nil {
 		t.Fatalf("webauth session keys invalid: %v", err)
+	}
+}
+
+func TestBuildPrecheckAckMatchesStaticFixture(t *testing.T) {
+	ack := network.BuildPrecheckAck()
+	if len(ack) < 4 || ack[0] != 1 {
+		t.Fatalf("BuildPrecheckAck byte 0 = %v, want 1", ack)
+	}
+	raw, err := os.ReadFile("../../runtime/precheck_ok.bin")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return
+		}
+		t.Fatalf("read precheck_ok.bin: %v", err)
+	}
+	if err := wire.ValidateServer(raw); err != nil {
+		t.Fatalf("ValidateServer(precheck_ok.bin): %v", err)
+	}
+	staticKey := make([]byte, wire.SessionKeyBytes)
+	for i := range staticKey {
+		staticKey[i] = byte(i%127 + 1)
+	}
+	plain, err := wire.DecryptPayload(staticKey, dnfpb.CmdPrecheck, raw[wire.ServerHeaderSize:])
+	if err != nil {
+		t.Fatalf("decrypt precheck_ok.bin: %v", err)
+	}
+	if len(plain) == 0 || ack[0] != plain[0] {
+		t.Fatalf("BuildPrecheckAck byte 0 (%d) != precheck_ok.bin byte 0 (%x)", ack[0], plain)
 	}
 }

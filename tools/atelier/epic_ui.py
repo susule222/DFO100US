@@ -42,7 +42,11 @@ RARITY_COLORS = {
     "神话": "#ff8c00",
     "史诗": "#ffd700",
     "传说": "#ff7847",
+    "勇者": "#ff4d6d",
+    "神器": "#f472b6",
     "稀有": "#b366ff",
+    "高级": "#68b5ff",
+    "普通": "#d4d4d8",
 }
 
 from epic_data import JOBS

@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"dfolan/internal/game/dnfpb"
 	"dfolan/internal/game/wire"
 	"errors"
 	"fmt"
@@ -150,8 +151,14 @@ func (srv *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		if len(srv.cfg.StaticKeys) == wire.ChannelBannerKeyBytes || len(srv.cfg.StaticKeys) == wire.SessionKeyBytes {
 			keys = append([]byte(nil), srv.cfg.StaticKeys...)
 		} else {
-			_ = pb
-			return fmt.Errorf("missing keys for static channel banner")
+			info, err := dnfpb.DecodeChannelInfoPB(pb)
+			if err != nil {
+				return fmt.Errorf("decode channel banner protobuf: %w", err)
+			}
+			if err := wire.ValidateSessionKeys(info.Keys); err != nil {
+				return fmt.Errorf("missing or invalid keys in static channel banner: %w", err)
+			}
+			keys = info.Keys
 		}
 	}
 

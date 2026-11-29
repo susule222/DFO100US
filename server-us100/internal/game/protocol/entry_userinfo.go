@@ -24,6 +24,8 @@ type EntryBasicProbe struct {
 	CreatureSkinTemplate uint32 // 0x1438033b0: fixed+0x4d -> 0x14400a9a0 -> [userInfo+0x4c4] (worn slot 32 creature skin)
 	CreatureSkinName     string // 0x1438033bb: fixed+0x55 (up to 12B + NUL) -> [userInfo+0x4c8]
 	NeoPremiumKind       byte   // 0x143805930: active Neo Premium kind (0x75/0x76/0x78) sets [userInfo+0x35c]=1 so [Rental Service] gear is wearable
+	ExpertJob            byte   // 0x143803b10: u8 (0=none, 1=enchanter, 2=alchemist, 3=disassembler, 4=animator) -> [userInfo+0x3c8]
+	ExpertJobExp         uint32 // 0x143803b10: u32 -> [userInfo+0x3cc] (0x1455f82e0 computes Lv.1..11 from *.exj thresholds)
 	Character            CharacterRow
 }
 
@@ -175,7 +177,7 @@ func UserInfoBasicProbe(s EntryBasicProbe) ([]byte, error) {
 	p = add16(add32(addName(p, ""), 0), 0)  // 0x143803e00: str + u32 + u16
 	p = add32(p, 0)                         // 0x143808680
 	p = append(p, 1, 0, 0)                  // 0x1438086da ([tmp+0x370]=1), 0x1438086ff, 0x14380870e
-	p = add32(append(p, 0), 0)              // 0x143803b10: u8 + u32
+	p = add32(append(p, s.ExpertJob), s.ExpertJobExp) // 0x143803b10: u8 expertJob + u32 expertJobExp
 	p = append(p, 0)                        // 0x14380877d
 	p = add32(add32(p, 0), 0)               // 0x143808787, 0x1438087b8
 	p = add16(p, 0)                         // 0x1438087d2

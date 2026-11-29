@@ -109,9 +109,30 @@ func (s *Session) Send(kind byte, id uint16, payload []byte) error {
 	return s.SendDirect(kind, id, payload)
 }
 
-// WriteBatch prepares and atomically writes multiple outbound packets under writeMu.
+// SendBatch applies OutboundFilter (when configured), prepares, and atomically writes
+// multiple outbound packets under writeMu.
 func (s *Session) SendBatch(packets []OutboundPacket, sent func(PreparedPacket)) error {
-	prepared, err := PreparePackets(s.Keys, packets)
+	if len(packets) == 0 {
+		return nil
+	}
+	filtered := packets
+	if s.OutboundFilter != nil {
+		filtered = make([]OutboundPacket, 0, len(packets))
+		for _, p := range packets {
+			verdict, updated := s.OutboundFilter(s, p.Kind, p.ID, p.Payload)
+			switch verdict {
+			case OutboundDrop:
+				continue
+			case OutboundRewrite:
+				p.Payload = updated
+			}
+			filtered = append(filtered, p)
+		}
+		if len(filtered) == 0 {
+			return nil
+		}
+	}
+	prepared, err := PreparePackets(s.Keys, filtered)
 	if err != nil {
 		return err
 	}

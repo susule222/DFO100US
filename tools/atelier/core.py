@@ -627,14 +627,28 @@ def character_snapshot(role_id):
         level=int(state.get('level', 1) or 1),
         experience=int(state.get('experience', 0) or 0),
         advancement=int(state.get('advancement', 0) or 0),
+        awakening=int(state.get('awakening', 0) or 0),
         skill_points=list(state.get('skill_points') or [0, 0]),
         technique_points=list(state.get('technique_points') or [0, 0]),
         attributes=dict(state.get('attributes') or {}),
         cera=max(0, int(cera_row.get('cera', 0) or 0)),
+        mileage=max(0, int(cera_row.get('mileage', 0) or 0)),
         gold=int(inv.get('gold', 0) or 0),
+        expanded_slots=int(inv.get('expanded_slots', 0) or 0),
         items=list(inv.get('items') or []),
         equipment=list(inv.get('equipment') or []),
         worn=list(inv.get('worn') or []),
+        avatars=list(inv.get('avatars') or []),
+        worn_avatars=list(inv.get('worn_avatars') or []),
+        creatures=list(inv.get('creatures') or []),
+        creature_artifacts=list(inv.get('creature_artifacts') or []),
+        creature_items=list(inv.get('creature_items') or []),
+        insignias=list(inv.get('insignias') or []),
+        gems=list(inv.get('gems') or []),
+        talismans=list(inv.get('talismans') or []),
+        runes=list(inv.get('runes') or []),
+        account_materials=dict(tables.get('us224_account_materials', {}).get(str(aid), {}) or {}),
+        adventure_club=dict(tables.get('adventure_club_v224', {}).get(str(aid), {}) or {}),
         quests=quests,
     )
 
@@ -1020,6 +1034,64 @@ def gateway():
     return None
 
 
+def network_isolation_status():
+    """Inspect public-network firewall + hosts loopback isolation without mutating system state."""
+    try:
+        import us100_net_isolate as net_iso
+        cdir = pre.client_dir()
+        if cdir is None:
+            return {'active': False, 'rules': 0, 'missing_rules': 0, 'hosts_ok': False, 'hosts_count': 0}
+        expected = net_iso.expected_rule_names(cdir)
+        installed = net_iso.list_existing_rules()
+        missing = [r for r in expected if r not in installed]
+        hosts_ok, hosts_cnt = net_iso.hosts_sinkhole_active()
+        return {
+            'active': (not missing) and bool(hosts_ok),
+            'rules': len(installed),
+            'missing_rules': len(missing),
+            'hosts_ok': bool(hosts_ok),
+            'hosts_count': int(hosts_cnt),
+        }
+    except Exception:
+        return {'active': False, 'rules': 0, 'missing_rules': 0, 'hosts_ok': False, 'hosts_count': 0}
+
+
+def server_status_summary(state=None):
+    """Build structured status metadata from the refactored US100 v2.24 ready.json."""
+    st = state if state is not None else gateway()
+    if not st:
+        return {'online': False}
+    channels = st.get('channels') or []
+    plugins = st.get('server_plugins') or []
+    stack_tags = []
+    if st.get('dynamic_keys'):
+        stack_tags.append('动态密钥')
+    if st.get('channel_refresh_address'):
+        ch_lbl = f'频道 {st["channel_refresh_address"]}'
+        if channels:
+            ch_lbl += f' ({len(channels)}线)'
+        stack_tags.append(ch_lbl)
+    if st.get('nudp_address'):
+        stack_tags.append('NUDP')
+    if st.get('webauth_address'):
+        stack_tags.append('WebAuth')
+    if plugins:
+        stack_tags.append(f'插件×{len(plugins)}')
+    return {
+        'online': True,
+        'address': str(st.get('address') or ''),
+        'pid': st.get('pid', '-'),
+        'account': str(st.get('account') or ''),
+        'dynamic_keys': bool(st.get('dynamic_keys', False)),
+        'channel_refresh_address': str(st.get('channel_refresh_address') or ''),
+        'channel_count': len(channels),
+        'nudp_address': str(st.get('nudp_address') or ''),
+        'webauth_address': str(st.get('webauth_address') or ''),
+        'plugin_count': len(plugins),
+        'stack_summary': ' · '.join(stack_tags),
+    }
+
+
 def login(server_only=False, account=None):
     acct = (account if account is not None else active_account())
     if not db_exists() or not acct:
@@ -1052,6 +1124,11 @@ def login(server_only=False, account=None):
         try:
             import fix_everyday_connect_ui as _fec
             _fec.apply_staged_if_pending()
+        except Exception:
+            pass
+        try:
+            import us100_localize_events_ui as _leu
+            _leu.apply_staged_if_pending()
         except Exception:
             pass
         try:
@@ -1099,8 +1176,10 @@ def login(server_only=False, account=None):
                 time.sleep(.25)
             if not state: raise TimeoutError('网关就绪超时；请查看 runtime/launcher.log')
         if server_only:
-            if state.get('online_item_grants'):return f'网关已就绪（账号：{acct}），支持在线和离线物品发放。'
-            return f'网关已就绪（账号：{acct}），自动处理离线发放。' if state.get('launcher_gm') else '旧网关不支持 GM，请先正常停止旧网关。'
+            summary = server_status_summary(state)
+            net_tag = f' [{summary["stack_summary"]}]' if summary.get('stack_summary') else ''
+            if state.get('online_item_grants'):return f'网关已就绪（账号：{acct}）{net_tag}，支持在线和离线物品发放。'
+            return f'网关已就绪（账号：{acct}）{net_tag}，自动处理离线发放。' if state.get('launcher_gm') else '旧网关不支持 GM，请先正常停止旧网关。'
         # This existing entry verifies a single client and records its PID.
         proc=spawn(['tools/us100_client.py'])
         for _ in range(60):

@@ -82,3 +82,31 @@ func (p *Peer) UpdateAddr(addr *net.UDPAddr, now time.Time) {
 		p.LastSeen = now
 	}
 }
+
+// Endpoint returns the peer's current UDP address safely under lock.
+func (p *Peer) Endpoint() *net.UDPAddr {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.Addr
+}
+
+// Room returns the peer's current relay room ID safely under lock.
+func (p *Peer) Room() uint32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.RoomID
+}
+
+// SetRoom updates the peer's relay room ID safely under lock.
+func (p *Peer) SetRoom(roomID uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.RoomID = roomID
+}
+
+// LastSeenAt returns the peer's last activity timestamp safely under lock.
+func (p *Peer) LastSeenAt() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.LastSeen
+}

@@ -139,7 +139,9 @@ func (r DeleteItemsReturnPB) MarshalPB() []byte {
 	return AppendUint32Field(pb, 3, r.ErrCode)
 }
 
-// PrecheckResponse encodes ACK 1554 (4-byte US100 precheck OK = 0x00000000).
+// PrecheckResponse encodes ACK 1554 (4-byte US100 precheck reply).
+// Verified against DFO_unpacked.exe 0x14348d5d0: byte 0 is a boolean pass flag
+// (non-zero, e.g. 1 = pass and advance to CMD 1 login; 0 = fail with error 0x9d).
 func PrecheckResponse(code uint32) []byte {
 	out := make([]byte, 4)
 	binary.LittleEndian.PutUint32(out, code)

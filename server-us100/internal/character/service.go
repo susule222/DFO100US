@@ -27,6 +27,8 @@ type State struct {
 	CurrencySlot2   uint32             `json:"currency_slot2,omitempty"`
 	Advancement     byte               `json:"advancement"`
 	Awakening       byte               `json:"awakening,omitempty"`
+	ExpertJob       byte               `json:"expert_job,omitempty"`
+	ExpertJobExp    uint32             `json:"expert_job_exp,omitempty"`
 	Attributes      map[string]float32 `json:"attributes"`
 	InitialSkills   []int32            `json:"initial_skill_cells"`
 	// Only ranks bought above the natural level using an active Tactician contract.
@@ -249,6 +251,8 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 	var fame uint32
 	var neoPremiumKind byte
 	var partyFrame, partyReqFrame, weaponSkin uint32
+	expertJob := state.ExpertJob
+	expertJobExp := state.ExpertJobExp
 	if s != nil {
 		fame = s.Equipment.BagAdventurerFameAtLevel(bag, int32(state.Level))
 		if s.Store != nil && role.AccountID > 0 {
@@ -263,6 +267,9 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 				}
 			}
 			partyFrame, partyReqFrame, weaponSkin = s.equippedTownSkins(role.AccountID, role.ID)
+			if expertJob == 0 && role.ID > 0 {
+				expertJob = s.completedExpertJob(role.AccountID, role.ID)
+			}
 		}
 	} else {
 		fame = (*inventory.EquipmentCatalog)(nil).BagAdventurerFameAtLevel(bag, int32(state.Level))
@@ -278,6 +285,8 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 		CreatureActive:       creatureTemplate != 0,
 		CreatureSkinTemplate: creatureSkinTemplate,
 		NeoPremiumKind:       neoPremiumKind,
+		ExpertJob:            expertJob,
+		ExpertJobExp:         expertJobExp,
 		Character: protocol.CharacterRow{
 			Name:        role.Name,
 			Profession:  role.Profession,
@@ -287,6 +296,48 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 			Equipment:   appearance,
 		},
 	})
+}
+
+// completedExpertJob derives the active Expert Job (1=Enchanter, 2=Alchemist,
+// 3=Disassembler, 4=Animator) from completed promotion quests for legacy saves
+// written before State.ExpertJob was persisted on quest finish.
+func (s *Service) completedExpertJob(accountID, charID int64) byte {
+	if s == nil || s.Store == nil || charID <= 0 {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	quests, err := s.Store.Quests(ctx, accountID, charID)
+	if err != nil {
+		return 0
+	}
+	var bestJob byte
+	var bestAt string
+	var bestQID uint16
+	for _, q := range quests {
+		if q.Status != "completed" {
+			continue
+		}
+		var job byte
+		switch q.ID {
+		case 2702:
+			job = 1
+		case 2708:
+			job = 2
+		case 2710:
+			job = 3
+		case 2712:
+			job = 4
+		default:
+			continue
+		}
+		if bestJob == 0 || q.CompletedAt > bestAt || (q.CompletedAt == bestAt && q.ID > bestQID) {
+			bestJob = job
+			bestAt = q.CompletedAt
+			bestQID = q.ID
+		}
+	}
+	return bestJob
 }
 
 func (s *Service) equippedTownSkins(accountID, charID int64) (partyFrame, partyReqFrame, weaponSkin uint32) {

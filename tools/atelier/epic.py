@@ -350,9 +350,10 @@ class EpicWindow(LauncherMainWindow):
 
     def refresh_status(self):
         state=core.gateway()
+        summary=core.server_status_summary(state) if state else {'online':False}
         if state:
             if state.get('avatar_gm'):
-                gm_txt='支持在线物品、角色属性与时装'
+                gm_txt='支持在线物品、属性、多空间背包与时装'
             elif state.get('character_gm'):
                 gm_txt='在线物品与属性（重启服务端启用实时时装）'
             elif state.get('online_item_grants'):
@@ -361,19 +362,21 @@ class EpicWindow(LauncherMainWindow):
                 gm_txt='仅离线'
             else:
                 gm_txt='旧版不支持'
-            self.gateway_label.setText('网关在线  /  '+state['address']+'\nGM 发放：'+gm_txt)
+            stack_line=f'\n网络栈：{summary["stack_summary"]}' if summary.get('stack_summary') else ''
+            self.gateway_label.setText('网关在线  /  '+state['address']+stack_line+'\nGM 发放：'+gm_txt)
         else:
             self.gateway_label.setText('网关离线\n可一键启动或仅启动网关')
         if hasattr(self,'home_srv_badge'):
             if state:
                 pid=state.get('pid','-')
                 acct_tag=f'  ·  账号 {state["account"]}' if state.get('account') else ''
+                stack_tag=f'  ·  {summary["stack_summary"]}' if summary.get('stack_summary') else ''
                 self.home_srv_badge.setText('● 运行中')
                 self.home_srv_badge.setStyleSheet(
                     'color:#4ade80;font-size:12px;font-weight:bold;background:rgba(34,197,94,0.16);'
                     'border:1px solid rgba(74,222,128,0.45);border-radius:8px;padding:3px 10px;'
                 )
-                self.home_srv_detail.setText(f'网关地址 {state["address"]}{acct_tag}  ·  PID {pid}  ·  GM：{gm_txt}')
+                self.home_srv_detail.setText(f'网关地址 {state["address"]}{acct_tag}  ·  PID {pid}{stack_tag}  ·  GM：{gm_txt}')
                 self.srv_start_btn.setEnabled(False)
                 self.srv_restart_btn.setEnabled(True)
                 self.srv_stop_btn.setEnabled(True)
@@ -383,7 +386,7 @@ class EpicWindow(LauncherMainWindow):
                     'color:#fca5a5;font-size:12px;font-weight:bold;background:rgba(239,68,68,0.16);'
                     'border:1px solid rgba(248,113,113,0.45);border-radius:8px;padding:3px 10px;'
                 )
-                self.home_srv_detail.setText('100 级本地服务端未运行 · 可点击「启动服务端」一键拉起网关')
+                self.home_srv_detail.setText('100 级本地服务端未运行 · 可点击「启动服务端」一键拉起新版 US100 v2.24 网关')
                 self.srv_start_btn.setEnabled(True)
                 self.srv_restart_btn.setEnabled(False)
                 self.srv_stop_btn.setEnabled(False)
