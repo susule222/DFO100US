@@ -1227,13 +1227,13 @@ func main() {
 				openChild := frame.Type == 1 && frame.ID == 160
 				openPackage := frame.Type == 1 && frame.ID == 510
 				shopBuy := frame.Type == 1 && frame.ID == 64
-				adventureInfo := frame.Type == 1 && frame.ID == 1395
+				adventureCmd := frame.Type == 1 && isAdventureCommand(frame.ID)
 				generalPreference := frame.Type == 1 && frame.ID == 197
 				openDanji := frame.Type == 1 && frame.ID == 2052
 				sortItems := frame.Type == 1 && frame.ID == 20
 				deleteItems := frame.Type == 1 && frame.ID == protocol.CmdDeleteItem
 				expandInven := frame.Type == 1 && frame.ID == protocol.CmdExpandInventory
-				shouldRetain := openChild || openPackage || shopBuy || adventureInfo || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || retainRequestBody(frame.ID, bodySamples)
+				shouldRetain := openChild || openPackage || shopBuy || adventureCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || retainRequestBody(frame.ID, bodySamples)
 				wantPluginDecrypt := pluginHost != nil && pluginHost.HasClientPacketHooks()
 				if len(frame.Raw) >= wire.ClientHeaderSize && (shouldRetain || wantPluginDecrypt) {
 					if shouldRetain {
@@ -1246,7 +1246,7 @@ func main() {
 						if shouldRetain {
 							entry["plain_hex"] = hex.EncodeToString(p)
 							entry["checksum_ok"] = verified
-							if !openChild && !openPackage && !shopBuy && !adventureInfo && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !observedGameRequest(frame.ID) {
+							if !openChild && !openPackage && !shopBuy && !adventureCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !observedGameRequest(frame.ID) {
 								entry["unimplemented_sample"] = true
 							}
 						}
@@ -2130,32 +2130,28 @@ func main() {
 					continue
 				}
 
-				if adventureInfo {
-					if !bootstrapped || !verified || characters == nil || selectedCharacterID == 0 || worldState == nil || worldState.role.ID != selectedCharacterID ||
-						len(plaintext) != 16 || binary.LittleEndian.Uint16(plaintext) != worldState.role.WireID || !bytes.Equal(plaintext[2:], make([]byte, 14)) {
-						event(map[string]any{"kind": "adventure_overview_rejected", "reason": "not current actor or unsupported view"})
+				if adventureCmd {
+					if !bootstrapped || !verified || characters == nil || selectedCharacterID == 0 || worldState == nil || worldState.role.ID != selectedCharacterID {
+						event(map[string]any{"kind": "adventure_command_rejected", "cmd": frame.ID, "reason": "no verified active character"})
 						continue
 					}
-					var account struct {
-						Created time.Time `json:"created_at"`
-					}
-					if ok, e := characters.Store.Database().Get("accounts", strconv.FormatInt(developmentAccount, 10), &account); e != nil || !ok || account.Created.IsZero() {
-						event(map[string]any{"kind": "adventure_overview_rejected", "reason": "missing account start date"})
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					plan, meta, err := worldState.handleAdventureCommand(ctx, frame.ID, plaintext, time.Now())
+					cancel()
+					if err != nil {
+						event(map[string]any{"kind": "adventure_command_error", "cmd": frame.ID, "character_id": selectedCharacterID, "error": err.Error()})
 						continue
 					}
-					// US v2.24 CMD1395 success reader: actor, calendar date,
-					// four counters, u32, length-prefixed profile and name,
-					// u16 detail count, u32, u16, u8. Empty variable sections
-					// retain the native constructor defaults for an unranked club.
-					p := make([]byte, 32)
-					p[0] = 1
-					binary.LittleEndian.PutUint16(p[1:], worldState.role.WireID)
-					y, m, day := account.Created.Date()
-					binary.LittleEndian.PutUint32(p[3:], uint32(y*10000+int(m)*100+day))
-					if e := sendPayload(1, 1395, p); e != nil {
-						return
+					for _, pkt := range plan {
+						if e := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+							return
+						}
 					}
-					event(map[string]any{"kind": "adventure_overview_sent", "character_id": selectedCharacterID, "actor": worldState.role.WireID, "bytes": len(p)})
+					ev := map[string]any{"kind": "adventure_command_handled", "cmd": frame.ID, "character_id": selectedCharacterID, "packets": len(plan)}
+					for k, v := range meta {
+						ev[k] = v
+					}
+					event(ev)
 					continue
 				}
 				if targetPreference {
@@ -3252,6 +3248,7 @@ func main() {
 						entryBoosters = lootService.Boosters
 					}
 					packets = append(packets, skinStoragePacketsOnEntry(characters.Store, entryBoosters, developmentAccount, role.ID)...)
+					packets = append(packets, adventurePacketsOnEntry(characters.Store, developmentAccount, role.WireID, time.Now())...)
 					if body, ke := basicKeysOnEntry(characters.Store, developmentAccount); ke != nil {
 						event(map[string]any{"kind": "basic_keys_read_error", "error": ke.Error()})
 					} else if body != nil {
