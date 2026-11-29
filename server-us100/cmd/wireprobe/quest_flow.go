@@ -133,7 +133,12 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 			}
 		}
 	}
+	previousLevel := w.level
 	w.role, w.level = result.Role, experience[0]
+	if w.level > previousLevel {
+		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+	}
+	plan = append(plan, w.onInteractiveEventQuestFinish(time.Now())...)
 	available, e := w.availableQuestPayload(ctx)
 	if e != nil {
 		return nil, e

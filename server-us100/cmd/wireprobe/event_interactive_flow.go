@@ -937,8 +937,44 @@ func (w *worldSession) onInteractiveEventClear(now time.Time) []outboundPacket {
 	return out
 }
 
+// onInteractiveEventLevelUp advances Event 392 Mission 1 ("升级!", target=1)
+// whenever a character gains a level from combat, dungeon clear, quest reward, or GM.
+func (w *worldSession) onInteractiveEventLevelUp(now time.Time) []outboundPacket {
+	if w == nil || w.account == 0 {
+		return nil
+	}
+	if !w.eventPolicy().DailyChallenge.Enabled {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	if st.Ev392SelectedMission != 1 || st.Ev392DailyClaimed || st.Ev392Progress >= ev392DailyTargets[0] {
+		return nil
+	}
+	st.Ev392Progress++
+	_ = w.saveEventUIState(st)
+	return []outboundPacket{ev392StatusPacket(st)}
+}
+
+// onInteractiveEventQuestFinish advances Event 392 Mission 4 ("完成有限任务!", target=1)
+// when the player completes a quest.
+func (w *worldSession) onInteractiveEventQuestFinish(now time.Time) []outboundPacket {
+	if w == nil || w.account == 0 {
+		return nil
+	}
+	if !w.eventPolicy().DailyChallenge.Enabled {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	if st.Ev392SelectedMission != 4 || st.Ev392DailyClaimed || st.Ev392Progress >= ev392DailyTargets[3] {
+		return nil
+	}
+	st.Ev392Progress++
+	_ = w.saveEventUIState(st)
+	return []outboundPacket{ev392StatusPacket(st)}
+}
+
 // onInteractiveEventEquipUpgrade advances Event 392 Mission 3 (equip growth) when
-// the player upgrades/reinforces equipment.
+// the player upgrades/reinforces/amplifies/purifies equipment.
 func (w *worldSession) onInteractiveEventEquipUpgrade(now time.Time) []outboundPacket {
 	if w == nil || w.account == 0 {
 		return nil
@@ -1551,17 +1587,24 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 		action := arg(0)
 		targetIdx := arg(1)
 		if cmdID == protocol.CmdEventQuery {
-			// CMD 681 (0x1414449b2 / 0x141444e1b): args = [1, missionIdx (1..4)] -> select today's daily mission
-			if action != 1 || targetIdx < 1 || targetIdx > 4 {
+			// CMD 681 (0x1414449b2 / 0x141444e1b):
+			//   args = [1, 1..4] -> select or re-select today's daily mission
+			//   args = [1, 0]    -> reset an uncompleted daily mission ("未完成的任务可以重新选择并继续进行")
+			if action != 1 || targetIdx > 4 {
 				return []outboundPacket{{"event_392_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
 			}
-			if st.Ev392DailyClaimed || (st.Ev392SelectedMission != 0 && st.Ev392SelectedMission != byte(targetIdx)) {
+			completedCur := st.Ev392SelectedMission >= 1 && st.Ev392SelectedMission <= 4 &&
+				st.Ev392Progress >= ev392DailyTargets[st.Ev392SelectedMission-1]
+			if st.Ev392DailyClaimed || (completedCur && st.Ev392SelectedMission != byte(targetIdx)) {
 				return []outboundPacket{
 					{"event_392_already_selected", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
 					ev392StatusPacket(st),
 				}, nil
 			}
-			st.Ev392SelectedMission = byte(targetIdx)
+			if st.Ev392SelectedMission != byte(targetIdx) {
+				st.Ev392SelectedMission = byte(targetIdx)
+				st.Ev392Progress = 0
+			}
 			_ = w.saveEventUIState(st)
 			var ackParams [10]uint32
 			ackParams[0] = action

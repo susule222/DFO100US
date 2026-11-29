@@ -694,6 +694,9 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 		w.role = saved
 		w.level = p[0]
 		plan = append(plan, outboundPacket{"monster_experience_updated", 0, 37, p})
+		if w.level > previousLevel {
+			plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+		}
 		if w.quests != nil && w.level != previousLevel {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			available, err := w.availableQuestPayload(ctx)

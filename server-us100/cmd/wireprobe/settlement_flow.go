@@ -76,8 +76,12 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	if e != nil {
 		return nil, e
 	}
+	previousLevel := w.level
 	w.role, w.level = role, experience[0]
 	plan := []outboundPacket{{"dungeon_play_result", 0, 34, notice}, {"dungeon_clear_experience", 0, 37, experience}, {"dungeon_clear_reward", 0, 35, reward}}
+	if w.level > previousLevel {
+		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+	}
 	if w.quests != nil {
 		available, e := w.availableQuestPayload(ctx)
 		if e != nil {

@@ -529,4 +529,67 @@ func TestInteractiveEventStepByStepProgressionAndClaims(t *testing.T) {
 	if !has392Reward {
 		t.Fatalf("Ev392 daily claim should grant reward 50031683")
 	}
+
+	// 12. Event 392 next-day coverage for:
+	//     - Mission 1 ("升级!"): onInteractiveEventLevelUp advances 0/1 -> 1/1 for low-level characters
+	//     - Uncompleted mission reset (CMD 681 [1, 0]) and switching (CMD 681 [1, 4])
+	//     - Mission 4 ("完成有限任务!"): onInteractiveEventQuestFinish advances 0/1 -> 1/1
+	//     - Mission 3 ("成长装备选项"): onInteractiveEventEquipUpgrade advances 0/1 -> 1/1
+	day2 := t45m.Add(24 * time.Hour)
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(392, 1, 1), day2); err != nil || pkts[0].Name != "event_392_select_ack" {
+		t.Fatalf("Ev392 day2 select mission 1 failed: %+v err=%v", pkts, err)
+	}
+	// Reset via blue refresh button (CMD 681 [1, 0]) while uncompleted
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(392, 1, 0), day2); err != nil || pkts[0].Name != "event_392_select_ack" || pkts[1].Payload[1] != 0 {
+		t.Fatalf("Ev392 reset uncompleted mission failed: %+v err=%v", pkts, err)
+	}
+	// Re-select Mission 1 and complete via onInteractiveEventLevelUp
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(392, 1, 1), day2); err != nil || pkts[0].Name != "event_392_select_ack" {
+		t.Fatalf("Ev392 day2 re-select mission 1 failed: %+v err=%v", pkts, err)
+	}
+	lvlPkts := w.onInteractiveEventLevelUp(day2)
+	if len(lvlPkts) != 1 || lvlPkts[0].ID != protocol.NotiEv392OneDayPlan || lvlPkts[0].Payload[2] != 1 {
+		t.Fatalf("Ev392 level-up hook should emit NOTI 1789 with progress=1, got %+v", lvlPkts)
+	}
+	// Once completed (1/1), switching away must be refused
+	if swPkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(392, 1, 4), day2); err != nil || swPkts[0].Name != "event_392_already_selected" {
+		t.Fatalf("Ev392 switch after completion must be refused, got %+v err=%v", swPkts, err)
+	}
+	hasPkt := func(pkts []outboundPacket, name string) bool {
+		for _, p := range pkts {
+			if p.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	if claim1, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(392, 1, 1), day2); err != nil || !hasPkt(claim1, "event_392_daily_ack") {
+		t.Fatalf("Ev392 mission 1 claim after level-up failed: %+v err=%v", claim1, err)
+	}
+
+	// Day 3: Mission 4 ("完成有限任务!") completes via onInteractiveEventQuestFinish
+	day3 := day2.Add(24 * time.Hour)
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(392, 1, 4), day3); err != nil || pkts[0].Name != "event_392_select_ack" {
+		t.Fatalf("Ev392 day3 select mission 4 failed: %+v err=%v", pkts, err)
+	}
+	qPkts := w.onInteractiveEventQuestFinish(day3)
+	if len(qPkts) != 1 || qPkts[0].ID != protocol.NotiEv392OneDayPlan || qPkts[0].Payload[2] != 1 {
+		t.Fatalf("Ev392 quest-finish hook should emit NOTI 1789 with progress=1, got %+v", qPkts)
+	}
+	if claim4, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(392, 1, 4), day3); err != nil || !hasPkt(claim4, "event_392_daily_ack") {
+		t.Fatalf("Ev392 mission 4 claim after quest finish failed: %+v err=%v", claim4, err)
+	}
+
+	// Day 4: Mission 3 ("成长装备选项") completes via onInteractiveEventEquipUpgrade
+	day4 := day3.Add(24 * time.Hour)
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(392, 1, 3), day4); err != nil || pkts[0].Name != "event_392_select_ack" {
+		t.Fatalf("Ev392 day4 select mission 3 failed: %+v err=%v", pkts, err)
+	}
+	upPkts := w.onInteractiveEventEquipUpgrade(day4)
+	if len(upPkts) != 1 || upPkts[0].ID != protocol.NotiEv392OneDayPlan || upPkts[0].Payload[2] != 1 {
+		t.Fatalf("Ev392 equip-upgrade hook should emit NOTI 1789 with progress=1, got %+v", upPkts)
+	}
+	if claim3, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(392, 1, 3), day4); err != nil || !hasPkt(claim3, "event_392_daily_ack") {
+		t.Fatalf("Ev392 mission 3 claim after equip upgrade failed: %+v err=%v", claim3, err)
+	}
 }

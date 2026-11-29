@@ -290,6 +290,14 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			event(map[string]any{"kind": "gm_experience_update_sent", "character_id": id, "level": nextState.Level})
 		}
 	}
+	if nextState.Level > prevState.Level {
+		for _, pkt := range w.onInteractiveEventLevelUp(time.Now()) {
+			if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+				return err
+			}
+			event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
+		}
+	}
 	if w.characters != nil && (nextState.Level != prevState.Level || nextState.Advancement != prevState.Advancement || nextState.SkillPoints != prevState.SkillPoints || nextState.TechniquePoints != prevState.TechniquePoints) {
 		if skillPayload, err := w.characters.EntrySkills(role); err == nil {
 			if err = send(0, 19, skillPayload); err != nil {
