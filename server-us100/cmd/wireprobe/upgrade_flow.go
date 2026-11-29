@@ -318,7 +318,7 @@ func handleUpgradeItem(
 			plan = append(plan, outboundPacket{"upgrade_worn_updated", 0, 14, upd3})
 		}
 		if wear != nil && wear.Catalog != nil && saved.WireID != 0 && saved.WireID != 0xffff {
-			if fameBody, e := protocol.AdventurerFameUpdate(saved.WireID, wear.Catalog.BagAdventurerFame(bagAfter)); e == nil {
+			if fameBody, e := protocol.AdventurerFameUpdate(saved.WireID, wear.Catalog.AdventurerFame(saved.State)); e == nil {
 				plan = append(plan, outboundPacket{"upgrade_fame_updated", 0, protocol.AdventurerFameNotiID, fameBody})
 			}
 		}

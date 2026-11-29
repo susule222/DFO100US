@@ -177,12 +177,25 @@ func TestTalismanEquipUnequipRuneMoveAndSort(t *testing.T) {
 
 	// 2. Equip rune from space 0x2b slot 80 -> equipped rune slot 320.
 	pRune := encodeCMD19(protocol.TalismanSpace, 80, 10600191, protocol.TalismanSpace, 320, 0)
-	if _, err := eqSess.handle(wearSvc, w, pRune, append([]byte("equip-rune"), pRune...)); err != nil {
+	planRune, err := eqSess.handle(wearSvc, w, pRune, append([]byte("equip-rune"), pRune...))
+	if err != nil {
 		t.Fatalf("equip rune failed: %v", err)
 	}
 	bagRune, _ := inventory.ReadBag(w.role.State)
 	if len(bagRune.Runes) != 1 || bagRune.Runes[0].Slot != 320 {
 		t.Fatalf("expected rune moved to equipped slot 320, got %+v", bagRune.Runes)
+	}
+	// Verify equipping a rune in Space 0x2b slot 320 emits NOTI 2264 with updated fame (185 talisman + 15 rune = 200).
+	var gotRuneFame uint32
+	var sawRuneFame bool
+	for _, pkt := range planRune {
+		if pkt.Kind == 0 && pkt.ID == protocol.AdventurerFameNotiID && len(pkt.Payload) == 8 {
+			gotRuneFame = binary.LittleEndian.Uint32(pkt.Payload[4:8])
+			sawRuneFame = true
+		}
+	}
+	if !sawRuneFame || gotRuneFame != 200 {
+		t.Fatalf("expected NOTI 2264 fame=200 after equipping rune, got saw=%v fame=%d", sawRuneFame, gotRuneFame)
 	}
 
 	// 3. Drag-unequip talisman 3:33 -> 0x2b:2 and verify ACK 19 normalizes src=0x2b dst=3.

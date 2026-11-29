@@ -93,7 +93,7 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 	}
 	var fame uint32
 	if s != nil {
-		fame = s.Equipment.BagAdventurerFame(bag)
+		fame = s.Equipment.BagAdventurerFameAtLevel(bag, int32(state.Level))
 	}
 	block := protocol.EntryAdditionBlock{Level: uint32(state.Level), Experience: state.Experience, Value19: fame}
 	worn := make([]protocol.ActorWornUS224, 0, len(bag.WornAvatars)+len(bag.Worn))

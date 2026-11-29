@@ -141,8 +141,8 @@ func (w *worldSession) claimNeo(cmd uint16, p []byte, account, id int64, store *
 		}
 	}
 	if removedWorn {
-		if b, berr := inventory.ReadBag(role.State); berr == nil && role.WireID != 0 && role.WireID != 0xffff {
-			if fameBody, ferr := protocol.AdventurerFameUpdate(role.WireID, wear.Catalog.BagAdventurerFame(b)); ferr == nil {
+		if role.WireID != 0 && role.WireID != 0xffff {
+			if fameBody, ferr := protocol.AdventurerFameUpdate(role.WireID, wear.Catalog.AdventurerFame(role.State)); ferr == nil {
 				plan = append(plan, outboundPacket{"adventurer_fame_updated", 0, protocol.AdventurerFameNotiID, fameBody})
 			}
 		}

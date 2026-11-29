@@ -270,6 +270,92 @@ func (w *worldSession) handleNPCShopLimits(plaintext []byte, now time.Time) ([]o
 	}, npcID, nil
 }
 
+func countMaterialAvailable(bag inventory.Bag, acctMats map[uint32]uint32, template uint32) uint32 {
+	total := uint64(countMaterialInBag(bag, template))
+	if inventory.IsAccountCubeOrSoul(template) && acctMats != nil {
+		total += uint64(acctMats[template])
+	}
+	if total > 0xffffffff {
+		return 0xffffffff
+	}
+	return uint32(total)
+}
+
+func deductMaterialAvailable(
+	bag inventory.Bag,
+	acctMats map[uint32]uint32,
+	matDeltas map[uint32]int64,
+	touchedAcct map[uint16]uint32,
+	template, need uint32,
+) (inventory.Bag, uint32, []uint16, bool) {
+	have := countMaterialAvailable(bag, acctMats, template)
+	if have < need {
+		return bag, 0, nil, false
+	}
+	if need == 0 {
+		return bag, have, nil, true
+	}
+	remNeed := need
+	var acctRem uint32
+	if inventory.IsAccountCubeOrSoul(template) && acctMats != nil {
+		if acctHave := acctMats[template]; acctHave > 0 {
+			take := remNeed
+			if take > acctHave {
+				take = acctHave
+			}
+			acctRem = acctHave - take
+			acctMats[template] = acctRem
+			matDeltas[template] -= int64(take)
+			if slot, ok := inventory.AccountCubeSoulSlot(template); ok {
+				touchedAcct[slot] = acctRem
+			}
+			remNeed -= take
+		} else {
+			acctRem = acctHave
+		}
+	}
+	var bagRem uint32
+	var emptied []uint16
+	var ok bool
+	bag, bagRem, emptied, ok = deductMaterialFromBag(bag, template, remNeed)
+	if !ok {
+		return bag, 0, nil, false
+	}
+	totalRem := uint64(acctRem) + uint64(bagRem)
+	if totalRem > 0xffffffff {
+		totalRem = 0xffffffff
+	}
+	return bag, uint32(totalRem), emptied, true
+}
+
+func mergeAccountSlotSyncRows(rows [][protocol.CurrentItemRecordSize]byte, touchedAcct map[uint16]uint32) [][protocol.CurrentItemRecordSize]byte {
+	if len(touchedAcct) == 0 {
+		return rows
+	}
+	out := make([][protocol.CurrentItemRecordSize]byte, 0, len(rows)+len(touchedAcct))
+	for _, r := range rows {
+		slot := binary.LittleEndian.Uint16(r[0:2])
+		if _, overridden := touchedAcct[slot]; !overridden {
+			out = append(out, r)
+		}
+	}
+	for slot, amt := range touchedAcct {
+		tpl, ok := inventory.AccountCubeSoulTemplate(slot)
+		if !ok {
+			continue
+		}
+		if amt > 0 {
+			out = append(out, protocol.OrdinaryItem(slot, tpl, amt))
+		} else {
+			out = append(out, protocol.EmptySlotItem(slot))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return binary.LittleEndian.Uint16(out[i][0:2]) < binary.LittleEndian.Uint16(out[j][0:2])
+	})
+	return out
+}
+
 func countMaterialInBag(bag inventory.Bag, template uint32) uint32 {
 	var total uint64
 	for _, it := range bag.Items {
@@ -411,206 +497,230 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 		afterRows       [][protocol.CurrentItemRecordSize]byte
 		boughtRow       [protocol.CurrentItemRecordSize]byte
 		spaceRows       [][protocol.CurrentItemRecordSize]byte
+		touchedAcct     map[uint16]uint32
 	)
 
-	saved, applied, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-npc-shop-buy-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
-		bag, err := inventory.ReadBag(current.State)
-		if err != nil {
-			refuseCode = 9
-			return nil, nil, err
-		}
-		if bag.Gold < totalGold {
-			refuseCode = 4
-			return nil, nil, fmt.Errorf("insufficient gold: have %d need %d", bag.Gold, totalGold)
-		}
-		bag.Gold -= totalGold
-
-		matUpdates = matUpdates[:0]
-		emptiedMatSlots = emptiedMatSlots[:0]
-		// 1. Deduct fixed [need material] requirements.
-		for _, m := range entry.Materials {
-			need64 := uint64(m.Count) * uint64(req.Quantity)
-			if need64 > 0xffffffff {
-				refuseCode = 4
-				return nil, nil, fmt.Errorf("material cost overflow")
+	saved, _, applied, err := w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-npc-shop-buy-v1", func(current storage.Character, acctMats map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+		matDeltas := map[uint32]int64{}
+		touchedAcct = map[uint16]uint32{}
+		boughtRow = [protocol.CurrentItemRecordSize]byte{}
+		run := func() (json.RawMessage, json.RawMessage, error) {
+			bag, err := inventory.ReadBag(current.State)
+			if err != nil {
+				refuseCode = 9
+				return nil, nil, err
 			}
-			var rem uint32
-			var emp []uint16
-			var ok bool
-			bag, rem, emp, ok = deductMaterialFromBag(bag, m.ID, uint32(need64))
-			if !ok {
+			if bag.Gold < totalGold {
 				refuseCode = 4
-				return nil, nil, fmt.Errorf("insufficient material %d: need %d", m.ID, need64)
+				return nil, nil, fmt.Errorf("insufficient gold: have %d need %d", bag.Gold, totalGold)
 			}
-			emptiedMatSlots = append(emptiedMatSlots, emp...)
-			matUpdates = append(matUpdates, protocol.NPCShopMaterialUpdate{Template: m.ID, Remaining: rem})
-		}
+			bag.Gold -= totalGold
 
-		// 2. Deduct [variable need material] (any listed alternative currency with enough balance).
-		if len(entry.VarMaterials) > 0 {
-			satisfied := false
-			for _, vm := range entry.VarMaterials {
-				unit := vm.Count
-				if unit == 0 {
-					unit = entry.VarNeedCount
-				}
-				if unit == 0 {
-					unit = 1
-				}
-				need64 := uint64(unit) * uint64(req.Quantity)
+			matUpdates = matUpdates[:0]
+			emptiedMatSlots = emptiedMatSlots[:0]
+			// 1. Deduct fixed [need material] requirements.
+			for _, m := range entry.Materials {
+				need64 := uint64(m.Count) * uint64(req.Quantity)
 				if need64 > 0xffffffff {
-					continue
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("material cost overflow")
 				}
-				if countMaterialInBag(bag, vm.ID) >= uint32(need64) {
-					var rem uint32
-					var emp []uint16
-					bag, rem, emp, _ = deductMaterialFromBag(bag, vm.ID, uint32(need64))
-					emptiedMatSlots = append(emptiedMatSlots, emp...)
-					matUpdates = append(matUpdates, protocol.NPCShopMaterialUpdate{Template: vm.ID, Remaining: rem})
-					satisfied = true
-					break
+				var rem uint32
+				var emp []uint16
+				var ok bool
+				bag, rem, emp, ok = deductMaterialAvailable(bag, acctMats, matDeltas, touchedAcct, m.ID, uint32(need64))
+				if !ok {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("insufficient material %d: need %d", m.ID, need64)
 				}
+				emptiedMatSlots = append(emptiedMatSlots, emp...)
+				matUpdates = append(matUpdates, protocol.NPCShopMaterialUpdate{Template: m.ID, Remaining: rem})
 			}
-			if !satisfied {
-				refuseCode = 4
-				return nil, nil, fmt.Errorf("insufficient variable material for item %d", req.ItemTemplate)
-			}
-		}
 
-		// 3. Deliver purchased item(s) to their authentic inventory space & tab.
-		repeatIDs := func(id, qty uint32) []uint32 {
-			ids := make([]uint32, qty)
-			for i := range ids {
-				ids[i] = id
+			// 2. Deduct [variable need material] (any listed alternative currency with enough balance).
+			if len(entry.VarMaterials) > 0 {
+				satisfied := false
+				for _, vm := range entry.VarMaterials {
+					unit := vm.Count
+					if unit == 0 {
+						unit = entry.VarNeedCount
+					}
+					if unit == 0 {
+						unit = 1
+					}
+					need64 := uint64(unit) * uint64(req.Quantity)
+					if need64 > 0xffffffff {
+						continue
+					}
+					if countMaterialAvailable(bag, acctMats, vm.ID) >= uint32(need64) {
+						var rem uint32
+						var emp []uint16
+						bag, rem, emp, _ = deductMaterialAvailable(bag, acctMats, matDeltas, touchedAcct, vm.ID, uint32(need64))
+						emptiedMatSlots = append(emptiedMatSlots, emp...)
+						matUpdates = append(matUpdates, protocol.NPCShopMaterialUpdate{Template: vm.ID, Remaining: rem})
+						satisfied = true
+						break
+					}
+				}
+				if !satisfied {
+					refuseCode = 4
+					return nil, nil, fmt.Errorf("insufficient variable material for item %d", req.ItemTemplate)
+				}
 			}
-			return ids
-		}
-		switch {
-		case inventory.IsAvatarTemplate(req.ItemTemplate):
-			var added []uint16
-			bag, added, err = bag.AddAvatars(repeatIDs(req.ItemTemplate, req.Quantity))
-			if err != nil || len(added) == 0 {
-				refuseCode = 10
-				return nil, nil, fmt.Errorf("add bought avatar %d: %v", req.ItemTemplate, err)
+
+			// 3. Deliver purchased item(s) to their authentic inventory space & tab.
+			repeatIDs := func(id, qty uint32) []uint32 {
+				ids := make([]uint32, qty)
+				for i := range ids {
+					ids[i] = id
+				}
+				return ids
 			}
-			boughtSpace, boughtSlot = 1, added[len(added)-1]
-			spaceRows = bag.AvatarRows()
-		case inventory.IsCreatureTemplate(req.ItemTemplate):
-			var added []uint16
-			bag, added, err = bag.AddCreatures(repeatIDs(req.ItemTemplate, req.Quantity))
-			if err != nil || len(added) == 0 {
-				refuseCode = 10
-				return nil, nil, fmt.Errorf("add bought creature %d: %v", req.ItemTemplate, err)
+			switch {
+			case inventory.IsAvatarTemplate(req.ItemTemplate):
+				var added []uint16
+				bag, added, err = bag.AddAvatars(repeatIDs(req.ItemTemplate, req.Quantity))
+				if err != nil || len(added) == 0 {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("add bought avatar %d: %v", req.ItemTemplate, err)
+				}
+				boughtSpace, boughtSlot = 1, added[len(added)-1]
+				spaceRows = bag.AvatarRows()
+			case inventory.IsCreatureTemplate(req.ItemTemplate):
+				var added []uint16
+				bag, added, err = bag.AddCreatures(repeatIDs(req.ItemTemplate, req.Quantity))
+				if err != nil || len(added) == 0 {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("add bought creature %d: %v", req.ItemTemplate, err)
+				}
+				boughtSpace, boughtSlot = protocol.CreatureSpace, added[len(added)-1]
+				spaceRows = bag.CreatureRows()
+			case inventory.IsCreatureArtifactTemplate(req.ItemTemplate):
+				var added []uint16
+				bag, added, err = bag.AddCreatureArtifacts(repeatIDs(req.ItemTemplate, req.Quantity))
+				if err != nil || len(added) == 0 {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("add bought creature artifact %d: %v", req.ItemTemplate, err)
+				}
+				boughtSpace, boughtSlot = protocol.CreatureSpace, added[len(added)-1]
+				spaceRows = bag.CreatureRows()
+			case inventory.IsCreatureStackableTemplate(req.ItemTemplate):
+				var slot uint16
+				bag, slot, err = bag.AddCreatureItems(req.ItemTemplate, req.Quantity)
+				if err != nil {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("add bought creature item %d: %v", req.ItemTemplate, err)
+				}
+				boughtSpace, boughtSlot = protocol.CreatureSpace, slot
+				spaceRows = bag.CreatureRows()
+			case inventory.IsInsigniaTemplate(req.ItemTemplate):
+				var added []uint16
+				bag, added, err = bag.AddInsignias(repeatIDs(req.ItemTemplate, req.Quantity))
+				if err != nil || len(added) == 0 {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("add bought insignia %d: %v", req.ItemTemplate, err)
+				}
+				boughtSpace, boughtSlot = protocol.InsigniaSpace, added[len(added)-1]
+				spaceRows = bag.InsigniaRows()
+			case inventory.IsFlagGemTemplate(req.ItemTemplate):
+				var slot uint16
+				bag, slot, err = bag.AddGems(req.ItemTemplate, req.Quantity)
+				if err != nil {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("add bought flag gem %d: %v", req.ItemTemplate, err)
+				}
+				boughtSpace, boughtSlot = protocol.InsigniaSpace, slot
+				spaceRows = bag.InsigniaRows()
+			case inventory.IsTalismanTemplate(req.ItemTemplate):
+				var added []uint16
+				bag, added, err = bag.AddTalismans(repeatIDs(req.ItemTemplate, req.Quantity))
+				if err != nil || len(added) == 0 {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("add bought talisman %d: %v", req.ItemTemplate, err)
+				}
+				boughtSpace, boughtSlot = protocol.TalismanSpace, added[len(added)-1]
+				spaceRows = bag.TalismanRows()
+			case inventory.IsRuneTemplate(req.ItemTemplate):
+				var added []uint16
+				bag, added, err = bag.AddRunes(req.ItemTemplate, req.Quantity)
+				if err != nil || len(added) == 0 {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("add bought rune %d: %v", req.ItemTemplate, err)
+				}
+				boughtSpace, boughtSlot = protocol.TalismanSpace, added[len(added)-1]
+				spaceRows = bag.TalismanRows()
+			case inventory.IsAccountCubeOrSoul(req.ItemTemplate):
+				if uint64(acctMats[req.ItemTemplate])+uint64(req.Quantity) > 0xffffffff {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("account material %d overflow", req.ItemTemplate)
+				}
+				acctMats[req.ItemTemplate] += req.Quantity
+				matDeltas[req.ItemTemplate] += int64(req.Quantity)
+				fixedSlot, _ := inventory.AccountCubeSoulSlot(req.ItemTemplate)
+				touchedAcct[fixedSlot] = acctMats[req.ItemTemplate]
+				boughtSpace, boughtSlot = 0, fixedSlot
+				boughtRow = protocol.OrdinaryItem(fixedSlot, req.ItemTemplate, acctMats[req.ItemTemplate])
+			case entry.Kind == "e":
+				equipSlots := w.loot.BagRules.EquipmentSlots
+				if equipSlots[0] == 0 {
+					equipSlots = [2]uint16{9, 64}
+				}
+				var added []uint16
+				if wear != nil && wear.Catalog != nil {
+					bag, added, err = bag.AddEquipment(wear.Catalog, equipSlots, req.ItemTemplate, req.Quantity)
+				} else {
+					bag, added, err = bag.AddRawEquipment(equipSlots, req.ItemTemplate, 35, req.Quantity)
+				}
+				if err != nil || len(added) == 0 {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("add bought equipment %d: %v", req.ItemTemplate, err)
+				}
+				boughtSpace, boughtSlot = 0, added[len(added)-1]
+			default:
+				local := catalog.LootCatalog{
+					Source: w.loot.Catalog.Source,
+					Items: map[uint32]catalog.LootItem{
+						req.ItemTemplate: shopCatalogLootEntry(w.loot.Catalog, w.loot.BagRules, req.ItemTemplate, entry, req.Quantity),
+					},
+				}
+				var slot uint16
+				bag, slot, err = bag.Add(local, w.loot.BagRules, req.ItemTemplate, req.Quantity)
+				if err != nil {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("add bought stackable %d: %v", req.ItemTemplate, err)
+				}
+				boughtSpace, boughtSlot = 0, slot
 			}
-			boughtSpace, boughtSlot = protocol.CreatureSpace, added[len(added)-1]
-			spaceRows = bag.CreatureRows()
-		case inventory.IsCreatureArtifactTemplate(req.ItemTemplate):
-			var added []uint16
-			bag, added, err = bag.AddCreatureArtifacts(repeatIDs(req.ItemTemplate, req.Quantity))
-			if err != nil || len(added) == 0 {
-				refuseCode = 10
-				return nil, nil, fmt.Errorf("add bought creature artifact %d: %v", req.ItemTemplate, err)
-			}
-			boughtSpace, boughtSlot = protocol.CreatureSpace, added[len(added)-1]
-			spaceRows = bag.CreatureRows()
-		case inventory.IsCreatureStackableTemplate(req.ItemTemplate):
-			var slot uint16
-			bag, slot, err = bag.AddCreatureItems(req.ItemTemplate, req.Quantity)
-			if err != nil {
-				refuseCode = 10
-				return nil, nil, fmt.Errorf("add bought creature item %d: %v", req.ItemTemplate, err)
-			}
-			boughtSpace, boughtSlot = protocol.CreatureSpace, slot
-			spaceRows = bag.CreatureRows()
-		case inventory.IsInsigniaTemplate(req.ItemTemplate):
-			var added []uint16
-			bag, added, err = bag.AddInsignias(repeatIDs(req.ItemTemplate, req.Quantity))
-			if err != nil || len(added) == 0 {
-				refuseCode = 10
-				return nil, nil, fmt.Errorf("add bought insignia %d: %v", req.ItemTemplate, err)
-			}
-			boughtSpace, boughtSlot = protocol.InsigniaSpace, added[len(added)-1]
-			spaceRows = bag.InsigniaRows()
-		case inventory.IsFlagGemTemplate(req.ItemTemplate):
-			var slot uint16
-			bag, slot, err = bag.AddGems(req.ItemTemplate, req.Quantity)
-			if err != nil {
-				refuseCode = 10
-				return nil, nil, fmt.Errorf("add bought flag gem %d: %v", req.ItemTemplate, err)
-			}
-			boughtSpace, boughtSlot = protocol.InsigniaSpace, slot
-			spaceRows = bag.InsigniaRows()
-		case inventory.IsTalismanTemplate(req.ItemTemplate):
-			var added []uint16
-			bag, added, err = bag.AddTalismans(repeatIDs(req.ItemTemplate, req.Quantity))
-			if err != nil || len(added) == 0 {
-				refuseCode = 10
-				return nil, nil, fmt.Errorf("add bought talisman %d: %v", req.ItemTemplate, err)
-			}
-			boughtSpace, boughtSlot = protocol.TalismanSpace, added[len(added)-1]
-			spaceRows = bag.TalismanRows()
-		case inventory.IsRuneTemplate(req.ItemTemplate):
-			var added []uint16
-			bag, added, err = bag.AddRunes(req.ItemTemplate, req.Quantity)
-			if err != nil || len(added) == 0 {
-				refuseCode = 10
-				return nil, nil, fmt.Errorf("add bought rune %d: %v", req.ItemTemplate, err)
-			}
-			boughtSpace, boughtSlot = protocol.TalismanSpace, added[len(added)-1]
-			spaceRows = bag.TalismanRows()
-		case entry.Kind == "e":
-			equipSlots := w.loot.BagRules.EquipmentSlots
-			if equipSlots[0] == 0 {
-				equipSlots = [2]uint16{9, 64}
-			}
-			var added []uint16
-			if wear != nil && wear.Catalog != nil {
-				bag, added, err = bag.AddEquipment(wear.Catalog, equipSlots, req.ItemTemplate, req.Quantity)
+
+			afterGold = bag.Gold
+			afterRows = bag.Rows()
+			if boughtSpace == 0 {
+				if binary.LittleEndian.Uint32(boughtRow[2:6]) == 0 {
+					boughtRow, _ = findRowBySlot(afterRows, boughtSlot)
+				}
 			} else {
-				bag, added, err = bag.AddRawEquipment(equipSlots, req.ItemTemplate, 35, req.Quantity)
+				boughtRow, _ = findRowBySlot(spaceRows, boughtSlot)
 			}
-			if err != nil || len(added) == 0 {
-				refuseCode = 10
-				return nil, nil, fmt.Errorf("add bought equipment %d: %v", req.ItemTemplate, err)
-			}
-			boughtSpace, boughtSlot = 0, added[len(added)-1]
-		default:
-			local := catalog.LootCatalog{
-				Source: w.loot.Catalog.Source,
-				Items: map[uint32]catalog.LootItem{
-					req.ItemTemplate: shopCatalogLootEntry(w.loot.Catalog, w.loot.BagRules, req.ItemTemplate, entry, req.Quantity),
-				},
-			}
-			var slot uint16
-			bag, slot, err = bag.Add(local, w.loot.BagRules, req.ItemTemplate, req.Quantity)
+			nextState, err := inventory.SaveBag(current.State, bag)
 			if err != nil {
-				refuseCode = 10
-				return nil, nil, fmt.Errorf("add bought stackable %d: %v", req.ItemTemplate, err)
+				refuseCode = 9
+				return nil, nil, err
 			}
-			boughtSpace, boughtSlot = 0, slot
+			receipt, err := json.Marshal(map[string]any{
+				"shop_id": req.ShopID,
+				"npc_id":  req.NPCID,
+				"item":    req.ItemTemplate,
+				"qty":     req.Quantity,
+				"gold":    totalGold,
+				"slot":    boughtSlot,
+			})
+			return nextState, receipt, err
 		}
-
-		afterGold = bag.Gold
-		afterRows = bag.Rows()
-		if boughtSpace == 0 {
-			boughtRow, _ = findRowBySlot(afterRows, boughtSlot)
-		} else {
-			boughtRow, _ = findRowBySlot(spaceRows, boughtSlot)
+		st, rec, rerr := run()
+		if rerr != nil {
+			return nil, nil, nil, rerr
 		}
-		nextState, err := inventory.SaveBag(current.State, bag)
-		if err != nil {
-			refuseCode = 9
-			return nil, nil, err
-		}
-		receipt, err := json.Marshal(map[string]any{
-			"shop_id": req.ShopID,
-			"npc_id":  req.NPCID,
-			"item":    req.ItemTemplate,
-			"qty":     req.Quantity,
-			"gold":    totalGold,
-			"slot":    boughtSlot,
-		})
-		return nextState, receipt, err
+		return st, rec, matDeltas, nil
 	})
 	if err != nil {
 		if refuseCode == 0 {
@@ -657,6 +767,7 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 			return binary.LittleEndian.Uint16(syncRows[i][0:2]) < binary.LittleEndian.Uint16(syncRows[j][0:2])
 		})
 	}
+	syncRows = mergeAccountSlotSyncRows(syncRows, touchedAcct)
 	if upd, err := protocol.US224InventoryUpdate(syncRows); err == nil {
 		out = append(out, outboundPacket{Name: "npc_shop_inventory_sync", Kind: 0, ID: 14, Payload: upd})
 	}
@@ -947,10 +1058,14 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 		afterRows7     [][protocol.CurrentItemRecordSize]byte
 		afterRows25    [][protocol.CurrentItemRecordSize]byte
 		afterRows2B    [][protocol.CurrentItemRecordSize]byte
+		touchedAcct    map[uint16]uint32
 	)
 
-	saved, applied, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-npc-shop-sell-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
-		bag, err := inventory.ReadBag(current.State)
+	saved, _, applied, err := w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-npc-shop-sell-v1", func(current storage.Character, acctMats map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+		matDeltas := map[uint32]int64{}
+		touchedAcct = map[uint16]uint32{}
+		run := func() (json.RawMessage, json.RawMessage, error) {
+			bag, err := inventory.ReadBag(current.State)
 		if err != nil {
 			refuseCode = 4
 			return nil, nil, err
@@ -1070,6 +1185,30 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 							found = true
 							break
 						}
+					}
+				}
+				if !found {
+					if tpl, ok := inventory.AccountCubeSoulTemplate(reqItem.Slot); ok && acctMats[tpl] > 0 {
+						gain, serr := checkStackSell(tpl, acctMats[tpl], reqItem.Amount)
+						if serr != nil {
+							return nil, nil, serr
+						}
+						totalGoldGain += uint64(gain)
+						buybackAdded = append(buybackAdded, persistedBuybackItem{
+							Price:    gain,
+							Space:    0,
+							OrigSlot: reqItem.Slot,
+							Template: tpl,
+							Amount:   reqItem.Amount,
+							Row:      buildStackableBuybackRow(reqItem.Slot, tpl, reqItem.Amount),
+						})
+						acctMats[tpl] -= reqItem.Amount
+						matDeltas[tpl] -= int64(reqItem.Amount)
+						touchedAcct[reqItem.Slot] = acctMats[tpl]
+						if acctMats[tpl] == 0 {
+							emptiedBySpace[0] = append(emptiedBySpace[0], reqItem.Slot)
+						}
+						found = true
 					}
 				}
 				if !found {
@@ -1332,14 +1471,20 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 			refuseCode = 4
 			return nil, nil, err
 		}
-		receipt, err := json.Marshal(map[string]any{
-			"npc_id":     req.NPCID,
-			"shop_id":    req.ShopID,
-			"sold_count": len(soldOut),
-			"gold_gain":  totalGoldGain,
-			"gold_after": afterGold,
-		})
-		return nextState, receipt, err
+			receipt, err := json.Marshal(map[string]any{
+				"npc_id":     req.NPCID,
+				"shop_id":    req.ShopID,
+				"sold_count": len(soldOut),
+				"gold_gain":  totalGoldGain,
+				"gold_after": afterGold,
+			})
+			return nextState, receipt, err
+		}
+		st, rec, rerr := run()
+		if rerr != nil {
+			return nil, nil, nil, rerr
+		}
+		return st, rec, matDeltas, nil
 	})
 	if err != nil {
 		if refuseCode == 0 {
@@ -1372,6 +1517,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 	}
 	if touchedSpaces[0] {
 		syncRows := appendEmptiedSlots(afterRows0, emptiedBySpace[0])
+		syncRows = mergeAccountSlotSyncRows(syncRows, touchedAcct)
 		if upd, uerr := protocol.US224InventoryUpdate(syncRows); uerr == nil {
 			out = append(out, outboundPacket{Name: "npc_shop_sell_inventory_sync", Kind: 0, ID: 14, Payload: upd})
 		}
@@ -1426,7 +1572,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 				}
 			}
 			if wear != nil && wear.Catalog != nil && saved.WireID != 0 && saved.WireID != 0xffff {
-				if fameBody, ferr := protocol.AdventurerFameUpdate(saved.WireID, wear.Catalog.BagAdventurerFame(b)); ferr == nil {
+				if fameBody, ferr := protocol.AdventurerFameUpdate(saved.WireID, wear.Catalog.AdventurerFame(saved.State)); ferr == nil {
 					out = append(out, outboundPacket{Name: "adventurer_fame_updated", Kind: 0, ID: protocol.AdventurerFameNotiID, Payload: fameBody})
 				}
 			}
@@ -1505,57 +1651,71 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 
 	eventKey := fmt.Sprintf("npc_buyback/%d/%x", w.role.ID, sha256.Sum256(rawFrame))
 	var (
-		refuseCode uint16
-		targetSlot uint16
-		afterRows0 [][protocol.CurrentItemRecordSize]byte
-		spaceRows  [][protocol.CurrentItemRecordSize]byte
+		refuseCode  uint16
+		targetSlot  uint16
+		afterRows0  [][protocol.CurrentItemRecordSize]byte
+		spaceRows   [][protocol.CurrentItemRecordSize]byte
+		touchedAcct map[uint16]uint32
 	)
 
-	saved, applied, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-npc-shop-buyback-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
-		bag, err := inventory.ReadBag(current.State)
-		if err != nil {
-			refuseCode = 3
-			return nil, nil, err
-		}
-		if bag.Gold < entry.Price {
-			refuseCode = 0x46
-			return nil, nil, fmt.Errorf("insufficient gold for buyback: have %d need %d", bag.Gold, entry.Price)
-		}
-		bag.Gold -= entry.Price
-
-		switch entry.Space {
-		case 0:
-			if entry.IsEquipment && entry.Equip != nil {
-				slot, ok := findFreeEquipBagSlot(bag, w.loot.BagRules)
-				if !ok {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("equipment bag is full")
-				}
-				restored := *entry.Equip
-				restored.Slot = slot
-				bag.Equipment = append(bag.Equipment, restored)
-				targetSlot = slot
-			} else {
-				cat := loadNPCShopCatalog()
-				shopEntry := cat.Items[entry.Template]
-				if shopEntry.StackType == "" && entry.OrigSlot > 0 {
-					shopEntry.StackType = inferStackTypeFromSlot(w.loot.BagRules, entry.OrigSlot)
-				}
-				local := catalog.LootCatalog{
-					Source: w.loot.Catalog.Source,
-					Items: map[uint32]catalog.LootItem{
-						entry.Template: shopCatalogLootEntry(w.loot.Catalog, w.loot.BagRules, entry.Template, shopEntry, entry.Amount),
-					},
-				}
-				var slot uint16
-				bag, slot, err = bag.Add(local, w.loot.BagRules, entry.Template, entry.Amount)
-				if err != nil {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("restore buyback stackable %d: %w", entry.Template, err)
-				}
-				targetSlot = slot
+	saved, _, applied, err := w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-npc-shop-buyback-v1", func(current storage.Character, acctMats map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+		matDeltas := map[uint32]int64{}
+		touchedAcct = map[uint16]uint32{}
+		run := func() (json.RawMessage, json.RawMessage, error) {
+			bag, err := inventory.ReadBag(current.State)
+			if err != nil {
+				refuseCode = 3
+				return nil, nil, err
 			}
-			afterRows0 = bag.Rows()
+			if bag.Gold < entry.Price {
+				refuseCode = 0x46
+				return nil, nil, fmt.Errorf("insufficient gold for buyback: have %d need %d", bag.Gold, entry.Price)
+			}
+			bag.Gold -= entry.Price
+
+			switch entry.Space {
+			case 0:
+				if entry.IsEquipment && entry.Equip != nil {
+					slot, ok := findFreeEquipBagSlot(bag, w.loot.BagRules)
+					if !ok {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("equipment bag is full")
+					}
+					restored := *entry.Equip
+					restored.Slot = slot
+					bag.Equipment = append(bag.Equipment, restored)
+					targetSlot = slot
+				} else if inventory.IsAccountCubeOrSoul(entry.Template) {
+					if uint64(acctMats[entry.Template])+uint64(entry.Amount) > 0xffffffff {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("account material %d overflow", entry.Template)
+					}
+					acctMats[entry.Template] += entry.Amount
+					matDeltas[entry.Template] += int64(entry.Amount)
+					fixedSlot, _ := inventory.AccountCubeSoulSlot(entry.Template)
+					touchedAcct[fixedSlot] = acctMats[entry.Template]
+					targetSlot = fixedSlot
+				} else {
+					cat := loadNPCShopCatalog()
+					shopEntry := cat.Items[entry.Template]
+					if shopEntry.StackType == "" && entry.OrigSlot > 0 {
+						shopEntry.StackType = inferStackTypeFromSlot(w.loot.BagRules, entry.OrigSlot)
+					}
+					local := catalog.LootCatalog{
+						Source: w.loot.Catalog.Source,
+						Items: map[uint32]catalog.LootItem{
+							entry.Template: shopCatalogLootEntry(w.loot.Catalog, w.loot.BagRules, entry.Template, shopEntry, entry.Amount),
+						},
+					}
+					var slot uint16
+					bag, slot, err = bag.Add(local, w.loot.BagRules, entry.Template, entry.Amount)
+					if err != nil {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("restore buyback stackable %d: %w", entry.Template, err)
+					}
+					targetSlot = slot
+				}
+				afterRows0 = bag.Rows()
 		case protocol.CreatureSpace:
 			if entry.IsEquipment {
 				var added []uint16
@@ -1653,15 +1813,21 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 			refuseCode = 3
 			return nil, nil, err
 		}
-		receipt, err := json.Marshal(map[string]any{
-			"npc_id":   req.NPCID,
-			"index":    req.Index,
-			"template": entry.Template,
-			"amount":   entry.Amount,
-			"price":    entry.Price,
-			"slot":     targetSlot,
-		})
-		return nextState, receipt, err
+			receipt, err := json.Marshal(map[string]any{
+				"npc_id":   req.NPCID,
+				"index":    req.Index,
+				"template": entry.Template,
+				"amount":   entry.Amount,
+				"price":    entry.Price,
+				"slot":     targetSlot,
+			})
+			return nextState, receipt, err
+		}
+		st, rec, rerr := run()
+		if rerr != nil {
+			return nil, nil, nil, rerr
+		}
+		return st, rec, matDeltas, nil
 	})
 	if err != nil {
 		if refuseCode == 0 {
@@ -1684,7 +1850,8 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 		{Name: "npc_shop_buyback_ack", Kind: 1, ID: protocol.CmdNPCShopBuyback, Payload: protocol.NPCShopBuybackSuccess(targetSlot)},
 	}
 	if entry.Space == 0 {
-		if upd, uerr := protocol.US224InventoryUpdate(afterRows0); uerr == nil {
+		syncRows := mergeAccountSlotSyncRows(afterRows0, touchedAcct)
+		if upd, uerr := protocol.US224InventoryUpdate(syncRows); uerr == nil {
 			out = append(out, outboundPacket{Name: "npc_shop_buyback_inventory_sync", Kind: 0, ID: 14, Payload: upd})
 		}
 		if isAccountEventSpace2AItem(entry.Template) {

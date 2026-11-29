@@ -41,8 +41,8 @@ func TestTownEntryEncodesEquippedAvatarAndAdventurerFame(t *testing.T) {
 		t.Fatalf("mode-0 length=%d want=%d", len(p), want)
 	}
 	wantFame := gear.AdventurerFame(st)
-	if wantFame <= 88+69 {
-		t.Fatalf("expected equipment+avatar fame > 157, got %d", wantFame)
+	if wantFame <= 69+69 {
+		t.Fatalf("expected equipment+avatar fame > 138, got %d", wantFame)
 	}
 	if got := binary.LittleEndian.Uint32(p[124:128]); got != wantFame {
 		t.Fatalf("mode-0 fame=%d want=%d", got, wantFame)

@@ -209,8 +209,11 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 		}
 	}
 	w.role = saved
-	if (r.SourceList == 3 || r.DestinationList == 3) && w.role.WireID != 0 && w.role.WireID != 0xffff {
-		fameBody, err := protocol.AdventurerFameUpdate(w.role.WireID, service.Catalog.BagAdventurerFame(b))
+	fameChanged := r.SourceList == 3 || r.DestinationList == 3 ||
+		isEquippedRuneSlot(r.SourceList, r.SourceSlot) ||
+		isEquippedRuneSlot(r.DestinationList, r.DestinationSlot)
+	if fameChanged && w.role.WireID != 0 && w.role.WireID != 0xffff {
+		fameBody, err := protocol.AdventurerFameUpdate(w.role.WireID, service.Catalog.AdventurerFame(saved.State))
 		if err != nil {
 			return nil, err
 		}
@@ -242,4 +245,8 @@ func touchesTownVisualSlot(r protocol.ItemMoveRequest) bool {
 
 func isTownVisualWornSlot(list byte, slot uint16) bool {
 	return list == 3 && (slot <= 13 || slot == 26 || slot == 32)
+}
+
+func isEquippedRuneSlot(list byte, slot uint16) bool {
+	return list == protocol.TalismanSpace && slot >= inventory.EquippedRuneStart && slot <= inventory.EquippedRuneEnd
 }

@@ -250,7 +250,7 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 	var neoPremiumKind byte
 	var partyFrame, partyReqFrame, weaponSkin uint32
 	if s != nil {
-		fame = s.Equipment.BagAdventurerFame(bag)
+		fame = s.Equipment.BagAdventurerFameAtLevel(bag, int32(state.Level))
 		if s.Store != nil && role.AccountID > 0 {
 			if active, perr := s.Store.ActivePremiumKinds(role.AccountID, time.Now()); perr == nil {
 				switch {
@@ -265,7 +265,7 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 			partyFrame, partyReqFrame, weaponSkin = s.equippedTownSkins(role.AccountID, role.ID)
 		}
 	} else {
-		fame = (*inventory.EquipmentCatalog)(nil).BagAdventurerFame(bag)
+		fame = (*inventory.EquipmentCatalog)(nil).BagAdventurerFameAtLevel(bag, int32(state.Level))
 	}
 	return protocol.UserInfoBasicProbe(protocol.EntryBasicProbe{
 		ActorServerID:        role.WireID,

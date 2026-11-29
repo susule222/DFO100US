@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 )
 
@@ -20,6 +21,7 @@ type EquipmentCatalog struct {
 	Source     pvf.ArchiveSnapshot   `json:"source"`
 	Rows       []EquipmentDefinition `json:"rows"`
 	index      map[uint32]EquipmentDefinition
+	fame       *FameCatalog
 	pool       []EquipmentDrop
 	rewardPool []RewardDrop
 }
@@ -158,6 +160,14 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 	if err := c.includeNeoRentals(); err != nil {
 		return nil, err
 	}
+	famePath := filepath.Join(filepath.Dir(path), "fame.generated.json.gz")
+	if _, statErr := os.Stat(famePath); statErr == nil {
+		fc, ferr := LoadFameCatalog(famePath, "")
+		if ferr != nil {
+			return nil, ferr
+		}
+		c.fame = fc
+	}
 	return &c, nil
 }
 
@@ -244,13 +254,19 @@ func (i BagEquipment) EffectiveUpgrade() byte {
 	return 0
 }
 
-// Meta returns (minLevel, rarity, ok) for an equipment template from the catalog.
+// Meta returns (minLevel, rarity, ok) for an equipment template from the catalog
+// (falling back to the full PVF fame catalog when absent from drop tables).
 func (c *EquipmentCatalog) Meta(id uint32) (minLevel, rarity int32, ok bool) {
 	if c == nil {
 		return 0, 0, false
 	}
 	r, found := c.index[id]
 	if !found {
+		if c.fame != nil {
+			if fm, fok := c.fame.Entries[id]; fok {
+				return fm.MinLevel, fm.Rarity, true
+			}
+		}
 		return 0, 0, false
 	}
 	if m := r.Fields["[minimum level]"]; len(m) == 1 && m[0].Type == 0 && m[0].Value > 0 {
