@@ -66,3 +66,76 @@ func TestEncodeAradAdventureRegions(t *testing.T) {
 		}
 	}
 }
+
+func TestAradAdventureBoardAndSpecialShopBinaryLayouts(t *testing.T) {
+	var parties [AradAdventurePartyBlobSize]byte
+	binary.LittleEndian.PutUint32(parties[0:4], 1)
+	binary.LittleEndian.PutUint32(parties[4:8], 42)
+	binary.LittleEndian.PutUint32(parties[8:12], 0)
+
+	var tabs [2]AradAdventureTabState
+	tabs[0].TabID = 1
+	tabs[0].Slots[0] = AradAdventureSlotState{
+		AreaID:     30001,
+		StartTime:  1000,
+		EndTime:    1060,
+		RewardCnt:  60,
+		PartyPower: 15000,
+		ClearCount: 3,
+		Traits:     [5]uint32{1, 15, 20, 0, 0},
+		State:      1,
+		Parties:    parties,
+	}
+	tabs[1].TabID = 2
+	tabs[1].Slots[0] = AradAdventureSlotState{
+		AreaID: 30008,
+	}
+
+	board := EncodeAradAdventureBoard(1, tabs)
+	if len(board) != 4+AradAdventureBoardSize {
+		t.Fatalf("NOTI 1969 len=%d want %d", len(board), 4+AradAdventureBoardSize)
+	}
+	if active := binary.LittleEndian.Uint32(board[0:4]); active != 1 {
+		t.Fatalf("NOTI 1969 activeTab=%d want 1", active)
+	}
+	// Tab 0 starts at byte 4; slot 0 starts at tab + 0x08 (= byte 12).
+	slotBase := 4 + 0x08
+	if got := binary.LittleEndian.Uint32(board[slotBase+0x08 : slotBase+0x0c]); got != 30001 {
+		t.Fatalf("slot+0x08 (tab+0x10) AreaID=%d want 30001", got)
+	}
+	if got := binary.LittleEndian.Uint32(board[slotBase+0x0c : slotBase+0x10]); got != 1000 {
+		t.Fatalf("slot+0x0c StartTime=%d want 1000", got)
+	}
+	if got := binary.LittleEndian.Uint32(board[slotBase+0x10 : slotBase+0x14]); got != 1060 {
+		t.Fatalf("slot+0x10 EndTime=%d want 1060", got)
+	}
+	if got := binary.LittleEndian.Uint32(board[slotBase+0x28 : slotBase+0x2c]); got != 3 {
+		t.Fatalf("slot+0x28 ClearCount=%d want 3", got)
+	}
+	if got := binary.LittleEndian.Uint32(board[slotBase+0x44 : slotBase+0x48]); got != 1 {
+		t.Fatalf("slot+0x44 State=%d want 1", got)
+	}
+	if !bytes.Equal(board[slotBase+0x48:slotBase+0xa8], parties[:]) {
+		t.Fatalf("slot+0x48..0xa8 Parties mismatch")
+	}
+
+	shop := AdventureSpecialShopState(true, 2, []AdventureSpecialShopItem{
+		{ItemTemplate: 10327304, BoughtCount: 1, Cost: 50},
+	})
+	if len(shop) != 24 {
+		t.Fatalf("NOTI 1884 len=%d want 24", len(shop))
+	}
+	if binary.LittleEndian.Uint32(shop[0:4]) != 1 ||
+		binary.LittleEndian.Uint32(shop[4:8]) != 2 ||
+		binary.LittleEndian.Uint32(shop[8:12]) != 1 ||
+		binary.LittleEndian.Uint32(shop[12:16]) != 10327304 ||
+		binary.LittleEndian.Uint32(shop[16:20]) != 1 ||
+		binary.LittleEndian.Uint32(shop[20:24]) != 50 {
+		t.Fatalf("unexpected NOTI 1884 bytes: %x", shop)
+	}
+
+	ack1795 := AradAdventureAbilityAck(2)
+	if len(ack1795) != 5 || ack1795[0] != 1 || binary.LittleEndian.Uint32(ack1795[1:5]) != 2 {
+		t.Fatalf("unexpected ACK 1795: %x", ack1795)
+	}
+}

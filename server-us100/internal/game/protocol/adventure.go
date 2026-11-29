@@ -53,10 +53,11 @@ const (
 	CmdAradAdventureMercSummon   uint16 = CmdAradAdventureAction1
 	CmdAradAdventureAction2      uint16 = 1802 // 0x70a (0x140f9f960): adventure cancel/action
 	CmdAradAdventureRewardClaim  uint16 = 1805 // 0x70d (0x140f9f870): claim adventure reward
-	CmdAradAdventureTutorial     uint16 = 1832 // 0x728 (0x140b7e77d): complete/ack adventure tutorial
-	CmdAradAdventureSubjugStop   uint16 = 1834 // 0x72a (0x140f9f7f0): stop subjugation/expedition slot
-	CmdAradAdventureSubjugClaim  uint16 = 1835 // 0x72b (0x140f9f420): claim completed subjugation/expedition
-	CmdAradAdventureSubjugStart  uint16 = 1836 // 0x72c (0x140f9ebb0): start subjugation/expedition slot
+	CmdAradAdventureTutorial      uint16 = 1832 // 0x728 (0x140b7e77d): complete/ack adventure tutorial
+	CmdAradAdventureSubjugDispatch uint16 = 1833 // 0x729 (0x140fa6f40 / 0x140f9f590): start/dispatch subjugation (0x68 bytes)
+	CmdAradAdventureSubjugStop     uint16 = 1834 // 0x72a (0x140f9f7f0): stop subjugation/expedition slot
+	CmdAradAdventureSubjugClaim    uint16 = 1835 // 0x72b (0x140f9f420): claim completed subjugation/expedition
+	CmdAradAdventureSubjugStart    uint16 = 1836 // 0x72c (0x140f9ebb0): mercenary manage action in window 0x7f6
 	CmdAradAdventureSync         uint16 = 1876 // 0x754 (0x140f9fab1): request Arad Adventure state refresh
 	NotiAradAdventureTutorial    uint16 = 1873 // 0x751 (0x140b7d8d0): adventure tutorial state (u32 + u8)
 	NotiAradAdventureRegions     uint16 = 1881 // 0x759 (0x140fa0690): Arad Adventure regions, daily limit count, and 3 recommended traits per region
@@ -92,11 +93,13 @@ const (
 	AdventureMarkerMaxSlots     = 20
 	AdventureLevelExpBlobSize   = 0x28
 	AdventureDetailBlobSize     = 0x81
-	AradAdventureTabSize        = 0xfa8
-	AradAdventureBoardSize      = 0x1f50
-	AradAdventureSlotStride     = 0xc8
-	AradAdventureSlotsPerTab    = 10
-	AradAdventureMercsSize        = 0x800
+	AradAdventureTabSize           = 0xfa8
+	AradAdventureBoardSize         = 0x1f50
+	AradAdventureSlotStride        = 0xc8
+	AradAdventureSlotsPerTab       = 10
+	AradAdventureSubjugDispatchSize = 0x68
+	AradAdventurePartyBlobSize     = 0x60
+	AradAdventureMercsSize         = 0x800
 	AradAdventureMercRecordSize   = 0x45
 	AradAdventureRegionRecordSize = 15
 	SquadSaveBlobSize             = 0x213
@@ -396,26 +399,29 @@ func AdventureShopToast(oldPoint, newPoint uint32, shopIdx byte) []byte {
 	return p
 }
 
+// AdventureSpecialShopItem encodes one Gabriel's Secret Shop item triple in NOTI 1884 (0x141fad740):
+// wire order: u32 itemTemplate -> +0x00, u32 boughtCount -> +0x0c, u32 cost -> +0x08.
 type AdventureSpecialShopItem struct {
 	ItemTemplate uint32
 	BoughtCount  uint32
-	ShopIdx      uint32
+	Cost         uint32
 }
 
-// AdventureSpecialShopState encodes NOTI 1884 (0x141fad740).
-func AdventureSpecialShopState(enabled bool, points uint32, items []AdventureSpecialShopItem) []byte {
+// AdventureSpecialShopState encodes NOTI 1884 (0x141fad740):
+// u32 enabled, u32 usedCount ([mgr+0x594]), u32 count, count*(u32 item, u32 bought, u32 cost).
+func AdventureSpecialShopState(enabled bool, usedCount uint32, items []AdventureSpecialShopItem) []byte {
 	p := make([]byte, 0, 12+len(items)*12)
 	var flag uint32
 	if enabled {
 		flag = 1
 	}
 	p = add32(p, flag)
-	p = add32(p, points)
+	p = add32(p, usedCount)
 	p = add32(p, uint32(len(items)))
 	for _, it := range items {
 		p = add32(p, it.ItemTemplate)
 		p = add32(p, it.BoughtCount)
-		p = add32(p, it.ShopIdx)
+		p = add32(p, it.Cost)
 	}
 	return p
 }
@@ -653,27 +659,36 @@ func AdventureAchievementStageNoti(a, b uint16) []byte {
 }
 
 // AradAdventureSlotState describes one 0xc8-byte (200-byte) slot inside one
-// 0xfa8-byte tab of NOTI 1969 (0x140f9faf0 / 0x140fa3270 / 0x140fa6980).
+// 0xfa8-byte tab of NOTI 1969 (0x140f9faf0 / 0x140fa3270 / 0x140fa7260).
+// Slot array starts at tab + 0x08 (matched at slot+0x08 = tab+0x10 by 0x140fa32bf).
 type AradAdventureSlotState struct {
-	AreaID    uint32 // +0x00 (matched by 0x140fa32c3)
-	State     uint32 // +0x3c (0=idle, 1=running, 2=completed/claimable per 0x140fa737d & 0x140fa6ec5)
-	Flag      uint32 // +0x44 (1=stoppable per 0x140fa7074)
-	StartTime uint32 // +0x04
-	EndTime   uint32 // +0x08
-	RewardCnt uint32 // +0x0c
+	AreaID      uint32                         // slot+0x08 (= tab+0x10): conquer dungeonID (30001..30014)
+	StartTime   uint32                         // slot+0x0c (= tab+0x14): unix start sec
+	EndTime     uint32                         // slot+0x10 (= tab+0x18): unix end sec
+	RewardCnt   uint32                         // slot+0x14 (= tab+0x1c): duration / reward count
+	Extra       uint32                         // slot+0x18 (= tab+0x20)
+	ClearStatus uint32                         // slot+0x1c (= tab+0x24): 0=normal, 2=cleared/hidden
+	PartyPower  uint32                         // slot+0x20 (= tab+0x28): power score for grade calc
+	ClearCount  uint32                         // slot+0x28 (= tab+0x30): clears (unlocks boss prerequisite)
+	Traits      [5]uint32                      // slot+0x30..0x43 (= tab+0x38..0x4b): 3 named / 5 boss traits
+	State       uint32                         // slot+0x44 (= tab+0x4c): 0=idle, 1=running, 2=completed/claimable
+	Parties     [AradAdventurePartyBlobSize]byte // slot+0x48..0xa7 (= tab+0x50..0xaf): 2x4x12B party slots
 }
 
-// AradAdventureTabState describes one 0xfa8-byte tab in NOTI 1969 (tab 0=Adventure, tab 1=Subjugation).
+// AradAdventureTabState describes one 0xfa8-byte tab in NOTI 1969 (tab 1=Oculus, tab 2=MtRangeOfExile).
 type AradAdventureTabState struct {
 	TabID uint32 // +0x00 (matched by 0x140fa3288)
 	Slots [AradAdventureSlotsPerTab]AradAdventureSlotState
 }
 
 // EncodeAradAdventureBoard encodes NOTI 1969 (0x7b1, 0x140f9faf0):
-//   u32 seasonOrTick (stored at [mgr+0x30f4]) + 2 * 0xfa8-byte tab structs (= 8020 bytes total).
-func EncodeAradAdventureBoard(seasonOrTick uint32, tabs [2]AradAdventureTabState) []byte {
+//   u32 activeTabID (stored at [mgr+0x30f4]) + 2 * 0xfa8-byte tab structs (= 8020 bytes total).
+func EncodeAradAdventureBoard(activeTabID uint32, tabs [2]AradAdventureTabState) []byte {
+	if activeTabID == 0 {
+		activeTabID = 1
+	}
 	p := make([]byte, 4+AradAdventureBoardSize)
-	binary.LittleEndian.PutUint32(p[0:4], seasonOrTick)
+	binary.LittleEndian.PutUint32(p[0:4], activeTabID)
 	for t := 0; t < 2; t++ {
 		base := 4 + t*AradAdventureTabSize
 		tabID := tabs[t].TabID
@@ -686,14 +701,22 @@ func EncodeAradAdventureBoard(seasonOrTick uint32, tabs [2]AradAdventureTabState
 			if st.AreaID == 0 {
 				continue
 			}
-			// Slot array begins at tab + 0x10, stride 0xc8 (0x140fa32bf / 0x140fa6eb1).
-			off := base + 0x10 + s*AradAdventureSlotStride
-			binary.LittleEndian.PutUint32(p[off+0x00:off+0x04], st.AreaID)
-			binary.LittleEndian.PutUint32(p[off+0x04:off+0x08], st.StartTime)
-			binary.LittleEndian.PutUint32(p[off+0x08:off+0x0c], st.EndTime)
-			binary.LittleEndian.PutUint32(p[off+0x0c:off+0x10], st.RewardCnt)
-			binary.LittleEndian.PutUint32(p[off+0x3c:off+0x40], st.State)
-			binary.LittleEndian.PutUint32(p[off+0x44:off+0x48], st.Flag)
+			// Slot array begins at tab + 0x08, stride 0xc8 (0x140fa32f1 / 0x140fa6214).
+			slotBase := base + 0x08 + s*AradAdventureSlotStride
+			binary.LittleEndian.PutUint32(p[slotBase+0x08:slotBase+0x0c], st.AreaID)
+			binary.LittleEndian.PutUint32(p[slotBase+0x0c:slotBase+0x10], st.StartTime)
+			binary.LittleEndian.PutUint32(p[slotBase+0x10:slotBase+0x14], st.EndTime)
+			binary.LittleEndian.PutUint32(p[slotBase+0x14:slotBase+0x18], st.RewardCnt)
+			binary.LittleEndian.PutUint32(p[slotBase+0x18:slotBase+0x1c], st.Extra)
+			binary.LittleEndian.PutUint32(p[slotBase+0x1c:slotBase+0x20], st.ClearStatus)
+			binary.LittleEndian.PutUint32(p[slotBase+0x20:slotBase+0x24], st.PartyPower)
+			binary.LittleEndian.PutUint32(p[slotBase+0x28:slotBase+0x2c], st.ClearCount)
+			for i := 0; i < 5; i++ {
+				off := slotBase + 0x30 + i*4
+				binary.LittleEndian.PutUint32(p[off:off+4], st.Traits[i])
+			}
+			binary.LittleEndian.PutUint32(p[slotBase+0x44:slotBase+0x48], st.State)
+			copy(p[slotBase+0x48:slotBase+0xa8], st.Parties[:])
 		}
 	}
 	return p
@@ -741,6 +764,66 @@ func AradAdventureTutorialNoti(id uint32, flag byte) []byte {
 // AradAdventureNoticeNoti encodes NOTI 1894 (0x766, 0x140b7e150): u8 flag.
 func AradAdventureNoticeNoti(flag byte) []byte {
 	return []byte{flag}
+}
+
+// DecodeAradAdventureSubjugDispatch decodes CMD 1833 (0x729, 0x140fa6f40, 0x68 bytes):
+// u32 conquerID, u32 dungeonID, [0x60]byte party slots.
+func DecodeAradAdventureSubjugDispatch(p []byte) (conquerID, dungeonID uint32, parties [AradAdventurePartyBlobSize]byte, err error) {
+	if len(p) < AradAdventureSubjugDispatchSize {
+		return 0, 0, parties, fmt.Errorf("short CMD 1833 payload: %d", len(p))
+	}
+	conquerID = binary.LittleEndian.Uint32(p[0:4])
+	dungeonID = binary.LittleEndian.Uint32(p[4:8])
+	copy(parties[:], p[8:8+AradAdventurePartyBlobSize])
+	return conquerID, dungeonID, parties, nil
+}
+
+// DecodeAradAdventureBattleStart decodes CMD 1793 (0x701, 0x140b77bd8):
+// u32 regionID, u32 dungeonID, u32 mode, ...
+func DecodeAradAdventureBattleStart(p []byte) (regionID, dungeonID, mode uint32, err error) {
+	if len(p) < 12 {
+		return 0, 0, 0, fmt.Errorf("short CMD 1793 payload: %d", len(p))
+	}
+	return binary.LittleEndian.Uint32(p[0:4]), binary.LittleEndian.Uint32(p[4:8]), binary.LittleEndian.Uint32(p[8:12]), nil
+}
+
+// DecodeAradAdventureBattleEnd decodes CMD 1794 (0x702, 0x140b77a50): u32 result (1=win, 0=defeat).
+func DecodeAradAdventureBattleEnd(p []byte) (result uint32, ok bool) {
+	if len(p) < 4 {
+		return 1, false
+	}
+	return binary.LittleEndian.Uint32(p[0:4]), true
+}
+
+// DecodeAradAdventureAbility decodes CMD 1795 (0x703, 0x140fa7104 / 0x140fa7156):
+// u32 abilityIdx (0..3 or 4=reset), u32 targetLevel (or u16 0 on reset).
+func DecodeAradAdventureAbility(p []byte) (abilityIdx, targetLevel uint32, err error) {
+	if len(p) < 4 {
+		return 0, 0, fmt.Errorf("short CMD 1795 payload: %d", len(p))
+	}
+	abilityIdx = binary.LittleEndian.Uint32(p[0:4])
+	if len(p) >= 8 {
+		targetLevel = binary.LittleEndian.Uint32(p[4:8])
+	} else if len(p) >= 6 {
+		targetLevel = uint32(binary.LittleEndian.Uint16(p[4:6]))
+	}
+	return abilityIdx, targetLevel, nil
+}
+
+// AradAdventureAbilityAck encodes ACK 1795 (0x703, 0x140f9f4f0): u8 1 + u32 abilityIdx.
+func AradAdventureAbilityAck(abilityIdx uint32) []byte {
+	p := make([]byte, 1, 5)
+	p[0] = 1
+	return add32(p, abilityIdx)
+}
+
+// DecodeAradAdventureMercFeed decodes CMD 1802 (0x70a, 0x140fa6dc0):
+// u8 memberType, u32 id, u32 mercUID, u32 count.
+func DecodeAradAdventureMercFeed(p []byte) (memberType byte, id, mercUID, count uint32, err error) {
+	if len(p) < 13 {
+		return 0, 0, 0, 0, fmt.Errorf("short CMD 1802 payload: %d", len(p))
+	}
+	return p[0], binary.LittleEndian.Uint32(p[1:5]), binary.LittleEndian.Uint32(p[5:9]), binary.LittleEndian.Uint32(p[9:13]), nil
 }
 
 // DecodeAradAdventureSubjugPair decodes CMD 1834 / CMD 1835 (0x140fa7085 / 0x140fa6ec1):
