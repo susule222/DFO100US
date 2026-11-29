@@ -7,6 +7,7 @@ import (
 	"dfolan/internal/game/protocol"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -60,12 +61,28 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		}
 		// Solo participant 0: physical card choice is reported separately by 71.
 		rewards.Cards[0] = []protocol.CardReward{{Template: 0, Amount: w.cardPlan.Gold}}
-		if w.cardPlan.NeoBonusGold > 0 {
-			rewards.NeoCards[0] = append(rewards.NeoCards[0], protocol.CardReward{Template: 0, Amount: w.cardPlan.NeoBonusGold})
-			rewards.NeoCardStyle = 1
+		for _, it := range w.cardPlan.Items {
+			rewards.Cards[0] = append(rewards.Cards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
 		}
-		if w.cardPlan.VIPBonusGold > 0 {
-			rewards.NeoCards[0] = append(rewards.NeoCards[0], protocol.CardReward{Template: 0, Amount: w.cardPlan.VIPBonusGold})
+		if len(w.cardPlan.PaidItems) > 0 {
+			rewards.GoldCardCost = w.cardPlan.GoldCardCost
+			rewards.GoldCards[0] = []protocol.CardReward{{Template: 0, Amount: 0}}
+			for _, it := range w.cardPlan.PaidItems {
+				rewards.GoldCards[0] = append(rewards.GoldCards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
+			}
+		}
+		if w.cardPlan.NeoBonusGold > 0 || w.cardPlan.VIPBonusGold > 0 || len(w.cardPlan.NeoItems) > 0 {
+			neoGold := uint64(w.cardPlan.NeoBonusGold) + uint64(w.cardPlan.VIPBonusGold)
+			if neoGold > math.MaxUint32 {
+				neoGold = math.MaxUint32
+			}
+			rewards.NeoCards[0] = []protocol.CardReward{{Template: 0, Amount: uint32(neoGold)}}
+			for _, it := range w.cardPlan.NeoItems {
+				rewards.NeoCards[0] = append(rewards.NeoCards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
+			}
+			if w.cardPlan.NeoBonusGold > 0 {
+				rewards.NeoCardStyle = 1
+			}
 		}
 	}
 	reward, e := protocol.ClearRewardUS224(rewards)

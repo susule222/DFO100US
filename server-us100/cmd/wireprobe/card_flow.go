@@ -12,6 +12,7 @@ import (
 func (w *worldSession) resetCards() {
 	w.cardPlan = nil
 	w.cardReceipt = nil
+	w.paidCardReceipt = nil
 	w.cardScrolled = false
 	w.cardLayoutSent = false
 }
@@ -22,12 +23,16 @@ func (w *worldSession) cardsReady() error {
 	return nil
 }
 func (w *worldSession) cardSnapshot() []byte {
-	index := -1
+	freeIndex := -1
 	if w.cardReceipt != nil {
-		index = int(w.cardReceipt.Index)
+		freeIndex = int(w.cardReceipt.Index)
 	}
-	neoExtra := w.cardPlan != nil && (w.cardPlan.NeoBonusGold > 0 || w.cardPlan.VIPBonusGold > 0)
-	p, _ := protocol.CardSelectedWithExtra(index, neoExtra)
+	paidIndex := -1
+	if w.paidCardReceipt != nil {
+		paidIndex = int(w.paidCardReceipt.Index)
+	}
+	neoExtra := w.cardPlan != nil && (w.cardPlan.NeoBonusGold > 0 || w.cardPlan.VIPBonusGold > 0 || len(w.cardPlan.NeoItems) > 0)
+	p, _ := protocol.CardSelectedFull(freeIndex, paidIndex, neoExtra)
 	return p
 }
 func (w *worldSession) cardStage(id uint16, p []byte) ([]outboundPacket, error) {
@@ -60,6 +65,21 @@ func (w *worldSession) grantFreeCard(index byte) ([]outboundPacket, error) {
 	}
 	return []outboundPacket{{"card_inventory_committed", 0, 13, bag}, {"card_selection_ack", 1, 71, w.cardSnapshot()}}, nil
 }
+func (w *worldSession) grantPaidCard(index byte) ([]outboundPacket, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	role, receipt, _, e := w.loot.PickPaidCard(ctx, w.role, w.activeDungeon, *w.cardPlan, index)
+	if e != nil {
+		return nil, e
+	}
+	w.role = role
+	w.paidCardReceipt = &receipt
+	bag, e := w.loot.Bootstrap(role)
+	if e != nil {
+		return nil, e
+	}
+	return []outboundPacket{{"card_inventory_committed", 0, 13, bag}, {"card_selection_ack", 1, 71, w.cardSnapshot()}}, nil
+}
 func (w *worldSession) cardPick(p []byte) ([]outboundPacket, error) {
 	if e := w.cardsReady(); e != nil {
 		return nil, e
@@ -71,10 +91,17 @@ func (w *worldSession) cardPick(p []byte) ([]outboundPacket, error) {
 	if !w.cardLayoutSent {
 		return nil, fmt.Errorf("card choice before reveal")
 	}
-	if r.Side != 0 {
-		return nil, fmt.Errorf("paid card policy is not enabled")
+	switch r.Side {
+	case 0:
+		return w.grantFreeCard(r.Index)
+	case 1:
+		if len(w.cardPlan.PaidItems) == 0 {
+			return nil, fmt.Errorf("paid card unavailable for this run")
+		}
+		return w.grantPaidCard(r.Index)
+	default:
+		return nil, fmt.Errorf("unsupported card side")
 	}
-	return w.grantFreeCard(r.Index)
 }
 func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPacket, error) {
 	r, e := protocol.DecodeSettlementExit(p)

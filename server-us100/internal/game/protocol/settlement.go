@@ -125,7 +125,7 @@ func appendUS224CardGroup(dst []byte, groups [8][]CardReward, withStyle bool, st
 		}
 		dst = append(dst, byte(len(rows)))
 		for _, row := range rows {
-			if row.Amount == 0 {
+			if row.Amount == 0 && !(row.Template == 0 && len(rows) > 1) {
 				return nil, fmt.Errorf("empty card reward")
 			}
 			dst = add32(add32(dst, row.Template), row.Amount)

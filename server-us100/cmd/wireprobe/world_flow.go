@@ -45,6 +45,7 @@ type worldSession struct {
 	cardScrolled       bool
 	cardLayoutSent     bool
 	cardReceipt        *loot.CardReceipt
+	paidCardReceipt    *loot.CardReceipt
 	answeredQuests     map[uint16]bool
 	soloPartyBootstrap bool
 	soloPartyReady     bool
