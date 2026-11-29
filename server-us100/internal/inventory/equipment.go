@@ -161,20 +161,43 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 	return &c, nil
 }
 
+type MagicSealOption struct {
+	ID     byte `json:"id"`
+	Ratio1 byte `json:"r1"`
+	Ratio2 byte `json:"r2"`
+}
+
+type MagicSealState struct {
+	Options     []MagicSealOption `json:"options,omitempty"`
+	RerollCount byte              `json:"reroll_count,omitempty"`
+}
+
+func (m *MagicSealState) Clone() *MagicSealState {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	if len(m.Options) > 0 {
+		cp.Options = append([]MagicSealOption(nil), m.Options...)
+	}
+	return &cp
+}
+
 type BagEquipment struct {
-	RentalUntil   int64   `json:"neo_rental_until,omitempty"`
-	Slot          uint16  `json:"slot"`
-	Template      uint32  `json:"template"`
-	CloneTemplate uint32  `json:"clone_template,omitempty"`
-	Durability    uint16  `json:"durability"`
-	CreatureID    uint32  `json:"creature_id,omitempty"`
-	Upgrade       byte    `json:"upgrade,omitempty"`
-	AmplifyType   byte    `json:"amplify_type,omitempty"`
-	AmplifyValue  uint16  `json:"amplify_value,omitempty"`
-	RuneSockets   [3]byte `json:"rune_sockets,omitempty"`
-	SortLocked    bool    `json:"sort_locked,omitempty"`
-	ItemLock      byte    `json:"item_lock,omitempty"`
-	UnlockAt      int64   `json:"unlock_at,omitempty"`
+	RentalUntil   int64           `json:"neo_rental_until,omitempty"`
+	Slot          uint16          `json:"slot"`
+	Template      uint32          `json:"template"`
+	CloneTemplate uint32          `json:"clone_template,omitempty"`
+	Durability    uint16          `json:"durability"`
+	CreatureID    uint32          `json:"creature_id,omitempty"`
+	Upgrade       byte            `json:"upgrade,omitempty"`
+	AmplifyType   byte            `json:"amplify_type,omitempty"`
+	AmplifyValue  uint16          `json:"amplify_value,omitempty"`
+	RuneSockets   [3]byte         `json:"rune_sockets,omitempty"`
+	MagicSeal     *MagicSealState `json:"magic_seal,omitempty"`
+	SortLocked    bool            `json:"sort_locked,omitempty"`
+	ItemLock      byte            `json:"item_lock,omitempty"`
+	UnlockAt      int64           `json:"unlock_at,omitempty"`
 }
 
 // Has reports whether equipment template id exists in the loaded equipment catalog.
@@ -307,6 +330,21 @@ func EquipmentRow(i BagEquipment) [protocol.CurrentItemRecordSize]byte {
 		r[protocol.TalismanRuneSocketsOffset] = i.RuneSockets[0]
 		r[protocol.TalismanRuneSocketsOffset+1] = i.RuneSockets[1]
 		r[protocol.TalismanRuneSocketsOffset+2] = i.RuneSockets[2]
+	}
+	if i.MagicSeal != nil && len(i.MagicSeal.Options) > 0 {
+		n := len(i.MagicSeal.Options)
+		if n > 3 {
+			n = 3
+		}
+		r[protocol.MagicSealOptionCountOffset] = byte(n)
+		for idx := 0; idx < n; idx++ {
+			opt := i.MagicSeal.Options[idx]
+			r[protocol.MagicSealOptionIDsOffset+idx] = opt.ID
+			r[protocol.MagicSealOptionRatio1Offset+idx] = opt.Ratio1
+			r[protocol.MagicSealOptionRatio2Offset+idx] = opt.Ratio2
+		}
+		r[protocol.MagicSealRerollCountOffset] = i.MagicSeal.RerollCount
+		r[protocol.MagicSealExtraIndexOffset] = protocol.MagicSealExtraNone
 	}
 	if i.SortLocked {
 		r[protocol.ItemSortLockOffset] = 1

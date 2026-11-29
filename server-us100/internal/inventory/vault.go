@@ -98,19 +98,20 @@ func NextAccountVaultSlots(cur, target uint16) (uint16, error) {
 }
 
 type VaultItem struct {
-	Slot         uint16  `json:"slot"`
-	Template     uint32  `json:"template"`
-	Amount       uint32  `json:"amount,omitempty"`
-	IsEquipment  bool    `json:"is_equipment,omitempty"`
-	Durability   uint16  `json:"durability,omitempty"`
-	Upgrade      byte    `json:"upgrade,omitempty"`
-	AmplifyType  byte    `json:"amplify_type,omitempty"`
-	AmplifyValue uint16  `json:"amplify_value,omitempty"`
-	RuneSockets  [3]byte `json:"rune_sockets,omitempty"`
-	RentalUntil  int64   `json:"neo_rental_until,omitempty"`
-	SortLocked   bool    `json:"sort_locked,omitempty"`
-	ItemLock     byte    `json:"item_lock,omitempty"`
-	UnlockAt     int64   `json:"unlock_at,omitempty"`
+	Slot         uint16          `json:"slot"`
+	Template     uint32          `json:"template"`
+	Amount       uint32          `json:"amount,omitempty"`
+	IsEquipment  bool            `json:"is_equipment,omitempty"`
+	Durability   uint16          `json:"durability,omitempty"`
+	Upgrade      byte            `json:"upgrade,omitempty"`
+	AmplifyType  byte            `json:"amplify_type,omitempty"`
+	AmplifyValue uint16          `json:"amplify_value,omitempty"`
+	RuneSockets  [3]byte         `json:"rune_sockets,omitempty"`
+	MagicSeal    *MagicSealState `json:"magic_seal,omitempty"`
+	RentalUntil  int64           `json:"neo_rental_until,omitempty"`
+	SortLocked   bool            `json:"sort_locked,omitempty"`
+	ItemLock     byte            `json:"item_lock,omitempty"`
+	UnlockAt     int64           `json:"unlock_at,omitempty"`
 }
 
 func (v VaultItem) isEquip() bool {
@@ -127,6 +128,7 @@ func (v VaultItem) toBagEquipment(slot uint16) BagEquipment {
 		AmplifyType:  v.AmplifyType,
 		AmplifyValue: v.AmplifyValue,
 		RuneSockets:  v.RuneSockets,
+		MagicSeal:    v.MagicSeal.Clone(),
 		SortLocked:   v.SortLocked,
 		ItemLock:     v.ItemLock,
 		UnlockAt:     v.UnlockAt,
@@ -143,6 +145,7 @@ func vaultItemFromEquipment(slot uint16, eq BagEquipment) VaultItem {
 		AmplifyType:  eq.AmplifyType,
 		AmplifyValue: eq.AmplifyValue,
 		RuneSockets:  eq.RuneSockets,
+		MagicSeal:    eq.MagicSeal.Clone(),
 		RentalUntil:  eq.RentalUntil,
 		SortLocked:   eq.SortLocked,
 		ItemLock:     eq.ItemLock,

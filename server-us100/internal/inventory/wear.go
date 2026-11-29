@@ -75,6 +75,11 @@ func (s *WearService) wearable(role storage.Character, item BagEquipment, slot u
 	if _, e := s.Catalog.Reward(item.Template); e != nil {
 		return e
 	}
+	if ro := d.Fields["[random option]"]; len(ro) > 0 && ro[0].Type == 0 && ro[0].Value == 1 {
+		if item.MagicSeal == nil || len(item.MagicSeal.Options) == 0 {
+			return fmt.Errorf("equipment magic seal must be unsealed before equipping")
+		}
+	}
 	kind := d.Fields["[equipment type]"]
 	expected, ok := s.Rules.Slots[kind[0].Text]
 	if !ok || expected != slot {
