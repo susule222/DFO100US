@@ -7,6 +7,7 @@ import (
 	"compress/zlib"
 	"crypto/aes"
 	"crypto/rand"
+	"dfolan/internal/network"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -237,6 +238,7 @@ func ServeWithEndpoints(c Config, endpoints map[uint32]string, fallback string, 
 				return
 			}
 			go func() {
+				_ = network.TuneTCPConn(conn, 30*time.Second)
 				defer conn.Close()
 				start := time.Now()
 				dir := defaultDir

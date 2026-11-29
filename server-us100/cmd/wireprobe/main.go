@@ -1,4 +1,4 @@
-// wireprobe is a loopback-only protocol experiment, not the LAN account service.
+// wireprobe is the US100 (DFO v2.24.0.124) game gateway built on the refactored core network framework.
 package main
 
 import (
@@ -12,10 +12,14 @@ import (
 	"dfolan/internal/db100"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/events"
+	"dfolan/internal/game/dnfpb"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/game/wire"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
+	"dfolan/internal/network"
+	"dfolan/internal/network/nudp"
+	"dfolan/internal/network/webauth"
 	"dfolan/internal/pluginhost"
 	"dfolan/internal/progression"
 	"dfolan/internal/quest"
@@ -26,7 +30,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
@@ -318,12 +321,15 @@ func shopBagDelivery(src catalog.LootCatalog, rules inventory.BagRules) storage.
 }
 
 func main() {
-	fixture := flag.String("fixture", "", "verified-format server fixture to send after accept")
+	fixture := flag.String("fixture", "", "optional override server banner fixture to send instead of dynamic ChannelInfo")
 	dir := flag.String("output", "runtime/wireprobe", "capture directory")
 	gameListen := flag.String("game-listen", "0.0.0.0:0", "game TCP listen address (IPv4 host:port)")
 	channelListen := flag.String("channel-listen", "", "optional override for channel-refresh listen address (IPv4 host:port)")
 	advertiseHost := flag.String("advertise-host", "", "optional IPv4 address advertised in channel directory when listening on 0.0.0.0")
-	responseFile := flag.String("responses", "", "JSON mapping command IDs to response fixture paths")
+	responseFile := flag.String("responses", "", "optional JSON override mapping command IDs to response fixture paths")
+	dynamicKeys := flag.Bool("dynamic-keys", true, "generate per-session CSPRNG 1024-byte US100 session keys instead of static keys")
+	nudpListen := flag.String("nudp-listen", "", "optional US100 NUDP combat relay UDP listen address (e.g. 127.0.0.1:0)")
+	webauthListen := flag.String("webauth-listen", "", "optional US100 HTTP/RSA /GetPCSessionKey.php listen address (e.g. 127.0.0.1:0)")
 	characterStorage := flag.String("character-storage", "", "enable experimental persisted character handling with this local storage config")
 	characterCatalog := flag.String("character-catalog", "configs/characters.generated.json", "PVF-derived profession catalog")
 	characterRules := flag.String("character-rules", "configs/character-probe.json", "explicit local bootstrap settings")
@@ -369,7 +375,7 @@ func main() {
 	requireAccount := flag.Bool("require-account", false, "require an existing database and pre-created account instead of auto-creating")
 	gmDir := flag.String("launcher-gm", "", "optional local desktop GM inbox and room drop policy")
 	pluginsDir := flag.String("plugins-dir", "", "optional directory of external server DLL plugins (*.dll)")
-	rosterV224 := flag.Bool("roster-v224", false, "encode the roster list with the US100 (2.24) row layout")
+	rosterV224 := flag.Bool("roster-v224", true, "encode the roster list with the US100 (2.24) row layout")
 	rosterPad := flag.Int("roster-pad", 0, "extra bytes to insert after each roster row name (layout experiment)")
 	rosterCounter := flag.Int("roster-counter-first", 0, "first u32 of the 848 counter response (development knob)")
 	selectAckSpec := flag.String("select-ack", "", "answer these command ids on the select screen with an Ok body, e.g. 217:8,480:8")
@@ -860,12 +866,16 @@ func main() {
 	if err := os.MkdirAll(*dir, 0700); err != nil {
 		log.Fatal(err)
 	}
-	raw, err := os.ReadFile(*fixture)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if err = wire.ValidateServer(raw); err != nil {
-		log.Fatal(err)
+	var raw []byte
+	if *fixture != "" {
+		var err error
+		raw, err = os.ReadFile(*fixture)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err = wire.ValidateServer(raw); err != nil {
+			log.Fatal(err)
+		}
 	}
 	l, err := net.Listen("tcp4", *gameListen)
 	if err != nil {
@@ -967,6 +977,31 @@ func main() {
 		bannerKeys[i] = byte(i%127 + 1)
 	}
 	defaultKeys := bannerKeys[:wire.SessionKeyBytes]
+	netMetrics := &network.Metrics{}
+	handshakeRouter := network.NewRouter()
+	network.RegisterDefaultHandshake(handshakeRouter, time.Now)
+
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	nudpAddr := ""
+	if *nudpListen != "" {
+		_, addr, ne := nudp.ListenAndStart(subCtx, *nudpListen)
+		if ne != nil {
+			log.Fatalf("nudp listen failed: %v", ne)
+		}
+		nudpAddr = addr
+		event(map[string]any{"kind": "nudp_ready", "address": nudpAddr})
+	}
+	webauthAddr := ""
+	if *webauthListen != "" {
+		_, addr, we := webauth.ListenAndStart(subCtx, *webauthListen, nil)
+		if we != nil {
+			log.Fatalf("webauth listen failed: %v", we)
+		}
+		webauthAddr = addr
+		event(map[string]any{"kind": "webauth_ready", "address": webauthAddr})
+	}
+
 	listeners := []channelListener{{listener: l, serverID: 1, id: 1, name: "LAN Local", banner: raw}}
 	channelRefreshAddr := ""
 	channelEndpoints := map[string]string{}
@@ -994,9 +1029,13 @@ func main() {
 				}
 				defer ln.Close()
 			}
-			banner, be := buildChannelInfoFrame(cfg.ServerID, ch.ID, ch.Name, bannerKeys)
-			if be != nil {
-				log.Fatal(be)
+			var banner []byte
+			if !*dynamicKeys {
+				var be error
+				banner, be = buildChannelInfoFrame(cfg.ServerID, ch.ID, ch.Name, bannerKeys)
+				if be != nil {
+					log.Fatal(be)
+				}
 			}
 			endpoints[ch.ID] = ln.Addr().String()
 			channelEndpoints[strconv.FormatUint(uint64(ch.ID), 10)] = ln.Addr().String()
@@ -1016,10 +1055,17 @@ func main() {
 		"account":            *accountName,
 		"account_id":         developmentAccount,
 		"fixture_bytes":      len(raw),
+		"dynamic_keys":       *dynamicKeys,
 		"launcher_gm":        *gmDir != "",
 		"online_item_grants": *gmDir != "",
 		"character_gm":       *gmDir != "",
 		"avatar_gm":          *gmDir != "",
+	}
+	if nudpAddr != "" {
+		readyInfo["nudp_address"] = nudpAddr
+	}
+	if webauthAddr != "" {
+		readyInfo["webauth_address"] = webauthAddr
 	}
 	if channelRefreshAddr != "" {
 		readyInfo["channel_refresh_address"] = channelRefreshAddr
@@ -1038,10 +1084,29 @@ func main() {
 	fmt.Println(string(ready))
 	serveConn := func(c net.Conn, serverID uint32, chID uint32, chName string, chRaw []byte) {
 		defer c.Close()
+		_ = network.TuneTCPConn(c, 30*time.Second)
 		channelCtx := [2]byte{byte(serverID), byte(chID)}
 		peer := c.RemoteAddr().String()
 		keys := make([]byte, wire.SessionKeyBytes)
-		copy(keys, defaultKeys)
+		if *dynamicKeys || len(chRaw) == 0 {
+			var seed []byte
+			if !*dynamicKeys {
+				seed = bannerKeys
+			}
+			banner, fullKeys, be := network.BuildChannelInfoFrame(serverID, chID, chName, seed)
+			if be != nil {
+				event(map[string]any{"kind": "banner_build_error", "peer": peer, "error": be.Error()})
+				return
+			}
+			chRaw = banner
+			copy(keys, fullKeys[:wire.SessionKeyBytes])
+		} else {
+			copy(keys, defaultKeys)
+		}
+		netMetrics.ConnectionsTotal.Add(1)
+		netMetrics.ConnectionsActive.Add(1)
+		defer netMetrics.ConnectionsActive.Add(-1)
+
 		bootstrapped := false
 		// Per-command body sample counters for this connection.
 		bodySamples := map[uint16]int{}
@@ -1059,27 +1124,46 @@ func main() {
 		if worldService != nil {
 			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath}
 		}
-		var writeMu sync.Mutex
+		netSess := &network.Session{
+			Conn:         c,
+			Peer:         peer,
+			ServerID:     serverID,
+			ChannelID:    chID,
+			ChannelName:  chName,
+			Keys:         keys,
+			WriteTimeout: 5 * time.Second,
+			Metrics:      netMetrics,
+		}
 		writeRawLocked := func(raw []byte) error {
-			writeMu.Lock()
-			defer writeMu.Unlock()
-			c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			_, err := io.Copy(c, bytes.NewReader(raw))
-			return err
+			return netSess.WriteRaw(raw)
 		}
 		writeBatchLocked := func(prepared []preparedPacket, sent func(preparedPacket)) error {
-			writeMu.Lock()
-			defer writeMu.Unlock()
-			c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			return writePackets(c, prepared, sent)
+			netPrepared := make([]network.PreparedPacket, len(prepared))
+			for i, p := range prepared {
+				netPrepared[i] = network.PreparedPacket{
+					Name:    p.Name,
+					Kind:    p.Kind,
+					ID:      p.ID,
+					Payload: p.Payload,
+					Frame:   p.Raw,
+				}
+			}
+			return netSess.WriteBatch(netPrepared, func(np network.PreparedPacket) {
+				if sent != nil {
+					sent(preparedPacket{
+						outboundPacket: outboundPacket{
+							Name:    np.Name,
+							Kind:    np.Kind,
+							ID:      np.ID,
+							Payload: np.Payload,
+						},
+						Raw: np.Frame,
+					})
+				}
+			})
 		}
 		sendPayloadRaw := func(kind byte, id uint16, payload []byte) error {
-			prepared, e := preparePackets(keys, []outboundPacket{{"response", kind, id, payload}})
-			if e != nil {
-				event(map[string]any{"kind": "response_encode_error", "peer": peer, "error": e.Error()})
-				return e
-			}
-			e = writeBatchLocked(prepared, nil)
+			e := netSess.SendDirect(kind, id, payload)
 			if e != nil {
 				event(map[string]any{"kind": "response_write_error", "peer": peer, "error": e.Error()})
 			}
@@ -1130,8 +1214,8 @@ func main() {
 				ChannelName: chName,
 			}
 		}
-		sendPayload := func(kind byte, id uint16, payload []byte) error {
-			if pluginHost != nil && pluginHost.HasServerPacketHooks() {
+		if pluginHost != nil && pluginHost.HasServerPacketHooks() {
+			netSess.OutboundFilter = func(_ *network.Session, kind byte, id uint16, payload []byte) (network.OutboundVerdict, []byte) {
 				verdict := pluginHost.OnServerPacket(publishSnap(), pluginhost.PacketView{
 					PacketID: id,
 					Kind:     kind,
@@ -1140,10 +1224,17 @@ func main() {
 				})
 				if verdict == pluginhost.ActionBlock {
 					event(map[string]any{"kind": "plugin_blocked_server_packet", "peer": peer, "type": kind, "id": id, "bytes": len(payload)})
-					return nil
+					return network.OutboundDrop, nil
 				}
+				return network.OutboundPass, payload
 			}
-			return sendPayloadRaw(kind, id, payload)
+		}
+		sendPayload := func(kind byte, id uint16, payload []byte) error {
+			e := netSess.Send(kind, id, payload)
+			if e != nil {
+				event(map[string]any{"kind": "response_write_error", "peer": peer, "error": e.Error()})
+			}
+			return e
 		}
 		publishSnap()
 		if pluginBackend != nil && pluginHost != nil {
@@ -1203,6 +1294,8 @@ func main() {
 					event(map[string]any{"kind": "close", "peer": peer, "error": err.Error()})
 					return
 				}
+				netMetrics.FramesIn.Add(1)
+				netMetrics.BytesIn.Add(uint64(len(frame.Raw)))
 				entry := map[string]any{"kind": "client_frame", "peer": peer, "type": frame.Type, "id": frame.ID, "bytes": len(frame.Raw)}
 				var plaintext []byte
 				verified := false
@@ -1240,9 +1333,12 @@ func main() {
 						retained = true
 						entry["hex"] = hex.EncodeToString(frame.Raw)
 					}
-					if p, e := wire.DecryptPayload(keys, frame.ID, frame.Raw[13:]); e == nil {
+					if p, ok, e := wire.DecryptClientFrame(keys, frame); e == nil {
 						plaintext = p
-						verified = wire.Checksum(append(append([]byte{}, frame.Raw[11:13]...), p...)) == frame.Raw[7]
+						verified = ok
+						if !verified {
+							netMetrics.ChecksumMismatches.Add(1)
+						}
 						if shouldRetain {
 							entry["plain_hex"] = hex.EncodeToString(p)
 							entry["checksum_ok"] = verified
@@ -1250,8 +1346,11 @@ func main() {
 								entry["unimplemented_sample"] = true
 							}
 						}
-					} else if shouldRetain {
-						entry["decode_error"] = e.Error()
+					} else {
+						netMetrics.DecryptErrors.Add(1)
+						if shouldRetain {
+							entry["decode_error"] = e.Error()
+						}
 					}
 				}
 				// 节流：未实现且未被保留正文的高频命令（如 465 NGS 上报）不再逐条
@@ -3607,7 +3706,25 @@ func main() {
 						return
 					}
 					event(map[string]any{"kind": "server_response", "peer": peer, "id": frame.ID, "hex": hex.EncodeToString(response)})
-					if frame.ID == 1 {
+					if frame.ID == dnfpb.CmdLogin {
+						bootstrapped = true
+					}
+				} else if frame.Type == wire.PacketKindCmd && handshakeRouter.HasRoute(wire.PacketKindCmd, frame.ID) {
+					pkt := network.Packet{
+						Kind:      frame.Type,
+						ID:        frame.ID,
+						Raw:       frame.Raw,
+						Payload:   plaintext,
+						Decrypted: len(plaintext) > 0 || verified,
+						Verified:  verified,
+					}
+					if _, err := handshakeRouter.Dispatch(netSess, pkt); err != nil {
+						netMetrics.DispatchErrors.Add(1)
+						event(map[string]any{"kind": "write_error", "error": err.Error()})
+						return
+					}
+					event(map[string]any{"kind": "server_response", "peer": peer, "id": frame.ID, "dynamic": true})
+					if frame.ID == dnfpb.CmdLogin {
 						bootstrapped = true
 					}
 				}

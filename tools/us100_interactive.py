@@ -249,13 +249,7 @@ def main():
             shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
     SHOTS.mkdir(parents=True, exist_ok=True)
-    fixture = OUT / 'channelinfo.bin'
-    make_fixture(fixture)
     rtdir = ROOT / 'server-us100' / 'runtime'
-    responses = {str(k): str(rtdir / v) for k, v in (
-        (1554, 'precheck_ok.bin'), (1, 'login_ok.bin'),
-        (8, 'characters_ok.bin'), (684, 'name_ok.bin'))}
-    (OUT / 'responses.json').write_text(json.dumps(responses))
     storage = rtdir / 'storage' / 'local.json'
     if REQUIRE_ACCOUNT:
         cfg = preflight.storage_config()
@@ -265,9 +259,11 @@ def main():
             return 1
     from atelier_runtime import current as atelier_generation
     atelier = atelier_generation()
-    cmd = [str(SERVER_BIN), '-fixture', str(fixture), '-output', str(OUT),
-           '-game-listen', '%s:0' % LISTEN_HOST, '-responses', str(OUT / 'responses.json'),
-           '-account', ACCOUNT, '-roster-v224',
+    cmd = [str(SERVER_BIN), '-output', str(OUT),
+           '-game-listen', '%s:0' % LISTEN_HOST,
+           '-nudp-listen', '%s:0' % LISTEN_HOST,
+           '-webauth-listen', '%s:0' % LISTEN_HOST,
+           '-account', ACCOUNT,
            '-launcher-gm', str(ROOT / 'runtime' / 'launcher-gm'),
            '-plugins-dir', str(ROOT / 'plugins' / 'server')]
     if ADVERTISE_HOST:

@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"dfolan/internal/game/dnfpb"
 	"encoding/binary"
 	"fmt"
 )
@@ -54,31 +55,11 @@ func DecodeSortItems(p []byte) (SortItemsRequest, error) {
 	return r, nil
 }
 
-func appendPBVarint(dst []byte, v uint64) []byte {
-	for v >= 0x80 {
-		dst = append(dst, byte(v)|0x80)
-		v >>= 7
-	}
-	return append(dst, byte(v))
-}
-
-func encodeSortItemsPB(space uint32, errCode uint32) []byte {
-	// Verified from DFO_unpacked.exe 0x140151780 (SerializeWithCachedSizes):
-	//   field 1 (tag 0x08, int32 varint): inventory space ([rcx+0x20])
-	//   field 2 (tag 0x10, int32 varint): error code ([rcx+0x24])
-	var pb []byte
-	pb = append(pb, 0x08)
-	pb = appendPBVarint(pb, uint64(space))
-	pb = append(pb, 0x10)
-	pb = appendPBVarint(pb, uint64(errCode))
-	return pb
-}
-
 // SortItemsSuccess encodes ACK 20 (0x14, CMDFUNC_ENUM_CMDPACKET_SORT_ITEM at 0x1434c4860):
 // u8(1) success flag + u32(len(pb)) + protobuf{space, errCode=0}.
 // Handler unlocks the inventory space (0x143b19a80) and plays ARRANGE_FINISH.
 func SortItemsSuccess(space byte) []byte {
-	pb := encodeSortItemsPB(uint32(space), 0)
+	pb := dnfpb.SortItemsPB{Space: uint32(space), ErrCode: 0}.MarshalPB()
 	p := make([]byte, 0, 5+len(pb))
 	p = append(p, 1)
 	p = add32(p, uint32(len(pb)))
@@ -87,7 +68,7 @@ func SortItemsSuccess(space byte) []byte {
 
 // SortItemsRefused encodes ACK 20 failure: u8(0) + u16(code) + u32(len(pb)) + protobuf{space, errCode}.
 func SortItemsRefused(space byte, code uint16) []byte {
-	pb := encodeSortItemsPB(uint32(space), uint32(code))
+	pb := dnfpb.SortItemsPB{Space: uint32(space), ErrCode: uint32(code)}.MarshalPB()
 	p := make([]byte, 0, 7+len(pb))
 	p = append(p, Refusal(code)...)
 	p = add32(p, uint32(len(pb)))
