@@ -28,8 +28,8 @@ func (s *Service) MonsterKilled(ctx context.Context, role storage.Character, run
 		}
 		for _, id := range x.ByWildcardDungeon[run.Definition.ID] {
 			c := s.Catalog.Quests[uint32(id)].ObjectiveCells
-			for i := 0; i < len(c); i += 4 {
-				if uint32(c[i].Value) == run.Definition.ID && int32(run.Difficulty) >= c[i+1].Value && c[i+2].Value < 0 {
+			for i := 0; i+3 < len(c); i += 4 {
+				if (c[i].Value == -1 || uint32(c[i].Value) == run.Definition.ID) && int32(run.Difficulty) >= c[i+1].Value && c[i+2].Value < 0 {
 					monsterIDs = appendUniqueU16(monsterIDs, id)
 					break
 				}
@@ -38,11 +38,14 @@ func (s *Service) MonsterKilled(ctx context.Context, role storage.Character, run
 		for _, id := range x.ByEnemyMonster[m.Template] {
 			c := s.Catalog.Quests[uint32(id)].ObjectiveCells
 			for i := 0; i < len(c); i += 5 {
-				if uint32(c[i].Value) == run.Definition.ID && int32(run.Difficulty) >= c[i+1].Value && uint32(c[i+2].Value) == m.Template {
+				if (c[i].Value == -1 || uint32(c[i].Value) == run.Definition.ID) && int32(run.Difficulty) >= c[i+1].Value && uint32(c[i+2].Value) == m.Template {
 					enemyIDs = appendUniqueU16(enemyIDs, id)
 					break
 				}
 			}
+		}
+		for _, id := range x.ByAnyMonster {
+			monsterIDs = appendUniqueU16(monsterIDs, id)
 		}
 		break
 	}

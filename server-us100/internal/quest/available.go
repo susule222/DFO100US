@@ -6,6 +6,7 @@ import (
 	"dfolan/internal/storage"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 func matchesCharacterFilter(f CharacterFilter, job string, adv, awakening byte) bool {
@@ -111,21 +112,37 @@ func (s *Service) Available(ctx context.Context, role storage.Character) ([]uint
 		return nil, e
 	}
 	status := map[uint32]string{}
+	completedAt := map[uint32]string{}
 	for _, q := range states {
 		status[uint32(q.ID)] = q.Status
+		if q.CompletedAt != "" {
+			completedAt[uint32(q.ID)] = q.CompletedAt
+		}
 	}
+	today := time.Now().UTC().Format("2006-01-02")
 	job := s.Professions.Professions[role.Profession].Job
 	x := s.Index()
 	var ids []uint32
 	for _, id := range x.Ordered {
-		if id == 0 || id >= 40000 || status[id] == "completed" {
+		if id == 0 || id >= 40000 {
 			continue
+		}
+		en := x.Entries[id]
+		if status[id] == "completed" {
+			switch en.Repeatable {
+			case "repeat":
+			case "daily":
+				if len(completedAt[id]) >= 10 && completedAt[id][:10] == today {
+					continue
+				}
+			default:
+				continue
+			}
 		}
 		// Ongoing quests are restored in SELECT, never offered again in NOTI21.
 		if status[id] == "accepted" {
 			continue
 		}
-		en := x.Entries[id]
 		// A quest whose objective or reward this build cannot settle must not
 		// be offered: accepting one strands the character on a quest that can
 		// be handed in forever without ever completing.

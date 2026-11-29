@@ -17,20 +17,48 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 	// objective naming any of those maps is satisfied; settling only the final
 	// boss room silently stalls objectives set on an earlier room of the run.
 	x := s.Index()
-	if matches := x.ByDungeon[run.Definition.ID]; len(matches) > 0 {
+	var dungeonIDs []uint16
+	dungeonIDs = append(dungeonIDs, x.ByDungeon[run.Definition.ID]...)
+	dungeonIDs = append(dungeonIDs, x.ByAnyDungeon...)
+	if len(dungeonIDs) > 0 {
+		seen := make(map[uint16]bool, len(dungeonIDs))
 		var eligible []uint16
-		for _, id := range matches {
-			d := s.Catalog.Quests[uint32(id)]
-			minDiff := d.ObjectiveCells[1].Value
-			if d.Kind == "[clear dungeon index]" {
-				minDiff = -1
+		for _, id := range dungeonIDs {
+			if seen[id] {
+				continue
 			}
-			if int32(run.Difficulty) >= minDiff {
+			seen[id] = true
+			d := s.Catalog.Quests[uint32(id)]
+			matched := false
+			switch d.Kind {
+			case "[clear dungeon index]", "[clear elvenmere dungeon]":
+				matched = true
+			case "[clear a dungeon]":
+				for i := 0; i+1 < len(d.ObjectiveCells); i += 2 {
+					if uint32(d.ObjectiveCells[i].Value) == run.Definition.ID && int32(run.Difficulty) >= d.ObjectiveCells[i+1].Value {
+						matched = true
+						break
+					}
+				}
+			default:
+				if len(d.ObjectiveCells) >= 2 {
+					minDiff := d.ObjectiveCells[1].Value
+					if d.Kind == "[condition under clear]" && len(d.ObjectiveCells) == 2 && minDiff > 5 {
+						minDiff = -1
+					}
+					if int32(run.Difficulty) >= minDiff {
+						matched = true
+					}
+				}
+			}
+			if matched {
 				eligible = append(eligible, id)
 			}
 		}
-		if _, err := s.Store.RecordQuestDungeonClear(ctx, role.AccountID, role.ID, run.RunID, run.Definition.ID, source, ClearDungeon, eligible); err != nil {
-			return nil, err
+		if len(eligible) > 0 {
+			if _, err := s.Store.RecordQuestDungeonClear(ctx, role.AccountID, role.ID, run.RunID, run.Definition.ID, source, ClearDungeon, eligible); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// [hunt enemy] quests often target destructible/passive scene objects (type 3)

@@ -98,12 +98,26 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 		reward := d.RewardCells
 		kind := cells(d.Script.Cells, "[reward type]")
 		percent := len(kind) == 1 && kind[0].Text == "[percent exp]"
+		isOpHope := len(kind) == 1 && kind[0].Text == "[operation hope]"
+		isTitleQuest := false
+		if en := s.Index().Entries[uint32(r.ID)]; en != nil && en.Grade == "[title]" {
+			isTitleQuest = true
+		}
 		var awakeningReward byte
+		var tpReward uint16
 		if percent {
 			reward = nil
 		} else if len(kind) == 1 && kind[0].Text == "[awakening type]" && len(d.RewardCells) == 1 && d.RewardCells[0].Type == 0 && d.RewardCells[0].Value > 0 {
 			awakeningReward = byte(d.RewardCells[0].Value)
 			reward = nil
+		} else if len(kind) == 1 {
+			switch kind[0].Text {
+			case "[tp]":
+				tpReward = 2
+				reward = nil
+			case "[evolve step up]", "[slot expansion]", "[expert job]", "[hell challenge]", "[inferno challenge]", "[cosmo challenge]", "[beast dungeon challenge]", "[hell legend]":
+				reward = nil
+			}
 		}
 		awards, e := progression.ItemRewards(reward, current.Profession, state.Advancement)
 		if e != nil {
@@ -147,21 +161,33 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 			return nil, nil, e
 		}
 		var grantedAwakening byte
-		if awakeningReward > state.Awakening {
+		if awakeningReward > state.Awakening || tpReward > 0 {
 			var doc map[string]json.RawMessage
 			if e := json.Unmarshal(saved.State, &doc); e != nil {
 				return nil, nil, e
 			}
-			rawAwak, e := json.Marshal(awakeningReward)
-			if e != nil {
-				return nil, nil, e
+			if awakeningReward > state.Awakening {
+				rawAwak, e := json.Marshal(awakeningReward)
+				if e != nil {
+					return nil, nil, e
+				}
+				doc["awakening"] = rawAwak
+				grantedAwakening = awakeningReward
 			}
-			doc["awakening"] = rawAwak
+			if tpReward > 0 {
+				tp := state.TechniquePoints
+				tp[0] += tpReward
+				tp[1] += tpReward
+				rawTP, e := json.Marshal(tp)
+				if e != nil {
+					return nil, nil, e
+				}
+				doc["technique_points"] = rawTP
+			}
 			saved.State, e = json.Marshal(doc)
 			if e != nil {
 				return nil, nil, e
 			}
-			grantedAwakening = awakeningReward
 		}
 		// Completion gold comes from the [gold reward table], not from the
 		// quest's own cells; it is credited to the wallet (award id 0) in the
@@ -180,7 +206,14 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 		var items []inventory.AwardReceipt
 		for _, a := range awards {
 			var item inventory.AwardReceipt
-			saved.State, item, e = s.Inventory.Grant(saved.State, a.Template, a.Amount)
+			if isOpHope {
+				saved.State, item, e = s.Inventory.GrantMaterial(saved.State, a.Template, a.Amount)
+			} else {
+				saved.State, item, e = s.Inventory.Grant(saved.State, a.Template, a.Amount)
+				if e != nil && isTitleQuest {
+					saved.State, item, e = s.Inventory.GrantTitleEquipment(saved.State, a.Template, a.Amount)
+				}
+			}
 			if e != nil {
 				return nil, nil, e
 			}

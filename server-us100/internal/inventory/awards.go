@@ -94,3 +94,56 @@ func (a *Awarder) Grant(raw json.RawMessage, id, amount uint32) (json.RawMessage
 	out, e := SaveBag(raw, b)
 	return out, r, e
 }
+
+// GrantMaterial awards a PVF-backed [material] stackable item (such as Operation Hope
+// Abyss Fragments) even when it is absent from loot.generated.json.
+func (a *Awarder) GrantMaterial(raw json.RawMessage, id, amount uint32) (json.RawMessage, AwardReceipt, error) {
+	r := AwardReceipt{Template: id, Amount: amount}
+	if a == nil || a.Catalog.Source.Checksum != a.Rules.Source {
+		return nil, r, fmt.Errorf("inventory award source missing")
+	}
+	if a.Catalog.Items[id].Kind == "stackable" {
+		return a.Grant(raw, id, amount)
+	}
+	b, e := ReadBag(raw)
+	if e != nil {
+		return nil, r, e
+	}
+	limit := uint32(1000)
+	if amount > limit {
+		limit = amount
+	}
+	local := catalog.LootCatalog{
+		Source: a.Catalog.Source,
+		Items: map[uint32]catalog.LootItem{
+			id: {ID: id, Kind: "stackable", StackableType: "[material]", StackLimit: limit},
+		},
+	}
+	var slot uint16
+	b, slot, e = b.Add(local, a.Rules, id, amount)
+	if e != nil {
+		return nil, r, e
+	}
+	r.Slots = []uint16{slot}
+	out, e := SaveBag(raw, b)
+	return out, r, e
+}
+
+// GrantTitleEquipment awards a [title] quest reward equipment item when its template is
+// absent from equipment.generated.json (monster-drop pool).
+func (a *Awarder) GrantTitleEquipment(raw json.RawMessage, id, amount uint32) (json.RawMessage, AwardReceipt, error) {
+	r := AwardReceipt{Template: id, Amount: amount}
+	if a == nil || a.Catalog.Source.Checksum != a.Rules.Source {
+		return nil, r, fmt.Errorf("inventory award source missing")
+	}
+	b, e := ReadBag(raw)
+	if e != nil {
+		return nil, r, e
+	}
+	b, r.Slots, e = b.AddRawEquipment(a.Rules.EquipmentSlots, id, 0, amount)
+	if e != nil {
+		return nil, r, e
+	}
+	out, e := SaveBag(raw, b)
+	return out, r, e
+}

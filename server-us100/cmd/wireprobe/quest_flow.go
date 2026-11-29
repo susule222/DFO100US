@@ -218,7 +218,7 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		if e := w.quests.SettleSeekAndMeetNPC(ctx, w.role, id); e != nil {
 			return nil, e
 		}
-	case "look-cinematic-client-gated-v1", "question-client-gated-v1", "use-item-client-gated-v1":
+	case "look-cinematic-client-gated-v1", "question-client-gated-v1", "use-item-client-gated-v1", "play-only-client-gated-v1", "client-gated-v1":
 		// Already ready at Progress=0; fall through to emit NOTI 291 confirmation.
 	default:
 		return nil, nil

@@ -2758,7 +2758,12 @@ func main() {
 					if worldState.answeredQuests == nil {
 						worldState.answeredQuests = map[uint16]bool{}
 					}
-					worldState.answeredQuests[r.ID] = true
+					if en := questService.Index().Entries[uint32(r.ID)]; en != nil && en.Repeatable != "" {
+						delete(acceptedReplies, r.ID)
+						delete(worldState.answeredQuests, r.ID)
+					} else {
+						worldState.answeredQuests[r.ID] = true
+					}
 					continue
 				}
 				if questService != nil && bootstrapped && (frame.ID == 31 || frame.ID == 32) {

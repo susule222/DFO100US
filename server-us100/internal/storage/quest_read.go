@@ -39,7 +39,11 @@ func (s *Store) Quests(ctx context.Context, account, id int64) ([]QuestState, er
 	})
 	out := make([]QuestState, 0, len(rows))
 	for _, r := range rows { // Each visits keys in sorted order: "<id>/<qid>" pads qid sorting adequately for uint16
-		out = append(out, QuestState{ID: uint16(r.QuestID), Status: r.Status, Progress: uint32(r.Progress), ConfigVersion: r.ConfigVersion, ProgressModel: r.ProgressModel})
+		completedAt := ""
+		if r.CompletedAt != nil {
+			completedAt = *r.CompletedAt
+		}
+		out = append(out, QuestState{ID: uint16(r.QuestID), Status: r.Status, Progress: uint32(r.Progress), ConfigVersion: r.ConfigVersion, ProgressModel: r.ProgressModel, CompletedAt: completedAt})
 	}
 	// Lexicographic key order is not numeric qid order; re-sort explicitly.
 	sortQuests(out)

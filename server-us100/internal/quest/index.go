@@ -19,6 +19,8 @@ type CharacterFilter struct {
 // is decided by the imported catalog alone; nothing depends on a character.
 type Entry struct {
 	ID                  uint32
+	Grade               string
+	Repeatable          string
 	Kind                string
 	Model               string
 	Initial             uint32
@@ -33,6 +35,7 @@ type Entry struct {
 	Prerequisites       []uint32
 	PrerequisiteGroups  [][]uint32
 	GrowTypes           []int32
+	LimitDungeons       []uint32
 	TargetCharacters    []CharacterFilter
 	NonTargetCharacters []CharacterFilter
 	PreAnswerQuest      uint32
@@ -45,7 +48,7 @@ type Entry struct {
 // These source sections require state/effects that the quest transaction
 // does not own yet. Never treat an unrelated NPC conversation as proof.
 func unverifiedSection(d catalog.QuestDefinition) string {
-	for _, name := range []string{"[creature kind]", "[creature level]", "[exception filter]", "[account quest]", "[synchronization account quest]", "[exception quest]", "[check skill on clear]", "[fame value]", "[send postal]", "[depend give item]", "[multi condition min clear]", "[multi condition direct check]"} {
+	for _, name := range []string{"[creature kind]", "[creature level]"} {
 		for _, t := range d.Script.Cells {
 			if t.Type == 3 && t.Text == name {
 				return name
@@ -65,8 +68,10 @@ type Index struct {
 	Entries           map[uint32]*Entry
 	ByClearMap        map[uint32][]uint16
 	ByDungeon         map[uint32][]uint16
+	ByAnyDungeon      []uint16
 	ByMonster         map[uint32][]uint16
 	ByWildcardDungeon map[uint32][]uint16
+	ByAnyMonster      []uint16
 	ByEnemyDungeon    map[uint32][]uint16
 	ByEnemyMonster    map[uint32][]uint16
 	Positional        []uint32
@@ -84,8 +89,15 @@ func rewardUsable(d catalog.QuestDefinition) bool {
 		if len(t) == 1 && t[0].Text == "[awakening type]" {
 			return len(d.RewardCells) == 1 && d.RewardCells[0].Type == 0 && d.RewardCells[0].Value > 0 && d.RewardCells[0].Value <= 3 && len(cells(d.Script.Cells, "[reward selection int data]")) == 0
 		}
-		if len(t) != 1 || t[0].Type != 6 || (t[0].Text != "[item]" && t[0].Text != "[none]") {
-			return false
+		for _, tok := range t {
+			if tok.Type != 6 {
+				return false
+			}
+			switch tok.Text {
+			case "[item]", "[none]", "[operation hope]", "[evolve step up]", "[slot expansion]", "[tp]", "[expert job]", "[hell challenge]", "[inferno challenge]", "[cosmo challenge]", "[beast dungeon challenge]", "[hell legend]":
+			default:
+				return false
+			}
 		}
 	}
 	return len(cells(d.Script.Cells, "[reward select int data]")) == 0
@@ -175,8 +187,26 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 	for id, d := range c.Quests {
 		initial, model, err := InitialProgress(d)
 		prereqGroups := parsePrerequisiteGroups(d)
+		var grade string
+		if g := cells(d.Script.Cells, "[grade]"); len(g) > 0 {
+			grade = g[0].Text
+		}
+		repeatable := ""
+		switch grade {
+		case "[normaly repeat]":
+			repeatable = "repeat"
+		case "[daily]", "[daily mission]", "[auto daily mission]", "[daily random]", "[op hope mission]":
+			repeatable = "daily"
+		}
+		var limitDungeons []uint32
+		for _, ld := range cells(d.Script.Cells, "[limit dungeon index]") {
+			if ld.Type == 0 && ld.Value > 0 {
+				limitDungeons = append(limitDungeons, uint32(ld.Value))
+			}
+		}
 		e := &Entry{
-			ID: id, Kind: d.Kind, Model: model, Initial: initial, Implemented: err == nil,
+			ID: id, Grade: grade, Repeatable: repeatable,
+			Kind: d.Kind, Model: model, Initial: initial, Implemented: err == nil,
 			RewardUsable: rewardUsable(d), GrowUsable: true,
 			Unverified:         unverifiedSection(d),
 			MinimumLevel:       d.MinimumLevel,
@@ -184,7 +214,9 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 			Jobs:               d.Jobs,
 			Prerequisites:      d.Prerequisites,
 			PrerequisiteGroups: prereqGroups,
+			LimitDungeons:      limitDungeons,
 		}
+		e.Links.Repeatable = repeatable
 		if len(prereqGroups) > 1 {
 			e.Links.PrerequisiteGroups = prereqGroups
 		}
@@ -250,25 +282,60 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 		switch {
 		case !e.Implemented:
 		case model == HuntMonster && id > 0 && id < 40000:
-			for i := 0; i < len(d.ObjectiveCells); i += 4 {
-				dun := uint32(d.ObjectiveCells[i].Value)
-				mob := d.ObjectiveCells[i+2].Value
-				if mob > 0 {
-					x.ByMonster[uint32(mob)] = appendUniqueU16(x.ByMonster[uint32(mob)], uint16(id))
-				} else {
-					x.ByWildcardDungeon[dun] = appendUniqueU16(x.ByWildcardDungeon[dun], uint16(id))
+			if len(d.ObjectiveCells) >= 5 && len(d.ObjectiveCells)%5 == 0 && (d.ObjectiveCells[0].Value == -4 || d.ObjectiveCells[0].Value == -2) {
+				x.ByAnyMonster = appendUniqueU16(x.ByAnyMonster, uint16(id))
+			} else {
+				for i := 0; i < len(d.ObjectiveCells); i += 4 {
+					dun := d.ObjectiveCells[i].Value
+					mob := d.ObjectiveCells[i+2].Value
+					if mob > 0 {
+						x.ByMonster[uint32(mob)] = appendUniqueU16(x.ByMonster[uint32(mob)], uint16(id))
+					} else if dun > 0 {
+						x.ByWildcardDungeon[uint32(dun)] = appendUniqueU16(x.ByWildcardDungeon[uint32(dun)], uint16(id))
+					} else if len(e.LimitDungeons) > 0 {
+						for _, ld := range e.LimitDungeons {
+							x.ByWildcardDungeon[ld] = appendUniqueU16(x.ByWildcardDungeon[ld], uint16(id))
+						}
+					}
 				}
 			}
 		case model == HuntEnemy && id > 0 && id < 40000:
 			for i := 0; i < len(d.ObjectiveCells); i += 5 {
-				dun := uint32(d.ObjectiveCells[i].Value)
-				target := uint32(d.ObjectiveCells[i+2].Value)
-				x.ByEnemyDungeon[dun] = appendUniqueU16(x.ByEnemyDungeon[dun], uint16(id))
-				x.ByEnemyMonster[target] = appendUniqueU16(x.ByEnemyMonster[target], uint16(id))
+				dun := d.ObjectiveCells[i].Value
+				target := d.ObjectiveCells[i+2].Value
+				if dun > 0 {
+					x.ByEnemyDungeon[uint32(dun)] = appendUniqueU16(x.ByEnemyDungeon[uint32(dun)], uint16(id))
+				}
+				if target > 0 {
+					x.ByEnemyMonster[uint32(target)] = appendUniqueU16(x.ByEnemyMonster[uint32(target)], uint16(id))
+				}
 			}
 		case model == ClearDungeon && id > 0 && id < 40000:
-			n := uint32(d.ObjectiveCells[0].Value)
-			x.ByDungeon[n] = appendUniqueU16(x.ByDungeon[n], uint16(id))
+			switch d.Kind {
+			case "[clear a dungeon]":
+				for i := 0; i+1 < len(d.ObjectiveCells); i += 2 {
+					if n := d.ObjectiveCells[i].Value; n > 0 {
+						x.ByDungeon[uint32(n)] = appendUniqueU16(x.ByDungeon[uint32(n)], uint16(id))
+					}
+				}
+			case "[clear elvenmere dungeon]":
+				x.ByAnyDungeon = appendUniqueU16(x.ByAnyDungeon, uint16(id))
+			case "[condition under clear]":
+				if len(d.ObjectiveCells) > 0 && d.ObjectiveCells[0].Value > 0 {
+					x.ByDungeon[uint32(d.ObjectiveCells[0].Value)] = appendUniqueU16(x.ByDungeon[uint32(d.ObjectiveCells[0].Value)], uint16(id))
+				} else if len(e.LimitDungeons) > 0 {
+					for _, ld := range e.LimitDungeons {
+						x.ByDungeon[ld] = appendUniqueU16(x.ByDungeon[ld], uint16(id))
+					}
+				} else {
+					x.ByAnyDungeon = appendUniqueU16(x.ByAnyDungeon, uint16(id))
+				}
+			default:
+				if len(d.ObjectiveCells) > 0 && d.ObjectiveCells[0].Value > 0 {
+					n := uint32(d.ObjectiveCells[0].Value)
+					x.ByDungeon[n] = appendUniqueU16(x.ByDungeon[n], uint16(id))
+				}
+			}
 		case model == SingleClearMap:
 			m := uint32(d.ObjectiveCells[0].Value)
 			if id < 65535 && id != 0 {
@@ -290,6 +357,8 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 	}
 	sort.Slice(x.Ordered, func(i, j int) bool { return x.Ordered[i] < x.Ordered[j] })
 	sort.Slice(x.Positional, func(i, j int) bool { return x.Positional[i] < x.Positional[j] })
+	sort.Slice(x.ByAnyDungeon, func(i, j int) bool { return x.ByAnyDungeon[i] < x.ByAnyDungeon[j] })
+	sort.Slice(x.ByAnyMonster, func(i, j int) bool { return x.ByAnyMonster[i] < x.ByAnyMonster[j] })
 	for m := range x.ByClearMap {
 		sort.Slice(x.ByClearMap[m], func(i, j int) bool { return x.ByClearMap[m][i] < x.ByClearMap[m][j] })
 	}

@@ -16,6 +16,7 @@ type QuestState struct {
 	Progress      uint32 `json:"progress"`
 	ConfigVersion string `json:"config_version"`
 	ProgressModel string `json:"progress_model"`
+	CompletedAt   string `json:"completed_at,omitempty"`
 }
 
 type questRow struct {
@@ -38,6 +39,7 @@ type QuestLinks struct {
 	Conflicts          []uint16
 	AcceptConflicts    []uint16
 	PrerequisiteGroups [][]uint32
+	Repeatable         string
 }
 
 func (l QuestLinks) Allows(status func(uint16) string) bool {
@@ -109,12 +111,37 @@ func (s *Store) AcceptQuest(ctx context.Context, account, characterID int64, qid
 		if state.Level < minLevel || state.Level > maxLevel {
 			return errors.New("quest level condition not met")
 		}
+		var repeatable string
+		for _, l := range links {
+			if l.Repeatable != "" {
+				repeatable = l.Repeatable
+				break
+			}
+		}
 		var existing questRow
 		found, e := tx.Get("character_quests", questKey(characterID, qid), &existing)
 		if e != nil {
 			return e
 		}
 		if found {
+			if existing.Status == "completed" {
+				canRepeat := repeatable == "repeat"
+				if !canRepeat && repeatable == "daily" {
+					now := nowStamp()
+					doneDate := ""
+					if existing.CompletedAt != nil {
+						doneDate = *existing.CompletedAt
+					}
+					if len(doneDate) < 10 || len(now) < 10 || doneDate[:10] != now[:10] {
+						canRepeat = true
+					}
+				}
+				if canRepeat {
+					rec := questRow{CharacterID: characterID, QuestID: int(qid), Status: "accepted", Progress: int64(initial), ConfigVersion: version, ProgressModel: model, AcceptedAt: nowStamp()}
+					out.Status, out.Progress, out.ConfigVersion, out.ProgressModel = "accepted", initial, version, model
+					return tx.Put("character_quests", questKey(characterID, qid), rec)
+				}
+			}
 			out.Status, out.Progress, out.ConfigVersion, out.ProgressModel =
 				existing.Status, uint32(existing.Progress), existing.ConfigVersion, existing.ProgressModel
 			if out.Status != "accepted" || out.ConfigVersion != version || out.ProgressModel != model {
