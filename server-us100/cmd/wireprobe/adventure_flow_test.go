@@ -661,8 +661,8 @@ func TestAradAdventureMercSummon(t *testing.T) {
 		t.Fatalf("expected 11 summon results, got %d", cnt)
 	}
 	infoPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureSummonInfo)
-	if !ok || len(infoPkt.Payload) != 11 || infoPkt.Payload[9] != 1 {
-		t.Fatalf("expected NOTI 1883 with firstFreeUsed=1, got ok=%v payload=%x", ok, infoPkt.Payload)
+	if !ok || len(infoPkt.Payload) != 11 || infoPkt.Payload[8] != 1 || infoPkt.Payload[9] != 1 {
+		t.Fatalf("expected NOTI 1883 with tutorialDone=1 and firstFreeUsed=1, got ok=%v payload=%x", ok, infoPkt.Payload)
 	}
 	idxOf := func(plan []outboundPacket, kind byte, id uint16) int {
 		for i, p := range plan {
@@ -685,8 +685,8 @@ func TestAradAdventureMercSummon(t *testing.T) {
 	// Entry restore must also emit persisted NOTI 1882 and NOTI 1883.
 	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
 	entryInfo, ok := findPkt(entryPkts, 0, protocol.NotiAradAdventureSummonInfo)
-	if !ok || len(entryInfo.Payload) != 11 || entryInfo.Payload[9] != 1 {
-		t.Fatalf("entry restore missing NOTI 1883 firstFreeUsed=1: ok=%v payload=%x", ok, entryInfo.Payload)
+	if !ok || len(entryInfo.Payload) != 11 || entryInfo.Payload[8] != 1 || entryInfo.Payload[9] != 1 {
+		t.Fatalf("entry restore missing NOTI 1883 tutorialDone=1 & firstFreeUsed=1: ok=%v payload=%x", ok, entryInfo.Payload)
 	}
 	entryList, ok := findPkt(entryPkts, 0, protocol.NotiAradAdventureMercList)
 	if !ok || binary.LittleEndian.Uint32(entryList.Payload[4:8]) == 0 {
@@ -807,6 +807,10 @@ func TestAradAdventureMercSummon(t *testing.T) {
 	claimBoardIdx := idxOf(claimPlan, 0, protocol.NotiAradAdventureBoard)
 	if claimRegIdx < 0 || claimBoardIdx < 0 || claimRegIdx >= claimBoardIdx {
 		t.Fatalf("expected NOTI 1881 before NOTI 1969 on CMD 1805, got regIdx=%d boardIdx=%d", claimRegIdx, claimBoardIdx)
+	}
+	claimInfo, ok := findPkt(claimPlan, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || len(claimInfo.Payload) != 11 || claimInfo.Payload[8] != 1 || claimInfo.Payload[9] != 1 {
+		t.Fatalf("expected NOTI 1883 with tutorialDone=1 and firstFreeUsed=1 on CMD 1805, got ok=%v payload=%x", ok, claimInfo.Payload)
 	}
 	if last := claimPlan[len(claimPlan)-1]; last.Kind != 1 || last.ID != protocol.CmdAradAdventureRewardClaim {
 		t.Fatalf("expected ACK 1805 last, got %+v", last)
@@ -948,5 +952,53 @@ func TestAradAdventureSubjugationLimitedDungeonAndGabrielFlows(t *testing.T) {
 	ack1795Reset, ok := findPkt(plan, 1, protocol.CmdAradAdventurePartySet)
 	if !ok || len(ack1795Reset.Payload) != 5 || binary.LittleEndian.Uint32(ack1795Reset.Payload[1:5]) != 4 {
 		t.Fatalf("unexpected ACK 1795 reset: ok=%v payload=%x", ok, ack1795Reset.Payload)
+	}
+}
+
+func TestAradAdventureTutorialAutoHealLegacyState(t *testing.T) {
+	ctx := context.Background()
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+	findPkt := func(plan []outboundPacket, kind byte, id uint16) (outboundPacket, bool) {
+		for _, p := range plan {
+			if p.Kind == kind && p.ID == id {
+				return p, true
+			}
+		}
+		return outboundPacket{}, false
+	}
+
+	st, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatalf("initial loadAdventureClub err: %v", err)
+	}
+	st.AradFirstFreeSummonUsed = true
+	st.AradTutorialDone = false
+	if err := saveAdventureClub(store, acctID, st); err != nil {
+		t.Fatalf("saveAdventureClub err: %v", err)
+	}
+
+	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
+	entryInfo, ok := findPkt(entryPkts, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || len(entryInfo.Payload) != 11 || entryInfo.Payload[8] != 1 || entryInfo.Payload[9] != 1 {
+		t.Fatalf("expected auto-healed NOTI 1883 tutorialDone=1 & firstFreeUsed=1, got ok=%v payload=%x", ok, entryInfo.Payload)
+	}
+
+	healed, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatalf("reloaded loadAdventureClub err: %v", err)
+	}
+	if !healed.AradTutorialDone {
+		t.Fatalf("expected AradTutorialDone=true persisted after auto-heal")
+	}
+
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureTutorial, nil, now)
+	if err != nil {
+		t.Fatalf("CMD 1832 err: %v", err)
+	}
+	tutInfo, ok := findPkt(plan, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || len(tutInfo.Payload) != 11 || tutInfo.Payload[8] != 1 {
+		t.Fatalf("expected NOTI 1883 tutorialDone=1 on CMD 1832, got ok=%v payload=%x", ok, tutInfo.Payload)
 	}
 }

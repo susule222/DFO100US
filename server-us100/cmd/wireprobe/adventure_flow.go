@@ -1061,6 +1061,10 @@ func loadAdventureClub(ctx context.Context, store *storage.Store, account int64,
 	if updateConsecutiveLogin(&st, now) {
 		dirty = true
 	}
+	if !st.AradTutorialDone && (st.AradFirstFreeSummonUsed || len(st.AradMercs) > 0 || st.AradTotalRuns > 0) {
+		st.AradTutorialDone = true
+		dirty = true
+	}
 	curDay := adventureDayKey(now)
 	if st.AradDayKey != curDay {
 		st.AradDayKey = curDay
@@ -2404,6 +2408,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			return plan, map[string]any{"mode": summonType, "replayed": true}, nil
 		}
 
+		st.AradTutorialDone = true
 		if usedFree {
 			st.AradFirstFreeSummonUsed = true
 		}
@@ -2547,7 +2552,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			_ = saveAdventureClub(store, w.account, st)
 		}
 		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
-		plan := make([]outboundPacket, 0, 4)
+		plan := make([]outboundPacket, 0, 6)
 		if newCoins > oldCoins {
 			plan = append(plan, outboundPacket{
 				Name:    "adventure_coin_toast",
@@ -2559,6 +2564,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		plan = append(plan,
 			outboundPacket{Name: "arad_adventure_regions_updated", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
 			outboundPacket{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			outboundPacket{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
 			outboundPacket{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
 			outboundPacket{Name: "arad_reward_claim_ack", Kind: 1, ID: protocol.CmdAradAdventureRewardClaim, Payload: protocol.AradAdventureRewardClaimAck(adventureChallengeCoinBonus)},
 		)
@@ -2570,6 +2576,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		return []outboundPacket{
 			{Name: "arad_tutorial_noti", Kind: 0, ID: protocol.NotiAradAdventureTutorial, Payload: protocol.AradAdventureTutorialNoti(1, 1)},
 			{Name: "arad_notice_noti", Kind: 0, ID: protocol.NotiAradAdventureNotice, Payload: protocol.AradAdventureNoticeNoti(0)},
+			{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
 		}, map[string]any{"tutorial_done": true}, nil
 
 	case protocol.CmdAradAdventureSync:
