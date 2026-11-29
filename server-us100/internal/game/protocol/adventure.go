@@ -60,6 +60,9 @@ const (
 	CmdAradAdventureSubjugStart    uint16 = 1836 // 0x72c (0x140f9ebb0): mercenary manage action in window 0x7f6
 	CmdAradAdventureSync         uint16 = 1876 // 0x754 (0x140f9fab1): request Arad Adventure state refresh
 	NotiAradAdventureTutorial    uint16 = 1873 // 0x751 (0x140b7d8d0): adventure tutorial state (u32 + u8)
+	NotiAradAdventureAbilities   uint16 = 1878 // 0x756 (0x140f9fe90): ability enhancement remaining points (u32) + 4*i16 levels (12B)
+	NotiAradAdventurePresets     uint16 = 1879 // 0x757 (0x140f9fcb0): preset party list (u32 count + count*0x49B)
+	NotiAradAdventureCharList    uint16 = 1880 // 0x758 (0x140f9ff00): account character roster (u32 mode + u32 count + count*0x45B)
 	NotiAradAdventureRegions     uint16 = 1881 // 0x759 (0x140fa0690): Arad Adventure regions, daily limit count, and 3 recommended traits per region
 	NotiAradAdventureMercList    uint16 = 1882 // 0x75a (0x140fa0bd0): mercenary roster (u32 mode + u32 count + count*0x45B)
 	NotiAradAdventureSummonInfo  uint16 = 1883 // 0x75b (0x140fa0b10): grow capsules, weekly gold count, first-free flag (11B)
@@ -100,8 +103,10 @@ const (
 	AradAdventureSubjugDispatchSize = 0x68
 	AradAdventurePartyBlobSize     = 0x60
 	AradAdventureMercsSize         = 0x800
-	AradAdventureMercRecordSize   = 0x45
-	AradAdventureRegionRecordSize = 15
+	AradAdventureMercRecordSize    = 0x45
+	AradAdventurePresetSize        = 0x49
+	AradAdventureAbilityMaxLevel   = 40
+	AradAdventureRegionRecordSize  = 15
 	SquadSaveBlobSize             = 0x213
 
 	// Mercenary Summon modes (CMD 1801 u32 arg @ 0x141222df1..0x141222e48)
@@ -930,21 +935,23 @@ func EncodeAradAdventureMercSummonAck(results []AradMercSummonResult) []byte {
 	return p
 }
 
-// AradMercRecord encodes one 0x45-byte (69-byte) mercenary record in NOTI 1882 (0x140fa0bd0).
+// AradMercRecord encodes one 0x45-byte (69-byte) mercenary or character record in NOTI 1880/1882.
 type AradMercRecord struct {
-	ServerFlag  byte
-	CharID      uint32
-	MercUID     uint32
-	Name        string
-	Grade       uint32
-	Job         int8
-	GrowType    int8
-	Level       uint32
-	Exp         uint32
-	CombatPower uint32
+	ServerFlag    byte
+	CharID        uint32
+	MercUID       uint32
+	Name          string
+	Grade         uint32
+	Job           int8
+	GrowType      int8
+	Level         uint32
+	Exp           uint32
+	CombatPower   uint32
+	PromoteTier   uint32
+	CooldownUntil uint32
 }
 
-// EncodeAradAdventureMercList encodes NOTI 1882 (0x75a, 0x140fa0bd0):
+// EncodeAradAdventureMercList encodes NOTI 1880 / NOTI 1882 (0x758 / 0x75a):
 // u32 mode (0=full replace, 1=incremental add/update) + u32 count + count * 0x45 bytes.
 func EncodeAradAdventureMercList(mode uint32, mercs []AradMercRecord) []byte {
 	p := make([]byte, 0, 8+len(mercs)*AradAdventureMercRecordSize)
@@ -970,6 +977,8 @@ func EncodeAradAdventureMercList(mode uint32, mercs []AradMercRecord) []byte {
 		binary.LittleEndian.PutUint32(rec[0x2d:0x31], lvl)
 		binary.LittleEndian.PutUint32(rec[0x31:0x35], m.Exp)
 		binary.LittleEndian.PutUint32(rec[0x35:0x39], m.CombatPower)
+		binary.LittleEndian.PutUint32(rec[0x3d:0x41], m.PromoteTier)
+		binary.LittleEndian.PutUint32(rec[0x41:0x45], m.CooldownUntil)
 		p = append(p, rec[:]...)
 	}
 	return p
@@ -1019,4 +1028,55 @@ func EncodeAradAdventureRegions(limitRegionID, limitDailyCleared, reserved1, res
 		p = append(p, r.Traits[0], r.Traits[1], r.Traits[2])
 	}
 	return p
+}
+
+// EncodeAradAdventureAbilities encodes NOTI 1878 (0x756, 0x140f9fe90), exact 12 bytes:
+// u32 availPoints ([mgr+0x7c0]) + 4*u16 abilityLevels ([mgr+0x7c4..0x7d0]).
+func EncodeAradAdventureAbilities(availPoints uint32, levels [4]uint32) []byte {
+	p := make([]byte, 12)
+	binary.LittleEndian.PutUint32(p[0:4], availPoints)
+	for i := 0; i < 4; i++ {
+		lv := levels[i]
+		if lv > AradAdventureAbilityMaxLevel {
+			lv = AradAdventureAbilityMaxLevel
+		}
+		binary.LittleEndian.PutUint16(p[4+i*2:6+i*2], uint16(lv))
+	}
+	return p
+}
+
+// EncodeAradAdventurePresets encodes NOTI 1879 (0x757, 0x140f9fcb0):
+// u32 count + count * 0x49 bytes (u32 index + 21B name + 48B 4*12B slots).
+func EncodeAradAdventurePresets(presets [][AradAdventurePresetSize]byte) []byte {
+	p := make([]byte, 0, 4+len(presets)*AradAdventurePresetSize)
+	p = add32(p, uint32(len(presets)))
+	for i, slot := range presets {
+		var entry [AradAdventurePresetSize]byte
+		copy(entry[:], slot[:])
+		binary.LittleEndian.PutUint32(entry[0:4], uint32(i))
+		p = append(p, entry[:]...)
+	}
+	return p
+}
+
+// DecodeAradAdventurePresetRename decodes CMD 1799 (0x707, 0x14121d6b9):
+// u32 presetIdx + u32 nameLen + nameBytes.
+func DecodeAradAdventurePresetRename(p []byte) (presetIdx uint32, name string, err error) {
+	if len(p) < 8 {
+		return 0, "", fmt.Errorf("short CMD 1799 payload: %d", len(p))
+	}
+	presetIdx = binary.LittleEndian.Uint32(p[0:4])
+	name, _, err = decodeAdventureString(p[4:])
+	if err != nil {
+		return 0, "", err
+	}
+	return presetIdx, name, nil
+}
+
+// DecodeAradAdventureCharQuery decodes CMD 1800 (0x708, 0x140fa6549): u8 serverID.
+func DecodeAradAdventureCharQuery(p []byte) byte {
+	if len(p) < 1 {
+		return 0
+	}
+	return p[0]
 }

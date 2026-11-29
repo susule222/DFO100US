@@ -198,10 +198,10 @@ func TestAdventureOverviewShopBuyClubNameCollectionCapsuleAndDungeonClear(t *tes
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
 
-	// 1. Login entry packets push all 8-tab restore NOTIs (1331, 1884, 2175, 1969, 1970, 1881, 1882, 1883, 1888, 1889)
+	// 1. Login entry packets push all 8-tab restore NOTIs (1331, 1884, 2175, 1969, 1970, 1881, 1882, 1883, 1878, 1879, 1880, 1888, 1889)
 	// and seed Lv.100 hero's Club Level (>= 10) + ConsecutiveLoginDays = 1.
 	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
-	if len(entryPkts) != 10 ||
+	if len(entryPkts) != 13 ||
 		entryPkts[0].ID != protocol.NotiAdventureOverview ||
 		entryPkts[1].ID != protocol.NotiAdventureSpecialShop ||
 		entryPkts[2].ID != protocol.NotiAdventureAchievements ||
@@ -210,9 +210,30 @@ func TestAdventureOverviewShopBuyClubNameCollectionCapsuleAndDungeonClear(t *tes
 		entryPkts[5].ID != protocol.NotiAradAdventureRegions ||
 		entryPkts[6].ID != protocol.NotiAradAdventureMercList ||
 		entryPkts[7].ID != protocol.NotiAradAdventureSummonInfo ||
-		entryPkts[8].ID != protocol.NotiSquadClear ||
-		entryPkts[9].ID != protocol.NotiSquadSync {
+		entryPkts[8].ID != protocol.NotiAradAdventureAbilities ||
+		entryPkts[9].ID != protocol.NotiAradAdventurePresets ||
+		entryPkts[10].ID != protocol.NotiAradAdventureCharList ||
+		entryPkts[11].ID != protocol.NotiSquadClear ||
+		entryPkts[12].ID != protocol.NotiSquadSync {
 		t.Fatalf("unexpected entry packets: %+v", entryPkts)
+	}
+	if len(entryPkts[8].Payload) != 12 {
+		t.Fatalf("NOTI 1878 len=%d want 12", len(entryPkts[8].Payload))
+	}
+	if availPts := binary.LittleEndian.Uint32(entryPkts[8].Payload[0:4]); availPts < 10 {
+		t.Fatalf("NOTI 1878 availPts=%d want >= 10", availPts)
+	}
+	if wantPresetLen := 4 + 5*protocol.AradAdventurePresetSize; len(entryPkts[9].Payload) != wantPresetLen || binary.LittleEndian.Uint32(entryPkts[9].Payload[0:4]) != 5 {
+		t.Fatalf("NOTI 1879 len=%d count=%d want len=%d count=5", len(entryPkts[9].Payload), binary.LittleEndian.Uint32(entryPkts[9].Payload[0:4]), wantPresetLen)
+	}
+	if wantCharListLen := 8 + protocol.AradAdventureMercRecordSize; len(entryPkts[10].Payload) != wantCharListLen || binary.LittleEndian.Uint32(entryPkts[10].Payload[4:8]) != 1 {
+		t.Fatalf("NOTI 1880 len=%d want %d (1 HeroOne char)", len(entryPkts[10].Payload), wantCharListLen)
+	}
+	charRec := entryPkts[10].Payload[8:]
+	if charRec[0] != 1 || binary.LittleEndian.Uint32(charRec[1:5]) == 0 || binary.LittleEndian.Uint32(charRec[5:9]) != 0 || charRec[0x2c] != 1 || binary.LittleEndian.Uint32(charRec[0x35:0x39]) == 0 {
+		t.Fatalf("unexpected NOTI 1880 record: server=%d charID=%d mercUID=%d grow=%d power=%d",
+			charRec[0], binary.LittleEndian.Uint32(charRec[1:5]), binary.LittleEndian.Uint32(charRec[5:9]),
+			charRec[0x2c], binary.LittleEndian.Uint32(charRec[0x35:0x39]))
 	}
 	wantRegionsLen := 20 + 8*protocol.AradAdventureRegionRecordSize
 	if len(entryPkts[5].Payload) != wantRegionsLen {
@@ -1000,5 +1021,180 @@ func TestAradAdventureTutorialAutoHealLegacyState(t *testing.T) {
 	tutInfo, ok := findPkt(plan, 0, protocol.NotiAradAdventureSummonInfo)
 	if !ok || len(tutInfo.Payload) != 11 || tutInfo.Payload[8] != 1 {
 		t.Fatalf("expected NOTI 1883 tutorialDone=1 on CMD 1832, got ok=%v payload=%x", ok, tutInfo.Payload)
+	}
+}
+
+func TestAradAdventureMyCharsAbilitiesPresetsAndManageFlows(t *testing.T) {
+	ctx := context.Background()
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	now := time.Date(2026, 11, 29, 13, 0, 0, 0, time.UTC)
+
+	findPkt := func(plan []outboundPacket, kind byte, id uint16) (outboundPacket, bool) {
+		for _, p := range plan {
+			if p.Kind == kind && p.ID == id {
+				return p, true
+			}
+		}
+		return outboundPacket{}, false
+	}
+
+	// Seed an unadvanced Swordman (adv=0 -> skipped) and an unadvanced Dark Knight (job=9, adv=0 -> treated as grow=1).
+	unadvState, _ := json.Marshal(character.State{Level: 10, Advancement: 0})
+	if _, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "BaseNoAdv",
+		Profession:    0,
+		ConfigVersion: ws.role.ConfigVersion,
+		State:         unadvState,
+	}, 20); err != nil {
+		t.Fatal(err)
+	}
+	dkRole, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "DarkKnightZero",
+		Profession:    9,
+		ConfigVersion: ws.role.ConfigVersion,
+		State:         unadvState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CMD 1800 (RequestServerChars serverID=1) emits NOTI 1880 with HeroOne + DarkKnightZero (2 records, skips BaseNoAdv).
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureModeToggle, []byte{1}, now)
+	if err != nil {
+		t.Fatalf("CMD 1800 failed: %v", err)
+	}
+	charPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureCharList)
+	if !ok || len(charPkt.Payload) != 8+2*protocol.AradAdventureMercRecordSize {
+		t.Fatalf("expected 2 records in NOTI 1880, got ok=%v len=%d", ok, len(charPkt.Payload))
+	}
+	if ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureModeToggle); !ok || len(ack.Payload) != 1 || ack.Payload[0] != 1 {
+		t.Fatalf("expected 1-byte ACK 1800, got ok=%v payload=%x", ok, ack.Payload)
+	}
+	rec1 := charPkt.Payload[8+protocol.AradAdventureMercRecordSize:]
+	if binary.LittleEndian.Uint32(rec1[1:5]) != uint32(dkRole.ID) || rec1[0x2b] != 9 || rec1[0x2c] != 1 {
+		t.Fatalf("expected Dark Knight fallback grow=1, got id=%d job=%d grow=%d",
+			binary.LittleEndian.Uint32(rec1[1:5]), rec1[0x2b], rec1[0x2c])
+	}
+
+	// 2. CMD 1795 (Ability Enhancement) clamps max 40 & total points, emits NOTI 1878, and reset restores full points.
+	stInit, _, _ := loadAdventureClub(ctx, store, acctID, now)
+	totalPts := aradAbilityTotalPoints(stInit)
+	upReq := make([]byte, 8)
+	binary.LittleEndian.PutUint32(upReq[0:4], 0)
+	binary.LittleEndian.PutUint32(upReq[4:8], 50) // exceeds max 40 -> clamped to min(40, totalPts)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventurePartySet, upReq, now)
+	if err != nil {
+		t.Fatalf("CMD 1795 upgrade failed: %v", err)
+	}
+	abPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureAbilities)
+	if !ok || len(abPkt.Payload) != 12 {
+		t.Fatalf("expected 12B NOTI 1878 on CMD 1795, got ok=%v len=%d", ok, len(abPkt.Payload))
+	}
+	wantLv0 := uint32(40)
+	if totalPts < wantLv0 {
+		wantLv0 = totalPts
+	}
+	gotAvail := binary.LittleEndian.Uint32(abPkt.Payload[0:4])
+	gotLv0 := uint32(binary.LittleEndian.Uint16(abPkt.Payload[4:6]))
+	if gotLv0 != wantLv0 || gotAvail != totalPts-wantLv0 {
+		t.Fatalf("NOTI 1878 mismatch: avail=%d lv0=%d want avail=%d lv0=%d", gotAvail, gotLv0, totalPts-wantLv0, wantLv0)
+	}
+
+	resetReq := make([]byte, 6)
+	binary.LittleEndian.PutUint32(resetReq[0:4], 4)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventurePartySet, resetReq, now)
+	if err != nil {
+		t.Fatalf("CMD 1795 reset failed: %v", err)
+	}
+	abPkt, ok = findPkt(plan, 0, protocol.NotiAradAdventureAbilities)
+	if !ok || binary.LittleEndian.Uint32(abPkt.Payload[0:4]) != totalPts || binary.LittleEndian.Uint16(abPkt.Payload[4:6]) != 0 {
+		t.Fatalf("NOTI 1878 after reset mismatch: ok=%v payload=%x", ok, abPkt.Payload)
+	}
+
+	// 3. CMD 1798 (Save Preset) + CMD 1799 (Rename Preset -> 1-byte ACK) + CMD 1798 preserves name.
+	saveReq := make([]byte, protocol.AradAdventurePresetSize)
+	binary.LittleEndian.PutUint32(saveReq[0:4], 1)
+	saveReq[0x19] = 1
+	binary.LittleEndian.PutUint32(saveReq[0x1a:0x1e], uint32(ws.role.ID))
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureFormation, saveReq, now)
+	if err != nil {
+		t.Fatalf("CMD 1798 save failed: %v", err)
+	}
+	if _, ok := findPkt(plan, 0, protocol.NotiAradAdventurePresets); !ok {
+		t.Fatalf("expected NOTI 1879 on CMD 1798")
+	}
+
+	renameReq := make([]byte, 8+len("BossTeam"))
+	binary.LittleEndian.PutUint32(renameReq[0:4], 1)
+	binary.LittleEndian.PutUint32(renameReq[4:8], uint32(len("BossTeam")))
+	copy(renameReq[8:], "BossTeam")
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureMercRecruit, renameReq, now)
+	if err != nil {
+		t.Fatalf("CMD 1799 rename failed: %v", err)
+	}
+	ack1799, ok := findPkt(plan, 1, protocol.CmdAradAdventureMercRecruit)
+	if !ok || len(ack1799.Payload) != 1 || ack1799.Payload[0] != 1 {
+		t.Fatalf("expected 1-byte ACK 1799, got ok=%v payload=%x", ok, ack1799.Payload)
+	}
+	// Saving slot 1 again with zeroed name bytes [4:25] must preserve "BossTeam".
+	saveReq[0x1a] = byte(dkRole.ID)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureFormation, saveReq, now)
+	if err != nil {
+		t.Fatalf("second CMD 1798 save failed: %v", err)
+	}
+	presetPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventurePresets)
+	if !ok {
+		t.Fatalf("expected NOTI 1879 on second CMD 1798")
+	}
+	entry1 := presetPkt.Payload[4+protocol.AradAdventurePresetSize : 4+2*protocol.AradAdventurePresetSize]
+	gotName := string(bytes.TrimRight(entry1[4:25], "\x00"))
+	if gotName != "BossTeam" || entry1[0x1a] != byte(dkRole.ID) {
+		t.Fatalf("preset 1 mismatch after second save: name=%q partyByte=%d", gotName, entry1[0x1a])
+	}
+
+	// 4. CMD 1836 & CMD 1802 work for both Mercenaries (NOTI 1882) and My Characters (NOTI 1880).
+	stMut, _, _ := loadAdventureClub(ctx, store, acctID, now)
+	stMut.AradGrowCapsules = 5
+	stMut.AradMercs = []persistedAradMerc{{UID: 77, Job: 0, GrowType: 1, Grade: 1, Level: 1, Power: 8918}}
+	if err := saveAdventureClub(store, acctID, stMut); err != nil {
+		t.Fatal(err)
+	}
+	// Promote merc 77 via CMD 1836.
+	promMerc := make([]byte, 9)
+	promMerc[0] = 0
+	binary.LittleEndian.PutUint32(promMerc[1:5], 0)
+	binary.LittleEndian.PutUint32(promMerc[5:9], 77)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugStart, promMerc, now)
+	if err != nil {
+		t.Fatalf("CMD 1836 merc failed: %v", err)
+	}
+	mercPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureMercList)
+	if !ok || len(mercPkt.Payload) != 8+protocol.AradAdventureMercRecordSize || binary.LittleEndian.Uint32(mercPkt.Payload[8+0x3d:8+0x41]) != 1 {
+		t.Fatalf("expected merc PromoteTier=1 in NOTI 1882, got ok=%v len=%d", ok, len(mercPkt.Payload))
+	}
+
+	// Feed character HeroOne via CMD 1802.
+	feedChar := make([]byte, 13)
+	feedChar[0] = 1
+	binary.LittleEndian.PutUint32(feedChar[1:5], uint32(ws.role.ID))
+	binary.LittleEndian.PutUint32(feedChar[5:9], 0)
+	binary.LittleEndian.PutUint32(feedChar[9:13], 2)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureAction2, feedChar, now)
+	if err != nil {
+		t.Fatalf("CMD 1802 char feed failed: %v", err)
+	}
+	feedCharPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureCharList)
+	if !ok {
+		t.Fatalf("expected NOTI 1880 on CMD 1802 char feed")
+	}
+	heroRec := feedCharPkt.Payload[8 : 8+protocol.AradAdventureMercRecordSize]
+	if binary.LittleEndian.Uint32(heroRec[0x31:0x35]) != 20 {
+		t.Fatalf("expected HeroOne exp=20 after feeding 2 capsules, got %d", binary.LittleEndian.Uint32(heroRec[0x31:0x35]))
+	}
+	infoAfterFeed, ok := findPkt(plan, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || binary.LittleEndian.Uint32(infoAfterFeed.Payload[0:4]) != 3 {
+		t.Fatalf("expected 3 grow capsules remaining in NOTI 1883, got ok=%v", ok)
 	}
 }
