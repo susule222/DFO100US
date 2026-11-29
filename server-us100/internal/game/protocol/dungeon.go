@@ -344,7 +344,7 @@ func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byt
 	p = append(p, byte(len(monsters)))
 	seen := make(map[uint16]bool, len(monsters))
 	for _, m := range monsters {
-		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || m.Rank > 3 || (m.Team != 0 && m.Team != 100 && m.Team != 150 && m.Team != 151) {
+		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || m.Rank > 3 || (m.Team != 0 && m.Team != 50 && m.Team != 100 && m.Team != 110 && m.Team != 150 && m.Team != 151 && m.Team != 200) {
 			return nil, fmt.Errorf("invalid monster identity")
 		}
 		seen[m.Entity] = true

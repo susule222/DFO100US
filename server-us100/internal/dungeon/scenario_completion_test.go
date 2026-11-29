@@ -1,0 +1,441 @@
+package dungeon
+
+import (
+	"dfolan/internal/catalog"
+	"dfolan/internal/game/protocol"
+	"testing"
+)
+
+func loadUS100Dungeons(t *testing.T) catalog.DungeonCatalog {
+	t.Helper()
+	c, err := catalog.LoadDungeons("../../configs/us100/dungeons.generated.json")
+	if err != nil {
+		t.Fatalf("load US100 dungeons: %v", err)
+	}
+	return c
+}
+
+// TestEveryUS100MapParsesAndEncodes verifies that every room in every resolved
+// US100 maze parses through fixedMonsters (including teams 50/110/200 and
+// spawn option [NPC]) and encodes cleanly through protocol.StartMapUS100.
+func TestEveryUS100MapParsesAndEncodes(t *testing.T) {
+	c := loadUS100Dungeons(t)
+	checked := 0
+	for did, d := range c.Dungeons {
+		for _, m := range d.Mazes {
+			if len(m.Pending) > 0 {
+				continue
+			}
+			for _, r := range m.Rooms {
+				script, ok := c.Maps[r.Map]
+				if !ok {
+					t.Errorf("dungeon %d maze %d room (%d,%d) missing map %d", did, m.Index, r.X, r.Y, r.Map)
+					continue
+				}
+				mons, err := fixedMonsters(script, d.BasisLevel)
+				if err != nil {
+					t.Errorf("dungeon %d maze %d quest %d map %d parse failed: %v", did, m.Index, m.Quest, r.Map, err)
+					continue
+				}
+				if _, err := protocol.StartMapUS100(protocol.StartMapState{
+					Position: [2]byte{r.X, r.Y},
+					Seed:     1,
+					Map:      r.Map,
+					Monsters: mons,
+				}); err != nil {
+					t.Errorf("dungeon %d maze %d quest %d map %d encode failed: %v", did, m.Index, m.Quest, r.Map, err)
+					continue
+				}
+				checked++
+			}
+		}
+	}
+	if checked < 1500 {
+		t.Fatalf("expected >1500 resolved US100 rooms, checked %d", checked)
+	}
+}
+
+// TestQuest3191DummyBossCompletesWithoutBossCheck replays the exact Dungeon 15
+// Maze 6 (Quest 3191: 57980 -> 57981) live flow where the sole boss (63821) is
+// a [dummy] [boss] destroyed by cutscene with killer=0xFFFF and no CMD 117.
+func TestQuest3191DummyBossCompletesWithoutBossCheck(t *testing.T) {
+	c := loadUS100Dungeons(t)
+	s, err := Select(c, protocol.DungeonSelection{ID: 15}, 29, map[uint16]bool{3191: true})
+	if err != nil {
+		t.Fatalf("select dungeon 15 quest 3191: %v", err)
+	}
+	if s.Maze.Index != 6 || s.Room.Map != 57980 {
+		t.Fatalf("unexpected start maze=%d map=%d", s.Maze.Index, s.Room.Map)
+	}
+	s.Loaded = true
+	for _, m := range s.Monsters {
+		if _, err := s.ConfirmDeath(uint32(m.Entity), 65535, 10); err != nil {
+			t.Fatalf("clear 57980 monster %x: %v", m.Entity, err)
+		}
+	}
+	s, err = s.Move(c, [2]byte{0, 0})
+	if err != nil {
+		t.Fatalf("move to boss room 57981: %v", err)
+	}
+	if s.Room.Map != 57981 || !s.Room.Boss {
+		t.Fatalf("unexpected boss room: %+v", s.Room)
+	}
+	s.Loaded = true
+	// Entity 0x1003 (template 63821, [dummy] [boss]) dies with killer 0xFFFF.
+	var dummyBoss uint16
+	for _, m := range s.Monsters {
+		if m.Rank == 3 && m.NonCombat && m.Template == 63821 {
+			dummyBoss = m.Entity
+		}
+	}
+	if dummyBoss == 0 {
+		t.Fatalf("expected dummy boss 63821 in map 57981, got %+v", s.Monsters)
+	}
+	if _, err := s.ConfirmDeath(uint32(dummyBoss), 65535, 10); err != nil {
+		t.Fatalf("confirm dummy boss death: %v", err)
+	}
+	if !s.Completed() {
+		t.Fatal("expected Quest 3191 boss room 57981 to complete after dummy boss death")
+	}
+	if s.CompletionTarget() != 0 {
+		t.Fatalf("expected CompletionTarget=0 for script-killed dummy boss, got %d", s.CompletionTarget())
+	}
+	found := false
+	for _, id := range s.ClearedMaps() {
+		if id == 57981 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("ClearedMaps %v missing 57981", s.ClearedMaps())
+	}
+}
+
+// TestAllUS100DummyOnlyBossRoomsComplete verifies that every resolved US100
+// scenario boss room whose Rank==3 bosses are all NonCombat ([dummy]/team0)
+// completes when those bosses die with killer=0xFFFF without CMD 117.
+func TestAllUS100DummyOnlyBossRoomsComplete(t *testing.T) {
+	c := loadUS100Dungeons(t)
+	tested := 0
+	for did, d := range c.Dungeons {
+		if d.Tutorial || d.MovableEvenBossDie || d.IsLostLand() {
+			continue
+		}
+		for _, m := range d.Mazes {
+			if len(m.Pending) > 0 {
+				continue
+			}
+			for _, r := range m.Rooms {
+				if !r.Boss || [2]byte{r.X, r.Y} != m.Boss {
+					continue
+				}
+				mons, err := fixedMonsters(c.Maps[r.Map], d.BasisLevel)
+				if err != nil {
+					t.Fatalf("d%d m%d map %d: %v", did, m.Index, r.Map, err)
+				}
+				bossCount, nonCombatBoss := 0, 0
+				for _, mob := range mons {
+					if mob.Rank == 3 {
+						bossCount++
+						if mob.NonCombat {
+							nonCombatBoss++
+						}
+					}
+				}
+				if bossCount == 0 || bossCount != nonCombatBoss {
+					continue
+				}
+				sess := &Session{
+					Definition: d,
+					Maze:       m,
+					Room:       r,
+					Monsters:   mons,
+					Loaded:     true,
+					Dead:       map[uint16]bool{},
+					Visited:    map[uint32][]protocol.DungeonMonster{r.Map: mons},
+				}
+				sess.applyRoomMeta(c.Maps[r.Map])
+				for _, mob := range mons {
+					if mob.Rank == 3 {
+						if _, err := sess.ConfirmDeath(uint32(mob.Entity), 65535, 10); err != nil {
+							t.Fatalf("d%d q%d map %d death: %v", did, m.Quest, r.Map, err)
+						}
+					}
+				}
+				if !sess.Completed() {
+					t.Errorf("d%d m%d q%d map %d did not complete after all %d dummy bosses died", did, m.Index, m.Quest, r.Map, bossCount)
+				}
+				tested++
+			}
+		}
+	}
+	if tested < 40 {
+		t.Fatalf("expected >=40 dummy-only scenario boss rooms in US100 catalog, tested %d", tested)
+	}
+}
+
+// TestBosslessCombatBossRoomsCompleteOnRoomClear verifies that non-tutorial
+// boss rooms without a [boss] row (e.g. Q3295 map 92066, Q7906 map 655614,
+// D517 free route map 15351) complete once all combat monsters are defeated.
+func TestBosslessCombatBossRoomsCompleteOnRoomClear(t *testing.T) {
+	c := loadUS100Dungeons(t)
+	cases := []struct {
+		dungeon uint32
+		quest   uint16
+		bossMap uint32
+	}{
+		{42, 3295, 92066},
+		{40, 7906, 655614},
+		{517, 0, 15351},
+	}
+	for _, tc := range cases {
+		d := c.Dungeons[tc.dungeon]
+		var maze *catalog.DungeonMaze
+		var bossRoom catalog.DungeonRoom
+		foundRoom := false
+		for i := range d.Mazes {
+			if d.Mazes[i].Quest != tc.quest {
+				continue
+			}
+			for _, r := range d.Mazes[i].Rooms {
+				if r.Map == tc.bossMap {
+					maze = &d.Mazes[i]
+					bossRoom = r
+					foundRoom = true
+					break
+				}
+			}
+			if foundRoom {
+				break
+			}
+		}
+		if !foundRoom || maze == nil {
+			t.Fatalf("missing maze/room for d%d q%d map %d", tc.dungeon, tc.quest, tc.bossMap)
+		}
+		mons, err := fixedMonsters(c.Maps[tc.bossMap], d.BasisLevel)
+		if err != nil {
+			t.Fatalf("parse map %d: %v", tc.bossMap, err)
+		}
+		s := &Session{
+			Definition: d,
+			Maze:       *maze,
+			Room:       bossRoom,
+			Monsters:   mons,
+			Loaded:     true,
+			Dead:       map[uint16]bool{},
+			Visited:    map[uint32][]protocol.DungeonMonster{tc.bossMap: mons},
+		}
+		s.applyRoomMeta(c.Maps[tc.bossMap])
+		for _, m := range mons {
+			if !m.NonCombat {
+				if _, err := s.ConfirmDeath(uint32(m.Entity), 65535, 10); err != nil {
+					t.Fatalf("map %d death: %v", tc.bossMap, err)
+				}
+			}
+		}
+		if !s.Completed() {
+			t.Errorf("d%d q%d map %d did not complete after clearing all combat mobs", tc.dungeon, tc.quest, tc.bossMap)
+		}
+	}
+}
+
+// TestEnemyAIBossAndLayeredBossRoomsComplete verifies completion for:
+// 1. Enemy [ai character] ([monster] [boss]) killed by player (CMD 117 + CMD 39)
+// 2. Enemy [ai character] ([monster] [boss]) destroyed by script (killer=0xFFFF)
+// 3. Layered boss map [CHANGE MAP] (D195 Q3881: 70575 -> layered 70574)
+func TestEnemyAIBossAndLayeredBossRoomsComplete(t *testing.T) {
+	c := loadUS100Dungeons(t)
+
+	// 1. D24 Q3203 Map 53399 (enemy AI boss 5007, player kills it -> CMD 117 + CMD 39)
+	{
+		d := c.Dungeons[24]
+		var maze catalog.DungeonMaze
+		for _, m := range d.Mazes {
+			if m.Quest == 3203 {
+				maze = m
+				break
+			}
+		}
+		var bossRoom catalog.DungeonRoom
+		for _, r := range maze.Rooms {
+			if r.Map == 53399 {
+				bossRoom = r
+			}
+		}
+		s := &Session{Definition: d, Maze: maze, Room: bossRoom, Loaded: true, Dead: map[uint16]bool{}, Visited: map[uint32][]protocol.DungeonMonster{53399: nil}}
+		s.applyRoomMeta(c.Maps[53399])
+		if s.EnemyAIBossCount != 1 {
+			t.Fatalf("map 53399 expected EnemyAIBossCount=1, got %d", s.EnemyAIBossCount)
+		}
+		if err := s.BossCheck(protocol.BossCheckRequest{Actor: 10, Target: 0x2001}, 10); err != nil {
+			t.Fatalf("map 53399 BossCheck on enemy AI boss: %v", err)
+		}
+		if _, err := s.ConfirmDeath(0x2001, 10, 10); err != nil {
+			t.Fatalf("map 53399 ConfirmDeath on enemy AI boss: %v", err)
+		}
+		if !s.Completed() || s.CompletionTarget() != 0x2001 {
+			t.Fatalf("map 53399 failed to complete: completed=%v target=%x", s.Completed(), s.CompletionTarget())
+		}
+	}
+
+	// 2. D26 Q3213 Map 53529 (enemy AI boss 2004 destroyed by 53529.act at HP<=50% with killer=0xFFFF)
+	{
+		d := c.Dungeons[26]
+		var maze catalog.DungeonMaze
+		for _, m := range d.Mazes {
+			if m.Quest == 3213 {
+				maze = m
+				break
+			}
+		}
+		var bossRoom catalog.DungeonRoom
+		for _, r := range maze.Rooms {
+			if r.Map == 53529 {
+				bossRoom = r
+			}
+		}
+		s := &Session{Definition: d, Maze: maze, Room: bossRoom, Loaded: true, Dead: map[uint16]bool{}, Visited: map[uint32][]protocol.DungeonMonster{53529: nil}}
+		s.applyRoomMeta(c.Maps[53529])
+		if _, err := s.ConfirmDeath(0x2002, 65535, 10); err != nil {
+			t.Fatalf("map 53529 script death on enemy AI boss: %v", err)
+		}
+		if !s.Completed() {
+			t.Fatal("map 53529 failed to complete after script-killed enemy AI boss")
+		}
+	}
+
+	// 3. D195 Q3881 Map 70575 -> layered 70574
+	{
+		d := c.Dungeons[195]
+		var maze catalog.DungeonMaze
+		for _, m := range d.Mazes {
+			if m.Quest == 3881 {
+				maze = m
+				break
+			}
+		}
+		var bossRoom catalog.DungeonRoom
+		for _, r := range maze.Rooms {
+			if r.Map == 70575 {
+				bossRoom = r
+			}
+		}
+		s := &Session{Definition: d, Maze: maze, Room: bossRoom, Loaded: true, Dead: map[uint16]bool{}, Visited: map[uint32][]protocol.DungeonMonster{70575: nil}}
+		s.applyRoomMeta(c.Maps[70575])
+		if err := s.BossCheck(protocol.BossCheckRequest{Actor: 10, Target: 0x1050}, 10); err != nil {
+			t.Fatalf("map 70575 layered BossCheck: %v", err)
+		}
+		if _, err := s.ConfirmDeath(0x1050, 10, 10); err != nil {
+			t.Fatalf("map 70575 layered ConfirmDeath: %v", err)
+		}
+		if !s.Completed() {
+			t.Fatal("map 70575 layered boss room failed to complete")
+		}
+		has70574 := false
+		for _, id := range s.ClearedMaps() {
+			if id == 70574 {
+				has70574 = true
+			}
+		}
+		if !has70574 {
+			t.Fatalf("ClearedMaps %v missing layered target 70574", s.ClearedMaps())
+		}
+	}
+}
+
+// TestPassiveObjectBossRoomsRecognizeTargetAndComplete verifies passive object
+// parsing and completion for Q3205 (53493/80458), Q3210 (53508/80456), and
+// Q3446 (53627/80454).
+func TestPassiveObjectBossRoomsRecognizeTargetAndComplete(t *testing.T) {
+	c := loadUS100Dungeons(t)
+	cases := []struct {
+		dungeon uint32
+		quest   uint16
+		bossMap uint32
+		objTpl  uint32
+	}{
+		{25, 3205, 53493, 80458},
+		{27, 3210, 53508, 80456},
+		{146, 3446, 53627, 80454},
+	}
+	for _, tc := range cases {
+		d := c.Dungeons[tc.dungeon]
+		var maze catalog.DungeonMaze
+		for _, m := range d.Mazes {
+			if m.Quest == tc.quest {
+				maze = m
+				break
+			}
+		}
+		var bossRoom catalog.DungeonRoom
+		for _, r := range maze.Rooms {
+			if r.Map == tc.bossMap {
+				bossRoom = r
+			}
+		}
+		mons, err := fixedMonsters(c.Maps[tc.bossMap], d.BasisLevel)
+		if err != nil {
+			t.Fatalf("parse map %d: %v", tc.bossMap, err)
+		}
+		s := &Session{Definition: d, Maze: maze, Room: bossRoom, Monsters: mons, Loaded: true, Dead: map[uint16]bool{}, Visited: map[uint32][]protocol.DungeonMonster{tc.bossMap: mons}}
+		s.applyRoomMeta(c.Maps[tc.bossMap])
+		if !s.HasPassiveObject(tc.objTpl) {
+			t.Fatalf("map %d missing expected passive object %d", tc.bossMap, tc.objTpl)
+		}
+		if seq, ok := s.ConfirmPassiveObjectDeath(tc.objTpl, 65535); !ok || seq < 0xF000 {
+			t.Fatalf("map %d ConfirmPassiveObjectDeath(%d) failed: seq=%x ok=%v", tc.bossMap, tc.objTpl, seq, ok)
+		}
+		if !s.CompletePassiveBossRoom() || !s.Completed() {
+			t.Fatalf("map %d CompletePassiveBossRoom failed", tc.bossMap)
+		}
+	}
+}
+
+// TestMultiBossRoomAcceptsSubsequentRealBossCheck verifies that multi-boss
+// rooms (e.g. D17 Q3189 Map 57970) accept CMD 117 for additional real bosses
+// while the encounter is active, then complete once all bosses die.
+func TestMultiBossRoomAcceptsSubsequentRealBossCheck(t *testing.T) {
+	c := loadUS100Dungeons(t)
+	d := c.Dungeons[17]
+	var maze catalog.DungeonMaze
+	for _, m := range d.Mazes {
+		if m.Quest == 3189 {
+			maze = m
+			break
+		}
+	}
+	var bossRoom catalog.DungeonRoom
+	for _, r := range maze.Rooms {
+		if r.Map == 57970 {
+			bossRoom = r
+		}
+	}
+	mons, err := fixedMonsters(c.Maps[57970], d.BasisLevel)
+	if err != nil {
+		t.Fatalf("parse 57970: %v", err)
+	}
+	s := &Session{Definition: d, Maze: maze, Room: bossRoom, Monsters: mons, Loaded: true, Dead: map[uint16]bool{}, Visited: map[uint32][]protocol.DungeonMonster{57970: mons}}
+	s.applyRoomMeta(c.Maps[57970])
+	// Real bosses are index 0 and 1; dummy boss is index 2.
+	if err := s.BossCheck(protocol.BossCheckRequest{Actor: 10, Target: mons[0].Entity}, 10); err != nil {
+		t.Fatalf("first BossCheck: %v", err)
+	}
+	if _, err := s.ConfirmDeath(uint32(mons[0].Entity), 10, 10); err != nil {
+		t.Fatalf("first boss death: %v", err)
+	}
+	if err := s.BossCheck(protocol.BossCheckRequest{Actor: 10, Target: mons[1].Entity}, 10); err != nil {
+		t.Fatalf("second real BossCheck refused: %v", err)
+	}
+	if _, err := s.ConfirmDeath(uint32(mons[1].Entity), 10, 10); err != nil {
+		t.Fatalf("second boss death: %v", err)
+	}
+	if s.Completed() {
+		t.Fatal("completed before dummy boss died")
+	}
+	if _, err := s.ConfirmDeath(uint32(mons[2].Entity), 65535, 10); err != nil {
+		t.Fatalf("dummy boss death: %v", err)
+	}
+	if !s.Completed() || s.CompletionTarget() != mons[0].Entity {
+		t.Fatalf("expected completion with first boss target %x, got completed=%v target=%x", mons[0].Entity, s.Completed(), s.CompletionTarget())
+	}
+}

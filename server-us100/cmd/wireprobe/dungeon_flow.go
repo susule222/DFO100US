@@ -717,6 +717,48 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 		defer cancel()
 		return w.sceneObjectDeath(ctx)
 	}
+	// General destructible passive object deaths (CMD 39 with Entity=templateID,
+	// Killer=0xFFFF, e.g. 80458 in Q3205, 80456 in Q3210, 80454 in Q3446, 8824
+	// in Q3519): not a spawned monster entity, so acknowledge cleanly, credit
+	// matching [hunt enemy] type-3 quests, and complete passive-object-only
+	// scenario boss rooms.
+	if r.Killer == 65535 && (r.Entity >= 65535 || !w.activeDungeon.HasMonster(uint16(r.Entity))) {
+		if seq, ok := w.activeDungeon.ConfirmPassiveObjectDeath(r.Entity, r.Killer); ok {
+			plan := []outboundPacket{{"monster_death_ack", 1, 39, []byte{1}}}
+			var credited bool
+			if w.quests != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				changed, err := w.quests.PassiveObjectDestroyed(ctx, w.role, w.activeDungeon, r.Entity, seq)
+				if err != nil {
+					cancel()
+					return nil, err
+				}
+				credited = changed
+				if changed {
+					active, err := w.quests.Active(ctx, w.role)
+					if err != nil {
+						cancel()
+						return nil, err
+					}
+					payload, err := protocol.QuestTriggers(active)
+					if err != nil {
+						cancel()
+						return nil, err
+					}
+					plan = append(plan, outboundPacket{"hunt_quest_triggers", 0, 291, payload})
+				}
+				cancel()
+			}
+			if (credited || (w.quests != nil && w.quests.HasPassiveObjectTarget(w.activeDungeon, r.Entity))) && w.activeDungeon.CompletePassiveBossRoom() {
+				completed, err := w.completeDungeon()
+				if err != nil {
+					return nil, err
+				}
+				plan = append(plan, completed...)
+			}
+			return plan, nil
+		}
+	}
 	if _, e = w.activeDungeon.ConfirmDeath(r.Entity, r.Killer, w.role.WireID); e != nil {
 		return nil, e
 	}
@@ -725,8 +767,9 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 	// no experience. Both are skipped rather than rolled and discarded, so
 	// nothing is charged against the run's drop budget either.
 	unowned := w.activeDungeon.Unowned[uint16(r.Entity)]
+	hasSourceMonster := w.activeDungeon.HasMonster(uint16(r.Entity))
 	plan := []outboundPacket{{"monster_death_ack", 1, 39, []byte{1}}}
-	if w.quests != nil && !unowned {
+	if w.quests != nil && hasSourceMonster {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		changed, err := w.quests.MonsterKilled(ctx, w.role, w.activeDungeon, uint16(r.Entity))
@@ -747,7 +790,7 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 	}
 	if !w.deathSent[uint16(r.Entity)] {
 		body := protocol.MonsterDeathConfirmed(uint16(r.Entity))
-		if w.loot != nil && !unowned {
+		if w.loot != nil && !unowned && hasSourceMonster {
 			if w.drops == nil || w.drops.Run != w.activeDungeon.RunID {
 				// Drops span every job's gear at every level by design; that
 				// breadth is a feature, not a bug, so the pool is not narrowed
@@ -784,7 +827,7 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 		}
 		plan = append(plan, outboundPacket{"monster_death_confirmed", 0, 38, body})
 	}
-	if w.progression != nil && !unowned {
+	if w.progression != nil && !unowned && hasSourceMonster {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		previousLevel := w.level
 		saved, _, err := w.progression.Monster(ctx, w.role, w.activeDungeon, uint16(r.Entity))
@@ -815,7 +858,7 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 			plan = append(plan, outboundPacket{"level_available_quests", 0, 21, available})
 		}
 	}
-	if !unowned {
+	if !unowned && hasSourceMonster {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		plan = append(plan, w.onActivityKill(ctx)...)
 		cancel()

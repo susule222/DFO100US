@@ -133,11 +133,13 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 		}
 	}
 	plan = append(plan, outboundPacket{"quest_experience", 0, 37, experience}, outboundPacket{"quest_triggers_updated", 0, 291, triggers}, outboundPacket{"completed_quests_updated", 0, 342, completed})
-	if (result.Receipt.Awakening > 0 || result.Receipt.TP > 0) && w.characters != nil {
-		if skillsBody, serr := w.characters.EntrySkills(result.Role); serr == nil {
-			plan = append(plan, outboundPacket{"quest_awakening_skills_updated", 0, 19, skillsBody})
+	if w.characters != nil {
+		if result.Receipt.Awakening > 0 || result.Receipt.TP > 0 {
+			if skillsBody, serr := w.characters.EntrySkills(result.Role); serr == nil {
+				plan = append(plan, outboundPacket{"quest_awakening_skills_updated", 0, 19, skillsBody})
+			}
 		}
-		if result.Receipt.Awakening > 0 && w.activeDungeon == nil && !w.selectingDungeon && result.Role.WireID != 0 && result.Role.WireID != 0xffff && result.Role.Name != "" {
+		if (result.Receipt.Awakening > 0 || result.Receipt.ExpertJob > 0) && w.activeDungeon == nil && !w.selectingDungeon && result.Role.WireID != 0 && result.Role.WireID != 0xffff && result.Role.Name != "" {
 			if appearanceBody, aerr := w.characters.EntryBasicProbe(result.Role, w.channelCtx); aerr == nil {
 				plan = append(plan, outboundPacket{"quest_awakening_appearance_updated", 0, 2, appearanceBody})
 			}
@@ -168,7 +170,7 @@ func (w *worldSession) availableQuestPayload(ctx context.Context) ([]byte, error
 }
 
 func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
-	if w == nil || w.role.ID == 0 || w.quests == nil || w.activeDungeon != nil {
+	if w == nil || w.role.ID == 0 || w.quests == nil {
 		return nil, fmt.Errorf("NPC interaction requires an owned town character")
 	}
 	// US100 sends the short, 8-byte check on NPC dialogue as well as
@@ -199,6 +201,9 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 	defer cancel()
 	switch en.Model {
 	case "single-meet-npc-remaining-v1":
+		if w.activeDungeon != nil {
+			return nil, fmt.Errorf("NPC interaction requires an owned town character")
+		}
 		if !npcPresentInArea(en.NPC) {
 			return nil, fmt.Errorf("quest NPC is absent from current source area")
 		}
@@ -206,6 +211,9 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 			return nil, e
 		}
 	case "single-reach-range-remaining-v1":
+		if w.activeDungeon != nil {
+			return nil, fmt.Errorf("NPC interaction requires an owned town character")
+		}
 		if en.Range.NPC != 0 {
 			if !npcPresentInArea(en.Range.NPC) {
 				return nil, fmt.Errorf("quest range NPC is absent from current source area")
@@ -217,6 +225,9 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 			return nil, e
 		}
 	case "seek-items-and-meet-npc-remaining-v1":
+		if w.activeDungeon != nil {
+			return nil, fmt.Errorf("NPC interaction requires an owned town character")
+		}
 		if !npcPresentInArea(en.NPC) {
 			return nil, fmt.Errorf("quest NPC is absent from current source area")
 		}
@@ -224,8 +235,11 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 			return nil, e
 		}
 	case "look-cinematic-client-gated-v1", "question-client-gated-v1", "use-item-client-gated-v1", "play-only-client-gated-v1", "client-gated-v1":
-		// Already ready at Progress=0; fall through to emit NOTI 291 confirmation.
+		// Already ready at Progress=0 (including in-dungeon [look cinematic]
+		// scenario quests); fall through to emit NOTI 291 confirmation.
 	default:
+		// Dungeon-tracked quests (such as [clear map] on boss/cutscene clear)
+		// also emit CMD 33 as a client sync probe; ignore quietly without error.
 		return nil, nil
 	}
 	active, e := w.quests.Active(ctx, w.role)
