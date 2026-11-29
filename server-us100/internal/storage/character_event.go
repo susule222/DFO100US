@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,17 +43,24 @@ func (s *Store) CharacterEventReceipt(ctx context.Context, account, id int64, ke
 	return r.Outcome, nil
 }
 
-// MonsterRunExperience sums the recorded per-monster gains of one run for
-// this character — the clear path's receipt total, replacing the old SQL
-// SUM over the event table.
-func (s *Store) MonsterRunExperience(ctx context.Context, account, id int64, runID string) (uint64, error) {
+// MonsterRunKill summarizes a single monster kill receipt committed during a run.
+type MonsterRunKill struct {
+	Entity uint32
+	Rank   byte
+	Named  bool
+	Gain   uint64
+}
+
+// MonsterRunKills returns the committed per-monster kill receipts of one run
+// sorted by ascending entity id.
+func (s *Store) MonsterRunKills(ctx context.Context, account, id int64, runID string) ([]MonsterRunKill, error) {
 	if _, ok, e := s.charRow(account, id, false); e != nil {
-		return 0, e
+		return nil, e
 	} else if !ok {
-		return 0, ErrNoRows
+		return nil, ErrNoRows
 	}
 	prefix := idKey(id) + "/monster:" + runID + ":"
-	var total uint64
+	var kills []MonsterRunKill
 	s.db.Each("character_events", func(key string, raw json.RawMessage) bool {
 		if !strings.HasPrefix(key, prefix) {
 			return true
@@ -61,15 +70,50 @@ func (s *Store) MonsterRunExperience(ctx context.Context, account, id int64, run
 			return true
 		}
 		var outcome struct {
-			Gain json.Number `json:"gain"`
+			Gain   json.Number `json:"gain"`
+			Entity uint32      `json:"entity"`
+			Rank   byte        `json:"rank"`
+			Named  bool        `json:"named"`
 		}
-		if json.Unmarshal(r.Outcome, &outcome) == nil {
-			if v, e := outcome.Gain.Int64(); e == nil && v > 0 {
-				total += uint64(v)
+		if json.Unmarshal(r.Outcome, &outcome) != nil {
+			return true
+		}
+		gain, err := outcome.Gain.Int64()
+		if err != nil || gain <= 0 {
+			return true
+		}
+		entity := outcome.Entity
+		if entity == 0 {
+			if idx := strings.LastIndexByte(key, ':'); idx >= 0 && idx+1 < len(key) {
+				if parsed, perr := strconv.ParseUint(key[idx+1:], 10, 32); perr == nil {
+					entity = uint32(parsed)
+				}
 			}
 		}
+		kills = append(kills, MonsterRunKill{
+			Entity: entity,
+			Rank:   outcome.Rank,
+			Named:  outcome.Named,
+			Gain:   uint64(gain),
+		})
 		return true
 	})
+	sort.Slice(kills, func(i, j int) bool { return kills[i].Entity < kills[j].Entity })
+	return kills, nil
+}
+
+// MonsterRunExperience sums the recorded per-monster gains of one run for
+// this character — the clear path's receipt total, replacing the old SQL
+// SUM over the event table.
+func (s *Store) MonsterRunExperience(ctx context.Context, account, id int64, runID string) (uint64, error) {
+	kills, e := s.MonsterRunKills(ctx, account, id, runID)
+	if e != nil {
+		return 0, e
+	}
+	var total uint64
+	for _, k := range kills {
+		total += k.Gain
+	}
 	return total, nil
 }
 

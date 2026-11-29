@@ -46,6 +46,8 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		NeoExperience:     receipt.NeoExperience,
 		GrowthExperience:  receipt.GrowthExperience,
 		MonsterExperience: receipt.MonsterExperience,
+		RankExperience:    receipt.RankExperience,
+		MonsterKillExp:    receipt.MonsterKillExp,
 	}
 	if w.loot != nil && w.loot.CardPolicy != nil {
 		if w.cardPlan == nil {

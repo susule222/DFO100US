@@ -86,7 +86,18 @@ func (s *ProgressionService) Monster(ctx context.Context, role storage.Character
 		if e != nil {
 			return nil, nil, e
 		}
-		proof, e := json.Marshal(map[string]any{"gain": gain, "level": result.Level, "experience": result.Experience, "skill_point_gain": result.SkillPointGain, "monster": monster.Template, "source_map": run.Room.Map, "reference_sha256": s.Rules.ReferenceSHA256})
+		proof, e := json.Marshal(map[string]any{
+			"gain":             gain,
+			"level":            result.Level,
+			"experience":       result.Experience,
+			"skill_point_gain": result.SkillPointGain,
+			"monster":          monster.Template,
+			"entity":           entity,
+			"rank":             monster.Rank,
+			"named":            progression.IsNamedMonster(run.Definition, monster),
+			"source_map":       run.Room.Map,
+			"reference_sha256": s.Rules.ReferenceSHA256,
+		})
 		return updated.State, proof, e
 	})
 }
