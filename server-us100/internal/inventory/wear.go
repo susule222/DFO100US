@@ -37,11 +37,12 @@ func LoadWearRules(path, source string) (WearRules, error) {
 }
 
 type WearService struct {
-	Store       *storage.Store
-	Catalog     *EquipmentCatalog
-	Professions catalog.Characters
-	BagRules    BagRules
-	Rules       WearRules
+	Store        *storage.Store
+	Catalog      *EquipmentCatalog
+	Professions  catalog.Characters
+	BagRules     BagRules
+	Rules        WearRules
+	DisjointMeta DisjointMetaLookup
 }
 
 func (s *WearService) conquerorBonus(accountID int64) byte {

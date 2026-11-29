@@ -269,7 +269,7 @@ func deleteInventoryItems(
 	var invRestore []byte
 	switch req.Space {
 	case 0:
-		invRestore, err = protocol.US224InventoryRestoreWithExpansion(bag.ExpandedSlots, bag.Rows())
+		invRestore, err = space0RestorePayload(store, account, bag)
 	case 1:
 		invRestore, err = protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows())
 	case protocol.CreatureSpace:

@@ -1039,7 +1039,7 @@ func finalizeBoosterPackets(
 	if err != nil {
 		return saved, nil, box, 0, 0, applied, err
 	}
-	inv, err := protocol.US224InventoryRestoreWithExpansion(bag.ExpandedSlots, bag.Rows())
+	inv, err := space0RestorePayload(store, account, bag)
 	if err != nil {
 		return saved, nil, box, 0, 0, applied, err
 	}

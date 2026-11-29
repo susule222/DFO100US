@@ -4,14 +4,16 @@ import (
 	"context"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/storage"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"sort"
 )
 
-// Verified US100 PVF cube fragment template IDs (etc/disjoint.etc and
-// stackable/material/cubepiece_*.stk). In US v2.24, the client tracks these
-// in the Account Material / Cube Warehouse (singleton 0x1428b0b80, NOTI 1140)
-// rather than ordinary Material bag slots.
+// Verified US100 PVF cube fragment & soul template IDs (etc/disjoint.etc,
+// stackable/material/cubepiece_*.stk, DFO_unpacked.exe 0x143b13790 & 0x143b1d010).
+// In US v2.24, the client tracks all 12 items inside Space 0 (aliased Space 0x23)
+// at fixed slots 363..374 (0x16b..0x176).
 const (
 	BlackCubeFragmentID uint32 = 3033
 	WhiteCubeFragmentID uint32 = 3034
@@ -19,15 +21,40 @@ const (
 	BlueCubeFragmentID  uint32 = 3036
 	ClearCubeFragmentID uint32 = 3037
 	GoldCubeFragmentID  uint32 = 3262
+
+	CommonSoulID    uint32 = 10100115
+	UncommonSoulID  uint32 = 10100116
+	RareSoulID      uint32 = 10099773
+	UniqueSoulID    uint32 = 10099774
+	LegendarySoulID uint32 = 10099775
+	EpicSoulID      uint32 = 10158124
+
+	AccountCubeSlotStart uint16 = 363 // 0x16b (3033..3037, 3262)
+	AccountSoulSlotStart uint16 = 369 // 0x171 (10100115..10158124)
 )
 
-var disjointCubeOrder = [...]uint32{
+type DisjointEquipmentMeta struct {
+	Level       uint32
+	Rarity      int32
+	ExcludeSoul bool
+	Impossible  bool
+}
+
+type DisjointMetaLookup func(template uint32) (DisjointEquipmentMeta, bool)
+
+var disjointRewardOrder = [...]uint32{
 	ClearCubeFragmentID,
 	BlackCubeFragmentID,
 	WhiteCubeFragmentID,
 	RedCubeFragmentID,
 	BlueCubeFragmentID,
 	GoldCubeFragmentID,
+	CommonSoulID,
+	UncommonSoulID,
+	RareSoulID,
+	UniqueSoulID,
+	LegendarySoulID,
+	EpicSoulID,
 }
 
 var coloredCubeIDs = [...]uint32{
@@ -37,8 +64,29 @@ var coloredCubeIDs = [...]uint32{
 	BlueCubeFragmentID,
 }
 
-// IsCubeFragment reports whether template is a Cube Fragment stored in the
-// US v2.24 Account Cube Warehouse (NOTI 1140) rather than ordinary bag slots.
+var accountCubeSoulSlots = map[uint32]uint16{
+	BlackCubeFragmentID: AccountCubeSlotStart + 0, // 363
+	WhiteCubeFragmentID: AccountCubeSlotStart + 1, // 364
+	RedCubeFragmentID:   AccountCubeSlotStart + 2, // 365
+	BlueCubeFragmentID:  AccountCubeSlotStart + 3, // 366
+	ClearCubeFragmentID: AccountCubeSlotStart + 4, // 367
+	GoldCubeFragmentID:  AccountCubeSlotStart + 5, // 368
+	CommonSoulID:        AccountSoulSlotStart + 0, // 369
+	UncommonSoulID:      AccountSoulSlotStart + 1, // 370
+	RareSoulID:          AccountSoulSlotStart + 2, // 371
+	UniqueSoulID:        AccountSoulSlotStart + 3, // 372
+	LegendarySoulID:     AccountSoulSlotStart + 4, // 373
+	EpicSoulID:          AccountSoulSlotStart + 5, // 374
+}
+
+// AccountCubeSoulSlot returns the fixed Space 0 (0x23) slot (363..374) for any
+// Cube Fragment or Soul template tracked by the Account Cube/Soul Warehouse.
+func AccountCubeSoulSlot(template uint32) (uint16, bool) {
+	slot, ok := accountCubeSoulSlots[template]
+	return slot, ok
+}
+
+// IsCubeFragment reports whether template is one of the 6 Cube Fragments.
 func IsCubeFragment(template uint32) bool {
 	switch template {
 	case BlackCubeFragmentID, WhiteCubeFragmentID, RedCubeFragmentID,
@@ -48,66 +96,181 @@ func IsCubeFragment(template uint32) bool {
 	return false
 }
 
-func equipmentDisjointStats(c *EquipmentCatalog, template uint32) (level uint32, rarity int32) {
-	level = 1
+// IsAccountCubeOrSoul reports whether template belongs to the fixed Cube & Soul
+// slots (363..374) in Space 0 (0x23).
+func IsAccountCubeOrSoul(template uint32) bool {
+	_, ok := accountCubeSoulSlots[template]
+	return ok
+}
+
+// AccountCubeSoulRows builds sorted Space 0 (0x23) item rows for non-zero
+// account-shared Cube Fragment and Soul balances.
+func AccountCubeSoulRows(totals map[uint32]uint32) [][protocol.CurrentItemRecordSize]byte {
+	if len(totals) == 0 {
+		return nil
+	}
+	var rows [][protocol.CurrentItemRecordSize]byte
+	for tpl, amt := range totals {
+		if amt == 0 {
+			continue
+		}
+		if slot, ok := AccountCubeSoulSlot(tpl); ok {
+			rows = append(rows, protocol.OrdinaryItem(slot, tpl, amt))
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		return binary.LittleEndian.Uint16(rows[i][:2]) < binary.LittleEndian.Uint16(rows[j][:2])
+	})
+	return rows
+}
+
+// MergeAccountCubeSoulRows appends non-zero Cube/Soul rows at slots 363..374 to
+// base Space 0 rows while avoiding duplicate slot collisions.
+func MergeAccountCubeSoulRows(base [][protocol.CurrentItemRecordSize]byte, totals map[uint32]uint32) [][protocol.CurrentItemRecordSize]byte {
+	extra := AccountCubeSoulRows(totals)
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[uint16]bool, len(base))
+	for _, r := range base {
+		seen[binary.LittleEndian.Uint16(r[:2])] = true
+	}
+	out := append([][protocol.CurrentItemRecordSize]byte(nil), base...)
+	for _, r := range extra {
+		slot := binary.LittleEndian.Uint16(r[:2])
+		if !seen[slot] {
+			seen[slot] = true
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return binary.LittleEndian.Uint16(out[i][:2]) < binary.LittleEndian.Uint16(out[j][:2])
+	})
+	return out
+}
+
+func resolveDisjointMeta(c *EquipmentCatalog, lookup DisjointMetaLookup, template uint32) DisjointEquipmentMeta {
+	if lookup != nil {
+		if m, ok := lookup(template); ok {
+			if m.Level == 0 {
+				m.Level = 1
+			}
+			return m
+		}
+	}
+	meta := DisjointEquipmentMeta{Level: 1}
 	if c == nil {
-		return level, 0
+		return meta
 	}
 	def, ok := c.index[template]
 	if !ok {
-		return level, 0
+		return meta
 	}
 	if m := def.Fields["[minimum level]"]; len(m) == 1 && m[0].Type == 0 && m[0].Value > 0 {
-		level = uint32(m[0].Value)
+		meta.Level = uint32(m[0].Value)
 	} else if g := def.Fields["[grade]"]; len(g) == 1 && g[0].Type == 0 && g[0].Value > 0 {
-		level = uint32(g[0].Value)
+		meta.Level = uint32(g[0].Value)
 	}
 	if r := def.Fields["[rarity]"]; len(r) == 1 && r[0].Type == 0 && r[0].Value >= 0 {
-		rarity = r[0].Value
+		meta.Rarity = r[0].Value
 	}
-	return level, rarity
+	if d := def.Fields["[impossible disjoint]"]; len(d) == 1 && d[0].Type == 0 && d[0].Value == 1 {
+		meta.Impossible = true
+	}
+	return meta
 }
 
-func addDisjointYield(yields map[uint32]uint32, c *EquipmentCatalog, space byte, item protocol.DisjointItem) {
+func addDisjointYield(yields map[uint32]uint32, c *EquipmentCatalog, lookup DisjointMetaLookup, space byte, item protocol.DisjointItem) {
 	if space == 1 {
 		yields[ClearCubeFragmentID] += 50
 		yields[GoldCubeFragmentID] += 5
 		return
 	}
-	lv, rar := equipmentDisjointStats(c, item.Template)
+	meta := resolveDisjointMeta(c, lookup, item.Template)
+	lv, rar := meta.Level, meta.Rarity
+	if lv == 0 {
+		lv = 1
+	}
 	if rar < 0 {
 		rar = 0
 	}
-	clearAmt := lv/2 + 3 + uint32(rar)*3
-	yields[ClearCubeFragmentID] += clearAmt
 
-	if rar >= 1 {
-		colorID := coloredCubeIDs[(item.Template+uint32(item.Slot))%uint32(len(coloredCubeIDs))]
-		var colorAmt uint32
-		switch {
-		case rar == 1:
-			colorAmt = 2 + lv/20
-		case rar == 2:
-			colorAmt = 5 + lv/15
-		default:
-			colorAmt = 10 + lv/10
+	switch rar {
+	case 0: // Common
+		clearAmt := lv/3 + 2
+		if clearAmt < 2 {
+			clearAmt = 2
 		}
-		yields[colorID] += colorAmt
-	}
-	if rar == 2 {
-		yields[GoldCubeFragmentID] += 1
-	} else if rar == 3 {
-		yields[GoldCubeFragmentID] += 3
-	} else if rar >= 4 {
-		yields[GoldCubeFragmentID] += 5 + uint32(rar-4)*2
+		yields[ClearCubeFragmentID] += clearAmt
+		if !meta.ExcludeSoul {
+			yields[CommonSoulID] += 1 + lv/35
+		}
+	case 1: // Uncommon
+		clearAmt := lv/2 + 4
+		if clearAmt < 3 {
+			clearAmt = 3
+		}
+		yields[ClearCubeFragmentID] += clearAmt
+		colorID := coloredCubeIDs[(item.Template+uint32(item.Slot))%uint32(len(coloredCubeIDs))]
+		yields[colorID] += 1 + lv/25
+		if !meta.ExcludeSoul {
+			yields[UncommonSoulID] += 1 + lv/40
+		}
+	case 2: // Rare
+		clearAmt := (lv*3)/4 + 6
+		if clearAmt < 5 {
+			clearAmt = 5
+		}
+		yields[ClearCubeFragmentID] += clearAmt
+		colorID := coloredCubeIDs[(item.Template+uint32(item.Slot))%uint32(len(coloredCubeIDs))]
+		yields[colorID] += 2 + lv/20
+		if !meta.ExcludeSoul {
+			soulAmt := 1 + lv/50
+			if soulAmt > 2 {
+				soulAmt = 2
+			}
+			yields[RareSoulID] += soulAmt
+		}
+	case 3: // Unique
+		yields[ClearCubeFragmentID] += lv + 10
+		yields[GoldCubeFragmentID] += 1 + lv/35
+		if !meta.ExcludeSoul {
+			yields[UniqueSoulID] += 1
+		}
+	case 4: // Epic
+		yields[ClearCubeFragmentID] += lv + 20
+		yields[GoldCubeFragmentID] += 2 + lv/25
+		if !meta.ExcludeSoul {
+			yields[EpicSoulID] += 1
+		}
+	case 5: // Chronicle (etc/disjoint.etc yields no soul)
+		yields[ClearCubeFragmentID] += lv + 10
+		yields[GoldCubeFragmentID] += 1 + lv/40
+	case 6: // Legendary
+		yields[ClearCubeFragmentID] += lv + 15
+		yields[GoldCubeFragmentID] += 2 + lv/30
+		if !meta.ExcludeSoul {
+			yields[LegendarySoulID] += 1
+		}
+	default: // Mythic (7+)
+		yields[ClearCubeFragmentID] += lv + 30
+		yields[GoldCubeFragmentID] += 10
+		if !meta.ExcludeSoul {
+			yields[EpicSoulID] += 1
+		}
 	}
 }
 
 // DisjointBag removes all requested equipment or avatar slots atomically and
-// calculates the Cube Fragment yields destined for the Account Cube Warehouse.
-// Cube fragments are NOT placed into ordinary Material bag slots because US
-// v2.24 stores them in the Account Material Warehouse (0x1428b0b80 / NOTI 1140).
+// calculates the Cube Fragment / Soul yields destined for fixed slots 363..374.
 func DisjointBag(b Bag, c *EquipmentCatalog, req protocol.DisjointRequest) (Bag, []protocol.DisjointReward, map[uint32]uint32, error) {
+	return DisjointBagWithMeta(b, c, nil, req)
+}
+
+// DisjointBagWithMeta removes all requested equipment or avatar slots atomically
+// and calculates authentic US100 Cube Fragment & Soul yields using lookup when
+// available (falling back to c).
+func DisjointBagWithMeta(b Bag, c *EquipmentCatalog, lookup DisjointMetaLookup, req protocol.DisjointRequest) (Bag, []protocol.DisjointReward, map[uint32]uint32, error) {
 	if (req.Space != 0 && req.Space != 1) || len(req.Items) == 0 {
 		return b, nil, nil, fmt.Errorf("invalid disjoint request")
 	}
@@ -135,6 +298,12 @@ func DisjointBag(b Bag, c *EquipmentCatalog, req protocol.DisjointRequest) (Bag,
 			if eq.RentalUntil > 0 {
 				return b, nil, nil, fmt.Errorf("rental equipment at slot %d cannot be disassembled", eq.Slot)
 			}
+			if eq.ItemLock == 1 || eq.ItemLock == 2 {
+				return b, nil, nil, fmt.Errorf("safety-locked equipment at slot %d cannot be disassembled", eq.Slot)
+			}
+			if meta := resolveDisjointMeta(c, lookup, eq.Template); meta.Impossible {
+				return b, nil, nil, fmt.Errorf("equipment at slot %d cannot be disassembled", eq.Slot)
+			}
 			matched++
 		}
 		if matched != len(req.Items) {
@@ -153,6 +322,9 @@ func DisjointBag(b Bag, c *EquipmentCatalog, req protocol.DisjointRequest) (Bag,
 			if av.Template != wantTpl {
 				return b, nil, nil, fmt.Errorf("stale avatar identity at slot %d", av.Slot)
 			}
+			if av.ItemLock == 1 || av.ItemLock == 2 {
+				return b, nil, nil, fmt.Errorf("safety-locked avatar at slot %d cannot be disassembled", av.Slot)
+			}
 			matched++
 		}
 		if matched != len(req.Items) {
@@ -164,17 +336,19 @@ func DisjointBag(b Bag, c *EquipmentCatalog, req protocol.DisjointRequest) (Bag,
 
 	yields := map[uint32]uint32{}
 	for _, it := range req.Items {
-		addDisjointYield(yields, c, req.Space, it)
+		addDisjointYield(yields, c, lookup, req.Space, it)
 	}
 
 	rewards := make([]protocol.DisjointReward, 0, len(yields))
-	for _, cubeID := range disjointCubeOrder {
-		if delta := yields[cubeID]; delta > 0 {
-			// Slot is ignored by ACK 26 (0x1434a59bd) when 0x1428b1ed0 returns
-			// true for account-warehouse cube fragments; Count drives the popup.
+	for _, matID := range disjointRewardOrder {
+		if delta := yields[matID]; delta > 0 {
+			fixedSlot, ok := AccountCubeSoulSlot(matID)
+			if !ok {
+				continue
+			}
 			rewards = append(rewards, protocol.DisjointReward{
-				Slot:     0,
-				Template: cubeID,
+				Slot:     fixedSlot,
+				Template: matID,
 				Count:    delta,
 			})
 		}
@@ -183,7 +357,7 @@ func DisjointBag(b Bag, c *EquipmentCatalog, req protocol.DisjointRequest) (Bag,
 }
 
 // Disjoint persists an equipment/avatar disassembly transaction and credits the
-// resulting cube fragments into the Account Cube Warehouse atomically.
+// resulting cube fragments and souls into account materials atomically.
 func (s *WearService) Disjoint(ctx context.Context, role storage.Character, key string, req protocol.DisjointRequest) (storage.Character, []protocol.DisjointReward, map[uint32]uint32, bool, error) {
 	if s == nil || s.Store == nil {
 		return role, nil, nil, false, fmt.Errorf("disjoint storage unavailable")
@@ -197,7 +371,7 @@ func (s *WearService) Disjoint(ctx context.Context, role storage.Character, key 
 		if e != nil {
 			return nil, nil, nil, e
 		}
-		updated, got, deltas, e := DisjointBag(b, s.Catalog, req)
+		updated, got, deltas, e := DisjointBagWithMeta(b, s.Catalog, s.DisjointMeta, req)
 		if e != nil {
 			return nil, nil, nil, e
 		}
@@ -218,9 +392,8 @@ func (s *WearService) Disjoint(ctx context.Context, role storage.Character, key 
 	return saved, rewards, totals, applied, err
 }
 
-// MigrateBagCubes atomically moves any Cube Fragments left in a character's
-// ordinary Material bag into the Account Cube Warehouse, and returns the
-// updated character plus full account material totals for NOTI 1140.
+// MigrateBagCubes atomically moves any Cube Fragments or Souls left in a
+// character's ordinary Material bag into account-shared storage (slots 363..374).
 func MigrateBagCubes(ctx context.Context, store *storage.Store, role storage.Character) (storage.Character, map[uint32]uint32, error) {
 	if store == nil {
 		return role, nil, fmt.Errorf("storage unavailable")
@@ -233,7 +406,7 @@ func MigrateBagCubes(ctx context.Context, store *storage.Store, role storage.Cha
 		deltas := map[uint32]uint32{}
 		kept := make([]BagItem, 0, len(b.Items))
 		for _, it := range b.Items {
-			if IsCubeFragment(it.Template) {
+			if IsAccountCubeOrSoul(it.Template) {
 				deltas[it.Template] += it.Amount
 				continue
 			}

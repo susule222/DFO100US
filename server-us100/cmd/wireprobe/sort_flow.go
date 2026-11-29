@@ -218,7 +218,7 @@ func sortInventoryWithVaults(
 	// system chat notices for every item that lands in a new slot.
 	var invRestore []byte
 	if req.Space == 0 {
-		invRestore, err = protocol.US224InventoryRestoreWithExpansion(bag.ExpandedSlots, bag.Rows())
+		invRestore, err = space0RestorePayload(store, account, bag)
 	} else if req.Space == 1 {
 		invRestore, err = protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows())
 	} else if req.Space == protocol.CreatureSpace {

@@ -800,7 +800,7 @@ func main() {
 				if err != nil {
 					log.Fatal(err)
 				}
-				wearService = &inventory.WearService{Store: characters.Store, Catalog: equipment, Professions: characters.Catalog, BagRules: lootService.BagRules, Rules: rules}
+				wearService = &inventory.WearService{Store: characters.Store, Catalog: equipment, Professions: characters.Catalog, BagRules: lootService.BagRules, Rules: rules, DisjointMeta: lookupDisjointMeta}
 			}
 			// The same source equipment catalog backs quest rewards,
 			// monster gear drops, and Adventurer Fame calculations.
@@ -1882,7 +1882,7 @@ func main() {
 					if e != nil {
 						return
 					}
-					body, e := protocol.US224InventoryRestoreWithExpansion(b.ExpandedSlots, b.Rows())
+					body, e := space0RestorePayload(characters.Store, developmentAccount, b)
 					if e != nil {
 						return
 					}
@@ -3093,6 +3093,7 @@ func main() {
 						}
 					}
 					plan := entryPayloads{Select: payload, Basic: basic, Addition: addition, Stat: statProbe, StatResend: statResend, Vault: vaultPayload, Vault2: vault2Payload, AccountVault: accountVaultPayload, UserArea: userArea, Area: areaPayload, Fatigue: fatiguePayload, FatigueExpress: fatigueExpressPayload, AccountOptions: accountOptionsPayload}
+					var entryAccountMats map[uint32]uint32
 					if characters != nil {
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 						migratedRole, accountMats, matErr := inventory.MigrateBagCubes(ctx, characters.Store, role)
@@ -3104,10 +3105,13 @@ func main() {
 							if worldState != nil {
 								worldState.role = role
 							}
-							if matPayload, encErr := protocol.US224AccountMaterialsFromMap(true, accountMats); encErr != nil {
-								event(map[string]any{"kind": "entry_account_materials_error", "error": encErr.Error(), "character_id": role.ID})
-							} else {
-								plan.AccountMaterials = matPayload
+							entryAccountMats = accountMats
+							if epicPieces := filterEpicPieceMaterials(accountMats); len(epicPieces) > 0 {
+								if matPayload, encErr := protocol.US224AccountMaterialsFromMap(true, epicPieces); encErr != nil {
+									event(map[string]any{"kind": "entry_account_materials_error", "error": encErr.Error(), "character_id": role.ID})
+								} else {
+									plan.AccountMaterials = matPayload
+								}
 							}
 						}
 					}
@@ -3137,7 +3141,7 @@ func main() {
 						}
 					}
 					if lootService != nil {
-						plan.Inventory, e = lootService.Bootstrap(role)
+						plan.Inventory, e = lootService.BootstrapWithAccountMaterials(role, entryAccountMats)
 						if e != nil {
 							// Same policy as quest/world migration gaps: a bag saved
 							// under an older archive is not reinterpreted, the

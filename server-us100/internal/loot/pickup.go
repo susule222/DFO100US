@@ -33,6 +33,10 @@ type PickupReceipt struct {
 }
 
 func (s *Service) Bootstrap(role storage.Character) ([]byte, error) {
+	return s.BootstrapWithAccountMaterials(role, nil)
+}
+
+func (s *Service) BootstrapWithAccountMaterials(role storage.Character, accountMaterials map[uint32]uint32) ([]byte, error) {
 	if role.ConfigVersion != s.Catalog.Source.Checksum {
 		// Characters persisted against an older archive carry a bag saved under
 		// that archive's stackable dictionary. Its rows are not reinterpreted
@@ -44,7 +48,8 @@ func (s *Service) Bootstrap(role storage.Character) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
-	return protocol.US224InventoryRestoreWithExpansion(b.ExpandedSlots, b.Rows())
+	rows := inventory.MergeAccountCubeSoulRows(b.Rows(), accountMaterials)
+	return protocol.US224InventoryRestoreWithExpansion(b.ExpandedSlots, rows)
 }
 func (s *Service) Pickup(ctx context.Context, role storage.Character, session *Session, d *dungeon.Session, r protocol.PickupRequest) (storage.Character, PickupReceipt, bool, error) {
 	var result PickupReceipt

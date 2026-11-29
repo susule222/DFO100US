@@ -5,6 +5,7 @@ import (
 	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
+	"dfolan/internal/storage"
 	"encoding/binary"
 	"fmt"
 	"time"
@@ -69,7 +70,13 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 		if e != nil {
 			return nil, e
 		}
-		body, e := protocol.US224InventoryRestoreWithExpansion(bag.ExpandedSlots, bag.Rows())
+		var store *storage.Store
+		if w.characters != nil {
+			store = w.characters.Store
+		} else if w.quests != nil {
+			store = w.quests.Store
+		}
+		body, e := space0RestorePayload(store, result.Role.AccountID, bag)
 		if e != nil {
 			return nil, e
 		}
