@@ -1134,6 +1134,7 @@ func main() {
 		var skillState skillSession
 		var equipmentState equipmentSession
 		var disjointState disjointSession
+		var extractionState soulExtractionSession
 		if worldService != nil {
 			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath}
 		}
@@ -1779,6 +1780,33 @@ func main() {
 						event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID, "plain_hex": hex.EncodeToString(p.Payload)})
 					}); e != nil {
 						event(map[string]any{"kind": "disjoint_write_error", "error": e.Error()})
+						return
+					}
+					continue
+				}
+				if frame.Type == 1 && frame.ID == protocol.CmdExpertExtraction && bootstrapped && verified && worldState != nil && worldState.role.ID == selectedCharacterID {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					plan, e := extractionState.handle(ctx, wearService, lootService, worldState, plaintext, frame.Raw)
+					cancel()
+					if e != nil {
+						event(map[string]any{"kind": "soul_extraction_refused", "character_id": selectedCharacterID, "reason": e.Error()})
+						if sendPayload(1, protocol.CmdExpertExtraction, soulExtractionRefusal(e)) != nil {
+							return
+						}
+						continue
+					}
+					if len(plan) == 0 {
+						continue
+					}
+					prepared, e := preparePackets(keys, plan)
+					if e != nil {
+						event(map[string]any{"kind": "soul_extraction_encode_error", "error": e.Error()})
+						return
+					}
+					if e = writeBatchLocked(prepared, func(p preparedPacket) {
+						event(map[string]any{"kind": p.Name, "character_id": selectedCharacterID, "id": p.ID})
+					}); e != nil {
+						event(map[string]any{"kind": "soul_extraction_write_error", "error": e.Error()})
 						return
 					}
 					continue

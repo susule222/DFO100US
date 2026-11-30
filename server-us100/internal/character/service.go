@@ -268,7 +268,7 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 			}
 			partyFrame, partyReqFrame, weaponSkin = s.equippedTownSkins(role.AccountID, role.ID)
 			if expertJob == 0 && role.ID > 0 {
-				expertJob = s.completedExpertJob(role.AccountID, role.ID)
+				expertJob = s.CompletedExpertJob(role.AccountID, role.ID)
 			}
 		}
 	} else {
@@ -298,10 +298,10 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 	})
 }
 
-// completedExpertJob derives the active Expert Job (1=Enchanter, 2=Alchemist,
+// CompletedExpertJob derives the active Expert Job (1=Enchanter, 2=Alchemist,
 // 3=Disassembler, 4=Animator) from completed promotion quests for legacy saves
 // written before State.ExpertJob was persisted on quest finish.
-func (s *Service) completedExpertJob(accountID, charID int64) byte {
+func (s *Service) CompletedExpertJob(accountID, charID int64) byte {
 	if s == nil || s.Store == nil || charID <= 0 {
 		return 0
 	}
