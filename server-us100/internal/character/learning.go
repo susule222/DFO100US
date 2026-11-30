@@ -27,6 +27,18 @@ func knownSkills(s State, tree int) (map[uint16]byte, error) {
 	}
 	return out, nil
 }
+
+func (s *Service) effectiveSkillRanks(role storage.Character, state State, tree int) (map[uint16]byte, error) {
+	out, err := knownSkills(state, tree)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range s.advancementSkillGrants(role, state) {
+		out[v.ID] = max(out[v.ID], v.Level)
+	}
+	return out, nil
+}
+
 func skillOrder(state State, known map[uint16]byte) []int {
 	ids := make([]int, 0, len(known))
 	seen := map[uint16]bool{}
@@ -45,7 +57,7 @@ func skillOrder(state State, known map[uint16]byte) []int {
 	return append(ids, added...)
 }
 func (s *Service) skillRows(role storage.Character, state State, tree int) ([]protocol.LearnedSkill, error) {
-	known, e := knownSkills(state, tree)
+	known, e := s.effectiveSkillRanks(role, state, tree)
 	if e != nil {
 		return nil, e
 	}
@@ -138,7 +150,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 		if e := json.Unmarshal(current.State, &state); e != nil {
 			return nil, nil, e
 		}
-		known, e := knownSkills(state, int(req.Tree))
+		known, e := s.effectiveSkillRanks(current, state, int(req.Tree))
 		if e != nil {
 			return nil, nil, e
 		}
@@ -148,7 +160,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 			return nil, nil, e
 		}
 		floor := map[uint16]byte{}
-		for _, v := range base {
+		for _, v := range append(base, s.advancementSkillGrants(current, state)...) {
 			floor[v.ID] = v.Level
 		}
 		level := int(state.Level)

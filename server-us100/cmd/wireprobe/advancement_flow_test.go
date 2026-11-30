@@ -78,7 +78,9 @@ func TestUS100ClassAdvancementAndResetWireFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireAdvancementSkillPreview(t, before, chargeCrash, false)
+	requireAdvancementSkillRank(t, before, chargeCrash, -1)
+	requireAdvancementSkillRank(t, before, 281, -1)
+	requireAdvancementSkillRank(t, before, 305, -1)
 	// Prefix is opaque to the decoder; don't publish native stack contents.
 	req1880, err := hex.DecodeString("0102030405060708090a0b0c0d010000")
 	if err != nil {
@@ -108,7 +110,7 @@ func TestUS100ClassAdvancementAndResetWireFlow(t *testing.T) {
 	if plan[0].Kind != 0 || plan[0].ID != 2 || plan[1].Kind != 0 || plan[1].ID != 19 || plan[2].Kind != 1 || plan[2].ID != 1880 || !bytes.Equal(plan[2].Payload, []byte{1}) {
 		t.Fatalf("unexpected CMD 1880 sequence: (%d,%d) -> (%d,%d) -> (%d,%d, %x)", plan[0].Kind, plan[0].ID, plan[1].Kind, plan[1].ID, plan[2].Kind, plan[2].ID, plan[2].Payload)
 	}
-	requireAdvancementSkillPreview(t, plan[1].Payload, chargeCrash, true)
+	requireAdvancementSkillRank(t, plan[1].Payload, chargeCrash, 0)
 	var st character.State
 	if err := json.Unmarshal(w.role.State, &st); err != nil {
 		t.Fatal(err)
@@ -138,6 +140,32 @@ func TestUS100ClassAdvancementAndResetWireFlow(t *testing.T) {
 	if plan[2].ID != 777 || len(plan[2].Payload) != 5 || plan[2].Payload[4] != 5 {
 		t.Fatalf("unexpected ACK 777: id=%d payload=%x", plan[2].ID, plan[2].Payload)
 	}
+	requireAdvancementSkillRank(t, plan[1].Payload, 281, 1)
+	requireAdvancementSkillRank(t, plan[1].Payload, 305, 1)
+	requireAdvancementSkillRank(t, plan[1].Payload, 283, 0) // Manual SP purchase, not a free passive.
+	requireAdvancementSkillRank(t, plan[1].Payload, 295, 0) // Above this character's level.
+	if err := json.Unmarshal(w.role.State, &st); err != nil || st.SkillPoints != [2]uint16{fullSP, fullSP} ||
+		len(st.LearnedSkills[0]) != 0 || len(st.LearnedSkills[1]) != 0 {
+		t.Fatalf("free ranks wrote learned skills or spent SP: %+v, %v", st, err)
+	}
+	for _, id := range []uint16{281, 305} {
+		for tree := byte(0); tree < 2; tree++ {
+			for refund := byte(0); refund < 2; refund++ {
+				if _, _, err := cs.Learn(context.Background(), w.role, "cannot-purchase-or-refund-free-rank", protocol.SkillPurchase{
+					Tree: tree, Entries: []protocol.SkillPurchaseEntry{{ID: id, Delta: 1, Refund: refund}},
+				}); err == nil {
+					t.Fatalf("free rank accepted manual transaction: ID=%d style=%d refund=%d", id, tree, refund)
+				}
+			}
+		}
+	}
+	req483 := []byte{0x00, 0x01}
+	reset, err := sess.handle(cs, w, protocol.CmdSkillInit, req483, req483)
+	if err != nil || len(reset) < 2 || reset[1].ID != 19 {
+		t.Fatalf("missing NOTI 19 on Ghostblade reset: %v", err)
+	}
+	requireAdvancementSkillRank(t, reset[1].Payload, 281, 1)
+	requireAdvancementSkillRank(t, reset[1].Payload, 305, 1)
 
 	// 3. CMD 494 (class change ticket 5 -> 1 Weapon Master) with 4-byte payload.
 	req494 := []byte{0x0c, 0x00, 0x01, 0x00}
@@ -149,9 +177,11 @@ func TestUS100ClassAdvancementAndResetWireFlow(t *testing.T) {
 		t.Fatalf("unexpected CMD 494 response: %d -> %d -> %d", plan[0].ID, plan[1].ID, plan[2].ID)
 	}
 
+	requireAdvancementSkillRank(t, plan[1].Payload, 281, -1)
+	requireAdvancementSkillRank(t, plan[1].Payload, 305, -1)
+
 	// 4. CMD 483 (Skill Reset) with 2-byte payload (tree=0, mode=1).
-	req483 := []byte{0x00, 0x01}
-	plan, err = sess.handle(cs, w, protocol.CmdSkillInit, req483, req483)
+	plan, err = sess.handle(cs, w, protocol.CmdSkillInit, req483, []byte("second reset frame"))
 	if err != nil {
 		t.Fatalf("CMD 483 failed: %v", err)
 	}
@@ -160,7 +190,8 @@ func TestUS100ClassAdvancementAndResetWireFlow(t *testing.T) {
 	}
 }
 
-func requireAdvancementSkillPreview(t *testing.T, payload []byte, id uint64, want bool) {
+// rank < 0 means this class must not receive the row at all.
+func requireAdvancementSkillRank(t *testing.T, payload []byte, id uint64, rank int) {
 	t.Helper()
 	msg, err := dnfpb.UnwrapLengthPrefixed(payload, 1)
 	if err != nil {
@@ -188,14 +219,14 @@ func requireAdvancementSkillPreview(t *testing.T, payload []byte, id uint64, wan
 			}
 			if cell[2] == id {
 				found = true
-				if cell[1] < 14 || cell[3] != 0 {
-					t.Fatalf("style %d gave skill %d a shortcut/rank: %v", styles, id, cell)
+				if cell[1] < 14 || rank >= 0 && cell[3] != uint64(rank) {
+					t.Errorf("style %d skill %d slot/rank = %d/%d, want book rank %d", styles, id, cell[1], cell[3], rank)
 				}
 			}
 			return nil
 		})
-		if found != want {
-			t.Errorf("style %d: skill %d present=%t, want %t", styles, id, found, want)
+		if found != (rank >= 0) {
+			t.Errorf("style %d: skill %d present=%t, want %t", styles, id, found, rank >= 0)
 		}
 		return err
 	})

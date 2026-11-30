@@ -83,7 +83,7 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 		JumpPower:      attributeWireU16(v, "[jump power]"),
 		BasePercent:    100,
 	}
-	trees, err := entrySkillTrees(state)
+	trees, err := s.entrySkillTrees(role, state)
 	if err != nil {
 		return nil, err
 	}
@@ -358,17 +358,17 @@ func (s *Service) EntryAddition(role storage.Character) ([]byte, error) {
 	if failure != nil {
 		return nil, failure
 	}
-	trees, err := entrySkillTrees(state)
+	trees, err := s.entrySkillTrees(role, state)
 	if err != nil {
 		return nil, err
 	}
 	return protocol.UserInfoAdditionProbe(protocol.EntryAdditionProbe{ActorServerID: role.WireID, Experience: state.Experience, Stats: stats, SkillTrees: trees})
 }
 
-func entrySkillTrees(state State) ([2][]protocol.EntrySkill, error) {
+func (s *Service) entrySkillTrees(role storage.Character, state State) ([2][]protocol.EntrySkill, error) {
 	var trees [2][]protocol.EntrySkill
 	for i := range trees {
-		known, e := knownSkills(state, i)
+		known, e := s.effectiveSkillRanks(role, state, i)
 		if e != nil {
 			return trees, e
 		}

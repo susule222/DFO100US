@@ -19,7 +19,7 @@ func (s *Service) SaveSkillCommands(ctx context.Context, role storage.Character,
 		if e := json.Unmarshal(cur.State, &state); e != nil {
 			return nil, nil, e
 		}
-		known, e := knownSkills(state, 0)
+		known, e := s.effectiveSkillRanks(cur, state, 0)
 		if e != nil {
 			return nil, nil, e
 		}
