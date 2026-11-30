@@ -176,44 +176,45 @@ type AdventureDetailEntry struct {
 	Data [AdventureDetailBlobSize]byte
 }
 
-// AdventureAchievementRecord represents one (id, progress, rewardState) triple
-// read by NOTI 2175 (0x140778580), ACK 1395 (0x141fa3c95), and ACK 1982 (0x140777b30).
+// AdventureAchievementRecord carries a PVF category/objective ID, the next
+// unclaimed tier (the terminal tier when complete), and cumulative progress.
 type AdventureAchievementRecord struct {
-	ID          uint32
-	Progress    uint32
-	RewardState uint32
+	ID    uint32
+	Tier  uint32
+	Value uint32
 }
 
-// AdventureAchievementSnapshot encodes the exact payload consumed by 0x140778580:
-//   u32 len(LevelAchievements) + N * (u32 id, u32 progress, u32 state)
-//   u32 len(Challenges)        + M * (u32 id, u32 progress, u32 state)
-//   u32 MainChallengeID        (stored at [achMgr + 0xb8])
-//   u16 MainChallengeExtra     (stored at [achMgr + 0xbc])
+// AdventureAchievementSnapshot is read by 0x140778580. Both arrays use
+// (id, tier, value) on this path, followed by the main challenge fields.
 type AdventureAchievementSnapshot struct {
-	LevelAchievements  []AdventureAchievementRecord
-	Challenges         []AdventureAchievementRecord
+	Categories         []AdventureAchievementRecord
+	Objectives         []AdventureAchievementRecord
 	MainChallengeID    uint32
 	MainChallengeExtra uint16
 }
 
-// EncodeAdventureAchievements encodes NOTI 2175 (0x87f), NOTI 2176 (0x880),
-// and the mandatory achievements trailer of ACK 1395 (0x141fa3c95 -> 0x140778580).
+// EncodeAdventureAchievements encodes NOTI 2175/2176 and the mandatory
+// achievements trailer of ACK 1395.
 func EncodeAdventureAchievements(s AdventureAchievementSnapshot) []byte {
-	p := make([]byte, 0, 4+len(s.LevelAchievements)*12+4+len(s.Challenges)*12+6)
-	p = add32(p, uint32(len(s.LevelAchievements)))
-	for _, r := range s.LevelAchievements {
-		p = add32(p, r.ID)
-		p = add32(p, r.Progress)
-		p = add32(p, r.RewardState)
-	}
-	p = add32(p, uint32(len(s.Challenges)))
-	for _, r := range s.Challenges {
-		p = add32(p, r.ID)
-		p = add32(p, r.Progress)
-		p = add32(p, r.RewardState)
-	}
+	p := make([]byte, 0, 14+12*(len(s.Categories)+len(s.Objectives)))
+	p = appendAdventureAchievementRecords(p, s.Categories, false)
+	p = appendAdventureAchievementRecords(p, s.Objectives, false)
 	p = add32(p, s.MainChallengeID)
-	p = add16(p, s.MainChallengeExtra)
+	return add16(p, s.MainChallengeExtra)
+}
+
+func appendAdventureAchievementRecords(p []byte, rows []AdventureAchievementRecord, valueBeforeTier bool) []byte {
+	p = add32(p, uint32(len(rows)))
+	for _, row := range rows {
+		p = add32(p, row.ID)
+		if valueBeforeTier {
+			p = add32(p, row.Value)
+			p = add32(p, row.Tier)
+		} else {
+			p = add32(p, row.Tier)
+			p = add32(p, row.Value)
+		}
+	}
 	return p
 }
 
@@ -610,34 +611,27 @@ func AdventureExpeditionSyncAck(state byte) []byte {
 	return []byte{1, state}
 }
 
-// DecodeAdventureAchievementClaim decodes CMD 1982 (0x7be, 0x140ade177/0x140ade2d4):
-// u32 mode (1=achievement level, 2=challenge), u32 targetID.
+// DecodeAdventureAchievementClaim decodes CMD 1982 (0x140ade177/0x140ade2d4):
+// u32 mode (1=category, 2=objective), u32 target ID, or the same with
+// eight zero bytes for the observed block padding convention.
 func DecodeAdventureAchievementClaim(p []byte) (mode, targetID uint32, err error) {
-	if len(p) < 8 {
-		return 0, 0, fmt.Errorf("short CMD 1982 payload: %d", len(p))
+	if len(p) != 8 && (len(p) != 16 || binary.LittleEndian.Uint64(p[8:16]) != 0) {
+		return 0, 0, fmt.Errorf("invalid CMD 1982 payload length or padding: %d", len(p))
 	}
-	return binary.LittleEndian.Uint32(p[0:4]), binary.LittleEndian.Uint32(p[4:8]), nil
+	mode, targetID = binary.LittleEndian.Uint32(p[:4]), binary.LittleEndian.Uint32(p[4:8])
+	if (mode != 1 && mode != 2) || targetID == 0 {
+		return 0, 0, fmt.Errorf("invalid CMD 1982 mode or target: %d/%d", mode, targetID)
+	}
+	return mode, targetID, nil
 }
 
-// AdventureAchievementClaimAck encodes ACK 1982 (0x7be, 0x140777b30):
-//   u8 1 + u32 len(levelAch) + N*(u32 id, u32 progress, u32 state)
-//        + u32 len(challenges) + M*(u32 id, u32 progress, u32 state).
-func AdventureAchievementClaimAck(levelAch, challenges []AdventureAchievementRecord) []byte {
-	p := make([]byte, 0, 1+4+len(levelAch)*12+4+len(challenges)*12)
-	p = append(p, 1)
-	p = add32(p, uint32(len(levelAch)))
-	for _, r := range levelAch {
-		p = add32(p, r.ID)
-		p = add32(p, r.Progress)
-		p = add32(p, r.RewardState)
-	}
-	p = add32(p, uint32(len(challenges)))
-	for _, r := range challenges {
-		p = add32(p, r.ID)
-		p = add32(p, r.Progress)
-		p = add32(p, r.RewardState)
-	}
-	return p
+// AdventureAchievementClaimAck encodes ACK 1982. The objective tuple reverses
+// tier/value relative to NOTI 2175 (0x140777e80..0x14077822c). No snapshot trailer.
+func AdventureAchievementClaimAck(categories, objectives []AdventureAchievementRecord) []byte {
+	p := make([]byte, 1, 9+12*(len(categories)+len(objectives)))
+	p[0] = 1
+	p = appendAdventureAchievementRecords(p, categories, false)
+	return appendAdventureAchievementRecords(p, objectives, true)
 }
 
 // DecodeAdventureMainChallengeSet decodes CMD 1983 (0x7bf, 0x140536b97): u32 challengeID.

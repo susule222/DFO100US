@@ -516,30 +516,17 @@ func TestAdventureAllEightModulesDeepFunctionality(t *testing.T) {
 		t.Fatalf("ACK 1983 mainChallengeID=%d want 8", got)
 	}
 
-	claimReq := make([]byte, 8)
-	binary.LittleEndian.PutUint32(claimReq[0:4], 2) // mode 2 = challenge
-	binary.LittleEndian.PutUint32(claimReq[4:8], 8) // challenge ID 8
-	prevCoins := st.AdventureCoins
-	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureAchievementClaim, claimReq, day2)
-	if err != nil {
-		t.Fatalf("CMD 1982 failed: %v", err)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureAchievementClaim, explorerClaimRequest(2, explorerJobLevelFirst), day2)
+	if err != nil || len(plan) == 0 || plan[0].ID != protocol.CmdAdventureAchievementClaim || plan[0].Payload[0] != 1 {
+		t.Fatalf("CMD 1982 did not claim Lv.100 Slayer achievement: err=%v plan=%+v", err, plan)
 	}
-	var sawClaimAck, sawStageNoti bool
-	for _, p := range plan {
-		if p.Kind == 1 && p.ID == protocol.CmdAdventureAchievementClaim && p.Payload[0] == 1 {
-			sawClaimAck = true
-		}
-		if p.Kind == 0 && p.ID == protocol.NotiAdventureAchievementStage && len(p.Payload) == 4 {
-			sawStageNoti = true
-		}
+	claims, err := store.ExplorerAchievementClaims(acctID)
+	if err != nil || claims.Objectives[explorerJobLevelFirst] != 9 || explorerPoints(claims) != 111 {
+		t.Fatalf("achievement tier/points not persisted: claims=%+v err=%v", claims, err)
 	}
-	if !sawClaimAck || !sawStageNoti {
-		t.Fatalf("CMD 1982 missing ack=%v or stageNoti=%v", sawClaimAck, sawStageNoti)
-	}
-	st, _, _ = loadAdventureClub(ctx, store, acctID, day2)
-	if st.AchievementStage != 2 || st.AchievementPoints != 10 || st.MainChallengeID != 8 || st.AdventureCoins != prevCoins+adventureChallengeCoinBonus {
-		t.Fatalf("unexpected achievement state after claim: stage=%d pts=%d main=%d coins=%d",
-			st.AchievementStage, st.AchievementPoints, st.MainChallengeID, st.AdventureCoins)
+	after, _, err := loadAdventureClub(ctx, store, acctID, day2)
+	if err != nil || after.MainChallengeID != 8 || after.AdventureCoins != st.AdventureCoins {
+		t.Fatalf("claim altered pinned challenge or adventure coins: %+v err=%v", after, err)
 	}
 
 	// --- Tab 5: Arad Adventure 2020 (CMD 1833 Dispatch -> Timer Complete -> CMD 1835 Claim + Battle + Legacy) ---

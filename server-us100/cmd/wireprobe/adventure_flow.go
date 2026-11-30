@@ -147,7 +147,6 @@ var defaultWeeklyDungeonCols = [5]byte{27, 26, 19, 22, 24}
 const (
 	adventureSpecialShopIdx     byte   = 2
 	adventureChallengeCoinBonus uint32 = 50
-	adventureStageCoinBonus     uint32 = 100
 	aradAdventureBattleCoins    uint32 = 40
 	aradAdventureSubjugCoins    uint32 = 60
 	aradAdventureExpedCoins     uint32 = 30
@@ -187,45 +186,6 @@ var adventureMasteryRules = [7][]masteryRule{
 	6: {{1, 24}, {20, 25}, {100, 26}, {300, 27}},
 }
 
-// PVF etc/adventurersystem/adventurechallenge.etc core tracked challenges.
-type adventureChallengeDef struct {
-	ID     uint32
-	Kind   string // "login_days", "max_level", "club_level", "dungeon_clears", "arad_runs", "collection_count"
-	Target uint32
-}
-
-var adventureChallengeDefs = []adventureChallengeDef{
-	// Consecutive login days (category 1001)
-	{ID: 1, Kind: "login_days", Target: 3},
-	{ID: 2, Kind: "login_days", Target: 5},
-	{ID: 3, Kind: "login_days", Target: 7},
-	{ID: 4, Kind: "login_days", Target: 10},
-	// Max character level (category 1002)
-	{ID: 5, Kind: "max_level", Target: 25},
-	{ID: 6, Kind: "max_level", Target: 50},
-	{ID: 7, Kind: "max_level", Target: 75},
-	{ID: 8, Kind: "max_level", Target: 100},
-	// Collection count (category 1018)
-	{ID: 37, Kind: "collection_count", Target: 5},
-	// Recommended dungeon clears (categories 2007, 2009, 3006)
-	{ID: 44, Kind: "dungeon_clears", Target: 30},
-	{ID: 45, Kind: "dungeon_clears", Target: 50},
-	{ID: 61, Kind: "dungeon_clears", Target: 100},
-	{ID: 62, Kind: "dungeon_clears", Target: 200},
-	{ID: 63, Kind: "dungeon_clears", Target: 300},
-	{ID: 64, Kind: "dungeon_clears", Target: 500},
-	{ID: 65, Kind: "dungeon_clears", Target: 1000},
-	{ID: 49, Kind: "dungeon_clears", Target: 1000},
-	// Arad Adventure / Expedition runs (category 2008)
-	{ID: 46, Kind: "arad_runs", Target: 1},
-	{ID: 47, Kind: "arad_runs", Target: 5},
-	{ID: 48, Kind: "arad_runs", Target: 10},
-	// Club level (categories 3001..3003)
-	{ID: 54, Kind: "club_level", Target: 30},
-	{ID: 55, Kind: "club_level", Target: 35},
-	{ID: 56, Kind: "club_level", Target: 40},
-}
-
 type persistedAdventureClub struct {
 	Initialized          bool                                     `json:"initialized"`
 	ClubName             string                                   `json:"club_name,omitempty"`
@@ -248,6 +208,7 @@ type persistedAdventureClub struct {
 	WeeklyDungeonCols    [5]byte                                  `json:"weekly_dungeon_cols,omitempty"`
 	WeeklyClears         map[byte]uint32                          `json:"weekly_clears,omitempty"`
 	CharOrder            []string                                 `json:"char_order,omitempty"`
+	// Legacy provisional fields: preserved on save, not used as COS progress.
 	AchievementPoints    uint32                                   `json:"achievement_points"`
 	AchievementStage     uint32                                   `json:"achievement_stage"`
 	ClaimedAchievements  map[uint32]uint32                        `json:"claimed_achievements,omitempty"`
@@ -1046,83 +1007,6 @@ func consumeBagItemsByPriority(bag *inventory.Bag, templateIDs []uint32, need ui
 	return emptied, rem == 0
 }
 
-func challengeProgressValue(def adventureChallengeDef, st persistedAdventureClub, collection []protocol.AdventureCollectionEntry) uint32 {
-	switch def.Kind {
-	case "login_days":
-		return st.ConsecutiveLoginDays
-	case "max_level":
-		var maxLv uint32
-		for _, c := range collection {
-			if c.Level > maxLv {
-				maxLv = c.Level
-			}
-		}
-		return maxLv
-	case "club_level":
-		return st.ClubLevel
-	case "dungeon_clears":
-		return st.ContentMastery[0]
-	case "arad_runs":
-		return st.AradTotalRuns
-	case "collection_count":
-		return uint32(len(collection))
-	default:
-		return 0
-	}
-}
-
-func computeAchievementStage(points uint32) uint32 {
-	// PVF etc/adventurersystem/achievements.etc: stage 1..8 every 10 points.
-	stage := points/10 + 1
-	if stage < 1 {
-		stage = 1
-	}
-	if stage > 8 {
-		stage = 8
-	}
-	return stage
-}
-
-func buildAdventureAchievements(st persistedAdventureClub, collection []protocol.AdventureCollectionEntry) protocol.AdventureAchievementSnapshot {
-	stage := st.AchievementStage
-	if stage == 0 {
-		stage = computeAchievementStage(st.AchievementPoints)
-	}
-	claimedStage := uint32(0)
-	if st.ClaimedAchievements != nil {
-		claimedStage = st.ClaimedAchievements[1]
-	}
-	levelAch := []protocol.AdventureAchievementRecord{
-		{ID: 1, Progress: stage, RewardState: claimedStage},
-		{ID: 2, Progress: st.ContentMastery[0], RewardState: st.ClaimedAchievements[2]},
-		{ID: 3, Progress: uint32(len(collection)), RewardState: st.ClaimedAchievements[3]},
-	}
-	challenges := make([]protocol.AdventureAchievementRecord, 0, len(adventureChallengeDefs))
-	for _, def := range adventureChallengeDefs {
-		prog := challengeProgressValue(def, st, collection)
-		if prog > def.Target {
-			prog = def.Target
-		}
-		var state uint32
-		if st.ClaimedChallenges != nil && st.ClaimedChallenges[def.ID] > 0 {
-			state = 2 // claimed
-		} else if prog >= def.Target {
-			state = 1 // completed, claimable
-		}
-		challenges = append(challenges, protocol.AdventureAchievementRecord{
-			ID:          def.ID,
-			Progress:    prog,
-			RewardState: state,
-		})
-	}
-	return protocol.AdventureAchievementSnapshot{
-		LevelAchievements:  levelAch,
-		Challenges:         challenges,
-		MainChallengeID:    st.MainChallengeID,
-		MainChallengeExtra: uint16(st.MainChallengeID),
-	}
-}
-
 func specialShopRemainingCount(st persistedAdventureClub) bool {
 	for _, it := range adventureSpecialShopCatalog {
 		bought := uint32(0)
@@ -1175,7 +1059,6 @@ func loadAdventureClub(ctx context.Context, store *storage.Store, account int64,
 	if store == nil {
 		st.ClubLevel = 1
 		st.ConsecutiveLoginDays = 1
-		st.AchievementStage = 1
 		st.WeeklyDungeonCols = defaultWeeklyDungeonCols
 		st.MonthKey = adventureMonthKey(now)
 		st.WeekKey = adventureWeekKey(now)
@@ -1198,7 +1081,6 @@ func loadAdventureClub(ctx context.Context, store *storage.Store, account int64,
 		st.WeeklyDungeonCols = defaultWeeklyDungeonCols
 		st.MonthKey = adventureMonthKey(now)
 		st.WeekKey = adventureWeekKey(now)
-		st.AchievementStage = 1
 		st.AradTabs = defaultAradAdventureTabs()
 		for i := 0; i < protocol.AdventureMarkerMaxSlots; i++ {
 			st.Markers[i] = [3]byte{byte(i), 0, 0}
@@ -1207,10 +1089,6 @@ func loadAdventureClub(ctx context.Context, store *storage.Store, account int64,
 	}
 	if st.ClubLevel == 0 {
 		st.ClubLevel = 1
-		dirty = true
-	}
-	if st.AchievementStage == 0 {
-		st.AchievementStage = computeAchievementStage(st.AchievementPoints)
 		dirty = true
 	}
 	if st.WeeklyDungeonCols == ([5]byte{}) {
@@ -1335,7 +1213,6 @@ func buildAdventureOverviewPayload(store *storage.Store, account int64, actorID 
 		GrowthCapsuleExp:     st.GrowthCapsuleExp,
 		GrowthCapsuleClaimed: st.GrowthCapsuleClaimed,
 		HonorRankID:          computeHonorRankID(st.ContentMastery),
-		Achievements:         buildAdventureAchievements(st, collection),
 	}
 }
 
@@ -1363,6 +1240,7 @@ func adventurePacketsOnEntryWithContext(store *storage.Store, account int64, act
 		return nil
 	}
 	overview := buildAdventureOverviewPayload(store, account, actorID, st, collection, now)
+	overview.Achievements = explorerAchievementSnapshot(ctx, store, account, eq, st.MainChallengeID)
 	return []outboundPacket{
 		{
 			Name:    "adventure_overview_restored",
@@ -1715,6 +1593,9 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 	if w == nil || w.characters == nil || w.role.ID == 0 {
 		return nil, nil, fmt.Errorf("no active character")
 	}
+	if cmdID == protocol.CmdAdventureAchievementClaim {
+		return w.handleExplorerAchievementClaim(ctx, plaintext)
+	}
 	store := w.characters.Store
 	st, collection, err := loadAdventureClub(ctx, store, w.account, now)
 	if err != nil {
@@ -1724,6 +1605,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 	switch cmdID {
 	case protocol.CmdAdventureOverview:
 		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+		overview.Achievements = w.explorerAchievementSnapshot(ctx, st.MainChallengeID)
 		ack := protocol.AdventureOverviewAck(overview)
 		return []outboundPacket{
 				{Name: "adventure_overview_ack", Kind: 1, ID: protocol.CmdAdventureOverview, Payload: ack},
@@ -2130,87 +2012,6 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			{Name: "adventure_squad_sync", Kind: 0, ID: protocol.NotiSquadSync, Payload: protocol.SquadSyncPayload(st.SquadCharSlots, st.SquadAPCSlots)},
 		}, map[string]any{"bytes": len(plaintext), "char_slots": len(st.SquadCharSlots), "apc_slots": len(st.SquadAPCSlots)}, nil
 
-	case protocol.CmdAdventureAchievementClaim:
-		mode, targetID, derr := protocol.DecodeAdventureAchievementClaim(plaintext)
-		if derr != nil {
-			return []outboundPacket{{Name: "adventure_achievement_claim_refused", Kind: 1, ID: protocol.CmdAdventureAchievementClaim, Payload: adventureRefusal(1)}},
-				map[string]any{"reason": derr.Error()}, nil
-		}
-		if st.ClaimedAchievements == nil {
-			st.ClaimedAchievements = map[uint32]uint32{}
-		}
-		if st.ClaimedChallenges == nil {
-			st.ClaimedChallenges = map[uint32]uint32{}
-		}
-		var coinDelta uint32
-		var updatedLevel []protocol.AdventureAchievementRecord
-		var updatedChal []protocol.AdventureAchievementRecord
-		if mode == 1 {
-			curStage := computeAchievementStage(st.AchievementPoints)
-			if targetID == 0 {
-				targetID = 1
-			}
-			prevClaimed := st.ClaimedAchievements[targetID]
-			if targetID == 1 && curStage > prevClaimed {
-				st.ClaimedAchievements[targetID] = curStage
-				st.AchievementStage = curStage
-				coinDelta = adventureStageCoinBonus
-			} else if prevClaimed == 0 {
-				st.ClaimedAchievements[targetID] = 1
-				coinDelta = adventureStageCoinBonus
-			}
-			updatedLevel = append(updatedLevel, protocol.AdventureAchievementRecord{
-				ID:          targetID,
-				Progress:    st.AchievementStage,
-				RewardState: st.ClaimedAchievements[targetID],
-			})
-		} else {
-			if st.ClaimedChallenges[targetID] == 0 {
-				st.ClaimedChallenges[targetID] = 2
-				st.AchievementPoints += 10
-				st.AchievementStage = computeAchievementStage(st.AchievementPoints)
-				coinDelta = adventureChallengeCoinBonus
-			}
-			var prog uint32 = 1
-			for _, def := range adventureChallengeDefs {
-				if def.ID == targetID {
-					prog = def.Target
-					break
-				}
-			}
-			updatedChal = append(updatedChal, protocol.AdventureAchievementRecord{
-				ID:          targetID,
-				Progress:    prog,
-				RewardState: 2,
-			})
-			updatedLevel = append(updatedLevel, protocol.AdventureAchievementRecord{
-				ID:          1,
-				Progress:    st.AchievementStage,
-				RewardState: st.ClaimedAchievements[1],
-			})
-		}
-		oldCoins, newCoins := grantAdventureCoins(&st, coinDelta)
-		if err := saveAdventureClub(store, w.account, st); err != nil {
-			return nil, nil, err
-		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
-		plan := make([]outboundPacket, 0, 5)
-		if newCoins > oldCoins {
-			plan = append(plan, outboundPacket{
-				Name:    "adventure_coin_toast",
-				Kind:    0,
-				ID:      protocol.NotiAdventureShopToast,
-				Payload: protocol.AdventureShopToast(oldCoins, newCoins, adventureCoinShopIdx),
-			})
-		}
-		plan = append(plan,
-			outboundPacket{Name: "adventure_achievements_updated", Kind: 0, ID: protocol.NotiAdventureAchievements, Payload: protocol.EncodeAdventureAchievements(overview.Achievements)},
-			outboundPacket{Name: "adventure_achievement_stage_noti", Kind: 0, ID: protocol.NotiAdventureAchievementStage, Payload: protocol.AdventureAchievementStageNoti(uint16(st.AchievementStage), uint16(st.AchievementPoints))},
-			outboundPacket{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
-			outboundPacket{Name: "adventure_achievement_claim_ack", Kind: 1, ID: protocol.CmdAdventureAchievementClaim, Payload: protocol.AdventureAchievementClaimAck(updatedLevel, updatedChal)},
-		)
-		return plan, map[string]any{"mode": mode, "target_id": targetID, "stage": st.AchievementStage, "points": st.AchievementPoints, "coins": st.AdventureCoins}, nil
-
 	case protocol.CmdAdventureMainChallengeSet:
 		challengeID, derr := protocol.DecodeAdventureMainChallengeSet(plaintext)
 		if derr != nil {
@@ -2221,9 +2022,8 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		if err := saveAdventureClub(store, w.account, st); err != nil {
 			return nil, nil, err
 		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
 		return []outboundPacket{
-			{Name: "adventure_achievements_updated", Kind: 0, ID: protocol.NotiAdventureAchievements, Payload: protocol.EncodeAdventureAchievements(overview.Achievements)},
+			{Name: "adventure_achievements_updated", Kind: 0, ID: protocol.NotiAdventureAchievements, Payload: protocol.EncodeAdventureAchievements(w.explorerAchievementSnapshot(ctx, st.MainChallengeID))},
 			{Name: "adventure_main_challenge_ack", Kind: 1, ID: protocol.CmdAdventureMainChallengeSet, Payload: protocol.AdventureMainChallengeSetAck(challengeID)},
 		}, map[string]any{"main_challenge": challengeID}, nil
 
@@ -2426,7 +2226,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			outboundPacket{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
 			outboundPacket{Name: "arad_adventure_mercs_updated", Kind: 0, ID: protocol.NotiAradAdventureMercs, Payload: protocol.EncodeAradAdventureMercs(buildAradAdventureMercEntries(st, collection))},
 			outboundPacket{Name: "adventure_special_shop_sync", Kind: 0, ID: protocol.NotiAdventureSpecialShop, Payload: buildSpecialShopPayload(st)},
-			outboundPacket{Name: "adventure_achievements_updated", Kind: 0, ID: protocol.NotiAdventureAchievements, Payload: protocol.EncodeAdventureAchievements(overview.Achievements)},
+			outboundPacket{Name: "adventure_achievements_updated", Kind: 0, ID: protocol.NotiAdventureAchievements, Payload: protocol.EncodeAdventureAchievements(w.explorerAchievementSnapshot(ctx, st.MainChallengeID))},
 			outboundPacket{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
 			outboundPacket{Name: "arad_subjug_claim_ack", Kind: 1, ID: protocol.CmdAradAdventureSubjugClaim, Payload: []byte{1}},
 		)
@@ -3097,7 +2897,7 @@ func (w *worldSession) onAdventureDungeonClear(ctx context.Context, clearExp uin
 			Name:    "adventure_achievements_updated",
 			Kind:    0,
 			ID:      protocol.NotiAdventureAchievements,
-			Payload: protocol.EncodeAdventureAchievements(overview.Achievements),
+			Payload: protocol.EncodeAdventureAchievements(w.explorerAchievementSnapshot(ctx, st.MainChallengeID)),
 		},
 		outboundPacket{
 			Name:    "adventure_overview_updated",
