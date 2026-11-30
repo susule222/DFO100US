@@ -409,21 +409,21 @@ func TestAdventureOverviewShopBuyClubNameCollectionCapsuleAndDungeonClear(t *tes
 	}
 
 	// 7. CMD 1468/1469/1470 Collection, CMD 783 Weekly Dungeon config, CMD 1810/1718 Squad.
-	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureCollectionQuery, []byte{0, 0}, now)
-	if err != nil || len(plan) != 1 || plan[0].ID != protocol.CmdAdventureCollectionQuery || plan[0].Payload[0] != 1 {
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureCollectionQuery, []byte{0, 0x21}, now)
+	if err != nil || len(plan) != 1 || plan[0].ID != protocol.CmdAdventureCollectionQuery || len(plan[0].Payload) != 56 || plan[0].Payload[0] != 1 || plan[0].Payload[3] != 1 {
 		t.Fatalf("CMD 1468 failed: err=%v plan=%+v", err, plan)
 	}
 	updReq := make([]byte, 7)
-	updReq[0] = 0
+	updReq[0] = aradAdventureServerID(ws)
 	binary.LittleEndian.PutUint32(updReq[1:5], uint32(ws.role.ID))
-	updReq[5] = 2
-	updReq[6] = 1
+	updReq[5] = 0
+	updReq[6] = 0x21
 	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureCollectionUpdate, updReq, now)
-	if err != nil || len(plan) != 2 || plan[1].ID != protocol.CmdAdventureCollectionUpdate || plan[1].Payload[0] != 1 {
+	if err != nil || len(plan) != 1 || plan[0].ID != protocol.CmdAdventureCollectionUpdate || plan[0].Payload[0] != 1 {
 		t.Fatalf("CMD 1469 failed: err=%v plan=%+v", err, plan)
 	}
-	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureCollectionClear, []byte{0, 2}, now)
-	if err != nil || len(plan) != 2 || plan[1].ID != protocol.CmdAdventureCollectionClear || plan[1].Payload[0] != 1 {
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureCollectionClear, []byte{0, 0x21}, now)
+	if err != nil || len(plan) != 1 || plan[0].ID != protocol.CmdAdventureCollectionClear || plan[0].Payload[0] != 1 {
 		t.Fatalf("CMD 1470 failed: err=%v plan=%+v", err, plan)
 	}
 
@@ -493,7 +493,7 @@ func TestAdventureAllEightModulesDeepFunctionality(t *testing.T) {
 	if st.ContentMastery[0] != 1 {
 		t.Fatalf("ContentMastery[0]=%d want 1", st.ContentMastery[0])
 	}
-	ov := buildAdventureOverviewPayload(store, acctID, ws.role.WireID, st, col, day2)
+	ov := buildAdventureOverviewPayload(store, acctID, ws.role.WireID, aradAdventureServerID(ws), st, col, day2)
 	blob := protocol.EncodeAdventurerInfoBlob(ov)
 	if got := binary.LittleEndian.Uint32(blob[0x0010:0x0014]); got != 1 {
 		t.Fatalf("AdventurerInfo+0x10 (Optimal Clears)=%d want 1", got)

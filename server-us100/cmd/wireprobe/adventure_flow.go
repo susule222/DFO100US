@@ -473,28 +473,13 @@ func buildAdventureCollection(ctx context.Context, store *storage.Store, account
 	if err != nil || len(chars) == 0 {
 		return nil, chars
 	}
-	type subKey struct {
-		job  int8
-		grow int8
-	}
-	best := make(map[subKey]protocol.AdventureCollectionEntry, len(chars))
+	best := make(map[protocol.AdventureCollectionClass]protocol.AdventureCollectionEntry, len(chars))
 	for _, ch := range chars {
-		var st character.State
-		_ = json.Unmarshal(ch.State, &st)
-		lv := uint32(st.Level)
-		if lv == 0 {
-			lv = 1
+		entry, ok := collectionEntry(ch)
+		if !ok {
+			continue
 		}
-		entry := protocol.AdventureCollectionEntry{
-			Job:       int8(ch.Profession),
-			GrowType:  int8(st.Advancement),
-			Level:     lv,
-			CharID:    uint32(ch.ID),
-			Name:      ch.Name,
-			Awakening: st.Awakening,
-			SubLevel:  uint16(lv),
-		}
-		k := subKey{job: entry.Job, grow: entry.GrowType}
+		k := collectionClass(entry)
 		prev, exists := best[k]
 		if !exists || entry.Level > prev.Level || (entry.Level == prev.Level && entry.CharID < prev.CharID) {
 			best[k] = entry
@@ -1160,7 +1145,7 @@ func saveAdventureClub(store *storage.Store, account int64, st persistedAdventur
 	})
 }
 
-func buildAdventureOverviewPayload(store *storage.Store, account int64, actorID uint16, st persistedAdventureClub, collection []protocol.AdventureCollectionEntry, now time.Time) protocol.AdventureOverview {
+func buildAdventureOverviewPayload(store *storage.Store, account int64, actorID uint16, serverID byte, st persistedAdventureClub, collection []protocol.AdventureCollectionEntry, now time.Time) protocol.AdventureOverview {
 	purchases := make([]protocol.AdventureShopPurchase, 0, len(st.Purchases))
 	for tpl, cnt := range st.Purchases {
 		if tpl == 0 || cnt == 0 {
@@ -1205,7 +1190,8 @@ func buildAdventureOverviewPayload(store *storage.Store, account int64, actorID 
 		ClubExp:              st.ClubExp,
 		ConsecutiveLoginDays: loginDays,
 		ContentMastery:       st.ContentMastery,
-		Collection:           collection,
+		Collection:           adventureRepresentatives(store, account, collection),
+		CollectionServer:     serverID,
 		Shops:                shops,
 		Purchases:            purchases,
 		Markers:              st.Markers,
@@ -1239,7 +1225,7 @@ func adventurePacketsOnEntryWithContext(store *storage.Store, account int64, act
 	if err != nil {
 		return nil
 	}
-	overview := buildAdventureOverviewPayload(store, account, actorID, st, collection, now)
+	overview := buildAdventureOverviewPayload(store, account, actorID, serverID, st, collection, now)
 	overview.Achievements = explorerAchievementSnapshot(ctx, store, account, eq, st.MainChallengeID)
 	return []outboundPacket{
 		{
@@ -1604,7 +1590,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 
 	switch cmdID {
 	case protocol.CmdAdventureOverview:
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 		overview.Achievements = w.explorerAchievementSnapshot(ctx, st.MainChallengeID)
 		ack := protocol.AdventureOverviewAck(overview)
 		return []outboundPacket{
@@ -1682,7 +1668,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 				return nil, nil, err
 			}
 		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 		plan := make([]outboundPacket, 0, len(bagPackets)+2)
 		plan = append(plan, bagPackets...)
 		plan = append(plan,
@@ -1714,7 +1700,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		if err := saveAdventureClub(store, w.account, st); err != nil {
 			return nil, nil, err
 		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 		return []outboundPacket{
 			{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
 			{Name: "adventure_club_name_ack", Kind: 1, ID: protocol.CmdAdventureClubNameSet, Payload: protocol.AdventureClubNameAck(name)},
@@ -1735,84 +1721,14 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		if err := saveAdventureClub(store, w.account, st); err != nil {
 			return nil, nil, err
 		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 		return []outboundPacket{
 			{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
 			{Name: "adventure_club_name_check_ack", Kind: 1, ID: protocol.CmdAdventureClubNameCheck, Payload: protocol.AdventureClubNameCheckAck(name, 1)},
 		}, map[string]any{"club_name": name}, nil
 
-	case protocol.CmdAdventureCollectionQuery:
-		reqGroup, _, _ := protocol.DecodeAdventureCollectionQuery(plaintext)
-		byJob := make(map[byte][]protocol.AdventureCollectionEntry)
-		for _, e := range collection {
-			j := byte(e.Job)
-			byJob[j] = append(byJob[j], e)
-		}
-		groups := make([]protocol.AdventureCollectionGroup, 0, len(byJob))
-		if reqGroup != 0xff && len(byJob[reqGroup]) > 0 {
-			groups = append(groups, protocol.AdventureCollectionGroup{
-				GroupID: reqGroup,
-				Entries: byJob[reqGroup],
-			})
-		} else {
-			keys := make([]int, 0, len(byJob))
-			for j := range byJob {
-				keys = append(keys, int(j))
-			}
-			sort.Ints(keys)
-			for _, j := range keys {
-				groups = append(groups, protocol.AdventureCollectionGroup{
-					GroupID: byte(j),
-					Entries: byJob[byte(j)],
-				})
-			}
-		}
-		return []outboundPacket{
-			{Name: "adventure_collection_query_ack", Kind: 1, ID: protocol.CmdAdventureCollectionQuery, Payload: protocol.AdventureCollectionQueryAck(groups)},
-		}, map[string]any{"group": reqGroup, "groups": len(groups)}, nil
-
-	case protocol.CmdAdventureCollectionUpdate:
-		group, charID, slot, flag, err := protocol.DecodeAdventureCollectionUpdate(plaintext)
-		if err != nil {
-			return []outboundPacket{{Name: "adventure_collection_update_refused", Kind: 1, ID: protocol.CmdAdventureCollectionUpdate, Payload: adventureRefusal(1)}},
-				map[string]any{"reason": err.Error()}, nil
-		}
-		var chosen protocol.AdventureCollectionEntry
-		for _, e := range collection {
-			if e.CharID == charID {
-				chosen = e
-				break
-			}
-		}
-		if chosen.CharID == 0 && len(collection) > 0 {
-			chosen = collection[0]
-		}
-		marker := [3]byte{slot, group, flag}
-		if int(slot) < protocol.AdventureMarkerMaxSlots {
-			st.Markers[slot] = marker
-			if err := saveAdventureClub(store, w.account, st); err != nil {
-				return nil, nil, err
-			}
-		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
-		return []outboundPacket{
-			{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
-			{Name: "adventure_collection_update_ack", Kind: 1, ID: protocol.CmdAdventureCollectionUpdate, Payload: protocol.AdventureCollectionUpdateAck(marker, chosen)},
-		}, map[string]any{"group": group, "char_id": charID, "slot": slot}, nil
-
-	case protocol.CmdAdventureCollectionClear:
-		group, slot, err := protocol.DecodeAdventureCollectionClear(plaintext)
-		if err == nil && int(slot) < protocol.AdventureMarkerMaxSlots {
-			st.Markers[slot] = [3]byte{slot, 0, 0}
-			if err := saveAdventureClub(store, w.account, st); err != nil {
-				return nil, nil, err
-			}
-		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
-		return []outboundPacket{
-			{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
-			{Name: "adventure_collection_clear_ack", Kind: 1, ID: protocol.CmdAdventureCollectionClear, Payload: []byte{1}},
-		}, map[string]any{"group": group, "slot": slot}, nil
+	case protocol.CmdAdventureCollectionQuery, protocol.CmdAdventureCollectionUpdate, protocol.CmdAdventureCollectionClear:
+		return w.handleAdventureCollection(ctx, cmdID, plaintext, st)
 
 	case protocol.CmdAdventureCapsuleClaim:
 		count, err := protocol.DecodeAdventureCapsuleClaim(plaintext)
@@ -1881,7 +1797,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			plan = append(plan, w.onInteractiveEventLevelUp(now)...)
 			collection, _ = buildAdventureCollection(ctx, store, w.account)
 		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 		plan = append(plan,
 			outboundPacket{
 				Name: "adventure_level_exp_updated",
@@ -1955,7 +1871,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 				return nil, nil, err
 			}
 		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 		plan := make([]outboundPacket, 0, len(bagPackets)+3)
 		plan = append(plan, bagPackets...)
 		plan = append(plan,
@@ -1983,7 +1899,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 				}
 			}
 			_ = saveAdventureClub(store, w.account, st)
-			overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+			overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 			return []outboundPacket{
 				{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
 			}, map[string]any{"weekly_cols": cols}, nil
@@ -2211,7 +2127,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 				return nil, nil, err
 			}
 		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 		plan := make([]outboundPacket, 0, len(bagPackets)+8)
 		plan = append(plan, bagPackets...)
 		if newCoins > oldCoins {
@@ -2309,7 +2225,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			st.AradActiveBattleStartUnix = 0
 			_ = saveAdventureClub(store, w.account, st)
 		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 		plan := make([]outboundPacket, 0, 7)
 		if newCoins > oldCoins {
 			plan = append(plan, outboundPacket{
@@ -2698,7 +2614,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			oldCoins, newCoins = grantAdventureCoins(&st, adventureChallengeCoinBonus)
 			_ = saveAdventureClub(store, w.account, st)
 		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 		srv := aradAdventureServerID(w)
 		var eq *inventory.EquipmentCatalog
 		if w.characters != nil {
@@ -2763,7 +2679,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			oldCoins, newCoins = grantAdventureCoins(&st, aradAdventureExpedCoins)
 			_ = saveAdventureClub(store, w.account, st)
 		}
-		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 		plan := make([]outboundPacket, 0, 3)
 		if newCoins > oldCoins {
 			plan = append(plan, outboundPacket{
@@ -2882,7 +2798,7 @@ func (w *worldSession) onAdventureDungeonClear(ctx context.Context, clearExp uin
 		return nil
 	}
 
-	overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, st, collection, now)
+	overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 	out = append(out,
 		outboundPacket{
 			Name: "adventure_level_exp_updated",

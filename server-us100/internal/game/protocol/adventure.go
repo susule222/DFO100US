@@ -120,40 +120,6 @@ const (
 	AradMercSummonErrInsufficient uint16 = 0x010f
 )
 
-// AdventureCollectionEntry encodes one 52-byte (0x34) Character Collection entry
-// decoded by 0x141fa0fe0.
-type AdventureCollectionEntry struct {
-	Job       int8
-	GrowType  int8
-	Level     uint32
-	CharID    uint32
-	Name      string
-	Awakening uint8
-	SubLevel  uint16
-	Extra     uint32
-}
-
-func EncodeAdventureCollectionEntry(e AdventureCollectionEntry) [AdventureCollectionSlotSize]byte {
-	var b [AdventureCollectionSlotSize]byte
-	b[0] = byte(e.Job)
-	b[1] = byte(e.GrowType)
-	binary.LittleEndian.PutUint32(b[4:8], e.Level)
-	binary.LittleEndian.PutUint32(b[8:12], e.CharID)
-	name := []byte(e.Name)
-	if len(name) > 29 {
-		name = name[:29]
-	}
-	copy(b[12:42], name)
-	b[42] = e.Awakening
-	subLv := e.SubLevel
-	if subLv == 0 {
-		subLv = uint16(e.Level)
-	}
-	binary.LittleEndian.PutUint16(b[44:46], subLv)
-	binary.LittleEndian.PutUint32(b[48:52], e.Extra)
-	return b
-}
-
 // AdventureShopBalance represents one of the 5 shop currency slots at
 // AdventurerInfo+0x1498 (shopIdx 0 = Honor Crystal / 骁勇结晶, shopIdx 3 = Adventure Coin / 冒险硬币).
 type AdventureShopBalance struct {
@@ -231,6 +197,7 @@ type AdventureOverview struct {
 	ConsecutiveLoginDays uint32    // AdventurerInfo+0x0014 -> [rsi+0x140]
 	ContentMastery       [7]uint32 // 0=OptDungeon, 1=Arena, 2=Fiend, 3=Prey, 4=Sirocco, 5=Ozma, 6=Extra
 	Collection           []AdventureCollectionEntry
+	CollectionServer     byte
 	Shops                [AdventureShopSlotCount]AdventureShopBalance
 	Purchases            []AdventureShopPurchase
 	Markers              [AdventureMarkerMaxSlots][3]byte
@@ -270,7 +237,7 @@ func EncodeAdventurerInfoBlob(o AdventureOverview) []byte {
 	}
 	binary.LittleEndian.PutUint16(blob[0x0044:0x0046], uint16(colCount))
 	for i := 0; i < colCount; i++ {
-		slot := EncodeAdventureCollectionEntry(o.Collection[i])
+		slot := encodeAdventureCollectionRepresentative(o.Collection[i], o.CollectionServer)
 		off := 0x0048 + i*AdventureCollectionSlotSize
 		copy(blob[off:off+AdventureCollectionSlotSize], slot[:])
 	}
@@ -463,43 +430,6 @@ func AdventureClubNameCheckAck(name string, flag byte) []byte {
 	return append(p, flag)
 }
 
-type AdventureCollectionGroup struct {
-	GroupID byte
-	Entries []AdventureCollectionEntry
-}
-
-// AdventureCollectionQueryAck encodes ACK 1468 (0x141fa29d0).
-func AdventureCollectionQueryAck(groups []AdventureCollectionGroup) []byte {
-	if len(groups) > 255 {
-		groups = groups[:255]
-	}
-	p := []byte{1, byte(len(groups))}
-	for _, g := range groups {
-		entries := g.Entries
-		if len(entries) > 255 {
-			entries = entries[:255]
-		}
-		p = append(p, g.GroupID, byte(len(entries)))
-		for _, e := range entries {
-			slot := EncodeAdventureCollectionEntry(e)
-			p = append(p, slot[:]...)
-		}
-	}
-	return p
-}
-
-// AdventureCollectionUpdateAck encodes ACK 1469 (0x141fa4360): u8 1 + blob(3B) + blob(52B).
-func AdventureCollectionUpdateAck(marker [3]byte, entry AdventureCollectionEntry) []byte {
-	slot := EncodeAdventureCollectionEntry(entry)
-	p := make([]byte, 0, 1+4+3+4+len(slot))
-	p = append(p, 1)
-	p = add32(p, 3)
-	p = append(p, marker[0], marker[1], marker[2])
-	p = add32(p, uint32(len(slot)))
-	p = append(p, slot[:]...)
-	return p
-}
-
 // DecodeAdventureShopBuy decodes CMD 1406 (0x141fae6dc): u8 shopIdx, u32 itemID, u32 count.
 func DecodeAdventureShopBuy(p []byte) (shopIdx byte, itemID, count uint32, err error) {
 	if len(p) < 9 {
@@ -518,30 +448,6 @@ func DecodeAdventureClubNameSet(p []byte) (string, error) {
 func DecodeAdventureClubNameCheck(p []byte) (string, error) {
 	name, _, err := decodeAdventureString(p)
 	return name, err
-}
-
-// DecodeAdventureCollectionQuery decodes CMD 1468 (0x141fadedc): u8 group, u8 slot.
-func DecodeAdventureCollectionQuery(p []byte) (group, slot byte, err error) {
-	if len(p) < 2 {
-		return 0, 0, fmt.Errorf("short CMD 1468 payload: %d", len(p))
-	}
-	return p[0], p[1], nil
-}
-
-// DecodeAdventureCollectionUpdate decodes CMD 1469 (0x141fae04b): u8 group, u32 charID, u8 slot, u8 flag.
-func DecodeAdventureCollectionUpdate(p []byte) (group byte, charID uint32, slot, flag byte, err error) {
-	if len(p) < 7 {
-		return 0, 0, 0, 0, fmt.Errorf("short CMD 1469 payload: %d", len(p))
-	}
-	return p[0], binary.LittleEndian.Uint32(p[1:5]), p[5], p[6], nil
-}
-
-// DecodeAdventureCollectionClear decodes CMD 1470 (0x141fadf8f): u8 group, u8 slot.
-func DecodeAdventureCollectionClear(p []byte) (group, slot byte, err error) {
-	if len(p) < 2 {
-		return 0, 0, fmt.Errorf("short CMD 1470 payload: %d", len(p))
-	}
-	return p[0], p[1], nil
 }
 
 // DecodeAdventureCapsuleClaim decodes CMD 1491 (0x141fae75e): u8 count.
