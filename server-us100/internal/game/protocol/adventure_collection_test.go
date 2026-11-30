@@ -28,7 +28,7 @@ func TestAdventureCollectionNativeRecordLayouts(t *testing.T) {
 		!bytes.HasPrefix(representative[12:], []byte("BladeOne\x00")) ||
 		representative[42] != 1 ||
 		binary.LittleEndian.Uint16(representative[44:]) != 2 ||
-		binary.LittleEndian.Uint32(representative[48:]) != 5 {
+		binary.LittleEndian.Uint32(representative[48:]) != 32 {
 		t.Fatalf("representative row = %x", representative)
 	}
 	updated := AdventureCollectionUpdateAck([3]byte{27, 0, 1}, e, 1)

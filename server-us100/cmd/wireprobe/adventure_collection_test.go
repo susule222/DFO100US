@@ -30,7 +30,7 @@ func TestAdventureCollectionShowsOwnedSubclassAndPersistsSelection(t *testing.T)
 			name        string
 		}{
 			{47, acct, 1, 0, 0, "Novice"},
-			{48, acct, 32, 5, 0, "BladeOne"},
+			{48, acct, 32, 5, 0, "2"},
 			{50, acct, 20, 5, 1, "BladeTwo"},
 			{51, other, 100, 5, 3, "AnotherAccount"},
 		} {
@@ -61,7 +61,7 @@ func TestAdventureCollectionShowsOwnedSubclassAndPersistsSelection(t *testing.T)
 	for i, want := range []struct {
 		id, level uint32
 		name      string
-	}{{48, 32, "BladeOne"}, {50, 20, "BladeTwo"}} {
+	}{{48, 32, "2"}, {50, 20, "BladeTwo"}} {
 		r := row[4+i*52 : 4+(i+1)*52]
 		if binary.LittleEndian.Uint32(r[4:]) != 0 ||
 			binary.LittleEndian.Uint32(r[8:]) != want.level ||
@@ -72,6 +72,33 @@ func TestAdventureCollectionShowsOwnedSubclassAndPersistsSelection(t *testing.T)
 	}
 	if got := send(1468, []byte{0, 0x23}); !bytes.Equal(got, []byte{1, 0}) {
 		t.Fatalf("empty class returned unrelated candidates: %x", got)
+	}
+	// The detail card formats Lv.%d %s from a different level field than
+	// ACK 1468. Reproduce the live Ghostblade: Lv.32, character named "2".
+	readMain := func(payload []byte, blobOffset int) []byte {
+		t.Helper()
+		blob := payload[blobOffset : blobOffset+protocol.AdventurerInfoBlobSize]
+		n := int(binary.LittleEndian.Uint16(blob[0x44:]))
+		for i := 0; i < n; i++ {
+			r := blob[0x48+i*52 : 0x48+(i+1)*52]
+			if r[0] == 0 && r[1] == 5 {
+				return r
+			}
+		}
+		t.Fatal("missing class portrait in overview packet")
+		return nil
+	}
+	if main := readMain(send(1395, make([]byte, 16)), 19); binary.LittleEndian.Uint32(main[48:]) != 32 ||
+		binary.LittleEndian.Uint32(main[8:]) != 48 || !bytes.HasPrefix(main[12:], []byte("2\x00")) {
+		t.Fatalf("wrong detail card before selection: %x", main)
+	}
+	entry := adventurePacketsOnEntryWithContext(store, acct, ws.role.WireID, 7, ws.characters.Equipment, now)
+	if len(entry) == 0 || entry[0].Kind != 0 || entry[0].ID != protocol.NotiAdventureOverview {
+		t.Fatal("missing NOTI 1331 on entry")
+	}
+	if main := readMain(entry[0].Payload, 18); binary.LittleEndian.Uint32(main[48:]) != 32 ||
+		!bytes.HasPrefix(main[12:], []byte("2\x00")) {
+		t.Fatalf("wrong detail card on entry: %x", main)
 	}
 	st, unlocked, err := loadAdventureClub(ctx, store, acct, now)
 	if err != nil {
@@ -90,7 +117,8 @@ func TestAdventureCollectionShowsOwnedSubclassAndPersistsSelection(t *testing.T)
 		}
 	}
 	if got := send(1469, fixture(7, 50, 5)); len(got) != 64 || !bytes.Equal(got[5:8], []byte{27, 3, 1}) ||
-		binary.LittleEndian.Uint32(got[20:]) != 50 || got[54] != 7 || binary.LittleEndian.Uint16(got[56:]) != 1 {
+		binary.LittleEndian.Uint32(got[20:]) != 50 || got[54] != 7 || binary.LittleEndian.Uint16(got[56:]) != 1 ||
+		binary.LittleEndian.Uint32(got[60:]) != 20 {
 		t.Fatalf("bad representative ACK: %x", got)
 	}
 	find := func(rows []protocol.AdventureCollectionEntry) protocol.AdventureCollectionEntry {
@@ -107,24 +135,18 @@ func TestAdventureCollectionShowsOwnedSubclassAndPersistsSelection(t *testing.T)
 		t.Fatalf("representative selection leaked into earned collection: representative=%+v unlocked=%+v", a, b)
 	}
 	// The next normal overview must restore the chosen main, not the old fallback.
-	body := send(1395, make([]byte, 16))
-	blob := body[19 : 19+protocol.AdventurerInfoBlobSize]
-	n := int(binary.LittleEndian.Uint16(blob[0x44:]))
-	found := false
-	for i := 0; i < n; i++ {
-		r := blob[0x48+i*52 : 0x48+(i+1)*52]
-		if r[0] == 0 && r[1] == 5 {
-			found = binary.LittleEndian.Uint32(r[8:]) == 50 && bytes.HasPrefix(r[12:], []byte("BladeTwo\x00")) && r[42] == 7
-		}
-	}
-	if !found {
-		t.Fatal("overview did not restore saved representative")
+	if r := readMain(send(1395, make([]byte, 16)), 19); binary.LittleEndian.Uint32(r[8:]) != 50 ||
+		!bytes.HasPrefix(r[12:], []byte("BladeTwo\x00")) || r[42] != 7 || binary.LittleEndian.Uint32(r[48:]) != 20 {
+		t.Fatalf("overview did not restore saved representative: %x", r)
 	}
 	if p := send(1470, []byte{0, 0x25}); !bytes.Equal(p, []byte{1}) {
 		t.Fatalf("clear failed: %x", p)
 	}
 	if r := find(adventureRepresentatives(store, acct, unlocked)); r.Name != "" || r.CharID != 0 {
 		t.Fatalf("explicit clear did not preserve empty portrait: %+v", r)
+	}
+	if r := readMain(send(1395, make([]byte, 16)), 19); binary.LittleEndian.Uint32(r[48:]) != 0 || r[12] != 0 {
+		t.Fatalf("cleared portrait still has a level or name: %x", r)
 	}
 	var raw json.RawMessage
 	if ok, err := store.Database().Get(adventureClubTable, adventureClubKey(acct), &raw); err != nil || !ok {

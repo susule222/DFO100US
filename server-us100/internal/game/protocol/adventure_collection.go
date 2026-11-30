@@ -31,7 +31,8 @@ func copyCollectionName(dst []byte, name string) {
 }
 
 // 0x141fa0fe0 and 0x141cc9f45: the card's rank, server, awakening
-// (second grow, not character level), and portrait grow are separate fields.
+// (second grow), and character level are separate fields. The detail card at
+// 0x141cc6694 uses the last DWORD for "Lv.%d %s", not for the class index.
 func encodeAdventureCollectionRepresentative(e AdventureCollectionEntry, serverID byte) [AdventureCollectionSlotSize]byte {
 	var b [AdventureCollectionSlotSize]byte
 	b[0], b[1] = byte(e.Job), byte(e.GrowType)
@@ -40,7 +41,7 @@ func encodeAdventureCollectionRepresentative(e AdventureCollectionEntry, serverI
 	copyCollectionName(b[0x0c:0x2a], e.Name)
 	b[0x2a] = serverID
 	binary.LittleEndian.PutUint16(b[0x2c:], uint16(e.Awakening))
-	binary.LittleEndian.PutUint32(b[0x30:], uint32(e.GrowType))
+	binary.LittleEndian.PutUint32(b[0x30:], e.Level)
 	return b
 }
 
