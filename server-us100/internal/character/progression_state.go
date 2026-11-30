@@ -41,12 +41,27 @@ func (s *ProgressionService) ApplyGain(current storage.Character, gain uint64) (
 			state.Attributes[name] = float32((math.Round(float64(state.Attributes[name])*10) + float64(levels)*math.Round(float64(v)*10)) / 10)
 		}
 	}
+	var tpGain uint32
+	for lv := int(state.Level) + 1; lv <= int(result.Level); lv++ {
+		if lv >= 50 && lv <= 100 {
+			tpGain++
+		}
+	}
 	for i, sp := range state.SkillPoints {
 		next := uint32(sp) + result.SkillPointGain
 		if next > 65535 {
 			return fail(fmt.Errorf("skill point ledger overflow"))
 		}
 		state.SkillPoints[i] = uint16(next)
+	}
+	if tpGain > 0 {
+		for i, tp := range state.TechniquePoints {
+			next := uint32(tp) + tpGain
+			if next > 65535 {
+				next = 65535
+			}
+			state.TechniquePoints[i] = uint16(next)
+		}
 	}
 	state.Level, state.Experience = result.Level, result.Experience
 	updated, e := json.Marshal(state)

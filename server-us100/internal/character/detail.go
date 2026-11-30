@@ -426,7 +426,7 @@ func (s *Service) EntrySkills(role storage.Character) ([]byte, error) {
 			}
 			var missing []int
 			for id, d := range s.Learning.index[role.Profession] {
-				if !seen[id] && d.ForAdvancement(int(state.Advancement)) {
+				if !seen[id] && d.ForAdvancementAwakening(int(state.Advancement), int(state.Awakening)) {
 					missing = append(missing, int(id))
 				}
 			}

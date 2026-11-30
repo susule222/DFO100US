@@ -122,7 +122,7 @@ func mergeSkillState(raw json.RawMessage, state State) (json.RawMessage, error) 
 	return json.Marshal(old)
 }
 func (s *Service) Learn(ctx context.Context, role storage.Character, key string, req protocol.SkillPurchase) (storage.Character, bool, error) {
-	if s.Learning == nil || s.Learning.Source.Checksum != role.ConfigVersion || req.Tree != 0 {
+	if s.Learning == nil || s.Learning.Source.Checksum != role.ConfigVersion || req.Tree > 1 {
 		return role, false, fmt.Errorf("learning service/source unavailable")
 	}
 	role, e := s.settleTactician(ctx, role)
@@ -155,7 +155,8 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 		if end > time.Now().Unix() {
 			level += 5
 		}
-		points := int(state.SkillPoints[req.Tree])
+		sp := int(state.SkillPoints[req.Tree])
+		tp := int(state.TechniquePoints[req.Tree])
 		changes := map[uint16]byte{}
 		var newlyLearned []uint16
 		for _, v := range req.Entries {
@@ -164,6 +165,10 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 				return nil, nil, fmt.Errorf("invalid job skill learning request")
 			}
 			seen[v.ID] = true
+			effLevel := level
+			if d.IsTechnique() {
+				effLevel = int(state.Level)
+			}
 			target := int(known[v.ID]) + int(v.Delta)
 			if v.Refund == 1 {
 				target = int(known[v.ID]) - int(v.Delta)
@@ -171,26 +176,42 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 					return nil, nil, fmt.Errorf("cannot refund source initial ranks or absent skill")
 				}
 				for lv := int(known[v.ID]); lv > target; lv-- {
-					cost, err := d.Cost(level, int(state.Advancement), lv, known)
+					cost, isTP, err := d.CostWithAwakening(effLevel, int(state.Advancement), int(state.Awakening), lv, known)
 					if err != nil {
 						return nil, nil, err
 					}
-					delete(state.TacticianRanks[v.ID], lv)
-					if len(state.TacticianRanks[v.ID]) == 0 {
-						delete(state.TacticianRanks, v.ID)
+					if isTP {
+						tp += cost
+						if tp > 65535 {
+							return nil, nil, fmt.Errorf("TP refund overflow")
+						}
+						continue
 					}
-					points += cost
-					if points > 65535 {
+					if req.Tree == 0 {
+						delete(state.TacticianRanks[v.ID], lv)
+						if len(state.TacticianRanks[v.ID]) == 0 {
+							delete(state.TacticianRanks, v.ID)
+						}
+					}
+					sp += cost
+					if sp > 65535 {
 						return nil, nil, fmt.Errorf("SP refund overflow")
 					}
 				}
 			}
 			for lv := int(known[v.ID]) + 1; lv <= target; lv++ {
-				cost, e := d.Cost(level, int(state.Advancement), lv, known)
+				cost, isTP, e := d.CostWithAwakening(effLevel, int(state.Advancement), int(state.Awakening), lv, known)
 				if e != nil {
 					return nil, nil, e
 				}
-				if level > int(state.Level) && int(state.Level) < d.rankNeed(lv) {
+				if isTP {
+					tp -= cost
+					if tp < 0 {
+						return nil, nil, fmt.Errorf("not enough TP")
+					}
+					continue
+				}
+				if req.Tree == 0 && level > int(state.Level) && int(state.Level) < d.rankNeed(lv) {
 					if state.TacticianRanks == nil {
 						state.TacticianRanks = map[uint16]map[int]int{}
 					}
@@ -199,8 +220,8 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 					}
 					state.TacticianRanks[v.ID][lv] = cost
 				}
-				points -= cost
-				if points < 0 {
+				sp -= cost
+				if sp < 0 {
 					return nil, nil, fmt.Errorf("not enough SP")
 				}
 			}
@@ -238,7 +259,8 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 				state.LearnedSkills[req.Tree][id] = lv
 			}
 		}
-		state.SkillPoints[req.Tree] = uint16(points)
+		state.SkillPoints[req.Tree] = uint16(sp)
+		state.TechniquePoints[req.Tree] = uint16(tp)
 		rows, e := s.skillRows(current, state, int(req.Tree))
 		if e != nil {
 			return nil, nil, e
@@ -252,7 +274,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 		if e != nil {
 			return nil, nil, e
 		}
-		receipt, e := json.Marshal(map[string]any{"skills": changes, "sp": points, "source": s.Learning.Source.Checksum})
+		receipt, e := json.Marshal(map[string]any{"skills": changes, "sp": sp, "tp": tp, "source": s.Learning.Source.Checksum})
 		return p, receipt, e
 	})
 	saved.WireID = role.WireID
@@ -286,7 +308,7 @@ func (s *Service) placeNewShortcuts(job byte, rows []protocol.LearnedSkill, fres
 	}
 }
 func (s *Service) MoveSkill(ctx context.Context, role storage.Character, key string, req protocol.SkillMove) (storage.Character, bool, error) {
-	if s.Learning == nil || s.Learning.Source.Checksum != role.ConfigVersion || req.Tree != 0 || req.From == 255 || req.To == 255 || req.From == req.To {
+	if s.Learning == nil || s.Learning.Source.Checksum != role.ConfigVersion || req.Tree > 1 || req.From == 255 || req.To == 255 || req.From == req.To {
 		return role, false, fmt.Errorf("invalid ordinary skill move")
 	}
 	saved, applied, e := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, role.ConfigVersion, key, "source-skill-slots-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
@@ -294,7 +316,7 @@ func (s *Service) MoveSkill(ctx context.Context, role storage.Character, key str
 		if e := json.Unmarshal(current.State, &state); e != nil {
 			return nil, nil, e
 		}
-		rows, e := s.skillRows(current, state, 0)
+		rows, e := s.skillRows(current, state, int(req.Tree))
 		if e != nil {
 			return nil, nil, e
 		}
@@ -321,7 +343,7 @@ func (s *Service) MoveSkill(ctx context.Context, role storage.Character, key str
 		if to != 0 {
 			slots[to] = uint16(req.From)
 		}
-		state.SkillSlots[0] = slots
+		state.SkillSlots[req.Tree] = slots
 		p, e := mergeSkillState(current.State, state)
 		if e != nil {
 			return nil, nil, e

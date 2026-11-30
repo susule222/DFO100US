@@ -1,0 +1,205 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"dfolan/internal/catalog"
+	"dfolan/internal/character"
+	"dfolan/internal/db100"
+	"dfolan/internal/game/dnfpb"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/game/wire"
+	"dfolan/internal/storage"
+	"encoding/hex"
+	"encoding/json"
+	"path/filepath"
+	"testing"
+)
+
+func TestUS100ClassAdvancementAndResetWireFlow(t *testing.T) {
+	const dir = "../../configs/us100/"
+	cat, err := catalog.LoadCharacters(dir + "characters.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := character.LoadLearningCatalog(dir+"skills.generated.json", cat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog, err := catalog.LoadProgression(dir + "progression.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(context.Background(), storage.Config{DBPath: filepath.Join(t.TempDir(), "adv_wire.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	prof := cat.Professions[0]
+	fullSP := character.CumulativeSP(prog.SkillPoints, 32)
+	initState := character.State{
+		Level:         32,
+		SkillPoints:   [2]uint16{125, fullSP},
+		Advancement:   0,
+		Attributes:    prof.InitialAttributes,
+		InitialSkills: prof.InitialSkills,
+		LearnedSkills: [2]map[uint16]byte{{1: 5}, nil},
+		SourcePath:    prof.Path,
+		SourceSHA256:  prof.RawSHA256,
+	}
+	raw, _ := json.Marshal(initState)
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put("characters", "2", map[string]any{
+			"id":             2,
+			"wire_id":        2,
+			"account_id":     1,
+			"name":           "WireAdvancement",
+			"profession":     0,
+			"config_version": cat.Source.Checksum,
+			"state":          json.RawMessage(raw),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.LiveCharacter(1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := &character.Service{Store: store, Catalog: cat, Learning: tree, V224: true}
+	ps := &character.ProgressionService{Catalog: prog, Professions: cat}
+	w := &worldSession{role: role, level: 32, progression: ps}
+	var sess skillSession
+
+	// 1. CMD 1880: live v224 Weapon Master request shape (0 -> 1), through
+	// the same framing, decryption and checksum path used by the gateway.
+	const chargeCrash = 68 // Lv30 Weapon Master skill, absent in the base palette.
+	before, err := cs.EntrySkills(role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAdvancementSkillPreview(t, before, chargeCrash, false)
+	// Prefix is opaque to the decoder; don't publish native stack contents.
+	req1880, err := hex.DecodeString("0102030405060708090a0b0c0d010000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := bytes.Repeat([]byte{0x25}, wire.SessionKeyBytes)
+	raw1880, err := wire.BuildClientFrame(keys, 1, protocol.CmdChangeGrowType, 1, req1880[:14])
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := wire.ReadClient(bytes.NewReader(raw1880))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, verified, err := wire.DecryptClientFrame(keys, frame)
+	if err != nil || !verified || !bytes.Equal(plain, req1880) {
+		t.Fatalf("CMD 1880 decrypt: verified=%t body=%x err=%v", verified, plain, err)
+	}
+	plan, err := sess.handle(cs, w, frame.ID, plain, frame.Raw)
+	if err != nil {
+		t.Fatalf("CMD 1880 failed: %v", err)
+	}
+	if len(plan) < 4 {
+		t.Fatalf("expected >=4 outbound packets for CMD 1880, got %d", len(plan))
+	}
+	// CRITICAL binary invariant: NOTI 2 and NOTI 19 MUST precede ACK 1880.
+	if plan[0].Kind != 0 || plan[0].ID != 2 || plan[1].Kind != 0 || plan[1].ID != 19 || plan[2].Kind != 1 || plan[2].ID != 1880 || !bytes.Equal(plan[2].Payload, []byte{1}) {
+		t.Fatalf("unexpected CMD 1880 sequence: (%d,%d) -> (%d,%d) -> (%d,%d, %x)", plan[0].Kind, plan[0].ID, plan[1].Kind, plan[1].ID, plan[2].Kind, plan[2].ID, plan[2].Payload)
+	}
+	requireAdvancementSkillPreview(t, plan[1].Payload, chargeCrash, true)
+	var st character.State
+	if err := json.Unmarshal(w.role.State, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Advancement != 1 || st.SkillPoints[0] != fullSP || len(st.LearnedSkills[0]) != 0 {
+		t.Fatalf("unexpected state after CMD 1880: adv=%d sp=%d learned=%v", st.Advancement, st.SkillPoints[0], st.LearnedSkills[0])
+	}
+	saved, applied, err := cs.Learn(context.Background(), w.role, "test-charge-crash", protocol.SkillPurchase{
+		Entries: []protocol.SkillPurchaseEntry{{ID: chargeCrash, Delta: 1}},
+	})
+	if err != nil || !applied {
+		t.Fatalf("learn Lv30 skill after CMD 1880: applied=%t err=%v", applied, err)
+	}
+	var learned character.State
+	if err := json.Unmarshal(saved.State, &learned); err != nil || learned.LearnedSkills[0][chargeCrash] != 1 || learned.SkillPoints[0] != fullSP-30 {
+		t.Fatalf("Lv30 skill purchase: rank=%d sp=%d err=%v", learned.LearnedSkills[0][chargeCrash], learned.SkillPoints[0], err)
+	}
+	w.role = saved
+
+	// 2. CMD 777 (free class change 1 -> 5 Ghostblade) with 15-byte payload.
+	req777 := make([]byte, 15)
+	req777[13] = 5
+	plan, err = sess.handle(cs, w, protocol.CmdReGrowupChange, req777, req777)
+	if err != nil {
+		t.Fatalf("CMD 777 failed: %v", err)
+	}
+	if plan[2].ID != 777 || len(plan[2].Payload) != 5 || plan[2].Payload[4] != 5 {
+		t.Fatalf("unexpected ACK 777: id=%d payload=%x", plan[2].ID, plan[2].Payload)
+	}
+
+	// 3. CMD 494 (class change ticket 5 -> 1 Weapon Master) with 4-byte payload.
+	req494 := []byte{0x0c, 0x00, 0x01, 0x00}
+	plan, err = sess.handle(cs, w, protocol.CmdUseRightChangeGrowType, req494, req494)
+	if err != nil {
+		t.Fatalf("CMD 494 failed: %v", err)
+	}
+	if plan[0].ID != 2 || plan[1].ID != 19 || plan[2].ID != 494 || len(plan[2].Payload) != 0 {
+		t.Fatalf("unexpected CMD 494 response: %d -> %d -> %d", plan[0].ID, plan[1].ID, plan[2].ID)
+	}
+
+	// 4. CMD 483 (Skill Reset) with 2-byte payload (tree=0, mode=1).
+	req483 := []byte{0x00, 0x01}
+	plan, err = sess.handle(cs, w, protocol.CmdSkillInit, req483, req483)
+	if err != nil {
+		t.Fatalf("CMD 483 failed: %v", err)
+	}
+	if len(plan) != 3 || plan[0].ID != 483 || len(plan[0].Payload) != 2 || plan[0].Payload[0] != 0 || plan[0].Payload[1] != 0 || plan[1].ID != 19 || plan[2].ID != 33 {
+		t.Fatalf("unexpected CMD 483 plan: %+v", plan)
+	}
+}
+
+func requireAdvancementSkillPreview(t *testing.T, payload []byte, id uint64, want bool) {
+	t.Helper()
+	msg, err := dnfpb.UnwrapLengthPrefixed(payload, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	styles := 0
+	err = dnfpb.DecodeFields(msg, func(tree dnfpb.Field) error {
+		if tree.Number != 2 || tree.WireType != dnfpb.WireBytes {
+			return nil
+		}
+		styles++
+		found := false
+		err := dnfpb.DecodeFields(tree.Bytes, func(row dnfpb.Field) error {
+			if row.Number != 3 || row.WireType != dnfpb.WireBytes {
+				return nil
+			}
+			var cell [4]uint64
+			if err := dnfpb.DecodeFields(row.Bytes, func(f dnfpb.Field) error {
+				if f.Number > 0 && f.Number < 4 && f.WireType == dnfpb.WireVarint {
+					cell[f.Number] = f.Varint
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if cell[2] == id {
+				found = true
+				if cell[1] < 14 || cell[3] != 0 {
+					t.Fatalf("style %d gave skill %d a shortcut/rank: %v", styles, id, cell)
+				}
+			}
+			return nil
+		})
+		if found != want {
+			t.Errorf("style %d: skill %d present=%t, want %t", styles, id, found, want)
+		}
+		return err
+	})
+	if err != nil || styles != 2 {
+		t.Fatalf("invalid NOTI 19: styles=%d err=%v", styles, err)
+	}
+}

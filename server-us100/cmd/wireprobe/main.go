@@ -2442,7 +2442,7 @@ func main() {
 					}
 					continue
 				}
-				if characters != nil && bootstrapped && frame.Type == 1 && (frame.ID == 28 || frame.ID == 29 || frame.ID == 331) {
+				if characters != nil && bootstrapped && frame.Type == 1 && (frame.ID == 28 || frame.ID == 29 || frame.ID == 331 || frame.ID == protocol.CmdSkillInit || frame.ID == protocol.CmdUseRightChangeGrowType || frame.ID == protocol.CmdReGrowupChange || frame.ID == protocol.CmdChangeGrowType) {
 					if !verified {
 						continue
 					}
