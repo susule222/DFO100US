@@ -239,17 +239,12 @@ func CharacterListV224(capacity uint16, roles []CharacterRow) ([]byte, error) {
 			return nil, fmt.Errorf("roster fatigue exceeds native signed range")
 		}
 		p = addName(add16(p, r.Slot), r.Name)
-		// Six bytes after the name. Field semantics were settled by a one-run
-		// bisect (service.RosterLayoutProbe) with four candidate rows whose
-		// values were all "3 = mage" and whose labels travelled with the row:
-		// the row carrying 3 in the *second* byte's low nibble rendered the
-		// Mage portrait and the "Mage" class text, while 3 in the first byte
-		// changed nothing and 3 in the second byte's bits 4-6 blanked the row.
-		// So byte 1 = zero, byte 2 = job in the low nibble (0-15 holds every
-		// base profession) with the advancement in bits 4-6, byte 3 = zero,
-		// byte 4 = level. Putting the packed job in byte 3 earlier produced
-		// the Slayer portrait with the "berserker" class text.
-		p = append(p, 0, r.Profession&0xf|(r.Advancement&7)<<4, 0, r.Level, 0, 0)
+		// Native mode 2: 0x1438075aa reads the leading byte, 0x1438075fe
+		// reads the entire base profession byte, and 0x143807616 reads the
+		// separate growth byte (low nibble = advancement, bits 4-6 = awakening).
+		// Combining profession with advancement made Ghostblade job 0x50 and
+		// stranded the preview with a valid name and level but no model.
+		p = append(p, 0, r.Profession, packGrowTypeV224(r.Advancement, r.Awakening), r.Level, 0, 0)
 		p = add32(add32(p, 0), 0)
 		// 0x143807725 calls the exact same 0x143803660 appearance parser as
 		// NOTI 2 mode 0: u8 count followed by 31 bytes per worn avatar/weapon slot.
@@ -284,6 +279,10 @@ func CharacterListV224(capacity uint16, roles []CharacterRow) ([]byte, error) {
 	p = add32(p, 0)
 	p = add32(p, 0)
 	return p, nil
+}
+
+func packGrowTypeV224(advancement, awakening byte) byte {
+	return (advancement & 0x0f) | ((awakening & 0x07) << 4)
 }
 
 // V224ProbeRow carries the six post-name bytes explicitly for the roster
