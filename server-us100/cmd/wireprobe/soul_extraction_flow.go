@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 )
 
 type soulExtractionSession struct {
@@ -81,6 +82,13 @@ func (s *soulExtractionSession) handle(ctx context.Context, wear *inventory.Wear
 		if profile, err := charSvc.EntryBasicProbe(saved, w.channelCtx); err == nil {
 			plan = append(plan, outboundPacket{"soul_extraction_expert_job_updated", 0, 2, profile})
 		}
+	}
+	if triggers, err := w.refreshInventoryQuestTriggers(ctx); err != nil {
+		// The extraction is already committed. Keep its success response and
+		// leave the objective to reconcile on the next check or login.
+		log.Printf("quest sync after soul extraction for character %d: %v", saved.ID, err)
+	} else if triggers != nil {
+		plan = append(plan, outboundPacket{"soul_extraction_quest_triggers", 0, 291, triggers})
 	}
 	return plan, nil
 }

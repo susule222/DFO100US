@@ -3071,6 +3071,11 @@ func main() {
 					}
 					if questService != nil {
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						if role.ConfigVersion == questService.Catalog.Source.Checksum {
+							if _, refreshErr := questService.RefreshLedger(ctx, role); refreshErr != nil {
+								event(map[string]any{"kind": "quest_restore_ledger_error", "error": refreshErr.Error(), "character_id": role.ID})
+							}
+						}
 						profile.ActiveQuests, e = questService.Active(ctx, role)
 						cancel()
 						if e != nil {

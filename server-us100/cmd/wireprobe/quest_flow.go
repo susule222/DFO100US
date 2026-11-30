@@ -5,6 +5,7 @@ import (
 	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
+	"dfolan/internal/quest"
 	"dfolan/internal/storage"
 	"encoding/binary"
 	"fmt"
@@ -234,6 +235,13 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		if e := w.quests.SettleSeekAndMeetNPC(ctx, w.role, id); e != nil {
 			return nil, e
 		}
+	case quest.CollectItems:
+		// The journal sends this check when its local counter has enough
+		// items, including old saves whose material grant never refreshed 291.
+		ready, err := w.quests.SettleCollection(ctx, w.role, id)
+		if err != nil || !ready {
+			return nil, err
+		}
 	case "look-cinematic-client-gated-v1", "question-client-gated-v1", "use-item-client-gated-v1", "play-only-client-gated-v1", "client-gated-v1":
 		// Already ready at Progress=0 (including in-dungeon [look cinematic]
 		// scenario quests); fall through to emit NOTI 291 confirmation.
@@ -250,5 +258,26 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 	if e != nil {
 		return nil, e
 	}
-	return []outboundPacket{{"quest_npc_objective", 0, 291, body}}, nil
+	name := "quest_npc_objective"
+	if en.Model == quest.CollectItems {
+		name = "quest_collection_objective"
+	}
+	return []outboundPacket{{name, 0, 291, body}}, nil
+}
+
+// Inventory producers call this only after they commit the real item grant.
+// Return no packet when no accepted objective transitioned to ready.
+func (w *worldSession) refreshInventoryQuestTriggers(ctx context.Context) ([]byte, error) {
+	if w.quests == nil {
+		return nil, nil
+	}
+	changed, err := w.quests.RefreshLedger(ctx, w.role)
+	if err != nil || len(changed) == 0 {
+		return nil, err
+	}
+	active, err := w.quests.Active(ctx, w.role)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.QuestTriggers(active)
 }
