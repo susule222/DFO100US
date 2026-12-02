@@ -89,9 +89,10 @@ func LoadBagRules(p string) (BagRules, error) {
 const AvatarBagCapacity uint16 = 280
 
 // Talisman & Rune Inventory (space 0x2b) slot layout verified from DFO_unpacked.exe:
-//   0..79    (0x00..0x4f): 80 Talisman bag slots (0x1416c0c90(0)=0, 0x141406ca0()=0x50)
-//   80..319  (0x50..0x13f): 240 Rune bag slots (0x1416c0c90(1)=0x50, 0x1414062d0()=0xf0)
-//   320..328 (0x140..0x148): 9 equipped Rune slots (3 per worn talisman 33..35, 0x1414061c0)
+//
+//	0..79    (0x00..0x4f): 80 Talisman bag slots (0x1416c0c90(0)=0, 0x141406ca0()=0x50)
+//	80..319  (0x50..0x13f): 240 Rune bag slots (0x1416c0c90(1)=0x50, 0x1414062d0()=0xf0)
+//	320..328 (0x140..0x148): 9 equipped Rune slots (3 per worn talisman 33..35, 0x1414061c0)
 const (
 	TalismanBagCapacity uint16 = 329 // 0x149
 	TalismanSlotCount   uint16 = 80  // 0x50: slots 0..79
@@ -647,24 +648,20 @@ func (b Bag) nextCreatureID() uint32 {
 func (b Bag) CreatureInfoEntries() []protocol.CreatureInfoEntry {
 	seen := map[uint32]bool{}
 	var out []protocol.CreatureInfoEntry
-	add := func(id uint32) {
-		if id == 0 || seen[id] {
+	add := func(item BagEquipment) {
+		if item.CreatureID == 0 || seen[item.CreatureID] {
 			return
 		}
-		seen[id] = true
-		out = append(out, protocol.CreatureInfoEntry{
-			InstanceID: id,
-			Stamina:    100,
-			Level:      1,
-		})
+		seen[item.CreatureID] = true
+		out = append(out, creatureInfoEntry(item))
 	}
 	for _, w := range b.Worn {
 		if isWornCreatureLikeSlot(w.Slot) {
-			add(w.CreatureID)
+			add(w)
 		}
 	}
 	for _, c := range b.Creatures {
-		add(c.CreatureID)
+		add(c)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].InstanceID < out[j].InstanceID

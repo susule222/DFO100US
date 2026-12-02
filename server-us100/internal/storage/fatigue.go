@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -114,6 +115,15 @@ func (s *Store) ConsumeRoomFatigue(ctx context.Context, account, id int64, day s
 	return s.ConsumeRoomFatigueAt(ctx, account, id, day, limit, run, room, cost, time.Now())
 }
 func (s *Store) ConsumeRoomFatigueAt(ctx context.Context, account, id int64, day string, limit uint16, run string, room uint32, cost uint16, now time.Time) (FatigueState, bool, error) {
+	return s.ConsumeRoomFatigueWithStateUpdate(ctx, account, id, day, limit, run, room, cost, now, nil)
+}
+
+// RoomFatigueStateUpdate derives an optional character state from the actual
+// fatigue spent. A nil state leaves the character unchanged. It runs in the
+// room transaction, only for a fresh, nonzero debit; it must not call storage.
+type RoomFatigueStateUpdate func(current json.RawMessage, spent uint16) (json.RawMessage, error)
+
+func (s *Store) ConsumeRoomFatigueWithStateUpdate(ctx context.Context, account, id int64, day string, limit uint16, run string, room uint32, cost uint16, now time.Time, update RoomFatigueStateUpdate) (FatigueState, bool, error) {
 	var out FatigueState
 	var charged bool
 	if limit == 0 || len(run) != 32 || room == 0 {
@@ -125,8 +135,8 @@ func (s *Store) ConsumeRoomFatigueAt(ctx context.Context, account, id int64, day
 			return e
 		}
 		out = state
-		if ok, _ := tx.Get("character_fatigue_rooms", roomKey(id, run, room), nil); ok {
-			return nil // retry: already charged for this room
+		if ok, readErr := tx.Get("character_fatigue_rooms", roomKey(id, run, room), nil); readErr != nil || ok {
+			return readErr // retry: already charged for this room
 		}
 		if cost > 0 && out.Used >= out.Limit {
 			return ErrFatigueExhausted // rolls the rollover back, as the old tx did
@@ -154,6 +164,9 @@ func (s *Store) ConsumeRoomFatigueAt(ctx context.Context, account, id int64, day
 		}
 		r.Used, r.UsedMax, r.UpdatedAt = int(out.Used), int(out.UsedMax), nowStamp()
 		if e = tx.Put("character_fatigue", idKey(id), r); e != nil {
+			return e
+		}
+		if e = applyRoomFatigueStateUpdate(tx, account, id, out.LastCharged, update); e != nil {
 			return e
 		}
 		charged = true

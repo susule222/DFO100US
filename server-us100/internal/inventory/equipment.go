@@ -200,6 +200,7 @@ type BagEquipment struct {
 	CloneTemplate uint32          `json:"clone_template,omitempty"`
 	Durability    uint16          `json:"durability"`
 	CreatureID    uint32          `json:"creature_id,omitempty"`
+	CreatureEXP   uint32          `json:"creature_exp,omitempty"`
 	Upgrade       byte            `json:"upgrade,omitempty"`
 	AmplifyType   byte            `json:"amplify_type,omitempty"`
 	AmplifyValue  uint16          `json:"amplify_value,omitempty"`
