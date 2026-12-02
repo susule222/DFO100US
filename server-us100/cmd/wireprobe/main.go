@@ -1967,7 +1967,30 @@ func main() {
 						continue
 					}
 					slot := binary.LittleEndian.Uint16(plaintext)
-					key := fmt.Sprintf("open510/%x", sha256.Sum256(frame.Raw))
+					if saved, plan, result, applied, handled, err := tryCeraEventOpen(context.Background(), characters.Store, fatigueService,
+					lootService, developmentAccount, worldState.role, 510, frame.Raw, plaintext, nil); handled {
+					if err != nil {
+						event(map[string]any{"kind": "package_open_refused", "character_id": selectedCharacterID, "slot": slot, "reason": err.Error()})
+						code := uint16(4)
+						if err.Error() == "bag category is full" || err.Error() == "avatar bag is full" {
+							code = 22
+						}
+						if sendPayload(1, 510, protocol.Refusal(code)) != nil {
+							return
+						}
+						continue
+					}
+					saved.WireID = worldState.role.WireID
+					worldState.role = saved
+					for _, pkt := range plan {
+						if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
+							return
+						}
+					}
+					event(map[string]any{"kind": "activity_shop_package_opened", "character_id": selectedCharacterID, "box": result.Box, "slot": slot, "applied": applied})
+					continue
+				}
+				key := fmt.Sprintf("open510/%x", sha256.Sum256(frame.Raw))
 					role, applied, err := characters.Store.CommitCharacterEvent(context.Background(), developmentAccount, selectedCharacterID, lootService.Catalog.Source.Checksum, key, "US224-neo-cera-package-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 						if current.ConfigVersion != "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69" || lootService.BagRules.Source != current.ConfigVersion {
 							return nil, nil, fmt.Errorf("package source mismatch")

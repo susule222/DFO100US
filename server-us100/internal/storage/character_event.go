@@ -122,7 +122,14 @@ func (s *Store) MonsterRunExperience(ctx context.Context, account, id int64, run
 // serialises it exactly like the owning character's row lock used to.
 // Retries never recompute a reward using a later level or changed rules.
 func (s *Store) CommitCharacterEvent(ctx context.Context, account, id int64, version, key, model string, apply func(Character) (json.RawMessage, json.RawMessage, error)) (Character, bool, error) {
-	return s.commitEvent(ctx, account, id, version, key, model, apply, false)
+	return s.commitEvent(ctx, account, id, version, key, model, apply, nil)
+}
+
+// CommitCharacterEventWithContracts applies the contract days collected by apply
+// inside the same database transaction as the inventory mutation and receipt.
+// apply must not call back into the store.
+func (s *Store) CommitCharacterEventWithContracts(ctx context.Context, account, id int64, version, key, model string, days map[byte]int64, apply func(Character) (json.RawMessage, json.RawMessage, error)) (Character, bool, error) {
+	return s.commitEvent(ctx, account, id, version, key, model, apply, days)
 }
 
 // Contract kind IDs from US100 etc/premiumlist_new.etc (checked by HasPremium 0x143a56b00).
@@ -177,9 +184,11 @@ func (s *Store) NeoPremiumSeconds(account int64) ([]NeoPremium, error) {
 	return rows, nil
 }
 func (s *Store) CommitNeoContractBox(ctx context.Context, account, id int64, version, key string, apply func(Character) (json.RawMessage, json.RawMessage, error)) (Character, bool, error) {
-	return s.commitEvent(ctx, account, id, version, key, "US224-neo-bonus-v1", apply, true)
+	return s.commitEvent(ctx, account, id, version, key, "US224-neo-bonus-v1", apply, map[byte]int64{
+		ConquerorContractKind: 7, TacticianContractKind: 7, GrowthContractKind: 7, CubeContractKind: 7,
+	})
 }
-func (s *Store) commitEvent(ctx context.Context, account, id int64, version, key, model string, apply func(Character) (json.RawMessage, json.RawMessage, error), extend bool) (Character, bool, error) {
+func (s *Store) commitEvent(ctx context.Context, account, id int64, version, key, model string, apply func(Character) (json.RawMessage, json.RawMessage, error), days map[byte]int64) (Character, bool, error) {
 	var role Character
 	decoded, e := hex.DecodeString(version)
 	if e != nil || len(decoded) != 32 || key == "" || len(key) > 200 || model == "" || len(model) > 100 || apply == nil {
@@ -187,6 +196,9 @@ func (s *Store) commitEvent(ctx context.Context, account, id int64, version, key
 	}
 	var applied bool
 	e = s.db.Mutate(func(tx *db100.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		row, ok, e := charRowTx(tx, account, id, true)
 		if e != nil {
 			return e
@@ -220,7 +232,7 @@ func (s *Store) commitEvent(ctx context.Context, account, id int64, version, key
 		if !json.Valid(state) || !json.Valid(outcome) {
 			return fmt.Errorf("invalid event JSON")
 		}
-		if extend {
+		if len(days) != 0 {
 			var times map[byte]int64
 			_, err := tx.Get("us224_account_premium", idKey(account), &times)
 			if err != nil {
@@ -230,7 +242,10 @@ func (s *Store) commitEvent(ctx context.Context, account, id int64, version, key
 				times = map[byte]int64{}
 			}
 			now := time.Now().UTC().Unix()
-			for _, k := range neoKinds {
+			for k, count := range days {
+				if k == 0 || k >= 126 || count <= 0 || count > 36500 {
+					return fmt.Errorf("invalid premium duration")
+				}
 				base := times[k]
 				if base < now {
 					base = now
@@ -238,7 +253,7 @@ func (s *Store) commitEvent(ctx context.Context, account, id int64, version, key
 				if base > 1<<62 {
 					return fmt.Errorf("invalid premium end time")
 				}
-				times[k] = base + 7*24*60*60
+				times[k] = base + count*86400
 			}
 			if err = tx.Put("us224_account_premium", idKey(account), times); err != nil {
 				return err

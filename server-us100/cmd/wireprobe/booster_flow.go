@@ -335,6 +335,13 @@ func openBoosterBox(
 	plaintext []byte,
 	nextRand func(uint32) uint32,
 ) (storage.Character, []outboundPacket, uint32, uint32, uint32, bool, error) {
+	if saved, plan, result, applied, handled, err := tryCeraEventOpen(ctx, store, fatigue, lootSvc, account, role, 160, rawFrame, plaintext, nextRand); handled {
+		var first, quantity uint32
+		if len(result.Awards) != 0 {
+			first, quantity = result.Awards[0].Template, result.Awards[0].Quantity
+		}
+		return saved, plan, result.Box, first, quantity, applied, err
+	}
 	if nextRand == nil {
 		nextRand = cryptoRandUint32
 	}

@@ -23,6 +23,9 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 	if e != nil {
 		return nil, e
 	}
+	if isCeraEventBox(r.Template) {
+		return nil, fmt.Errorf("activity package requires box open")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	key := ""
@@ -112,6 +115,9 @@ func (w *worldSession) useStackableAction(p, rawFrame []byte) ([]outboundPacket,
 			return nil, nil, fmt.Errorf("no stackable at slot %d", r.Slot)
 		}
 		usedTemplate = b.Items[idx].Template
+		if isCeraEventBox(usedTemplate) {
+			return nil, nil, fmt.Errorf("activity package requires box open")
+		}
 		if target, ok := inventoryExpandTarget(usedTemplate); ok || r.ActionType == 0x28 {
 			nextSlots, expErr := b.ExpandInventory(target)
 			if expErr != nil {

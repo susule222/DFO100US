@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"dfolan/internal/catalog"
+	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
 	"encoding/binary"
@@ -11,6 +12,9 @@ import (
 )
 
 func cartListing(id uint32) (storage.CartLine, bool) {
+	if v, ok := ceraEvent.Listings[id]; ok {
+		return v, true
+	}
 	if id == neoShopSale.Product {
 		return storage.CartLine{Product: id, Template: neoShopSale.Template, Cera: neoShopSale.Cera}, true
 	}
@@ -62,6 +66,7 @@ func cartAck(id uint32, reason uint16, index, total int) []byte {
 	binary.LittleEndian.PutUint32(p[offset+4:], uint32(total))
 	return p
 }
+
 // inventoryExpandTarget maps inventory expansion ticket templates to the
 // target expanded slot count (8 = Stage 1/+1 row, 16 = Stage 2/+2 rows,
 // 0 = next-stage +8 slots up to 16).
@@ -177,11 +182,16 @@ func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.Cart
 		}
 		local := catalog.LootCatalog{Source: src.Source, Items: map[uint32]catalog.LootItem{}}
 		var total uint64
+		hasActivity := false
 		for _, l := range lines {
 			if known, ok := cartListing(l.Product); !ok || known != l {
 				return nil, nil, fmt.Errorf("invalid listing")
 			}
 			total += uint64(l.Gold)
+			if _, ok := ceraEvent.Listings[l.Product]; ok {
+				hasActivity = true
+				continue
+			}
 			if l.Kind == "avatar" {
 				continue
 			}
@@ -214,6 +224,16 @@ func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.Cart
 		b.Gold -= uint32(total)
 		var del []map[string]any
 		for _, l := range lines {
+			if _, ok := ceraEvent.Listings[l.Product]; ok {
+				qty := max(1, l.Quantity)
+				var slot uint16
+				b, slot, e = addCeraEventStack(b, r, l.Template, qty)
+				if e != nil {
+					return nil, nil, e
+				}
+				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "slot": slot})
+				continue
+			}
 			if term, ok := l.Contract(); ok {
 				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "contract_kind": term.Kind, "days": term.Days})
 				continue
@@ -249,6 +269,11 @@ func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.Cart
 				return nil, nil, e
 			}
 			del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "slot": slots})
+		}
+		if hasActivity {
+			if _, e := protocol.US224InventoryUpdate(b.Rows()); e != nil {
+				return nil, nil, e
+			}
 		}
 		state, e := inventory.SaveBag(c.State, b)
 		if e != nil {
