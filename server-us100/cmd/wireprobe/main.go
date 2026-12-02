@@ -1335,12 +1335,13 @@ func main() {
 				openPackage := frame.Type == 1 && frame.ID == 510
 				shopBuy := frame.Type == 1 && frame.ID == 64
 				adventureCmd := frame.Type == 1 && isAdventureCommand(frame.ID)
+				auctionCmd := frame.Type == 1 && protocol.IsAuctionCommand(frame.ID)
 				generalPreference := frame.Type == 1 && frame.ID == 197
 				openDanji := frame.Type == 1 && frame.ID == 2052
 				sortItems := frame.Type == 1 && frame.ID == 20
 				deleteItems := frame.Type == 1 && frame.ID == protocol.CmdDeleteItem
 				expandInven := frame.Type == 1 && frame.ID == protocol.CmdExpandInventory
-				shouldRetain := openChild || openPackage || shopBuy || adventureCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || retainRequestBody(frame.ID, bodySamples)
+				shouldRetain := openChild || openPackage || shopBuy || adventureCmd || auctionCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || retainRequestBody(frame.ID, bodySamples)
 				wantPluginDecrypt := pluginHost != nil && pluginHost.HasClientPacketHooks()
 				if len(frame.Raw) >= wire.ClientHeaderSize && (shouldRetain || wantPluginDecrypt) {
 					if shouldRetain {
@@ -2290,6 +2291,19 @@ func main() {
 							event(map[string]any{"kind": "shop_fatigue_refresh_error", "reason": ferr.Error()})
 						}
 					}
+					continue
+				}
+
+				if auctionCmd {
+					if !bootstrapped || !verified || characters == nil || selectedCharacterID == 0 || worldState == nil || worldState.role.ID != selectedCharacterID {
+						event(map[string]any{"kind": "auction_command_rejected", "cmd": frame.ID, "reason": "no verified active character"})
+						continue
+					}
+					pkt, result := auctionCommandPlan(frame.ID, plaintext)
+					if e := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": "auction_command_reply", "cmd": frame.ID, "character_id": selectedCharacterID, "result": result})
 					continue
 				}
 
