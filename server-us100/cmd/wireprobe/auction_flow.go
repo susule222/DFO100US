@@ -6,9 +6,9 @@ import (
 	"dfolan/internal/game/protocol"
 )
 
-// auctionCommandPlan is the read-side compatibility layer. This gateway has
-// no auction book, settlement mailbox or raid auction coordinator. Empty
-// catalog reads are accurate; mutation requests must never report success.
+// auctionCommandPlan is used outside the opt-in fixed-price market. Empty
+// reads must not imply that mutations can succeed. The pilot also reuses
+// this for unimplemented price history, bidding and raid settlement.
 func auctionCommandPlan(id uint16, body []byte) (outboundPacket, string) {
 	packet := outboundPacket{Name: "auction_ack", Kind: 1, ID: id}
 	if id == protocol.CmdAuctionListItem {

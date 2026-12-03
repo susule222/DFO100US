@@ -387,6 +387,7 @@ func main() {
 	rosterRepeatDelayMS := flag.Int("roster-repeat-delay", 4000, "milliseconds between repeated replies")
 	rosterMarkers := flag.Bool("roster-markers", false, "fill unknown roster fields with distinct markers (semantic recovery only)")
 	rosterLayoutProbe := flag.Bool("roster-layout-probe", false, "send explicit post-name roster bytes per row to bisect the portrait field (semantic recovery only)")
+	townAuctionPilot := flag.Bool("town-auction-pilot", false, "enable the isolated fixed-price material market and its dedicated mailbox")
 	flag.Parse()
 	explicitFlags := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) {
@@ -394,6 +395,13 @@ func main() {
 	})
 	if !explicitFlags["dynamic-keys"] && (*fixture != "" || *responseFile != "") {
 		*dynamicKeys = false
+	}
+	if *townAuctionPilot {
+		host, _, splitErr := net.SplitHostPort(*gameListen)
+		ip := net.ParseIP(host)
+		if !*dynamicKeys || *characterStorage == "" || splitErr != nil || ip == nil || !ip.IsLoopback() {
+			log.Fatal("-town-auction-pilot requires dynamic keys, persisted character storage and a loopback -game-listen")
+		}
 	}
 	if *rosterEquip != "" {
 		var slot, item int
@@ -1064,6 +1072,7 @@ func main() {
 		"fixture_bytes":      len(raw),
 		"dynamic_keys":       *dynamicKeys,
 		"launcher_gm":        *gmDir != "",
+		"town_auction_pilot": *townAuctionPilot,
 		"online_item_grants": *gmDir != "",
 		"character_gm":       *gmDir != "",
 		"avatar_gm":          *gmDir != "",
@@ -1089,8 +1098,17 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Println(string(ready))
+	var townAuctionRoleWriters sync.Map // one gateway session may mutate a pilot role at a time
 	serveConn := func(c net.Conn, serverID uint32, chID uint32, chName string, chRaw []byte) {
 		defer c.Close()
+		var pilotRole int64
+		releasePilotRole := func() {
+			if pilotRole != 0 {
+				townAuctionRoleWriters.Delete(pilotRole)
+				pilotRole = 0
+			}
+		}
+		defer releasePilotRole()
 		_ = network.TuneTCPConn(c, 30*time.Second)
 		channelCtx := [2]byte{byte(serverID), byte(chID)}
 		peer := c.RemoteAddr().String()
@@ -1335,7 +1353,7 @@ func main() {
 				openPackage := frame.Type == 1 && frame.ID == 510
 				shopBuy := frame.Type == 1 && frame.ID == 64
 				adventureCmd := frame.Type == 1 && isAdventureCommand(frame.ID)
-				auctionCmd := frame.Type == 1 && protocol.IsAuctionCommand(frame.ID)
+				auctionCmd := frame.Type == 1 && (protocol.IsAuctionCommand(frame.ID) || (*townAuctionPilot && townAuctionMailboxCommand(frame.ID)))
 				generalPreference := frame.Type == 1 && frame.ID == 197
 				openDanji := frame.Type == 1 && frame.ID == 2052
 				sortItems := frame.Type == 1 && frame.ID == 20
@@ -1357,7 +1375,7 @@ func main() {
 						if shouldRetain {
 							entry["plain_hex"] = hex.EncodeToString(p)
 							entry["checksum_ok"] = verified
-							if !openChild && !openPackage && !shopBuy && !adventureCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !observedGameRequest(frame.ID) {
+							if !openChild && !openPackage && !shopBuy && !adventureCmd && !auctionCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !observedGameRequest(frame.ID) {
 								entry["unimplemented_sample"] = true
 							}
 						}
@@ -2299,9 +2317,20 @@ func main() {
 						event(map[string]any{"kind": "auction_command_rejected", "cmd": frame.ID, "reason": "no verified active character"})
 						continue
 					}
-					pkt, result := auctionCommandPlan(frame.ID, plaintext)
-					if e := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
-						return
+					var plan []outboundPacket
+					var result string
+					if *townAuctionPilot {
+						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						plan, result = worldState.townAuctionPlan(ctx, frame.ID, plaintext, frame.Raw)
+						cancel()
+					} else {
+						pkt, fallback := auctionCommandPlan(frame.ID, plaintext)
+						plan, result = []outboundPacket{pkt}, fallback
+					}
+					for _, pkt := range plan {
+						if e := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+							return
+						}
 					}
 					event(map[string]any{"kind": "auction_command_reply", "cmd": frame.ID, "character_id": selectedCharacterID, "result": result})
 					continue
@@ -2470,6 +2499,7 @@ func main() {
 						if notice != nil {
 							gm.bind(notice, 0, 0)
 						}
+						releasePilotRole()
 						selectedCharacterID = 0
 						selectedBasic, selectedAddition = nil, nil
 						clearSelectedWorld(worldState)
@@ -3047,6 +3077,18 @@ func main() {
 					if e != nil {
 						event(map[string]any{"kind": "select_rejected", "error": e.Error()})
 						continue
+					}
+					if *townAuctionPilot && pilotRole != role.ID {
+						if selectedCharacterID != 0 {
+							event(map[string]any{"kind": "select_rejected", "error": "leave the current role before selecting another"})
+							return
+						}
+						if _, busy := townAuctionRoleWriters.LoadOrStore(role.ID, struct{}{}); busy {
+							event(map[string]any{"kind": "select_rejected", "error": "pilot role already selected on another connection"})
+							return
+						}
+						releasePilotRole()
+						pilotRole = role.ID
 					}
 					clear(acceptedReplies)
 					profile := *selectProbe
