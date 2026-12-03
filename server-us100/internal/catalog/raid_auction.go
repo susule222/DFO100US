@@ -10,10 +10,11 @@ import (
 // RaidAuctionAudit is source evidence only. Importing it neither starts a
 // raid instance nor implies a particular interpretation of all rate columns.
 type RaidAuctionAudit struct {
-	Source       pvf.ArchiveSnapshot `json:"source"`
-	Index        RaidAuctionScript   `json:"raid_index"`
-	Raids        []RaidAuctionTerms  `json:"raid_terms"`
-	SirocoWeekly RaidWeeklyAuction   `json:"siroco_weekly"`
+	Source       pvf.ArchiveSnapshot   `json:"source"`
+	Index        RaidAuctionScript     `json:"raid_index"`
+	Raids        []RaidAuctionTerms    `json:"raid_terms"`
+	SiroccoHard  SiroccoHardClearRules `json:"sirocco_hard_clear"`
+	SirocoWeekly RaidWeeklyAuction     `json:"siroco_weekly"`
 }
 
 type RaidAuctionScript struct {
@@ -286,6 +287,12 @@ func ImportRaidAuctionAudit(a *pvf.Archive) (RaidAuctionAudit, error) {
 		terms, err := raidAuctionTerms(id, s)
 		if err != nil {
 			return out, fmt.Errorf("raid %d: %w", id, err)
+		}
+		if id == 6 {
+			out.SiroccoHard, err = siroccoHardRules(s)
+			if err != nil {
+				return out, fmt.Errorf("Sirocco hard clear graph: %w", err)
+			}
 		}
 		out.Raids = append(out.Raids, terms)
 	}

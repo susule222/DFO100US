@@ -50,6 +50,7 @@ func (d DungeonDefinition) AllowsWarp(from, to [2]byte) bool {
 	}
 	return false
 }
+
 type DungeonCatalog struct {
 	Source   pvf.ArchiveSnapshot          `json:"source"`
 	Dungeons map[uint32]DungeonDefinition `json:"dungeons"`
@@ -246,6 +247,10 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 	return d, nil
 }
 func ImportDungeons(a *pvf.Archive, ids []uint32) (DungeonCatalog, error) {
+	return importDungeons(a, ids, ParseDungeon)
+}
+
+func importDungeons(a *pvf.Archive, ids []uint32, parse func(uint32, ScriptRecord) (DungeonDefinition, error)) (DungeonCatalog, error) {
 	out := DungeonCatalog{Source: a.Snapshot(), Dungeons: map[uint32]DungeonDefinition{}, Maps: map[uint32]ScriptRecord{}}
 	indices := make([]map[uint32]string, 2)
 	for i, name := range []string{"list/dungeon.lst", "list/map.lst"} {
@@ -271,7 +276,7 @@ func ImportDungeons(a *pvf.Archive, ids []uint32) (DungeonCatalog, error) {
 		if e != nil {
 			return out, e
 		}
-		d, e := ParseDungeon(id, s)
+		d, e := parse(id, s)
 		if e != nil {
 			return out, e
 		}
