@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -113,7 +112,7 @@ func loadLotusRankReceipt(path, bind string) error {
 		rec.Rank.Path != "etc/eventrankingsystem.etc" {
 		return fmt.Errorf("Lotus rank candidate lacks matching loopback URL proof")
 	}
-	pvf, err := os.Open(filepath.Join(filepath.Dir(path), "Script.pvf"))
+	pvf, err := openLegacyClientAsset(path, "Script.pvf")
 	if err != nil {
 		return err
 	}

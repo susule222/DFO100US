@@ -365,11 +365,17 @@ func main() {
 	lotusBundle := flag.String("legacy-lotus-bundle", "", "isolated Lotus normal mode candidate; does not advertise the event")
 	lotusRankBind := flag.String("legacy-lotus-rank-listen", "", "optional isolated Lotus ranking HTTP address (IPv4 loopback only)")
 	lotusRankReceipt := flag.String("legacy-lotus-rank-receipt", "", "paired isolated Lotus ranking client receipt")
-	lotusInfiniteLabPath := flag.String("legacy-lotus-infinite-lab", "", "explicit disposable combined-preview mode-2 executable; never use with the stock client")
+	lotusInfiniteLabPath := flag.String("legacy-lotus-infinite-lab", "", "pinned disposable mode-2 EXE used as the result-branch proof")
+	lotusStockFinishPlugin := flag.Bool("legacy-lotus-stock-finish-plugin", false, "use the direct local stock-image peer only with the verified mapped result branch")
 	wisdomProfile := flag.String("legacy-wisdom-preview", "", "isolated 4165 room/client profile; loopback only, always uses a fresh disposable database")
 	legacyBatchSchedulePath := flag.String("legacy-batch-schedule", "", "private event windows for an isolated --legacy-wisdom-preview batch; never uses launcher GM")
 	legacyPassMailBundle := flag.String("legacy-pass-mail-bundle", "", "audited 516/802 attachment archive for the disposable batch inbox; does not activate either pass")
 	legacyBatchValidateOnly := flag.Bool("legacy-batch-validate-only", false, "validate combined preview startup and exit before opening any listeners")
+	legacyBatchNativeTrace := flag.Bool("legacy-batch-native-trace", false, "record bounded typed facts from authenticated legacy batch client traffic")
+	pixelNativeSelfObservation := flag.Bool("legacy-pixel-native-self", false, "sample only the owned local Pixel player actor in a private V224 preview")
+	wisdomNativeArcadeObservation := flag.Bool("legacy-wisdom-native-arcade", false, "sample the owned local 4165 terminal room 100000222 in a private V224 preview")
+	legacyLiveEnable := flag.Bool("legacy-live-enable", false, "allow the paired legacy event suite to run alongside live launcher GM and persisted storage")
+	legacyClientDir := flag.String("legacy-client-dir", "", "optional installed client root for verifying paired legacy client assets")
 	halloweenDailyCandidate := flag.Bool("legacy-halloween-daily-candidate", false, "isolated Halloween wisp/claim server path; does not advertise native event")
 	halloweenCalendarReceipt := flag.String("legacy-halloween-calendar-receipt", "", "explicit isolated Chinese Halloween client receipt for the calendar/NPC flag")
 	progressionCatalogFile := flag.String("progression-catalog", "", "current-source experience and growth catalog")
@@ -406,6 +412,19 @@ func main() {
 	rosterLayoutProbe := flag.Bool("roster-layout-probe", false, "send explicit post-name roster bytes per row to bisect the portrait field (semantic recovery only)")
 	townAuctionPilot := flag.Bool("town-auction-pilot", false, "enable the isolated fixed-price material market and its dedicated mailbox")
 	flag.Parse()
+	if *legacyClientDir != "" {
+		legacyClientDirOverride = *legacyClientDir
+	}
+	if *legacyBatchNativeTrace && (*legacyBatchSchedulePath == "" || *wisdomProfile == "" ||
+		(!*legacyLiveEnable && (*gmDir != "" || *pluginsDir != "" || *injectWatch != "" || *injectWatchDir != ""))) {
+		log.Fatal("native batch trace requires an isolated profile and schedule, with no GM, plugins or injection watches")
+	}
+	if *pixelNativeSelfObservation && (!*legacyBatchNativeTrace || (!*legacyLiveEnable && (*channelRefreshFile != "" || *requireAccount))) {
+		log.Fatal("Pixel native self observation requires a direct private batch and its bounded trace")
+	}
+	if *wisdomNativeArcadeObservation && (!*legacyBatchNativeTrace || (!*legacyLiveEnable && (*channelRefreshFile != "" || *requireAccount))) {
+		log.Fatal("Wisdom native arcade observation requires a direct private batch and its bounded trace")
+	}
 	if *legacyBatchValidateOnly && (*legacyBatchSchedulePath == "" || *wisdomProfile == "" || *gmDir != "" ||
 		*pluginsDir != "" || *injectWatch != "" || *injectWatchDir != "") {
 		log.Fatal("batch validation requires an isolated profile and schedule, with no GM, plugins or injection watches")
@@ -413,8 +432,12 @@ func main() {
 	if *lotusInfiniteLabPath != "" && (*legacyBatchSchedulePath == "" || *wisdomProfile == "" || *lotusRankBind == "" || *lotusRankReceipt == "") {
 		log.Fatal("Lotus infinite laboratory requires combined preview, its schedule, and the paired loopback ranking endpoint")
 	}
-	if *legacyPassMailBundle != "" && (*legacyBatchSchedulePath == "" || *wisdomProfile == "" || *gmDir != "" ||
-		*pluginsDir != "" || *injectWatch != "" || *injectWatchDir != "") {
+	if *lotusStockFinishPlugin && (*lotusInfiniteLabPath == "" || (!*legacyLiveEnable && (*gmDir != "" || *pluginsDir != "" ||
+		*injectWatch != "" || *injectWatchDir != "" || *channelRefreshFile != "" || *requireAccount))) {
+		log.Fatal("Lotus stock-image plugin requires the pinned result artifact and a direct disposable preview, with no shared services")
+	}
+	if *legacyPassMailBundle != "" && (*legacyBatchSchedulePath == "" || *wisdomProfile == "" ||
+		(!*legacyLiveEnable && (*gmDir != "" || *pluginsDir != "" || *injectWatch != "" || *injectWatchDir != ""))) {
 		log.Fatal("historical pass mail requires the disposable combined preview and no GM, plugins or injection watches")
 	}
 	explicitFlags := map[string]bool{}
@@ -560,16 +583,18 @@ func main() {
 		log.Fatal(err)
 	}
 	if *wisdomProfile != "" {
-		if e := validateWisdomPreviewIsolation(*gameListen, *characterStorage, *requireAccount); e != nil {
-			log.Fatal(e)
-		}
-		if *gmDir != "" || (*advertiseHost != "" && *advertiseHost != "127.0.0.1") ||
-			(*channelRefreshFile != "" && *channelListen == "") ||
-			!wisdomPreviewOptionalLoopback(*channelListen, *webauthListen, *nudpListen) {
-			log.Fatal("Wisdom preview disallows a shared GM inbox and external companion listeners")
+		if !*legacyLiveEnable {
+			if e := validateWisdomPreviewIsolation(*gameListen, *characterStorage, *requireAccount); e != nil {
+				log.Fatal(e)
+			}
+			if *gmDir != "" || (*advertiseHost != "" && *advertiseHost != "127.0.0.1") ||
+				(*channelRefreshFile != "" && *channelListen == "") ||
+				!wisdomPreviewOptionalLoopback(*channelListen, *webauthListen, *nudpListen) {
+				log.Fatal("Wisdom preview disallows a shared GM inbox and external companion listeners")
+			}
 		}
 		var e error
-		wisdom, e = loadWisdomPreview(*wisdomProfile)
+		wisdom, e = loadWisdomPreviewWithClientDir(*wisdomProfile, *legacyClientDir)
 		if e != nil {
 			log.Fatalf("Wisdom isolated profile: %v", e)
 		}
@@ -579,7 +604,7 @@ func main() {
 		defer cancel()
 		var cfg storage.Config
 		var e error
-		if wisdom != nil {
+		if wisdom != nil && !*legacyLiveEnable {
 			cfg, e = newWisdomPreviewStorage()
 			if e == nil && *legacyBatchSchedulePath != "" {
 				legacyPreviewEventsPath, e = writeLegacyBatchSchedule(cfg, legacyPreviewPolicy)
@@ -910,7 +935,7 @@ func main() {
 			log.Fatal("Lotus candidate requires the matching game world and loot catalog")
 		}
 		var err error
-		lotus, err = loadLotusRuntime(*lotusBundle, lootService.Catalog)
+		lotus, err = loadLotusRuntimeWithMode(*lotusBundle, lootService.Catalog, *legacyLiveEnable)
 		if err != nil {
 			log.Fatalf("Lotus candidate: %v", err)
 		}
@@ -1020,7 +1045,7 @@ func main() {
 	var legacyPassMailFlows []storage.LegacyPassFlow
 	if *legacyPassMailBundle != "" {
 		if wisdom == nil || !wisdom.combinedClient || !legacyPassMailPairedPVF(wisdom.clientDigest) ||
-			legacyPreviewEventsPath == "" || lootService == nil ||
+			(legacyPreviewEventsPath == "" && !(*legacyLiveEnable && *legacyBatchSchedulePath != "")) || lootService == nil ||
 			lootService.BagRules.Source != wisdom.source || lootService.Catalog.Source.Checksum != wisdom.source {
 			log.Fatal("historical pass mail requires the audited combined client and authored bag source")
 		}
@@ -1092,17 +1117,24 @@ func main() {
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"mode": "legacy_batch_preflight_only", "listeners_started": false,
 			"source": wisdom.source, "client_receipt": wisdom.clientReceipt, "candidate_calendar_policy": true,
 			"candidate_historical_wisdom": true, "candidate_pixel_open": true, "candidate_lotus_infinite_lab": lotus != nil && lotus.infiniteLab.verified,
-			"candidate_pixel_material_evidence": wisdom.pixelOpen.material != (catalog.PixelGoblinMaterial{}),
-			"candidate_pixel_fatigue_potion":    wisdom.pixelOpen.potion.Path != "",
-			"candidate_pixel_mission_mail":      wisdom.pixelOpen.missionMail != nil,
-			"candidate_welcome_mining_atomic":   wisdom.mining != nil && legacyPreviewPolicy.Extra.SeriaWelcomeEnabled,
-			"candidate_welcome_mining_mail":     wisdom.miningMail != nil && spacetime != nil && legacyPreviewPolicy.Extra.SeriaWelcomeEnabled,
-			"candidate_wisdom_arcade_evidence":  wisdom.arcade != nil,
-			"candidate_wisdom_quest_mail":       wisdom.questMail != nil,
-			"candidate_pass_mail_sources":       len(legacyPassMailFlows),
-			"candidate_pixel_world_settlement":  wisdom.pixelOpen.encounters != nil,
-			"candidate_summer_native_window":    legacyPreviewPolicy.SummerAttendance.Enabled && wisdom.summerWindow.matches(legacyPreviewPolicy.SummerAttendance),
-			"all_eight_native_complete":         false, "gameplay_verified": false})
+			"lotus_mode2_requires_local_peer_image":    true,
+			"lotus_mode2_requires_stock_mapped_branch": *lotusStockFinishPlugin,
+			"candidate_pixel_native_self_reader":       *pixelNativeSelfObservation,
+			"candidate_pixel_native_scene_reader":      *pixelNativeSelfObservation && wisdom.pixelOpen.encounters != nil,
+			"candidate_wisdom_native_arcade_reader":    *wisdomNativeArcadeObservation && wisdom.arcade != nil,
+			"candidate_pixel_material_evidence":        wisdom.pixelOpen.material != (catalog.PixelGoblinMaterial{}),
+			"candidate_pixel_fatigue_potion":           wisdom.pixelOpen.potion.Path != "",
+			"candidate_pixel_mission_mail":             wisdom.pixelOpen.missionMail != nil,
+			"candidate_pixel_witnessed_ko":             wisdom.pixelOpen.koHold > 0,
+			"candidate_welcome_mining_atomic":          wisdom.mining != nil && legacyPreviewPolicy.Extra.SeriaWelcomeEnabled,
+			"candidate_welcome_mining_mail":            wisdom.miningMail != nil && spacetime != nil && legacyPreviewPolicy.Extra.SeriaWelcomeEnabled,
+			"candidate_wisdom_arcade_evidence":         wisdom.arcade != nil,
+			"candidate_wisdom_witnessed_wave_ack":      wisdom.arcade != nil,
+			"candidate_wisdom_quest_mail":              wisdom.questMail != nil,
+			"candidate_pass_mail_sources":              len(legacyPassMailFlows),
+			"candidate_pixel_world_settlement":         wisdom.pixelOpen.encounters != nil,
+			"candidate_summer_native_window":           legacyPreviewPolicy.SummerAttendance.Enabled && wisdom.summerWindow.matches(legacyPreviewPolicy.SummerAttendance),
+			"all_eight_native_complete":                false, "gameplay_verified": false})
 		return
 	}
 	if err := os.MkdirAll(*dir, 0700); err != nil {
@@ -1407,13 +1439,47 @@ func main() {
 		var selectedBasic []byte
 		var selectedAddition []byte
 		var worldState *worldSession
+		var readPixelNativePeer pixelLocalSceneReader
+		var readWisdomNativePeer wisdomLocalRoomReader
 		var skillState skillSession
 		var equipmentState equipmentSession
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
 			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom}
-			worldState.legacyBatchPreview = legacyPreviewEventsPath != ""
+			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
+			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
+				ov := legacyPreviewPolicy
+				worldState.legacyScheduleOverlay = &ov
+			}
+			if worldState.legacyBatchPreview && lotus != nil && lotus.infiniteLab.verified {
+				var e error
+				if *lotusStockFinishPlugin {
+					e = verifyLoopbackLotusPluginPeer(c)
+				} else {
+					e = verifyLoopbackLotusPeer(c, lotusFinishImageSHA)
+				}
+				worldState.lotusLabPeerVerified = e == nil
+				if e != nil {
+					log.Printf("Lotus unlimited preview denied to unverified peer: %v", e)
+				}
+			}
+			if worldState.legacyBatchPreview && *pixelNativeSelfObservation {
+				reader, closeReader, err := bindPixelNativeScene(c)
+				if err == nil {
+					readPixelNativePeer = reader
+					defer closeReader()
+					defer worldState.stopPixelNativeSelfTap()
+				}
+			}
+			if worldState.legacyBatchPreview && *wisdomNativeArcadeObservation {
+				reader, closeReader, err := bindWisdomNativeArcade(c)
+				if err == nil {
+					readWisdomNativePeer = reader
+					defer closeReader()
+					defer worldState.stopWisdomNativeArcadeTap()
+				}
+			}
 			worldState.summerMailboxCandidate = worldState.legacyBatchPreview && legacyPreviewPolicy.SummerAttendance.Enabled
 			worldState.legacyPassMailFlows = legacyPassMailFlows
 			defer func() {
@@ -1927,6 +1993,9 @@ func main() {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				plan, err := worldState.handleEventCommand(ctx, frame.ID, plaintext, time.Now())
 				cancel()
+				if *legacyBatchNativeTrace {
+					worldState.emitLegacyNativeTrace(event, frame.ID, plaintext, plan, err)
+				}
 				if err != nil {
 					event(map[string]any{"kind": "event_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
 					if sendPayload(1, frame.ID, protocol.EventActionRefused(2, 0)) != nil {
@@ -1934,11 +2003,28 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
+				netPlan := make([]network.OutboundPacket, len(plan))
+				for i, p := range plan {
+					netPlan[i] = network.OutboundPacket{
+						Name:    p.Name,
+						Kind:    p.Kind,
+						ID:      p.ID,
+						Payload: p.Payload,
 					}
+				}
+				if e := netSess.SendBatch(netPlan, func(p network.PreparedPacket) {
 					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}); e != nil {
+					event(map[string]any{"kind": "event_command_reply_write_failed", "id": frame.ID, "character_id": selectedCharacterID, "error": e.Error()})
+					return
+				}
+				if readPixelNativePeer != nil {
+					for _, response := range plan {
+						if response.Name == "event_617_candidate_refresh_ack" {
+							worldState.startPixelNativeSceneTap(readPixelNativePeer, time.Now(), event)
+							break
+						}
+					}
 				}
 				continue
 			}
@@ -3026,6 +3112,7 @@ func main() {
 					return
 				}
 				worldState.selectingDungeon = true
+				worldState.stopPixelNativeSelfTap()
 				worldState.pixelWorldFight, worldState.pixelOpenedDay = nil, ""
 				continue
 			}
@@ -3088,6 +3175,10 @@ func main() {
 					} else {
 						plan, e = worldState.leaveDungeon()
 					}
+				}
+				if *legacyBatchNativeTrace && frame.Type == wire.PacketKindCmd && selectedCharacterID == worldState.role.ID &&
+					worldState.role.AccountID == developmentAccount {
+					worldState.emitLegacyNativeTrace(event, frame.ID, plaintext, plan, e)
 				}
 				if e != nil {
 					info := map[string]any{"kind": "dungeon_request_refused", "id": frame.ID, "reason": e.Error()}
@@ -3164,6 +3255,20 @@ func main() {
 				if frame.ID == 37 {
 					worldState.activeDungeon.Loaded = true
 				}
+				if readWisdomNativePeer != nil && worldState.nativeWisdomEntryRun() &&
+					worldState.activeDungeon != nil && worldState.activeDungeon.Loaded &&
+					worldState.activeDungeon.Room.Map == catalog.WisdomDungeonBoss {
+					sendWisdomFrames := func(frames []outboundPacket) error {
+						for _, pkt := range frames {
+							if err := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+								return err
+							}
+							event(map[string]any{"kind": pkt.Name, "id": pkt.ID, "character_id": selectedCharacterID, "plain_hex": hex.EncodeToString(pkt.Payload)})
+						}
+						return nil
+					}
+					worldState.startWisdomNativeArcadeTap(readWisdomNativePeer, sendWisdomFrames, event)
+				}
 				for _, p := range plan {
 					if p.Name == "solo_party_initialized" {
 						worldState.soloPartyReady = true
@@ -3175,6 +3280,7 @@ func main() {
 						worldState.cardLayoutSent = true
 					}
 					if p.Name == "settlement_exit_ack" && pending == nil {
+						worldState.stopWisdomNativeArcadeTap()
 						worldState.activeDungeon = nil
 						worldState.drops = nil
 						worldState.deathSent = nil

@@ -24,13 +24,14 @@ type lotusInfiniteReplay struct {
 
 type lotusNativeFinishLab struct{ verified bool }
 
+const lotusFinishImageSHA = "718389ee02441f45babe94f36332910235c8320ff7338af158c8986a9a8f5af9"
+
 // loadLotusNativeFinishLab accepts only the disposable client's verified
 // stage-count branch. It is not a production option. The
 // unmodified client must not receive the candidate's fiftieth correct ACK.
 func loadLotusNativeFinishLab(path string) (lotusNativeFinishLab, error) {
-	const expected = "718389ee02441f45babe94f36332910235c8320ff7338af158c8986a9a8f5af9"
 	sha, err := wisdomPreviewFingerprint(path)
-	if err != nil || sha != expected {
+	if err != nil || sha != lotusFinishImageSHA {
 		return lotusNativeFinishLab{}, fmt.Errorf("unverified Lotus laboratory client")
 	}
 	return lotusNativeFinishLab{verified: true}, nil

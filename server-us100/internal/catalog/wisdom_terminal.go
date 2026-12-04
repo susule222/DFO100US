@@ -44,6 +44,15 @@ func (p WisdomTerminalSpec) Group(id uint16) (WisdomTerminalGroup, bool) {
 	return WisdomTerminalGroup{}, false
 }
 
+func (p WisdomTerminalSpec) Groups() []WisdomTerminalGroup {
+	out := make([]WisdomTerminalGroup, len(p.groups))
+	for i, g := range p.groups {
+		g.Templates = slices.Clone(g.Templates)
+		out[i] = g
+	}
+	return out
+}
+
 func ParseHistoricalWisdomTerminal(admission WisdomAdmissionSpec, c DungeonCatalog, pillar, dummy, hellParty ScriptRecord) (WisdomTerminalSpec, error) {
 	var out WisdomTerminalSpec
 	if admission.Source() == "" || admission.Source() != c.Source.Checksum ||

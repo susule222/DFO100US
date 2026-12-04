@@ -198,7 +198,11 @@ func TestCombinedLegacyPreviewClockAndPixelWorldDispatch(t *testing.T) {
 			checkRefused(&reopen, now, refresh)
 		}
 	}
-	end, err := time.Parse(time.RFC3339, preview.window.EndsAt)
+	sharedEnd, err := time.Parse(time.RFC3339, preview.window.EndsAt)
+	if err != nil || w.pixelTrialAdvertised(sharedEnd) != (preview.pixelOpen.missionMail != nil) {
+		t.Fatal("617 inherited a different activity's expiry or enabled its optional clock without proof")
+	}
+	end, err := time.Parse(time.RFC3339, preview.pixelOpen.window.EndsAt)
 	if err != nil || w.pixelTrialAdvertised(end) {
 		t.Fatal("ended window still advertised 617")
 	}

@@ -39,11 +39,14 @@ type WisdomTerminalWave struct {
 type WisdomTerminalReplay struct {
 	mu            sync.Mutex
 	scope         WisdomTerminalScope
+	spec          catalog.WisdomTerminalSpec
 	enemies       map[uint16]uint32
 	fixed         map[uint16]uint32
+	dynamic       map[uint16]uint32
 	ids           map[uint16]bool
 	triggers      map[uint16]uint8
 	arcade        catalog.WisdomArcadeSpec
+	boundWaves    [3]bool
 	activeTrigger uint8
 	pillar        uint16
 	fixture       uint16
@@ -59,8 +62,9 @@ func OpenWisdomTerminalReplay(p catalog.WisdomTerminalSpec, s WisdomTerminalScop
 		return nil, fmt.Errorf("unverified Wisdom terminal room or pillar")
 	}
 	out := &WisdomTerminalReplay{
-		scope: s, pillar: pillar.Instance, hp: p.PillarHP(), enemies: map[uint16]uint32{}, fixed: map[uint16]uint32{},
-		triggers: map[uint16]uint8{}, ids: map[uint16]bool{pillar.Instance: true},
+		scope: s, spec: p, pillar: pillar.Instance, hp: p.PillarHP(), enemies: map[uint16]uint32{}, fixed: map[uint16]uint32{},
+		dynamic: map[uint16]uint32{}, triggers: map[uint16]uint8{}, ids: map[uint16]bool{pillar.Instance: true},
+		boundWaves: [3]bool{true, true, true},
 	}
 	add := func(a WisdomTerminalActor, template uint32, trigger uint8) bool {
 		if a.Instance == 0 || a.Instance == 65535 || out.ids[a.Instance] || a.Template != template {
@@ -89,6 +93,7 @@ func OpenWisdomTerminalReplay(p catalog.WisdomTerminalSpec, s WisdomTerminalScop
 			if !add(a, g.Templates[j], g.Trigger) {
 				return nil, fmt.Errorf("bad Wisdom group spawn instance")
 			}
+			out.dynamic[a.Instance] = a.Template
 		}
 	}
 	return out, nil
@@ -108,6 +113,71 @@ func OpenWisdomOrderedTerminalReplay(p catalog.WisdomTerminalSpec, arcade catalo
 	return out, nil
 }
 
+// OpenWisdomLiveTerminalReplay binds the room pillar and the 20 published fixed
+// actors on entry into room 100000222, then admits each dynamic source-group
+// wave only after its ordered scroll gate activates and the pinned local reader
+// observes the spawned cohort.
+func OpenWisdomLiveTerminalReplay(p catalog.WisdomTerminalSpec, arcade catalog.WisdomArcadeSpec,
+	s WisdomTerminalScope, pillar WisdomTerminalActor, fixed []WisdomTerminalActor,
+) (*WisdomTerminalReplay, error) {
+	if arcade.Source() == "" || arcade.Source() != p.Source() {
+		return nil, fmt.Errorf("missing paired 4165 arcade source")
+	}
+	if !s.Matches(p.Source()) || p.PillarHP() == 0 || pillar.Template != catalog.WisdomPillarTemplate ||
+		pillar.Instance == 0 || pillar.Instance == 65535 {
+		return nil, fmt.Errorf("unverified Wisdom terminal room or pillar")
+	}
+	mobs := p.Mobs()
+	if len(fixed) != 20 || len(fixed) != len(mobs) {
+		return nil, fmt.Errorf("incomplete Wisdom fixed room roster")
+	}
+	out := &WisdomTerminalReplay{
+		scope: s, spec: p, arcade: arcade, pillar: pillar.Instance, hp: p.PillarHP(),
+		enemies: map[uint16]uint32{}, fixed: map[uint16]uint32{}, dynamic: map[uint16]uint32{},
+		triggers: map[uint16]uint8{}, ids: map[uint16]bool{pillar.Instance: true},
+	}
+	for i, a := range fixed {
+		if a.Instance == 0 || a.Instance == 65535 || out.ids[a.Instance] || a.Template != mobs[i].Template {
+			return nil, fmt.Errorf("bad Wisdom map spawn instance %d", i)
+		}
+		out.ids[a.Instance], out.enemies[a.Instance] = true, a.Template
+		out.triggers[a.Instance] = mobs[i].Trigger
+		out.fixed[a.Instance] = a.Template
+	}
+	return out, nil
+}
+
+// BindObservedWave admits one verified positive-weight source group for the
+// currently active scroll trigger (1..3) in a live progressive replay.
+func (e *WisdomTerminalReplay) BindObservedWave(s WisdomTerminalScope, trigger uint8, wave WisdomTerminalWave) bool {
+	if e == nil || trigger < 1 || trigger > 3 {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if s != e.scope || e.arcade.Source() == "" || e.fixture != 0 || e.activeTrigger != trigger || e.boundWaves[trigger-1] {
+		return false
+	}
+	g, ok := e.spec.Group(wave.Group)
+	if !ok || g.RawWeight == 0 || g.Trigger != trigger || len(wave.Actors) != len(g.Templates) {
+		return false
+	}
+	seen := make(map[uint16]bool, len(wave.Actors))
+	for j, a := range wave.Actors {
+		if a.Instance == 0 || a.Instance == 65535 || e.ids[a.Instance] || seen[a.Instance] || a.Template != g.Templates[j] {
+			return false
+		}
+		seen[a.Instance] = true
+	}
+	for _, a := range wave.Actors {
+		e.ids[a.Instance], e.enemies[a.Instance] = true, a.Template
+		e.dynamic[a.Instance] = a.Template
+		e.triggers[a.Instance] = trigger
+	}
+	e.boundWaves[trigger-1] = true
+	return true
+}
+
 // ActivateArcadeTrigger is a private scene observation. It ties the isolated
 // replay's cohorts to the source scroll order; it is not a packet decoder.
 func (e *WisdomTerminalReplay) ActivateArcadeTrigger(s WisdomTerminalScope, trigger uint8, gate uint32) bool {
@@ -118,6 +188,9 @@ func (e *WisdomTerminalReplay) ActivateArcadeTrigger(s WisdomTerminalScope, trig
 	defer e.mu.Unlock()
 	want, ok := e.arcade.Gate(trigger)
 	if !ok || gate != want || s != e.scope || e.fixture != 0 || trigger != e.activeTrigger+1 {
+		return false
+	}
+	if trigger > 1 && !e.boundWaves[trigger-2] {
 		return false
 	}
 	for actor := range e.enemies {
@@ -157,6 +230,19 @@ func (e *WisdomTerminalReplay) WitnessedFixedDeath(s WisdomTerminalScope, actor 
 		e.fixed[actor.Instance] == actor.Template && e.enemies[actor.Instance] == 0
 }
 
+// WitnessedWaveDeath is a read-only confirmation for a stage-created combat
+// actor from the trusted scope. The socket cannot bind a group, advance a
+// trigger, or mark a death. Pillar and terminal IDs are not in this roster.
+func (e *WisdomTerminalReplay) WitnessedWaveDeath(s WisdomTerminalScope, instance uint16) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.arcade.Source() != "" && s == e.scope && e.dynamic[instance] != 0 &&
+		e.triggers[instance] <= e.activeTrigger && e.enemies[instance] == 0
+}
+
 // ConfirmTerminalSpawn accepts the actual isolated room instance for group
 // 231 / trigger 8. This is not another combat target, even though the native
 // spawner uses the same monster path. Wait for the verified combat roster
@@ -171,7 +257,7 @@ func (e *WisdomTerminalReplay) ConfirmTerminalSpawn(s WisdomTerminalScope, group
 		a.Instance == 0 || a.Instance == 65535 || e.ids[a.Instance] || len(e.enemies) != 0 || e.fixture != 0 {
 		return false
 	}
-	if e.arcade.Source() != "" && e.activeTrigger != 3 {
+	if e.arcade.Source() != "" && (e.activeTrigger != 3 || e.boundWaves != [3]bool{true, true, true}) {
 		return false
 	}
 	e.fixture = a.Instance

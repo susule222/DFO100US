@@ -16,6 +16,7 @@ import (
 	"dfolan/internal/dungeon"
 	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
+	"dfolan/internal/game/wire"
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
 	"dfolan/internal/world"
@@ -186,6 +187,24 @@ func TestWisdomWorldGateNativeCandidate(t *testing.T) {
 	}
 	reject(now)
 	before := f.store.Database().Revision()
+	move := make([]byte, 144)
+	move[0] = 1
+	keys := bytes.Repeat([]byte{0x7a}, wire.SessionKeyBytes)
+	rawMove, err := wire.BuildClientFrame(keys, wire.PacketKindCmd, 45, 12, move)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireMove, verified, err := wire.DecryptClientFrame(keys, wire.Frame{ID: 45, Raw: rawMove})
+	if err != nil || !verified || !bytes.Equal(wireMove, move) {
+		t.Fatalf("invalid 4165 native CMD45 fixture: %v", err)
+	}
+	assertRefusedMove := func(ws *worldSession, body []byte) {
+		t.Helper()
+		if next, out, err := ws.moveDungeonRoom(body); err == nil || next != nil || len(out) != 0 {
+			t.Fatalf("invalid 4165 move emitted a room plan: %v", err)
+		}
+	}
+	assertRefusedMove(w, wireMove) // client has not completed CMD37 for this room
 	for range 2 {
 		p, err := w.finishDungeonLoading(make([]byte, 16))
 		if err != nil || len(p) < 3 || p[0].Kind != 1 || p[0].ID != 37 {
@@ -200,6 +219,29 @@ func TestWisdomWorldGateNativeCandidate(t *testing.T) {
 	// Mirror the UDP dispatch transition, which marks the room loaded
 	// only once the CMD37 response plan has been emitted.
 	run.Loaded = true
+	// The actual start map uses Action/move.act and has no fixed combat
+	// roster. The server must not require an invented death to cross.
+	if !run.RoomCleared() {
+		t.Fatal("authored Wisdom arrival is not an empty combat room")
+	}
+	terminal, movePlan, err := w.moveDungeonRoom(wireMove)
+	if err != nil || terminal == nil || len(movePlan) != 2 || movePlan[1].ID != 29 ||
+		terminal.Room.Map != catalog.WisdomDungeonBoss || terminal.RunID != run.RunID ||
+		len(terminal.Monsters) != 20 || terminal.Loaded {
+		t.Fatalf("4165 source arrival did not frame its terminal and fixed monsters: %v", err)
+	}
+	wrong := *w
+	wrongRun := *run
+	wrongRun.RunID = "01000000000000000000000000000000"
+	wrong.activeDungeon, wrong.wisdomEntryRun = &wrongRun, wrongRun.RunID
+	assertRefusedMove(&wrong, wireMove) // matching session label alone isn't payment
+	wrong = *w
+	wrong.activeDungeon = terminal
+	terminal.Loaded = true
+	back := bytes.Clone(wireMove)
+	back[0] = 0
+	assertRefusedMove(&wrong, back) // don't reopen the arrival to fake intra-map scrolling
+	assertRefusedMove(&wrong, wireMove)
 	if p, err := w.monsterDeath(nil); err == nil || len(p) != 0 {
 		t.Fatal("unsupported candidate combat fell into the generic path")
 	}
@@ -529,6 +571,8 @@ func verifyWisdomArcadeOrdering(t *testing.T, w *worldSession, room *dungeon.Ses
 	}
 	first := fixed[0]
 	refuse(report(first.Instance, w.role.WireID))
+	refuse(report(pillar.Instance, w.role.WireID))
+	refuse(report(waves[0].Actors[0].Instance, w.role.WireID))
 	if scene.ConfirmCombatDeath(scope, first) || scene.ActivateArcadeTrigger(scope, 2, 109072689) ||
 		scene.ActivateArcadeTrigger(scope, 1, 109072689) {
 		t.Fatal("the source arcade admitted an actor or skipped ahead before using its first gate")
@@ -549,10 +593,24 @@ func verifyWisdomArcadeOrdering(t *testing.T, w *worldSession, room *dungeon.Ses
 			}
 		}
 		for _, a := range waves[i].Actors {
+			refuse(report(a.Instance, w.role.WireID))
 			if !scene.ConfirmCombatDeath(scope, a) {
 				t.Fatal("verified dynamic wave actor did not enter its trigger")
 			}
-			refuse(report(a.Instance, w.role.WireID))
+			refuse(report(a.Instance, w.role.WireID+1))
+			out, err := w.monsterDeath(report(a.Instance, w.role.WireID))
+			if err != nil || len(out) != 2 || out[0].ID != 39 || out[1].ID != 38 ||
+				out[1].Kind != 0 || !bytes.Equal(out[1].Payload, protocol.MonsterDeathConfirmed(a.Instance)) {
+				t.Fatalf("witnessed source wave did not issue an empty confirmation: %+v, %v", out, err)
+			}
+			if w.deathSent == nil {
+				w.deathSent = make(map[uint16]bool)
+			}
+			w.deathSent[a.Instance] = true // the actual writer marks only sent NOTI38
+			out, err = w.monsterDeath(report(a.Instance, w.role.WireID))
+			if err != nil || len(out) != 1 || out[0].ID != 39 || room.Dead[a.Instance] {
+				t.Fatal("dynamic confirmation replay incorrectly advanced the regular room state")
+			}
 		}
 	}
 	refuse(report(first.Instance, w.role.WireID+1))

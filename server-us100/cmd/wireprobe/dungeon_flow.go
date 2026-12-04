@@ -737,6 +737,7 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	w.halloweenRunSeason = ""
 	w.spacetimePermit, w.spacetimeRunSeason = spacetimeGatePermit{}, ""
 	w.spacetimeRunStage = 0
+	w.stopWisdomNativeArcadeTap()
 	w.wisdomEntryPermit, w.wisdomEntryRun = wisdomEntryPermit{}, ""
 	w.wisdomTerminalPickup, w.wisdomTerminalArcade = nil, nil
 	return []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}, {"dungeon_return_users", 0, 24, area}}, nil
@@ -762,7 +763,7 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 		return nil, fmt.Errorf("death without active run")
 	}
 	if w.nativeWisdomEntryRun() {
-		return w.confirmWisdomFixedDeath(p)
+		return w.confirmWisdomCombatDeath(p)
 	}
 	r, e := protocol.DecodeMonsterDeath(p)
 	if e != nil {
@@ -1034,17 +1035,24 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	if e != nil {
 		return nil, nil, e
 	}
+	wisdomMove := w.nativeWisdomEntryRun()
 	source := w.dungeons
 	if w.nativeHalloweenRun() {
 		source = &w.halloween.catalog
 	} else if w.nativeSpacetimeRun() {
 		source = &w.spacetime.catalog
-	} else if w.nativeWisdomEntryRun() {
+	} else if wisdomMove {
+		if e := w.checkWisdomPaidArrivalMove(xy); e != nil {
+			return nil, nil, e
+		}
 		source = &w.wisdom.entry.catalog
 	}
 	next, e := w.activeDungeon.Move(*source, xy)
 	if e != nil {
 		return nil, nil, e
+	}
+	if wisdomMove && (next.RunID != w.wisdomEntryRun || next.Room.Map != catalog.WisdomDungeonBoss || !next.Room.Boss) {
+		return nil, nil, fmt.Errorf("paid Wisdom route did not reach the pinned terminal map")
 	}
 	if _, seen := w.activeDungeon.Visited[next.Room.Map]; !seen {
 		w.addHalloweenWisp(next, time.Now())

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -23,18 +24,22 @@ import (
 )
 
 func TestCombinedLegacyPreviewWorldMailboxThreeSources(t *testing.T) {
-	testCombinedLegacyPreviewWorldMailbox(t, false, false)
+	testCombinedLegacyPreviewWorldMailbox(t, false, false, false)
 }
 
 func TestCombinedLegacyPreviewWorldMailboxFourSources(t *testing.T) {
-	testCombinedLegacyPreviewWorldMailbox(t, true, false)
+	testCombinedLegacyPreviewWorldMailbox(t, true, false, false)
 }
 
 func TestCombinedLegacyPreviewWorldMailboxFiveSources(t *testing.T) {
-	testCombinedLegacyPreviewWorldMailbox(t, true, true)
+	testCombinedLegacyPreviewWorldMailbox(t, true, true, false)
 }
 
-func testCombinedLegacyPreviewWorldMailbox(t *testing.T, mining, wisdom bool) {
+func TestCombinedLegacyPreviewWorldMailboxSixSources(t *testing.T) {
+	testCombinedLegacyPreviewWorldMailbox(t, true, true, true)
+}
+
+func testCombinedLegacyPreviewWorldMailbox(t *testing.T, mining, wisdom, pixel bool) {
 	t.Helper()
 	f := newPassFlowFixture(t, 516)
 	flows, err := loadLegacyPassMailBundle(os.Getenv("US100_TEST_LEGACY_ACTIVITY_BUNDLE"), f.flow.Source)
@@ -53,10 +58,14 @@ func testCombinedLegacyPreviewWorldMailbox(t *testing.T, mining, wisdom bool) {
 	// Historical operations didn't overlap. Move only the test window for
 	// 516 and 612 into the original 802 period; keep every item expiry intact.
 	start := flows[1].Season.Starts
-	flows[0].Season.Starts, flows[0].Season.Ends = start, start.Add(48*time.Hour)
-	end := start.Add(72 * time.Hour)
+	baseHours := time.Duration(0)
+	if pixel {
+		baseHours = 30 * 24 * time.Hour
+	}
+	flows[0].Season.Starts, flows[0].Season.Ends = start, start.Add(baseHours+48*time.Hour)
+	end := start.Add(baseHours + 72*time.Hour)
 	flows[1].Season.Ends = end
-	now := start.Add(2 * time.Hour)
+	now := start.Add(baseHours + 2*time.Hour)
 	ctx := context.Background()
 	role, peer := f.role(t, "PreviewInbox", 2, 5), f.role(t, "ForeignInbox", 2, 5)
 	role.WireID, peer.WireID = 45, 46
@@ -167,6 +176,10 @@ func testCombinedLegacyPreviewWorldMailbox(t *testing.T, mining, wisdom bool) {
 		// Test-only overlap with the historic pass periods. Production
 		// replay is explicitly bound to its own paired private schedule.
 		w.wisdom.window = policy.SummerAttendance
+		if pixel {
+			// 4165 does not share the entire 42-day Pixel calendar.
+			w.wisdom.window.StartsAt = now.Add(-time.Hour).Format(time.RFC3339)
+		}
 		m := w.wisdomQuestMailScope()
 		if m == nil {
 			t.Fatal("five-source profile has no scoped Wisdom inbox")
@@ -184,6 +197,31 @@ func testCombinedLegacyPreviewWorldMailbox(t *testing.T, mining, wisdom bool) {
 	} else if w.wisdom != nil {
 		w.wisdom.questMail = nil
 	}
+	if pixel {
+		if w.wisdom.pixelOpen.missionMail == nil {
+			t.Skip("profile has no paired 617 mission mail")
+		}
+		w.wisdom.pixelOpen.window = events.SummerAttendancePolicy{
+			Enabled: true, StartsAt: start.Format(time.RFC3339), EndsAt: start.Add(42 * 24 * time.Hour).Format(time.RFC3339),
+		}
+		sc := w.pixelMissionMailScope()
+		if sc == nil {
+			t.Fatal("missing paired 617 mailbox")
+		}
+		p := w.wisdom.pixelOpen
+		for i := range 1500 {
+			day := w.pixelTrialDay(start.Add(time.Duration(i/50) * 24 * time.Hour))
+			if _, made, err := f.store.SettlePixelEncounter(ctx, sc.Owner, day, p.fatigue, *p.encounters, 0,
+				fmt.Sprintf("%032x", i+1)); err != nil || !made {
+				t.Fatalf("isolated 617 earned fixture was not settled: %v", err)
+			}
+		}
+		if _, made, err := f.store.PreparePixelKillMissionReward(ctx, sc.Owner, sc.Prize, now,
+			func(storage.PixelMissionMail) error { return nil }); err != nil || !made {
+			t.Fatalf("missing earned 617 reward: %v", err)
+		}
+		extra++
+	}
 	summer := w.summerMailScope(start, end)
 	_, template, err := f.store.QueueSummerAttendanceMail(ctx, summer, events.SummerAttendanceDay(start, now), now,
 		func(s *events.SummerAttendanceState, _ bool) (uint32, bool) {
@@ -194,7 +232,7 @@ func testCombinedLegacyPreviewWorldMailbox(t *testing.T, mining, wisdom bool) {
 		t.Fatalf("missing committed 612 source mail: %v", err)
 	}
 	spec := storage.LegacyPreviewMailbox{Account: f.account, Role: role.ID, Source: f.flow.Source, Summer: &summer,
-		Passes: flows, Mining: w.welcomeMiningMailScope(), Wisdom: w.wisdomQuestMailScope()}
+		Passes: flows, Mining: w.welcomeMiningMailScope(), Wisdom: w.wisdomQuestMailScope(), Pixel: w.pixelMissionMailScope()}
 	before := f.store.Database().Revision()
 	list, err := f.store.ListLegacyPreviewMailbox(ctx, spec, now)
 	if err != nil || len(list) != int(3+extra) || !sortIDs(list) {
@@ -216,6 +254,9 @@ func testCombinedLegacyPreviewWorldMailbox(t *testing.T, mining, wisdom bool) {
 	}
 	if wisdom {
 		labels = append(labels, "Wisdom Simulator")
+	}
+	if pixel {
+		labels = append(labels, "Arcade Legend Online")
 	}
 	for _, label := range labels {
 		if !bytes.Contains(body, []byte(label)) {
@@ -246,6 +287,9 @@ func testCombinedLegacyPreviewWorldMailbox(t *testing.T, mining, wisdom bool) {
 	var ids []uint64
 	if wisdom {
 		ids = append(ids, source[4165].ID) // stage wallet before the bad ordinary attachment
+	}
+	if pixel {
+		ids = append(ids, source[617].ID)
 	}
 	ids = append(ids, source[612].ID)
 	if mining {
@@ -297,7 +341,7 @@ func testCombinedLegacyPreviewWorldMailbox(t *testing.T, mining, wisdom bool) {
 		return s, err
 	}
 	encodeFailure := errors.New("encoding failed")
-	if _, n, err := f.store.CollectLegacyPreviewMailboxWithWallet(ctx, spec, now, ids, grantSummer, (inventory.LegacyPassBag{Rules: rules}).Grant, w.grantWelcomeMiningAttachment,
+	if _, n, err := f.store.CollectLegacyPreviewMailboxWithWallet(ctx, spec, now, ids, grantSummer, (inventory.LegacyPassBag{Rules: rules}).Grant, w.grantPreviewSourceAttachment,
 		func(_ storage.Character, stones *uint32) error {
 			if wisdom && (stones == nil || *stones != 1000) {
 				return errors.New("unexpected staged wallet")

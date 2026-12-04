@@ -41,7 +41,7 @@ func DecodeWisdomInventoryAction(p []byte) (WisdomInventoryAction, error) {
 	action.Action = get(1)
 	switch action.Action {
 	case WisdomActionSwap:
-		if !legacyEventSize(p, 32) {
+		if !legacyEventQuerySize(p, 32) {
 			return WisdomInventoryAction{}, fmt.Errorf("invalid Wisdom swap length")
 		}
 		action.Source = WisdomInventoryRef{get(2), get(3), get(4)}
@@ -52,7 +52,7 @@ func DecodeWisdomInventoryAction(p []byte) (WisdomInventoryAction, error) {
 			return WisdomInventoryAction{}, fmt.Errorf("invalid Wisdom swap slots")
 		}
 	case WisdomActionDisassemble:
-		if !legacyEventSize(p, 16) {
+		if !legacyEventQuerySize(p, 16) {
 			return WisdomInventoryAction{}, fmt.Errorf("invalid Wisdom disassembly length")
 		}
 		action.Source = WisdomInventoryRef{WisdomInventoryContainer, get(2), get(3)}

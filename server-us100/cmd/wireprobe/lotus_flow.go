@@ -29,6 +29,10 @@ type lotusRuntime struct {
 }
 
 func loadLotusRuntime(bundle string, loot catalog.LootCatalog) (*lotusRuntime, error) {
+	return loadLotusRuntimeWithMode(bundle, loot, false)
+}
+
+func loadLotusRuntimeWithMode(bundle string, loot catalog.LootCatalog, allowAtelierLoot bool) (*lotusRuntime, error) {
 	b, err := os.ReadFile(filepath.Join(bundle, "source-rules.json"))
 	if err != nil {
 		return nil, err
@@ -63,7 +67,7 @@ func loadLotusRuntime(bundle string, loot catalog.LootCatalog) (*lotusRuntime, e
 			if e != nil {
 				return nil, e
 			}
-			if standard, exists := loot.Items[want]; exists && (standard.Script.SHA256 != item.Script.SHA256 || standard.StackableType != item.StackableType) {
+			if standard, exists := loot.Items[want]; exists && !allowAtelierLoot && (standard.Script.SHA256 != item.Script.SHA256 || standard.StackableType != item.StackableType) {
 				return nil, fmt.Errorf("Lotus reward %d conflicts with active loot source", want)
 			}
 			awards.Items[want] = item
@@ -76,7 +80,7 @@ func loadLotusRuntime(bundle string, loot catalog.LootCatalog) (*lotusRuntime, e
 	if err != nil || meta.Pixel.DailyRecovery != 156 || meta.Pixel.DefaultGold != 500 || len(meta.Pixel.LevelXP) != 300 {
 		return nil, fmt.Errorf("invalid Pixel Warrior fatigue rules: %v", err)
 	}
-	if standard, exists := loot.Items[potion.ID]; exists && (standard.Script.SHA256 != potion.Script.SHA256 || standard.StackableType != potion.StackableType) {
+	if standard, exists := loot.Items[potion.ID]; exists && !allowAtelierLoot && (standard.Script.SHA256 != potion.Script.SHA256 || standard.StackableType != potion.StackableType) {
 		return nil, fmt.Errorf("Pixel fatigue potion conflicts with active loot source")
 	}
 	awards.Items[potion.ID] = potion

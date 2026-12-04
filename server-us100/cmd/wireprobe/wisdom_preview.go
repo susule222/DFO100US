@@ -41,6 +41,17 @@ type wisdomPreviewProfile struct {
 	WelcomeMiningMail   string                        `json:"welcome_mining_mail_proof,omitempty"`
 }
 
+var legacyClientDirOverride string
+
+func openLegacyClientAsset(receiptPath, rel string) (*os.File, error) {
+	primary := filepath.Join(filepath.Dir(receiptPath), filepath.FromSlash(rel))
+	f, err := os.Open(primary)
+	if err == nil || legacyClientDirOverride == "" {
+		return f, err
+	}
+	return os.Open(filepath.Join(legacyClientDirOverride, filepath.FromSlash(rel)))
+}
+
 func wisdomPreviewFingerprint(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -59,6 +70,10 @@ func wisdomPreviewFingerprint(path string) (string, error) {
 }
 
 func loadWisdomPreview(profile string) (*wisdomRuntime, error) {
+	return loadWisdomPreviewWithClientDir(profile, "")
+}
+
+func loadWisdomPreviewWithClientDir(profile, clientDir string) (*wisdomRuntime, error) {
 	read := func(path string, dest any) error {
 		b, err := os.ReadFile(path)
 		if err != nil {
@@ -138,8 +153,18 @@ func loadWisdomPreview(profile string) (*wisdomRuntime, error) {
 		[]string{"map/common/(r)gate_seria.map", "string/npc.uv.str", "string/stackable.uv.str"}) {
 		return nil, fmt.Errorf("Wisdom preview requires the paired, uninstalled client room and 44/45 kit")
 	}
+	resolveClientAsset := func(rel string) (string, error) {
+		primary := filepath.Join(filepath.Dir(receiptPath), filepath.FromSlash(rel))
+		if got, err := wisdomPreviewFingerprint(primary); err == nil {
+			return got, nil
+		}
+		if clientDir != "" {
+			return wisdomPreviewFingerprint(filepath.Join(clientDir, filepath.FromSlash(rel)))
+		}
+		return "", fmt.Errorf("missing client asset %s", rel)
+	}
 	for p, want := range map[string]string{"Script.pvf": receipt.SHA, pack: receipt.Pass.SHA} {
-		got, err := wisdomPreviewFingerprint(filepath.Join(filepath.Dir(receiptPath), filepath.FromSlash(p)))
+		got, err := resolveClientAsset(p)
 		if err != nil || got != want {
 			return nil, fmt.Errorf("Wisdom paired client fingerprint mismatch: %s", p)
 		}
@@ -151,7 +176,7 @@ func loadWisdomPreview(profile string) (*wisdomRuntime, error) {
 		}
 		for _, p := range []string{"dstr.dat", summer} {
 			want := setup.ClientFiles[p]
-			got, err := wisdomPreviewFingerprint(filepath.Join(filepath.Dir(receiptPath), filepath.FromSlash(p)))
+			got, err := resolveClientAsset(p)
 			if err != nil || len(want) != 64 || got != want {
 				return nil, fmt.Errorf("combined Wisdom client fingerprint mismatch: %s", p)
 			}

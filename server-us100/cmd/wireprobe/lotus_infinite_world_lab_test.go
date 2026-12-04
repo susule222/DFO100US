@@ -66,7 +66,7 @@ func TestLotusInfiniteWorldLabThroughActiveDispatcher(t *testing.T) {
 	call := func(ws *worldSession, action uint32, args ...uint32) []outboundPacket {
 		t.Helper()
 		body := makeEventCMD(protocol.EventIDLotus, append([]uint32{action}, args...)...)
-		p, e := ws.handleEventCommand(ctx, protocol.CmdEventQuery, body, now)
+		p, e := ws.handleEventCommand(ctx, protocol.CmdEventQuery, nativeEventQueryPlain(t, body), now)
 		if e != nil {
 			t.Fatalf("618 action %d: %v", action, e)
 		}
@@ -105,6 +105,9 @@ func TestLotusInfiniteWorldLabThroughActiveDispatcher(t *testing.T) {
 	rev := f.store.Database().Revision()
 	refused(call(&w, 3)) // exact production/default guard
 	rt.infiniteLab = lab
+	refused(call(&w, 3)) // a configured lab file alone cannot authorize the socket
+	w.lotusLabPeerVerified = true
+	other.lotusLabPeerVerified = true
 	other.legacyBatchPreview = false
 	refused(call(&other, 3))
 	other.legacyBatchPreview = true

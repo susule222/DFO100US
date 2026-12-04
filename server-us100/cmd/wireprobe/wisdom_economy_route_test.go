@@ -95,7 +95,8 @@ func TestWisdomEarnedEconomyFundsOriginalEntry(t *testing.T) {
 	}
 	cmd := func(at time.Time, args ...uint32) []outboundPacket {
 		t.Helper()
-		p, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(protocol.EventIDWisdomSimulator, args...), at)
+		body := nativeEventQueryPlain(t, makeEventCMD(protocol.EventIDWisdomSimulator, args...))
+		p, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, body, at)
 		if err != nil {
 			t.Fatal(err)
 		}

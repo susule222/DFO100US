@@ -28,6 +28,7 @@ type pixelEncounterReplay struct {
 	starter  catalog.PixelStarterCombat
 	duel     pixelSourceDuel
 	durable  bool // verified world scene only; older fixture replays are unchanged
+	koHold   time.Duration
 }
 
 type pixelEncounterRound struct {
@@ -64,10 +65,16 @@ func (r *pixelEncounterReplay) stage(ctx context.Context, owner storage.PixelFat
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var id [16]byte
+	recovered := r.durable && r.koHold > 0 && !r.duel.koAt.IsZero() && !now.Before(r.duel.koAt.Add(r.koHold))
 	if owner != r.view.who || spawn < 0 || spawn >= len(r.roster.Spawns) || now.IsZero() ||
 		now.Before(r.respawns[spawn]) || now.Before(r.active.last) ||
-		(r.active.day != "" && (!r.active.committed || day < r.active.day)) {
+		(r.active.day != "" && (!r.active.committed && !recovered || day < r.active.day)) {
 		return id, fmt.Errorf("Pixel scene is not ready for this spawn")
+	}
+	if r.durable && r.koHold > 0 {
+		if err := r.store.CheckPixelWorldKO(ctx, owner, "", now); err != nil {
+			return id, err
+		}
 	}
 	view, err := r.store.ReadPixelCandidateView(ctx, owner, day, r.view.fatigue)
 	if err != nil {
@@ -98,6 +105,17 @@ func (r *pixelEncounterReplay) stage(ctx context.Context, owner storage.PixelFat
 	r.active = pixelEncounterRound{key: id, spawn: spawn, day: day, hp: mob.InitialHP(), started: now, last: now}
 	r.duel = duel
 	return id, nil
+}
+
+func (r *pixelEncounterReplay) confirmPlayerKO(ctx context.Context, owner storage.PixelFatigueOwner, day string, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a := &r.active
+	if !r.durable || r.koHold == 0 || owner != r.view.who || day != a.day || a.committed ||
+		r.duel.playerHP != 0 || r.duel.koAt.IsZero() || now.Before(r.duel.koAt) || a.hp == 0 {
+		return fmt.Errorf("617 knockout was not witnessed by this scene")
+	}
+	return r.store.CheckPixelWorldKO(ctx, owner, hex.EncodeToString(a.key[:]), now)
 }
 
 // noteServerHit receives a local scene result after the caller computed the

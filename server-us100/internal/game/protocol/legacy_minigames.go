@@ -26,7 +26,18 @@ const (
 // legacyEventSize accepts an exact native body or the zero-filled tail of
 // the next 8-byte block. It intentionally rejects arbitrary zero extensions.
 func legacyEventSize(p []byte, n int) bool {
-	if len(p) != n && len(p) != (n+7)&^7 {
+	return legacyEventAlignedSize(p, n, 8)
+}
+
+// CMD681 selects cipher slot 9 (AREA, 16-byte wire alignment), unlike
+// CMD680's 8-byte slot. Decode each native action's known field width; never
+// trim trailing zero words, which may be genuine fields (e.g. menu index 0).
+func legacyEventQuerySize(p []byte, n int) bool {
+	return legacyEventAlignedSize(p, n, 16)
+}
+
+func legacyEventAlignedSize(p []byte, n, align int) bool {
+	if len(p) != n && len(p) != (n+align-1)&^(align-1) {
 		return false
 	}
 	for _, b := range p[n:] {
@@ -51,7 +62,7 @@ func DecodeAradPassUIAction(cmd uint16, p []byte) (AradPassUIAction, error) {
 	case cmd == 680 && legacyEventSize(p, 12) && binary.LittleEndian.Uint32(p) == EventIDAradPass:
 		x.Action, x.Index = binary.LittleEndian.Uint32(p[4:]), binary.LittleEndian.Uint32(p[8:])
 		return x, nil
-	case cmd == 681 && legacyEventSize(p, 8) && binary.LittleEndian.Uint32(p) == EventIDAradPass:
+	case cmd == 681 && legacyEventQuerySize(p, 8) && binary.LittleEndian.Uint32(p) == EventIDAradPass:
 		x.Action = binary.LittleEndian.Uint32(p[4:])
 		if x.Action == 5 || x.Action == 6 {
 			return x, nil
@@ -64,7 +75,7 @@ func DecodeAradPassUIAction(cmd uint16, p []byte) (AradPassUIAction, error) {
 // SetPassCharConfirm popup (0x140e3d2db). Selector is the menu tree value,
 // NOT an authenticated character ID or necessarily a displayed position.
 func DecodeAradRoyalSelection(cmd uint16, p []byte) (uint32, error) {
-	if cmd == CmdAradRoyalSelection && legacyEventSize(p, 12) &&
+	if cmd == CmdAradRoyalSelection && legacyEventQuerySize(p, 12) &&
 		binary.LittleEndian.Uint32(p) == EventIDAradPass && binary.LittleEndian.Uint32(p[4:]) == 1 {
 		if selector := binary.LittleEndian.Uint32(p[8:]); selector != AradRoyalNoSelector {
 			return selector, nil
@@ -194,7 +205,7 @@ func DecodeLotusUIAction(p []byte) (LotusUIAction, error) {
 	if r.Op == LotusChoice {
 		width = 12
 	}
-	if !legacyEventSize(p, width) {
+	if !legacyEventQuerySize(p, width) {
 		return LotusUIAction{}, fmt.Errorf("invalid Lotus action size or padding")
 	}
 	if r.Op == LotusChoice {
@@ -304,7 +315,7 @@ func LotusTokenUpdate(count uint32) ([]byte, error) {
 // decoder is limited to the one-word envelope, not the whole sender. Reject
 // wider requests until their specific callsite, meaning and size are known.
 func DecodeWisdomSimulatorAction(p []byte) (uint32, error) {
-	if !legacyEventSize(p, 8) || binary.LittleEndian.Uint32(p) != EventIDWisdomSimulator {
+	if !legacyEventQuerySize(p, 8) || binary.LittleEndian.Uint32(p) != EventIDWisdomSimulator {
 		return 0, fmt.Errorf("invalid Wisdom Simulator action")
 	}
 	return binary.LittleEndian.Uint32(p[4:]), nil

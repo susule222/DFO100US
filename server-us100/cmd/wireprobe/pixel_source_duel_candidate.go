@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 type pixelSourceDuel struct {
 	playerHP, sequence uint32
 	nextEnemy          time.Time
+	koAt               time.Time
 }
 
 type pixelDuelHit struct {
@@ -76,6 +79,15 @@ func (r *pixelEncounterReplay) starterContact(owner storage.PixelFatigueOwner, k
 		return pixelDuelHit{}, err
 	}
 	if mobAttack {
+		if hit >= d.playerHP && r.durable && r.koHold > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := r.store.RecordPixelWorldKO(ctx, owner, hex.EncodeToString(a.key[:]), at)
+			cancel()
+			if err != nil {
+				return pixelDuelHit{}, err
+			}
+			d.koAt = at
+		}
 		d.playerHP -= min(hit, d.playerHP)
 		d.nextEnemy = at.Add(time.Duration(m.AttackMS) * time.Millisecond)
 		a.last = at
