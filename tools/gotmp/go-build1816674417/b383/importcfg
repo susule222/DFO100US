@@ -1,0 +1,13 @@
+# import config
+packagefile bufio=D:\DNF project\service\100服务端\100us\tools\gocache\c0\c0076d9d5e0749dd4d8d3ed8261e8e52dc16c42a21b224fd196718820783345d-d
+packagefile bytes=D:\DNF project\service\100服务端\100us\tools\gocache\c6\c609a204aaec4b4911654b5957914792eeb751cb4ee01ae15e1afe3361b05b11-d
+packagefile dfolan/internal/game/dnfpb=D:\DNF project\service\100服务端\100us\tools\gocache\8b\8bb7b9bbf43273b5dc42042acfcd73d94e647e60399cc4cb3463d6cca701762a-d
+packagefile dfolan/internal/game/protocol=D:\DNF project\service\100服务端\100us\tools\gocache\81\810754eafb5695674983e92d47de2fbe93aacc737a1e5994532ea6696ec2d4a5-d
+packagefile dfolan/internal/game/wire=D:\DNF project\service\100服务端\100us\tools\gocache\cb\cbd926abf6298b198b3313df4fcc642081b597dcd15cb2dfb11f5c4321ce3555-d
+packagefile encoding/binary=D:\DNF project\service\100服务端\100us\tools\gocache\f2\f28479b64f776ebdc19e3ee302d15d5dd7ae78aa4712f047aa78b8b9f8878765-d
+packagefile encoding/hex=D:\DNF project\service\100服务端\100us\tools\gocache\d5\d5470c2adfbb026a78137a13513b8b6f38b58271ba2c696e7e6d452e89ba5770-d
+packagefile encoding/json=D:\DNF project\service\100服务端\100us\tools\gocache\b4\b481a50b4984d89913124c49e34c06c7cbe477f753a4caecaadba6291360ce92-d
+packagefile fmt=D:\DNF project\service\100服务端\100us\tools\gocache\20\207f6635331b9a1c4d35dd7629029b2e850226585f05c753c5eca3310391c2be-d
+packagefile os=D:\DNF project\service\100服务端\100us\tools\gocache\6d\6d65fcdbe43fb8ca927d4bfc1e00f60426edb008458e1510d70d946c4507d746-d
+packagefile unicode/utf8=D:\DNF project\service\100服务端\100us\tools\gocache\9e\9e148e79b7b889009122b61a1d1d6e49f06c52ad46745f04d102848cfac79b54-d
+packagefile runtime=D:\DNF project\service\100服务端\100us\tools\gocache\c6\c68c1df726da3f3e04dbf7af34addaa5367a09c425515a338069b4693cace785-d

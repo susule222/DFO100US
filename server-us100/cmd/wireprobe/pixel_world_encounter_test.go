@@ -156,7 +156,7 @@ func testPixelWorldSettlement(t *testing.T, root string, credit bool) {
 	if !ok {
 		t.Fatal("source KO left the world context")
 	}
-	if _, changed, err := f.store.PreparePixelWorldEncounter(ctx, who, w.activityDay(done), rt.pixelOpen.fatigue,
+	if _, changed, err := f.store.PreparePixelWorldEncounter(ctx, who, w.pixelTrialDay(done), rt.pixelOpen.fatigue,
 		*rt.pixelOpen.encounters, spawn, hex.EncodeToString(key[:]), at, done, done,
 		func(storage.PixelCandidateView, bool) error { return errors.New("test NOTI2157 serialization failure") }); err == nil || changed ||
 		f.store.Database().Revision() != rev || f.store.CheckPixelWorldSpawn(ctx, who, spawn, done) != nil {
@@ -190,7 +190,7 @@ func testPixelWorldSettlement(t *testing.T, root string, credit bool) {
 		w.pixelWorldFight.view.base = bad
 		refuse(&w, observed, protocol.CmdEventQuery, body)
 		w.pixelWorldFight.view.base = good
-		if _, changed, err := f.store.PreparePixelWorldMaterialEncounter(ctx, who, w.activityDay(done), rt.pixelOpen.fatigue,
+		if _, changed, err := f.store.PreparePixelWorldMaterialEncounter(ctx, who, w.pixelTrialDay(done), rt.pixelOpen.fatigue,
 			*rt.pixelOpen.encounters, spawn, hex.EncodeToString(key[:]), at, done, observed, rt.pixelOpen.material,
 			func(view storage.PixelCandidateView, applied bool) error {
 				if !applied || view.GoblinMaterial != 1 {
@@ -201,7 +201,7 @@ func testPixelWorldSettlement(t *testing.T, root string, credit bool) {
 			f.store.CheckPixelWorldSpawn(ctx, who, spawn, observed) != nil {
 			t.Fatal("failed bag projection persisted a partial 617 transaction")
 		}
-		state, err := f.store.ReadPixelCandidateView(ctx, who, w.activityDay(done), rt.pixelOpen.fatigue)
+		state, err := f.store.ReadPixelCandidateView(ctx, who, w.pixelTrialDay(done), rt.pixelOpen.fatigue)
 		if err != nil || state.GoblinMaterial != 0 || state.EncounterKills != 0 || state.Fatigue.TotalEXP != 0 {
 			t.Fatalf("failed 617 bag projection was not atomic: %+v %v", state, err)
 		}

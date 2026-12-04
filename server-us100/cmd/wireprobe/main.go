@@ -1094,6 +1094,7 @@ func main() {
 			"candidate_historical_wisdom": true, "candidate_pixel_open": true, "candidate_lotus_infinite_lab": lotus != nil && lotus.infiniteLab.verified,
 			"candidate_pixel_material_evidence": wisdom.pixelOpen.material != (catalog.PixelGoblinMaterial{}),
 			"candidate_pixel_fatigue_potion":    wisdom.pixelOpen.potion.Path != "",
+			"candidate_pixel_mission_mail":      wisdom.pixelOpen.missionMail != nil,
 			"candidate_welcome_mining_atomic":   wisdom.mining != nil && legacyPreviewPolicy.Extra.SeriaWelcomeEnabled,
 			"candidate_welcome_mining_mail":     wisdom.miningMail != nil && spacetime != nil && legacyPreviewPolicy.Extra.SeriaWelcomeEnabled,
 			"candidate_wisdom_arcade_evidence":  wisdom.arcade != nil,

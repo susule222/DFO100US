@@ -20,6 +20,7 @@ type LegacyPreviewMailbox struct {
 	Summer        *SummerMailScope
 	Mining        *WelcomeMiningMailScope
 	Wisdom        *WisdomQuestMailScope
+	Pixel         *PixelMissionMailScope
 	Passes        []LegacyPassFlow
 }
 
@@ -37,12 +38,17 @@ type previewMailRecord struct {
 	summer *summerMailRecord
 	mining *welcomeMiningMailRecord
 	wisdom *wisdomQuestMailRecord
+	pixel  *previewPixelMissionMail
 }
 
 func (m LegacyPreviewMailbox) sources(now time.Time) ([]passMailboxSource, bool, error) {
 	if m.Account <= 0 || m.Role <= 0 || len(m.Source) != 64 || now.IsZero() ||
-		(m.Summer == nil && m.Mining == nil && m.Wisdom == nil && len(m.Passes) == 0) {
+		(m.Summer == nil && m.Mining == nil && m.Wisdom == nil && m.Pixel == nil && len(m.Passes) == 0) {
 		return nil, false, fmt.Errorf("invalid isolated mailbox owner or sources")
+	}
+	if s := m.Pixel; s != nil && (!s.valid() || s.Owner.Account != m.Account ||
+		s.Owner.Role != m.Role || s.Owner.Source != m.Source) {
+		return nil, false, fmt.Errorf("invalid isolated 617 mailbox owner or source")
 	}
 	if w := m.Wisdom; w != nil && (!w.valid() || w.Owner.Account != m.Account ||
 		w.Owner.Role != m.Role || w.Owner.Source != m.Source) {
@@ -69,7 +75,7 @@ func (m LegacyPreviewMailbox) sources(now time.Time) ([]passMailboxSource, bool,
 			return nil, false, fmt.Errorf("invalid isolated summer mailbox source")
 		}
 		active := w.canCollect(now)
-		if !active && len(m.Passes) == 0 && m.Mining == nil && m.Wisdom == nil {
+		if !active && len(m.Passes) == 0 && m.Mining == nil && m.Wisdom == nil && m.Pixel == nil {
 			return nil, false, fmt.Errorf("summer mailbox season has not started")
 		}
 		return p, active, nil
@@ -147,6 +153,19 @@ func previewMailboxRecords(tx *db100.Tx, m LegacyPreviewMailbox, sources []passM
 			}
 		}
 	}
+	if m.Pixel != nil {
+		r, exists, err := readPreviewPixelMissionMail(tx, *m.Pixel, now)
+		if err != nil {
+			return row, nil, err
+		}
+		if exists && (!onlyPending || r.msg.Collected.IsZero()) {
+			x := r.msg
+			if _, exists := found[x.ID]; exists {
+				return row, nil, fmt.Errorf("overlapping preview mailbox IDs")
+			}
+			found[x.ID] = previewMailRecord{view: LegacyPreviewMail{x.ID, 617, x.Template, x.Amount, x.Title, x.Body, x.Created}, pixel: &r}
+		}
+	}
 	return row, found, nil
 }
 
@@ -189,25 +208,25 @@ func (s *Store) ListLegacyPreviewMailbox(ctx context.Context, m LegacyPreviewMai
 func (s *Store) CollectLegacyPreviewMailbox(ctx context.Context, m LegacyPreviewMailbox, now time.Time, ids []uint64,
 	grantSummer func(Character, uint32) (json.RawMessage, error),
 	grantPass func(Character, catalog.LegacyPassItem, uint32) (json.RawMessage, error),
-	grantMining func(Character, catalog.LootItem, uint32) (json.RawMessage, error),
+	grantSourceStack func(Character, catalog.LootItem, uint32) (json.RawMessage, error),
 	prepare func(Character) error,
 ) (saved Character, n int, err error) {
 	if prepare == nil || m.Wisdom != nil {
 		return Character{}, 0, fmt.Errorf("missing preview wallet-aware packet encoder")
 	}
-	return s.CollectLegacyPreviewMailboxWithWallet(ctx, m, now, ids, grantSummer, grantPass, grantMining,
+	return s.CollectLegacyPreviewMailboxWithWallet(ctx, m, now, ids, grantSummer, grantPass, grantSourceStack,
 		func(c Character, _ *uint32) error { return prepare(c) })
 }
 
 func (s *Store) CollectLegacyPreviewMailboxWithWallet(ctx context.Context, m LegacyPreviewMailbox, now time.Time, ids []uint64,
 	grantSummer func(Character, uint32) (json.RawMessage, error),
 	grantPass func(Character, catalog.LegacyPassItem, uint32) (json.RawMessage, error),
-	grantMining func(Character, catalog.LootItem, uint32) (json.RawMessage, error),
+	grantSourceStack func(Character, catalog.LootItem, uint32) (json.RawMessage, error),
 	prepare func(Character, *uint32) error,
 ) (saved Character, n int, err error) {
 	sources, summer, err := m.sources(now)
 	if err != nil || len(ids) < 1 || len(ids) > 64 || prepare == nil ||
-		(summer && grantSummer == nil) || (len(sources) > 0 && grantPass == nil) || (m.Mining != nil && grantMining == nil) {
+		(summer && grantSummer == nil) || (len(sources) > 0 && grantPass == nil) || ((m.Mining != nil || m.Pixel != nil) && grantSourceStack == nil) {
 		return Character{}, 0, fmt.Errorf("invalid preview attachment request")
 	}
 	err = s.db.Mutate(func(tx *db100.Tx) error {
@@ -266,12 +285,22 @@ func (s *Store) CollectLegacyPreviewMailboxWithWallet(ctx context.Context, m Leg
 				if !ok {
 					return fmt.Errorf("512 attachment item does not match the paired PVF")
 				}
-				next, err = grantMining(saved, item, a.msg.Amount)
+				next, err = grantSourceStack(saved, item, a.msg.Amount)
 				if err != nil {
 					return err
 				}
 				a.msg.Collected = now.UTC()
 				table, key, record = welcomeMiningOutbox, a.key, a.msg
+			} else if a := r.pixel; a != nil {
+				if !a.msg.Collected.IsZero() {
+					continue
+				}
+				next, err = grantSourceStack(saved, a.item, a.msg.Amount)
+				if err != nil {
+					return err
+				}
+				a.msg.Collected = now.UTC()
+				table, key, record = pixelMissionMailTable, a.key, a.msg
 			} else if a := r.wisdom; a != nil {
 				balance, collected, err := collectWisdomQuestAttachment(tx, *m.Wisdom, *a, now)
 				if err != nil {

@@ -64,8 +64,41 @@ func testCombinedLegacyPreviewWorldMailbox(t *testing.T, mining, wisdom bool) {
 		t.Fatal(err)
 	}
 	for _, flow := range flows {
-		if _, made, err := f.store.EnqueueLegacyPassReward(ctx, flow, f.account, role.ID, now, 0, 1); err != nil || !made {
-			t.Fatalf("missing committed %d source mail: %v", flow.Rules.Event, err)
+		// Prove the same mailbox consumes the outbox from the real request
+		// shape, not only a row inserted through the storage convenience
+		// API. The opaque login status remains an explicit offline fixture.
+		when, err := flow.Season.Periods(flow.Rules, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var action []byte
+		for _, r := range flow.Rules.Rewards {
+			if r.Track == 0 && r.Slot == 1 {
+				action = makeEventCMD(uint32(flow.Rules.Event), r.Track, r.Level)
+				break
+			}
+		}
+		base := legacyPassStatusBase{account: f.account, actor: role.ID, source: flow.Source, period: when}
+		var packets []outboundPacket
+		var count int
+		var refresh uint16
+		switch flow.Rules.Event {
+		case 516:
+			base.body = bytes.Repeat([]byte{0xc7}, protocol.AradPassStatusBytes)
+			refresh = protocol.NotiAradPassMain
+			packets, count, err = planCandidateAradPassClaim(ctx, f.store, flow, f.account, role.ID, now, base, protocol.CmdEventAction, action)
+		case 802:
+			base.body = bytes.Repeat([]byte{0xc7}, protocol.NewCharacterPassStatusBytes)
+			refresh = protocol.NotiNewCharacterPass
+			st, readErr := f.store.ReadBlitzPassProgress(ctx, flow, f.account, role.ID, now)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			setBlitzFixtureMissionRows(base.body, st, when)
+			packets, count, err = planCandidateBlitzLevelClaim(ctx, f.store, flow, f.account, role.ID, now, base, protocol.CmdEventAction, action)
+		}
+		if err != nil || count != 1 || len(packets) != 2 || packets[0].ID != protocol.CmdEventAction || packets[1].ID != refresh {
+			t.Fatalf("missing original-shaped %d queued claim: %d %v", flow.Rules.Event, count, err)
 		}
 	}
 	policy := events.Neutral()

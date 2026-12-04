@@ -1,0 +1,10 @@
+{
+	"Patterns": {
+		"neo_rentals_us100.json": [
+			"neo_rentals_us100.json"
+		]
+	},
+	"Files": {
+		"neo_rentals_us100.json": "D:\\DNF project\\service\\100服务端\\100us\\server-us100\\internal\\inventory\\neo_rentals_us100.json"
+	}
+}

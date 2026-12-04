@@ -11,6 +11,7 @@ import (
 
 	"dfolan/internal/catalog"
 	"dfolan/internal/db100"
+	"dfolan/internal/events"
 )
 
 const pixelMissionMailTable = "us224_pixel_mission_mail_candidate"
@@ -24,6 +25,43 @@ type PixelMissionMail struct {
 	Title, Body      string
 	Created          time.Time
 	Collected        time.Time
+}
+
+// PixelMissionMailScope exposes an already-earned attachment, not a claim
+// producer. The standalone candidate record ID never enters this API.
+type PixelMissionMailScope struct {
+	Owner      PixelFatigueOwner
+	Start, End time.Time
+	Prize      catalog.PixelKillMissionReward
+}
+
+type previewPixelMissionMail struct {
+	key  string
+	msg  PixelMissionMail
+	item catalog.LootItem
+}
+
+func (m PixelMissionMailScope) valid() bool {
+	_, _, _, _, hasPrize := m.Prize.Attachment()
+	_, err := pixelMedicineKey(m.Owner)
+	return err == nil && hasPrize && m.Owner.Season == events.SummerSeasonKey(m.Start) &&
+		m.Start.Unix() > 0 && m.End.Sub(m.Start) == 42*24*time.Hour
+}
+
+func readPreviewPixelMissionMail(tx *db100.Tx, m PixelMissionMailScope, now time.Time) (r previewPixelMissionMail, found bool, err error) {
+	key, expect, item, _, err := pixelKillMissionMail(m.Owner, m.Prize)
+	if err != nil {
+		return r, false, err
+	}
+	old, found, err := readPixelKillMissionMail(tx, key, expect)
+	if err != nil || !found {
+		return r, false, err
+	}
+	if old.Created.Before(m.Start) || !old.Created.Before(m.End) || now.Before(old.Created) ||
+		(!old.Collected.IsZero() && now.Before(old.Collected)) {
+		return r, false, fmt.Errorf("617 attachment did not originate in the paired trial")
+	}
+	return previewPixelMissionMail{key, old, item}, true, nil
 }
 
 func pixelKillMissionMail(who PixelFatigueOwner, rules catalog.PixelKillMissionReward) (string, PixelMissionMail, catalog.LootItem, uint16, error) {

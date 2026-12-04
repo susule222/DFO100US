@@ -77,7 +77,7 @@ func (w *worldSession) stagePixelWorldStarter(ctx context.Context, spawn int, no
 	if !ok || w.wisdom.pixelOpen.encounters == nil || !w.pixelOpenView.coldTrial || w.pixelOpenView.who != who {
 		return empty, fmt.Errorf("617 encounter requires the matched world/source")
 	}
-	day := w.activityDay(now)
+	day := w.pixelTrialDay(now)
 	if w.pixelOpenedDay != day {
 		return empty, fmt.Errorf("617 native window has not been refreshed")
 	}
@@ -101,7 +101,7 @@ func (w *worldSession) stagePixelWorldStarter(ctx context.Context, spawn int, no
 
 func (w *worldSession) pixelWorldContact(key [16]byte, sequence uint32, mobAttack bool, x, y uint32, now time.Time) (pixelDuelHit, error) {
 	who, ok := w.pixelTrialScope(now)
-	if !ok || w.pixelWorldFight == nil || w.pixelOpenedDay != w.activityDay(now) {
+	if !ok || w.pixelWorldFight == nil || w.pixelOpenedDay != w.pixelTrialDay(now) {
 		return pixelDuelHit{}, fmt.Errorf("617 contact has no current local scene")
 	}
 	return w.pixelWorldFight.starterContact(who, key, sequence, mobAttack, x, y, now)

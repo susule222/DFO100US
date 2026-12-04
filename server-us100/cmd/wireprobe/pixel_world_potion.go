@@ -39,7 +39,7 @@ func (w *worldSession) usePixelFatiguePotionAt(p, rawFrame []byte, now time.Time
 	defer cancel()
 	var plan []outboundPacket
 	trial := w.wisdom.pixelOpen
-	saved, _, err := w.characters.Store.PreparePixelFatiguePotion(ctx, who, w.activityDay(now), trial.fatigue,
+	saved, _, err := w.characters.Store.PreparePixelFatiguePotion(ctx, who, w.pixelTrialDay(now), trial.fatigue,
 		fmt.Sprintf("%x", sum[:16]), trial.potion, pixelFatigueBagDebit(r.Slot),
 		func(role storage.Character, view storage.PixelCandidateView, applied bool) error {
 			bag, err := inventory.ReadBag(role.State)

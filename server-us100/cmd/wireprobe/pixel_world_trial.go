@@ -15,17 +15,27 @@ import (
 )
 
 type pixelOpenTrial struct {
-	source     string
-	window     events.SummerAttendancePolicy
-	fatigue    catalog.LegacyPixelRules
-	medicine   catalog.PixelMedicineRules
-	gear       catalog.PixelStarterEquipment
-	town       catalog.PixelTownBootstrap
-	combat     catalog.PixelStarterCombat
-	mission    catalog.PixelKillMission
-	encounters *catalog.PixelEncounterCatalog
-	material   catalog.PixelGoblinMaterial
-	potion     catalog.ScriptRecord
+	source      string
+	window      events.SummerAttendancePolicy
+	fatigue     catalog.LegacyPixelRules
+	medicine    catalog.PixelMedicineRules
+	gear        catalog.PixelStarterEquipment
+	town        catalog.PixelTownBootstrap
+	combat      catalog.PixelStarterCombat
+	mission     catalog.PixelKillMission
+	missionMail *catalog.PixelKillMissionReward
+	encounters  *catalog.PixelEncounterCatalog
+	material    catalog.PixelGoblinMaterial
+	potion      catalog.ScriptRecord
+}
+
+func (w *worldSession) pixelTrialDay(now time.Time) string {
+	if w != nil && w.wisdom != nil && w.wisdom.pixelOpen != nil && w.wisdom.pixelOpen.missionMail != nil {
+		// The original Arcade Legend Online clock resets at 09:00 UTC,
+		// not at the ordinary character's configured reset.
+		return now.UTC().Add(-9 * time.Hour).Format(time.DateOnly)
+	}
+	return w.activityDay(now)
 }
 
 func loadPixelOpenTrial(path, clientDigest, source string, window events.SummerAttendancePolicy) (*pixelOpenTrial, error) {
@@ -104,7 +114,7 @@ func (w *worldSession) pixelTrialAdvertised(now time.Time) bool {
 	if w.pixelOpenView.who == who && w.pixelOpenView.coldTrial {
 		return true
 	}
-	p, store, day := w.wisdom.pixelOpen, w.characters.Store, w.activityDay(now)
+	p, store, day := w.wisdom.pixelOpen, w.characters.Store, w.pixelTrialDay(now)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	v, _, err := resumePixelColdTrial(ctx, store, who, p.fatigue, p.medicine, p.gear, p.town, p.combat, day, now)
@@ -135,7 +145,7 @@ func (w *worldSession) pixelTrialInitPackets(now time.Time) []outboundPacket {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	status, err := w.pixelOpenView.prime(ctx, w.characters.Store, who, w.activityDay(now), now)
+	status, err := w.pixelOpenView.prime(ctx, w.characters.Store, who, w.pixelTrialDay(now), now)
 	if err != nil {
 		return nil
 	}
@@ -149,7 +159,7 @@ func (w *worldSession) handlePixelOpenTrial(ctx context.Context, cmd uint16, p [
 	if !ok || w.pixelOpenView.who != who || !w.pixelOpenView.coldTrial || err != nil || cmd != protocol.CmdEventQuery {
 		return refuse, nil
 	}
-	day := w.activityDay(now)
+	day := w.pixelTrialDay(now)
 	switch a.Action {
 	case protocol.PixelRefreshAction:
 		out, err := w.pixelOpenView.query(ctx, w.characters.Store, who, day, "", now, cmd, p)

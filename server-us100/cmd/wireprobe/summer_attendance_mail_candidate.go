@@ -19,7 +19,44 @@ func (w *worldSession) summerMailScope(start, end time.Time) storage.SummerMailS
 
 func (w *worldSession) legacyMailboxEnabled() bool {
 	return w != nil && (w.summerMailboxCandidate || (w.legacyBatchPreview && len(w.legacyPassMailFlows) != 0) ||
-		w.welcomeMiningMailScope() != nil || w.wisdomQuestMailScope() != nil)
+		w.welcomeMiningMailScope() != nil || w.wisdomQuestMailScope() != nil || w.pixelMissionMailScope() != nil)
+}
+
+func (w *worldSession) pixelMissionMailScope() *storage.PixelMissionMailScope {
+	if w == nil || !w.legacyBatchPreview || w.wisdom == nil || !w.wisdom.combinedClient ||
+		w.wisdom.pixelOpen == nil || w.wisdom.pixelOpen.missionMail == nil || w.characters == nil || w.characters.Store == nil ||
+		w.loot == nil || w.loot.Store != w.characters.Store || w.account <= 0 || w.role.ID <= 0 || w.role.AccountID != w.account ||
+		w.role.ConfigVersion != w.wisdom.source || w.loot.Catalog.Source.Checksum != w.wisdom.source {
+		return nil
+	}
+	start, end, _ := w.wisdom.pixelOpen.window.ActiveWindow(time.Time{})
+	if start.IsZero() || end.Sub(start) != 42*24*time.Hour {
+		return nil
+	}
+	return &storage.PixelMissionMailScope{Owner: storage.PixelFatigueOwner{Account: w.account, Role: w.role.ID,
+		Source: w.wisdom.source, Season: events.SummerSeasonKey(start)}, Start: start, End: end, Prize: *w.wisdom.pixelOpen.missionMail}
+}
+
+func (w *worldSession) grantPreviewSourceAttachment(role storage.Character, item catalog.LootItem, amount uint32) (json.RawMessage, error) {
+	if item.ID != catalog.PixelKillMissionRewardItem {
+		return w.grantWelcomeMiningAttachment(role, item, amount)
+	}
+	scope := w.pixelMissionMailScope()
+	if scope == nil || role.ID != scope.Owner.Role || role.AccountID != scope.Owner.Account ||
+		role.ConfigVersion != scope.Owner.Source || item.Kind != "stackable" || !item.RewardOnly ||
+		item.StackableType != "[waste]" || amount != 1 {
+		return nil, fmt.Errorf("invalid paired 617 attachment")
+	}
+	bag, err := inventory.ReadBag(role.State)
+	if err != nil {
+		return nil, err
+	}
+	bag, _, err = bag.Add(catalog.LootCatalog{Source: w.loot.Catalog.Source,
+		Items: map[uint32]catalog.LootItem{item.ID: item}}, w.loot.BagRules, item.ID, amount)
+	if err != nil {
+		return nil, err
+	}
+	return inventory.SaveBag(role.State, bag)
 }
 
 func (w *worldSession) wisdomQuestMailScope() *storage.WisdomQuestMailScope {
@@ -59,6 +96,7 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 		scope.Passes = w.legacyPassMailFlows
 		scope.Mining = w.welcomeMiningMailScope()
 		scope.Wisdom = w.wisdomQuestMailScope()
+		scope.Pixel = w.pixelMissionMailScope()
 	}
 	store := w.characters.Store
 	switch cmd {
@@ -72,6 +110,15 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 		}
 		items := make([]protocol.PassMailboxListEntry, 0, len(mail))
 		for _, m := range mail {
+			if uint32(m.Event) == protocol.EventIDPixelWarrior {
+				if scope.Pixel == nil || m.Template != catalog.PixelKillMissionRewardItem ||
+					m.Title != "event_617_mail_title_02" || m.Body != "event_617_mail_msg_02" {
+					return nil, fmt.Errorf("unpaired 617 reward attachment")
+				}
+				items = append(items, protocol.PassMailboxListEntry{ID: m.ID, Template: m.Template, Amount: m.Amount,
+					Label: "Arcade Legend Online", Body: "Your limited mission reward is attached."})
+				continue
+			}
 			if uint32(m.Event) == protocol.EventIDWisdomSimulator {
 				if scope.Wisdom == nil || m.Template != catalog.WisdomStoneTemplate {
 					return nil, fmt.Errorf("unpaired simulator wallet attachment")
@@ -102,7 +149,7 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 			items = append(items, item)
 		}
 		var list []byte
-		if scope.Wisdom == nil {
+		if scope.Wisdom == nil && scope.Pixel == nil {
 			list, err = protocol.PassMailboxFullList(items)
 		} else {
 			list, err = protocol.WisdomPreviewMailboxFullList(items)
@@ -142,7 +189,7 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 			func(role storage.Character, template uint32) (json.RawMessage, error) {
 				state, _, err := w.prepareSummerReward(role, template)
 				return state, err
-			}, passBag.Grant, w.grantWelcomeMiningAttachment, func(role storage.Character, stones *uint32) error {
+			}, passBag.Grant, w.grantPreviewSourceAttachment, func(role storage.Character, stones *uint32) error {
 				bag, err := inventory.ReadBag(role.State)
 				if err != nil {
 					return err

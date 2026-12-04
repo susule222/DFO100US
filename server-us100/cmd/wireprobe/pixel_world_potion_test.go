@@ -66,7 +66,7 @@ func TestPixelWorldFatiguePotionNative507(t *testing.T) {
 			break
 		}
 	}
-	day := w.activityDay(now)
+	day := w.pixelTrialDay(now)
 	spend := func(key string, wantEXP uint64) {
 		t.Helper()
 		state, applied, err := f.store.SettlePixelEncounter(ctx, who, day, rt.pixelOpen.fatigue, *rt.pixelOpen.encounters, spawn, key)

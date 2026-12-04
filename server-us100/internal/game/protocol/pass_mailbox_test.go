@@ -121,6 +121,7 @@ func TestPassMailboxFitsAllFourPreviewSources(t *testing.T) {
 		rows = append(rows, PassMailboxListEntry{ID: uint64(173 + i), Template: 50051693, Amount: 1500,
 			Label: "Wisdom Simulator", Body: "Quest reward attached."})
 	}
+	rows = append(rows, PassMailboxListEntry{ID: 213, Template: 50081934, Amount: 1, Label: "Arcade Legend Online", Body: "Reward."})
 	for i := range rows {
 		rows[i].Body = "Reward."
 		switch rows[i].Label {
@@ -131,11 +132,11 @@ func TestPassMailboxFitsAllFourPreviewSources(t *testing.T) {
 		}
 	}
 	out, err = WisdomPreviewMailboxFullList(rows)
-	if err != nil || len(out) > 63*1024 || out[0] != 212 || out[1] != 0 {
-		t.Fatalf("five ledgers do not fit one bounded inbox: %d bytes, %v", len(out), err)
+	if err != nil || len(out) > 63*1024 || out[0] != 213 || out[1] != 0 {
+		t.Fatalf("six ledgers do not fit one bounded inbox: %d bytes, %v", len(out), err)
 	}
 	extra := rows[0]
-	extra.ID = 213
+	extra.ID = 214
 	if _, err := WisdomPreviewMailboxFullList(append(rows, extra)); err == nil {
 		t.Fatal("4165 expanded preview accepted an unbounded row count")
 	}

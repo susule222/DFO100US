@@ -15,8 +15,11 @@ import (
 	"time"
 
 	"dfolan/internal/catalog"
+	"dfolan/internal/character"
+	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
+	"dfolan/internal/loot"
 	"dfolan/internal/storage"
 )
 
@@ -103,8 +106,54 @@ func TestPixelStockKillRewardQueuesAndCollectsOneOrdinaryMail(t *testing.T) {
 	f := newPassFlowFixture(t, 516)
 	ctx := context.Background()
 	role, peer := f.role(t, "PixelMBox", 1, 4), f.role(t, "PixelOther", 1, 4)
+	role.WireID, peer.WireID = 45, 46
 	owner := storage.PixelFatigueOwner{Account: role.AccountID, Role: role.ID, Source: role.ConfigVersion, Season: "1796342400"}
 	at := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	var combined *worldSession
+	var walletMailID uint64
+	dayAt := func(t time.Time) string { return t.Format(time.DateOnly) }
+	if root := os.Getenv("US100_TEST_LEGACY_COMBINED_PREVIEW"); root != "" {
+		rt, err := loadWisdomPreview(filepath.Join(root, "wisdom-combined-profile.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rt.pixelOpen.missionMail != nil {
+			var cat catalog.LootCatalog
+			cat.Source.Checksum = rt.source
+			combined = &worldSession{account: f.account, role: role, legacyBatchPreview: true, wisdom: rt,
+				characters: &character.Service{Store: f.store}, loot: &loot.Service{Store: f.store, Catalog: cat, BagRules: f.bag.Rules}}
+			sc := combined.pixelMissionMailScope()
+			if sc == nil || !sc.Start.Before(at) || !sc.End.After(at.AddDate(0, 0, 29)) {
+				t.Fatal("paired candidate period cannot reach the finite mission without extra fatigue")
+			}
+			owner = sc.Owner
+			dayAt = combined.pixelTrialDay
+			threshold := time.Date(at.Year(), at.Month(), at.Day(), 9, 0, 0, 0, time.UTC)
+			if dayAt(threshold.Add(-time.Nanosecond)) == dayAt(threshold) ||
+				dayAt(threshold) != dayAt(threshold.In(time.FixedZone("Unrelated", 8*3600))) {
+				t.Fatal("617 daily reset is not aligned to 09:00 UTC")
+			}
+			ws := combined.wisdomQuestMailScope()
+			if ws == nil {
+				t.Fatal("missing 4165 companion to the paired Pixel mail")
+			}
+			if _, _, err := f.store.MutateWisdomSimulator(ctx, f.account, role.ID, rt.source, ws.Owner.Season, "mixed-quest-fixture",
+				func(p *events.WisdomState) error { p.NaturalMythic = true; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			day := at.Format(time.DateOnly)
+			if _, made, err := f.store.PrepareWisdomQuestMail(ctx, *ws, storage.WisdomRunPeriod{Day: day, Week: day}, at,
+				rt.rules, 2, func(events.WisdomState) error { return nil }); err != nil || !made {
+				t.Fatalf("could not stage the companion attachment: %v", err)
+			}
+			list, err := f.store.ListLegacyPreviewMailbox(ctx, storage.LegacyPreviewMailbox{Account: f.account, Role: role.ID,
+				Source: rt.source, Wisdom: ws, Pixel: sc}, at)
+			if err != nil || len(list) != 1 || list[0].Event != 4165 {
+				t.Fatalf("invalid starting inbox: %+v %v", list, err)
+			}
+			walletMailID = list[0].ID
+		}
+	}
 	base := make([]byte, protocol.PixelSnapshotSize)
 	base[0], base[0x4e] = 1, 1
 	base[0x708] = 0xbe
@@ -131,7 +180,7 @@ func TestPixelStockKillRewardQueuesAndCollectsOneOrdinaryMail(t *testing.T) {
 	}
 	request := makeEventCMD(protocol.EventIDPixelWarrior, uint32(protocol.PixelLimitedMission), id)
 	claim := func(v pixelActivityReplay, who storage.PixelFatigueOwner, cmd uint16, body []byte) ([]outboundPacket, bool, error) {
-		return v.claimKillMission(ctx, f.store, who, prize, at.Format(time.DateOnly), at, cmd, body)
+		return v.claimKillMission(ctx, f.store, who, prize, dayAt(at), at, cmd, body)
 	}
 	reject := func(v pixelActivityReplay, who storage.PixelFatigueOwner, cmd uint16, body []byte) {
 		t.Helper()
@@ -153,7 +202,7 @@ func TestPixelStockKillRewardQueuesAndCollectsOneOrdinaryMail(t *testing.T) {
 	// Drive real settlement rules (50 source encounters per day, 3 fatigue
 	// each). No preloaded mission counter or mail; the final receipt matters.
 	for i := 0; i < 1499; i++ {
-		day := at.AddDate(0, 0, i/50).Format(time.DateOnly)
+		day := dayAt(at.AddDate(0, 0, i/50))
 		if _, done, err := f.store.SettlePixelEncounter(ctx, owner, day, b.Pixel, roster, 0, fmt.Sprintf("%032x", i+1)); err != nil || !done {
 			t.Fatalf("candidate encounter %d did not settle: %v", i, err)
 		}
@@ -161,7 +210,7 @@ func TestPixelStockKillRewardQueuesAndCollectsOneOrdinaryMail(t *testing.T) {
 	at = at.AddDate(0, 0, 29)
 	assertNotReady()
 	reject(view, owner, protocol.CmdEventAction, request)
-	if _, done, err := f.store.SettlePixelEncounter(ctx, owner, at.Format(time.DateOnly), b.Pixel, roster, 0, fmt.Sprintf("%032x", 1500)); err != nil || !done {
+	if _, done, err := f.store.SettlePixelEncounter(ctx, owner, dayAt(at), b.Pixel, roster, 0, fmt.Sprintf("%032x", 1500)); err != nil || !done {
 		t.Fatalf("last authorized kill did not settle: %v", err)
 	}
 	peerOwner := owner
@@ -239,9 +288,56 @@ func TestPixelStockKillRewardQueuesAndCollectsOneOrdinaryMail(t *testing.T) {
 	if _, _, err := badBag.collect(ctx, role, at, body); err == nil || f.store.Database().Revision() != rev {
 		t.Fatal("unmapped bag consumed the stored mail")
 	}
-	saved, out, err := replay.collect(ctx, role, at, body)
-	if err != nil || len(out) != 2 || out[0].ID != 14 || out[1].ID != protocol.CmdMailboxAttachments {
-		t.Fatalf("native ordinary attachment path failed: %+v %v", out, err)
+	var saved storage.Character
+	if combined == nil {
+		saved, out, err = replay.collect(ctx, role, at, body)
+		if err != nil || len(out) != 2 || out[0].ID != 14 || out[1].ID != protocol.CmdMailboxAttachments {
+			t.Fatalf("native ordinary attachment path failed: %+v %v", out, err)
+		}
+	} else {
+		// Fixture claim remains offline. Check that even its known sidecar
+		// ID cannot be used as a production/world CMD680 claim.
+		combined.pixelOpenView = view
+		combined.pixelOpenView.coldTrial = true
+		combined.pixelOpenedDay = dayAt(at)
+		if who, ok := combined.pixelTrialScope(at); !ok || who != owner {
+			t.Fatal("the 617 reward outlived the 4165 clock but was incorrectly disabled")
+		}
+		rejectPlan, err := combined.handleEventCommand(ctx, protocol.CmdEventAction, request, at)
+		if err != nil || len(rejectPlan) != 1 || rejectPlan[0].Payload[0] != 0 {
+			t.Fatal("fixture record ID was accidentally exposed on the stock client route")
+		}
+		list, err := combined.handleLegacyPreviewMailbox(ctx, protocol.CmdMailboxOpen, nil, at)
+		if err != nil || len(list) != 2 || list[0].Payload[0] != 2 ||
+			!bytes.Contains(list[0].Payload, []byte("Arcade Legend Online")) {
+			t.Fatalf("paired 617 reward missing from shared inbox: %v", err)
+		}
+		mixed := binary.LittleEndian.AppendUint32(nil, 2)
+		mixed = binary.LittleEndian.AppendUint64(mixed, walletMailID)
+		mixed = binary.LittleEndian.AppendUint64(mixed, m.ID)
+		mixed = append(mixed, 0, 0)
+		others := *combined
+		others.role = peer
+		if _, err := others.handleLegacyPreviewMailbox(ctx, protocol.CmdMailboxAttachments, mixed, at); err == nil {
+			t.Fatal("same account's second role took the mixed mail")
+		}
+		keep := combined.loot.BagRules
+		combined.loot.BagRules.Slots = nil
+		if p, err := combined.handleLegacyPreviewMailbox(ctx, protocol.CmdMailboxAttachments, mixed, at); err == nil ||
+			len(p) != 0 || f.store.Database().Revision() != rev {
+			t.Fatal("failed Pixel bag placement committed the already staged wallet")
+		}
+		combined.loot.BagRules = keep
+		for i := range 2 {
+			p, err := combined.handleLegacyPreviewMailbox(ctx, protocol.CmdMailboxAttachments, mixed, at)
+			wantWallet, _ := wisdomWalletPacket(1000)
+			if err != nil || len(p) != 3 || p[0].ID != 14 || !bytes.Equal(p[1].Payload, wantWallet.Payload) ||
+				p[2].ID != protocol.CmdMailboxAttachments || (i == 1 && rev != f.store.Database().Revision()) {
+				t.Fatalf("mixed inbox did not commit exactly once: %v", err)
+			}
+			rev = f.store.Database().Revision()
+		}
+		saved = combined.role
 	}
 	bag, err := inventory.ReadBag(saved.State)
 	if err != nil || len(bag.Items) != 1 || bag.Items[0].Template != 50081934 || bag.Items[0].Amount != 1 {
@@ -259,7 +355,7 @@ func TestPixelStockKillRewardQueuesAndCollectsOneOrdinaryMail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := fresh.prime(ctx, f.store, owner, at.Format(time.DateOnly), at)
+	p, err := fresh.prime(ctx, f.store, owner, dayAt(at), at)
 	s, frameErr := protocol.DecodePixelSnapshot(p.Payload)
 	row, rowErr := s.Mission(protocol.PixelLimitedMission, 2)
 	if err != nil || frameErr != nil || rowErr != nil || row != (protocol.PixelMissionRow{Progress: 1500, State: 1}) {

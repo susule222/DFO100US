@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -729,5 +731,129 @@ func TestSpacetimeWelcomeWeeklyBoxContainsRealSourceTicket(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("source box dropped a reward row: %+v", want)
+	}
+}
+
+func TestSpacetimeWelcomeWeeklyHistoryToOriginalBoxes(t *testing.T) {
+	root := os.Getenv("US100_TEST_LEGACY_COMBINED_PREVIEW")
+	if root == "" {
+		t.Skip("paired historical Newbie box archive required")
+	}
+	src := filepath.Join(filepath.Dir(root), "spacetime-weekly-welcome-r20", "01-50061510.stk")
+	original, err := os.ReadFile(src + ".bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stk := catalog.ScriptRecord{Path: "stackable/50061001/50061510.stk",
+		SHA256: fmt.Sprintf("%x", sha256.Sum256(original))}
+	raw, err := os.ReadFile(src + ".tokens.json")
+	if err != nil || json.Unmarshal(raw, &stk.Cells) != nil {
+		t.Fatalf("missing original Newbie box export: %v", err)
+	}
+	store, svc, role := setupBoosterTestStore(t, nil)
+	ctx := context.Background()
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put("characters", "50", map[string]any{
+			"id": 50, "account_id": role.AccountID, "wire_id": 2, "profession": role.Profession,
+			"config_version": role.ConfigVersion, "state": role.State,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := store.LiveCharacter(role.AccountID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	date := func(month time.Month, day, h int) time.Time { return time.Date(2022, month, day, h, 0, 0, 0, time.UTC) }
+	// These are isolated input cutoffs, not asserted maintenance-hour
+	// discoveries. The grant still respects the original STK expiry.
+	window := events.NewbieWeeklyWindow{AfterMarch22: date(time.March, 22, 11), BeforeApril19: date(time.April, 19, 6),
+		EarnFrom: date(time.April, 19, 13), EarnUntil: date(time.May, 31, 9)}
+	now := date(time.May, 9, 16)
+	facts := events.NewbieWeeklyFacts{Account: role.AccountID, CoveredFrom: window.AfterMarch22, CoveredThrough: date(time.May, 10, 10), Complete: true,
+		Logins: []time.Time{date(time.May, 6, 10), date(time.May, 6, 11), date(time.May, 7, 10), date(time.May, 8, 10)}}
+	for i := range 29 {
+		facts.Clears = append(facts.Clears, events.NewbieWeeklyClear{Run: fmt.Sprintf("replayed-%02d", i),
+			At: date(time.May, 8, 10).Add(time.Duration(i) * time.Minute), Optimal: true})
+	}
+	facts.Clears = append(facts.Clears, facts.Clears[0],
+		events.NewbieWeeklyClear{Run: "not-optimal", At: date(time.May, 8, 12)},
+		events.NewbieWeeklyClear{Run: "prior-week", At: date(time.May, 3, 8), Optimal: true})
+	grant := func(c storage.Character, item catalog.LootItem) (json.RawMessage, error) {
+		bag, err := inventory.ReadBag(c.State)
+		if err != nil {
+			return nil, err
+		}
+		bag, _, err = bag.Add(catalog.LootCatalog{Source: svc.Catalog.Source, Items: map[uint32]catalog.LootItem{item.ID: item}},
+			svc.BagRules, item.ID, 1)
+		if err != nil {
+			return nil, err
+		}
+		return inventory.SaveBag(c.State, bag)
+	}
+	issue := func(c storage.Character, f events.NewbieWeeklyFacts, at time.Time, goal storage.SpacetimeNewbieWeeklyGoal,
+		grant func(storage.Character, catalog.LootItem) (json.RawMessage, error)) (storage.Character, bool, error) {
+		return store.PrepareSpacetimeNewbieWeeklyBox(ctx, c.AccountID, c.ID, c.ConfigVersion, window, f, at, goal, stk, grant)
+	}
+	reject := func(f events.NewbieWeeklyFacts, at time.Time, goal storage.SpacetimeNewbieWeeklyGoal) {
+		t.Helper()
+		rev := store.Database().Revision()
+		if _, made, err := issue(role, f, at, goal, grant); made || err == nil || rev != store.Database().Revision() {
+			t.Fatal("unverified historical record granted a weekly box")
+		}
+	}
+	missing := facts
+	missing.Complete = false
+	reject(missing, now, storage.SpacetimeNewbieLogins)
+	missing = facts
+	missing.CoveredFrom = window.AfterMarch22.Add(time.Minute)
+	reject(missing, now, storage.SpacetimeNewbieLogins)
+	missing = facts
+	missing.Account++
+	reject(missing, now, storage.SpacetimeNewbieLogins)
+	veteran := facts
+	veteran.Logins = append(append([]time.Time(nil), facts.Logins...), window.AfterMarch22.Add(time.Hour))
+	reject(veteran, now, storage.SpacetimeNewbieLogins)
+	reject(facts, now, storage.SpacetimeNewbieClears)
+	reject(facts, date(time.May, 10, 9), storage.SpacetimeNewbieLogins)
+	reject(facts, date(time.May, 31, 9), storage.SpacetimeNewbieLogins)
+	facts.Clears = append(facts.Clears, events.NewbieWeeklyClear{Run: "thirtieth", At: date(time.May, 9, 11), Optimal: true})
+	if _, made, err := issue(role, facts, now, storage.SpacetimeNewbieLogins, func(storage.Character, catalog.LootItem) (json.RawMessage, error) {
+		return nil, errors.New("no output slot")
+	}); made || err == nil {
+		t.Fatal("failed box placement consumed the entitlement")
+	}
+	for _, goal := range []storage.SpacetimeNewbieWeeklyGoal{storage.SpacetimeNewbieLogins, storage.SpacetimeNewbieClears} {
+		next, made, err := issue(role, facts, now, goal, grant)
+		if !made || err != nil || next.ID != role.ID {
+			t.Fatalf("qualified historic box was not granted: %v", err)
+		}
+		role = next
+		if _, made, err := issue(peer, facts, now, goal, grant); made || err != nil {
+			t.Fatalf("weekly completion replay paid another character: %v", err)
+		}
+	}
+	bag, err := inventory.ReadBag(role.State)
+	if err != nil || len(bag.Items) != 1 || bag.Items[0].Template != catalog.SpacetimeNewbieWeeklyBox || bag.Items[0].Amount != 2 {
+		t.Fatalf("expected exactly the two original boxes: %+v %v", bag.Items, err)
+	}
+	for i := byte(0); i < 2; i++ {
+		var done bool
+		role, _, _, _, _, done, err = openBoosterBox(ctx, store, nil, svc, role.AccountID, role,
+			[]byte{'W', '3', i}, cmd160Plain(bag.Items[0].Slot, 1, 0), nil)
+		if !done || err != nil {
+			t.Fatalf("source box from historical replay did not open: %v", err)
+		}
+	}
+	bag, err = inventory.ReadBag(role.State)
+	want := map[uint32]uint32{50061519: 2, 50081872: 90, 50081870: 800, catalog.SpacetimeTicketAccount: 20}
+	for _, it := range bag.Items {
+		if want[it.Template] != it.Amount {
+			t.Fatalf("unexpected source reward: %+v", it)
+		}
+		delete(want, it.Template)
+	}
+	if err != nil || len(want) != 0 {
+		t.Fatalf("missing source award: %+v %v", want, err)
 	}
 }

@@ -46,7 +46,7 @@ func loadPixelWorldMaterial(path, client, source string) (catalog.PixelGoblinMat
 // There is no guessed roll or ground-pickup protocol in this bridge.
 func (w *worldSession) pixelWorldMaterialObserved(key [16]byte, item, amount uint16, at time.Time) error {
 	who, ok := w.pixelTrialScope(at)
-	if !ok || w.pixelWorldFight == nil || w.pixelOpenedDay != w.activityDay(at) ||
+	if !ok || w.pixelWorldFight == nil || w.pixelOpenedDay != w.pixelTrialDay(at) ||
 		w.pixelWorldFight.store != w.characters.Store {
 		return fmt.Errorf("617 material has no current local scene")
 	}

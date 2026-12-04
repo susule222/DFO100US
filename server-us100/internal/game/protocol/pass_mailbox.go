@@ -45,10 +45,10 @@ func PassMailboxFullList(rows []PassMailboxListEntry) ([]byte, error) {
 	return previewMailboxFullList(rows, 172, 56*1024)
 }
 
-// Used only for the combined disposable mailbox with up to 40 additional
-// (<=31 day candidate) Wisdom attachments. Do not infer a native limit.
+// Combined disposable inbox: up to 40 Wisdom attachments and the single
+// paired Pixel reward in addition to the original 172. Not a native limit.
 func WisdomPreviewMailboxFullList(rows []PassMailboxListEntry) ([]byte, error) {
-	return previewMailboxFullList(rows, 212, 63*1024)
+	return previewMailboxFullList(rows, 213, 63*1024)
 }
 
 func previewMailboxFullList(rows []PassMailboxListEntry, maxRows, maxBytes int) ([]byte, error) {

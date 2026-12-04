@@ -36,6 +36,7 @@ type wisdomPreviewProfile struct {
 	PixelEncounterProof string                        `json:"pixel_encounter_proof,omitempty"`
 	PixelMaterialProof  string                        `json:"pixel_material_proof,omitempty"`
 	PixelFatiguePotion  string                        `json:"pixel_fatigue_potion_proof,omitempty"`
+	PixelMissionMail    string                        `json:"pixel_mission_mail_proof,omitempty"`
 	WelcomeMiningProof  string                        `json:"welcome_mining_proof,omitempty"`
 	WelcomeMiningMail   string                        `json:"welcome_mining_mail_proof,omitempty"`
 }
@@ -280,6 +281,32 @@ func loadWisdomPreview(profile string) (*wisdomRuntime, error) {
 			return nil, err
 		}
 		rt.pixelOpen.potion = proof.Potion
+	}
+	if setup.PixelMissionMail != "" {
+		if !rt.combinedClient || rt.pixelOpen == nil || rt.pixelOpen.encounters == nil {
+			return nil, fmt.Errorf("617 mission mail requires the paired encounter preview")
+		}
+		var proof struct {
+			Client string                        `json:"client_sha256"`
+			Source string                        `json:"source_sha256"`
+			Evt    catalog.ScriptRecord          `json:"evt"`
+			Reward catalog.ScriptRecord          `json:"reward"`
+			Reset  int                           `json:"daily_reset_hour_utc"`
+			Window events.SummerAttendancePolicy `json:"candidate_window"`
+		}
+		if err = read(resolve(setup.PixelMissionMail), &proof); err != nil || proof.Client != receipt.SHA || proof.Source != rt.source ||
+			proof.Reset != 9 || proof.Evt.SHA256 != "7b1d3bf838270fe617791c8ba01f8b7936a4aaa631ee4a7a5cc956365326fdd6" {
+			return nil, fmt.Errorf("617 mission mail does not match the paired event or reset")
+		}
+		a, b, active := proof.Window.ActiveWindow(start)
+		if !active || !a.Equal(start) || b.Sub(a) != 42*24*time.Hour {
+			return nil, fmt.Errorf("617 mission mail requires a distinct six-week candidate clock")
+		}
+		prize, err := catalog.ParsePixelKillMissionReward(proof.Evt, proof.Reward)
+		if err != nil {
+			return nil, err
+		}
+		rt.pixelOpen.missionMail, rt.pixelOpen.window = &prize, proof.Window
 	}
 	if setup.WelcomeMiningProof != "" {
 		if !rt.combinedClient {
