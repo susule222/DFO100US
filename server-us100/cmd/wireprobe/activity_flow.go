@@ -380,6 +380,23 @@ func (w *worldSession) eventPolicy() events.Policy {
 		return events.Neutral()
 	}
 	p := events.LoadBestEffort(w.eventsPath)
+	if ov := w.legacyScheduleOverlay; ov != nil {
+		if !p.SummerAttendance.Enabled && ov.SummerAttendance.Enabled {
+			p.SummerAttendance = ov.SummerAttendance
+		}
+		if !p.HalloweenForest.Enabled && ov.HalloweenForest.Enabled {
+			p.HalloweenForest = ov.HalloweenForest
+		}
+		if !p.Spacetime.Enabled && ov.Spacetime.Enabled {
+			p.Spacetime = ov.Spacetime
+		}
+		if !p.Lotus.Enabled && ov.Lotus.Enabled {
+			p.Lotus = ov.Lotus
+		}
+		if ov.Extra.SeriaWelcomeEnabled {
+			p.Extra.SeriaWelcomeEnabled = true
+		}
+	}
 	if w.legacyBatchPreview && p.SummerAttendance.Enabled &&
 		(w.wisdom == nil || !w.wisdom.summerWindow.matches(p.SummerAttendance)) {
 		// The temporary schedule is read during polling as well as on

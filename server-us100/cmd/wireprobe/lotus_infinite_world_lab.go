@@ -15,7 +15,8 @@ import (
 
 // The stock client has no proven final callback for a perfect mode-2 run.
 // This route exists only for the separately selected, pinned laboratory EXE.
-// A local file fingerprint does not attest which process a player loaded.
+// A configured file fingerprint is not enough. Runtime eligibility also
+// requires the accepted socket to belong to a local matching image.
 type lotusLabPhase uint8
 
 const (
@@ -31,7 +32,7 @@ type lotusLabView struct {
 }
 
 func (w *worldSession) lotusLabEnabled() bool {
-	return w != nil && w.legacyBatchPreview && w.wisdom != nil && w.wisdom.combinedClient &&
+	return w != nil && w.legacyBatchPreview && w.lotusLabPeerVerified && w.wisdom != nil && w.wisdom.combinedClient &&
 		w.lotus != nil && w.lotus.source == w.wisdom.source && w.lotus.infiniteLab.verified &&
 		events.ValidLotusInfiniteMode(w.lotus.rules.Infinite)
 }

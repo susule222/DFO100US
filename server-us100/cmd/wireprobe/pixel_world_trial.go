@@ -27,6 +27,7 @@ type pixelOpenTrial struct {
 	encounters  *catalog.PixelEncounterCatalog
 	material    catalog.PixelGoblinMaterial
 	potion      catalog.ScriptRecord
+	koHold      time.Duration
 }
 
 func (w *worldSession) pixelTrialDay(now time.Time) string {
@@ -87,7 +88,11 @@ func loadPixelOpenTrial(path, clientDigest, source string, window events.SummerA
 	if err != nil {
 		return nil, err
 	}
-	return &pixelOpenTrial{source: source, window: window, fatigue: r, medicine: medicine, gear: gear, town: town, combat: combat, mission: mission}, nil
+	hold, err := catalog.ParsePixelStarterKOHold(rec.Event)
+	if err != nil || hold != storage.PixelWorldStarterKOHold {
+		return nil, fmt.Errorf("617 revive-time source does not match the starter policy")
+	}
+	return &pixelOpenTrial{source: source, window: window, fatigue: r, medicine: medicine, gear: gear, town: town, combat: combat, mission: mission, koHold: hold}, nil
 }
 
 func (w *worldSession) pixelTrialScope(now time.Time) (storage.PixelFatigueOwner, bool) {
@@ -172,15 +177,69 @@ func (w *worldSession) handlePixelOpenTrial(ctx context.Context, cmd uint16, p [
 		w.pixelOpenedDay = day
 		return out, nil
 	case protocol.PixelMonsterReport:
-		if w.wisdom.pixelOpen.encounters == nil || w.pixelWorldFight == nil ||
-			w.pixelOpenedDay != day || w.pixelWorldFight.store != w.characters.Store {
+		if w.wisdom.pixelOpen.encounters == nil || w.pixelOpenedDay != day {
 			return refuse, nil
 		}
-		out, _, err := w.pixelWorldFight.report(ctx, who, day, now, cmd, p)
+		if w.pixelWorldFight != nil {
+			if w.pixelWorldFight.store != w.characters.Store {
+				return refuse, nil
+			}
+			out, _, err := w.pixelWorldFight.report(ctx, who, day, now, cmd, p)
+			if err != nil {
+				return refuse, nil
+			}
+			return out, nil
+		}
+		if w.pixelNativeSelfTap == nil {
+			return refuse, nil
+		}
+		monster, err := protocol.DecodePixelMonsterReport(cmd, p)
 		if err != nil {
 			return refuse, nil
 		}
-		return out, nil
+		roster := *w.wisdom.pixelOpen.encounters
+		ko, markConsumed, ok := w.pixelNativeSelfTap.claimRecentEnemyKO(who, day, monster, roster, now)
+		if !ok {
+			return refuse, nil
+		}
+		var status outboundPacket
+		prepare := func(next storage.PixelCandidateView, _ bool) error {
+			var err error
+			status, err = w.pixelOpenView.project(next, now)
+			return err
+		}
+		if ko.MaterialObserved && monster == catalog.PixelGoblinTemplate && w.pixelOpenView.material != (catalog.PixelGoblinMaterial{}) {
+			_, _, err = w.characters.Store.PreparePixelWorldMaterialEncounter(ctx, who, day, w.pixelOpenView.fatigue,
+				roster, ko.Spawn, ko.Key, ko.Started, ko.KOAt, now, w.pixelOpenView.material, prepare)
+		} else {
+			_, _, err = w.characters.Store.PreparePixelWorldEncounter(ctx, who, day, w.pixelOpenView.fatigue,
+				roster, ko.Spawn, ko.Key, ko.Started, ko.KOAt, now, prepare)
+		}
+		if err != nil {
+			return refuse, nil
+		}
+		markConsumed()
+		return []outboundPacket{status, {"event_617_native_monster_report_ack", 1, cmd, protocol.PixelMonsterReportACK()}}, nil
+	case protocol.PixelPlayerKOReport:
+		if w.pixelOpenedDay != day {
+			return refuse, nil
+		}
+		if w.pixelWorldFight == nil {
+			if !w.pixelNativeSelfTap.recentKO(who, day, now) {
+				return refuse, nil
+			}
+			// This is the original local player reporting their own KO,
+			// corroborated by a sampled transition on the same image. The
+			// ACK does not schedule a revive or mutate reward/storage state.
+			return []outboundPacket{{"event_617_native_self_ko_ack", 1, cmd, protocol.PixelPlayerKOACK()}}, nil
+		}
+		if w.pixelWorldFight.store != w.characters.Store {
+			return refuse, nil
+		}
+		if err := w.pixelWorldFight.confirmPlayerKO(ctx, who, day, now); err != nil {
+			return refuse, nil
+		}
+		return []outboundPacket{{"event_617_confirmed_player_ko", 1, cmd, protocol.PixelPlayerKOACK()}}, nil
 	default:
 		return refuse, nil
 	}

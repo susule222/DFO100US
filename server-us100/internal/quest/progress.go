@@ -142,59 +142,29 @@ func InitialProgress(d catalog.QuestDefinition) (uint32, string, error) {
 				}
 				return 1, MirkwoodSceneObject, nil
 			}
-			// General [hunt enemy] consists of 5-cell tuples:
+			// General [hunt enemy] consists of 1..3 5-cell tuples:
 			// (dungeonID|-1, minDifficulty, targetID, targetType[1..3], count).
-			if len(c) >= 5 && len(c)%5 == 0 {
-				var total uint32
-				valid := true
-				for i := 0; i < len(c); i += 5 {
-					if c[i].Type != 0 || (c[i].Value <= 0 && c[i].Value != -1) ||
-						c[i+1].Type != 0 || c[i+1].Value < -1 || c[i+1].Value > 5 ||
-						c[i+2].Type != 0 || c[i+2].Value <= 0 ||
-						c[i+3].Type != 0 || c[i+3].Value < 1 || c[i+3].Value > 3 ||
-						c[i+4].Type != 0 || c[i+4].Value <= 0 {
-						valid = false
-						break
-					}
-					total += uint32(c[i+4].Value)
-				}
-				if valid && total > 0 {
-					return total, HuntEnemy, nil
+			// The client unpacks the uint32 trigger into 9-bit per-slot
+			// remaining counts (CTriggerInfo @ 0x1454bb010 / 0x1454ba150).
+			if targets, ok := huntEnemySlotTargets(c); ok {
+				if packed, ok := storage.PackQuestTriggerSlots(targets); ok {
+					return packed, HuntEnemy, nil
 				}
 			}
 		case "[hunt monster]":
-			// Repeated 4-cell tuples: (dungeonID, minDifficulty, monsterTemplateOrWildcard, count).
+			// Repeated 4-cell tuples (1..3):
+			// (dungeonID|-1, minDifficulty, monsterTemplateOrWildcard, count).
 			// Wildcard dungeonID=-1 pairs with [limit dungeon index] (e.g. Q7007).
-			if len(c) >= 4 && len(c)%4 == 0 {
-				var total uint32
-				valid := true
-				for i := 0; i < len(c); i += 4 {
-					if c[i].Type != 0 || (c[i].Value <= 0 && c[i].Value != -1) ||
-						c[i+1].Type != 0 || c[i+1].Value < -1 || c[i+1].Value > 5 ||
-						c[i+2].Type != 0 || c[i+2].Value == 0 ||
-						c[i+3].Type != 0 || c[i+3].Value <= 0 {
-						valid = false
-						break
-					}
-					total += uint32(c[i+3].Value)
-				}
-				if valid && total > 0 {
-					return total, HuntMonster, nil
+			if targets, ok := huntMonster4SlotTargets(c); ok {
+				if packed, ok := storage.PackQuestTriggerSlots(targets); ok {
+					return packed, HuntMonster, nil
 				}
 			}
-			// 5-cell optimal/level-range dungeon tuples starting with -4 or -2:
-			// (mode[-4|-2], levelOrBand, wildcard, wildcard, count).
-			if len(c) >= 5 && len(c)%5 == 0 {
-				valid := true
-				for i := 0; i < len(c); i += 5 {
-					if c[i].Type != 0 || (c[i].Value != -4 && c[i].Value != -2) ||
-						c[i+4].Type != 0 || c[i+4].Value <= 0 {
-						valid = false
-						break
-					}
-				}
-				if valid {
-					return uint32(c[4].Value), HuntMonster, nil
+			// 5-cell optimal/level-range dungeon tuples (1..3) starting with -4 or -2:
+			// (mode[-4|-2], levelOrBand, wildcard, targetClass[-1|-3], count).
+			if targets, ok := huntMonster5SlotTargets(c); ok {
+				if packed, ok := storage.PackQuestTriggerSlots(targets); ok {
+					return packed, HuntMonster, nil
 				}
 			}
 		case "[seeking]":
@@ -344,7 +314,17 @@ func (s *Service) Active(ctx context.Context, role storage.Character) ([]protoco
 			return nil, fmt.Errorf("quest %d requires source migration", q.ID)
 		}
 		initial, model, e := InitialProgress(d)
-		if e != nil || q.ProgressModel != model || q.Progress > initial {
+		if e != nil || q.ProgressModel != model {
+			return nil, fmt.Errorf("quest %d requires progress migration", q.ID)
+		}
+		if targets := ObjectiveSlotTargets(d); len(targets) > 1 {
+			if !storage.QuestTriggerValidForTargets(q.Progress, targets) {
+				if _, err := s.Store.RepairQuestProgress(ctx, role.AccountID, role.ID, q.ID, s.Catalog.Source.Checksum, model, q.Progress, initial); err != nil {
+					return nil, err
+				}
+				q.Progress = initial
+			}
+		} else if q.Progress > initial {
 			return nil, fmt.Errorf("quest %d requires progress migration", q.ID)
 		}
 		out = append(out, protocol.ActiveQuest{ID: q.ID, Progress: q.Progress})

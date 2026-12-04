@@ -10,6 +10,7 @@
 服务端进程会被放进一个 Job 对象（KILL_ON_JOB_CLOSE），所以启动器崩溃或被杀不会
 再留下占着 7001 的孤儿服务端；客户端**不进** Job，退出时照旧保留。
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -349,6 +350,51 @@ def main():
             '-tutorial-routes', str(TUTORIAL / 'routes.json'),
             '-tutorial-dungeons', str(TUTORIAL / 'dungeons.json'),
             '-solo-party-bootstrap']
+    legacy_batch = ROOT / 'runtime' / 'legacy-events-batch-20261130'
+    legacy_profile = legacy_batch / 'combined-preview-r76-verified' / 'wisdom-combined-profile.json'
+    legacy_schedule = legacy_batch / 'combined-preview-r76-verified' / 'batch-schedule.json'
+    legacy_bundle = legacy_batch / 'source-bundle-r15'
+    legacy_receipt = legacy_batch / 'combined-client-zh-cn-r68' / 'receipt.json'
+    legacy_lotus_lab = legacy_batch / 'lotus-native-r61' / 'DFO-lotus-finish-lab.exe'
+    if (os.environ.get('LEGACY_LIVE', '1') != '0'
+            and legacy_profile.is_file() and legacy_schedule.is_file()
+            and legacy_bundle.is_dir() and legacy_receipt.is_file()):
+        legacy_pvf_ok = (legacy_receipt.parent / 'Script.pvf').is_file()
+        if not legacy_pvf_ok and client_pvf.is_file():
+            try:
+                want_sha = json.loads(legacy_receipt.read_text(encoding='utf-8')).get('candidate_sha256', '')
+                with client_pvf.open('rb') as f:
+                    got_sha = hashlib.file_digest(f, 'sha256').hexdigest()
+                legacy_pvf_ok = bool(want_sha) and got_sha == want_sha
+            except (OSError, ValueError):
+                legacy_pvf_ok = False
+        if not legacy_pvf_ok:
+            log('legacy live suite skipped: client Script.pvf does not match paired receipt (Mod/custom PVF safe fallback)')
+        else:
+            cmd += [
+                '-legacy-live-enable',
+                '-legacy-client-dir', str(client_pvf.parent),
+                '-legacy-wisdom-preview', str(legacy_profile),
+                '-legacy-batch-schedule', str(legacy_schedule),
+                '-legacy-halloween-bundle', str(legacy_bundle),
+                '-legacy-halloween-daily-candidate',
+                '-legacy-halloween-calendar-receipt', str(legacy_receipt),
+                '-legacy-spacetime-bundle', str(legacy_bundle),
+                '-legacy-spacetime-weekly-stages',
+                '-legacy-spacetime-finale-client-receipt', str(legacy_receipt),
+                '-legacy-lotus-bundle', str(legacy_bundle),
+                '-legacy-lotus-rank-listen', '127.0.0.1:38963',
+                '-legacy-lotus-rank-receipt', str(legacy_receipt),
+                '-legacy-pass-mail-bundle', str(legacy_bundle),
+                '-legacy-batch-native-trace',
+                '-legacy-pixel-native-self',
+                '-legacy-wisdom-native-arcade',
+            ]
+            if legacy_lotus_lab.is_file():
+                cmd += [
+                    '-legacy-lotus-infinite-lab', str(legacy_lotus_lab),
+                    '-legacy-lotus-stock-finish-plugin',
+                ]
     server = subprocess.Popen(cmd, stdout=open(OUT / 'gateway.out', 'wb'),
                               stderr=open(OUT / 'gateway.err', 'wb'),
                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

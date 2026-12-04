@@ -5,6 +5,7 @@ import (
 	"dfolan/internal/catalog"
 	"dfolan/internal/character"
 	"dfolan/internal/dungeon"
+	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
@@ -85,19 +86,26 @@ type worldSession struct {
 	lotusPollAt               time.Time
 	lotusTokenBalance         uint32
 	lotusLab                  *lotusLabView
+	lotusLabPeerVerified      bool // derived from the accepted loopback socket, not from the account or a packet
 	wisdom                    *wisdomRuntime
 	wisdomPlay                wisdomCursor
 	wisdomEntryPermit         wisdomEntryPermit
 	wisdomEntryRun            string
 	wisdomTerminalPickup      *wisdomReplayPickupScene
 	wisdomTerminalArcade      *wisdomWorldArcade
+	wisdomNativeArcadeTap     *wisdomNativeArcadeTap
 	pixelOpenView             pixelActivityReplay
 	pixelWorldFight           *pixelEncounterReplay
 	pixelOpenedDay            string
+	pixelNativeSelfTap        *pixelNativeSelfTap
 	legacyBatchPreview        bool
+	legacyScheduleOverlay     *events.Policy
+	legacyNativeTraceCount    uint16 // per connection; does not reset on role switch
 }
 
 func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition) error {
+	w.stopPixelNativeSelfTap()
+	w.stopWisdomNativeArcadeTap()
 	var state character.State
 	if e := json.Unmarshal(role.State, &state); e != nil {
 		return e

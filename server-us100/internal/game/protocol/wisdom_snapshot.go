@@ -80,7 +80,7 @@ func (s WisdomSimulatorAux) Encode() (p [20]byte) {
 // = channel. 0x14151A142/0x14151A1B1 use the same sender for potions
 // and permanent upgrades. Each uses a zero-based source index 0..3.
 func DecodeWisdomMenuAction(body []byte) (action, idx uint32, ok bool) {
-	if !legacyEventSize(body, 12) || binary.LittleEndian.Uint32(body) != EventIDWisdomSimulator {
+	if !legacyEventQuerySize(body, 12) || binary.LittleEndian.Uint32(body) != EventIDWisdomSimulator {
 		return
 	}
 	action, idx = binary.LittleEndian.Uint32(body[4:]), binary.LittleEndian.Uint32(body[8:])

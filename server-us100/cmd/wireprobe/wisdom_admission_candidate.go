@@ -144,6 +144,28 @@ func (w *worldSession) nativeWisdomEntryRun() bool {
 		w.activeDungeon != nil && w.activeDungeon.RunID == w.wisdomEntryRun && w.activeDungeon.Definition.ID == catalog.WisdomDungeonID
 }
 
+// The authored start-map Action/move.act maps to (1,0). The three
+// subsequent scripted scroll doors are inside the destination map, not
+// additional maze moves. A CMD45 must never fabricate a scroll advance.
+func (w *worldSession) checkWisdomPaidArrivalMove(target [2]byte) error {
+	if !w.nativeWisdomEntryRun() || w.characters == nil || w.characters.Store == nil ||
+		w.role.AccountID != w.account || w.role.WireID == 0 {
+		return fmt.Errorf("Wisdom move has no authenticated paid run")
+	}
+	run := w.activeDungeon
+	dest := [2]byte{1, 0}
+	if !run.Loaded || run.Room.Map != catalog.WisdomDungeonStart || run.Room.Boss ||
+		[2]byte{run.Room.X, run.Room.Y} != run.Maze.Start || run.Maze.Start != ([2]byte{0, 0}) ||
+		run.Maze.Boss != dest || target != dest {
+		return fmt.Errorf("Wisdom CMD45 is only the authored arrival-to-terminal move")
+	}
+	scope := events.WisdomTerminalScope{Account: w.account, Role: w.role.ID,
+		Source: w.role.ConfigVersion, Run: run.RunID, Room: catalog.WisdomDungeonBoss}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return w.characters.Store.CheckWisdomReplayPaidRun(ctx, w.wisdom.entry.spec, scope)
+}
+
 func (w *worldSession) selectWisdomEntry(r protocol.DungeonSelection, permit wisdomEntryPermit, now time.Time) (*dungeon.Session, []outboundPacket, error) {
 	season, ok := w.wisdomEntryScope(now)
 	if !ok || !w.selectingDungeon || permit.account != w.account || permit.role != w.role.ID || permit.season != season ||

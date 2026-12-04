@@ -14,7 +14,7 @@ func TestPixelWarriorNativeActionWidths(t *testing.T) {
 			want[i] = 0x12345678 + uint32(i)
 			p = binary.LittleEndian.AppendUint32(p, want[i])
 		}
-		for _, size := range []int{len(p), (len(p) + 7) &^ 7} {
+		for _, size := range []int{len(p), (len(p) + 15) &^ 15} {
 			padded := make([]byte, size)
 			copy(padded, p)
 			got, err := DecodePixelUIAction(padded)
@@ -30,6 +30,11 @@ func TestPixelWarriorNativeActionWidths(t *testing.T) {
 		}
 		if _, err := DecodePixelUIAction(p[:len(p)-1]); err == nil {
 			t.Fatalf("Pixel action %d accepted truncation", action)
+		}
+		extra := make([]byte, ((len(p)+15)&^15)+16)
+		copy(extra, p)
+		if _, err := DecodePixelUIAction(extra); err == nil {
+			t.Fatalf("Pixel action %d accepted an extra block", action)
 		}
 	}
 	for _, bad := range [][]byte{{106, 2, 0, 0, 10, 0, 0, 0}, {105, 2, 0, 0, 8, 0, 0, 0}, {105, 2, 0, 0, 10, 0, 0, 0, 0}} {

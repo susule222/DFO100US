@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 )
 
 // PixelCombatStats follows the four adjacent actor operands beginning at
@@ -11,6 +12,19 @@ import (
 // the death handler uses the third operand as the HP ceiling.
 type PixelCombatStats struct {
 	Attack, Defense, MaxHP, Critical uint32
+}
+
+// Prove that the configured event includes the three original revive
+// intervals. The isolated starter keeps the longest (90s) as a fail-closed
+// restart bound, not an assertion about native class/tier selection or UI.
+func ParsePixelStarterKOHold(event ScriptRecord) (time.Duration, error) {
+	p, err := miniGameNums(event.Cells, "character revive time", 6)
+	if err != nil || event.Path != pixelEVT+"legendofbitsevent.evt" ||
+		event.SHA256 != "7b1d3bf838270fe617791c8ba01f8b7936a4aaa631ee4a7a5cc956365326fdd6" ||
+		!slices.Equal(p, []uint32{0, 90000, 1, 60000, 2, 30000}) {
+		return 0, fmt.Errorf("unverified Pixel revive-time source")
+	}
+	return time.Duration(p[1]) * time.Millisecond, nil
 }
 
 type PixelStarterCombat struct {

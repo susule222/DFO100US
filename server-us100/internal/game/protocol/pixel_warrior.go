@@ -12,6 +12,7 @@ const (
 	PixelSnapshotSize            = 0xc5c
 	PixelRefreshAction    uint32 = 10
 	PixelEquipmentAction  uint32 = 2
+	PixelPlayerKOReport   uint32 = 3
 	PixelMonsterReport    uint32 = 4
 	PixelMedicineRefill   uint32 = 0
 	PixelMedicineUse      uint32 = 11
@@ -57,6 +58,13 @@ func DecodePixelMonsterReport(cmd uint16, p []byte) (uint32, error) {
 // carried by NOTI2157 instead of invented ACK operands.
 func PixelMonsterReportACK() []byte {
 	return EventActionSuccess(EventIDPixelWarrior, [10]uint32{PixelMonsterReport})
+}
+
+// HP zero on the original type-4 actor calls 0x140424560 after clamping
+// local HP at 0x140476de6. The writer emits only [617,3]. A success ACK
+// falls below the callback's action-5 jump table; it does not revive or heal.
+func PixelPlayerKOACK() []byte {
+	return EventActionSuccess(EventIDPixelWarrior, [10]uint32{PixelPlayerKOReport})
 }
 
 type PixelMedicineRequest struct {
@@ -114,7 +122,7 @@ func DecodePixelUIAction(p []byte) (PixelUIAction, error) {
 	action := binary.LittleEndian.Uint32(p[4:8])
 	var n uint8
 	switch action {
-	case 0, 3, PixelRefreshAction, 12:
+	case 0, PixelPlayerKOReport, PixelRefreshAction, 12:
 	case 1, 4, 13, 14:
 		n = 1
 	case 2, 5, 11:
@@ -126,7 +134,7 @@ func DecodePixelUIAction(p []byte) (PixelUIAction, error) {
 	default:
 		return PixelUIAction{}, fmt.Errorf("unmapped Pixel Warrior action %d", action)
 	}
-	if !legacyEventSize(p, 8+4*int(n)) {
+	if !legacyEventQuerySize(p, 8+4*int(n)) {
 		return PixelUIAction{}, fmt.Errorf("invalid Pixel Warrior action size or padding")
 	}
 	r := PixelUIAction{Action: action, Count: n}

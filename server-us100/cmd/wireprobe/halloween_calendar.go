@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -93,7 +92,7 @@ func loadHalloweenClientCalendar(receiptPath string) (halloweenClientCalendar, e
 	if err != nil || len(want) != sha256.Size {
 		return out, fmt.Errorf("invalid Halloween candidate digest")
 	}
-	f, err := os.Open(filepath.Join(filepath.Dir(receiptPath), "Script.pvf"))
+	f, err := openLegacyClientAsset(receiptPath, "Script.pvf")
 	if err != nil {
 		return out, err
 	}

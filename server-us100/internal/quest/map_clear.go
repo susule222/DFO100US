@@ -63,19 +63,22 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 	}
 	// [hunt enemy] quests often target destructible/passive scene objects (type 3)
 	// or multi-monster groups inside a specific dungeon; clearing that dungeon at
-	// the required difficulty settles any remaining progress cleanly.
+	// the required difficulty settles the matching dungeon's slots cleanly
+	// without prematurely clearing slots bound to other dungeons (e.g. Q2942).
 	if enemies := x.ByEnemyDungeon[run.Definition.ID]; len(enemies) > 0 {
 		for _, id := range enemies {
-			c := s.Catalog.Quests[uint32(id)].ObjectiveCells
-			matched := false
-			for i := 0; i < len(c); i += 5 {
+			d := s.Catalog.Quests[uint32(id)]
+			c := d.ObjectiveCells
+			var slotMask uint8
+			for slot, i := 0, 0; i+4 < len(c) && slot < storage.QuestTriggerMaxSlots; slot, i = slot+1, i+5 {
 				if uint32(c[i].Value) == run.Definition.ID && int32(run.Difficulty) >= c[i+1].Value {
-					matched = true
-					break
+					slotMask |= uint8(1 << uint(slot))
 				}
 			}
-			if matched {
-				if _, err := s.Store.CompleteQuestObjective(ctx, role.AccountID, role.ID, id, source, HuntEnemy); err != nil {
+			if slotMask != 0 {
+				targets := ObjectiveSlotTargets(d)
+				initial, _ := storage.PackQuestTriggerSlots(targets)
+				if _, err := s.Store.ClearQuestObjectiveSlots(ctx, role.AccountID, role.ID, id, source, HuntEnemy, slotMask, targets, initial); err != nil {
 					return nil, err
 				}
 			}

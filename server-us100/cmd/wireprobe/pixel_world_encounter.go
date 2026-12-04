@@ -90,6 +90,7 @@ func (w *worldSession) stagePixelWorldStarter(ctx context.Context, spawn int, no
 			return empty, err
 		}
 		r.durable = true
+		r.koHold = rt.koHold
 	}
 	key, err := r.stage(ctx, who, day, spawn, now)
 	if err != nil {
