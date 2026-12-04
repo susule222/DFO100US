@@ -94,8 +94,9 @@ func TestSortItemsLiveMaterialMoveAndCycle(t *testing.T) {
 		t.Fatalf("expected item 10327283 x15 moved to slot 125, got %+v", bag.Items)
 	}
 	// NOTI 13 (silent full-space restore) avoids NOTI 14 "获得 N 个 xxx" system chat spam.
+	// 7 rows: Gold (slot 0) + Life Token (slot 1) + 2 equipment + 3 stackable items.
 	noti13 := plan[0].Payload
-	if noti13[0] != 0 || binary.LittleEndian.Uint16(noti13[3:5]) != 6 {
+	if noti13[0] != 0 || binary.LittleEndian.Uint16(noti13[3:5]) != 7 {
 		t.Fatalf("unexpected NOTI 13 header: %x", noti13[:5])
 	}
 

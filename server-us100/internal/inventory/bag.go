@@ -114,6 +114,18 @@ var DefaultTalismanRuneSockets = [3]byte{2, 3, 4}
 // 0x1439af840 / 0x1439b0e55: stage 1=base 0, stage 2=+8, stage 3=+16).
 const MaxExpandedInventorySlots uint16 = 16
 
+// Space 0 reserved currency slots verified from DFO_unpacked.exe
+// (InventorySpace::GetItem 0x143b1eb80=slot 0 Gold, 0x143b1d710=slot 1 Life Token,
+// 0x143b1eb60=slot 2 Medal; NOTI 13 0x1434fcb6d & NOTI 14 0x14351125e).
+const (
+	GoldSlot          uint16 = 0
+	GoldTemplate      uint32 = 0
+	LifeTokenSlot     uint16 = 1
+	LifeTokenTemplate uint32 = 1
+	MedalSlot         uint16 = 2
+	MedalTemplate     uint32 = 2
+)
+
 type BagItem struct {
 	Slot       uint16 `json:"slot"`
 	Template   uint32
@@ -125,6 +137,7 @@ type BagItem struct {
 type Bag struct {
 	Version           string         `json:"version"`
 	Gold              uint32         `json:"gold"`
+	Coins             uint32         `json:"coins,omitempty"`
 	ExpandedSlots     uint16         `json:"expanded_slots,omitempty"`
 	Items             []BagItem      `json:"items"`
 	Equipment         []BagEquipment `json:"equipment,omitempty"`
@@ -360,6 +373,12 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 		}
 		for _, it := range b.Items {
 			switch {
+			case it.Template == LifeTokenTemplate:
+				if sum := uint64(b.Coins) + uint64(it.Amount); sum > math.MaxUint32 {
+					b.Coins = math.MaxUint32
+				} else {
+					b.Coins = uint32(sum)
+				}
 			case IsAvatarTemplate(it.Template):
 				migAv = append(migAv, it)
 			case IsTalismanTemplate(it.Template):
@@ -686,7 +705,10 @@ func SaveBag(state json.RawMessage, b Bag) (json.RawMessage, error) {
 func (b Bag) Rows() [][protocol.CurrentItemRecordSize]byte {
 	items := append([]BagItem(nil), b.Items...)
 	sort.Slice(items, func(i, j int) bool { return items[i].Slot < items[j].Slot })
-	rows := [][protocol.CurrentItemRecordSize]byte{protocol.OrdinaryItem(0, 0, b.Gold)}
+	rows := [][protocol.CurrentItemRecordSize]byte{
+		protocol.OrdinaryItem(GoldSlot, GoldTemplate, b.Gold),
+		protocol.OrdinaryItem(LifeTokenSlot, LifeTokenTemplate, b.Coins),
+	}
 	for _, i := range items {
 		row := protocol.OrdinaryItem(i.Slot, i.Template, i.Amount)
 		if i.SortLocked {
@@ -1133,12 +1155,19 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 		return b, 0, fmt.Errorf("invalid inventory award/source")
 	}
 	b.Items = append([]BagItem(nil), b.Items...)
-	if id == 0 {
+	if id == GoldTemplate {
 		if uint64(b.Gold)+uint64(amount) > math.MaxUint32 {
 			return b, 0, fmt.Errorf("gold overflow")
 		}
 		b.Gold += amount
-		return b, 0, nil
+		return b, GoldSlot, nil
+	}
+	if id == LifeTokenTemplate {
+		if uint64(b.Coins)+uint64(amount) > math.MaxUint32 {
+			return b, 0, fmt.Errorf("life token overflow")
+		}
+		b.Coins += amount
+		return b, LifeTokenSlot, nil
 	}
 	item, ok := c.Items[id]
 	if !ok || item.Kind != "stackable" {

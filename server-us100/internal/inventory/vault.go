@@ -303,6 +303,9 @@ func (s *VaultService) AccountVaultRestorePayload(ctx context.Context, account i
 }
 
 func bagSlotAcceptsItem(rules BagRules, slot uint16, item VaultItem) bool {
+	if slot == GoldSlot || slot == LifeTokenSlot || slot == MedalSlot {
+		return false
+	}
 	if item.isEquip() {
 		return rules.EquipmentSlots[0] > 0 && slot >= rules.EquipmentSlots[0] && slot <= rules.EquipmentSlots[1]
 	}
@@ -393,6 +396,12 @@ func setBagSpace0Item(b *Bag, slot uint16, item *VaultItem) {
 	if item != nil {
 		if item.isEquip() {
 			keptEq = append(keptEq, item.toBagEquipment(slot))
+		} else if item.Template == LifeTokenTemplate {
+			if sum := uint64(b.Coins) + uint64(item.Amount); sum > math.MaxUint32 {
+				b.Coins = math.MaxUint32
+			} else {
+				b.Coins = uint32(sum)
+			}
 		} else {
 			keptIt = append(keptIt, item.toBagItem(slot))
 		}
@@ -402,6 +411,12 @@ func setBagSpace0Item(b *Bag, slot uint16, item *VaultItem) {
 }
 
 func space0RowAt(b Bag, slot uint16) [protocol.CurrentItemRecordSize]byte {
+	if slot == GoldSlot {
+		return protocol.OrdinaryItem(GoldSlot, GoldTemplate, b.Gold)
+	}
+	if slot == LifeTokenSlot {
+		return protocol.OrdinaryItem(LifeTokenSlot, LifeTokenTemplate, b.Coins)
+	}
 	for _, eq := range b.Equipment {
 		if eq.Slot == slot {
 			return EquipmentRow(eq)
@@ -456,6 +471,7 @@ func (s *VaultService) MoveItem(
 	}
 
 	var movedCount uint32
+	var creditedLifeToken bool
 	var srcRows, dstRows [][protocol.CurrentItemRecordSize]byte
 
 	saved, pv, av, _, err := s.Store.CommitVaultOp(
@@ -549,6 +565,9 @@ func (s *VaultService) MoveItem(
 				toList, toSlot, toItem = r.SourceList, r.SourceSlot, nil
 			}
 
+			if !fromItem.isEquip() && fromItem.Template == LifeTokenTemplate && toList == 0 {
+				creditedLifeToken = true
+			}
 			if fromItem.isEquip() {
 				if r.Count > 1 {
 					return nil, curPV, curAV, nil, fmt.Errorf("invalid equipment move count %d", r.Count)
@@ -691,6 +710,9 @@ func (s *VaultService) MoveItem(
 	} else {
 		srcRows = [][protocol.CurrentItemRecordSize]byte{rowFor(r.SourceList, r.SourceSlot)}
 		dstRows = [][protocol.CurrentItemRecordSize]byte{rowFor(r.DestinationList, r.DestinationSlot)}
+		if creditedLifeToken && r.DestinationList == 0 {
+			dstRows = append(dstRows, space0RowAt(bagAfter, LifeTokenSlot))
+		}
 	}
 	if movedCount == 0 {
 		movedCount = r.Count
