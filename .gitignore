@@ -5,6 +5,7 @@
 /tools/go/
 /tools/gocache/
 /tools/gopath/
+/tools/gotmp/
 
 # Python caches
 **/__pycache__/

@@ -1,9 +1,0 @@
-# import config
-packagefile bytes=D:\DNF project\service\100服务端\100us\tools\gocache\c6\c609a204aaec4b4911654b5957914792eeb751cb4ee01ae15e1afe3361b05b11-d
-packagefile dfolan/internal/game/protocol=D:\DNF project\service\100服务端\100us\tools\gocache\81\810754eafb5695674983e92d47de2fbe93aacc737a1e5994532ea6696ec2d4a5-d
-packagefile dfolan/internal/game/wire=D:\DNF project\service\100服务端\100us\tools\gocache\cb\cbd926abf6298b198b3313df4fcc642081b597dcd15cb2dfb11f5c4321ce3555-d
-packagefile encoding/binary=D:\DNF project\service\100服务端\100us\tools\gocache\f2\f28479b64f776ebdc19e3ee302d15d5dd7ae78aa4712f047aa78b8b9f8878765-d
-packagefile log=D:\DNF project\service\100服务端\100us\tools\gocache\09\09fbea7c3ef42e8a74c5e5bef3f9ff386b78b3354e0915be3b64d3e53537417b-d
-packagefile os=D:\DNF project\service\100服务端\100us\tools\gocache\6d\6d65fcdbe43fb8ca927d4bfc1e00f60426edb008458e1510d70d946c4507d746-d
-packagefile time=D:\DNF project\service\100服务端\100us\tools\gocache\6b\6b6b728fcd59a2ea84a13cc62c224b99a029c57c84a63b33792fc34160437768-d
-packagefile runtime=D:\DNF project\service\100服务端\100us\tools\gocache\c6\c68c1df726da3f3e04dbf7af34addaa5367a09c425515a338069b4693cace785-d
