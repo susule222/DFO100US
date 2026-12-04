@@ -403,6 +403,8 @@ func setBagSpace0Item(b *Bag, slot uint16, item *VaultItem) {
 			} else {
 				b.Coins = uint32(sum)
 			}
+		} else if IsAradAdventureSpace2ATemplate(item.Template) {
+			b.addSpace2ASaturating(item.Template, item.Amount)
 		} else {
 			keptIt = append(keptIt, item.toBagItem(slot))
 		}

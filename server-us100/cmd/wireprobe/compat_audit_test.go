@@ -2102,12 +2102,24 @@ func TestSpace2AAdventureTicketClearOnDeleteAndNPCShopSell(t *testing.T) {
 		t.Fatalf("danjiSpaceUpdatePayload empty len=%d want=%d", len(compact), 3+2*wireRowSize)
 	}
 
-	// Ticket 10316892 maps to aradAdventureSpace2AItems[3] -> Space 0x2a slot 5.
+	// Ticket 10316892 maps to aradAdventureSpace2AItems[3] -> Space 0x2a slot 5;
+	// danjiSpaceUpdatePayloadFor explicitly emits EmptySlotItem for touched slot 5 when 0.
 	const ticketTpl uint32 = 10316892
 	const ticketSlot uint16 = 5
+	clearedPayload, err := danjiSpaceUpdatePayloadFor(inventory.Bag{Version: "ordinary-bag-v1"}, ticketTpl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, ok := compatDecodeSpace2ARows(t, clearedPayload)[ticketSlot]; !ok || r != [2]uint32{0xffffffff, 0} {
+		t.Fatalf("expected danjiSpaceUpdatePayloadFor to clear Space 0x2a slot %d, got ok=%v row=%+v", ticketSlot, ok, r)
+	}
+
+	// Deleting a Space 0-backed Space 0x2a mirror item (Event 4189 Capsule Coin -> slot 1)
+	// emits delete_space2a_updated clearing Space 0x2a slot 1.
+	const coinSlot uint16 = 1
 	state1, err := inventory.SaveBag(json.RawMessage(`{"level":100}`), inventory.Bag{
 		Version: "ordinary-bag-v1",
-		Items:   []inventory.BagItem{{Slot: 121, Template: ticketTpl, Amount: 1}},
+		Items:   []inventory.BagItem{{Slot: 121, Template: ev4189CoinItem, Amount: 1}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2133,17 +2145,17 @@ func TestSpace2AAdventureTicketClearOnDeleteAndNPCShopSell(t *testing.T) {
 	if err != nil || code != 0 {
 		t.Fatalf("deleteInventoryItems failed: code=%d err=%v", code, err)
 	}
-	var clearedSlot5 bool
+	var clearedSlot1 bool
 	for _, p := range plan {
 		if p.Name == "delete_space2a_updated" && p.Kind == 0 && p.ID == 14 {
 			rows := compatDecodeSpace2ARows(t, p.Payload)
-			if r, ok := rows[ticketSlot]; ok && r == [2]uint32{0xffffffff, 0} {
-				clearedSlot5 = true
+			if r, ok := rows[coinSlot]; ok && r == [2]uint32{0xffffffff, 0} {
+				clearedSlot1 = true
 			}
 		}
 	}
-	if !clearedSlot5 {
-		t.Fatalf("expected delete_space2a_updated to emit EmptySlotItem for Space 0x2a slot %d", ticketSlot)
+	if !clearedSlot1 {
+		t.Fatalf("expected delete_space2a_updated to emit EmptySlotItem for Space 0x2a slot %d", coinSlot)
 	}
 	_ = saved
 }

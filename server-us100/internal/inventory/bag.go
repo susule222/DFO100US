@@ -136,9 +136,10 @@ type BagItem struct {
 }
 type Bag struct {
 	Version           string         `json:"version"`
-	Gold              uint32         `json:"gold"`
-	Coins             uint32         `json:"coins,omitempty"`
-	ExpandedSlots     uint16         `json:"expanded_slots,omitempty"`
+	Gold              uint32            `json:"gold"`
+	Coins             uint32            `json:"coins,omitempty"`
+	Space2A           map[uint32]uint32 `json:"space2a,omitempty"`
+	ExpandedSlots     uint16            `json:"expanded_slots,omitempty"`
 	Items             []BagItem      `json:"items"`
 	Equipment         []BagEquipment `json:"equipment,omitempty"`
 	Worn              []BagEquipment `json:"worn,omitempty"`
@@ -359,6 +360,19 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 		placeEquip(migIns, &b.Insignias, seenInsignia, InsigniaSlotStart, InsigniaSlotEnd, false)
 		b.Equipment = keptEquip
 	}
+	if len(b.Space2A) > 0 {
+		cleaned := make(map[uint32]uint32, len(b.Space2A))
+		for k, v := range b.Space2A {
+			if k != 0 && v > 0 {
+				cleaned[k] = v
+			}
+		}
+		if len(cleaned) == 0 {
+			b.Space2A = nil
+		} else {
+			b.Space2A = cleaned
+		}
+	}
 	// Auto-migrate any specialized items previously placed in Space 0 stackable tabs
 	// (Avatars/Auras, Talismans, Creatures/Eggs, Artifacts, Creature Consumables,
 	// Insignias, Flag Gems, Runes, misaligned Emblems, and ordinary equipment/titles
@@ -379,6 +393,8 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 				} else {
 					b.Coins = uint32(sum)
 				}
+			case IsAradAdventureSpace2ATemplate(it.Template):
+				b.addSpace2ASaturating(it.Template, it.Amount)
 			case IsAvatarTemplate(it.Template):
 				migAv = append(migAv, it)
 			case IsTalismanTemplate(it.Template):
@@ -1168,6 +1184,19 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 		}
 		b.Coins += amount
 		return b, LifeTokenSlot, nil
+	}
+	if slot, ok := AradAdventureSpace2ASlot(id); ok {
+		cur := uint64(0)
+		if b.Space2A != nil {
+			cur = uint64(b.Space2A[id])
+		}
+		if cur+uint64(amount) > math.MaxUint32 {
+			return b, 0, fmt.Errorf("account space 0x2a item overflow")
+		}
+		nextMap := cloneUint32Map(b.Space2A)
+		nextMap[id] = uint32(cur + uint64(amount))
+		b.Space2A = nextMap
+		return b, slot, nil
 	}
 	item, ok := c.Items[id]
 	if !ok || item.Kind != "stackable" {

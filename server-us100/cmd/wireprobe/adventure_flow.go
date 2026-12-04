@@ -1024,6 +1024,20 @@ func consumeBagItemsByPriority(bag *inventory.Bag, templateIDs []uint32, need ui
 		if rem == 0 {
 			break
 		}
+		if bag.Space2A != nil {
+			if cur := bag.Space2A[tpl]; cur > 0 {
+				take := cur
+				if take > rem {
+					take = rem
+				}
+				if take == cur {
+					delete(bag.Space2A, tpl)
+				} else {
+					bag.Space2A[tpl] = cur - take
+				}
+				rem -= take
+			}
+		}
 		for i := 0; i < len(bag.Items) && rem > 0; {
 			if bag.Items[i].Template != tpl || bag.Items[i].Amount == 0 {
 				i++

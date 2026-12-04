@@ -83,7 +83,7 @@ func (a *Awarder) Grant(raw json.RawMessage, id, amount uint32) (json.RawMessage
 		var slot uint16
 		b, slot, e = b.Add(local, a.Rules, id, amount)
 		r.Slots = []uint16{slot}
-	case id == GoldTemplate || id == LifeTokenTemplate || a.Catalog.Items[id].Kind == "stackable":
+	case id == GoldTemplate || id == LifeTokenTemplate || IsAradAdventureSpace2ATemplate(id) || a.Catalog.Items[id].Kind == "stackable":
 		var slot uint16
 		b, slot, e = b.Add(a.Catalog, a.Rules, id, amount)
 		r.Slots = []uint16{slot}
@@ -107,7 +107,7 @@ func (a *Awarder) GrantMaterial(raw json.RawMessage, id, amount uint32) (json.Ra
 	if a == nil || a.Catalog.Source.Checksum != a.Rules.Source {
 		return nil, r, fmt.Errorf("inventory award source missing")
 	}
-	if id == GoldTemplate || id == LifeTokenTemplate || a.Catalog.Items[id].Kind == "stackable" {
+	if id == GoldTemplate || id == LifeTokenTemplate || IsAradAdventureSpace2ATemplate(id) || a.Catalog.Items[id].Kind == "stackable" {
 		return a.Grant(raw, id, amount)
 	}
 	b, e := ReadBag(raw)
