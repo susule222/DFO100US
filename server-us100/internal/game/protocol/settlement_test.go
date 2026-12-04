@@ -1,11 +1,27 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
 	"testing"
 )
+
+func TestEmptyEventClearRewardRetainsNativeResultShape(t *testing.T) {
+	if _, err := ClearRewardUS224(ClearRewardUS224State{}); err == nil {
+		t.Fatal("ordinary committed reward accepted without base EXP")
+	}
+	baseline, err := ClearRewardUS224(ClearRewardUS224State{BaseExperience: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(baseline[:4])
+	empty, err := EmptyEventClearRewardUS224()
+	if err != nil || !bytes.Equal(empty, baseline) {
+		t.Fatalf("event no-EXP result changed layout (got %d, expected %d): %v", len(empty), len(baseline), err)
+	}
+}
 
 func TestCurrentNativeSettlementPackets(t *testing.T) {
 	for _, name := range []string{"play_result", "clear_reward"} {

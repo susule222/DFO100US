@@ -281,14 +281,15 @@ func DungeonInfo(s DungeonInfoState) []byte {
 }
 
 type DungeonMonster struct {
-	Entity      uint16
-	SourceIndex uint32
-	Level       byte
-	Template    uint32
-	Rank        byte     // Original map parser1471e92ac..9368: normal0, champion1, super2, boss3.
-	Team        uint32   // Current actor affiliation: source team0 friendly, default100 enemy.
-	NonCombat   bool     // Source team0/dummy; still spawned for native cinematic scripts.
-	SourceTail  [2]int32 // Map row fields6/7, retained separately from spawn count.
+	Entity              uint16
+	SourceIndex         uint32
+	Level               byte
+	Template            uint32
+	Rank                byte     // Original map parser1471e92ac..9368: normal0, champion1, super2, boss3.
+	Team                uint32   // Current actor affiliation: source team0 friendly, default100 enemy.
+	NonCombat           bool     // Source team0/dummy; still spawned for native cinematic scripts.
+	SourceTail          [2]int32 // Map row fields6/7, retained separately from spawn count.
+	HalloweenWispSeason string   `json:"-"` // Local spawn provenance; not written to NOTI 29.
 }
 type StartMapState struct {
 	Position  [2]byte

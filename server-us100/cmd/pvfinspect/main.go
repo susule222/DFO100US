@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -23,8 +24,19 @@ func main() {
 	files := flag.String("files", "", "comma separated exact entries, exported with raw bytes and hashes")
 	tokens := flag.Bool("tokens", false, "export all typed cells for each requested script, including unknown types")
 	index := flag.Bool("index", false, "write matches.json (can be hundreds of MB on large archives; off by default)")
+	intFilter := flag.String("match-integer", "", "retain typed compiled scripts containing any of these comma-separated int32 values")
 	maxMatches := flag.Int("max-matches", 1000, "cap for matches.json rows when -index is on")
 	flag.Parse()
+	values := map[int32]bool{}
+	if *intFilter != "" {
+		for _, field := range strings.Split(*intFilter, ",") {
+			n, err := strconv.ParseInt(field, 10, 32)
+			if err != nil {
+				log.Fatalf("invalid -match-integer %q", field)
+			}
+			values[int32(n)] = true
+		}
+	}
 	a, err := pvf.LoadArchive(pvf.Options{Path: *source, MaxBytes: 1024 * 1024 * 1024})
 	if err != nil {
 		log.Fatal(err)
@@ -45,6 +57,26 @@ func main() {
 			match = strings.HasPrefix(strings.ToLower(f.ArchivePath), strings.ToLower(*find))
 		}
 		if match && strings.HasSuffix(strings.ToLower(f.ArchivePath), strings.ToLower(*suffix)) {
+			if len(values) > 0 {
+				if f.DataType != 1 {
+					continue
+				}
+				cells, err := a.Tokens(f.ArchivePath)
+				if err != nil {
+					log.Printf("could not inspect %s: %v", f.ArchivePath, err)
+					continue
+				}
+				found := false
+				for _, cell := range cells {
+					if cell.Type == 0 && values[cell.Value] {
+						found = true
+						break
+					}
+				}
+				if !found {
+					continue
+				}
+			}
 			count++
 			if *index && len(matches) < *maxMatches {
 				matches = append(matches, f)

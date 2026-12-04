@@ -187,7 +187,11 @@ func UserInfoBasicProbe(s EntryBasicProbe) ([]byte, error) {
 	p = add32(p, 0)                             // 0x1438093a0
 	p = append(p, 0)                            // 0x1438093b4
 	p = add16(p, 0)                             // 0x1438093d7
-	p = append(p, 0)                            // 0x143809405
+	serverGroup := s.Context[0]
+	if serverGroup == 0 {
+		serverGroup = 1
+	}
+	p = append(p, serverGroup)                  // 0x143809405 -> 0x1418434d0 ([actor+0x4ac] / [userInfo+0x3d4] serverGroup)
 	p = append(add16(p, 0), 0)                  // 0x143805890: u16 + u8 ([info+0x3c4]=0)
 	p = add16(p, 0)                             // 0x1438094f0
 	p = append(p, 0xff)                         // 0x143804240: native unset sentinel

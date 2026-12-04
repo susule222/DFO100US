@@ -12,7 +12,22 @@ import (
 )
 
 func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
-	if w == nil || w.progression == nil || w.activeDungeon == nil || !w.activeDungeon.Completed() || !w.completionSent {
+	if w.nativeWisdomEntryRun() {
+		if !w.wisdomTerminalSettled() || !w.completionSent {
+			return nil, fmt.Errorf("Wisdom preview requires a verified pillar settlement")
+		}
+		r, err := protocol.DecodePlayResult(p)
+		if err != nil || r.Actor != w.role.WireID {
+			return nil, fmt.Errorf("invalid Wisdom terminal play result")
+		}
+		if w.resultSent {
+			return nil, nil
+		}
+		// The staged material remains on the ground until picked up. Never
+		// pay ordinary clear EXP, FP, cards, quest credit or simulator coins.
+		return w.legacyDungeonResult("wisdom")
+	}
+	if w == nil || w.activeDungeon == nil || !w.activeDungeon.Completed() || !w.completionSent {
 		return nil, fmt.Errorf("result before committed boss completion")
 	}
 	r, e := protocol.DecodePlayResult(p)
@@ -24,6 +39,28 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	}
 	if w.resultSent {
 		return nil, nil
+	}
+	if w.nativeHalloweenRun() {
+		return w.legacyDungeonResult("halloween")
+	}
+	if w.nativeSpacetimeRun() {
+		if !w.spacetimeTerminalCleared() {
+			return nil, fmt.Errorf("spacetime result before source terminal destruction")
+		}
+		plan, err := w.legacyDungeonResult("spacetime")
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		charge, err := w.settleSpacetimeNormal(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return append(plan, charge...), nil
+	}
+	if w.progression == nil {
+		return nil, fmt.Errorf("normal result requires source progression")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -108,6 +145,8 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		}
 		plan = append(plan, outboundPacket{"clear_available_quests", 0, 21, available})
 	}
+	plan = append(plan, w.onSummerDungeonClear(ctx, time.Now(), previousLevel)...)
+	w.onLotusProperClear(ctx, time.Now(), previousLevel)
 	plan = append(plan, w.onActivityClear(ctx)...)
 	clearExp := uint64(receipt.Base) + uint64(receipt.Score) + uint64(receipt.NeoExperience) + uint64(receipt.GrowthExperience) + uint64(receipt.MonsterExperience)
 	plan = append(plan, w.onAdventureDungeonClear(ctx, clearExp, time.Now())...)

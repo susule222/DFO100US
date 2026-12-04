@@ -260,8 +260,12 @@ class ModWorkshopPanel(QFrame):
         npk_cnt = sum(len(m['npk_entries']) for m in eff)
         cdll_cnt = sum(1 for m in eff for e in (m.get('client_dll_entries') or []) if e.get('kind', 'dll') == 'dll')
         sdll_cnt = sum(1 for m in eff for e in (m.get('server_dll_entries') or []) if e.get('kind', 'dll') == 'dll')
-        need_stop_srv = self.workshop.needs_server_stop_for_apply(self.modules)
-        srv_note = '\n\n⚠ 检测到服务端网关正在运行且本次变更涉及服务端 DLL，确认后将先自动停止服务端再同步。' if need_stop_srv else ''
+        try:
+            need_stop_srv = self.workshop.needs_server_stop_for_apply(self.modules)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, '无法读取 Mod 状态', str(exc))
+            return
+        srv_note = '\n\n⚠ 检测到网关正在运行，且变更涉及 PVF 目录或服务端 DLL，确认后将先自动停止服务端再同步。' if need_stop_srv else ''
         msg = (
             f'将应用 {len(eff)} 个有效模组（PVF 文件 {pvf_cnt} 个、NPK {npk_cnt} 个、客户端 DLL {cdll_cnt} 个、服务端 DLL {sdll_cnt} 个）；'
             f'首次 PVF 合并会自动备份原版 Script.pvf，并在写入前完成整包回读校验。{srv_note}\n\n确认执行？'
@@ -278,20 +282,25 @@ class ModWorkshopPanel(QFrame):
             )
             rep = res.get('pvf_report')
             dll_info = f'、客户端 DLL {res["client_dll_count"]} 个、服务端 DLL {res["server_dll_count"]} 个'
-            srv_tail = '（已自动停止服务端，请重新启动服务端加载最新服务端插件）' if res.get('server_stopped') else ''
+            srv_tail = '（网关已停止；如有 PVF 变更，请等待目录同步后再启动）' if res.get('server_stopped') else ''
             if rep:
                 return (
                     f'Mod 应用与校验完成：PVF 覆盖 {rep["replaced_files"]} / 新增 {rep["added_files"]} 文件'
                     f'（.lst 合并 {rep["merged_lists"]}、.str 合并 {rep["merged_strings"]}），'
                     f'部署 {res["npk_count"]} 个 NPK{dll_info}。登录器将自动同步最新 PVF 索引。{srv_tail}'
                 )
-            return f'已完成 Mod 同步（原版 Script.pvf · 部署 {res["npk_count"]} 个 NPK{dll_info}）。{srv_tail}'
+            pvf_info = '已还原并校验 Script.pvf' if res['pvf_restored'] else '未更改 Script.pvf'
+            return f'已完成 Mod 同步（{pvf_info} · 部署 {res["npk_count"]} 个 NPK{dll_info}）。{srv_tail}'
 
         self.owner.start_work('正在应用 Mod（PVF / NPK / 外接 DLL）并校验…', work)
 
     def restore_original(self):
-        need_stop_srv = self.workshop.needs_server_stop_for_restore()
-        srv_note = '\n\n⚠ 检测到服务端网关正在运行且已部署服务端 DLL，确认后将先自动停止服务端再清理。' if need_stop_srv else ''
+        try:
+            need_stop_srv = self.workshop.needs_server_stop_for_restore()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, '无法读取 Mod 状态', str(exc))
+            return
+        srv_note = '\n\n⚠ 检测到网关正在运行，且还原涉及 PVF 目录或服务端 DLL，确认后将先自动停止服务端再清理。' if need_stop_srv else ''
         if QMessageBox.question(
             self,
             '还原原版资源与 DLL',

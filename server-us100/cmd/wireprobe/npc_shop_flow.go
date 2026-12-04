@@ -265,6 +265,13 @@ func (w *worldSession) handleNPCShopLimits(plaintext []byte, now time.Time) ([]o
 	if err != nil {
 		return nil, 0, err
 	}
+	if npcID == halloweenShopNPC {
+		plan, err := w.queryHalloweenShop(now)
+		return plan, npcID, err
+	}
+	if npcID >= 500000074 && npcID <= catalog.WisdomExchangeNPC {
+		return w.queryWisdomShop(now, npcID), npcID, nil
+	}
 	return []outboundPacket{
 		{Name: "npc_shop_limits_ack", Kind: 1, ID: protocol.CmdNPCShopLimits, Payload: w.buildNPCShopLimitsPayload(npcID, now)},
 	}, npcID, nil
@@ -462,6 +469,14 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 	}
 	if req.ItemTemplate == 0 || req.Quantity == 0 || req.Quantity > 1000 {
 		return nil, 9, fmt.Errorf("invalid npc shop buy request template=%d qty=%d", req.ItemTemplate, req.Quantity)
+	}
+	// Source shop 100000710 exists in the general client catalog, but its
+	// currency, visibility and limits belong to the seasonal account ledger.
+	if req.ShopID == halloweenShopID || req.NPCID == halloweenShopNPC || halloweenShopItem(req.ItemTemplate) {
+		return w.exchangeHalloweenCoin(ctx, rawFrame, req, now)
+	}
+	if wisdomExchangeIdentity(req) {
+		return w.exchangeWisdom(ctx, rawFrame, req, now)
 	}
 
 	cat := loadNPCShopCatalog()
@@ -893,13 +908,13 @@ func calcUS100SellPrice(basePrice, curDur, maxDur uint32) uint32 {
 }
 
 type persistedBuybackItem struct {
-	Price       uint32                            `json:"price"`
-	Space       byte                              `json:"space"`
-	OrigSlot    uint16                            `json:"orig_slot,omitempty"`
-	IsEquipment bool                              `json:"is_equipment,omitempty"`
-	Template    uint32                            `json:"template"`
-	Amount      uint32                            `json:"amount"`
-	Equip       *inventory.BagEquipment           `json:"equip,omitempty"`
+	Price       uint32                               `json:"price"`
+	Space       byte                                 `json:"space"`
+	OrigSlot    uint16                               `json:"orig_slot,omitempty"`
+	IsEquipment bool                                 `json:"is_equipment,omitempty"`
+	Template    uint32                               `json:"template"`
+	Amount      uint32                               `json:"amount"`
+	Equip       *inventory.BagEquipment              `json:"equip,omitempty"`
 	Row         [protocol.CurrentItemRecordSize]byte `json:"row"`
 }
 
@@ -1066,101 +1081,167 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 		touchedAcct = map[uint16]uint32{}
 		run := func() (json.RawMessage, json.RawMessage, error) {
 			bag, err := inventory.ReadBag(current.State)
-		if err != nil {
-			refuseCode = 4
-			return nil, nil, err
-		}
-		locked := make(map[spaceSlotKey]bool)
-		for _, lk := range bag.LockedItemEntries(nowUnix) {
-			locked[spaceSlotKey{space: lk.Space, slot: lk.Slot}] = true
-		}
-
-		soldOut = soldOut[:0]
-		buybackAdded = buybackAdded[:0]
-		for k := range emptiedBySpace {
-			delete(emptiedBySpace, k)
-		}
-		for k := range touchedSpaces {
-			delete(touchedSpaces, k)
-		}
-		soldSpace2A = soldSpace2A[:0]
-		totalGoldGain = 0
-
-		checkEquipSell := func(eq inventory.BagEquipment, wantAmt uint32) (uint32, error) {
-			if wantAmt != 1 {
+			if err != nil {
 				refuseCode = 4
-				return 0, fmt.Errorf("equipment sell amount must be 1, got %d", wantAmt)
+				return nil, nil, err
 			}
-			if eq.RentalUntil > 0 {
-				refuseCode = 0xeb
-				return 0, fmt.Errorf("rental equipment %d cannot be sold", eq.Template)
+			locked := make(map[spaceSlotKey]bool)
+			for _, lk := range bag.LockedItemEntries(nowUnix) {
+				locked[spaceSlotKey{space: lk.Space, slot: lk.Slot}] = true
 			}
-			if !canSellItemTemplate(cat, eq.Template) {
-				refuseCode = 0xeb
-				return 0, fmt.Errorf("equipment %d is unsellable by rule", eq.Template)
-			}
-			meta, _ := cat.sellMeta(eq.Template)
-			return calcUS100SellPrice(meta.Price, uint32(eq.Durability), meta.MaxDurability), nil
-		}
 
-		checkStackSell := func(tmpl, have, wantAmt uint32) (uint32, error) {
-			if wantAmt > have {
-				refuseCode = 4
-				return 0, fmt.Errorf("insufficient item %d count: have %d want %d", tmpl, have, wantAmt)
+			soldOut = soldOut[:0]
+			buybackAdded = buybackAdded[:0]
+			for k := range emptiedBySpace {
+				delete(emptiedBySpace, k)
 			}
-			if !canSellItemTemplate(cat, tmpl) {
-				refuseCode = 0xeb
-				return 0, fmt.Errorf("item %d is unsellable by rule", tmpl)
+			for k := range touchedSpaces {
+				delete(touchedSpaces, k)
 			}
-			meta, _ := cat.sellMeta(tmpl)
-			unit := calcUS100SellPrice(meta.Price, 0, 0)
-			gain64 := uint64(unit) * uint64(wantAmt)
-			if gain64 > 0xffffffff {
-				refuseCode = 0x16
-				return 0, fmt.Errorf("sell price overflow for item %d", tmpl)
-			}
-			return uint32(gain64), nil
-		}
+			soldSpace2A = soldSpace2A[:0]
+			totalGoldGain = 0
 
-		for _, reqItem := range req.Items {
-			if locked[spaceSlotKey{space: reqItem.Space, slot: reqItem.Slot}] {
-				refuseCode = 0xeb
-				return nil, nil, fmt.Errorf("cannot sell safety-locked item at space=%d slot=%d", reqItem.Space, reqItem.Slot)
-			}
-			touchedSpaces[reqItem.Space] = true
-			switch reqItem.Space {
-			case 0:
-				found := false
-				for i, it := range bag.Items {
-					if it.Slot == reqItem.Slot {
-						gain, serr := checkStackSell(it.Template, it.Amount, reqItem.Amount)
-						if serr != nil {
-							return nil, nil, serr
-						}
-						totalGoldGain += uint64(gain)
-						if isAccountEventSpace2AItem(it.Template) {
-							soldSpace2A = append(soldSpace2A, it.Template)
-						}
-						buybackAdded = append(buybackAdded, persistedBuybackItem{
-							Price:    gain,
-							Space:    0,
-							OrigSlot: it.Slot,
-							Template: it.Template,
-							Amount:   reqItem.Amount,
-							Row:      buildStackableBuybackRow(it.Slot, it.Template, reqItem.Amount),
-						})
-						if it.Amount == reqItem.Amount {
-							bag.Items = append(bag.Items[:i], bag.Items[i+1:]...)
-							emptiedBySpace[0] = append(emptiedBySpace[0], reqItem.Slot)
-						} else {
-							bag.Items[i].Amount -= reqItem.Amount
-						}
-						found = true
-						break
-					}
+			checkEquipSell := func(eq inventory.BagEquipment, wantAmt uint32) (uint32, error) {
+				if wantAmt != 1 {
+					refuseCode = 4
+					return 0, fmt.Errorf("equipment sell amount must be 1, got %d", wantAmt)
 				}
-				if !found {
-					for i, eq := range bag.Equipment {
+				if eq.RentalUntil > 0 {
+					refuseCode = 0xeb
+					return 0, fmt.Errorf("rental equipment %d cannot be sold", eq.Template)
+				}
+				if !canSellItemTemplate(cat, eq.Template) {
+					refuseCode = 0xeb
+					return 0, fmt.Errorf("equipment %d is unsellable by rule", eq.Template)
+				}
+				meta, _ := cat.sellMeta(eq.Template)
+				return calcUS100SellPrice(meta.Price, uint32(eq.Durability), meta.MaxDurability), nil
+			}
+
+			checkStackSell := func(tmpl, have, wantAmt uint32) (uint32, error) {
+				if wantAmt > have {
+					refuseCode = 4
+					return 0, fmt.Errorf("insufficient item %d count: have %d want %d", tmpl, have, wantAmt)
+				}
+				if !canSellItemTemplate(cat, tmpl) {
+					refuseCode = 0xeb
+					return 0, fmt.Errorf("item %d is unsellable by rule", tmpl)
+				}
+				meta, _ := cat.sellMeta(tmpl)
+				unit := calcUS100SellPrice(meta.Price, 0, 0)
+				gain64 := uint64(unit) * uint64(wantAmt)
+				if gain64 > 0xffffffff {
+					refuseCode = 0x16
+					return 0, fmt.Errorf("sell price overflow for item %d", tmpl)
+				}
+				return uint32(gain64), nil
+			}
+
+			for _, reqItem := range req.Items {
+				if locked[spaceSlotKey{space: reqItem.Space, slot: reqItem.Slot}] {
+					refuseCode = 0xeb
+					return nil, nil, fmt.Errorf("cannot sell safety-locked item at space=%d slot=%d", reqItem.Space, reqItem.Slot)
+				}
+				touchedSpaces[reqItem.Space] = true
+				switch reqItem.Space {
+				case 0:
+					found := false
+					for i, it := range bag.Items {
+						if it.Slot == reqItem.Slot {
+							gain, serr := checkStackSell(it.Template, it.Amount, reqItem.Amount)
+							if serr != nil {
+								return nil, nil, serr
+							}
+							totalGoldGain += uint64(gain)
+							if isAccountEventSpace2AItem(it.Template) {
+								soldSpace2A = append(soldSpace2A, it.Template)
+							}
+							buybackAdded = append(buybackAdded, persistedBuybackItem{
+								Price:    gain,
+								Space:    0,
+								OrigSlot: it.Slot,
+								Template: it.Template,
+								Amount:   reqItem.Amount,
+								Row:      buildStackableBuybackRow(it.Slot, it.Template, reqItem.Amount),
+							})
+							if it.Amount == reqItem.Amount {
+								bag.Items = append(bag.Items[:i], bag.Items[i+1:]...)
+								emptiedBySpace[0] = append(emptiedBySpace[0], reqItem.Slot)
+							} else {
+								bag.Items[i].Amount -= reqItem.Amount
+							}
+							found = true
+							break
+						}
+					}
+					if !found {
+						for i, eq := range bag.Equipment {
+							if eq.Slot == reqItem.Slot {
+								gain, serr := checkEquipSell(eq, reqItem.Amount)
+								if serr != nil {
+									return nil, nil, serr
+								}
+								totalGoldGain += uint64(gain)
+								eqCopy := eq
+								eqCopy.ItemLock = 0
+								eqCopy.UnlockAt = 0
+								eqCopy.SortLocked = false
+								buybackAdded = append(buybackAdded, persistedBuybackItem{
+									Price:       gain,
+									Space:       0,
+									IsEquipment: true,
+									Template:    eq.Template,
+									Amount:      1,
+									Equip:       &eqCopy,
+									Row:         inventory.EquipmentRow(eqCopy),
+								})
+								bag.Equipment = append(bag.Equipment[:i], bag.Equipment[i+1:]...)
+								emptiedBySpace[0] = append(emptiedBySpace[0], reqItem.Slot)
+								found = true
+								break
+							}
+						}
+					}
+					if !found {
+						if tpl, ok := inventory.AccountCubeSoulTemplate(reqItem.Slot); ok && acctMats[tpl] > 0 {
+							gain, serr := checkStackSell(tpl, acctMats[tpl], reqItem.Amount)
+							if serr != nil {
+								return nil, nil, serr
+							}
+							totalGoldGain += uint64(gain)
+							buybackAdded = append(buybackAdded, persistedBuybackItem{
+								Price:    gain,
+								Space:    0,
+								OrigSlot: reqItem.Slot,
+								Template: tpl,
+								Amount:   reqItem.Amount,
+								Row:      buildStackableBuybackRow(reqItem.Slot, tpl, reqItem.Amount),
+							})
+							acctMats[tpl] -= reqItem.Amount
+							matDeltas[tpl] -= int64(reqItem.Amount)
+							touchedAcct[reqItem.Slot] = acctMats[tpl]
+							if acctMats[tpl] == 0 {
+								emptiedBySpace[0] = append(emptiedBySpace[0], reqItem.Slot)
+							}
+							found = true
+						}
+					}
+					if !found {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("sell slot %d is empty in space 0", reqItem.Slot)
+					}
+				case 3:
+					if reqItem.Slot >= 33 && reqItem.Slot <= 35 {
+						runeBase := inventory.EquippedRuneStart + (reqItem.Slot-33)*3
+						for _, rn := range bag.Runes {
+							if rn.Slot >= runeBase && rn.Slot < runeBase+3 {
+								refuseCode = 0xeb
+								return nil, nil, fmt.Errorf("cannot sell worn talisman at slot %d with socketed rune at slot %d", reqItem.Slot, rn.Slot)
+							}
+						}
+					}
+					found := false
+					for i, eq := range bag.Worn {
 						if eq.Slot == reqItem.Slot {
 							gain, serr := checkEquipSell(eq, reqItem.Amount)
 							if serr != nil {
@@ -1173,304 +1254,238 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 							eqCopy.SortLocked = false
 							buybackAdded = append(buybackAdded, persistedBuybackItem{
 								Price:       gain,
-								Space:       0,
+								Space:       0, // buyback restores worn gear into bag space 0
 								IsEquipment: true,
 								Template:    eq.Template,
 								Amount:      1,
 								Equip:       &eqCopy,
 								Row:         inventory.EquipmentRow(eqCopy),
 							})
-							bag.Equipment = append(bag.Equipment[:i], bag.Equipment[i+1:]...)
-							emptiedBySpace[0] = append(emptiedBySpace[0], reqItem.Slot)
+							bag.Worn = append(bag.Worn[:i], bag.Worn[i+1:]...)
+							emptiedBySpace[3] = append(emptiedBySpace[3], reqItem.Slot)
 							found = true
 							break
 						}
 					}
-				}
-				if !found {
-					if tpl, ok := inventory.AccountCubeSoulTemplate(reqItem.Slot); ok && acctMats[tpl] > 0 {
-						gain, serr := checkStackSell(tpl, acctMats[tpl], reqItem.Amount)
-						if serr != nil {
-							return nil, nil, serr
-						}
-						totalGoldGain += uint64(gain)
-						buybackAdded = append(buybackAdded, persistedBuybackItem{
-							Price:    gain,
-							Space:    0,
-							OrigSlot: reqItem.Slot,
-							Template: tpl,
-							Amount:   reqItem.Amount,
-							Row:      buildStackableBuybackRow(reqItem.Slot, tpl, reqItem.Amount),
-						})
-						acctMats[tpl] -= reqItem.Amount
-						matDeltas[tpl] -= int64(reqItem.Amount)
-						touchedAcct[reqItem.Slot] = acctMats[tpl]
-						if acctMats[tpl] == 0 {
-							emptiedBySpace[0] = append(emptiedBySpace[0], reqItem.Slot)
-						}
-						found = true
+					if !found {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("sell worn slot %d is empty", reqItem.Slot)
 					}
-				}
-				if !found {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("sell slot %d is empty in space 0", reqItem.Slot)
-				}
-			case 3:
-				if reqItem.Slot >= 33 && reqItem.Slot <= 35 {
-					runeBase := inventory.EquippedRuneStart + (reqItem.Slot-33)*3
-					for _, rn := range bag.Runes {
-						if rn.Slot >= runeBase && rn.Slot < runeBase+3 {
+				case protocol.CreatureSpace:
+					found := false
+					for _, cr := range bag.Creatures {
+						if cr.Slot == reqItem.Slot {
 							refuseCode = 0xeb
-							return nil, nil, fmt.Errorf("cannot sell worn talisman at slot %d with socketed rune at slot %d", reqItem.Slot, rn.Slot)
+							return nil, nil, fmt.Errorf("creature %d cannot be sold", cr.Template)
 						}
 					}
-				}
-				found := false
-				for i, eq := range bag.Worn {
-					if eq.Slot == reqItem.Slot {
-						gain, serr := checkEquipSell(eq, reqItem.Amount)
-						if serr != nil {
-							return nil, nil, serr
+					for i, ca := range bag.CreatureArtifacts {
+						if ca.Slot == reqItem.Slot {
+							gain, serr := checkEquipSell(ca, reqItem.Amount)
+							if serr != nil {
+								return nil, nil, serr
+							}
+							totalGoldGain += uint64(gain)
+							caCopy := ca
+							caCopy.ItemLock = 0
+							caCopy.UnlockAt = 0
+							buybackAdded = append(buybackAdded, persistedBuybackItem{
+								Price:       gain,
+								Space:       protocol.CreatureSpace,
+								IsEquipment: true,
+								Template:    ca.Template,
+								Amount:      1,
+								Equip:       &caCopy,
+								Row:         inventory.EquipmentRow(caCopy),
+							})
+							bag.CreatureArtifacts = append(bag.CreatureArtifacts[:i], bag.CreatureArtifacts[i+1:]...)
+							emptiedBySpace[protocol.CreatureSpace] = append(emptiedBySpace[protocol.CreatureSpace], reqItem.Slot)
+							found = true
+							break
 						}
-						totalGoldGain += uint64(gain)
-						eqCopy := eq
-						eqCopy.ItemLock = 0
-						eqCopy.UnlockAt = 0
-						eqCopy.SortLocked = false
-						buybackAdded = append(buybackAdded, persistedBuybackItem{
-							Price:       gain,
-							Space:       0, // buyback restores worn gear into bag space 0
-							IsEquipment: true,
-							Template:    eq.Template,
-							Amount:      1,
-							Equip:       &eqCopy,
-							Row:         inventory.EquipmentRow(eqCopy),
-						})
-						bag.Worn = append(bag.Worn[:i], bag.Worn[i+1:]...)
-						emptiedBySpace[3] = append(emptiedBySpace[3], reqItem.Slot)
-						found = true
-						break
 					}
-				}
-				if !found {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("sell worn slot %d is empty", reqItem.Slot)
-				}
-			case protocol.CreatureSpace:
-				found := false
-				for _, cr := range bag.Creatures {
-					if cr.Slot == reqItem.Slot {
+					if !found {
+						for i, ci := range bag.CreatureItems {
+							if ci.Slot == reqItem.Slot {
+								gain, serr := checkStackSell(ci.Template, ci.Amount, reqItem.Amount)
+								if serr != nil {
+									return nil, nil, serr
+								}
+								totalGoldGain += uint64(gain)
+								buybackAdded = append(buybackAdded, persistedBuybackItem{
+									Price:    gain,
+									Space:    protocol.CreatureSpace,
+									Template: ci.Template,
+									Amount:   reqItem.Amount,
+									Row:      buildStackableBuybackRow(ci.Slot, ci.Template, reqItem.Amount),
+								})
+								if ci.Amount == reqItem.Amount {
+									bag.CreatureItems = append(bag.CreatureItems[:i], bag.CreatureItems[i+1:]...)
+									emptiedBySpace[protocol.CreatureSpace] = append(emptiedBySpace[protocol.CreatureSpace], reqItem.Slot)
+								} else {
+									bag.CreatureItems[i].Amount -= reqItem.Amount
+								}
+								found = true
+								break
+							}
+						}
+					}
+					if !found {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("sell creature slot %d is empty", reqItem.Slot)
+					}
+				case protocol.InsigniaSpace:
+					found := false
+					for i, ins := range bag.Insignias {
+						if ins.Slot == reqItem.Slot {
+							gain, serr := checkEquipSell(ins, reqItem.Amount)
+							if serr != nil {
+								return nil, nil, serr
+							}
+							totalGoldGain += uint64(gain)
+							insCopy := ins
+							insCopy.ItemLock = 0
+							insCopy.UnlockAt = 0
+							buybackAdded = append(buybackAdded, persistedBuybackItem{
+								Price:       gain,
+								Space:       protocol.InsigniaSpace,
+								IsEquipment: true,
+								Template:    ins.Template,
+								Amount:      1,
+								Equip:       &insCopy,
+								Row:         inventory.EquipmentRow(insCopy),
+							})
+							bag.Insignias = append(bag.Insignias[:i], bag.Insignias[i+1:]...)
+							emptiedBySpace[protocol.InsigniaSpace] = append(emptiedBySpace[protocol.InsigniaSpace], reqItem.Slot)
+							found = true
+							break
+						}
+					}
+					if !found {
+						for i, gm := range bag.Gems {
+							if gm.Slot == reqItem.Slot {
+								gain, serr := checkStackSell(gm.Template, gm.Amount, reqItem.Amount)
+								if serr != nil {
+									return nil, nil, serr
+								}
+								totalGoldGain += uint64(gain)
+								buybackAdded = append(buybackAdded, persistedBuybackItem{
+									Price:    gain,
+									Space:    protocol.InsigniaSpace,
+									Template: gm.Template,
+									Amount:   reqItem.Amount,
+									Row:      buildStackableBuybackRow(gm.Slot, gm.Template, reqItem.Amount),
+								})
+								if gm.Amount == reqItem.Amount {
+									bag.Gems = append(bag.Gems[:i], bag.Gems[i+1:]...)
+									emptiedBySpace[protocol.InsigniaSpace] = append(emptiedBySpace[protocol.InsigniaSpace], reqItem.Slot)
+								} else {
+									bag.Gems[i].Amount -= reqItem.Amount
+								}
+								found = true
+								break
+							}
+						}
+					}
+					if !found {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("sell insignia/gem slot %d is empty", reqItem.Slot)
+					}
+				case protocol.TalismanSpace:
+					if reqItem.Slot >= inventory.EquippedRuneStart {
 						refuseCode = 0xeb
-						return nil, nil, fmt.Errorf("creature %d cannot be sold", cr.Template)
+						return nil, nil, fmt.Errorf("cannot sell equipped rune slot %d", reqItem.Slot)
 					}
-				}
-				for i, ca := range bag.CreatureArtifacts {
-					if ca.Slot == reqItem.Slot {
-						gain, serr := checkEquipSell(ca, reqItem.Amount)
-						if serr != nil {
-							return nil, nil, serr
-						}
-						totalGoldGain += uint64(gain)
-						caCopy := ca
-						caCopy.ItemLock = 0
-						caCopy.UnlockAt = 0
-						buybackAdded = append(buybackAdded, persistedBuybackItem{
-							Price:       gain,
-							Space:       protocol.CreatureSpace,
-							IsEquipment: true,
-							Template:    ca.Template,
-							Amount:      1,
-							Equip:       &caCopy,
-							Row:         inventory.EquipmentRow(caCopy),
-						})
-						bag.CreatureArtifacts = append(bag.CreatureArtifacts[:i], bag.CreatureArtifacts[i+1:]...)
-						emptiedBySpace[protocol.CreatureSpace] = append(emptiedBySpace[protocol.CreatureSpace], reqItem.Slot)
-						found = true
-						break
-					}
-				}
-				if !found {
-					for i, ci := range bag.CreatureItems {
-						if ci.Slot == reqItem.Slot {
-							gain, serr := checkStackSell(ci.Template, ci.Amount, reqItem.Amount)
+					found := false
+					for i, tl := range bag.Talismans {
+						if tl.Slot == reqItem.Slot {
+							gain, serr := checkEquipSell(tl, reqItem.Amount)
 							if serr != nil {
 								return nil, nil, serr
 							}
 							totalGoldGain += uint64(gain)
+							tlCopy := tl
+							tlCopy.ItemLock = 0
+							tlCopy.UnlockAt = 0
 							buybackAdded = append(buybackAdded, persistedBuybackItem{
-								Price:    gain,
-								Space:    protocol.CreatureSpace,
-								Template: ci.Template,
-								Amount:   reqItem.Amount,
-								Row:      buildStackableBuybackRow(ci.Slot, ci.Template, reqItem.Amount),
+								Price:       gain,
+								Space:       protocol.TalismanSpace,
+								IsEquipment: true,
+								Template:    tl.Template,
+								Amount:      1,
+								Equip:       &tlCopy,
+								Row:         inventory.EquipmentRow(tlCopy),
 							})
-							if ci.Amount == reqItem.Amount {
-								bag.CreatureItems = append(bag.CreatureItems[:i], bag.CreatureItems[i+1:]...)
-								emptiedBySpace[protocol.CreatureSpace] = append(emptiedBySpace[protocol.CreatureSpace], reqItem.Slot)
-							} else {
-								bag.CreatureItems[i].Amount -= reqItem.Amount
-							}
+							bag.Talismans = append(bag.Talismans[:i], bag.Talismans[i+1:]...)
+							emptiedBySpace[protocol.TalismanSpace] = append(emptiedBySpace[protocol.TalismanSpace], reqItem.Slot)
 							found = true
 							break
 						}
 					}
-				}
-				if !found {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("sell creature slot %d is empty", reqItem.Slot)
-				}
-			case protocol.InsigniaSpace:
-				found := false
-				for i, ins := range bag.Insignias {
-					if ins.Slot == reqItem.Slot {
-						gain, serr := checkEquipSell(ins, reqItem.Amount)
-						if serr != nil {
-							return nil, nil, serr
-						}
-						totalGoldGain += uint64(gain)
-						insCopy := ins
-						insCopy.ItemLock = 0
-						insCopy.UnlockAt = 0
-						buybackAdded = append(buybackAdded, persistedBuybackItem{
-							Price:       gain,
-							Space:       protocol.InsigniaSpace,
-							IsEquipment: true,
-							Template:    ins.Template,
-							Amount:      1,
-							Equip:       &insCopy,
-							Row:         inventory.EquipmentRow(insCopy),
-						})
-						bag.Insignias = append(bag.Insignias[:i], bag.Insignias[i+1:]...)
-						emptiedBySpace[protocol.InsigniaSpace] = append(emptiedBySpace[protocol.InsigniaSpace], reqItem.Slot)
-						found = true
-						break
-					}
-				}
-				if !found {
-					for i, gm := range bag.Gems {
-						if gm.Slot == reqItem.Slot {
-							gain, serr := checkStackSell(gm.Template, gm.Amount, reqItem.Amount)
-							if serr != nil {
-								return nil, nil, serr
+					if !found {
+						for i, rn := range bag.Runes {
+							if rn.Slot == reqItem.Slot {
+								gain, serr := checkStackSell(rn.Template, rn.Amount, reqItem.Amount)
+								if serr != nil {
+									return nil, nil, serr
+								}
+								totalGoldGain += uint64(gain)
+								buybackAdded = append(buybackAdded, persistedBuybackItem{
+									Price:    gain,
+									Space:    protocol.TalismanSpace,
+									Template: rn.Template,
+									Amount:   reqItem.Amount,
+									Row:      buildStackableBuybackRow(rn.Slot, rn.Template, reqItem.Amount),
+								})
+								if rn.Amount == reqItem.Amount {
+									bag.Runes = append(bag.Runes[:i], bag.Runes[i+1:]...)
+									emptiedBySpace[protocol.TalismanSpace] = append(emptiedBySpace[protocol.TalismanSpace], reqItem.Slot)
+								} else {
+									bag.Runes[i].Amount -= reqItem.Amount
+								}
+								found = true
+								break
 							}
-							totalGoldGain += uint64(gain)
-							buybackAdded = append(buybackAdded, persistedBuybackItem{
-								Price:    gain,
-								Space:    protocol.InsigniaSpace,
-								Template: gm.Template,
-								Amount:   reqItem.Amount,
-								Row:      buildStackableBuybackRow(gm.Slot, gm.Template, reqItem.Amount),
-							})
-							if gm.Amount == reqItem.Amount {
-								bag.Gems = append(bag.Gems[:i], bag.Gems[i+1:]...)
-								emptiedBySpace[protocol.InsigniaSpace] = append(emptiedBySpace[protocol.InsigniaSpace], reqItem.Slot)
-							} else {
-								bag.Gems[i].Amount -= reqItem.Amount
-							}
-							found = true
-							break
 						}
 					}
-				}
-				if !found {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("sell insignia/gem slot %d is empty", reqItem.Slot)
-				}
-			case protocol.TalismanSpace:
-				if reqItem.Slot >= inventory.EquippedRuneStart {
-					refuseCode = 0xeb
-					return nil, nil, fmt.Errorf("cannot sell equipped rune slot %d", reqItem.Slot)
-				}
-				found := false
-				for i, tl := range bag.Talismans {
-					if tl.Slot == reqItem.Slot {
-						gain, serr := checkEquipSell(tl, reqItem.Amount)
-						if serr != nil {
-							return nil, nil, serr
-						}
-						totalGoldGain += uint64(gain)
-						tlCopy := tl
-						tlCopy.ItemLock = 0
-						tlCopy.UnlockAt = 0
-						buybackAdded = append(buybackAdded, persistedBuybackItem{
-							Price:       gain,
-							Space:       protocol.TalismanSpace,
-							IsEquipment: true,
-							Template:    tl.Template,
-							Amount:      1,
-							Equip:       &tlCopy,
-							Row:         inventory.EquipmentRow(tlCopy),
-						})
-						bag.Talismans = append(bag.Talismans[:i], bag.Talismans[i+1:]...)
-						emptiedBySpace[protocol.TalismanSpace] = append(emptiedBySpace[protocol.TalismanSpace], reqItem.Slot)
-						found = true
-						break
+					if !found {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("sell talisman/rune slot %d is empty", reqItem.Slot)
 					}
 				}
-				if !found {
-					for i, rn := range bag.Runes {
-						if rn.Slot == reqItem.Slot {
-							gain, serr := checkStackSell(rn.Template, rn.Amount, reqItem.Amount)
-							if serr != nil {
-								return nil, nil, serr
-							}
-							totalGoldGain += uint64(gain)
-							buybackAdded = append(buybackAdded, persistedBuybackItem{
-								Price:    gain,
-								Space:    protocol.TalismanSpace,
-								Template: rn.Template,
-								Amount:   reqItem.Amount,
-								Row:      buildStackableBuybackRow(rn.Slot, rn.Template, reqItem.Amount),
-							})
-							if rn.Amount == reqItem.Amount {
-								bag.Runes = append(bag.Runes[:i], bag.Runes[i+1:]...)
-								emptiedBySpace[protocol.TalismanSpace] = append(emptiedBySpace[protocol.TalismanSpace], reqItem.Slot)
-							} else {
-								bag.Runes[i].Amount -= reqItem.Amount
-							}
-							found = true
-							break
-						}
-					}
-				}
-				if !found {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("sell talisman/rune slot %d is empty", reqItem.Slot)
-				}
+				soldOut = append(soldOut, protocol.NPCShopSoldItem{
+					Space:  reqItem.Space,
+					Slot:   reqItem.Slot,
+					Amount: reqItem.Amount,
+				})
 			}
-			soldOut = append(soldOut, protocol.NPCShopSoldItem{
-				Space:  reqItem.Space,
-				Slot:   reqItem.Slot,
-				Amount: reqItem.Amount,
-			})
-		}
 
-		goldCap := uint64(maxBagGoldForLevel(w.characterLevel(current.State)))
-		nextGold64 := uint64(bag.Gold) + totalGoldGain
-		if nextGold64 > goldCap || nextGold64 > 0xffffffff {
-			refuseCode = 0x16
-			return nil, nil, fmt.Errorf("gold cap exceeded: have %d + gain %d > cap %d", bag.Gold, totalGoldGain, goldCap)
-		}
-		bag.Gold = uint32(nextGold64)
-		afterGold = bag.Gold
-		if touchedSpaces[0] {
-			afterRows0 = bag.Rows()
-		}
-		if touchedSpaces[protocol.CreatureSpace] {
-			afterRows7 = bag.CreatureRows()
-		}
-		if touchedSpaces[protocol.InsigniaSpace] {
-			afterRows25 = bag.InsigniaRows()
-		}
-		if touchedSpaces[protocol.TalismanSpace] {
-			afterRows2B = bag.TalismanRows()
-		}
+			goldCap := uint64(maxBagGoldForLevel(w.characterLevel(current.State)))
+			nextGold64 := uint64(bag.Gold) + totalGoldGain
+			if nextGold64 > goldCap || nextGold64 > 0xffffffff {
+				refuseCode = 0x16
+				return nil, nil, fmt.Errorf("gold cap exceeded: have %d + gain %d > cap %d", bag.Gold, totalGoldGain, goldCap)
+			}
+			bag.Gold = uint32(nextGold64)
+			afterGold = bag.Gold
+			if touchedSpaces[0] {
+				afterRows0 = bag.Rows()
+			}
+			if touchedSpaces[protocol.CreatureSpace] {
+				afterRows7 = bag.CreatureRows()
+			}
+			if touchedSpaces[protocol.InsigniaSpace] {
+				afterRows25 = bag.InsigniaRows()
+			}
+			if touchedSpaces[protocol.TalismanSpace] {
+				afterRows2B = bag.TalismanRows()
+			}
 
-		nextState, err := inventory.SaveBag(current.State, bag)
-		if err != nil {
-			refuseCode = 4
-			return nil, nil, err
-		}
+			nextState, err := inventory.SaveBag(current.State, bag)
+			if err != nil {
+				refuseCode = 4
+				return nil, nil, err
+			}
 			receipt, err := json.Marshal(map[string]any{
 				"npc_id":     req.NPCID,
 				"shop_id":    req.ShopID,
@@ -1716,103 +1731,103 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 					targetSlot = slot
 				}
 				afterRows0 = bag.Rows()
-		case protocol.CreatureSpace:
-			if entry.IsEquipment {
-				var added []uint16
-				bag, added, err = bag.AddCreatureArtifacts([]uint32{entry.Template})
-				if err != nil || len(added) == 0 {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("restore buyback artifact %d: %v", entry.Template, err)
-				}
-				if entry.Equip != nil {
-					for i := range bag.CreatureArtifacts {
-						if bag.CreatureArtifacts[i].Slot == added[0] {
-							bag.CreatureArtifacts[i].Durability = entry.Equip.Durability
-							bag.CreatureArtifacts[i].Upgrade = entry.Equip.Upgrade
-							bag.CreatureArtifacts[i].AmplifyType = entry.Equip.AmplifyType
-							bag.CreatureArtifacts[i].AmplifyValue = entry.Equip.AmplifyValue
-							break
+			case protocol.CreatureSpace:
+				if entry.IsEquipment {
+					var added []uint16
+					bag, added, err = bag.AddCreatureArtifacts([]uint32{entry.Template})
+					if err != nil || len(added) == 0 {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("restore buyback artifact %d: %v", entry.Template, err)
+					}
+					if entry.Equip != nil {
+						for i := range bag.CreatureArtifacts {
+							if bag.CreatureArtifacts[i].Slot == added[0] {
+								bag.CreatureArtifacts[i].Durability = entry.Equip.Durability
+								bag.CreatureArtifacts[i].Upgrade = entry.Equip.Upgrade
+								bag.CreatureArtifacts[i].AmplifyType = entry.Equip.AmplifyType
+								bag.CreatureArtifacts[i].AmplifyValue = entry.Equip.AmplifyValue
+								break
+							}
 						}
 					}
+					targetSlot = added[0]
+				} else {
+					var slot uint16
+					bag, slot, err = bag.AddCreatureItems(entry.Template, entry.Amount)
+					if err != nil {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("restore buyback creature item %d: %w", entry.Template, err)
+					}
+					targetSlot = slot
 				}
-				targetSlot = added[0]
-			} else {
-				var slot uint16
-				bag, slot, err = bag.AddCreatureItems(entry.Template, entry.Amount)
-				if err != nil {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("restore buyback creature item %d: %w", entry.Template, err)
-				}
-				targetSlot = slot
-			}
-			spaceRows = bag.CreatureRows()
-		case protocol.InsigniaSpace:
-			if entry.IsEquipment {
-				var added []uint16
-				bag, added, err = bag.AddInsignias([]uint32{entry.Template})
-				if err != nil || len(added) == 0 {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("restore buyback insignia %d: %v", entry.Template, err)
-				}
-				if entry.Equip != nil {
-					for i := range bag.Insignias {
-						if bag.Insignias[i].Slot == added[0] {
-							bag.Insignias[i].Durability = entry.Equip.Durability
-							bag.Insignias[i].Upgrade = entry.Equip.Upgrade
-							bag.Insignias[i].AmplifyType = entry.Equip.AmplifyType
-							bag.Insignias[i].AmplifyValue = entry.Equip.AmplifyValue
-							break
+				spaceRows = bag.CreatureRows()
+			case protocol.InsigniaSpace:
+				if entry.IsEquipment {
+					var added []uint16
+					bag, added, err = bag.AddInsignias([]uint32{entry.Template})
+					if err != nil || len(added) == 0 {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("restore buyback insignia %d: %v", entry.Template, err)
+					}
+					if entry.Equip != nil {
+						for i := range bag.Insignias {
+							if bag.Insignias[i].Slot == added[0] {
+								bag.Insignias[i].Durability = entry.Equip.Durability
+								bag.Insignias[i].Upgrade = entry.Equip.Upgrade
+								bag.Insignias[i].AmplifyType = entry.Equip.AmplifyType
+								bag.Insignias[i].AmplifyValue = entry.Equip.AmplifyValue
+								break
+							}
 						}
 					}
+					targetSlot = added[0]
+				} else {
+					var slot uint16
+					bag, slot, err = bag.AddGems(entry.Template, entry.Amount)
+					if err != nil {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("restore buyback gem %d: %w", entry.Template, err)
+					}
+					targetSlot = slot
 				}
-				targetSlot = added[0]
-			} else {
-				var slot uint16
-				bag, slot, err = bag.AddGems(entry.Template, entry.Amount)
-				if err != nil {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("restore buyback gem %d: %w", entry.Template, err)
-				}
-				targetSlot = slot
-			}
-			spaceRows = bag.InsigniaRows()
-		case protocol.TalismanSpace:
-			if entry.IsEquipment {
-				var added []uint16
-				bag, added, err = bag.AddTalismans([]uint32{entry.Template})
-				if err != nil || len(added) == 0 {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("restore buyback talisman %d: %v", entry.Template, err)
-				}
-				if entry.Equip != nil {
-					for i := range bag.Talismans {
-						if bag.Talismans[i].Slot == added[0] {
-							bag.Talismans[i].RuneSockets = entry.Equip.RuneSockets
-							break
+				spaceRows = bag.InsigniaRows()
+			case protocol.TalismanSpace:
+				if entry.IsEquipment {
+					var added []uint16
+					bag, added, err = bag.AddTalismans([]uint32{entry.Template})
+					if err != nil || len(added) == 0 {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("restore buyback talisman %d: %v", entry.Template, err)
+					}
+					if entry.Equip != nil {
+						for i := range bag.Talismans {
+							if bag.Talismans[i].Slot == added[0] {
+								bag.Talismans[i].RuneSockets = entry.Equip.RuneSockets
+								break
+							}
 						}
 					}
+					targetSlot = added[0]
+				} else {
+					var added []uint16
+					bag, added, err = bag.AddRunes(entry.Template, entry.Amount)
+					if err != nil || len(added) == 0 {
+						refuseCode = 4
+						return nil, nil, fmt.Errorf("restore buyback rune %d: %v", entry.Template, err)
+					}
+					targetSlot = added[0]
 				}
-				targetSlot = added[0]
-			} else {
-				var added []uint16
-				bag, added, err = bag.AddRunes(entry.Template, entry.Amount)
-				if err != nil || len(added) == 0 {
-					refuseCode = 4
-					return nil, nil, fmt.Errorf("restore buyback rune %d: %v", entry.Template, err)
-				}
-				targetSlot = added[0]
+				spaceRows = bag.TalismanRows()
+			default:
+				refuseCode = 3
+				return nil, nil, fmt.Errorf("unsupported buyback space %d", entry.Space)
 			}
-			spaceRows = bag.TalismanRows()
-		default:
-			refuseCode = 3
-			return nil, nil, fmt.Errorf("unsupported buyback space %d", entry.Space)
-		}
 
-		nextState, err := inventory.SaveBag(current.State, bag)
-		if err != nil {
-			refuseCode = 3
-			return nil, nil, err
-		}
+			nextState, err := inventory.SaveBag(current.State, bag)
+			if err != nil {
+				refuseCode = 3
+				return nil, nil, err
+			}
 			receipt, err := json.Marshal(map[string]any{
 				"npc_id":   req.NPCID,
 				"index":    req.Index,

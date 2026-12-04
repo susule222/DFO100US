@@ -215,6 +215,14 @@ def main():
     # path), the server binary's freshness (a stale binary silently ran a whole
     # test round), port 7001, the database location, and whether an instance is
     # already up. Nothing here is started while a check is failing.
+    from atelier_runtime import gateway_current
+    client_pvf = preflight.client_exe().parent / 'Script.pvf'
+    try:
+        atelier = gateway_current(client_pvf)
+    except (OSError, ValueError) as exc:
+        log(f'PVF 目录预检失败，未启动网关：{exc}')
+        return 1
+
     log('=== build ===')
     try:
         preflight.build_server()
@@ -228,6 +236,15 @@ def main():
             log('preflight failed; not starting. Fix the items above, or re-run with --force.')
             return
         log('preflight failed but --force was given; continuing anyway')
+
+    # The build can take minutes. Recheck before touching run state or
+    # spawning a gateway in case the PVF/index changed during compilation.
+    try:
+        atelier = gateway_current(client_pvf)
+    except (OSError, ValueError) as exc:
+        log(f'PVF 目录预检失败，未启动网关：{exc}')
+        return 1
+    log(f'PVF 目录：{atelier if atelier is not None else "内置基础目录"}')
 
     log('=== storage ===')
     try:
@@ -258,8 +275,6 @@ def main():
         if not db_file.is_file():
             log('database not created yet (%s); create an account in the launcher first.' % db_file)
             return 1
-    from atelier_runtime import current as atelier_generation
-    atelier = atelier_generation()
     webauth_host = os.environ.get('WEBAUTH_HOST', '127.0.0.1')
     cmd = [str(SERVER_BIN), '-output', str(OUT),
            '-game-listen', '%s:0' % LISTEN_HOST,
@@ -417,4 +432,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

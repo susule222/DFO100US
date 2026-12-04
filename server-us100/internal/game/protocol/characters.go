@@ -269,6 +269,10 @@ func CharacterListV224(capacity uint16, roles []CharacterRow) ([]byte, error) {
 			showAura = 0
 		}
 		p = add16(p, showAura)
+		// The first byte here is the ordinary/alternate roster group.
+		// 0x143807CF7 writes it to the metadata +0x49c. Stock V224 lists
+		// use only the ordinary group; do not turn on the alternate lane
+		// implicitly in clients that use the Royal character chooser.
 		p = append(p, 0, 0, 0)
 		p = add32(p, 0)
 		p = add16(p, r.FatigueRemaining)

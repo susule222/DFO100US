@@ -912,14 +912,15 @@ type AradAdventureRegionState struct {
 
 // EncodeAradAdventureRegions encodes NOTI 1881 (0x759, 0x140fa0690):
 // u32 limitRegionID ([mgr+0x8a0]), u32 limitDailyCleared ([mgr+0x8a4]),
-// u32 reserved1 ([mgr+0x8a8]), u32 reserved2 ([mgr+0x8ac]), u32 count,
-// followed by count * (u32 regionID, u32 normalClear, u32 hardClear, u8 trait0, u8 trait1, u8 trait2).
-func EncodeAradAdventureRegions(limitRegionID, limitDailyCleared, reserved1, reserved2 uint32, regions []AradAdventureRegionState) []byte {
+// u32 normalOpenRegionID ([mgr+0x8a8], compared against worldDef.regionIDs[0] in 0x140fa1f40),
+// u32 hardOpenRegionID ([mgr+0x8ac], compared against worldDef.regionIDs[0] in 0x140fa1f40),
+// u32 count, followed by count * (u32 regionID, u32 normalClear, u32 hardClear, u8 trait0..2).
+func EncodeAradAdventureRegions(limitRegionID, limitDailyCleared, normalOpenRegionID, hardOpenRegionID uint32, regions []AradAdventureRegionState) []byte {
 	p := make([]byte, 0, 20+len(regions)*AradAdventureRegionRecordSize)
 	p = add32(p, limitRegionID)
 	p = add32(p, limitDailyCleared)
-	p = add32(p, reserved1)
-	p = add32(p, reserved2)
+	p = add32(p, normalOpenRegionID)
+	p = add32(p, hardOpenRegionID)
 	p = add32(p, uint32(len(regions)))
 	for _, r := range regions {
 		p = add32(p, r.RegionID)

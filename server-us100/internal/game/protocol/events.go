@@ -27,7 +27,7 @@ const (
 	CmdEventAction        uint16 = 680
 	CmdEventQuery         uint16 = 681
 
-	NotiEventGiftUpdate      uint16 = 559  // 0x22f: incremental event gift claim states (0x142fad6a0)
+	NotiEventGiftUpdate      uint16 = 559 // 0x22f: incremental event gift claim states (0x142fad6a0)
 	NotiEv388MissionWeekly   uint16 = 1783
 	NotiEv388MissionDaily    uint16 = 1784
 	NotiEv392OneDayPlan      uint16 = 1789
@@ -79,7 +79,8 @@ func ActiveEventsDetailedWithParams(entries []ActiveEventEntry, params []EventIn
 // UseStackableActionRequest is a decoded CMD 507 (0x1fb) special stackable use
 // request (e.g. [epic drop buff event action] items 10326700..10326704).
 // Wire layout verified from 0x143a0eff3 / live capture:
-//   [0..1] u16 slot, [2] u8 invenList, [3..6] u32 arg0, [7..10] u32 actionType, ...
+//
+//	[0..1] u16 slot, [2] u8 invenList, [3..6] u32 arg0, [7..10] u32 actionType, ...
 type UseStackableActionRequest struct {
 	Slot       uint16
 	List       byte
@@ -116,6 +117,29 @@ func UseStackableActionRefused(code uint16) []byte {
 	p = append(p, 0)
 	p = add16(p, code)
 	return p
+}
+
+// PixelFatiguePotionAction is V224's wire action for 10325600, not the
+// text lookup key 0xeb3. The STK action converter returns 0x10d at
+// 0x14521319a; the sender at 0x143a187e4 writes only three zero words.
+const PixelFatiguePotionAction uint32 = 0x10d
+
+func DecodePixelFatiguePotionUse(p []byte) (UseStackableActionRequest, error) {
+	const size = 19 // H, B, I, I, I, I
+	r, err := DecodeUseStackableAction(p)
+	// CMD507 uses cipher slot 3 (Twofish); the verified plaintext retains
+	// the zero padding up to its 16-byte block boundary.
+	if err != nil || (len(p) != size && len(p) != 32) || r.Slot == 0 || r.Slot == 65535 ||
+		r.List != 0 || r.Arg0 != 0 || r.ActionType != PixelFatiguePotionAction ||
+		binary.LittleEndian.Uint32(p[11:15]) != 0 || binary.LittleEndian.Uint32(p[15:19]) != 0 {
+		return UseStackableActionRequest{}, fmt.Errorf("invalid 617 fatigue item request")
+	}
+	for _, b := range p[size:] {
+		if b != 0 {
+			return UseStackableActionRequest{}, fmt.Errorf("invalid 617 fatigue item padding")
+		}
+	}
+	return r, nil
 }
 
 // EventCommand is a decoded CMD 680 (0x2a8) or CMD 681 (0x2a9) request.
@@ -436,9 +460,9 @@ func Ev500SoulAnvilStatus(accumCount uint32, slots [3]Ev500SlotState, rewardMask
 
 // Ev500SoulAnvilStatusWithResonance encodes NOTI 1870 (0x74e, handler 0x140d1d3e0):
 //   - [0..43]    44-byte core block ([obj+0x10..+0x3b]):
-//       [0..3]:   u32 accumCount ([obj+0x10])
-//       [4..39]:  3 * 12-byte slot structs ([obj+0x14..+0x37])
-//       [40..43]: u32 rewardClaimMask ([obj+0x38])
+//     [0..3]:   u32 accumCount ([obj+0x10])
+//     [4..39]:  3 * 12-byte slot structs ([obj+0x14..+0x37])
+//     [40..43]: u32 rewardClaimMask ([obj+0x38])
 //   - [44]       u8  resonanceActive ([obj+0x48])
 //   - [45..46]   u16 resonanceCount ([obj+0x4a])
 //   - [47]       u8  resonanceSlot ([obj+0x4c])
@@ -470,12 +494,12 @@ func Ev500SoulAnvilStatusWithResonance(accumCount uint32, slots [3]Ev500SlotStat
 // Ev4189CapsuleDrawStatus encodes NOTI 2338 (0x922, 72 bytes, handler 0x1401f3e80):
 //   - [0..1]:   i16 reserved/season header ([obj+0x10], 0)
 //   - [2..3]:   i16 drawnIndex ([obj+0x12]: -1 on sync/reset -> Refresh+UpdateWindow;
-//               0..49 on draw -> triggers capsule drop/upgrade/open animation + result panel)
+//     0..49 on draw -> triggers capsule drop/upgrade/open animation + result panel)
 //   - [4..7]:   u32 reserved ([obj+0x14], 0)
 //   - [8..11]:  u32 drawnCount ([obj+0x18]: remainCount = poolSize - drawnCount,
-//               reset_btn enabled iff drawnCount > 0 at 0x14012fdb0)
+//     reset_btn enabled iff drawnCount > 0 at 0x14012fdb0)
 //   - [12..71]: 60 bytes of ASCII '0' (0x30, available) / '1' (0x31, already drawn)
-//               for slots 0..59 ([obj+0x1c..+0x57], checked at 0x1401f49ad & 0x1401f4a46)
+//     for slots 0..59 ([obj+0x1c..+0x57], checked at 0x1401f49ad & 0x1401f4a46)
 func Ev4189CapsuleDrawStatus(drawnIndex int16, drawnCount uint32, drawnSlots [60]bool) []byte {
 	p := make([]byte, 72)
 	binary.LittleEndian.PutUint16(p[2:4], uint16(drawnIndex))

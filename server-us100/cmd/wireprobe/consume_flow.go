@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"dfolan/internal/catalog"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
@@ -25,6 +26,9 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 	}
 	if isCeraEventBox(r.Template) {
 		return nil, fmt.Errorf("activity package requires box open")
+	}
+	if r.Template == catalog.PixelFatiguePotionTemplate || r.Template == protocol.LotusFinalBoxTemplate || r.Template == catalog.SpacetimeFinalReward || catalog.WisdomTicketBox(r.Template) {
+		return nil, fmt.Errorf("legacy activity reward requires its own consumption route")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -81,12 +85,19 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 // useStackableAction answers CMD 507 (0x1fb) for [action type] consumables such as
 // Event 619 Epic Drop Buff Elixirs (10326700..10326704) and other special waste items.
 func (w *worldSession) useStackableAction(p, rawFrame []byte) ([]outboundPacket, error) {
+	return w.useStackableActionAt(p, rawFrame, time.Now())
+}
+
+func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) ([]outboundPacket, error) {
 	if w == nil || w.role.ID == 0 || w.loot == nil || w.characters == nil {
 		return nil, fmt.Errorf("item action use before character selection")
 	}
 	r, e := protocol.DecodeUseStackableAction(p)
 	if e != nil {
 		return nil, e
+	}
+	if r.ActionType == protocol.PixelFatiguePotionAction {
+		return w.usePixelFatiguePotionAt(p, rawFrame, now)
 	}
 	if r.List != 0 {
 		return nil, fmt.Errorf("unsupported action item container %d", r.List)
@@ -117,6 +128,11 @@ func (w *worldSession) useStackableAction(p, rawFrame []byte) ([]outboundPacket,
 		usedTemplate = b.Items[idx].Template
 		if isCeraEventBox(usedTemplate) {
 			return nil, nil, fmt.Errorf("activity package requires box open")
+		}
+		// This item requires an activity-state transaction; the stock path
+		// would otherwise remove it without restoring any Pixel fatigue.
+		if usedTemplate == catalog.PixelFatiguePotionTemplate || usedTemplate == protocol.LotusFinalBoxTemplate || usedTemplate == catalog.SpacetimeFinalReward || catalog.WisdomTicketBox(usedTemplate) {
+			return nil, nil, fmt.Errorf("legacy activity reward requires its own action transaction")
 		}
 		if target, ok := inventoryExpandTarget(usedTemplate); ok || r.ActionType == 0x28 {
 			nextSlots, expErr := b.ExpandInventory(target)

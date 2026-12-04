@@ -381,16 +381,18 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			return nil
 		}
 		if active, err := w.quests.Active(ctx, role); err == nil {
-			if p, err := protocol.QuestTriggers(active); err == nil {
+			if p, err := w.mergedQuestTriggers(active); err == nil {
 				if err = send(0, 291, p); err != nil {
 					return err
 				}
 			}
 		}
 		if done, err := w.quests.Completed(ctx, role); err == nil {
-			if p, err := protocol.CompletedQuests(done); err == nil {
-				if err = send(0, 342, p); err != nil {
-					return err
+			if merged, mer := w.mergedCompletedQuestIDs(ctx, role, done); mer == nil {
+				if p, err := protocol.CompletedQuests(merged); err == nil {
+					if err = send(0, 342, p); err != nil {
+						return err
+					}
 				}
 			}
 			if w.lastSyncedCompletedInit && len(done) > w.lastSyncedCompletedQuests {
@@ -404,8 +406,8 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			w.lastSyncedCompletedQuests = len(done)
 			w.lastSyncedCompletedInit = true
 		}
-		if available, err := w.quests.Available(ctx, role); err == nil && w.level > 0 {
-			if p, err := protocol.AvailableQuests(w.level, available); err == nil {
+		if w.level > 0 {
+			if p, err := w.availableQuestPayload(ctx); err == nil {
 				if err = send(0, 21, p); err != nil {
 					return err
 				}
@@ -490,10 +492,10 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 	}
 	// Hot-push active events (CMD 1959 server time + NOTI 108 calendar/HUD icons)
 	// and settle newly enabled operational activity perks whenever events.json changes.
-	if w.eventsPath != "" {
+	if w.eventsPath != "" || w.wisdom != nil {
 		now := time.Now()
 		pol := w.eventPolicy()
-		if evPayload, evErr := buildActiveEventsPayload(pol, now); evErr == nil && string(evPayload) != w.lastSyncedEvents {
+		if evPayload, evErr := buildActiveEventsPayload(pol, now, w.halloweenCalendarActive(pol, now), w.spacetimeAdvertised(pol, now), w.wisdomAdvertised(now), w.pixelTrialAdvertised(now), w.lotusPreviewAdvertised(pol, now)); evErr == nil && string(evPayload) != w.lastSyncedEvents {
 			if err = send(1, 1959, protocol.UserInfoTimeSyncUS100(uint32(now.Unix()))); err != nil {
 				return err
 			}
@@ -508,6 +510,18 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 				}
 				event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
 			}
+			if w.spacetime != nil && !w.spacetime.client.start.IsZero() && w.quests != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				qpkts, qe := w.spacetimeQuestNotifications(ctx, now)
+				cancel()
+				if qe == nil {
+					for _, pkt := range qpkts {
+						if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+							return err
+						}
+					}
+				}
+			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		autoPkts := w.onActivityLogin(ctx)
@@ -518,7 +532,12 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			}
 			event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
 		}
-		for _, pkt := range w.onInteractiveEventTick(pol, now) {
+		interactiveTicks := append(w.onInteractiveEventTick(pol, now), w.syncSummerAttendance(pol, now, false)...)
+		interactiveTicks = append(interactiveTicks, w.syncLotus(pol, now, false)...)
+		interactiveTicks = append(interactiveTicks, w.syncSpacetimeStatus(pol, now, false)...)
+		interactiveTicks = append(interactiveTicks, w.wisdomTickPackets(now)...)
+		interactiveTicks = append(interactiveTicks, w.pollHalloweenDaily(now)...)
+		for _, pkt := range interactiveTicks {
 			if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
 				return err
 			}

@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	"dfolan/internal/catalog"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/storage"
 	"encoding/json"
@@ -541,6 +542,13 @@ func (s *VaultService) MoveItem(
 			dstItem, err := readSlot(r.DestinationList, r.DestinationSlot)
 			if err != nil {
 				return nil, curPV, curAV, nil, err
+			}
+			blockedSpacetimeTransfer := func(it *VaultItem, to byte) bool {
+				return it != nil && (it.Template == catalog.SpacetimeFinalAura ||
+					it.Template == catalog.SpacetimeTicketBound && to == protocol.AccountVaultSpace)
+			}
+			if blockedSpacetimeTransfer(srcItem, r.DestinationList) || blockedSpacetimeTransfer(dstItem, r.SourceList) {
+				return nil, curPV, curAV, nil, fmt.Errorf("character-bound Spacetime reward cannot be transferred")
 			}
 			if srcItem == nil && dstItem == nil {
 				return nil, curPV, curAV, nil, fmt.Errorf("both vault locations %d:%d and %d:%d are empty", r.SourceList, r.SourceSlot, r.DestinationList, r.DestinationSlot)

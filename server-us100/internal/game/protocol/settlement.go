@@ -148,8 +148,22 @@ func appendUS224CardGroup(dst []byte, groups [8][]CardReward, withStyle bool, st
 }
 
 func ClearRewardUS224(p ClearRewardUS224State) ([]byte, error) {
+	if p.BaseExperience == 0 {
+		return nil, fmt.Errorf("invalid committed clear reward")
+	}
+	return encodeClearRewardUS224(p)
+}
+
+// EmptyEventClearRewardUS224 lets activity dungeons finish the native result
+// window without claiming regular experience or card items. Event awards
+// have their own separately committed pickup, progress or quest receipts.
+func EmptyEventClearRewardUS224() ([]byte, error) {
+	return encodeClearRewardUS224(ClearRewardUS224State{})
+}
+
+func encodeClearRewardUS224(p ClearRewardUS224State) ([]byte, error) {
 	total := uint64(p.BaseExperience) + uint64(p.ScoreExperience) + uint64(p.NeoExperience) + uint64(p.GrowthExperience)
-	if p.BaseExperience == 0 || total > 0xffffffff {
+	if total > 0xffffffff {
 		return nil, fmt.Errorf("invalid committed clear reward")
 	}
 	// Native 0x1434d3f85 subtracts offset 8 (Neo/PC-Bang EXP) from offset 0

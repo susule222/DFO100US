@@ -41,9 +41,14 @@ def views(raw):
     if raw[:16]!=b"Neople Img File\0" or len(raw)<44:
         raise ValueError("not an IMG atlas")
     table,_,version,count,n,total,palette=struct.unpack_from("<7I",raw,16)
-    if version!=5 or total!=len(raw) or palette or not 0<count<=4096 or n>4096:
+    if version!=5 or total!=len(raw) or palette>256 or not 0<count<=4096 or n>4096:
         raise ValueError("not a supported v5 IMG atlas")
-    meta=44+n*28
+    # Some shipped DDS-only v5 atlases retain a prefix of 32-bit palette
+    # entries (e.g. the Wisdom pillar's Belfast start05 effect). The DDS
+    # surfaces are independently encoded. Do not interpret indexed legacy
+    # payloads using this layout.
+    desc=44+palette*4
+    meta=desc+n*28
     pos=meta+table
     if pos>len(raw):
         raise ValueError("v5 frame table outside the member")
@@ -52,6 +57,8 @@ def views(raw):
 
     def payload(kind,comp,w,h,sz):
         nonlocal pos
+        if palette and kind not in (18,19,20):
+            raise ValueError("palette-prefixed v5 atlas has a non-DDS surface")
         if not (0<w<=8192 and 0<h<=8192 and pos<=pos+sz<=len(raw)):
             raise ValueError("v5 pixel payload outside bounds")
         p=Pixels(kind,comp,w,h,pos,raw[pos:pos+sz])
@@ -59,7 +66,7 @@ def views(raw):
         return p
 
     for i in range(n):
-        flags,kind,ident,sz,expected,w,h=struct.unpack_from("<7I",raw,44+28*i)
+        flags,kind,ident,sz,expected,w,h=struct.unpack_from("<7I",raw,desc+28*i)
         if flags!=1 or ident!=i or expected<1:
             raise ValueError("unexpected v5 surface descriptor")
         surfaces.append(payload(kind,6,w,h,sz))

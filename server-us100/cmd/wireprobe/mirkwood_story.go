@@ -12,7 +12,7 @@ func (w *worldSession) activeTracker(ctx context.Context, name string) ([]outbou
 	if e != nil {
 		return nil, e
 	}
-	body, e := protocol.QuestTriggers(active)
+	body, e := w.mergedQuestTriggers(active)
 	if e != nil {
 		return nil, e
 	}

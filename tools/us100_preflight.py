@@ -20,6 +20,7 @@ anything, and they refuse to touch paths outside this project.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import socket
@@ -33,6 +34,9 @@ STORAGE = SERVER / 'runtime' / 'storage'
 CONFIG = STORAGE / 'local.json'
 
 SERVER_BIN = SERVER / 'bin' / 'wireprobe-us100.exe'
+RELEASE_DIR = ROOT / 'runtime' / 'server-release'
+RELEASE_POINTER = RELEASE_DIR / 'active.json'
+RELEASE_PENDING = RELEASE_DIR / 'switch.pending'
 SOURCE_DIRS = [SERVER / 'cmd', SERVER / 'internal']
 
 # Client candidates, in order. The directory was renamed from the first to the
@@ -117,6 +121,35 @@ def newest_source_mtime() -> tuple[float, str]:
     return newest, where
 
 
+def pinned_release() -> dict | None:
+    """Verify the selected official build. Never rebuild through a broken pin."""
+    if RELEASE_PENDING.exists():
+        raise RuntimeError(f'正式服务端正在切换，禁止启动：{RELEASE_PENDING}')
+    try:
+        release = json.loads(RELEASE_POINTER.read_bytes())
+    except FileNotFoundError:
+        if RELEASE_PENDING.exists():
+            raise RuntimeError('正式服务端正在切换，禁止启动。')
+        return None
+    except ValueError as exc:
+        raise RuntimeError(f'无法读取正式版本指针：{RELEASE_POINTER}') from exc
+    if not isinstance(release, dict) or release.get('version') != 1:
+        raise RuntimeError(f'正式版本指针格式无效：{RELEASE_POINTER}')
+    target = release.get('target')
+    want = release.get('sha256')
+    if (not isinstance(target, str) or pathlib.Path(target).resolve() != SERVER_BIN.resolve()
+            or not isinstance(want, str) or len(want) != 64
+            or any(c not in '0123456789abcdefABCDEF' for c in want)):
+        raise RuntimeError(f'正式版本目标或哈希无效：{RELEASE_POINTER}')
+    with SERVER_BIN.open('rb') as stream:
+        actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+    if actual != want.lower():
+        raise RuntimeError(f'正式服务端 SHA-256 与发布记录不符：{SERVER_BIN}')
+    if RELEASE_PENDING.exists():
+        raise RuntimeError('正式服务端正在切换，禁止启动。')
+    return release
+
+
 def _findings() -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
 
@@ -152,6 +185,7 @@ def _findings() -> list[tuple[str, str]]:
         ini = directory / 'ngs_stub.ini'
         plugins_enabled = '1'
         plugins_dir_cfg = 'plugins'
+        net_isolate = '1'
         if ini.is_file():
             text = ini.read_text(encoding='utf-8', errors='replace')
             setting = [ln for ln in text.splitlines() if ln.strip().startswith('5=')]
@@ -165,6 +199,8 @@ def _findings() -> list[tuple[str, str]]:
                     plugins_enabled = s.split('=', 1)[1].strip()
                 elif s.startswith('plugins_dir='):
                     plugins_dir_cfg = s.split('=', 1)[1].strip() or 'plugins'
+                elif s.startswith('net_isolate='):
+                    net_isolate = s.split('=', 1)[1].strip() or '1'
         c_pdir = pathlib.Path(plugins_dir_cfg)
         if not c_pdir.is_absolute():
             c_pdir = directory / c_pdir
@@ -177,26 +213,41 @@ def _findings() -> list[tuple[str, str]]:
             expected_rules = net_iso.expected_rule_names(directory)
             installed_rules = net_iso.list_existing_rules()
             missing_rules = [r for r in expected_rules if r not in installed_rules]
-            hosts_ok, hosts_cnt = net_iso.hosts_sinkhole_active()
-            if not missing_rules and hosts_ok:
-                out.append((OK, 'public-network isolation active (%d firewall rules, %d hosts loopback entries)' % (len(installed_rules), hosts_cnt)))
+            hosts_ok, _ = net_iso.hosts_sinkhole_active()
+            if not missing_rules:
+                out.append((OK, 'client-level network isolation active (%d firewall rules, stub net_isolate=%s, browsers unaffected)' % (len(installed_rules), net_isolate)))
             else:
-                out.append((WARN, 'public-network isolation incomplete (missing_rules=%d, hosts_ok=%s) — run tools/us100_net_isolate.py --apply' % (len(missing_rules), hosts_ok)))
+                out.append((WARN, 'client firewall isolation incomplete (missing_rules=%d, stub net_isolate=%s) — run tools/us100_net_isolate.py --apply' % (len(missing_rules), net_isolate)))
+            if net_isolate == '0':
+                out.append((WARN, 'ngs_stub.ini has net_isolate=0 — in-process client network hooks disabled'))
+            if hosts_ok:
+                out.append((WARN, 'legacy system hosts sinkhole still blocks DFO/Nexon websites — run as admin: python tools/us100_net_isolate.py --remove-hosts'))
+            reg_points, reg_path = net_iso.registry_points_to_client(directory)
+            if reg_points:
+                out.append((WARN, 'HKCU\\Software\\Neople_DFO\\Path points to %s — redirect it away from US100 so external launchers cannot overwrite this client' % (reg_path,)))
         except Exception:
             pass
 
     # --- server binary and freshness ------------------------------------
-    if not SERVER_BIN.is_file():
-        out.append((FAIL, 'server binary missing: %s' % SERVER_BIN))
+    try:
+        release = pinned_release()
+    except (OSError, ValueError, RuntimeError) as exc:
+        out.append((FAIL, str(exc)))
     else:
-        binary_mtime = SERVER_BIN.stat().st_mtime
-        source_mtime, where = newest_source_mtime()
-        binary_age = SERVER_BIN.stat().st_size
-        if source_mtime > binary_mtime:
-            out.append((FAIL, 'server binary is OLDER than the source: %s (newest %s). Rebuild before running.'
-                        % (time.strftime('%H:%M:%S', time.localtime(binary_mtime)), where)))
+        if release is not None:
+            out.append((OK, 'server binary matches pinned release: %s' % release.get('revision', release['sha256'][:12])))
         else:
-            out.append((OK, 'server binary is newer than every source file (%d bytes)' % binary_age))
+            if not SERVER_BIN.is_file():
+                out.append((FAIL, 'server binary missing: %s' % SERVER_BIN))
+            else:
+                binary_mtime = SERVER_BIN.stat().st_mtime
+                source_mtime, where = newest_source_mtime()
+                binary_age = SERVER_BIN.stat().st_size
+                if source_mtime > binary_mtime:
+                    out.append((FAIL, 'server binary is OLDER than the source: %s (newest %s). Rebuild before running.'
+                                % (time.strftime('%H:%M:%S', time.localtime(binary_mtime)), where)))
+                else:
+                    out.append((OK, 'server binary is newer than every source file (%d bytes)' % binary_age))
 
     # --- ports ----------------------------------------------------------
     ch_host, ch_port = '0.0.0.0', 7001
@@ -270,9 +321,14 @@ def build_server() -> None:
     """Rebuild bin\\wireprobe-us100.exe with the project's own Go toolchain.
 
     Skipped when the binary is already newer than every source file, so the
-    usual start pays no compile time; a stale binary is rebuilt instead of
-    failing the run (it twice measured a previous build before this existed).
+    usual start pays no compile time. For a pinned official release, only
+    the chosen SHA-256 is accepted and development source mtimes are ignored.
     """
+    release = pinned_release()
+    if release is not None:
+        print('using pinned official release %s (development sources do not trigger rebuild)' %
+              release.get('revision', release['sha256'][:12]), flush=True)
+        return
     if SERVER_BIN.is_file():
         source_mtime, _ = newest_source_mtime()
         if source_mtime <= SERVER_BIN.stat().st_mtime:

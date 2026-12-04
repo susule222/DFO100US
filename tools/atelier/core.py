@@ -957,7 +957,33 @@ def default_events_policy(active=False):
             'otp_security_enabled': bool(active),
             'pcbang_bonus_enabled': False,
         },
+        'summer_attendance': {'enabled': False, 'starts_at': '', 'ends_at': ''},
     }
+
+
+def _summer_schedule(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        'enabled': raw.get('enabled') is True,
+        'starts_at': str(raw.get('starts_at') or '').strip(),
+        'ends_at': str(raw.get('ends_at') or '').strip(),
+    }
+
+
+def _validate_summer_schedule(schedule):
+    if not schedule['enabled']:
+        return
+    pattern = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})'
+    a, b = schedule['starts_at'], schedule['ends_at']
+    if re.fullmatch(pattern, a) and re.fullmatch(pattern, b):
+        try:
+            start = datetime.fromisoformat(a.replace('Z', '+00:00')).timestamp()
+            end = datetime.fromisoformat(b.replace('Z', '+00:00')).timestamp()
+            if 0 < start < end <= 2147483647:
+                return
+        except (ValueError, OverflowError, OSError):
+            pass
+    raise ValueError('夏日签到需要有效的开始/结束时间（如 2026-12-01T08:00:00+08:00），结束须晚于开始')
 
 
 def load_events_policy(directory=None):
@@ -985,6 +1011,7 @@ def load_events_policy(directory=None):
                         out[section][k] = int(src[k])
                     else:
                         out[section][k] = src[k]
+    out['summer_attendance'] = _summer_schedule(raw.get('summer_attendance'))
     return out, True
 
 
@@ -1009,6 +1036,8 @@ def save_events_policy(policy, directory=None):
                         payload[section][k] = bool(src[k])
                     elif isinstance(default_v, int):
                         payload[section][k] = int(src[k])
+    payload['summer_attendance'] = _summer_schedule(policy.get('summer_attendance'))
+    _validate_summer_schedule(payload['summer_attendance'])
     payload['version'] = 1
     atomic(directory / 'events.json', payload)
     return directory / 'events.json'
@@ -1035,7 +1064,7 @@ def gateway():
 
 
 def network_isolation_status():
-    """Inspect public-network firewall + hosts loopback isolation without mutating system state."""
+    """Inspect client-level firewall isolation (and legacy hosts block status) without mutating system state."""
     try:
         import us100_net_isolate as net_iso
         cdir = pre.client_dir()
@@ -1046,7 +1075,7 @@ def network_isolation_status():
         missing = [r for r in expected if r not in installed]
         hosts_ok, hosts_cnt = net_iso.hosts_sinkhole_active()
         return {
-            'active': (not missing) and bool(hosts_ok),
+            'active': not missing,
             'rules': len(installed),
             'missing_rules': len(missing),
             'hosts_ok': bool(hosts_ok),

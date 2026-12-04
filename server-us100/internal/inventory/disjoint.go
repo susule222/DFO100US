@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	"dfolan/internal/catalog"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/storage"
 	"encoding/binary"
@@ -332,6 +333,9 @@ func DisjointBagWithMeta(b Bag, c *EquipmentCatalog, lookup DisjointMetaLookup, 
 			}
 			if av.Template != wantTpl {
 				return b, nil, nil, fmt.Errorf("stale avatar identity at slot %d", av.Slot)
+			}
+			if av.Template == catalog.SpacetimeFinalAura {
+				return b, nil, nil, fmt.Errorf("Spacetime commemorative aura cannot be disassembled")
 			}
 			if av.ItemLock == 1 || av.ItemLock == 2 {
 				return b, nil, nil, fmt.Errorf("safety-locked avatar at slot %d cannot be disassembled", av.Slot)

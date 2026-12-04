@@ -147,6 +147,15 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 	if e != nil {
 		return nil, nil, e
 	}
+	if w.nativeLegacyDungeonRun() {
+		return w.legacyDungeonExit(r)
+	}
+	if w.nativeWisdomEntryRun() {
+		if !w.wisdomTerminalSettled() || !w.completionSent || !w.resultSent {
+			return nil, nil, fmt.Errorf("Wisdom preview exit before owned settlement")
+		}
+		return w.legacyResultExit(r)
+	}
 	if e = w.cardsReady(); e != nil {
 		return nil, nil, e
 	}

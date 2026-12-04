@@ -162,7 +162,7 @@ func (s *skillSession) handleAdvancement(ctx context.Context, cs *character.Serv
 				}
 			}
 			if active, aerr := w.quests.Active(ctx, saved); aerr == nil {
-				if trigPayload, perr := protocol.QuestTriggers(active); perr == nil {
+				if trigPayload, perr := w.mergedQuestTriggers(active); perr == nil {
 					plan = append(plan, outboundPacket{"advancement_quest_triggers", 0, 291, trigPayload})
 				}
 			}

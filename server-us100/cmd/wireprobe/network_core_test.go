@@ -132,8 +132,16 @@ func TestRefactoredUS100NetworkCoreIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("udp read: %v", err)
 	}
-	if pong, err := nudp.Deserialize(buf[:n]); err != nil || pong.Type != nudp.TypeAck || relay.Stats().AcksSent < 1 {
+	if pong, err := nudp.Deserialize(buf[:n]); err != nil || pong.Type != nudp.TypeAck || pong.PeerID != 7 || pong.Ack != 1 {
 		t.Fatalf("unexpected udp pong: %+v err=%v", pong, err)
+	}
+	// On Windows the reader can observe the datagram before WriteTo returns
+	// to the relay and it increments AcksSent. Check eventual accounting.
+	for until := time.Now().Add(time.Second); relay.Stats().AcksSent == 0; {
+		if !time.Now().Before(until) {
+			t.Fatalf("UDP acknowledgement not counted: %+v", relay.Stats())
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	// 3. Verify HTTP/RSA WebAuth /GetPCSessionKey.php issues valid keys.

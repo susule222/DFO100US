@@ -21,19 +21,19 @@ const (
 
 	// US100 PVF verified Event IDs from UI/Event/InformationButtonInfo.evn
 	// (strictly cc="" or cc="univ" so HUD icons resolve on US100) and list/event.lst.
-	eventIDExpHotTime      uint16 = 520  // btn=269, grp=3, cc="", hot time HUD icon
-	eventIDDropGoldBoost   uint16 = 602  // btn=222, grp=3, cc="", drop/bonus HUD icon
-	eventIDFatigueBurning  uint16 = 619  // btn=254, grp=3, cc="", time/fatigue HUD icon
-	eventIDMileageBonus    uint16 = 367  // btn=167, cc="univ", gift/mileage HUD icon
-	eventIDMileageShop     uint16 = 131  // 0x83: enables CeraShop Mileage tab (0x143851bd3) & checkout rebate preview (0x142a53a61)
-	eventIDHellParty       uint16 = 500  // btn=215, grp=3, cc="", forge/hell HUD icon
-	eventIDDailyChallenge  uint16 = 392  // btn=204, grp=3, cc="", daily mission HUD icon
-	eventIDWeeklyDungeon   uint16 = 614  // btn=245, grp=3, cc="", weekly mission HUD icon
-	eventIDDailyCheckin    uint16 = 515  // btn=264, grp=2, cc="", everyday connect HUD icon
-	eventIDSeriaWelcome    uint16 = 512  // btn=249, grp=3, cc="", welcome HUD icon
-	eventIDReturneeCare    uint16 = 607  // list/event.lst ReturnUserAccessEvent.evt
-	eventIDOTPSecurity     uint16 = 525  // list/event.lst SecurityEvent.evt
-	eventIDPCBangBonus     uint16 = 306  // btn=110, grp=3, cc="", PC room HUD icon
+	eventIDExpHotTime     uint16 = 520 // btn=269, grp=3, cc="", hot time HUD icon
+	eventIDDropGoldBoost  uint16 = 602 // btn=222, grp=3, cc="", drop/bonus HUD icon
+	eventIDFatigueBurning uint16 = 619 // btn=254, grp=3, cc="", time/fatigue HUD icon
+	eventIDMileageBonus   uint16 = 367 // btn=167, cc="univ", gift/mileage HUD icon
+	eventIDMileageShop    uint16 = 131 // 0x83: enables CeraShop Mileage tab (0x143851bd3) & checkout rebate preview (0x142a53a61)
+	eventIDHellParty      uint16 = 500 // btn=215, grp=3, cc="", forge/hell HUD icon
+	eventIDDailyChallenge uint16 = 392 // btn=204, grp=3, cc="", daily mission HUD icon
+	eventIDWeeklyDungeon  uint16 = 614 // btn=245, grp=3, cc="", weekly mission HUD icon
+	eventIDDailyCheckin   uint16 = 515 // btn=264, grp=2, cc="", everyday connect HUD icon
+	eventIDSeriaWelcome   uint16 = 512 // btn=249, grp=3, cc="", welcome HUD icon
+	eventIDReturneeCare   uint16 = 607 // list/event.lst ReturnUserAccessEvent.evt
+	eventIDOTPSecurity    uint16 = 525 // list/event.lst SecurityEvent.evt
+	eventIDPCBangBonus    uint16 = 306 // btn=110, grp=3, cc="", PC room HUD icon
 )
 
 // formatEventDesignNotice builds a DFO EventDesignWindow [text_control] markup
@@ -78,7 +78,7 @@ func formatEventDesignNotice(lines ...string) string {
 // In EventInfo (0x143852a99), Description (+0x70) is the external webpage URL
 // (leaving it empty cleanly hides the dead "Visit Event Page" link), while
 // Notice (+0xc0) feeds EventDetailInfo.Notice (+0x118) for EventDesignWindow.
-func buildActiveEventsPayload(pol events.Policy, now time.Time) ([]byte, error) {
+func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ...bool) ([]byte, error) {
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	startTS := int32(dayStart.AddDate(0, 0, -2).Unix())
 	endTS := int32(dayStart.AddDate(0, 0, 14).Unix())
@@ -290,6 +290,49 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time) ([]byte, error) 
 			"Status: Active on server",
 		))
 	}
+	if start, end, ok := pol.SummerAttendance.ActiveWindow(now); ok {
+		entry := makeEntry(protocol.EventIDSummerAttendance, 3, "Summer Attendance", "Daily Playtime",
+			"Summer Attendance", "Play for 30 minutes to claim a daily gift.",
+			"Eligible dungeon clears add 1 minute.", "Up to 4 days per week; milestones at 4/8/12/16 days.")
+		entry.StartTime, entry.EndTime = int32(start.Unix()), int32(end.Unix())
+		entries = append(entries, entry)
+	}
+	if len(checkedLegacy) >= 1 && checkedLegacy[0] {
+		if start, end, ok := pol.HalloweenForest.ActiveWindow(now); ok {
+			// Event 157 owns the native quest state, not a second calendar
+			// listing. 651 is the visible event and enables the source NPC.
+			entries = append(entries, protocol.ActiveEventEntry{EventID: uint16(protocol.EventNPCReturnItem)})
+			entry := makeEntry(protocol.HalloweenForestEventID, 4, "Goblin Hunt", "Halloween",
+				"Defeat 20 Wisps in optimal-level dungeons.", "Visit Sau in Seria's Room to enter the forest.")
+			entry.StartTime, entry.EndTime = int32(start.Unix()), int32(end.Unix())
+			entry.Link = "Live/Event/Kor/2022/1027_Halloween/cal.xui"
+			entries = append(entries, entry)
+		}
+	}
+	if len(checkedLegacy) >= 2 && checkedLegacy[1] {
+		if _, _, ok := pol.Spacetime.ActiveWindow(now); ok {
+			// Hidden EventManager presence enables the conditional Hendon NPC.
+			// No speculative second calendar row or popup handler is added.
+			entries = append(entries, protocol.ActiveEventEntry{EventID: protocol.EventIDSpacetime})
+		}
+	}
+	if len(checkedLegacy) >= 3 && checkedLegacy[2] {
+		// Native EventManager/HUD and [open visible event], not a calendar
+		// row. The per-session caller verifies the staged client, role, and
+		// configured preview window before allowing this bit.
+		entries = append(entries, protocol.ActiveEventEntry{EventID: uint16(protocol.EventIDWisdomSimulator)})
+	}
+	if len(checkedLegacy) >= 4 && checkedLegacy[3] {
+		// Stock HUD 251 owns the original window; no invented calendar link.
+		entries = append(entries, protocol.ActiveEventEntry{EventID: uint16(protocol.EventIDPixelWarrior)})
+	}
+	if len(checkedLegacy) >= 5 && checkedLegacy[4] {
+		if _, _, ok := pol.Lotus.ActiveWindow(now); ok {
+			// Native HUD 253 -> lucky game event window. This only exposes
+			// the pre-existing normal dispatcher; mode 2 is still refused.
+			entries = append(entries, protocol.ActiveEventEntry{EventID: uint16(protocol.EventIDLotus)})
+		}
+	}
 	return protocol.ActiveEventsDetailedWithParams(entries, params)
 }
 
@@ -336,7 +379,14 @@ func (w *worldSession) eventPolicy() events.Policy {
 	if w == nil {
 		return events.Neutral()
 	}
-	return events.LoadBestEffort(w.eventsPath)
+	p := events.LoadBestEffort(w.eventsPath)
+	if w.legacyBatchPreview && p.SummerAttendance.Enabled &&
+		(w.wisdom == nil || !w.wisdom.summerWindow.matches(p.SummerAttendance)) {
+		// The temporary schedule is read during polling as well as on
+		// boot. Manual edits must not desync the authored window.
+		p.SummerAttendance = events.SummerAttendancePolicy{}
+	}
+	return p
 }
 
 func (w *worldSession) activityDay(now time.Time) string {
@@ -410,10 +460,19 @@ func (w *worldSession) grantActivityReward(ctx context.Context, eventKey, model 
 				case inventory.IsKnownOrdinaryEquipment(template):
 					bag, _, err = bag.AddRawEquipment(w.loot.BagRules.EquipmentSlots, template, inventory.OrdinaryEquipmentDurability(template), amount)
 				default:
+					entry := localCatalogEntry(w.loot.Catalog, template, amount)
+					if w.spacetime != nil && template == catalog.SpacetimeTicketAccount &&
+						w.spacetime.tickets.Source.Checksum == w.loot.Catalog.Source.Checksum {
+						// 512's two original mining grants are real source tickets
+						// in material slots, never an inferred generic consumable.
+						if source := w.spacetime.tickets.Items[template]; source.Kind == "stackable" {
+							entry = source
+						}
+					}
 					local := catalog.LootCatalog{
 						Source: w.loot.Catalog.Source,
 						Items: map[uint32]catalog.LootItem{
-							template: localCatalogEntry(w.loot.Catalog, template, amount),
+							template: entry,
 						},
 					}
 					bag, _, err = bag.Add(local, w.loot.BagRules, template, amount)

@@ -18,10 +18,12 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import core
+import atelier_runtime as rt
 import live_resources as lr
+from mod_transaction import ModTransaction
 from sprites import index as npk_index
 
-CACHE_ROOT = core.ROOT / 'runtime' / 'mod-pvf-cache'
+CACHE_ROOT = rt.MOD_CACHE
 MERGER_BIN = core.SERVER / 'bin' / 'pvfmerge.exe'
 MERGER_SRC = core.SERVER / 'cmd' / 'pvfmerge'
 
@@ -276,17 +278,15 @@ class ModWorkshop:
         return clean
 
     def load_state(self) -> dict:
-        if self.state_path.is_file():
-            try:
-                d = core.read(self.state_path)
-                if isinstance(d, dict):
-                    return d
-            except (OSError, ValueError):
-                pass
-        return {}
-
-    def _save_state(self, state: dict) -> None:
-        core.atomic(self.state_path, state)
+        try:
+            state = core.read(self.state_path)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'Mod 状态文件无法读取，请保留文件并检查：{self.state_path}') from exc
+        if not isinstance(state, dict):
+            raise ValueError(f'Mod 状态文件格式无效：{self.state_path}')
+        return state
 
     def import_mod_file(self, src_path: Path) -> Path:
         """Import a 90JP collection .zip, flat PVF/NPK/DLL .zip, standalone .npk, or ABI-v1 .dll into MOD/."""
@@ -631,43 +631,60 @@ class ModWorkshop:
     def _client_pvf_path(self) -> Path:
         return self.client_dir / 'Script.pvf'
 
-    def _ensure_baseline_pvf(self, state: dict, progress=None) -> tuple[Path, str]:
-        """Ensure an unmodified baseline Script.pvf copy exists before any PVF merge."""
-        live_pvf = self._client_pvf_path()
-        if not live_pvf.is_file():
-            raise FileNotFoundError(f'未找到客户端 Script.pvf：{live_pvf}')
-        baseline_file = self.baseline_dir / 'Script.pvf'
-        live_sha = core.digest(live_pvf)
-        saved_base_sha = state.get('baseline_pvf_sha256', '')
-        saved_applied_sha = state.get('applied_pvf_sha256', '')
+    def _checked_baseline(self, state: dict) -> tuple[Path, str]:
+        baseline = self.baseline_dir / 'Script.pvf'
+        want = state.get('baseline_pvf_sha256')
+        if not baseline.is_file() or not want or core.digest(baseline) != want:
+            raise ValueError(f'缺少经过校验的原版 PVF 备份，不能继续：{baseline}')
+        return baseline, want
 
-        if baseline_file.is_file() and saved_base_sha:
-            # Verify live Script.pvf hasn't been externally altered into an unknown state
-            if saved_applied_sha:
-                if live_sha not in (saved_applied_sha, saved_base_sha):
-                    # User replaced Script.pvf externally (e.g. new localization): adopt new clean baseline
-                    if progress:
-                        progress('检测到客户端 Script.pvf 已更新，正在刷新原版基线备份…')
-                    core.file_copy(live_pvf, baseline_file)
-                    state['baseline_pvf_sha256'] = live_sha
-                    state['applied_pvf_sha256'] = ''
-                    return baseline_file, live_sha
-            else:
-                if live_sha != saved_base_sha:
-                    core.file_copy(live_pvf, baseline_file)
-                    state['baseline_pvf_sha256'] = live_sha
-            return baseline_file, state['baseline_pvf_sha256']
+    def _reject_untracked_pvf(self, state: dict) -> None:
+        baseline = self.baseline_dir / 'Script.pvf'
+        if not state.get('baseline_pvf_sha256') and baseline.exists():
+            live = self._client_pvf_path()
+            if not baseline.is_file() or not live.is_file() or core.digest(live) != core.digest(baseline):
+                raise ValueError(f'存在未登记的 PVF 备份，当前包与备份无法确认一致；保留两份文件，不能声称已还原：{baseline}')
+
+    def _ensure_baseline_pvf(self, state: dict, tx: ModTransaction, progress=None) -> Path:
+        live = self._client_pvf_path()
+        if not live.is_file():
+            raise FileNotFoundError(f'未找到客户端 Script.pvf：{live}')
+        self._reject_untracked_pvf(state)
+        live_sha = core.digest(live)
+        baseline = self.baseline_dir / 'Script.pvf'
+        saved = state.get('baseline_pvf_sha256')
+        if saved:
+            self._checked_baseline(state)
+            if live_sha in (saved, state.get('applied_pvf_sha256')):
+                return baseline
 
         if progress:
-            progress('首次合并 PVF Mod：正在备份原版 Script.pvf 基线…')
-        self.baseline_dir.mkdir(parents=True, exist_ok=True)
-        core.file_copy(live_pvf, baseline_file)
-        if core.digest(baseline_file) != live_sha:
-            raise RuntimeError('备份基线 Script.pvf 校验失败')
+            progress('正在备份客户端 Script.pvf 作为本次合并基线…')
+        tx.copy(live, baseline, live_sha)
         state['baseline_pvf_sha256'] = live_sha
-        return baseline_file, live_sha
+        state['applied_pvf_sha256'] = ''
+        return baseline
 
-    def _sync_npks(self, effective_mods: list[dict], state: dict, progress=None) -> dict:
+    def _restore_pvf(self, state: dict, tx: ModTransaction, progress=None) -> bool:
+        applied = state.get('applied_pvf_sha256')
+        if not applied:
+            self._reject_untracked_pvf(state)
+            return False
+        baseline, want = self._checked_baseline(state)
+        live = self._client_pvf_path()
+        if not live.is_file():
+            raise FileNotFoundError(f'客户端 Script.pvf 缺失，不能确认还原目标：{live}')
+        actual = core.digest(live)
+        if actual == want:
+            return True
+        if actual != applied:
+            raise ValueError(f'当前 Script.pvf 已被其他操作替换，拒绝覆盖：{live}')
+        if progress:
+            progress('正在还原并校验 Mod 应用前的 Script.pvf…')
+        tx.copy(baseline, live, want)
+        return True
+
+    def _sync_npks(self, effective_mods: list[dict], state: dict, tx: ModTransaction, progress=None) -> dict:
         """Install enabled Mod NPKs (with backup of original files) and restore disabled ones."""
         prev_installed: dict[str, dict] = dict(state.get('installed_npks') or {})
         desired: dict[str, tuple[dict, dict]] = {}
@@ -688,11 +705,12 @@ class ModWorkshop:
             orig_sha = rec.get('original_sha256')
             if orig_sha:
                 bak = self.npk_backup_dir / rec['backup_name']
-                if bak.is_file() and core.digest(bak) == orig_sha:
-                    core.file_copy(bak, dst)
+                if not bak.is_file() or core.digest(bak) != orig_sha:
+                    raise ValueError(f'原版 NPK 备份缺失或校验失败：{bak}')
+                tx.copy(bak, dst, orig_sha)
             else:
                 if dst.is_file() and core.digest(dst) == rec.get('installed_sha256'):
-                    dst.unlink(missing_ok=True)
+                    tx.unlink(dst)
             del prev_installed[key]
 
         # 2. Install desired NPKs
@@ -724,9 +742,9 @@ class ModWorkshop:
                     if dst.is_file():
                         orig_sha = core.digest(dst)
                         bak_name = hashlib.sha256(trel.lower().encode()).hexdigest()[:16] + '.bak'
-                        core.file_copy(dst, self.npk_backup_dir / bak_name)
+                        tx.copy(dst, self.npk_backup_dir / bak_name, orig_sha)
                     rec = {'target_rel': trel, 'original_sha256': orig_sha, 'backup_name': bak_name}
-                core.file_copy(tmp_npk, dst)
+                tx.copy(tmp_npk, dst, new_sha)
                 rec['installed_sha256'] = new_sha
                 rec['mod_id'] = m['id']
                 prev_installed[key] = rec
@@ -742,6 +760,7 @@ class ModWorkshop:
         target: str,
         effective_mods: list[dict],
         state: dict,
+        tx: ModTransaction,
         progress=None,
     ) -> int:
         """Synchronize client or server external DLL plugins (plus companion .ini) in priority order."""
@@ -778,23 +797,21 @@ class ModWorkshop:
             orig_sha = rec.get('original_sha256')
             if orig_sha:
                 bak = self.dll_backup_dir / rec['backup_name']
-                if bak.is_file() and core.digest(bak) == orig_sha:
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    core.file_copy(bak, dst)
+                if not bak.is_file() or core.digest(bak) != orig_sha:
+                    raise ValueError(f'原版插件备份缺失或校验失败：{bak}')
+                tx.copy(bak, dst, orig_sha)
             else:
                 if dst.is_file() and core.digest(dst) == rec.get('installed_sha256'):
-                    dst.unlink(missing_ok=True)
+                    tx.unlink(dst)
             del prev_installed[key]
 
         # 2. Deploy desired DLLs & companion INIs
         if desired:
             dst_dir.mkdir(parents=True, exist_ok=True)
             if is_client:
-                try:
-                    import deploy_stub as _dstub
-                    _dstub._ensure_ini(self.client_dir)
-                except Exception:
-                    pass
+                import deploy_stub as _dstub
+                tx.track(self.client_dir / 'ngs_stub.ini')
+                _dstub._ensure_ini(self.client_dir)
 
         installed_dll_count = 0
         for key, (m, entry, deploy_name) in desired.items():
@@ -830,16 +847,14 @@ class ModWorkshop:
                     if dst.is_file():
                         orig_sha = core.digest(dst)
                         bak_name = hashlib.sha256(f'{target}/{deploy_name.lower()}'.encode()).hexdigest()[:16] + '.bak'
-                        core.file_copy(dst, self.dll_backup_dir / bak_name)
+                        tx.copy(dst, self.dll_backup_dir / bak_name, orig_sha)
                     rec = {
                         'filename': deploy_name,
                         'kind': entry.get('kind', 'dll'),
                         'original_sha256': orig_sha,
                         'backup_name': bak_name,
                     }
-                core.file_copy(tmp_file, dst)
-                if core.digest(dst) != new_sha:
-                    raise RuntimeError(f'部署插件校验不一致：{dst}')
+                tx.copy(tmp_file, dst, new_sha)
                 rec['installed_sha256'] = new_sha
                 rec['mod_id'] = m['id']
                 prev_installed[key] = rec
@@ -851,21 +866,36 @@ class ModWorkshop:
         state[state_key] = prev_installed
         return installed_dll_count
 
+    @staticmethod
+    def _affects_gateway(effective: list[dict], state: dict) -> bool:
+        return (bool(state.get('installed_server_dlls') or state.get('applied_pvf_sha256'))
+                or any(m.get('server_dll_entries') or m.get('pvf_entries') for m in effective))
+
     def needs_server_stop_for_apply(self, modules: list[dict] | None = None) -> bool:
-        """Return True if applying current selection touches server DLLs while gateway is running."""
         mods = self.scan() if modules is None else modules
-        state = self.load_state()
-        has_server_mods = any(m.get('server_dll_entries') for m in mods if m.get('effective'))
-        has_prev_server = bool(state.get('installed_server_dlls'))
-        return (has_server_mods or has_prev_server) and (core.gateway() is not None)
+        return self._affects_gateway([m for m in mods if m.get('effective')], self.load_state()) and core.gateway() is not None
 
     def needs_server_stop_for_restore(self) -> bool:
-        """Return True if restoring touches server DLLs while gateway is running."""
-        state = self.load_state()
-        return bool(state.get('installed_server_dlls')) and (core.gateway() is not None)
+        return self._affects_gateway([], self.load_state()) and core.gateway() is not None
+
+    def _stop_gateway_if_needed(self, affected: bool, auto_stop_server: bool, progress=None) -> bool:
+        if not affected or core.gateway() is None:
+            return False
+        if not auto_stop_server:
+            raise ValueError('本次操作涉及 PVF 目录或服务端插件，请先停止网关 (wireprobe-us100.exe)。')
+        if progress:
+            progress('正在停止网关，避免继续使用旧 PVF 目录或服务端插件…')
+        core.stop_server()
+        if core.gateway() is not None:
+            raise RuntimeError('未确认网关已停止，未修改 Mod 资源。')
+        return True
 
     def apply_merge(self, progress=None, auto_stop_server: bool = False) -> dict:
         """Save & merge all effective enabled PVF + NPK + DLL mods into client/server directories."""
+        with ModTransaction(self.cache_root) as tx:
+            return self._apply_merge(tx, progress, auto_stop_server)
+
+    def _apply_merge(self, tx: ModTransaction, progress, auto_stop_server) -> dict:
         modules = self.scan()
         effective = [m for m in modules if m['effective']]
         state = self.load_state()
@@ -879,18 +909,8 @@ class ModWorkshop:
         if touches_client and core.client_up():
             raise ValueError('请先完全退出游戏客户端 (DFO.exe)，再执行 Mod 合并。')
 
-        touches_server = (
-            any(m.get('server_dll_entries') for m in effective)
-            or bool(state.get('installed_server_dlls'))
-        )
-        server_stopped = False
-        if touches_server and core.gateway() is not None:
-            if not auto_stop_server:
-                raise ValueError('服务端网关 (wireprobe-us100.exe) 正在运行并占用服务端插件 DLL，请先停止服务端后再执行 Mod 同步。')
-            if progress:
-                progress('正在停止服务端网关以同步服务端外接 DLL…')
-            core.stop_server()
-            server_stopped = True
+        server_stopped = self._stop_gateway_if_needed(
+            self._affects_gateway(effective, state), auto_stop_server, progress)
 
         live_pvf = self._client_pvf_path()
 
@@ -901,8 +921,9 @@ class ModWorkshop:
                 pvf_items.append((prio, m, entry))
 
         pvf_report = None
+        restored_pvf = False
         if pvf_items:
-            baseline_pvf, base_sha = self._ensure_baseline_pvf(state, progress=progress)
+            baseline_pvf = self._ensure_baseline_pvf(state, tx, progress=progress)
             base_fp = lr.pvf_fingerprint(baseline_pvf)
             is_inner = bool(base_fp and base_fp.get('inner'))
             inner_source = baseline_pvf if is_inner else lr.ensure_inner_pvf(baseline_pvf, base_fp, progress=progress)
@@ -949,33 +970,26 @@ class ModWorkshop:
                 pvf_report = json.loads((res.stdout or '{}').strip().splitlines()[-1])
 
                 if is_inner:
-                    core.file_copy(merged_inner, live_pvf)
-                    applied_sha = core.digest(live_pvf)
+                    applied_sha = core.digest(merged_inner)
+                    tx.copy(merged_inner, live_pvf, applied_sha)
                 else:
                     wrapped_tmp = tmp / 'Script.pvf'
                     applied_sha = rewrap_inner_to_client_pvf(merged_inner, wrapped_tmp, self.client_dir, progress=progress)
-                    core.file_copy(wrapped_tmp, live_pvf)
-                    if core.digest(live_pvf) != applied_sha:
-                        raise RuntimeError('安装合并后的 Script.pvf 时校验不一致')
+                    tx.copy(wrapped_tmp, live_pvf, applied_sha)
 
             state['applied_pvf_sha256'] = applied_sha
             state['pvf_report'] = pvf_report
             state['merged_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
         else:
-            # No active PVF mods: restore baseline Script.pvf if previously merged
-            baseline_file = self.baseline_dir / 'Script.pvf'
-            if state.get('applied_pvf_sha256') and baseline_file.is_file():
-                if progress:
-                    progress('当前无启用的 PVF Mod，正在还原原版 Script.pvf…')
-                core.file_copy(baseline_file, live_pvf)
+            restored_pvf = self._restore_pvf(state, tx, progress)
             state['applied_pvf_sha256'] = ''
             state['pvf_report'] = None
 
-        npk_res = self._sync_npks(effective, state, progress=progress)
-        client_dll_count = self._sync_dll_target('client', effective, state, progress=progress)
-        server_dll_count = self._sync_dll_target('server', effective, state, progress=progress)
+        npk_res = self._sync_npks(effective, state, tx, progress=progress)
+        client_dll_count = self._sync_dll_target('client', effective, state, tx, progress=progress)
+        server_dll_count = self._sync_dll_target('server', effective, state, tx, progress=progress)
         state['enabled_ids'] = [m['id'] for m in effective]
-        self._save_state(state)
+        tx.json(self.state_path, state)
         return {
             'pvf_report': pvf_report,
             'npk_count': npk_res['npk_count'],
@@ -984,54 +998,33 @@ class ModWorkshop:
             'server_stopped': server_stopped,
             'effective_mods': len(effective),
             'pvf_layers': len(pvf_items),
+            'pvf_restored': restored_pvf,
         }
 
     def restore_original(self, progress=None, auto_stop_server: bool = False) -> str:
         """Restore exact original Script.pvf and remove/restore all Mod NPKs and DLL plugins."""
+        with ModTransaction(self.cache_root) as tx:
+            return self._restore_original(tx, progress, auto_stop_server)
+
+    def _restore_original(self, tx: ModTransaction, progress, auto_stop_server) -> str:
         state = self.load_state()
-        touches_client = bool(
-            state.get('applied_pvf_sha256')
-            or state.get('installed_npks')
-            or state.get('installed_client_dlls')
-        )
+        touches_client = (state.get('applied_pvf_sha256') or state.get('installed_npks')
+                          or state.get('installed_client_dlls'))
         if touches_client and core.client_up():
             raise ValueError('请先完全退出游戏客户端 (DFO.exe)，再还原原版资源。')
-        server_stopped = False
-        if state.get('installed_server_dlls') and core.gateway() is not None:
-            if not auto_stop_server:
-                raise ValueError('服务端网关 (wireprobe-us100.exe) 正在运行并占用服务端插件 DLL，请先停止服务端后再还原。')
-            if progress:
-                progress('正在停止服务端网关以清理服务端外接 DLL…')
-            core.stop_server()
-            server_stopped = True
-
-        baseline_file = self.baseline_dir / 'Script.pvf'
-        live_pvf = self._client_pvf_path()
-        restored_pvf = False
-        if state.get('applied_pvf_sha256'):
-            if not baseline_file.is_file():
-                raise FileNotFoundError('缺少原版 Script.pvf 基线备份文件，无法自动还原')
-            want_sha = state.get('baseline_pvf_sha256', '')
-            if want_sha and core.digest(baseline_file) != want_sha:
-                raise RuntimeError('原版 Script.pvf 基线备份校验值不匹配')
-            if progress:
-                progress('正在还原原版 Script.pvf…')
-            core.file_copy(baseline_file, live_pvf)
-            restored_pvf = True
-
-        self._sync_npks([], state, progress=progress)
-        self._sync_dll_target('client', [], state, progress=progress)
-        self._sync_dll_target('server', [], state, progress=progress)
+        server_stopped = self._stop_gateway_if_needed(
+            self._affects_gateway([], state), auto_stop_server, progress)
+        restored_pvf = self._restore_pvf(state, tx, progress)
+        self._sync_npks([], state, tx, progress=progress)
+        self._sync_dll_target('client', [], state, tx, progress=progress)
+        self._sync_dll_target('server', [], state, tx, progress=progress)
         state['applied_pvf_sha256'] = ''
         state['pvf_report'] = None
         state['enabled_ids'] = []
-        self._save_state(state)
-        # Uncheck all mods in selection while preserving order
+        tx.json(self.state_path, state)
         sel = self.load_selection()
-        self.save_selection(sel['order'], [])
-        tail = '（已自动停止服务端，请重新启动服务端生效）' if server_stopped else ''
-        return (
-            f'已还原原版 Script.pvf、全部 Mod NPK 与外接 DLL 插件。{tail}'
-            if restored_pvf
-            else f'已还原全部 Mod NPK 与外接 DLL 插件，当前为原版 Script.pvf。{tail}'
-        )
+        tx.json(self.selection_path, {'order': sel['order'], 'enabled': []})
+        tail = '（网关已停止；如有 PVF 变更，请等待目录同步后再启动）' if server_stopped else ''
+        if restored_pvf:
+            return f'已还原原版 Script.pvf、工坊管理的 NPK 与外接 DLL。{tail}'
+        return f'已还原工坊管理的 NPK 与外接 DLL，未更改 Script.pvf。{tail}'

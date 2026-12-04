@@ -242,6 +242,12 @@ func TestAdventureOverviewShopBuyClubNameCollectionCapsuleAndDungeonClear(t *tes
 	if limitRegion := binary.LittleEndian.Uint32(entryPkts[5].Payload[0:4]); limitRegion != 1 {
 		t.Fatalf("NOTI 1881 limitRegionID=%d want 1", limitRegion)
 	}
+	if normalOpen := binary.LittleEndian.Uint32(entryPkts[5].Payload[8:12]); normalOpen != 1 {
+		t.Fatalf("NOTI 1881 normalOpenRegionID=%d want 1", normalOpen)
+	}
+	if hardOpen := binary.LittleEndian.Uint32(entryPkts[5].Payload[12:16]); hardOpen != 0 {
+		t.Fatalf("NOTI 1881 hardOpenRegionID=%d want 0", hardOpen)
+	}
 	if regionCount := binary.LittleEndian.Uint32(entryPkts[5].Payload[16:20]); regionCount != 8 {
 		t.Fatalf("NOTI 1881 regionCount=%d want 8", regionCount)
 	}
@@ -1001,7 +1007,8 @@ func TestAradAdventureTutorialAutoHealLegacyState(t *testing.T) {
 		t.Fatalf("expected AradTutorialDone=true persisted after auto-heal")
 	}
 
-	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureTutorial, nil, now)
+	cmd1832 := []byte{0x23, 0xdb, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0}
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureTutorial, cmd1832, now)
 	if err != nil {
 		t.Fatalf("CMD 1832 err: %v", err)
 	}
@@ -1262,5 +1269,66 @@ func TestAdventurePacketsOnEntryWithContextUsesServerIDAndEquipment(t *testing.T
 	}
 	if gotPower := binary.LittleEndian.Uint32(rec[0x35:0x39]); gotPower != wantPower {
 		t.Fatalf("NOTI 1880 Power=%d want %d from EquipmentCatalog", gotPower, wantPower)
+	}
+}
+
+func TestAradAdventureOpenRegionProgression(t *testing.T) {
+	cases := []struct {
+		name       string
+		normal     [8]uint32
+		hard       [8]uint32
+		wantNormal uint32
+		wantHard   uint32
+	}{
+		{
+			name:       "fresh account unlocks Grand Flores Normal only",
+			wantNormal: 1,
+			wantHard:   0,
+		},
+		{
+			name:       "regions 1-2 cleared advances Normal to 3 while Hard stays locked",
+			normal:     [8]uint32{50, 50, 12, 0, 0, 0, 0, 0},
+			wantNormal: 3,
+			wantHard:   0,
+		},
+		{
+			name:       "Grand Flores Normal cleared unlocks Snow Mountain Normal (5) and Grand Flores Hard (1)",
+			normal:     [8]uint32{50, 50, 50, 50, 0, 0, 0, 0},
+			wantNormal: 5,
+			wantHard:   1,
+		},
+		{
+			name:       "World 1 Hard and World 2 Normal cleared unlocks Snow Mountain Hard (5)",
+			normal:     [8]uint32{50, 50, 50, 50, 50, 50, 50, 50},
+			hard:       [8]uint32{50, 50, 50, 50, 0, 0, 0, 0},
+			wantNormal: 8,
+			wantHard:   5,
+		},
+		{
+			name:       "full clear reaches (8, 8)",
+			normal:     [8]uint32{50, 50, 50, 50, 50, 50, 50, 50},
+			hard:       [8]uint32{50, 50, 50, 50, 50, 50, 50, 50},
+			wantNormal: 8,
+			wantHard:   8,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := persistedAdventureClub{
+				AradNormalClearStages: tc.normal,
+				AradHardClearStages:   tc.hard,
+			}
+			gotN, gotH := aradAdventureOpenRegions(st)
+			if gotN != tc.wantNormal || gotH != tc.wantHard {
+				t.Fatalf("aradAdventureOpenRegions() = (%d, %d), want (%d, %d)", gotN, gotH, tc.wantNormal, tc.wantHard)
+			}
+			raw := buildAradAdventureRegionsPayload(st)
+			if n := binary.LittleEndian.Uint32(raw[8:12]); n != tc.wantNormal {
+				t.Fatalf("NOTI 1881 [+0x8a8] normalOpenRegionID = %d, want %d", n, tc.wantNormal)
+			}
+			if h := binary.LittleEndian.Uint32(raw[12:16]); h != tc.wantHard {
+				t.Fatalf("NOTI 1881 [+0x8ac] hardOpenRegionID = %d, want %d", h, tc.wantHard)
+			}
+		})
 	}
 }

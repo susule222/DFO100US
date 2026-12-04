@@ -69,9 +69,10 @@ func TestEntryBasicNativeBoundaries(t *testing.T) {
 		// Exact US100 (2.24) native tail sentinels:
 		//   198+len(name): 0x1438086da ([tmp+0x370]=1)
 		//   233+len(name): 0x14380ace0 ([tmp+0x371]=1)
+		//   241+len(name): 0x143809405 -> CUser::SetServerGroup ([userInfo+0x3d4]=4)
 		//   247+len(name): 0x143804240 (unset sentinel 0xff)
-		if p[198+len(name)] != 1 || p[233+len(name)] != 1 || p[247+len(name)] != 0xff {
-			t.Fatalf("tail sentinels = %#x,%#x,%#x", p[198+len(name)], p[233+len(name)], p[247+len(name)])
+		if p[198+len(name)] != 1 || p[233+len(name)] != 1 || p[241+len(name)] != 4 || p[247+len(name)] != 0xff {
+			t.Fatalf("tail sentinels = %#x,%#x,%#x,%#x", p[198+len(name)], p[233+len(name)], p[241+len(name)], p[247+len(name)])
 		}
 		if p[175+len(name)] != 0 {
 			t.Fatalf("default neo premium byte = %#x want 0", p[175+len(name)])
@@ -298,5 +299,50 @@ func TestEntryBasicExpertJobFieldsUS224(t *testing.T) {
 	}
 	if got := binary.LittleEndian.Uint32(p[202+len(name) : 206+len(name)]); got != 15 {
 		t.Fatalf("expertJobExp at %d = %d, want 15", 202+len(name), got)
+	}
+}
+
+func TestEntryBasicServerGroupUS224(t *testing.T) {
+	name := "CharOne"
+	cases := []struct {
+		name string
+		ctx  [2]byte
+		want byte
+	}{
+		{name: "server1", ctx: [2]byte{1, 10}, want: 1},
+		{name: "server3", ctx: [2]byte{3, 20}, want: 3},
+		{name: "zero_fallback", ctx: [2]byte{0, 0}, want: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := UserInfoBasicProbe(EntryBasicProbe{
+				ActorServerID: 10,
+				Context:       tc.ctx,
+				Character:     CharacterRow{Name: name, Profession: 0, Level: 32},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := p[241+len(name)]; got != tc.want {
+				t.Fatalf("serverGroup byte at %d = %d, want %d", 241+len(name), got, tc.want)
+			}
+		})
+	}
+
+	eq := []Equipment{{Slot: 0, Item: 39165}, {Slot: 12, Item: 100001}}
+	p, err := UserInfoBasicProbe(EntryBasicProbe{
+		ActorServerID:    10,
+		Context:          [2]byte{1, 20},
+		CreatureTemplate: 500990710,
+		CreatureName:     "Azalea",
+		CreatureActive:   true,
+		Character:        CharacterRow{Name: name, Profession: 0, Level: 32, Equipment: eq},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shift := len(eq)*mode0AppearanceRowBytes + len("Azalea")
+	if got := p[241+len(name)+shift]; got != 1 {
+		t.Fatalf("shifted serverGroup byte at %d = %d, want 1", 241+len(name)+shift, got)
 	}
 }

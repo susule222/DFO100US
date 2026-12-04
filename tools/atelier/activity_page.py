@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -471,6 +472,21 @@ class ActivityCenterPage(QWidget):
         l4.addWidget(self.contract_gabriel_chk)
         l4.addWidget(self.contract_rift_chk)
         lay.addWidget(c4)
+
+        c5, l5 = _make_card('夏日签到（活动 612）', '账号共享进度：在线满 30 分钟领奖，每周最多 4 天。')
+        g5 = QGridLayout()
+        self.summer_chk = QCheckBox('启用夏日签到（仅在下列时段内开启）')
+        self.summer_starts = QLineEdit()
+        self.summer_starts.setPlaceholderText('2026-12-01T08:00:00+08:00')
+        self.summer_ends = QLineEdit()
+        self.summer_ends.setPlaceholderText('2027-01-26T08:00:00+08:00')
+        g5.addWidget(self.summer_chk, 0, 0, 1, 2)
+        g5.addWidget(QLabel('开始时间（含时区）'), 1, 0)
+        g5.addWidget(self.summer_starts, 1, 1)
+        g5.addWidget(QLabel('结束时间（含时区）'), 2, 0)
+        g5.addWidget(self.summer_ends, 2, 1)
+        l5.addLayout(g5)
+        lay.addWidget(c5)
         lay.addStretch()
         return _scroll_container(inner)
 
@@ -743,6 +759,10 @@ class ActivityCenterPage(QWidget):
         self.pcbang_chk.setChecked(bool(ex.get('pcbang_bonus_enabled')))
         for field, chk in self._extra_chks.items():
             chk.setChecked(bool(ex.get(field, False)))
+        summer = p.get('summer_attendance') or {}
+        self.summer_chk.setChecked(bool(summer.get('enabled')))
+        self.summer_starts.setText(summer.get('starts_at', ''))
+        self.summer_ends.setText(summer.get('ends_at', ''))
 
     def collect_policy(self) -> dict:
         extra = {field: chk.isChecked() for field, chk in self._extra_chks.items()}
@@ -800,6 +820,11 @@ class ActivityCenterPage(QWidget):
                 'unstable_rift_bonus': self.contract_rift_chk.isChecked(),
             },
             'extra': extra,
+            'summer_attendance': {
+                'enabled': self.summer_chk.isChecked(),
+                'starts_at': self.summer_starts.text().strip(),
+                'ends_at': self.summer_ends.text().strip(),
+            },
         }
 
     def _count_active_toggles(self, p: dict) -> int:
@@ -928,7 +953,11 @@ class ActivityCenterPage(QWidget):
                 self.result_lbl.setText(f'操作仍在队列中（{target[:8]}），可稍后点击「刷新状态」确认。')
 
     def _save_and_sync_policy(self, pol: dict, sync_reason: str, saved_prefix: str):
-        path = core.save_events_policy(pol)
+        try:
+            path = core.save_events_policy(pol)
+        except ValueError as exc:
+            self.result_lbl.setText(str(exc))
+            return
         self._policy = pol
         self._policy_exists = True
         gw = core.gateway()
@@ -950,6 +979,8 @@ class ActivityCenterPage(QWidget):
 
     def apply_recommended_preset(self):
         pol = core.default_events_policy(active=True)
+        # The generic preset should not reschedule a manually configured season.
+        pol['summer_attendance'] = self.collect_policy()['summer_attendance']
         self._save_and_sync_policy(pol, '一键开启推荐活动并实时同步', '已应用推荐全开预设')
         self._load_policy_into_ui()
         self.refresh_state()

@@ -1,11 +1,24 @@
 package inventory
 
 import (
+	"dfolan/internal/catalog"
 	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/game/protocol"
 	"encoding/binary"
+	"strings"
 	"testing"
 )
+
+func TestSpacetimeAuraDisassemblyRefused(t *testing.T) {
+	const id = catalog.SpacetimeFinalAura
+	b := Bag{Version: "ordinary-bag-v1", Avatars: []BagEquipment{{Slot: 6, Template: id}}}
+	next, _, deltas, err := DisjointBag(b, testDisjointCatalog(), protocol.DisjointRequest{
+		Space: 1, DisassemblerID: 0xffff, Items: []protocol.DisjointItem{{Slot: 6, Template: id}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "commemorative aura") || len(next.Avatars) != 1 || len(deltas) != 0 {
+		t.Fatalf("expected an unchanged aura bag and no proceeds; got %+v %v %v", next.Avatars, deltas, err)
+	}
+}
 
 func testDisjointCatalog() *EquipmentCatalog {
 	return &EquipmentCatalog{

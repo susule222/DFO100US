@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"dfolan/internal/catalog"
 	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
@@ -21,6 +22,12 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if isSpacetimeQuest(r.ID) {
+		if r.RewardSelection != 65535 || r.Option != 1 {
+			return nil, fmt.Errorf("Spacetime quest has no selectable reward")
+		}
+		return w.handleSpacetimeQuest(ctx, r.ID, storage.SpacetimeQuestHandIn, time.Now())
+	}
 	result, e := w.quests.Finish(ctx, w.role, r)
 	if e != nil {
 		return nil, e
@@ -37,7 +44,11 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	if e != nil {
 		return nil, e
 	}
-	triggers, e := protocol.QuestTriggers(active)
+	triggers, e := w.mergedQuestTriggers(active)
+	if e != nil {
+		return nil, e
+	}
+	done, e = w.mergedCompletedQuestIDs(ctx, result.Role, done)
 	if e != nil {
 		return nil, e
 	}
@@ -167,6 +178,11 @@ func (w *worldSession) availableQuestPayload(ctx context.Context) ([]byte, error
 	if e != nil {
 		return nil, e
 	}
+	if w.spacetime != nil {
+		if _, offer, err := w.readSpacetimeQuestParts(ctx, w.role, time.Now()); err == nil {
+			ids = append(ids, offer...)
+		}
+	}
 	return protocol.AvailableQuests(w.level, ids)
 }
 
@@ -185,6 +201,14 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		}
 	}
 	id := binary.LittleEndian.Uint16(p[2:])
+	if isSpacetimeQuest(id) {
+		if id == catalog.SpacetimeFinalQuestID {
+			return nil, nil // CMD33 is a display probe, not a dungeon clear.
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return w.handleSpacetimeQuest(ctx, id, storage.SpacetimeQuestMeet, time.Now())
+	}
 	en := w.quests.Index().Entries[uint32(id)]
 	if en == nil || !en.Implemented {
 		return nil, nil
@@ -254,7 +278,7 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 	if e != nil {
 		return nil, e
 	}
-	body, e := protocol.QuestTriggers(active)
+	body, e := w.mergedQuestTriggers(active)
 	if e != nil {
 		return nil, e
 	}
@@ -279,5 +303,5 @@ func (w *worldSession) refreshInventoryQuestTriggers(ctx context.Context) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	return protocol.QuestTriggers(active)
+	return w.mergedQuestTriggers(active)
 }

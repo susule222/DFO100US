@@ -117,8 +117,17 @@ func TestRelayPeerToPeerLoopback(t *testing.T) {
 		t.Fatalf("unexpected relayed frame on peer2: %+v err=%v", relayed, err)
 	}
 
-	if st := relay.Stats(); st.Relayed < 1 || st.ActivePeers != 2 {
-		t.Fatalf("unexpected relay stats: %+v", st)
+	// WriteTo can make a packet readable before the relay goroutine resumes
+	// and increments Relayed. Preserve both assertions without racing that step.
+	for until := time.Now().Add(time.Second); ; {
+		st := relay.Stats()
+		if st.Relayed >= 1 && st.ActivePeers == 2 {
+			break
+		}
+		if !time.Now().Before(until) {
+			t.Fatalf("unexpected relay stats: %+v", st)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

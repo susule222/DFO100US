@@ -16,13 +16,13 @@ type Service struct {
 	GlobalDropPath string
 	EventsPath     string
 	Store          *storage.Store
-	Catalog    catalog.LootCatalog
-	Rules      Rules
-	BagRules   inventory.BagRules
-	Tables     Tables
-	Equipment  *inventory.EquipmentCatalog
-	Boosters   *catalog.BoosterCatalog
-	CardPolicy *CardRules
+	Catalog        catalog.LootCatalog
+	Rules          Rules
+	BagRules       inventory.BagRules
+	Tables         Tables
+	Equipment      *inventory.EquipmentCatalog
+	Boosters       *catalog.BoosterCatalog
+	CardPolicy     *CardRules
 }
 type PickupReceipt struct {
 	Run         string
@@ -51,15 +51,16 @@ func (s *Service) BootstrapWithAccountMaterials(role storage.Character, accountM
 	rows := inventory.MergeAccountCubeSoulRows(b.Rows(), accountMaterials)
 	return protocol.US224InventoryRestoreWithExpansion(b.ExpandedSlots, rows)
 }
-func (s *Service) Pickup(ctx context.Context, role storage.Character, session *Session, d *dungeon.Session, r protocol.PickupRequest) (storage.Character, PickupReceipt, bool, error) {
-	var result PickupReceipt
-	fail := func(e error) (storage.Character, PickupReceipt, bool, error) { return role, result, false, e }
+
+// ResolvePickup verifies the same owned scene object and request geometry
+// before either the standard bag or a source-specific account ledger is used.
+func (s *Service) ResolvePickup(role storage.Character, session *Session, d *dungeon.Session, r protocol.PickupRequest) (Drop, error) {
 	if session == nil || session.Catalog.Source.Checksum != s.Catalog.Source.Checksum || session.Rules.Model != s.Rules.Model {
-		return fail(fmt.Errorf("pickup without loot session"))
+		return Drop{}, fmt.Errorf("pickup without loot session")
 	}
 	drop, e := session.Owned(d, role.AccountID, role.ID, role.WireID, r.Object)
 	if e != nil {
-		return fail(e)
+		return Drop{}, e
 	}
 	distance := func(a, b uint16) int {
 		n := int(a) - int(b)
@@ -69,7 +70,21 @@ func (s *Service) Pickup(ctx context.Context, role storage.Character, session *S
 		return n
 	}
 	if distance(r.ActorX, r.DropX) > int(s.Rules.MaximumPickupX) || distance(r.ActorY, r.DropY) > int(s.Rules.MaximumPickupY) {
-		return fail(fmt.Errorf("pickup request coordinates are too far apart"))
+		return Drop{}, fmt.Errorf("pickup request coordinates are too far apart")
+	}
+	return drop, nil
+}
+
+func (s *Service) Pickup(ctx context.Context, role storage.Character, session *Session, d *dungeon.Session, r protocol.PickupRequest) (storage.Character, PickupReceipt, bool, error) {
+	var result PickupReceipt
+	fail := func(e error) (storage.Character, PickupReceipt, bool, error) { return role, result, false, e }
+	drop, e := s.ResolvePickup(role, session, d, r)
+	if e != nil {
+		return fail(e)
+	}
+	pickupCatalog := s.Catalog
+	if session.usesSceneRewardCatalog() {
+		pickupCatalog = session.Catalog
 	}
 	key := fmt.Sprintf("pickup:%s:%d", drop.Run, drop.Object)
 	var saved storage.Character
@@ -97,7 +112,7 @@ func (s *Service) Pickup(ctx context.Context, role storage.Character, session *S
 				return nil, nil, e
 			}
 			var slot uint16
-			if drop.Award.Template != 0 && s.Catalog.Items[drop.Award.Template].Kind != "stackable" {
+			if drop.Award.Template != 0 && pickupCatalog.Items[drop.Award.Template].Kind != "stackable" {
 				// Gear goes to the bag's equipment range with its own durability,
 				// not into a stackable category slot.
 				var slots []uint16
@@ -106,7 +121,7 @@ func (s *Service) Pickup(ctx context.Context, role storage.Character, session *S
 					return nil, nil, e
 				}
 				slot = slots[0]
-			} else if b, slot, e = b.Add(s.Catalog, s.BagRules, drop.Award.Template, drop.Award.Amount); e != nil {
+			} else if b, slot, e = b.Add(pickupCatalog, s.BagRules, drop.Award.Template, drop.Award.Amount); e != nil {
 				return nil, nil, e
 			}
 			updated, e := inventory.SaveBag(current.State, b)

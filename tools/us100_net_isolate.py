@@ -6,15 +6,19 @@ every executable inside the US100 client directory while preserving 100% of
 loopback (127.0.0.0/8, ::1) and private LAN (RFC1918 / ULA / link-local)
 connectivity to the local wireprobe-us100.exe server.
 
-Two independent, reversible layers:
-  1. Windows Defender Firewall (WFP kernel layer):
+Two independent, reversible layers focused strictly on client executables:
+  1. Windows Defender Firewall (WFP kernel layer, client EXEs only):
      - Updaters (NeopleLauncher.exe, LauncherUpdator.exe, 7z.exe):
        block ALL outbound traffic (remoteip=any).
      - Game & embedded webviews (DFO.exe, CEF.exe, awesomium_process.exe):
        block ALL public IPv4 & IPv6 outbound traffic; loopback & LAN stay open.
-  2. System hosts file loopback sinkhole (managed marker block):
-     - Maps DFO Global / Neople / Nexon / CDN patch & telemetry domains to
-       127.0.0.1 and ::1, then flushes the Windows DNS resolver cache.
+  2. In-process client stub (NGClient64.aes, net_isolate=1 in ngs_stub.ini):
+     - Cuts off public IP/domain outbound connections inside DFO.exe while
+       leaving browsers and external websites completely unaffected.
+
+By default, --apply removes any legacy system hosts block so normal web
+browsing (including DFO/Nexon/Neople websites) is never blocked. Pass
+--include-hosts only if you explicitly want a hosts file sinkhole too.
 
 Usage:
   python tools/us100_net_isolate.py --apply
@@ -42,19 +46,19 @@ HOSTS_PATH = pathlib.Path(r'C:\Windows\System32\drivers\etc\hosts')
 HOSTS_BEGIN = '# BEGIN US100-CLIENT-ISOLATION'
 HOSTS_END = '# END US100-CLIENT-ISOLATION'
 
-# Executables blocked from ALL outbound traffic (updaters / patch helpers).
+# Executables blocked from ALL outbound traffic (updaters / embedded browsers).
 FULL_BLOCK_EXES = (
     'NeopleLauncher.exe',
     'LauncherUpdator.exe',
     '7z.exe',
+    'CEF.exe',
+    'awesomium_process.exe',
 )
 
 # Executables allowed to talk to loopback (127.0.0.0/8, ::1) and private LAN,
-# but blocked from ALL public IPv4/IPv6 internet addresses.
+# but blocked from ALL public IPv4/IPv6 internet addresses and DNS (port 53).
 PUBLIC_ONLY_BLOCK_EXES = (
     'DFO.exe',
-    'CEF.exe',
-    'awesomium_process.exe',
 )
 
 # Known DFO Global / Neople / Nexon update, CDN, login, and telemetry hosts.
@@ -277,6 +281,23 @@ def apply_firewall_rules(client_dir: pathlib.Path) -> list[str]:
                 'description=US100 offline isolation: block public IPv6 (allow loopback & LAN)',
             ])
             installed.append(name_v6)
+
+            for proto, suffix in (('UDP', 'dns-udp'), ('TCP', 'dns-tcp')):
+                name_dns = f'{base_name}-{suffix}'
+                _run_netsh([
+                    'firewall', 'add', 'rule',
+                    f'name={name_dns}',
+                    'dir=out',
+                    'action=block',
+                    'enable=yes',
+                    'profile=any',
+                    f'program={exe}',
+                    f'protocol={proto}',
+                    'remoteport=53',
+                    'remoteip=any',
+                    f'description=US100 offline isolation: block {proto} port 53 DNS',
+                ])
+                installed.append(name_dns)
     return installed
 
 
@@ -358,6 +379,30 @@ def hosts_sinkhole_active(hosts_path: pathlib.Path = HOSTS_PATH, domains=SINKHOL
     return matched == len(domains), matched
 
 
+def neople_registry_path() -> str | None:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Neople_DFO') as key:
+            val, _ = winreg.QueryValueEx(key, 'Path')
+            return str(val).strip()
+    except OSError:
+        return None
+
+
+def registry_points_to_client(client_dir: pathlib.Path) -> tuple[bool, str]:
+    reg_val = neople_registry_path()
+    if not reg_val:
+        return False, ''
+    try:
+        reg_p = pathlib.Path(reg_val).resolve()
+        cli_p = client_dir.resolve()
+        return (reg_p == cli_p) or (cli_p in reg_p.parents), reg_val
+    except Exception:
+        norm_reg = reg_val.rstrip('\\/').lower()
+        norm_cli = str(client_dir).rstrip('\\/').lower()
+        return norm_reg == norm_cli, reg_val
+
+
 def expected_rule_names(client_dir: pathlib.Path) -> list[str]:
     names: list[str] = []
     for base_name, _, mode in discover_client_targets(client_dir):
@@ -366,6 +411,8 @@ def expected_rule_names(client_dir: pathlib.Path) -> list[str]:
         else:
             names.append(f'{base_name}-pubv4')
             names.append(f'{base_name}-pubv6')
+            names.append(f'{base_name}-dns-udp')
+            names.append(f'{base_name}-dns-tcp')
     return sorted(names)
 
 
@@ -375,17 +422,10 @@ def verify_status(client_dir: pathlib.Path, hosts_path: pathlib.Path = HOSTS_PAT
     expected = expected_rule_names(client_dir)
     missing_rules = [r for r in expected if r not in installed]
     hosts_ok, hosts_count = hosts_sinkhole_active(hosts_path)
-
-    dns_checks: dict[str, list[str]] = {}
-    for sample in ('patch.dfoneople.com', 'assist.dfoneople.com', 'df.nexon.com'):
-        try:
-            infos = socket.getaddrinfo(sample, 80, type=socket.SOCK_STREAM)
-            dns_checks[sample] = sorted({info[4][0] for info in infos})
-        except OSError as exc:
-            dns_checks[sample] = [f'err:{exc}']
+    reg_points, reg_path = registry_points_to_client(client_dir)
 
     all_profiles_on = bool(profiles) and all(profiles.values())
-    ok = all_profiles_on and not missing_rules and hosts_ok
+    ok = all_profiles_on and not missing_rules
     return {
         'ok': ok,
         'client_dir': str(client_dir),
@@ -395,16 +435,19 @@ def verify_status(client_dir: pathlib.Path, hosts_path: pathlib.Path = HOSTS_PAT
         'missing_rules': missing_rules,
         'hosts_ok': hosts_ok,
         'hosts_domains': hosts_count,
-        'dns_checks': dns_checks,
+        'registry_path': reg_path,
+        'registry_points_to_us100': reg_points,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='US100 client public-network / loopback isolation')
+    parser = argparse.ArgumentParser(description='US100 client-level public-network / loopback isolation')
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument('--apply', action='store_true', help='install firewall public-IP blocks and hosts loopback sinkhole')
-    group.add_argument('--status', action='store_true', help='verify isolation rules and DNS loopback sinkhole')
-    group.add_argument('--remove', action='store_true', help='remove all US100 isolation firewall rules and hosts block')
+    group.add_argument('--apply', action='store_true', help='install per-EXE firewall rules (and clean any legacy hosts block)')
+    group.add_argument('--status', action='store_true', help='verify client-level firewall rules')
+    group.add_argument('--remove', action='store_true', help='remove all US100 isolation firewall rules and any hosts block')
+    group.add_argument('--remove-hosts', action='store_true', help='remove only the legacy system hosts sinkhole block')
+    parser.add_argument('--include-hosts', action='store_true', help='opt-in: also write system hosts loopback sinkhole during --apply')
     parser.add_argument('--client-dir', default='', help='override US100 client directory')
     args = parser.parse_args(argv)
 
@@ -415,23 +458,33 @@ def main(argv: list[str] | None = None) -> int:
         print(f"client_dir: {st['client_dir']}")
         print(f"firewall_profiles: {st['firewall_profiles']}")
         print(f"firewall_rules: {st['installed_rules']}/{st['expected_rules']} (missing={st['missing_rules']})")
-        print(f"hosts_sinkhole: ok={st['hosts_ok']} ({st['hosts_domains']}/{len(SINKHOLE_DOMAINS)} domains)")
-        print(f"dns_checks: {st['dns_checks']}")
+        print(f"legacy_hosts_sinkhole: present={st['hosts_ok']} ({st['hosts_domains']}/{len(SINKHOLE_DOMAINS)} domains)")
+        print(f"neople_registry_path: {st['registry_path'] or '(unset)'}")
+        print(f"registry_points_to_us100: {st['registry_points_to_us100']}")
         print(f"isolation_active: {st['ok']}")
         return 0 if st['ok'] else 1
 
     if not is_admin():
-        print('ERROR: administrator privileges required to modify Windows Firewall and hosts file.', file=sys.stderr)
+        print('ERROR: administrator privileges required to modify Windows Firewall / hosts file.', file=sys.stderr)
         return 2
+
+    if args.remove_hosts:
+        removed_hosts = remove_hosts_sinkhole()
+        print(f'Legacy hosts block removed={removed_hosts}.')
+        return 0
 
     if args.apply:
         installed = apply_firewall_rules(cdir)
-        dom_count = apply_hosts_sinkhole()
+        if args.include_hosts:
+            dom_count = apply_hosts_sinkhole()
+            hosts_note = f'and {dom_count} hosts loopback entries (opt-in)'
+        else:
+            removed_hosts = remove_hosts_sinkhole()
+            hosts_note = 'and cleaned legacy hosts block' if removed_hosts else '(system hosts untouched)'
         st = verify_status(cdir)
-        print(f'Applied {len(installed)} Windows Firewall rules and {dom_count} hosts loopback entries.')
+        print(f'Applied {len(installed)} Windows Firewall rules {hosts_note}.')
         for r in installed:
             print(f'  [rule] {r}')
-        print(f"dns_checks: {st['dns_checks']}")
         print(f"isolation_active: {st['ok']}")
         return 0 if st['ok'] else 1
 

@@ -53,6 +53,7 @@ def _ensure_ini(client_dir: pathlib.Path) -> str:
         'fast_channel_select': '1',
         'skip_server_select': '0',
         'ime_fix': '1',
+        'net_isolate': '1',
         'plugins_enabled': '1',
         'plugins_dir': 'plugins',
     }
@@ -78,7 +79,7 @@ def _ensure_ini(client_dir: pathlib.Path) -> str:
         if '5' not in order:
             order.append('5')
         changed = True
-    for key in ('dismiss', 'locale_hooks', 'fast_channel_select', 'skip_server_select', 'ime_fix', 'plugins_enabled', 'plugins_dir'):
+    for key in ('dismiss', 'locale_hooks', 'fast_channel_select', 'skip_server_select', 'ime_fix', 'net_isolate', 'plugins_enabled', 'plugins_dir'):
         if key not in settings:
             settings[key] = defaults[key]
             order.append(key)

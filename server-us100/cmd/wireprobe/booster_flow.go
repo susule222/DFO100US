@@ -144,7 +144,8 @@ func stackableSlotType(src catalog.LootCatalog, tpl uint32) string {
 		return inventory.EmblemBagCategory
 	}
 	switch tpl {
-	case 10327281, 10327282, 10327283, 10327286, 590006231, 590006232:
+	case 10327281, 10327282, 10327283, 10327286, 590006231, 590006232,
+		catalog.SpacetimeTicketBound, catalog.SpacetimeTicketAccount:
 		return "[material]"
 	case 590006264:
 		return "[material expert job]"
@@ -215,9 +216,9 @@ var danjiBoosterTables = func() map[uint32][]boosterEntry {
 		emblems = append(emblems, boosterEntry{Template: id, Count: 1, Weight: 1000})
 	}
 	return map[uint32][]boosterEntry{
-		590006229: {{15, 10, 1000}},       // Kaleido Box (10)
-		590006267: {{15, 2, 1000}},        // Kaleido Box (2)
-		590006268: {{15, 4, 1000}},        // Kaleido Box (4)
+		590006229: {{15, 10, 1000}}, // Kaleido Box (10)
+		590006267: {{15, 2, 1000}},  // Kaleido Box (2)
+		590006268: {{15, 4, 1000}},  // Kaleido Box (4)
 		590006262: {{10327283, 100, 1000}},
 		590006263: {{10327283, 500, 1000}},
 		590006266: {{10327286, 100, 1000}},
@@ -403,6 +404,12 @@ func openBoosterBox(
 	}
 	if box == 0 || have < uint32(openCount) {
 		return role, nil, 0, 0, 0, false, fmt.Errorf("slot %d does not hold requested box", slot)
+	}
+	if box == protocol.LotusFinalBoxTemplate {
+		return role, nil, box, 0, 0, false, fmt.Errorf("Lotus final box requires its account settlement route")
+	}
+	if box == catalog.SpacetimeFinalReward {
+		return role, nil, box, 0, 0, false, fmt.Errorf("Spacetime box requires preserving its source aura binding")
 	}
 
 	// Preserve exact existing Neo contract/look/daily gift box flows.

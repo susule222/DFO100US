@@ -42,6 +42,7 @@ type persistedEventUIState struct {
 	Ev512Initialized    bool      `json:"ev512_initialized"`
 	Ev512Pickaxes       uint32    `json:"ev512_pickaxes"`
 	Ev512Stages         [4]uint32 `json:"ev512_stages"`
+	Ev512MiningSerial   uint32    `json:"ev512_mining_serial,omitempty"`
 	Ev388WeekKey        string    `json:"ev388_week_key,omitempty"`
 	Ev388LastLoginDay   string    `json:"ev388_last_login_day,omitempty"`
 	Ev388LoginDays      uint16    `json:"ev388_login_days"`
@@ -286,7 +287,7 @@ var (
 	// [step bonus mission info] 1..4: repeatable step rewards (reqPerClaim, maxClaims=2)
 	ev392StepReqPerClaim = [4]byte{3, 4, 3, 4}
 	ev392StepMaxClaims   = byte(2)
-	ev392StepRewards = [4]eventRewardItem{
+	ev392StepRewards     = [4]eventRewardItem{
 		{50031686, 1},
 		{50031687, 1},
 		{50031688, 1},
@@ -559,6 +560,16 @@ func (w *worldSession) saveEventUIState(st persistedEventUIState) error {
 		return nil
 	}
 	return w.characters.Store.Database().Mutate(func(tx *db100.Tx) error {
+		if w.legacyBatchPreview && w.wisdom != nil && w.wisdom.mining != nil {
+			var current storage.WelcomeMiningView
+			found, err := tx.Get(eventUIStateTable, eventUIStateKey(w.account), &current)
+			if err != nil {
+				return err
+			}
+			if found && current.Serial != st.Ev512MiningSerial {
+				return fmt.Errorf("512 mining changed during account event refresh")
+			}
+		}
 		return tx.Put(eventUIStateTable, eventUIStateKey(w.account), st)
 	})
 }
@@ -737,6 +748,13 @@ func (w *worldSession) interactiveEventInitPackets(pol events.Policy, now time.T
 	// Always sync Event 4189 (Neo Capsule Machine) so Dawn Seria's window 0x563
 	// renders the player's persisted pool state immediately on open.
 	out = append(out, ev4189StatusPacket(st, -1))
+	out = append(out, w.syncSummerAttendance(pol, now, true)...)
+	out = append(out, w.syncLotus(pol, now, true)...)
+	out = append(out, w.wisdomOpenPackets(now)...)
+	out = append(out, w.pixelTrialInitPackets(now)...)
+	out = append(out, w.syncSpacetimeStatus(pol, now, true)...)
+	out = append(out, w.halloweenInventorySync(now)...)
+	out = append(out, w.halloweenDailySync(now)...)
 	return out
 }
 
@@ -1003,6 +1021,29 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 	if err != nil {
 		return nil, err
 	}
+	// Event 157 is a shared native reward family. Its replacement server path
+	// is explicit opt-in; the original shared client config is not changed.
+	if w.halloween != nil && req.EventID == protocol.EventNPCReturnItem {
+		return w.claimHalloweenDaily(ctx, cmdID, plaintext, now)
+	}
+	if req.EventID == uint32(protocol.EventIDSummerAttendance) {
+		return w.handleSummerAttendance(ctx, cmdID, req, len(plaintext), now)
+	}
+	if req.EventID == uint32(protocol.EventIDSpacetime) {
+		return w.handleSpacetimeStory(ctx, cmdID, plaintext, now)
+	}
+	if req.EventID == protocol.EventIDLotus {
+		return w.handleLotus(ctx, cmdID, plaintext, now)
+	}
+	if req.EventID == protocol.EventIDWisdomSimulator {
+		return w.handleWisdom(ctx, cmdID, plaintext, now)
+	}
+	if req.EventID == protocol.EventIDPixelWarrior {
+		return w.handlePixelOpenTrial(ctx, cmdID, plaintext, now)
+	}
+	if req.EventID == uint32(eventIDSeriaWelcome) && w.legacyBatchPreview && w.wisdom != nil && w.wisdom.mining != nil {
+		return w.handlePairedWelcomeMining(ctx, cmdID, plaintext, req, now)
+	}
 	st := w.loadEventUIState(now)
 	day := w.activityDay(now)
 	var out []outboundPacket
@@ -1072,7 +1113,8 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 	case uint32(eventIDSeriaWelcome): // 512: Dungeon Mining (strict sequential nodes + pickaxe cost)
 		stage := arg(0)
 		node := arg(1)
-		if stage > 3 || node > 4 {
+		if !w.eventPolicy().Extra.SeriaWelcomeEnabled || cmdID != protocol.CmdEventAction ||
+			(len(plaintext) != 12 && (len(plaintext) != 16 || arg(2) != 0)) || stage > 3 || node > 4 {
 			return []outboundPacket{{"event_512_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
 		}
 		if st.Ev512Pickaxes == 0 || !ev512CanMineNode(st.Ev512Stages, stage, node) {

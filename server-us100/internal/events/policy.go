@@ -96,6 +96,11 @@ type Policy struct {
 	WeeklyDungeon      WeeklyDungeonPolicy   `json:"weekly_dungeon"`
 	Contracts          ContractEffectsPolicy `json:"contracts"`
 	Extra              ExtraActivitiesPolicy `json:"extra"`
+
+	SummerAttendance SummerAttendancePolicy `json:"summer_attendance"`
+	HalloweenForest  SummerAttendancePolicy `json:"halloween_forest"`
+	Spacetime        SummerAttendancePolicy `json:"spacetime"`
+	Lotus            SummerAttendancePolicy `json:"lotus"`
 }
 
 // Neutral returns an inactive policy so absent config preserves exact baseline behavior.

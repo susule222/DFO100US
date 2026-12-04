@@ -190,7 +190,7 @@ class EpicWindow(LauncherMainWindow):
             self.fitting._refresh_resource_badge()
 
     def _poll_live_resources(self):
-        if not self.isVisible():
+        if not self.isVisible() or lr.rt.mod_transaction_pending():
             return
         self.check_live_resources(auto_sync=os.environ.get('ATELIER_NO_AUTO_SYNC')!='1')
 
@@ -260,7 +260,7 @@ class EpicWindow(LauncherMainWindow):
             self.statusBar().showMessage(message)
 
     def _start_pvf_sync(self, pvf_path, force=False):
-        if self._syncing_pvf or not pvf_path:
+        if self._syncing_pvf or not pvf_path or lr.rt.mod_transaction_pending():
             return
         self._syncing_pvf=True
         self._sync_status_msg=f'正在同步最新 PVF：{Path(pvf_path).name}…'

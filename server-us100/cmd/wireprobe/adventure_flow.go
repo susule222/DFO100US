@@ -187,60 +187,60 @@ var adventureMasteryRules = [7][]masteryRule{
 }
 
 type persistedAdventureClub struct {
-	Initialized          bool                                     `json:"initialized"`
-	ClubName             string                                   `json:"club_name,omitempty"`
-	ClubLevel            uint32                                   `json:"club_level"`
-	ClubExp              uint64                                   `json:"club_exp"`
-	LastLoginDay         string                                   `json:"last_login_day,omitempty"`
-	ConsecutiveLoginDays uint32                                   `json:"consecutive_login_days"`
-	ContentMastery       [7]uint32                                `json:"content_mastery,omitempty"`
-	HonorCrystals        uint32                                   `json:"honor_crystals"`
-	HonorCrystalExp      uint32                                   `json:"honor_crystal_exp"`
-	AdventureCoins       uint32                                   `json:"adventure_coins"`
-	AdventureCoinExp     uint32                                   `json:"adventure_coin_exp"`
-	MonthKey             string                                   `json:"month_key,omitempty"`
-	Purchases            map[uint32]uint32                        `json:"purchases,omitempty"`
-	SpecialShopPurchases map[uint32]uint32                        `json:"special_shop_purchases,omitempty"`
+	Initialized          bool                                      `json:"initialized"`
+	ClubName             string                                    `json:"club_name,omitempty"`
+	ClubLevel            uint32                                    `json:"club_level"`
+	ClubExp              uint64                                    `json:"club_exp"`
+	LastLoginDay         string                                    `json:"last_login_day,omitempty"`
+	ConsecutiveLoginDays uint32                                    `json:"consecutive_login_days"`
+	ContentMastery       [7]uint32                                 `json:"content_mastery,omitempty"`
+	HonorCrystals        uint32                                    `json:"honor_crystals"`
+	HonorCrystalExp      uint32                                    `json:"honor_crystal_exp"`
+	AdventureCoins       uint32                                    `json:"adventure_coins"`
+	AdventureCoinExp     uint32                                    `json:"adventure_coin_exp"`
+	MonthKey             string                                    `json:"month_key,omitempty"`
+	Purchases            map[uint32]uint32                         `json:"purchases,omitempty"`
+	SpecialShopPurchases map[uint32]uint32                         `json:"special_shop_purchases,omitempty"`
 	Markers              [protocol.AdventureMarkerMaxSlots][3]byte `json:"markers,omitempty"`
-	GrowthCapsuleExp     uint64                                   `json:"growth_capsule_exp"`
-	GrowthCapsuleClaimed uint32                                   `json:"growth_capsule_claimed"`
-	WeekKey              string                                   `json:"week_key,omitempty"`
-	WeeklyDungeonCols    [5]byte                                  `json:"weekly_dungeon_cols,omitempty"`
-	WeeklyClears         map[byte]uint32                          `json:"weekly_clears,omitempty"`
-	CharOrder            []string                                 `json:"char_order,omitempty"`
+	GrowthCapsuleExp     uint64                                    `json:"growth_capsule_exp"`
+	GrowthCapsuleClaimed uint32                                    `json:"growth_capsule_claimed"`
+	WeekKey              string                                    `json:"week_key,omitempty"`
+	WeeklyDungeonCols    [5]byte                                   `json:"weekly_dungeon_cols,omitempty"`
+	WeeklyClears         map[byte]uint32                           `json:"weekly_clears,omitempty"`
+	CharOrder            []string                                  `json:"char_order,omitempty"`
 	// Legacy provisional fields: preserved on save, not used as COS progress.
-	AchievementPoints    uint32                                   `json:"achievement_points"`
-	AchievementStage     uint32                                   `json:"achievement_stage"`
-	ClaimedAchievements  map[uint32]uint32                        `json:"claimed_achievements,omitempty"`
-	ClaimedChallenges    map[uint32]uint32                        `json:"claimed_challenges,omitempty"`
-	MainChallengeID      uint32                                   `json:"main_challenge_id"`
-	SquadRaw             []byte                                   `json:"squad_raw,omitempty"`
-	SquadCharSlots            []protocol.SquadSlot                     `json:"squad_char_slots,omitempty"`
-	SquadAPCSlots             []protocol.SquadSlot                     `json:"squad_apc_slots,omitempty"`
-	AradTabs                  [2]protocol.AradAdventureTabState        `json:"arad_tabs,omitempty"`
-	AradFormation             []byte                                   `json:"arad_formation,omitempty"`
-	AradMercRecruits          map[uint32]string                        `json:"arad_merc_recruits,omitempty"`
-	AradMercs                 []persistedAradMerc                      `json:"arad_mercs,omitempty"`
-	AradNextMercUID           uint32                                   `json:"arad_next_merc_uid,omitempty"`
-	AradGrowCapsules          uint32                                   `json:"arad_grow_capsules,omitempty"`
-	AradWeeklyGoldSummonCount uint32                                   `json:"arad_weekly_gold_summon_count,omitempty"`
-	AradFirstFreeSummonUsed   bool                                     `json:"arad_first_free_summon_used,omitempty"`
-	AradTutorialDone          bool                                     `json:"arad_tutorial_done"`
-	AradTotalRuns             uint32                                   `json:"arad_total_runs"`
-	AradDayKey                string                                   `json:"arad_day_key,omitempty"`
-	AradLimitRegionID         uint32                                   `json:"arad_limit_region_id,omitempty"`
-	AradLimitDailyCleared     uint32                                   `json:"arad_limit_daily_cleared,omitempty"`
-	AradNormalClearStages     [8]uint32                                `json:"arad_normal_clear_stages,omitempty"`
-	AradHardClearStages       [8]uint32                                `json:"arad_hard_clear_stages,omitempty"`
-	AradActiveBattleRegion    uint32                                   `json:"arad_active_battle_region,omitempty"`
-	AradActiveBattleDungeon   uint32                                   `json:"arad_active_battle_dungeon,omitempty"`
-	AradActiveBattleStartUnix uint32                                   `json:"arad_active_battle_start_unix,omitempty"`
-	AradActiveConquerTab      uint32                                   `json:"arad_active_conquer_tab,omitempty"`
-	AradSubjugWeeklyUsed      map[uint32]uint32                        `json:"arad_subjug_weekly_used,omitempty"`
-	AradAbilityLevels         [4]uint32                                `json:"arad_ability_levels,omitempty"`
-	AradPresets               [][]byte                                 `json:"arad_presets,omitempty"`
-	AradCharOverrides         map[uint32]persistedAradCharOverride     `json:"arad_char_overrides,omitempty"`
-	SpecialShopDismissed      bool                                     `json:"special_shop_dismissed,omitempty"`
+	AchievementPoints         uint32                               `json:"achievement_points"`
+	AchievementStage          uint32                               `json:"achievement_stage"`
+	ClaimedAchievements       map[uint32]uint32                    `json:"claimed_achievements,omitempty"`
+	ClaimedChallenges         map[uint32]uint32                    `json:"claimed_challenges,omitempty"`
+	MainChallengeID           uint32                               `json:"main_challenge_id"`
+	SquadRaw                  []byte                               `json:"squad_raw,omitempty"`
+	SquadCharSlots            []protocol.SquadSlot                 `json:"squad_char_slots,omitempty"`
+	SquadAPCSlots             []protocol.SquadSlot                 `json:"squad_apc_slots,omitempty"`
+	AradTabs                  [2]protocol.AradAdventureTabState    `json:"arad_tabs,omitempty"`
+	AradFormation             []byte                               `json:"arad_formation,omitempty"`
+	AradMercRecruits          map[uint32]string                    `json:"arad_merc_recruits,omitempty"`
+	AradMercs                 []persistedAradMerc                  `json:"arad_mercs,omitempty"`
+	AradNextMercUID           uint32                               `json:"arad_next_merc_uid,omitempty"`
+	AradGrowCapsules          uint32                               `json:"arad_grow_capsules,omitempty"`
+	AradWeeklyGoldSummonCount uint32                               `json:"arad_weekly_gold_summon_count,omitempty"`
+	AradFirstFreeSummonUsed   bool                                 `json:"arad_first_free_summon_used,omitempty"`
+	AradTutorialDone          bool                                 `json:"arad_tutorial_done"`
+	AradTotalRuns             uint32                               `json:"arad_total_runs"`
+	AradDayKey                string                               `json:"arad_day_key,omitempty"`
+	AradLimitRegionID         uint32                               `json:"arad_limit_region_id,omitempty"`
+	AradLimitDailyCleared     uint32                               `json:"arad_limit_daily_cleared,omitempty"`
+	AradNormalClearStages     [8]uint32                            `json:"arad_normal_clear_stages,omitempty"`
+	AradHardClearStages       [8]uint32                            `json:"arad_hard_clear_stages,omitempty"`
+	AradActiveBattleRegion    uint32                               `json:"arad_active_battle_region,omitempty"`
+	AradActiveBattleDungeon   uint32                               `json:"arad_active_battle_dungeon,omitempty"`
+	AradActiveBattleStartUnix uint32                               `json:"arad_active_battle_start_unix,omitempty"`
+	AradActiveConquerTab      uint32                               `json:"arad_active_conquer_tab,omitempty"`
+	AradSubjugWeeklyUsed      map[uint32]uint32                    `json:"arad_subjug_weekly_used,omitempty"`
+	AradAbilityLevels         [4]uint32                            `json:"arad_ability_levels,omitempty"`
+	AradPresets               [][]byte                             `json:"arad_presets,omitempty"`
+	AradCharOverrides         map[uint32]persistedAradCharOverride `json:"arad_char_overrides,omitempty"`
+	SpecialShopDismissed      bool                                 `json:"special_shop_dismissed,omitempty"`
 }
 
 type persistedAradCharOverride struct {
@@ -913,6 +913,59 @@ func buildAradAdventureSummonInfoPayload(st persistedAdventureClub) []byte {
 	)
 }
 
+const aradAdventureRegionStageCount uint32 = 50
+
+// aradAdventureOpenRegions computes the highest unlocked Normal and Hard region
+// IDs stored at CAradAdventureManager+0x8a8 / +0x8ac via NOTI 1881 (0x140fa0690).
+// World Select (0x140fa1f40) checks worldDef->regionIDs[0] <= openRegionID:
+//   - World 1 (Grand Flores, grandflores.wld): regions 1..4 -> regionIDs[0] == 1
+//   - World 2 (Snow Mountain, icewall.wld):    regions 5..8 -> regionIDs[0] == 5
+func aradAdventureOpenRegions(st persistedAdventureClub) (normalOpen, hardOpen uint32) {
+	normalOpen = 1
+	for r := uint32(1); r <= 7; r++ {
+		if st.AradNormalClearStages[r-1] < aradAdventureRegionStageCount {
+			break
+		}
+		normalOpen = r + 1
+	}
+
+	world1NormalCleared := true
+	for i := 0; i < 4; i++ {
+		if st.AradNormalClearStages[i] < aradAdventureRegionStageCount {
+			world1NormalCleared = false
+			break
+		}
+	}
+	if !world1NormalCleared {
+		return normalOpen, 0
+	}
+	hardOpen = 1
+	for r := uint32(1); r <= 3; r++ {
+		if st.AradHardClearStages[r-1] < aradAdventureRegionStageCount {
+			return normalOpen, hardOpen
+		}
+		hardOpen = r + 1
+	}
+
+	world2NormalCleared := true
+	for i := 4; i < 8; i++ {
+		if st.AradNormalClearStages[i] < aradAdventureRegionStageCount {
+			world2NormalCleared = false
+			break
+		}
+	}
+	if world2NormalCleared && st.AradHardClearStages[3] >= aradAdventureRegionStageCount {
+		hardOpen = 5
+		for r := uint32(5); r <= 7; r++ {
+			if st.AradHardClearStages[r-1] < aradAdventureRegionStageCount {
+				break
+			}
+			hardOpen = r + 1
+		}
+	}
+	return normalOpen, hardOpen
+}
+
 func buildAradAdventureRegionsPayload(st persistedAdventureClub) []byte {
 	regions := make([]protocol.AradAdventureRegionState, 0, 8)
 	for r := uint32(1); r <= 8; r++ {
@@ -931,7 +984,8 @@ func buildAradAdventureRegionsPayload(st persistedAdventureClub) []byte {
 	if limitRegion == 0 || limitRegion > 8 {
 		limitRegion = 1
 	}
-	return protocol.EncodeAradAdventureRegions(limitRegion, st.AradLimitDailyCleared, 0, 0, regions)
+	normalOpen, hardOpen := aradAdventureOpenRegions(st)
+	return protocol.EncodeAradAdventureRegions(limitRegion, st.AradLimitDailyCleared, normalOpen, hardOpen, regions)
 }
 
 func rollAradMercGrade(nextRand func(uint32) uint32) uint32 {
@@ -1337,10 +1391,10 @@ func (w *worldSession) deliverAdventureShopItem(ctx context.Context, template, a
 	}
 	eventKey := adventureCommandEventKey("adventure_shop_buy", rawFrame, fmt.Sprintf("%d:%d:%d", template, amount, now.UnixNano()))
 	var (
-		saved      storage.Character
-		finalMats  map[uint32]uint32
-		applied    bool
-		err        error
+		saved     storage.Character
+		finalMats map[uint32]uint32
+		applied   bool
+		err       error
 	)
 	if inventory.IsAccountCubeOrSoul(template) {
 		saved, finalMats, applied, err = w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "adventure_shop_buy", func(current storage.Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
@@ -1581,6 +1635,16 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 	}
 	if cmdID == protocol.CmdAdventureAchievementClaim {
 		return w.handleExplorerAchievementClaim(ctx, plaintext)
+	}
+	if cmdID == protocol.CmdAradAdventureTutorial {
+		if _, err := protocol.DecodeNewCharacterPassUIAction(plaintext); err == nil {
+			// The on-wire Blitz adapter is not enabled. Intercept its exact
+			// envelope before opening or mutating the unrelated Adventure row.
+			return nil, map[string]any{"legacy_pass_disabled": true}, nil
+		}
+		if _, err := protocol.DecodeAradAdventureTutorialAction(plaintext); err != nil {
+			return nil, nil, err
+		}
 	}
 	store := w.characters.Store
 	st, collection, err := loadAdventureClub(ctx, store, w.account, now)
@@ -2201,13 +2265,13 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			} else if regionID >= 1 && regionID <= 8 {
 				idx := int(regionID - 1)
 				if dungeonID >= 10001 && dungeonID < 20000 {
-					stage := (dungeonID - 10001) % 50 + 1
+					stage := (dungeonID-10001)%50 + 1
 					if stage > st.AradHardClearStages[idx] {
 						st.AradHardClearStages[idx] = stage
 						isFirst = 1
 					}
 				} else if dungeonID > 0 {
-					stage := (dungeonID - 1) % 50 + 1
+					stage := (dungeonID-1)%50 + 1
 					if stage > st.AradNormalClearStages[idx] {
 						st.AradNormalClearStages[idx] = stage
 						isFirst = 1

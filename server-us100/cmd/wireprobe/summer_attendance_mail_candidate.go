@@ -1,0 +1,176 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"dfolan/internal/catalog"
+	"dfolan/internal/events"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
+	"dfolan/internal/storage"
+)
+
+func (w *worldSession) summerMailScope(start, end time.Time) storage.SummerMailScope {
+	return storage.SummerMailScope{Account: w.account, Role: w.role.ID, Source: w.role.ConfigVersion, Start: start, End: end}
+}
+
+func (w *worldSession) legacyMailboxEnabled() bool {
+	return w != nil && (w.summerMailboxCandidate || (w.legacyBatchPreview && len(w.legacyPassMailFlows) != 0) ||
+		w.welcomeMiningMailScope() != nil || w.wisdomQuestMailScope() != nil)
+}
+
+func (w *worldSession) wisdomQuestMailScope() *storage.WisdomQuestMailScope {
+	if w == nil || !w.legacyBatchPreview || w.wisdom == nil || !w.wisdom.combinedClient || w.wisdom.questMail == nil ||
+		w.account <= 0 || w.role.ID <= 0 || w.role.AccountID != w.account || w.role.ConfigVersion != w.wisdom.source ||
+		w.characters == nil || w.characters.Store == nil || w.loot == nil || w.loot.Store != w.characters.Store ||
+		w.loot.Catalog.Source.Checksum != w.wisdom.source {
+		return nil
+	}
+	start, end, _ := w.wisdom.window.ActiveWindow(time.Time{})
+	if start.IsZero() || !end.After(start) {
+		return nil
+	}
+	return &storage.WisdomQuestMailScope{Owner: storage.WisdomOwner{Account: w.account, Role: w.role.ID,
+		Source: w.wisdom.source, Season: events.SummerSeasonKey(start)}, Start: start, End: end, Rules: *w.wisdom.questMail}
+}
+
+// handleLegacyPreviewMailbox is shared by the disposable batch preview and
+// the isolated replay. This is one full snapshot for all configured ledgers.
+// NOTI97 replaces the native mail cache. This owns the whole preview inbox
+// and must not be attached to an ordinary/shared mailbox as a second list.
+func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint16, body []byte, now time.Time) ([]outboundPacket, error) {
+	if !w.legacyMailboxEnabled() || w.characters == nil || w.characters.Store == nil || w.loot == nil ||
+		w.role.AccountID != w.account || w.role.ID == 0 || w.role.ConfigVersion != w.loot.Catalog.Source.Checksum {
+		return nil, fmt.Errorf("legacy preview mailbox is not in scope")
+	}
+	scope := storage.LegacyPreviewMailbox{Account: w.account, Role: w.role.ID, Source: w.role.ConfigVersion}
+	if w.summerMailboxCandidate {
+		if policy := w.eventPolicy().SummerAttendance; policy.Enabled {
+			start, end, _ := policy.ActiveWindow(now)
+			// Existing owned 612 mail remains collectible after the earn window.
+			s := w.summerMailScope(start, end)
+			scope.Summer = &s
+		}
+	}
+	if w.legacyBatchPreview {
+		scope.Passes = w.legacyPassMailFlows
+		scope.Mining = w.welcomeMiningMailScope()
+		scope.Wisdom = w.wisdomQuestMailScope()
+	}
+	store := w.characters.Store
+	switch cmd {
+	case protocol.CmdMailboxOpen:
+		if err := protocol.DecodeMailboxOpen(body); err != nil {
+			return nil, err
+		}
+		mail, err := store.ListLegacyPreviewMailbox(ctx, scope, now)
+		if err != nil {
+			return nil, err
+		}
+		items := make([]protocol.PassMailboxListEntry, 0, len(mail))
+		for _, m := range mail {
+			if uint32(m.Event) == protocol.EventIDWisdomSimulator {
+				if scope.Wisdom == nil || m.Template != catalog.WisdomStoneTemplate {
+					return nil, fmt.Errorf("unpaired simulator wallet attachment")
+				}
+				items = append(items, protocol.PassMailboxListEntry{ID: m.ID, Template: m.Template, Amount: m.Amount,
+					Label: "Wisdom Simulator", Body: "Quest reward attached."})
+				continue
+			}
+			if m.Event == 512 {
+				if m.Title != catalog.WelcomeMiningMailTitle || m.Body != catalog.WelcomeMiningMailBody {
+					return nil, fmt.Errorf("unverified mining mail text source")
+				}
+				// The original UV references are retained out of band.
+				// Stock 96/97 reads a narrow string: use visible ASCII.
+				items = append(items, protocol.PassMailboxListEntry{ID: m.ID, Template: m.Template, Amount: m.Amount,
+					Label: "Welcome Mining", Body: "Your mining reward is attached."})
+				continue
+			}
+			if m.Event == 612 {
+				items = append(items, protocol.PassMailboxListEntry{ID: m.ID, Template: m.Template, Amount: m.Amount,
+					Label: "Summer Attendance", Body: "Your Summer Attendance reward is attached."})
+				continue
+			}
+			item, err := formatPassMailboxItem(scope.Passes, m)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, item)
+		}
+		var list []byte
+		if scope.Wisdom == nil {
+			list, err = protocol.PassMailboxFullList(items)
+		} else {
+			list, err = protocol.WisdomPreviewMailboxFullList(items)
+			if err != nil && len(items) > 172 {
+				// Keep the full list on a single native update. Do not drop
+				// rows or send a second snapshot that clears the first.
+				for i := range items {
+					items[i].Body = "Reward."
+					switch mail[i].Event {
+					case 516:
+						items[i].Label = "Arad Pass"
+					case 802:
+						items[i].Label = "Blitz Pass"
+					}
+				}
+				list, err = protocol.WisdomPreviewMailboxFullList(items)
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []outboundPacket{{"legacy_preview_mailbox_list", 0, protocol.NotiMailboxList, list},
+			{"legacy_preview_mailbox_open", 1, cmd, protocol.PassMailboxOpenOK()}}, nil
+	case protocol.CmdMailboxAttachments:
+		ids, err := protocol.DecodeMailboxAttachments(body)
+		if err != nil {
+			return nil, err
+		}
+		ack, err := protocol.MailboxAttachmentsCollected(ids)
+		if err != nil {
+			return nil, err
+		}
+		var inv []byte
+		var wallet *outboundPacket
+		passBag := inventory.LegacyPassBag{Rules: w.loot.BagRules}
+		saved, _, err := store.CollectLegacyPreviewMailboxWithWallet(ctx, scope, now, ids,
+			func(role storage.Character, template uint32) (json.RawMessage, error) {
+				state, _, err := w.prepareSummerReward(role, template)
+				return state, err
+			}, passBag.Grant, w.grantWelcomeMiningAttachment, func(role storage.Character, stones *uint32) error {
+				bag, err := inventory.ReadBag(role.State)
+				if err != nil {
+					return err
+				}
+				inv, err = protocol.US224InventoryUpdate(bag.Rows())
+				if err != nil {
+					return err
+				}
+				if stones != nil {
+					pkt, err := wisdomWalletPacket(*stones)
+					if err != nil {
+						return err
+					}
+					wallet = &pkt
+				}
+				return nil
+			})
+		if err != nil {
+			return nil, err
+		}
+		saved.WireID = w.role.WireID
+		w.role = saved
+		out := []outboundPacket{{"legacy_preview_mailbox_inventory", 0, 14, inv}}
+		if wallet != nil {
+			out = append(out, *wallet)
+		}
+		return append(out, outboundPacket{"legacy_preview_mailbox_attachment", 1, cmd, ack}), nil
+	default:
+		return nil, fmt.Errorf("unsupported legacy preview mailbox command: %d", cmd)
+	}
+}

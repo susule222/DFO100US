@@ -200,6 +200,143 @@ class ModPvfMergeChecks(unittest.TestCase):
             self.assertEqual(existing_npk.read_bytes(), orig_npk_bytes)
             self.assertFalse((packs_dir / 'demo_custom.NPK').exists())
 
+    def _pvf_fixture(self, base):
+        client = base / 'client'
+        client.mkdir()
+        live = client / 'Script.pvf'
+        _make_minimal_inner_pvf(live)
+        ws = ModWorkshop(client_dir=client, cache_root=base / 'cache',
+                         server_plugins_dir=base / 'server_plugins')
+        z = base / 'fixture.zip'
+        _write_90jp_collection_zip(z)
+        ws.import_mod_file(z)
+        ids = ['demo.col.title', 'demo.col.core']
+        ws.save_selection(ids, ids)
+        return ws, live
+
+    def test_apply_filesystem_error_rolls_back_pvf_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'client_up', return_value=False), \
+                patch.object(core, 'gateway', return_value=None):
+            base = Path(tmp)
+            ws, live = self._pvf_fixture(base)
+            original = live.read_bytes(), live.stat().st_mtime_ns
+            blocker = live.parent / 'ImagePacks2'
+            blocker.write_bytes(b'not a directory')
+            with self.assertRaises(OSError):
+                ws.apply_merge()
+            self.assertEqual((live.read_bytes(), live.stat().st_mtime_ns), original)
+            self.assertFalse(ws.state_path.exists())
+            self.assertFalse((ws.baseline_dir / 'Script.pvf').exists())
+            self.assertFalse((ws.cache_root / 'transaction.pending').exists())
+            self.assertIn('未更改 Script.pvf', ws.restore_original())
+
+            blocker.unlink()
+            ids = ['demo.col.title', 'demo.col.core']
+            ws.save_selection(ids, ids)
+            self.assertIsNotNone(ws.apply_merge()['pvf_report'])
+            self.assertNotEqual(live.read_bytes(), original[0])
+            self.assertIn('已还原原版 Script.pvf', ws.restore_original())
+            self.assertEqual(live.read_bytes(), original[0])
+
+    def test_late_server_dll_failure_restores_all_client_resources(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'client_up', return_value=False), \
+                patch.object(core, 'gateway', return_value=None):
+            base = Path(tmp)
+            ws, live = self._pvf_fixture(base)
+            ws.server_plugins_dir.write_bytes(b'block server DLL copy')
+            pack = live.parent / 'ImagePacks2'
+            pack.mkdir()
+            existing = pack / 'existing_pack.NPK'
+            existing.write_bytes(_dummy_npk_bytes(b'original-existing'))
+            client_ini = live.parent / 'ngs_stub.ini'
+            client_ini.write_bytes(b'# user settings\n4=0\n')
+            before = {p: p.read_bytes() for p in (live, existing, client_ini, ws.selection_path)}
+
+            z = base / 'second.zip'
+            with zipfile.ZipFile(z, 'w') as archive:
+                archive.writestr('DLL/client/client_hello_plugin.dll', CLIENT_HELLO_DLL.read_bytes())
+                archive.writestr('DLL/server/server_hello_plugin.dll', SERVER_HELLO_DLL.read_bytes())
+            ws.import_mod_file(z)
+            ids = ['demo.col.title', 'demo.col.core', 'zip.second']
+            ws.save_selection(ids, ids)
+            before[ws.selection_path] = ws.selection_path.read_bytes()
+
+            with self.assertRaises(OSError):
+                ws.apply_merge()
+            self.assertEqual({p: p.read_bytes() for p in before}, before)
+            self.assertFalse(ws.state_path.exists())
+            self.assertFalse((pack / 'demo_custom.NPK').exists())
+            self.assertEqual(list((live.parent / 'plugins').glob('*.dll')), [])
+            self.assertEqual(ws.server_plugins_dir.read_bytes(), b'block server DLL copy')
+
+    def test_restore_with_missing_npk_backup_keeps_applied_generation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'client_up', return_value=False), \
+                patch.object(core, 'gateway', return_value=None):
+            ws, live = self._pvf_fixture(Path(tmp))
+            pack = live.parent / 'ImagePacks2'
+            pack.mkdir()
+            (pack / 'existing_pack.NPK').write_bytes(_dummy_npk_bytes(b'original-existing'))
+            ws.apply_merge()
+            before = live.read_bytes(), live.stat().st_mtime_ns, ws.state_path.read_bytes()
+            for backup in ws.npk_backup_dir.glob('*.bak'):
+                backup.unlink()
+            with self.assertRaisesRegex(ValueError, '原版 NPK 备份'):
+                ws.restore_original()
+            self.assertEqual((live.read_bytes(), live.stat().st_mtime_ns, ws.state_path.read_bytes()), before)
+            self.assertFalse((ws.cache_root / 'transaction.pending').exists())
+
+    def test_legacy_unknown_pvf_does_not_report_a_successful_restore(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'client_up', return_value=False), \
+                patch.object(core, 'gateway', return_value=None):
+            ws, live = self._pvf_fixture(Path(tmp))
+            original = live.read_bytes()
+            ws.baseline_dir.mkdir()
+            baseline = ws.baseline_dir / 'Script.pvf'
+            baseline.write_bytes(original)
+            live.write_bytes(b'unknown half-applied package')
+            with self.assertRaisesRegex(ValueError, '未登记的 PVF 备份'):
+                ws.restore_original()
+            self.assertEqual(baseline.read_bytes(), original)
+            self.assertEqual(live.read_bytes(), b'unknown half-applied package')
+            self.assertFalse(ws.state_path.exists())
+
+    def test_pvf_only_requires_gateway_confirmation_before_change(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'client_up', return_value=False):
+            ws, live = self._pvf_fixture(Path(tmp))
+            before = live.read_bytes()
+            with patch.object(core, 'gateway', return_value={'pid': 1234}), \
+                    patch.object(core, 'stop_server') as stop:
+                self.assertTrue(ws.needs_server_stop_for_apply())
+                with self.assertRaisesRegex(ValueError, '请先停止网关'):
+                    ws.apply_merge()
+                stop.assert_not_called()
+                with self.assertRaisesRegex(RuntimeError, '未确认网关已停止'):
+                    ws.apply_merge(auto_stop_server=True)
+                stop.assert_called_once()
+            self.assertEqual(live.read_bytes(), before)
+            self.assertFalse(ws.state_path.exists())
+
+    def test_rollback_failure_retains_pending_journal_and_backup(self):
+        from mod_transaction import ModTransaction
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'client_up', return_value=False), \
+                patch.object(core, 'gateway', return_value=None):
+            ws, live = self._pvf_fixture(Path(tmp))
+            original = live.read_bytes()
+            (live.parent / 'ImagePacks2').write_bytes(b'block NPK install')
+            restore = ModTransaction._restore
+            def locked(tx, entry):
+                if Path(entry['target']) == live:
+                    raise PermissionError('simulate unavailable live PVF during rollback')
+                restore(tx, entry)
+            with patch.object(ModTransaction, '_restore', locked):
+                with self.assertRaisesRegex(RuntimeError, '部分回滚未完成'):
+                    ws.apply_merge()
+            journal = ws.cache_root / 'transaction.pending' / 'undo.json'
+            record = next(e for e in core.read(journal)['files'] if Path(e['target']) == live)
+            self.assertEqual((journal.parent / record['backup']).read_bytes(), original)
+            with self.assertRaisesRegex(RuntimeError, '未完成的 Mod 事务'):
+                ws.restore_original()
+
     def test_dll_pe64_validation_rejects_invalid_and_detects_targets(self):
         self.assertTrue(CLIENT_HELLO_DLL.is_file(), f'missing {CLIENT_HELLO_DLL}')
         self.assertTrue(SERVER_HELLO_DLL.is_file(), f'missing {SERVER_HELLO_DLL}')

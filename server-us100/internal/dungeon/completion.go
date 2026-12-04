@@ -154,6 +154,30 @@ func (s *Session) CompletePassiveBossRoom() bool {
 }
 
 func (s *Session) Completed() bool { return s != nil && s.completed }
+
+// CompleteScriptedTerminal ends a source-checked boss room whose native ACT
+// destroys a fixed fixture rather than a rank-3 boss. Only the server's
+// resolved event definition supplies both template IDs.
+func (s *Session) CompleteScriptedTerminal(fixture, sourceObject uint32) bool {
+	if fixture == 0 || sourceObject == 0 || !s.isLoadedBossRoom() || s.Definition.Tutorial || s.completionTarget != 0 ||
+		s.bossMonsterCount() != 0 || s.EnemyAIBossCount != 0 || !s.HasPassiveObject(sourceObject) || !s.RoomCleared() {
+		return false
+	}
+	found := false
+	for _, m := range s.Monsters {
+		if m.Template != fixture {
+			continue
+		}
+		if found || !s.Dead[m.Entity] || !s.Unowned[m.Entity] {
+			return false
+		}
+		found = true
+	}
+	if found {
+		s.completed = true
+	}
+	return found
+}
 func (s *Session) CompletionTarget() uint16 {
 	if !s.Completed() {
 		return 0

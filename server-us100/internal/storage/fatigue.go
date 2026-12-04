@@ -126,56 +126,73 @@ type RoomFatigueStateUpdate func(current json.RawMessage, spent uint16) (json.Ra
 func (s *Store) ConsumeRoomFatigueWithStateUpdate(ctx context.Context, account, id int64, day string, limit uint16, run string, room uint32, cost uint16, now time.Time, update RoomFatigueStateUpdate) (FatigueState, bool, error) {
 	var out FatigueState
 	var charged bool
-	if limit == 0 || len(run) != 32 || room == 0 {
-		return out, false, fmt.Errorf("invalid fatigue charge")
-	}
 	e := s.db.Mutate(func(tx *db100.Tx) error {
-		state, e := rolloverFatigueTx(tx, account, id, day, limit, now)
-		if e != nil {
-			return e
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		out = state
-		if ok, readErr := tx.Get("character_fatigue_rooms", roomKey(id, run, room), nil); readErr != nil || ok {
-			return readErr // retry: already charged for this room
+		var err error
+		out, charged, err = consumeRoomFatigueTx(tx, account, id, day, limit, run, room, cost, now, false)
+		if err != nil {
+			return err
 		}
-		if cost > 0 && out.Used >= out.Limit {
-			return ErrFatigueExhausted // rolls the rollover back, as the old tx did
+		if charged {
+			if err = applyRoomFatigueStateUpdate(tx, account, id, out.LastCharged, update); err != nil {
+				return err
+			}
 		}
-		if cost > 0 && out.Express {
-			cost *= 2
-		}
-		// A room is affordable whenever some fatigue remains. Clamp at zero;
-		// configurable costs never wrap the unsigned wire counters.
-		if remaining := int(out.Limit) - int(out.Used); int(cost) > remaining && cost > 0 {
-			cost = uint16(remaining)
-		}
-		out.Used += cost
-		out.LastCharged = cost
-		if out.Used > out.UsedMax {
-			out.UsedMax = out.Used
-		}
-		rec := fatigueRoomRow{CharacterID: id, RunID: run, MapID: int64(room), Day: out.Day, Cost: int(cost), CreatedAt: nowStamp()}
-		if e = tx.Put("character_fatigue_rooms", roomKey(id, run, room), rec); e != nil {
-			return e
-		}
-		var r fatigueRow
-		if _, e = tx.Get("character_fatigue", idKey(id), &r); e != nil {
-			return e
-		}
-		r.Used, r.UsedMax, r.UpdatedAt = int(out.Used), int(out.UsedMax), nowStamp()
-		if e = tx.Put("character_fatigue", idKey(id), r); e != nil {
-			return e
-		}
-		if e = applyRoomFatigueStateUpdate(tx, account, id, out.LastCharged, update); e != nil {
-			return e
-		}
-		charged = true
 		return nil
 	})
 	if e != nil {
 		return out, false, e
 	}
 	return out.displayable(), charged, nil
+}
+
+func consumeRoomFatigueTx(tx *db100.Tx, account, id int64, day string, limit uint16, run string, room uint32, cost uint16, now time.Time, requireFullCost bool) (FatigueState, bool, error) {
+	if limit == 0 || len(run) != 32 || room == 0 {
+		return FatigueState{}, false, fmt.Errorf("invalid fatigue charge")
+	}
+	out, e := rolloverFatigueTx(tx, account, id, day, limit, now)
+	if e != nil {
+		return out, false, e
+	}
+	key := roomKey(id, run, room)
+	if ok, err := tx.Get("character_fatigue_rooms", key, nil); err != nil || ok {
+		return out, false, err // retry: already charged for this room
+	}
+	if cost > 0 && out.Used >= out.Limit {
+		return out, false, ErrFatigueExhausted
+	}
+	requested := int(cost)
+	if out.Express {
+		requested *= 2
+	}
+	// Ordinary rooms clamp at zero. Fixed entry fees require the full balance.
+	if remaining := int(out.Limit) - int(out.Used); requested > remaining && cost > 0 {
+		if requireFullCost {
+			return out, false, ErrFatigueExhausted
+		}
+		requested = remaining
+	}
+	cost = uint16(requested)
+	out.Used += cost
+	out.LastCharged = cost
+	if out.Used > out.UsedMax {
+		out.UsedMax = out.Used
+	}
+	rec := fatigueRoomRow{CharacterID: id, RunID: run, MapID: int64(room), Day: out.Day, Cost: int(cost), CreatedAt: nowStamp()}
+	if e = tx.Put("character_fatigue_rooms", key, rec); e != nil {
+		return out, false, e
+	}
+	var r fatigueRow
+	if _, e = tx.Get("character_fatigue", idKey(id), &r); e != nil {
+		return out, false, e
+	}
+	r.Used, r.UsedMax, r.UpdatedAt = int(out.Used), int(out.UsedMax), nowStamp()
+	if e = tx.Put("character_fatigue", idKey(id), r); e != nil {
+		return out, false, e
+	}
+	return out, true, nil
 }
 
 // Ownership and rollover are one atomic statement. Reconnecting on the same

@@ -28,6 +28,47 @@ func encodeMove19(srcList byte, srcSlot uint16, srcItem, count uint32, dstList b
 	return p
 }
 
+func TestSpacetimeTicketAccountVaultBoundary(t *testing.T) {
+	const bound, shared = catalog.SpacetimeTicketBound, catalog.SpacetimeTicketAccount
+	s, svc, role := setupBoosterTestStore(t, []inventory.BagItem{{Slot: 121, Template: bound, Amount: 1}, {Slot: 122, Template: shared, Amount: 2}})
+	ctx := context.Background()
+	vaultRules, err := inventory.LoadVaultRules(filepath.Join("..", "..", "configs", "vault.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := &inventory.VaultService{Store: s, Rules: vaultRules}
+	if _, err := v.UpgradeAccount(ctx, role.AccountID, 16); err != nil {
+		t.Fatal(err)
+	}
+	move := func(key string, src, dst byte, srcSlot, dstSlot uint16, srcItem, dstItem uint32) error {
+		saved, _, _, _, err := v.MoveItem(ctx, role, svc.BagRules, key, protocol.ItemMoveRequest{
+			SourceList: src, SourceSlot: srcSlot, SourceItem: srcItem, Count: 1,
+			DestinationList: dst, DestinationSlot: dstSlot, DestinationItem: dstItem,
+		})
+		if err == nil {
+			role = saved
+		}
+		return err
+	}
+	const accountVault = protocol.AccountVaultSpace
+	if err := move("bound-deposit", 0, accountVault, 121, 0, bound, 0); err == nil {
+		t.Fatal("character-bound ticket accepted in account vault")
+	}
+	if err := move("account-ticket-deposit", 0, accountVault, 122, 0, shared, 0); err != nil {
+		t.Fatalf("account-bound ticket rejected: %v", err)
+	}
+	if err := move("bound-swap", accountVault, 0, 0, 121, shared, bound); err == nil {
+		t.Fatal("swap accepted character-bound ticket into account vault")
+	}
+	if err := move("account-ticket-withdraw", accountVault, 0, 0, 122, shared, shared); err != nil {
+		t.Fatalf("could not recover deposited ticket: %v", err)
+	}
+	b, err := inventory.ReadBag(role.State)
+	if err != nil || len(b.Items) != 2 || b.Items[0].Template != bound || b.Items[1].Template != shared || b.Items[1].Amount != 2 {
+		t.Fatalf("failed operations changed tickets: %+v %v", b.Items, err)
+	}
+}
+
 func TestVaultMoveLiveCaptureSafe1Safe2AccountVaultShareAndSort(t *testing.T) {
 	ctx := context.Background()
 	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "vault_move.db")})

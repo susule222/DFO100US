@@ -666,6 +666,1155 @@ static void install_jmp_hook(const char *dll, const char *name, void *hookfn)
     FlushInstructionCache(GetCurrentProcess(), p, 14);
 }
 
+// 必须在任何调用前先把 orig 保存到 *orig_out，避免多线程竞态读到 NULL。
+static int insn_len_safe_prologue(const BYTE *p)
+{
+    int i = 0;
+    if (p[i] >= 0x40 && p[i] <= 0x4F) {
+        BYTE rex = p[i++];
+        // 0x40/0x41 + push r64 (50..57)
+        if ((rex == 0x40 || rex == 0x41) && (p[i] >= 0x50 && p[i] <= 0x57)) {
+            return 2;
+        }
+        BYTE op = p[i++];
+        // mov reg, reg (no RIP-rel) with any REX
+        if (op == 0x8B && (p[i] & 0xC0) == 0xC0) {
+            return 3;
+        }
+        // mov r64, imm64 (48..4F B8..BF imm64)
+        if ((rex & 0xF8) == 0x48 && op >= 0xB8 && op <= 0xBF) {
+            return 10;
+        }
+        // mov [reg+disp8/32], reg / mov reg, reg (no mod=0 so no [rip+rel])
+        if (op == 0x89) {
+            BYTE modrm = p[i++];
+            BYTE mod = (modrm >> 6) & 3;
+            BYTE rm = modrm & 7;
+            if (mod == 3) {
+                return 3;
+            }
+            if (mod == 1) {
+                return (rm == 4) ? 5 : 4;
+            }
+            if (mod == 2) {
+                return (rm == 4) ? 8 : 7;
+            }
+            return 0;
+        }
+        // sub rsp, imm8 (48 83 EC imm8)
+        if (rex == 0x48 && op == 0x83 && p[i] == 0xEC) {
+            return 4;
+        }
+        // sub rsp, imm32 (48 81 EC imm32)
+        if (rex == 0x48 && op == 0x81 && p[i] == 0xEC) {
+            return 7;
+        }
+        return 0;
+    }
+    if (p[0] >= 0x50 && p[0] <= 0x57) {
+        return 1; // push r64
+    }
+    return 0;
+}
+
+static int install_x64_trampoline(const char *dll, const char *name, void *hookfn, void **orig_out, int load_if_missing)
+{
+    if (orig_out == NULL || *orig_out != NULL) {
+        return 0;
+    }
+    HMODULE m = GetModuleHandleA(dll);
+    if (m == NULL && load_if_missing) {
+        m = LoadLibraryA(dll);
+    }
+    if (m == NULL) {
+        return 0;
+    }
+    BYTE *p = (BYTE *)GetProcAddress(m, name);
+    if (p == NULL) {
+        return 0;
+    }
+    int copied = 0;
+    while (copied < 12) {
+        int l = insn_len_safe_prologue(p + copied);
+        if (l <= 0) {
+            return 0;
+        }
+        copied += l;
+    }
+    if (copied > 32) {
+        return 0;
+    }
+    BYTE *tramp = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (tramp == NULL) {
+        return 0;
+    }
+    memcpy(tramp, p, (size_t)copied);
+    // Use RIP-indirect jump (FF 25 00 00 00 00 <addr64>) so NO register (e.g. RAX = rsp) is clobbered!
+    tramp[copied + 0] = 0xFF;
+    tramp[copied + 1] = 0x25;
+    memset(tramp + copied + 2, 0, 4);
+    *(void **)(tramp + copied + 6) = (void *)(p + copied);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+
+    *orig_out = (void *)tramp;
+
+    DWORD old = 0;
+    if (!VirtualProtect(p, (SIZE_T)copied, PAGE_EXECUTE_READWRITE, &old)) {
+        *orig_out = NULL;
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        return 0;
+    }
+    p[0] = 0x48;
+    p[1] = 0xB8;
+    *(void **)(p + 2) = hookfn;
+    p[10] = 0xFF;
+    p[11] = 0xE0;
+    for (int k = 12; k < copied; k++) {
+        p[k] = 0x90;
+    }
+    VirtualProtect(p, (SIZE_T)copied, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, (SIZE_T)copied);
+    return 1;
+}
+
+static int install_ff25_slot_hook(const char *dll, const char *name, void *hookfn, void **orig_out, void ***slot_out, int load_if_missing)
+{
+    if (orig_out == NULL || *orig_out != NULL) {
+        return 0;
+    }
+    HMODULE m = GetModuleHandleA(dll);
+    if (m == NULL && load_if_missing) {
+        m = LoadLibraryA(dll);
+    }
+    if (m == NULL) {
+        return 0;
+    }
+    BYTE *p = (BYTE *)GetProcAddress(m, name);
+    if (p == NULL || p[0] != 0xFF || p[1] != 0x25) {
+        return 0;
+    }
+    INT32 disp = *(const INT32 *)(p + 2);
+    void **slot = (void **)(p + 6 + disp);
+    void *cur = *slot;
+    if (cur == NULL || cur == hookfn) {
+        return 0;
+    }
+    *orig_out = cur;
+    if (slot_out != NULL) {
+        *slot_out = slot;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old)) {
+        *orig_out = NULL;
+        if (slot_out != NULL) {
+            *slot_out = NULL;
+        }
+        return 0;
+    }
+    *slot = hookfn;
+    VirtualProtect(slot, sizeof(void *), old, &old);
+    return 1;
+}
+
+static void rearm_ff25_slot(void **slot, void *hookfn, void **orig_out)
+{
+    if (slot == NULL || orig_out == NULL) {
+        return;
+    }
+    void *cur = *slot;
+    if (cur == hookfn || cur == NULL) {
+        return;
+    }
+    EnterCriticalSection(&g_cs);
+    cur = *slot;
+    if (cur != hookfn && cur != NULL) {
+        *orig_out = cur;
+        DWORD old = 0;
+        if (VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old)) {
+            *slot = hookfn;
+            VirtualProtect(slot, sizeof(void *), old, &old);
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+}
+
+// ---- 客户端进程级网络隔离（net_isolate=1）----
+// 仅切断游戏客户端自身对公网 IP / 域名、DNS(53) 及本机代理端口的出站联网，
+// 保留 127.0.0.0/8、::1 及私有局域网与本地游戏服务端通信；不修改系统 hosts，不影响浏览器。
+typedef UINT_PTR ngs_socket_t;
+typedef void (WINAPI *fn_WSASetLastError)(int);
+typedef int (WINAPI *fn_inet_pton)(int, const char *, void *);
+typedef int (WINAPI *fn_connect)(ngs_socket_t, const void *, int);
+typedef int (WINAPI *fn_WSAConnect)(ngs_socket_t, const void *, int, void *, void *, void *, void *);
+typedef int (WINAPI *fn_sendto)(ngs_socket_t, const char *, int, int, const void *, int);
+typedef int (WINAPI *fn_WSASendTo)(ngs_socket_t, void *, DWORD, DWORD *, DWORD, const void *, int, void *, void *);
+typedef int (WINAPI *fn_getaddrinfo)(const char *, const char *, const void *, void **);
+typedef int (WINAPI *fn_GetAddrInfoW)(const wchar_t *, const wchar_t *, const void *, void **);
+typedef void *(WINAPI *fn_gethostbyname)(const char *);
+typedef int (WINAPI *fn_GetAddrInfoExW)(PCWSTR, PCWSTR, DWORD, void *, const void *, void **, void *, void *, void *, void *);
+typedef int (WINAPI *fn_GetAddrInfoExA)(PCSTR, PCSTR, DWORD, void *, const void *, void **, void *, void *, void *, void *);
+typedef BOOL (WINAPI *fn_WSAConnectByNameW)(ngs_socket_t, LPWSTR, LPWSTR, DWORD *, void *, DWORD *, void *, const void *, void *);
+typedef BOOL (WINAPI *fn_WSAConnectByNameA)(ngs_socket_t, LPCSTR, LPCSTR, DWORD *, void *, DWORD *, void *, const void *, void *);
+typedef int (WINAPI *fn_WSAIoctl)(ngs_socket_t, DWORD, LPVOID, DWORD, LPVOID, DWORD, LPDWORD, LPVOID, LPVOID);
+typedef BOOL (WINAPI *fn_ConnectEx)(ngs_socket_t, const void *, int, PVOID, DWORD, LPDWORD, LPVOID);
+typedef LONG (WINAPI *fn_DnsQuery_W)(PCWSTR, WORD, DWORD, PVOID, PVOID *, PVOID *);
+typedef LONG (WINAPI *fn_DnsQuery_A)(PCSTR, WORD, DWORD, PVOID, PVOID *, PVOID *);
+typedef LONG (WINAPI *fn_DnsQuery_UTF8)(PCSTR, WORD, DWORD, PVOID, PVOID *, PVOID *);
+typedef HRESULT (WINAPI *fn_URLDownloadToFileW)(void *, LPCWSTR, LPCWSTR, DWORD, void *);
+typedef void *(WINAPI *fn_InternetConnectA)(void *, LPCSTR, WORD, LPCSTR, LPCSTR, DWORD, DWORD, ULONG_PTR);
+typedef void *(WINAPI *fn_InternetConnectW)(void *, LPCWSTR, WORD, LPCWSTR, LPCWSTR, DWORD, DWORD, ULONG_PTR);
+typedef void *(WINAPI *fn_InternetOpenUrlA)(void *, LPCSTR, LPCSTR, DWORD, DWORD, ULONG_PTR);
+typedef void *(WINAPI *fn_InternetOpenUrlW)(void *, LPCWSTR, LPCWSTR, DWORD, DWORD, ULONG_PTR);
+typedef void *(WINAPI *fn_WinHttpConnect)(void *, LPCWSTR, WORD, DWORD);
+typedef HINSTANCE (WINAPI *fn_ShellExecuteA)(HWND, LPCSTR, LPCSTR, LPCSTR, LPCSTR, INT);
+typedef HINSTANCE (WINAPI *fn_ShellExecuteW)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+typedef BOOL (WINAPI *fn_ShellExecuteExA)(SHELLEXECUTEINFOA *);
+typedef BOOL (WINAPI *fn_ShellExecuteExW)(SHELLEXECUTEINFOW *);
+
+typedef struct _NGS_UNICODE_STRING {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+} NGS_UNICODE_STRING;
+
+typedef struct _NGS_LDR_DLL_LOADED_NOTIFICATION_DATA {
+    ULONG Flags;
+    const NGS_UNICODE_STRING *FullDllName;
+    const NGS_UNICODE_STRING *BaseDllName;
+    PVOID DllBase;
+    ULONG SizeOfImage;
+} NGS_LDR_DLL_LOADED_NOTIFICATION_DATA;
+
+typedef VOID (CALLBACK *fn_LdrDllNotification)(ULONG, const void *, PVOID);
+typedef LONG (NTAPI *fn_LdrRegisterDllNotification)(ULONG, fn_LdrDllNotification, PVOID, PVOID *);
+typedef LONG (NTAPI *fn_LdrUnregisterDllNotification)(PVOID);
+
+typedef LONG (WINAPI *fn_RegOpenKeyExA)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
+typedef LONG (WINAPI *fn_RegQueryValueExA)(HKEY, LPCSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+typedef LONG (WINAPI *fn_RegCloseKey)(HKEY);
+
+static fn_WSASetLastError g_pfn_WSASetLastError = NULL;
+static fn_inet_pton g_pfn_inet_pton = NULL;
+static fn_connect g_orig_connect = NULL;
+static fn_WSAConnect g_orig_WSAConnect = NULL;
+static fn_sendto g_orig_sendto = NULL;
+static fn_WSASendTo g_orig_WSASendTo = NULL;
+static fn_getaddrinfo g_orig_getaddrinfo = NULL;
+static fn_GetAddrInfoW g_orig_GetAddrInfoW = NULL;
+static fn_gethostbyname g_orig_gethostbyname = NULL;
+static fn_GetAddrInfoExW g_orig_GetAddrInfoExW = NULL;
+static fn_GetAddrInfoExA g_orig_GetAddrInfoExA = NULL;
+static fn_WSAConnectByNameW g_orig_WSAConnectByNameW = NULL;
+static fn_WSAConnectByNameA g_orig_WSAConnectByNameA = NULL;
+static fn_WSAIoctl g_orig_WSAIoctl = NULL;
+static fn_ConnectEx g_orig_ConnectEx = NULL;
+static fn_DnsQuery_W g_orig_DnsQuery_W = NULL;
+static fn_DnsQuery_A g_orig_DnsQuery_A = NULL;
+static fn_DnsQuery_UTF8 g_orig_DnsQuery_UTF8 = NULL;
+static fn_URLDownloadToFileW g_orig_URLDownloadToFileW = NULL;
+static fn_InternetConnectA g_orig_InternetConnectA = NULL;
+static fn_InternetConnectW g_orig_InternetConnectW = NULL;
+static fn_InternetOpenUrlA g_orig_InternetOpenUrlA = NULL;
+static fn_InternetOpenUrlW g_orig_InternetOpenUrlW = NULL;
+static fn_WinHttpConnect g_orig_WinHttpConnect = NULL;
+static fn_ShellExecuteA g_orig_ShellExecuteA = NULL;
+static fn_ShellExecuteW g_orig_ShellExecuteW = NULL;
+static fn_ShellExecuteExA g_orig_ShellExecuteExA = NULL;
+static fn_ShellExecuteExW g_orig_ShellExecuteExW = NULL;
+static void **g_slot_ShellExecuteA = NULL;
+static void **g_slot_ShellExecuteW = NULL;
+static void **g_slot_ShellExecuteExA = NULL;
+static void **g_slot_ShellExecuteExW = NULL;
+static fn_LdrUnregisterDllNotification g_pfn_LdrUnregisterDllNotification = NULL;
+static PVOID g_ldr_cookie = NULL;
+static USHORT g_blocked_local_ports[16];
+static int g_blocked_local_port_count = 0;
+static LONG g_net_block_logs = 0;
+
+static void net_log_blocked(const char *api, const char *target)
+{
+    LONG n = InterlockedIncrement(&g_net_block_logs);
+    if (n <= 64 && g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "net-isolate: blocked %s -> %s\n", api, target != NULL ? target : "");
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
+static void net_set_wsa_error(int err)
+{
+    if (g_pfn_WSASetLastError != NULL) {
+        g_pfn_WSASetLastError(err);
+    }
+    SetLastError((DWORD)err);
+}
+
+static void net_add_blocked_port(USHORT port)
+{
+    if (port == 0 || g_blocked_local_port_count >= 16) {
+        return;
+    }
+    for (int i = 0; i < g_blocked_local_port_count; i++) {
+        if (g_blocked_local_ports[i] == port) {
+            return;
+        }
+    }
+    g_blocked_local_ports[g_blocked_local_port_count++] = port;
+}
+
+static void net_parse_ports_from_str(const char *s)
+{
+    if (s == NULL) {
+        return;
+    }
+    int in_bracket = 0;
+    for (const char *p = s; *p != 0; p++) {
+        if (*p == '[') {
+            in_bracket = 1;
+            continue;
+        }
+        if (*p == ']') {
+            in_bracket = 0;
+            continue;
+        }
+        if (!in_bracket && *p == ':' && p[1] >= '0' && p[1] <= '9') {
+            unsigned long val = strtoul(p + 1, NULL, 10);
+            if (val >= 1 && val <= 65535) {
+                net_add_blocked_port((USHORT)val);
+            }
+        }
+    }
+}
+
+static void net_load_local_proxy_ports(void)
+{
+    static const char *k_env_names[] = {
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "all_proxy"
+    };
+    char buf[512];
+    for (size_t i = 0; i < sizeof(k_env_names) / sizeof(k_env_names[0]); i++) {
+        DWORD n = GetEnvironmentVariableA(k_env_names[i], buf, sizeof(buf));
+        if (n > 0 && n < sizeof(buf)) {
+            net_parse_ports_from_str(buf);
+        }
+    }
+    HMODULE adv = GetModuleHandleA("advapi32.dll");
+    if (adv == NULL) {
+        adv = LoadLibraryA("advapi32.dll");
+    }
+    if (adv != NULL) {
+        fn_RegOpenKeyExA pOpen = (fn_RegOpenKeyExA)GetProcAddress(adv, "RegOpenKeyExA");
+        fn_RegQueryValueExA pQuery = (fn_RegQueryValueExA)GetProcAddress(adv, "RegQueryValueExA");
+        fn_RegCloseKey pClose = (fn_RegCloseKey)GetProcAddress(adv, "RegCloseKey");
+        if (pOpen != NULL && pQuery != NULL && pClose != NULL) {
+            HKEY hk = NULL;
+            if (pOpen(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, KEY_READ, &hk) == 0 && hk != NULL) {
+                static const char *k_reg_vals[] = { "ProxyServer", "AutoConfigURL" };
+                for (size_t i = 0; i < sizeof(k_reg_vals) / sizeof(k_reg_vals[0]); i++) {
+                    DWORD type = 0;
+                    DWORD cb = (DWORD)(sizeof(buf) - 1);
+                    if (pQuery(hk, k_reg_vals[i], NULL, &type, (LPBYTE)buf, &cb) == 0 &&
+                        (type == REG_SZ || type == REG_EXPAND_SZ) && cb > 0) {
+                        buf[cb] = 0;
+                        net_parse_ports_from_str(buf);
+                    }
+                }
+                pClose(hk);
+            }
+        }
+    }
+    if (g_blocked_local_port_count > 0 && g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "net-isolate: blocking local DNS(53) and proxy port(s):");
+        for (int i = 0; i < g_blocked_local_port_count; i++) {
+            fprintf(g_log, " %u", (unsigned)g_blocked_local_ports[i]);
+        }
+        fprintf(g_log, "\n");
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
+static int net_is_blocked_local_port(USHORT port)
+{
+    if (port == 53) {
+        return 1;
+    }
+    for (int i = 0; i < g_blocked_local_port_count; i++) {
+        if (g_blocked_local_ports[i] == port) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int net_is_allowed_v4(const BYTE ip[4])
+{
+    if (ip[0] == 0 || ip[0] == 10 || ip[0] == 127) {
+        return 1;
+    }
+    if (ip[0] == 169 && ip[1] == 254) {
+        return 1;
+    }
+    if (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) {
+        return 1;
+    }
+    if (ip[0] == 192 && ip[1] == 168) {
+        return 1;
+    }
+    return 0;
+}
+
+static int net_is_allowed_v6(const BYTE ip[16])
+{
+    int all_zero = 1;
+    int loop_tail = 1;
+    for (int i = 0; i < 15; i++) {
+        if (ip[i] != 0) {
+            all_zero = 0;
+            loop_tail = 0;
+            break;
+        }
+    }
+    if (all_zero && ip[15] == 0) {
+        return 1; // ::
+    }
+    if (loop_tail && ip[15] == 1) {
+        return 1; // ::1
+    }
+    if ((ip[0] & 0xFE) == 0xFC) {
+        return 1; // fc00::/7
+    }
+    if (ip[0] == 0xFE && (ip[1] & 0xC0) == 0x80) {
+        return 1; // fe80::/10
+    }
+    int v4mapped = 1;
+    for (int i = 0; i < 10; i++) {
+        if (ip[i] != 0) {
+            v4mapped = 0;
+            break;
+        }
+    }
+    if (v4mapped && ip[10] == 0xFF && ip[11] == 0xFF) {
+        return net_is_allowed_v4(ip + 12);
+    }
+    return 0;
+}
+
+static int net_is_allowed_sockaddr(const void *sa, int len, char *desc, size_t desc_cap)
+{
+    if (desc != NULL && desc_cap > 0) {
+        desc[0] = 0;
+    }
+    if (sa == NULL || len < 2) {
+        return 1;
+    }
+    const BYTE *b = (const BYTE *)sa;
+    USHORT fam = *(const USHORT *)b;
+    if (fam == 2) { // AF_INET
+        if (len < 8) {
+            return 1;
+        }
+        USHORT port = (USHORT)((b[2] << 8) | b[3]);
+        if (desc != NULL && desc_cap > 0) {
+            _snprintf(desc, desc_cap, "%u.%u.%u.%u:%u", b[4], b[5], b[6], b[7], (unsigned)port);
+            desc[desc_cap - 1] = 0;
+        }
+        if (net_is_blocked_local_port(port)) {
+            return 0;
+        }
+        return net_is_allowed_v4(b + 4);
+    }
+    if (fam == 23) { // AF_INET6
+        if (len < 24) {
+            return 1;
+        }
+        USHORT port = (USHORT)((b[2] << 8) | b[3]);
+        const BYTE *ip6 = b + 8;
+        if (desc != NULL && desc_cap > 0) {
+            _snprintf(desc, desc_cap, "[%02x%02x:%02x%02x:...:%02x%02x]:%u",
+                      ip6[0], ip6[1], ip6[2], ip6[3], ip6[14], ip6[15], (unsigned)port);
+            desc[desc_cap - 1] = 0;
+        }
+        if (net_is_blocked_local_port(port)) {
+            return 0;
+        }
+        return net_is_allowed_v6(ip6);
+    }
+    return 1;
+}
+
+static int net_is_allowed_host_a(const char *host)
+{
+    if (host == NULL || host[0] == 0) {
+        return 1;
+    }
+    char clean[256];
+    size_t n = strlen(host);
+    if (n >= sizeof(clean)) {
+        return 0;
+    }
+    memcpy(clean, host, n + 1);
+    if (clean[0] == '[' && n >= 2 && clean[n - 1] == ']') {
+        memmove(clean, clean + 1, n - 2);
+        clean[n - 2] = 0;
+    }
+    if (_stricmp(clean, "localhost") == 0) {
+        return 1;
+    }
+    if (g_pfn_inet_pton != NULL) {
+        BYTE addr4[4];
+        if (g_pfn_inet_pton(2, clean, addr4) == 1) {
+            return net_is_allowed_v4(addr4);
+        }
+        BYTE addr6[16];
+        if (g_pfn_inet_pton(23, clean, addr6) == 1) {
+            return net_is_allowed_v6(addr6);
+        }
+    }
+    if (strchr(clean, '.') == NULL && strchr(clean, ':') == NULL) {
+        return 1; // single-label LAN hostname
+    }
+    size_t clen = strlen(clean);
+    if (clen >= 6 && _stricmp(clean + clen - 6, ".local") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static int net_is_allowed_host_w(const wchar_t *whost)
+{
+    if (whost == NULL || whost[0] == 0) {
+        return 1;
+    }
+    char buf[256];
+    int n = WideCharToMultiByte(CP_UTF8, 0, whost, -1, buf, sizeof(buf), NULL, NULL);
+    if (n <= 0) {
+        return 0;
+    }
+    return net_is_allowed_host_a(buf);
+}
+
+static int net_is_allowed_url_a(const char *url)
+{
+    if (url == NULL || url[0] == 0) {
+        return 1;
+    }
+    const char *sep = strstr(url, "://");
+    if (sep == NULL) {
+        return 1;
+    }
+    size_t slen = (size_t)(sep - url);
+    if (!((slen == 4 && _strnicmp(url, "http", 4) == 0) ||
+          (slen == 5 && _strnicmp(url, "https", 5) == 0) ||
+          (slen == 3 && _strnicmp(url, "ftp", 3) == 0) ||
+          (slen == 2 && _strnicmp(url, "ws", 2) == 0) ||
+          (slen == 3 && _strnicmp(url, "wss", 3) == 0))) {
+        return 1;
+    }
+    const char *p = sep + 3;
+    const char *end = p;
+    while (*end != 0 && *end != '/' && *end != '?' && *end != '#') {
+        end++;
+    }
+    const char *at = memchr(p, '@', (size_t)(end - p));
+    if (at != NULL) {
+        p = at + 1;
+    }
+    char host[256];
+    size_t hlen = (size_t)(end - p);
+    if (hlen == 0 || hlen >= sizeof(host)) {
+        return 0;
+    }
+    memcpy(host, p, hlen);
+    host[hlen] = 0;
+    if (host[0] == '[') {
+        char *rb = strchr(host, ']');
+        if (rb != NULL) {
+            if (rb[1] == ':') {
+                unsigned long port = strtoul(rb + 2, NULL, 10);
+                if (port >= 1 && port <= 65535 && net_is_blocked_local_port((USHORT)port)) {
+                    return 0;
+                }
+            }
+            rb[1] = 0;
+        }
+    } else {
+        char *colon = strchr(host, ':');
+        if (colon != NULL) {
+            unsigned long port = strtoul(colon + 1, NULL, 10);
+            if (port >= 1 && port <= 65535 && net_is_blocked_local_port((USHORT)port)) {
+                return 0;
+            }
+            *colon = 0;
+        }
+    }
+    return net_is_allowed_host_a(host);
+}
+
+static int net_is_allowed_url_w(const wchar_t *wurl)
+{
+    if (wurl == NULL || wurl[0] == 0) {
+        return 1;
+    }
+    char buf[512];
+    int n = WideCharToMultiByte(CP_UTF8, 0, wurl, -1, buf, sizeof(buf), NULL, NULL);
+    if (n <= 0) {
+        return 0;
+    }
+    return net_is_allowed_url_a(buf);
+}
+
+static int net_str_icontains(const char *hay, const char *needle)
+{
+    if (hay == NULL || needle == NULL || needle[0] == 0) {
+        return 0;
+    }
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p != 0; p++) {
+        if (_strnicmp(p, needle, nlen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int net_is_blocked_shell_str_a(const char *s)
+{
+    if (s == NULL || s[0] == 0) {
+        return 0;
+    }
+    if (net_str_icontains(s, "neoplelauncher") ||
+        net_str_icontains(s, "launcherupdator") ||
+        net_str_icontains(s, "awesomium_process") ||
+        net_str_icontains(s, "cef.exe")) {
+        return 1;
+    }
+    for (const char *p = s; *p != 0; p++) {
+        const char *sep = strstr(p, "://");
+        if (sep == NULL) {
+            break;
+        }
+        const char *scheme = sep;
+        while (scheme > p && ((scheme[-1] >= 'a' && scheme[-1] <= 'z') || (scheme[-1] >= 'A' && scheme[-1] <= 'Z'))) {
+            scheme--;
+        }
+        char urlbuf[512];
+        const char *end = sep + 3;
+        while (*end != 0 && *end != ' ' && *end != '\t' && *end != '"' && *end != '\'') {
+            end++;
+        }
+        size_t ulen = (size_t)(end - scheme);
+        if (ulen >= sizeof(urlbuf)) {
+            ulen = sizeof(urlbuf) - 1;
+        }
+        memcpy(urlbuf, scheme, ulen);
+        urlbuf[ulen] = 0;
+        if (!net_is_allowed_url_a(urlbuf)) {
+            return 1;
+        }
+        p = sep + 2;
+    }
+    return 0;
+}
+
+static int net_is_blocked_shell_str_w(const wchar_t *ws)
+{
+    if (ws == NULL || ws[0] == 0) {
+        return 0;
+    }
+    char buf[512];
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, buf, sizeof(buf), NULL, NULL);
+    if (n <= 0) {
+        return 0;
+    }
+    return net_is_blocked_shell_str_a(buf);
+}
+
+static int WINAPI hook_connect(ngs_socket_t s, const void *name, int namelen)
+{
+    char desc[96];
+    if (!net_is_allowed_sockaddr(name, namelen, desc, sizeof(desc))) {
+        net_log_blocked("connect", desc);
+        net_set_wsa_error(10013); // WSAEACCES
+        return -1;
+    }
+    return g_orig_connect(s, name, namelen);
+}
+
+static int WINAPI hook_WSAConnect(ngs_socket_t s, const void *name, int namelen, void *c, void *d, void *e, void *f)
+{
+    char desc[96];
+    if (!net_is_allowed_sockaddr(name, namelen, desc, sizeof(desc))) {
+        net_log_blocked("WSAConnect", desc);
+        net_set_wsa_error(10013);
+        return -1;
+    }
+    return g_orig_WSAConnect(s, name, namelen, c, d, e, f);
+}
+
+static int WINAPI hook_sendto(ngs_socket_t s, const char *buf, int len, int flags, const void *to, int tolen)
+{
+    char desc[96];
+    if (to != NULL && !net_is_allowed_sockaddr(to, tolen, desc, sizeof(desc))) {
+        net_log_blocked("sendto", desc);
+        net_set_wsa_error(10013);
+        return -1;
+    }
+    return g_orig_sendto(s, buf, len, flags, to, tolen);
+}
+
+static int WINAPI hook_WSASendTo(ngs_socket_t s, void *b, DWORD c, DWORD *d, DWORD fl, const void *to, int tolen, void *ov, void *cr)
+{
+    char desc[96];
+    if (to != NULL && !net_is_allowed_sockaddr(to, tolen, desc, sizeof(desc))) {
+        net_log_blocked("WSASendTo", desc);
+        net_set_wsa_error(10013);
+        return -1;
+    }
+    return g_orig_WSASendTo(s, b, c, d, fl, to, tolen, ov, cr);
+}
+
+static BOOL WINAPI hook_ConnectEx(ngs_socket_t s, const void *name, int namelen, PVOID lpSendBuffer, DWORD dwSendDataLength, LPDWORD lpdwBytesSent, LPVOID lpOverlapped)
+{
+    char desc[96];
+    if (!net_is_allowed_sockaddr(name, namelen, desc, sizeof(desc))) {
+        net_log_blocked("ConnectEx", desc);
+        net_set_wsa_error(10013);
+        return FALSE;
+    }
+    return g_orig_ConnectEx(s, name, namelen, lpSendBuffer, dwSendDataLength, lpdwBytesSent, lpOverlapped);
+}
+
+static int WINAPI hook_WSAIoctl(ngs_socket_t s, DWORD code, LPVOID inbuf, DWORD inlen, LPVOID outbuf, DWORD outlen, LPDWORD retbytes, LPVOID ov, LPVOID cr)
+{
+    static const BYTE k_wsaid_connectex[16] = {
+        0xB9, 0x07, 0xA2, 0x25, 0xF3, 0xDD, 0x60, 0x46,
+        0x8E, 0xE9, 0x76, 0xE5, 0x8C, 0x74, 0x06, 0x3E
+    };
+    int ret = g_orig_WSAIoctl(s, code, inbuf, inlen, outbuf, outlen, retbytes, ov, cr);
+    if (ret == 0 && code == 0xC8000006u && inbuf != NULL && inlen >= 16 &&
+        memcmp(inbuf, k_wsaid_connectex, 16) == 0 &&
+        outbuf != NULL && outlen >= (DWORD)sizeof(void *)) {
+        void *orig = *(void **)outbuf;
+        if (orig != NULL && orig != (void *)hook_ConnectEx) {
+            InterlockedCompareExchangePointer((volatile PVOID *)&g_orig_ConnectEx, orig, NULL);
+            *(void **)outbuf = (void *)hook_ConnectEx;
+        }
+    }
+    return ret;
+}
+
+static int WINAPI hook_getaddrinfo(const char *node, const char *service, const void *hints, void **res)
+{
+    if (!net_is_allowed_host_a(node)) {
+        net_log_blocked("getaddrinfo", node);
+        if (res != NULL) {
+            *res = NULL;
+        }
+        net_set_wsa_error(11001); // WSAHOST_NOT_FOUND
+        return 11001;
+    }
+    return g_orig_getaddrinfo(node, service, hints, res);
+}
+
+static int WINAPI hook_GetAddrInfoW(const wchar_t *node, const wchar_t *service, const void *hints, void **res)
+{
+    if (!net_is_allowed_host_w(node)) {
+        char buf[256];
+        buf[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, node, -1, buf, sizeof(buf), NULL, NULL);
+        net_log_blocked("GetAddrInfoW", buf);
+        if (res != NULL) {
+            *res = NULL;
+        }
+        net_set_wsa_error(11001);
+        return 11001;
+    }
+    return g_orig_GetAddrInfoW(node, service, hints, res);
+}
+
+static int WINAPI hook_GetAddrInfoExW(PCWSTR name, PCWSTR svc, DWORD ns, void *nsp, const void *hints, void **res, void *to, void *ov, void *comp, void *handle)
+{
+    if (!net_is_allowed_host_w(name)) {
+        char buf[256];
+        buf[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, name, -1, buf, sizeof(buf), NULL, NULL);
+        net_log_blocked("GetAddrInfoExW", buf);
+        if (res != NULL) {
+            *res = NULL;
+        }
+        net_set_wsa_error(11001);
+        return 11001;
+    }
+    return g_orig_GetAddrInfoExW(name, svc, ns, nsp, hints, res, to, ov, comp, handle);
+}
+
+static int WINAPI hook_GetAddrInfoExA(PCSTR name, PCSTR svc, DWORD ns, void *nsp, const void *hints, void **res, void *to, void *ov, void *comp, void *handle)
+{
+    if (!net_is_allowed_host_a(name)) {
+        net_log_blocked("GetAddrInfoExA", name);
+        if (res != NULL) {
+            *res = NULL;
+        }
+        net_set_wsa_error(11001);
+        return 11001;
+    }
+    return g_orig_GetAddrInfoExA(name, svc, ns, nsp, hints, res, to, ov, comp, handle);
+}
+
+static void *WINAPI hook_gethostbyname(const char *name)
+{
+    if (!net_is_allowed_host_a(name)) {
+        net_log_blocked("gethostbyname", name);
+        net_set_wsa_error(11001);
+        return NULL;
+    }
+    return g_orig_gethostbyname(name);
+}
+
+static BOOL WINAPI hook_WSAConnectByNameW(ngs_socket_t s, LPWSTR node, LPWSTR svc, DWORD *ll, void *la, DWORD *rl, void *ra, const void *to, void *res)
+{
+    if (!net_is_allowed_host_w(node)) {
+        char buf[256];
+        buf[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, node, -1, buf, sizeof(buf), NULL, NULL);
+        net_log_blocked("WSAConnectByNameW", buf);
+        net_set_wsa_error(10013);
+        return FALSE;
+    }
+    return g_orig_WSAConnectByNameW(s, node, svc, ll, la, rl, ra, to, res);
+}
+
+static BOOL WINAPI hook_WSAConnectByNameA(ngs_socket_t s, LPCSTR node, LPCSTR svc, DWORD *ll, void *la, DWORD *rl, void *ra, const void *to, void *res)
+{
+    if (!net_is_allowed_host_a(node)) {
+        net_log_blocked("WSAConnectByNameA", node);
+        net_set_wsa_error(10013);
+        return FALSE;
+    }
+    return g_orig_WSAConnectByNameA(s, node, svc, ll, la, rl, ra, to, res);
+}
+
+static LONG WINAPI hook_DnsQuery_W(PCWSTR name, WORD type, DWORD opts, PVOID extra, PVOID *res, PVOID *rsv)
+{
+    if (!net_is_allowed_host_w(name)) {
+        char buf[256];
+        buf[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, name, -1, buf, sizeof(buf), NULL, NULL);
+        net_log_blocked("DnsQuery_W", buf);
+        if (res != NULL) {
+            *res = NULL;
+        }
+        return 9003; // DNS_ERROR_RCODE_NAME_ERROR
+    }
+    return g_orig_DnsQuery_W(name, type, opts, extra, res, rsv);
+}
+
+static LONG WINAPI hook_DnsQuery_A(PCSTR name, WORD type, DWORD opts, PVOID extra, PVOID *res, PVOID *rsv)
+{
+    if (!net_is_allowed_host_a(name)) {
+        net_log_blocked("DnsQuery_A", name);
+        if (res != NULL) {
+            *res = NULL;
+        }
+        return 9003;
+    }
+    return g_orig_DnsQuery_A(name, type, opts, extra, res, rsv);
+}
+
+static LONG WINAPI hook_DnsQuery_UTF8(PCSTR name, WORD type, DWORD opts, PVOID extra, PVOID *res, PVOID *rsv)
+{
+    if (!net_is_allowed_host_a(name)) {
+        net_log_blocked("DnsQuery_UTF8", name);
+        if (res != NULL) {
+            *res = NULL;
+        }
+        return 9003;
+    }
+    return g_orig_DnsQuery_UTF8(name, type, opts, extra, res, rsv);
+}
+
+static HRESULT WINAPI hook_URLDownloadToFileW(void *c, LPCWSTR url, LPCWSTR file, DWORD r, void *cb)
+{
+    if (!net_is_allowed_url_w(url)) {
+        char buf[512];
+        buf[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, url, -1, buf, sizeof(buf), NULL, NULL);
+        net_log_blocked("URLDownloadToFileW", buf);
+        return E_ACCESSDENIED;
+    }
+    return g_orig_URLDownloadToFileW(c, url, file, r, cb);
+}
+
+static void *WINAPI hook_InternetConnectA(void *h, LPCSTR srv, WORD p, LPCSTR u, LPCSTR pw, DWORD s, DWORD fl, ULONG_PTR ctx)
+{
+    if (net_is_blocked_local_port(p) || !net_is_allowed_host_a(srv)) {
+        net_log_blocked("InternetConnectA", srv);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    return g_orig_InternetConnectA(h, srv, p, u, pw, s, fl, ctx);
+}
+
+static void *WINAPI hook_InternetConnectW(void *h, LPCWSTR srv, WORD p, LPCWSTR u, LPCWSTR pw, DWORD s, DWORD fl, ULONG_PTR ctx)
+{
+    if (net_is_blocked_local_port(p) || !net_is_allowed_host_w(srv)) {
+        char buf[256];
+        buf[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, srv, -1, buf, sizeof(buf), NULL, NULL);
+        net_log_blocked("InternetConnectW", buf);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    return g_orig_InternetConnectW(h, srv, p, u, pw, s, fl, ctx);
+}
+
+static void *WINAPI hook_InternetOpenUrlA(void *h, LPCSTR url, LPCSTR hdr, DWORD hlen, DWORD fl, ULONG_PTR ctx)
+{
+    if (!net_is_allowed_url_a(url)) {
+        net_log_blocked("InternetOpenUrlA", url);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    return g_orig_InternetOpenUrlA(h, url, hdr, hlen, fl, ctx);
+}
+
+static void *WINAPI hook_InternetOpenUrlW(void *h, LPCWSTR url, LPCWSTR hdr, DWORD hlen, DWORD fl, ULONG_PTR ctx)
+{
+    if (!net_is_allowed_url_w(url)) {
+        char buf[512];
+        buf[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, url, -1, buf, sizeof(buf), NULL, NULL);
+        net_log_blocked("InternetOpenUrlW", buf);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    return g_orig_InternetOpenUrlW(h, url, hdr, hlen, fl, ctx);
+}
+
+static void *WINAPI hook_WinHttpConnect(void *h, LPCWSTR srv, WORD p, DWORD r)
+{
+    if (net_is_blocked_local_port(p) || !net_is_allowed_host_w(srv)) {
+        char buf[256];
+        buf[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, srv, -1, buf, sizeof(buf), NULL, NULL);
+        net_log_blocked("WinHttpConnect", buf);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    return g_orig_WinHttpConnect(h, srv, p, r);
+}
+
+static HINSTANCE WINAPI hook_ShellExecuteA(HWND hwnd, LPCSTR op, LPCSTR file, LPCSTR params, LPCSTR dir, INT show)
+{
+    if (net_is_blocked_shell_str_a(file) || net_is_blocked_shell_str_a(params)) {
+        net_log_blocked("ShellExecuteA", file != NULL ? file : params);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return (HINSTANCE)5;
+    }
+    fn_ShellExecuteA fn = g_orig_ShellExecuteA;
+    HINSTANCE res = fn(hwnd, op, file, params, dir, show);
+    rearm_ff25_slot(g_slot_ShellExecuteA, (void *)hook_ShellExecuteA, (void **)&g_orig_ShellExecuteA);
+    return res;
+}
+
+static HINSTANCE WINAPI hook_ShellExecuteW(HWND hwnd, LPCWSTR op, LPCWSTR file, LPCWSTR params, LPCWSTR dir, INT show)
+{
+    if (net_is_blocked_shell_str_w(file) || net_is_blocked_shell_str_w(params)) {
+        char buf[512];
+        buf[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, file != NULL ? file : params, -1, buf, sizeof(buf), NULL, NULL);
+        net_log_blocked("ShellExecuteW", buf);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return (HINSTANCE)5;
+    }
+    fn_ShellExecuteW fn = g_orig_ShellExecuteW;
+    HINSTANCE res = fn(hwnd, op, file, params, dir, show);
+    rearm_ff25_slot(g_slot_ShellExecuteW, (void *)hook_ShellExecuteW, (void **)&g_orig_ShellExecuteW);
+    return res;
+}
+
+static BOOL WINAPI hook_ShellExecuteExA(SHELLEXECUTEINFOA *info)
+{
+    if (info != NULL && (net_is_blocked_shell_str_a(info->lpFile) || net_is_blocked_shell_str_a(info->lpParameters))) {
+        net_log_blocked("ShellExecuteExA", info->lpFile != NULL ? info->lpFile : info->lpParameters);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    fn_ShellExecuteExA fn = g_orig_ShellExecuteExA;
+    BOOL res = fn(info);
+    rearm_ff25_slot(g_slot_ShellExecuteExA, (void *)hook_ShellExecuteExA, (void **)&g_orig_ShellExecuteExA);
+    return res;
+}
+
+static BOOL WINAPI hook_ShellExecuteExW(SHELLEXECUTEINFOW *info)
+{
+    if (info != NULL && (net_is_blocked_shell_str_w(info->lpFile) || net_is_blocked_shell_str_w(info->lpParameters))) {
+        char buf[512];
+        buf[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, info->lpFile != NULL ? info->lpFile : info->lpParameters, -1, buf, sizeof(buf), NULL, NULL);
+        net_log_blocked("ShellExecuteExW", buf);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    fn_ShellExecuteExW fn = g_orig_ShellExecuteExW;
+    BOOL res = fn(info);
+    rearm_ff25_slot(g_slot_ShellExecuteExW, (void *)hook_ShellExecuteExW, (void **)&g_orig_ShellExecuteExW);
+    return res;
+}
+
+static int hook_net_ws2(int load_if_missing)
+{
+    HMODULE ws2 = GetModuleHandleA("ws2_32.dll");
+    if (ws2 == NULL && load_if_missing) {
+        ws2 = LoadLibraryA("ws2_32.dll");
+    }
+    if (ws2 != NULL) {
+        if (g_pfn_WSASetLastError == NULL) {
+            g_pfn_WSASetLastError = (fn_WSASetLastError)GetProcAddress(ws2, "WSASetLastError");
+        }
+        if (g_pfn_inet_pton == NULL) {
+            g_pfn_inet_pton = (fn_inet_pton)GetProcAddress(ws2, "inet_pton");
+        }
+    }
+    int n = 0;
+    n += install_x64_trampoline("ws2_32.dll", "connect", (void *)hook_connect, (void **)&g_orig_connect, load_if_missing);
+    n += install_x64_trampoline("ws2_32.dll", "WSAConnect", (void *)hook_WSAConnect, (void **)&g_orig_WSAConnect, load_if_missing);
+    n += install_x64_trampoline("ws2_32.dll", "sendto", (void *)hook_sendto, (void **)&g_orig_sendto, load_if_missing);
+    n += install_x64_trampoline("ws2_32.dll", "WSASendTo", (void *)hook_WSASendTo, (void **)&g_orig_WSASendTo, load_if_missing);
+    n += install_x64_trampoline("ws2_32.dll", "WSAIoctl", (void *)hook_WSAIoctl, (void **)&g_orig_WSAIoctl, load_if_missing);
+    n += install_x64_trampoline("ws2_32.dll", "getaddrinfo", (void *)hook_getaddrinfo, (void **)&g_orig_getaddrinfo, load_if_missing);
+    n += install_x64_trampoline("ws2_32.dll", "GetAddrInfoW", (void *)hook_GetAddrInfoW, (void **)&g_orig_GetAddrInfoW, load_if_missing);
+    n += install_x64_trampoline("ws2_32.dll", "GetAddrInfoExW", (void *)hook_GetAddrInfoExW, (void **)&g_orig_GetAddrInfoExW, load_if_missing);
+    n += install_x64_trampoline("ws2_32.dll", "GetAddrInfoExA", (void *)hook_GetAddrInfoExA, (void **)&g_orig_GetAddrInfoExA, load_if_missing);
+    n += install_x64_trampoline("ws2_32.dll", "gethostbyname", (void *)hook_gethostbyname, (void **)&g_orig_gethostbyname, load_if_missing);
+    n += install_x64_trampoline("ws2_32.dll", "WSAConnectByNameW", (void *)hook_WSAConnectByNameW, (void **)&g_orig_WSAConnectByNameW, load_if_missing);
+    n += install_x64_trampoline("ws2_32.dll", "WSAConnectByNameA", (void *)hook_WSAConnectByNameA, (void **)&g_orig_WSAConnectByNameA, load_if_missing);
+    return n;
+}
+
+static int hook_net_urlmon(void)
+{
+    return install_x64_trampoline("urlmon.dll", "URLDownloadToFileW", (void *)hook_URLDownloadToFileW, (void **)&g_orig_URLDownloadToFileW, 0);
+}
+
+static int hook_net_wininet(void)
+{
+    int n = 0;
+    n += install_x64_trampoline("wininet.dll", "InternetConnectA", (void *)hook_InternetConnectA, (void **)&g_orig_InternetConnectA, 0);
+    n += install_x64_trampoline("wininet.dll", "InternetConnectW", (void *)hook_InternetConnectW, (void **)&g_orig_InternetConnectW, 0);
+    n += install_x64_trampoline("wininet.dll", "InternetOpenUrlA", (void *)hook_InternetOpenUrlA, (void **)&g_orig_InternetOpenUrlA, 0);
+    n += install_x64_trampoline("wininet.dll", "InternetOpenUrlW", (void *)hook_InternetOpenUrlW, (void **)&g_orig_InternetOpenUrlW, 0);
+    return n;
+}
+
+static int hook_net_winhttp(void)
+{
+    return install_x64_trampoline("winhttp.dll", "WinHttpConnect", (void *)hook_WinHttpConnect, (void **)&g_orig_WinHttpConnect, 0);
+}
+
+static int hook_net_dnsapi(void)
+{
+    int n = 0;
+    n += install_x64_trampoline("dnsapi.dll", "DnsQuery_W", (void *)hook_DnsQuery_W, (void **)&g_orig_DnsQuery_W, 0);
+    n += install_x64_trampoline("dnsapi.dll", "DnsQuery_A", (void *)hook_DnsQuery_A, (void **)&g_orig_DnsQuery_A, 0);
+    n += install_x64_trampoline("dnsapi.dll", "DnsQuery_UTF8", (void *)hook_DnsQuery_UTF8, (void **)&g_orig_DnsQuery_UTF8, 0);
+    return n;
+}
+
+static int hook_shell_api(const char *name, void *hookfn, void **orig_out, void ***slot_out)
+{
+    int n = install_ff25_slot_hook("shell32.dll", name, hookfn, orig_out, slot_out, 0);
+    if (n == 0 && orig_out != NULL && *orig_out == NULL) {
+        n = install_x64_trampoline("shell32.dll", name, hookfn, orig_out, 0);
+    }
+    return n;
+}
+
+static int hook_net_shell32(void)
+{
+    int n = 0;
+    n += hook_shell_api("ShellExecuteA", (void *)hook_ShellExecuteA, (void **)&g_orig_ShellExecuteA, &g_slot_ShellExecuteA);
+    n += hook_shell_api("ShellExecuteW", (void *)hook_ShellExecuteW, (void **)&g_orig_ShellExecuteW, &g_slot_ShellExecuteW);
+    n += hook_shell_api("ShellExecuteExA", (void *)hook_ShellExecuteExA, (void **)&g_orig_ShellExecuteExA, &g_slot_ShellExecuteExA);
+    n += hook_shell_api("ShellExecuteExW", (void *)hook_ShellExecuteExW, (void **)&g_orig_ShellExecuteExW, &g_slot_ShellExecuteExW);
+    return n;
+}
+
+static VOID CALLBACK on_ldr_dll_notification(ULONG reason, const void *notification_data, PVOID ctx)
+{
+    (void)ctx;
+    if (reason != 1 || notification_data == NULL) {
+        return;
+    }
+    const NGS_LDR_DLL_LOADED_NOTIFICATION_DATA *info = (const NGS_LDR_DLL_LOADED_NOTIFICATION_DATA *)notification_data;
+    if (info->BaseDllName == NULL || info->BaseDllName->Buffer == NULL || info->BaseDllName->Length == 0) {
+        return;
+    }
+    wchar_t base[64];
+    size_t wlen = info->BaseDllName->Length / sizeof(wchar_t);
+    if (wlen >= 64) {
+        wlen = 63;
+    }
+    memcpy(base, info->BaseDllName->Buffer, wlen * sizeof(wchar_t));
+    base[wlen] = 0;
+
+    int added = 0;
+    const char *tag = NULL;
+    if (_wcsicmp(base, L"urlmon.dll") == 0) {
+        added = hook_net_urlmon();
+        tag = "urlmon.dll";
+    } else if (_wcsicmp(base, L"wininet.dll") == 0) {
+        added = hook_net_wininet();
+        tag = "wininet.dll";
+    } else if (_wcsicmp(base, L"winhttp.dll") == 0) {
+        added = hook_net_winhttp();
+        tag = "winhttp.dll";
+    } else if (_wcsicmp(base, L"dnsapi.dll") == 0) {
+        added = hook_net_dnsapi();
+        tag = "dnsapi.dll";
+    } else if (_wcsicmp(base, L"shell32.dll") == 0) {
+        added = hook_net_shell32();
+        tag = "shell32.dll";
+    }
+    if (added > 0 && g_log != NULL && tag != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "net-isolate: late-hooked %s (+%d hooks)\n", tag, added);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
+static void install_net_isolation_hooks(void)
+{
+    net_load_local_proxy_ports();
+    int installed = 0;
+    installed += hook_net_ws2(1);
+    installed += hook_net_urlmon();
+    installed += hook_net_wininet();
+    installed += hook_net_winhttp();
+    installed += hook_net_dnsapi();
+    installed += hook_net_shell32();
+
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (ntdll != NULL) {
+        fn_LdrRegisterDllNotification pReg = (fn_LdrRegisterDllNotification)GetProcAddress(ntdll, "LdrRegisterDllNotification");
+        g_pfn_LdrUnregisterDllNotification = (fn_LdrUnregisterDllNotification)GetProcAddress(ntdll, "LdrUnregisterDllNotification");
+        if (pReg != NULL && g_ldr_cookie == NULL) {
+            pReg(0, on_ldr_dll_notification, NULL, &g_ldr_cookie);
+        }
+    }
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "net-isolate: installed %d client-level network hooks (loopback & LAN open, dns/proxy blocked)\n", installed);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
 // 把返回 DWORD 的 API 直接改写成 "mov eax, imm32; ret"，让游戏看到美国区域设置。
 static void patch_ret_dword(const char *dll, const char *name, DWORD value)
 {
@@ -1370,6 +2519,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         int fast_channel_select = 1;
         int skip_server_select = 0;
         int ime_fix = 1;
+        int net_isolate_on = 1;
         int panelfill_on = 0;
         {
             FILE *f = plugin_open_ini_file();
@@ -1391,6 +2541,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                     }
                     if (sscanf(line, "ime_fix=%d", &v) == 1) {
                         ime_fix = v;
+                    }
+                    if (sscanf(line, "net_isolate=%d", &v) == 1) {
+                        net_isolate_on = v;
                     }
                     if (sscanf(line, "panelfill=%d", &v) == 1) {
                         panelfill_on = v;
@@ -1418,6 +2571,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             if (locale_hooks_on) {
                 install_locale_hooks();
             }
+            if (net_isolate_on) {
+                install_net_isolation_hooks();
+            }
             install_jmp_hook("user32.dll", "MessageBoxW", (void *)hook_MessageBoxW);
             install_jmp_hook("user32.dll", "MessageBoxA", (void *)hook_MessageBoxA);
             // File-access swapping detours are legacy diagnostic hooks with
@@ -1432,13 +2588,17 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         }
         if (g_log != NULL) {
             EnterCriticalSection(&g_cs);
-            fprintf(g_log, "=== ngs_stub attached pid=%lu GetACP=%lu hooks=%d locale=%d fast_ch=%d skip_srv=%d ime_fix=%d plugins=%d(%s) ===\n",
-                    GetCurrentProcessId(), GetACP(), hooks_on, locale_hooks_on, fast_channel_select, skip_server_select, ime_fix, g_plugins_enabled, g_plugins_dir_cfg);
+            fprintf(g_log, "=== ngs_stub attached pid=%lu GetACP=%lu hooks=%d locale=%d net_isolate=%d fast_ch=%d skip_srv=%d ime_fix=%d plugins=%d(%s) ===\n",
+                    GetCurrentProcessId(), GetACP(), hooks_on, locale_hooks_on, net_isolate_on, fast_channel_select, skip_server_select, ime_fix, g_plugins_enabled, g_plugins_dir_cfg);
             fflush(g_log);
             LeaveCriticalSection(&g_cs);
         }
         DisableThreadLibraryCalls(inst);
     } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_ldr_cookie != NULL && g_pfn_LdrUnregisterDllNotification != NULL) {
+            g_pfn_LdrUnregisterDllNotification(g_ldr_cookie);
+            g_ldr_cookie = NULL;
+        }
         plugin_host_shutdown();
         if (g_log != NULL) {
             EnterCriticalSection(&g_cs);
