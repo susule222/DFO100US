@@ -1,4 +1,4 @@
-// wireprobe is a loopback-only protocol experiment, not the LAN account service.
+// wireprobe is the US100 (DFO v2.24.0.124) game gateway built on the refactored core network framework.
 package main
 
 import (
@@ -11,10 +11,16 @@ import (
 	"dfolan/internal/character"
 	"dfolan/internal/db100"
 	"dfolan/internal/dungeon"
+	"dfolan/internal/events"
+	"dfolan/internal/game/dnfpb"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/game/wire"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
+	"dfolan/internal/network"
+	"dfolan/internal/network/nudp"
+	"dfolan/internal/network/webauth"
+	"dfolan/internal/pluginhost"
 	"dfolan/internal/progression"
 	"dfolan/internal/quest"
 	"dfolan/internal/storage"
@@ -24,14 +30,15 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -96,8 +103,27 @@ func generalOptionsOnEntry(store *storage.Store, account int64) ([]byte, error) 
 	return append(p, 0, 0, 0, 0, 0, 0, 0, 0), nil
 }
 
+const (
+	characterOptionsAuraMigratedTable = "character_options_aura_v1"
+	// characterOptionShowAuraIndex is CharacterOption[98] (0x62, byte offset 196),
+	// mapped to optiongrapic.xui checkbox ID="121" (EventSharingControl="auraeffect").
+	// DFO_unpacked.exe CTownUser::UpdateAura (0x143beefc8 -> 0x14378dc80 -> 0x143783e00)
+	// checks (CharacterOption[98] == 1) and stores it in [CTownUser+0x22fc]; both
+	// RenderAuraBack (0x143bf9550) and RenderAuraFront (0x143bf9a20) gate on it.
+	// OptionManager::ctor (0x1450fc2f0) fills all 512 bytes with 0xFF and NOTI 376
+	// (0x143792295) does not normalize 0xFFFF to 1, so leaving NOTI 376 unset or 0xFFFF
+	// hides all auras in both Town and the Avatar Window preview mannequin.
+	characterOptionShowAuraIndex = 98
+)
+
 func characterOptionKey(account, role int64) string {
 	return fmt.Sprintf("%d/%d", account, role)
+}
+
+func defaultCharacterOptionsTable() []byte {
+	table := bytes.Repeat([]byte{0xff}, characterOptionSize)
+	binary.LittleEndian.PutUint16(table[characterOptionShowAuraIndex*2:], 1)
+	return table
 }
 
 func saveCharacterOptions(store *storage.Store, account, role int64, p []byte) error {
@@ -112,23 +138,61 @@ func saveCharacterOptions(store *storage.Store, account, role int64, p []byte) e
 	return store.Database().Mutate(func(tx *db100.Tx) error {
 		var old []byte
 		ok, err := tx.Get(characterOptionsTable, key, &old)
-		if err != nil || (ok && bytes.Equal(old, p[4:516])) {
+		if err != nil {
 			return err
 		}
-		return tx.Put(characterOptionsTable, key, p[4:516])
+		if !ok || !bytes.Equal(old, p[4:516]) {
+			if err := tx.Put(characterOptionsTable, key, p[4:516]); err != nil {
+				return err
+			}
+		}
+		var migrated bool
+		mok, err := tx.Get(characterOptionsAuraMigratedTable, key, &migrated)
+		if err != nil {
+			return err
+		}
+		if !mok || !migrated {
+			return tx.Put(characterOptionsAuraMigratedTable, key, true)
+		}
+		return nil
 	})
 }
 
 func loadCharacterOptions(store *storage.Store, account, role int64) ([]byte, error) {
+	key := characterOptionKey(account, role)
 	var saved []byte
-	ok, err := store.Database().Get(characterOptionsTable, characterOptionKey(account, role), &saved)
-	if err != nil || !ok {
+	ok, err := store.Database().Get(characterOptionsTable, key, &saved)
+	if err != nil {
 		return nil, err
+	}
+	if !ok {
+		return append(binary.LittleEndian.AppendUint32(nil, characterOptionSize), defaultCharacterOptionsTable()...), nil
 	}
 	if len(saved) != characterOptionSize {
 		return nil, fmt.Errorf("invalid stored v2.24 preference size")
 	}
-	return append(binary.LittleEndian.AppendUint32(nil, characterOptionSize), saved...), nil
+	table := append([]byte(nil), saved...)
+	var migrated bool
+	mok, err := store.Database().Get(characterOptionsAuraMigratedTable, key, &migrated)
+	if err != nil {
+		return nil, err
+	}
+	auraVal := binary.LittleEndian.Uint16(table[characterOptionShowAuraIndex*2:])
+	needRepair := auraVal == 0xffff || ((!mok || !migrated) && auraVal == 0)
+	if needRepair {
+		binary.LittleEndian.PutUint16(table[characterOptionShowAuraIndex*2:], 1)
+		_ = store.Database().Mutate(func(tx *db100.Tx) error {
+			if err := tx.Put(characterOptionsTable, key, table); err != nil {
+				return err
+			}
+			return tx.Put(characterOptionsAuraMigratedTable, key, true)
+		})
+	} else if !mok || !migrated {
+		_ = store.Database().Mutate(func(tx *db100.Tx) error {
+			return tx.Put(characterOptionsAuraMigratedTable, key, true)
+		})
+	}
+	return append(binary.LittleEndian.AppendUint32(nil, characterOptionSize), table...), nil
 }
 
 // Target equipment is a per-character display list, never an item grant or move.
@@ -258,10 +322,15 @@ func shopBagDelivery(src catalog.LootCatalog, rules inventory.BagRules) storage.
 }
 
 func main() {
-	fixture := flag.String("fixture", "", "verified-format server fixture to send after accept")
+	fixture := flag.String("fixture", "", "optional override server banner fixture to send instead of dynamic ChannelInfo")
 	dir := flag.String("output", "runtime/wireprobe", "capture directory")
-	gameListen := flag.String("game-listen", "127.0.0.1:0", "loopback game endpoint")
-	responseFile := flag.String("responses", "", "JSON mapping command IDs to response fixture paths")
+	gameListen := flag.String("game-listen", "0.0.0.0:0", "game TCP listen address (IPv4 host:port)")
+	channelListen := flag.String("channel-listen", "", "optional override for channel-refresh listen address (IPv4 host:port)")
+	advertiseHost := flag.String("advertise-host", "", "optional IPv4 address advertised in channel directory when listening on 0.0.0.0")
+	responseFile := flag.String("responses", "", "optional JSON override mapping command IDs to response fixture paths")
+	dynamicKeys := flag.Bool("dynamic-keys", true, "generate per-session CSPRNG 1024-byte US100 session keys instead of static keys")
+	nudpListen := flag.String("nudp-listen", "", "optional US100 NUDP combat relay UDP listen address (e.g. 127.0.0.1:0)")
+	webauthListen := flag.String("webauth-listen", "", "optional US100 HTTP/RSA /GetPCSessionKey.php listen address (e.g. 127.0.0.1:0)")
 	characterStorage := flag.String("character-storage", "", "enable experimental persisted character handling with this local storage config")
 	characterCatalog := flag.String("character-catalog", "configs/characters.generated.json", "PVF-derived profession catalog")
 	characterRules := flag.String("character-rules", "configs/character-probe.json", "explicit local bootstrap settings")
@@ -287,6 +356,22 @@ func main() {
 	vaultRulesFile := flag.String("vault-rules", "", "source vault capacity and empty-state initialization")
 	fatigueRulesFile := flag.String("fatigue-rules", "", "separate persisted fatigue and rollover policy")
 	dungeonCatalogFile := flag.String("dungeon-catalog", "", "source dungeon layouts and first-room loading experiment")
+	halloweenBundle := flag.String("legacy-halloween-bundle", "", "optional candidate source-rule/dungeon bundle; no default activation")
+	spacetimeBundle := flag.String("legacy-spacetime-bundle", "", "isolated spacetime entry candidate; does not advertise the event")
+	spacetimeStage := flag.Int("legacy-spacetime-stage", 0, "explicit candidate timeline stage (1..3)")
+	spacetimeWeeklyStages := flag.Bool("legacy-spacetime-weekly-stages", false, "unlock three candidate stories per week in the paired client window; excludes manual stage")
+	spacetimeFinaleReceipt := flag.String("legacy-spacetime-finale-client-receipt", "", "opt in to the native isolated Spacetime Traveler and finale with its matching client candidate")
+	spacetimeTerminalProof := flag.String("legacy-spacetime-terminal-drop-proof", "", "opt in to one-roll Spacetime terminal candidate with the pair's static asset audit")
+	lotusBundle := flag.String("legacy-lotus-bundle", "", "isolated Lotus normal mode candidate; does not advertise the event")
+	lotusRankBind := flag.String("legacy-lotus-rank-listen", "", "optional isolated Lotus ranking HTTP address (IPv4 loopback only)")
+	lotusRankReceipt := flag.String("legacy-lotus-rank-receipt", "", "paired isolated Lotus ranking client receipt")
+	lotusInfiniteLabPath := flag.String("legacy-lotus-infinite-lab", "", "explicit disposable combined-preview mode-2 executable; never use with the stock client")
+	wisdomProfile := flag.String("legacy-wisdom-preview", "", "isolated 4165 room/client profile; loopback only, always uses a fresh disposable database")
+	legacyBatchSchedulePath := flag.String("legacy-batch-schedule", "", "private event windows for an isolated --legacy-wisdom-preview batch; never uses launcher GM")
+	legacyPassMailBundle := flag.String("legacy-pass-mail-bundle", "", "audited 516/802 attachment archive for the disposable batch inbox; does not activate either pass")
+	legacyBatchValidateOnly := flag.Bool("legacy-batch-validate-only", false, "validate combined preview startup and exit before opening any listeners")
+	halloweenDailyCandidate := flag.Bool("legacy-halloween-daily-candidate", false, "isolated Halloween wisp/claim server path; does not advertise native event")
+	halloweenCalendarReceipt := flag.String("legacy-halloween-calendar-receipt", "", "explicit isolated Chinese Halloween client receipt for the calendar/NPC flag")
 	progressionCatalogFile := flag.String("progression-catalog", "", "current-source experience and growth catalog")
 	progressionRulesFile := flag.String("progression-rules", "configs/experience.compat90.json", "separate reference compatibility formula settings")
 	lootCatalogFile := flag.String("loot-catalog", "", "current gold/ordinary stackable source projection; equipment pending")
@@ -302,9 +387,12 @@ func main() {
 	tutorialRoutesFile := flag.String("tutorial-routes", "", "source per-job starting route table")
 	tutorialDungeonsFile := flag.String("tutorial-dungeons", "", "source starting-route dungeon catalog")
 	gateSetFile := flag.String("gate-set", "configs/us100/gate-set.json", "which optional packets the dungeon gate sends (JSON); see cmd/wireprobe/gate_set.go")
-	accountName := flag.String("account", "probe", "development account the gateway serves")
+	boosterCatalogFile := flag.String("booster-catalog", "", "source PVF booster/selection/package catalog (JSON or .json.gz)")
+	accountName := flag.String("account", "probe", "account the gateway serves")
+	requireAccount := flag.Bool("require-account", false, "require an existing database and pre-created account instead of auto-creating")
 	gmDir := flag.String("launcher-gm", "", "optional local desktop GM inbox and room drop policy")
-	rosterV224 := flag.Bool("roster-v224", false, "encode the roster list with the US100 (2.24) row layout")
+	pluginsDir := flag.String("plugins-dir", "", "optional directory of external server DLL plugins (*.dll)")
+	rosterV224 := flag.Bool("roster-v224", true, "encode the roster list with the US100 (2.24) row layout")
 	rosterPad := flag.Int("roster-pad", 0, "extra bytes to insert after each roster row name (layout experiment)")
 	rosterCounter := flag.Int("roster-counter-first", 0, "first u32 of the 848 counter response (development knob)")
 	selectAckSpec := flag.String("select-ack", "", "answer these command ids on the select screen with an Ok body, e.g. 217:8,480:8")
@@ -316,7 +404,36 @@ func main() {
 	rosterRepeatDelayMS := flag.Int("roster-repeat-delay", 4000, "milliseconds between repeated replies")
 	rosterMarkers := flag.Bool("roster-markers", false, "fill unknown roster fields with distinct markers (semantic recovery only)")
 	rosterLayoutProbe := flag.Bool("roster-layout-probe", false, "send explicit post-name roster bytes per row to bisect the portrait field (semantic recovery only)")
+	townAuctionPilot := flag.Bool("town-auction-pilot", false, "enable the isolated fixed-price material market and its dedicated mailbox")
 	flag.Parse()
+	if *legacyBatchValidateOnly && (*legacyBatchSchedulePath == "" || *wisdomProfile == "" || *gmDir != "" ||
+		*pluginsDir != "" || *injectWatch != "" || *injectWatchDir != "") {
+		log.Fatal("batch validation requires an isolated profile and schedule, with no GM, plugins or injection watches")
+	}
+	if *lotusInfiniteLabPath != "" && (*legacyBatchSchedulePath == "" || *wisdomProfile == "" || *lotusRankBind == "" || *lotusRankReceipt == "") {
+		log.Fatal("Lotus infinite laboratory requires combined preview, its schedule, and the paired loopback ranking endpoint")
+	}
+	if *legacyPassMailBundle != "" && (*legacyBatchSchedulePath == "" || *wisdomProfile == "" || *gmDir != "" ||
+		*pluginsDir != "" || *injectWatch != "" || *injectWatchDir != "") {
+		log.Fatal("historical pass mail requires the disposable combined preview and no GM, plugins or injection watches")
+	}
+	explicitFlags := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+	if !explicitFlags["dynamic-keys"] && (*fixture != "" || *responseFile != "") {
+		*dynamicKeys = false
+	}
+	if *townAuctionPilot {
+		host, _, splitErr := net.SplitHostPort(*gameListen)
+		ip := net.ParseIP(host)
+		if !*dynamicKeys || *characterStorage == "" || splitErr != nil || ip == nil || !ip.IsLoopback() {
+			log.Fatal("-town-auction-pilot requires dynamic keys, persisted character storage and a loopback -game-listen")
+		}
+		if *wisdomProfile != "" || *legacyPassMailBundle != "" {
+			log.Fatal("-town-auction-pilot cannot be combined with isolated legacy preview mailbox flags")
+		}
+	}
 	if *rosterEquip != "" {
 		var slot, item int
 		if _, err := fmt.Sscanf(*rosterEquip, "%d:%d", &slot, &item); err == nil && slot >= 0 && slot < 24 {
@@ -364,10 +481,22 @@ func main() {
 		}
 	}
 	gameHost, _, gameListenError := net.SplitHostPort(*gameListen)
-	if gameListenError != nil || net.ParseIP(gameHost) == nil || !net.ParseIP(gameHost).IsLoopback() {
-		log.Fatal("game-listen must be an explicit loopback address")
+	if gameListenError != nil || net.ParseIP(gameHost) == nil || net.ParseIP(gameHost).To4() == nil {
+		log.Fatal("game-listen must be an explicit IPv4 address")
 	}
-	if *entryBasicProbe && (*selectProbeConfig == "" || *characterStorage == "") {
+	if *advertiseHost != "" {
+		ip := net.ParseIP(*advertiseHost)
+		if ip == nil || ip.To4() == nil || ip.To4().IsUnspecified() || len(ip.To4().String()) > 15 {
+			log.Fatal("advertise-host must be a non-unspecified IPv4 address")
+		}
+	}
+	if *channelListen != "" {
+		chHost, _, chErr := net.SplitHostPort(*channelListen)
+		if chErr != nil || net.ParseIP(chHost) == nil || net.ParseIP(chHost).To4() == nil {
+			log.Fatal("channel-listen must be an explicit IPv4 host:port")
+		}
+	}
+	if *entryBasicProbe && (*selectProbeConfig == "" || (*characterStorage == "" && *wisdomProfile == "")) {
 		log.Fatal("entry basic probe requires persisted characters and SELECT probe configuration")
 	}
 	var townCatalog catalog.TownArea
@@ -418,14 +547,56 @@ func main() {
 	var fatigueService *character.FatigueService
 	var developmentAccount int64
 	var dungeonCatalog *catalog.DungeonCatalog
+	var halloween *halloweenRuntime
+	var spacetime *spacetimeRuntime
+	var lotus *lotusRuntime
+	var wisdom *wisdomRuntime
 	var progressionService *character.ProgressionService
 	var lootService *loot.Service
-	if *characterStorage != "" {
+	var ticketCatalog *catalog.TicketCatalog
+	var legacyPreviewEventsPath string
+	legacyPreviewPolicy, err := loadLegacyBatchSchedule(*legacyBatchSchedulePath, *wisdomProfile != "")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *wisdomProfile != "" {
+		if e := validateWisdomPreviewIsolation(*gameListen, *characterStorage, *requireAccount); e != nil {
+			log.Fatal(e)
+		}
+		if *gmDir != "" || (*advertiseHost != "" && *advertiseHost != "127.0.0.1") ||
+			(*channelRefreshFile != "" && *channelListen == "") ||
+			!wisdomPreviewOptionalLoopback(*channelListen, *webauthListen, *nudpListen) {
+			log.Fatal("Wisdom preview disallows a shared GM inbox and external companion listeners")
+		}
+		var e error
+		wisdom, e = loadWisdomPreview(*wisdomProfile)
+		if e != nil {
+			log.Fatalf("Wisdom isolated profile: %v", e)
+		}
+	}
+	if *characterStorage != "" || wisdom != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cfg, e := storage.LoadConfig(*characterStorage)
+		var cfg storage.Config
+		var e error
+		if wisdom != nil {
+			cfg, e = newWisdomPreviewStorage()
+			if e == nil && *legacyBatchSchedulePath != "" {
+				legacyPreviewEventsPath, e = writeLegacyBatchSchedule(cfg, legacyPreviewPolicy)
+			}
+			if e == nil {
+				*dir = filepath.Join(filepath.Dir(cfg.DBPath), "wire")
+				log.Printf("Wisdom preview uses a fresh isolated store: %s", cfg.DBPath)
+			}
+		} else {
+			cfg, e = storage.LoadConfig(*characterStorage)
+		}
 		if e != nil {
 			log.Fatal(e)
+		}
+		if *requireAccount {
+			cfg.RequireExisting = true
+			cfg.SkipSeed = true
 		}
 		s, e := storage.Open(ctx, cfg)
 		if e != nil {
@@ -503,9 +674,27 @@ func main() {
 				log.Fatal(e)
 			}
 		}
-		developmentAccount, e = s.DevelopmentAccount(ctx, *accountName)
-		if e != nil {
-			log.Fatal(e)
+		if *requireAccount {
+			var found bool
+			developmentAccount, found, e = s.FindAccount(ctx, *accountName)
+			if e != nil {
+				log.Fatal(e)
+			}
+			if !found {
+				log.Fatalf("account %q does not exist in database (create an account in the launcher first)", *accountName)
+			}
+		} else {
+			var found bool
+			developmentAccount, found, e = s.FindAccount(ctx, *accountName)
+			if e != nil {
+				log.Fatal(e)
+			}
+			if !found {
+				developmentAccount, e = s.DevelopmentAccount(ctx, *accountName)
+				if e != nil {
+					log.Fatal(e)
+				}
+			}
 		}
 	}
 	if *entryAdditionProbe && !*entryBasicProbe {
@@ -566,6 +755,49 @@ func main() {
 			log.Fatal("dungeon/world source versions differ")
 		}
 		dungeonCatalog = &data
+	}
+	if *halloweenBundle != "" {
+		if dungeonCatalog == nil {
+			log.Fatal("Halloween candidate requires the regular dungeon source")
+		}
+		var err error
+		halloween, err = loadHalloweenRuntime(*halloweenBundle, dungeonCatalog.Source.Checksum)
+		if err != nil {
+			log.Fatalf("Halloween candidate: %v", err)
+		}
+	}
+	if *spacetimeWeeklyStages && (*spacetimeStage != 0 || *spacetimeFinaleReceipt == "") {
+		log.Fatal("weekly Spacetime stages require a matched client receipt and exclude a manual stage")
+	}
+	if *spacetimeBundle != "" || *spacetimeStage != 0 || *spacetimeWeeklyStages {
+		if *spacetimeBundle == "" || dungeonCatalog == nil {
+			log.Fatal("spacetime candidate requires its bundle and the regular dungeon source")
+		}
+		var err error
+		stage := *spacetimeStage
+		if *spacetimeWeeklyStages {
+			stage = 1 // source loader validates stage range; runtime derives the actual stage
+		}
+		spacetime, err = loadSpacetimeRuntime(*spacetimeBundle, dungeonCatalog.Source.Checksum, stage)
+		if err != nil {
+			log.Fatalf("spacetime candidate: %v", err)
+		}
+	}
+	if *halloweenDailyCandidate {
+		if halloween == nil || halloween.wispTemplate != catalog.LegacyHalloweenWispTemplate {
+			log.Fatal("Halloween daily candidate requires the matching source wisp bundle")
+		}
+		halloween.dailyCandidate = true
+	}
+	if *halloweenCalendarReceipt != "" {
+		if halloween == nil || !halloween.dailyCandidate {
+			log.Fatal("Halloween calendar requires the Halloween source bundle and daily candidate")
+		}
+		var err error
+		halloween.clientCalendar, err = loadHalloweenClientCalendar(*halloweenCalendarReceipt)
+		if err != nil {
+			log.Fatalf("Halloween client calendar: %v", err)
+		}
 	}
 	if *progressionCatalogFile != "" {
 		if characters == nil || dungeonCatalog == nil {
@@ -642,11 +874,50 @@ func main() {
 			log.Fatal("loot source mismatch")
 		}
 		lootService = &loot.Service{Store: characters.Store, Catalog: c, Rules: r, BagRules: bag, Tables: tables}
+		boosterPath := *boosterCatalogFile
+		if boosterPath == "" {
+			for _, cand := range []string{
+				filepath.Join(filepath.Dir(*lootCatalogFile), "boosters.generated.json.gz"),
+				filepath.Join("configs", "us100", "boosters.generated.json.gz"),
+			} {
+				if _, statErr := os.Stat(cand); statErr == nil {
+					boosterPath = cand
+					break
+				}
+			}
+		}
+		if boosterPath != "" {
+			bc, be := catalog.LoadBoosters(boosterPath)
+			if be != nil {
+				log.Fatal(be)
+			}
+			lootService.Boosters = bc
+			registerInventoryLookups(bc, nil)
+			log.Printf("booster catalog: loaded %d boxes from %s", len(bc.Boxes), boosterPath)
+		}
+		if tc, tp := loadTicketCatalog(*lootCatalogFile, boosterPath); tc != nil {
+			ticketCatalog = tc
+			log.Printf("ticket catalog: loaded %d entries from %s", len(tc.Tickets), tp)
+		}
 		cards, e := loot.LoadCardRules(*cardRulesFile)
 		if e != nil {
 			log.Fatal(e)
 		}
 		lootService.CardPolicy = &cards
+	}
+	if *lotusBundle != "" {
+		if lootService == nil || worldService == nil {
+			log.Fatal("Lotus candidate requires the matching game world and loot catalog")
+		}
+		var err error
+		lotus, err = loadLotusRuntime(*lotusBundle, lootService.Catalog)
+		if err != nil {
+			log.Fatalf("Lotus candidate: %v", err)
+		}
+	}
+	if wisdom != nil && (worldService == nil || lootService == nil ||
+		worldService.Catalog.Source.Checksum != wisdom.source || lootService.Catalog.Source.Checksum != wisdom.source) {
+		log.Fatal("Wisdom isolated preview requires the same source game world and loot")
 	}
 	responses := map[uint16][]byte{}
 	if *questCatalogFile != "" {
@@ -669,18 +940,28 @@ func main() {
 			if e != nil {
 				log.Fatal(e)
 			}
+			if *spacetimeTerminalProof != "" {
+				if spacetime == nil || *spacetimeFinaleReceipt == "" {
+					log.Fatal("Spacetime terminal-drop candidate requires the explicit source bundle and paired client receipt")
+				}
+				equipment, e = spacetime.configureTerminalDrops(equipment, lootService.BagRules)
+				if e != nil {
+					log.Fatalf("Spacetime terminal-drop candidate: %v", e)
+				}
+			}
 			questService.Inventory = &inventory.Awarder{Catalog: lootService.Catalog, Rules: lootService.BagRules, Equipment: equipment}
 			if *wearRulesFile != "" {
 				rules, err := inventory.LoadWearRules(*wearRulesFile, data.Source.Checksum)
 				if err != nil {
 					log.Fatal(err)
 				}
-				wearService = &inventory.WearService{Store: characters.Store, Catalog: equipment, Professions: characters.Catalog, BagRules: lootService.BagRules, Rules: rules}
+				wearService = &inventory.WearService{Store: characters.Store, Catalog: equipment, Professions: characters.Catalog, BagRules: lootService.BagRules, Rules: rules, DisjointMeta: lookupDisjointMeta}
 			}
 			// The same source equipment catalog backs quest rewards,
 			// monster gear drops, and Adventurer Fame calculations.
 			lootService.Equipment = equipment
 			characters.Equipment = equipment
+			registerInventoryLookups(lootService.Boosters, equipment)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		e = characters.Store.MigrateQuests(ctx)
@@ -694,6 +975,74 @@ func main() {
 		if e != nil {
 			log.Fatal(e)
 		}
+	}
+	if wisdom != nil && wisdom.entry != nil {
+		if dungeonCatalog == nil || dungeonCatalog.Gates == nil || dungeonCatalog.Source.Checksum != wisdom.source ||
+			fatigueService == nil || questService == nil || questService.Index().Entries[uint32(catalog.WisdomDungeonQuest)] == nil {
+			log.Fatal("Wisdom historical admission requires the paired ordinary dungeon, fatigue and episode quest catalogs")
+		}
+		gate := worldService.Catalog.Areas[catalog.AreaKey(78, 0)]
+		if gate.Kind != "[dungeon gate]" || gate.Worldmap != catalog.WisdomDungeonWorldmap {
+			log.Fatal("Wisdom historical admission requires the resolved Elrox dungeon gate")
+		}
+	}
+	if *spacetimeTerminalProof != "" && (spacetime == nil || spacetime.terminalDrops == nil) {
+		log.Fatal("Spacetime terminal-drop candidate requires shared quest and equipment services")
+	}
+	if *spacetimeFinaleReceipt != "" {
+		if spacetime == nil || spacetime.prize.Box != catalog.SpacetimeFinalReward || questService == nil ||
+			questService.Index().Entries[uint32(catalog.SpacetimeIntroQuestID)] != nil || questService.Index().Entries[uint32(catalog.SpacetimeFinalQuestID)] != nil {
+			log.Fatal("Spacetime finale requires its prize, ordinary quest service, and two unused quest IDs")
+		}
+		var err error
+		spacetime.client, err = loadSpacetimeClientWindow(*spacetimeFinaleReceipt)
+		if err != nil {
+			log.Fatalf("Spacetime finale client candidate: %v", err)
+		}
+		if *spacetimeWeeklyStages {
+			if !spacetime.hasWeeklyWindow() {
+				log.Fatal("Spacetime client window ends before the third weekly stage can open")
+			}
+			spacetime.weeklyStages = true
+		}
+	}
+	if *spacetimeTerminalProof != "" {
+		if err := spacetime.verifyTerminalDropProof(*spacetimeTerminalProof); err != nil {
+			log.Fatalf("Spacetime terminal drop asset proof: %v", err)
+		}
+	}
+	if *legacyBatchSchedulePath != "" {
+		if err := validateLegacyBatchWindows(legacyPreviewPolicy, wisdom, halloween, *halloweenCalendarReceipt,
+			spacetime, *spacetimeFinaleReceipt, lotus); err != nil {
+			log.Fatalf("legacy batch preview: %v", err)
+		}
+	}
+	var legacyPassMailFlows []storage.LegacyPassFlow
+	if *legacyPassMailBundle != "" {
+		if wisdom == nil || !wisdom.combinedClient || !legacyPassMailPairedPVF(wisdom.clientDigest) ||
+			legacyPreviewEventsPath == "" || lootService == nil ||
+			lootService.BagRules.Source != wisdom.source || lootService.Catalog.Source.Checksum != wisdom.source {
+			log.Fatal("historical pass mail requires the audited combined client and authored bag source")
+		}
+		legacyPassMailFlows, err = loadLegacyPassMailBundle(*legacyPassMailBundle, wisdom.source)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	if *lotusInfiniteLabPath != "" {
+		if wisdom == nil || !wisdom.combinedClient || wisdom.pixelOpen == nil || lotus == nil ||
+			!legacyPreviewPolicy.Lotus.Enabled || !events.ValidLotusInfiniteMode(lotus.rules.Infinite) ||
+			!sameLegacyPreviewFile(*lotusRankReceipt, wisdom.clientReceipt) {
+			log.Fatal("Lotus infinite laboratory requires the same staged client receipt and known infinite rules")
+		}
+		if err := loadLotusRankReceipt(*lotusRankReceipt, *lotusRankBind); err != nil {
+			log.Fatal(err)
+		}
+		lab, err := loadLotusNativeFinishLab(*lotusInfiniteLabPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		lotus.infiniteLab = lab
 	}
 	if *vaultRulesFile != "" {
 		if characters == nil {
@@ -731,15 +1080,44 @@ func main() {
 			responses[id] = b
 		}
 	}
+	if *legacyBatchValidateOnly {
+		if characters == nil || worldService == nil || lootService == nil || !gateSet.EnterSelect || !gateSet.GateAck ||
+			legacyPreviewEventsPath == "" || wisdom.pixelOpen == nil {
+			log.Fatal("combined preflight requires the source world, gated selection, and paired 617 startup")
+		}
+		if saved, e := events.Load(legacyPreviewEventsPath); e != nil || saved.SummerAttendance != legacyPreviewPolicy.SummerAttendance ||
+			saved.HalloweenForest != legacyPreviewPolicy.HalloweenForest || saved.Spacetime != legacyPreviewPolicy.Spacetime || saved.Lotus != legacyPreviewPolicy.Lotus {
+			log.Fatal("private batch clocks failed readback")
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"mode": "legacy_batch_preflight_only", "listeners_started": false,
+			"source": wisdom.source, "client_receipt": wisdom.clientReceipt, "candidate_calendar_policy": true,
+			"candidate_historical_wisdom": true, "candidate_pixel_open": true, "candidate_lotus_infinite_lab": lotus != nil && lotus.infiniteLab.verified,
+			"candidate_pixel_material_evidence": wisdom.pixelOpen.material != (catalog.PixelGoblinMaterial{}),
+			"candidate_pixel_fatigue_potion":    wisdom.pixelOpen.potion.Path != "",
+			"candidate_pixel_mission_mail":      wisdom.pixelOpen.missionMail != nil,
+			"candidate_welcome_mining_atomic":   wisdom.mining != nil && legacyPreviewPolicy.Extra.SeriaWelcomeEnabled,
+			"candidate_welcome_mining_mail":     wisdom.miningMail != nil && spacetime != nil && legacyPreviewPolicy.Extra.SeriaWelcomeEnabled,
+			"candidate_wisdom_arcade_evidence":  wisdom.arcade != nil,
+			"candidate_wisdom_quest_mail":       wisdom.questMail != nil,
+			"candidate_pass_mail_sources":       len(legacyPassMailFlows),
+			"candidate_pixel_world_settlement":  wisdom.pixelOpen.encounters != nil,
+			"candidate_summer_native_window":    legacyPreviewPolicy.SummerAttendance.Enabled && wisdom.summerWindow.matches(legacyPreviewPolicy.SummerAttendance),
+			"all_eight_native_complete":         false, "gameplay_verified": false})
+		return
+	}
 	if err := os.MkdirAll(*dir, 0700); err != nil {
 		log.Fatal(err)
 	}
-	raw, err := os.ReadFile(*fixture)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if err = wire.ValidateServer(raw); err != nil {
-		log.Fatal(err)
+	var raw []byte
+	if *fixture != "" {
+		var err error
+		raw, err = os.ReadFile(*fixture)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err = wire.ValidateServer(raw); err != nil {
+			log.Fatal(err)
+		}
 	}
 	l, err := net.Listen("tcp4", *gameListen)
 	if err != nil {
@@ -747,21 +1125,47 @@ func main() {
 	}
 	defer l.Close()
 	var gm gmSessions
-	if *gmDir != "" {
-		if questService == nil || questService.Inventory == nil || lootService == nil {
-			log.Fatal("launcher GM requires source inventory")
-		}
-		svc := &admin.Service{
+	var adminSvc *admin.Service
+	if characters != nil && questService != nil && questService.Inventory != nil && lootService != nil {
+		adminSvc = &admin.Service{
 			Store:       characters.Store,
 			Awarder:     questService.Inventory,
 			Characters:  characters,
 			Progression: progressionService,
 			Quests:      questService,
 		}
+	}
+	eventsPath := legacyPreviewEventsPath
+	if eventsPath != "" {
+		if lootService == nil || characters == nil {
+			log.Fatal("legacy batch schedule requires the isolated source world")
+		}
+		lootService.EventsPath = eventsPath
+		if fatigueService != nil {
+			fatigueService.EventsPath = eventsPath
+		}
+		if progressionService != nil {
+			progressionService.EventsPath = eventsPath
+			progressionService.Fatigue = fatigueService
+		}
+	}
+	if *gmDir != "" {
+		if adminSvc == nil {
+			log.Fatal("launcher GM requires source inventory")
+		}
+		eventsPath = filepath.Join(*gmDir, "events.json")
 		lootService.AbyssPath = filepath.Join(*gmDir, "abyss.json")
 		lootService.GlobalDropPath = filepath.Join(*gmDir, "global_drop.json")
+		lootService.EventsPath = eventsPath
+		if fatigueService != nil {
+			fatigueService.EventsPath = eventsPath
+		}
+		if progressionService != nil {
+			progressionService.EventsPath = eventsPath
+			progressionService.Fatigue = fatigueService
+		}
 		drain := func() {
-			if err := admin.DrainAndNotify(*gmDir, svc, developmentAccount, gm.committed); err != nil {
+			if err := admin.DrainAndNotify(*gmDir, adminSvc, developmentAccount, gm.committed); err != nil {
 				log.Print("launcher GM: ", err)
 			}
 		}
@@ -769,6 +1173,24 @@ func main() {
 		go func() {
 			for range time.Tick(time.Second) {
 				drain()
+			}
+		}()
+	}
+	if (*lotusRankBind == "") != (*lotusRankReceipt == "") {
+		log.Fatal("Lotus rank candidate requires both its loopback bind and paired receipt")
+	}
+	if *lotusRankBind != "" {
+		if lotus == nil || characters == nil {
+			log.Fatal("Lotus rank candidate requires the matching Lotus bundle and store")
+		}
+		rank, rankListener, err := startLotusRankCandidate(*lotusRankBind, *lotusRankReceipt, lotus.source, eventsPath, characters.Store)
+		if err != nil {
+			log.Fatalf("Lotus rank candidate: %v", err)
+		}
+		defer rank.Close()
+		go func() {
+			if err := rank.Serve(rankListener); err != nil && err != http.ErrServerClosed {
+				log.Printf("Lotus rank candidate listener: %v", err)
 			}
 		}()
 	}
@@ -786,6 +1208,36 @@ func main() {
 			log.Print(err)
 		}
 	}
+	var pluginBackend *wirePluginBackend
+	var pluginHost *pluginhost.Host
+	var loadedPlugins []pluginhost.PluginMeta
+	if *pluginsDir != "" {
+		var storeRef *storage.Store
+		if characters != nil {
+			storeRef = characters.Store
+		}
+		pluginBackend = newWirePluginBackend(storeRef, adminSvc, developmentAccount, &gm, event)
+		var perr error
+		pluginHost, perr = pluginhost.New(*pluginsDir, *dir, pluginBackend)
+		if perr != nil {
+			log.Fatalf("pluginhost init failed: %v", perr)
+		}
+		defer pluginHost.Close()
+		var loadErrs []error
+		loadedPlugins, loadErrs = pluginHost.LoadDir()
+		for _, le := range loadErrs {
+			log.Printf("plugin load error: %v", le)
+		}
+		if len(loadedPlugins) > 0 {
+			pluginHost.StartTickLoop(time.Second)
+		}
+		event(map[string]any{
+			"kind":        "plugins_initialized",
+			"plugins_dir": *pluginsDir,
+			"loaded":      len(loadedPlugins),
+			"errors":      len(loadErrs),
+		})
+	}
 	type channelListener struct {
 		listener net.Listener
 		serverID uint32
@@ -798,6 +1250,31 @@ func main() {
 		bannerKeys[i] = byte(i%127 + 1)
 	}
 	defaultKeys := bannerKeys[:wire.SessionKeyBytes]
+	netMetrics := &network.Metrics{}
+	handshakeRouter := network.NewRouter()
+	network.RegisterDefaultHandshake(handshakeRouter, time.Now)
+
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	nudpAddr := ""
+	if *nudpListen != "" {
+		_, addr, ne := nudp.ListenAndStart(subCtx, *nudpListen)
+		if ne != nil {
+			log.Fatalf("nudp listen failed: %v", ne)
+		}
+		nudpAddr = addr
+		event(map[string]any{"kind": "nudp_ready", "address": nudpAddr})
+	}
+	webauthAddr := ""
+	if *webauthListen != "" {
+		_, addr, we := webauth.ListenAndStart(subCtx, *webauthListen, nil)
+		if we != nil {
+			log.Fatalf("webauth listen failed: %v", we)
+		}
+		webauthAddr = addr
+		event(map[string]any{"kind": "webauth_ready", "address": webauthAddr})
+	}
+
 	listeners := []channelListener{{listener: l, serverID: 1, id: 1, name: "LAN Local", banner: raw}}
 	channelRefreshAddr := ""
 	channelEndpoints := map[string]string{}
@@ -805,6 +1282,12 @@ func main() {
 		cfg, e := channelrefresh.Load(*channelRefreshFile)
 		if e != nil {
 			log.Fatal(e)
+		}
+		if *channelListen != "" {
+			cfg.Listen = *channelListen
+		}
+		if *advertiseHost != "" {
+			cfg.Advertise = *advertiseHost
 		}
 		endpoints := make(map[uint32]string, len(cfg.Channels))
 		listeners = nil
@@ -819,9 +1302,13 @@ func main() {
 				}
 				defer ln.Close()
 			}
-			banner, be := buildChannelInfoFrame(cfg.ServerID, ch.ID, ch.Name, bannerKeys)
-			if be != nil {
-				log.Fatal(be)
+			var banner []byte
+			if !*dynamicKeys {
+				var be error
+				banner, be = buildChannelInfoFrame(cfg.ServerID, ch.ID, ch.Name, bannerKeys)
+				if be != nil {
+					log.Fatal(be)
+				}
 			}
 			endpoints[ch.ID] = ln.Addr().String()
 			channelEndpoints[strconv.FormatUint(uint64(ch.ID), 10)] = ln.Addr().String()
@@ -838,27 +1325,77 @@ func main() {
 	readyInfo := map[string]any{
 		"address":            l.Addr().String(),
 		"pid":                os.Getpid(),
+		"account":            *accountName,
+		"account_id":         developmentAccount,
 		"fixture_bytes":      len(raw),
+		"dynamic_keys":       *dynamicKeys,
 		"launcher_gm":        *gmDir != "",
+		"town_auction_pilot": *townAuctionPilot,
 		"online_item_grants": *gmDir != "",
 		"character_gm":       *gmDir != "",
 		"avatar_gm":          *gmDir != "",
 	}
+	if nudpAddr != "" {
+		readyInfo["nudp_address"] = nudpAddr
+	}
+	if webauthAddr != "" {
+		readyInfo["webauth_address"] = webauthAddr
+	}
 	if channelRefreshAddr != "" {
 		readyInfo["channel_refresh_address"] = channelRefreshAddr
 		readyInfo["channels"] = channelEndpoints
+	}
+	if *advertiseHost != "" {
+		readyInfo["advertise_host"] = *advertiseHost
+	}
+	if len(loadedPlugins) > 0 {
+		readyInfo["server_plugins"] = loadedPlugins
 	}
 	ready, _ := json.Marshal(readyInfo)
 	if err = os.WriteFile(filepath.Join(*dir, "ready.json"), ready, 0600); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println(string(ready))
+	var townAuctionRoleWriters sync.Map // one gateway session may mutate a pilot role at a time
 	serveConn := func(c net.Conn, serverID uint32, chID uint32, chName string, chRaw []byte) {
 		defer c.Close()
+		var pilotRole int64
+		releasePilotRole := func() {
+			if pilotRole != 0 {
+				townAuctionRoleWriters.Delete(pilotRole)
+				pilotRole = 0
+			}
+		}
+		defer releasePilotRole()
+		_ = network.TuneTCPConn(c, 30*time.Second)
 		channelCtx := [2]byte{byte(serverID), byte(chID)}
 		peer := c.RemoteAddr().String()
 		keys := make([]byte, wire.SessionKeyBytes)
-		copy(keys, defaultKeys)
+		usingDynamicKeys := *dynamicKeys
+		if *dynamicKeys || len(chRaw) == 0 {
+			var seed []byte
+			if !*dynamicKeys {
+				seed = bannerKeys
+			}
+			banner, fullKeys, be := network.BuildChannelInfoFrame(serverID, chID, chName, seed)
+			if be != nil {
+				event(map[string]any{"kind": "banner_build_error", "peer": peer, "error": be.Error()})
+				return
+			}
+			chRaw = banner
+			copy(keys, fullKeys[:wire.SessionKeyBytes])
+		} else {
+			copy(keys, defaultKeys)
+			if pbBytes, decErr := wire.DecodeChannelInfoBanner(chRaw); decErr == nil {
+				if info, pbErr := dnfpb.DecodeChannelInfoPB(pbBytes); pbErr == nil && len(info.Keys) >= wire.SessionKeyBytes {
+					copy(keys, info.Keys[:wire.SessionKeyBytes])
+				}
+			}
+		}
+		netMetrics.ConnectionsTotal.Add(1)
+		netMetrics.ConnectionsActive.Add(1)
+		defer netMetrics.ConnectionsActive.Add(-1)
+
 		bootstrapped := false
 		// Per-command body sample counters for this connection.
 		bodySamples := map[uint16]int{}
@@ -873,21 +1410,144 @@ func main() {
 		var skillState skillSession
 		var equipmentState equipmentSession
 		var disjointState disjointSession
+		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, quests: questService, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom}
+			worldState.legacyBatchPreview = legacyPreviewEventsPath != ""
+			worldState.summerMailboxCandidate = worldState.legacyBatchPreview && legacyPreviewPolicy.SummerAttendance.Enabled
+			worldState.legacyPassMailFlows = legacyPassMailFlows
+			defer func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				if err := worldState.stopWisdom(ctx); err != nil {
+					log.Printf("Wisdom candidate session cleanup: %v", err)
+				}
+				if err := worldState.stopLotusWorldLab(ctx, time.Now()); err != nil {
+					log.Printf("Lotus laboratory session cleanup: %v", err)
+				}
+			}()
 		}
-		sendPayload := func(kind byte, id uint16, payload []byte) error {
-			prepared, e := preparePackets(keys, []outboundPacket{{"response", kind, id, payload}})
-			if e != nil {
-				event(map[string]any{"kind": "response_encode_error", "peer": peer, "error": e.Error()})
-				return e
+		netSess := &network.Session{
+			Conn:         c,
+			Peer:         peer,
+			ServerID:     serverID,
+			ChannelID:    chID,
+			ChannelName:  chName,
+			Keys:         keys,
+			WriteTimeout: 5 * time.Second,
+			Metrics:      netMetrics,
+		}
+		writeRawLocked := func(raw []byte) error {
+			return netSess.WriteRaw(raw)
+		}
+		writeBatchLocked := func(prepared []preparedPacket, sent func(preparedPacket)) error {
+			netPrepared := make([]network.PreparedPacket, len(prepared))
+			for i, p := range prepared {
+				netPrepared[i] = network.PreparedPacket{
+					Name:    p.Name,
+					Kind:    p.Kind,
+					ID:      p.ID,
+					Payload: p.Payload,
+					Frame:   p.Raw,
+				}
 			}
-			c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			e = writePackets(c, prepared, nil)
+			return netSess.WriteBatch(netPrepared, func(np network.PreparedPacket) {
+				if sent != nil {
+					sent(preparedPacket{
+						outboundPacket: outboundPacket{
+							Name:    np.Name,
+							Kind:    np.Kind,
+							ID:      np.ID,
+							Payload: np.Payload,
+						},
+						Raw: np.Frame,
+					})
+				}
+			})
+		}
+		sendPayloadRaw := func(kind byte, id uint16, payload []byte) error {
+			e := netSess.SendDirect(kind, id, payload)
 			if e != nil {
 				event(map[string]any{"kind": "response_write_error", "peer": peer, "error": e.Error()})
 			}
 			return e
+		}
+		var pluginSessionID uint64
+		var cachedSnap atomic.Value
+		buildSessionSnap := func() pluginhost.SessionSnapshot {
+			snap := pluginhost.SessionSnapshot{
+				SessionID:    pluginSessionID,
+				ServerID:     serverID,
+				ChannelID:    chID,
+				AccountID:    developmentAccount,
+				CharacterID:  selectedCharacterID,
+				Bootstrapped: bootstrapped,
+				PeerAddr:     peer,
+				ChannelName:  chName,
+			}
+			if worldState != nil && selectedCharacterID != 0 && worldState.role.ID == selectedCharacterID {
+				snap.WireID = worldState.role.WireID
+				snap.Level = worldState.level
+				snap.TownID = uint16(worldState.state.Position.Town)
+				snap.AreaID = uint16(worldState.state.Position.Area)
+				snap.PosX = worldState.state.Position.X
+				snap.PosY = worldState.state.Position.Y
+				snap.InDungeon = worldState.activeDungeon != nil
+				snap.CharName = worldState.role.Name
+			}
+			return snap
+		}
+		publishSnap := func() pluginhost.SessionSnapshot {
+			snap := buildSessionSnap()
+			cachedSnap.Store(snap)
+			return snap
+		}
+		// sessionSnap is safe for concurrent calls from plugin tick goroutines
+		// because it reads the atomically published value copy.
+		sessionSnap := func() pluginhost.SessionSnapshot {
+			if v, ok := cachedSnap.Load().(pluginhost.SessionSnapshot); ok {
+				return v
+			}
+			return pluginhost.SessionSnapshot{
+				SessionID:   pluginSessionID,
+				ServerID:    serverID,
+				ChannelID:   chID,
+				AccountID:   developmentAccount,
+				PeerAddr:    peer,
+				ChannelName: chName,
+			}
+		}
+		if pluginHost != nil && pluginHost.HasServerPacketHooks() {
+			netSess.OutboundFilter = func(_ *network.Session, kind byte, id uint16, payload []byte) (network.OutboundVerdict, []byte) {
+				verdict := pluginHost.OnServerPacket(publishSnap(), pluginhost.PacketView{
+					PacketID: id,
+					Kind:     kind,
+					Verified: true,
+					Payload:  payload,
+				})
+				if verdict == pluginhost.ActionBlock {
+					event(map[string]any{"kind": "plugin_blocked_server_packet", "peer": peer, "type": kind, "id": id, "bytes": len(payload)})
+					return network.OutboundDrop, nil
+				}
+				return network.OutboundPass, payload
+			}
+		}
+		sendPayload := func(kind byte, id uint16, payload []byte) error {
+			e := netSess.Send(kind, id, payload)
+			if e != nil {
+				event(map[string]any{"kind": "response_write_error", "peer": peer, "error": e.Error()})
+			}
+			return e
+		}
+		publishSnap()
+		if pluginBackend != nil && pluginHost != nil {
+			pluginSessionID = pluginBackend.register(sendPayloadRaw, sessionSnap)
+			publishSnap()
+			defer func() {
+				pluginHost.OnSessionClose(publishSnap())
+				pluginBackend.unregister(pluginSessionID)
+			}()
+			pluginHost.OnSessionOpen(publishSnap())
 		}
 		event(map[string]any{"kind": "accept", "peer": peer, "server_id": serverID, "channel_id": chID, "channel_name": chName, "local": c.LocalAddr().String()})
 		if *injectWatch != "" {
@@ -896,317 +1556,760 @@ func main() {
 			injectSender.Store(sendPayload)
 			event(map[string]any{"kind": "inject_watch_ready", "path": *injectWatch})
 		}
-		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if _, err := io.Copy(c, bytes.NewReader(chRaw)); err != nil {
+		if err := writeRawLocked(chRaw); err != nil {
 			event(map[string]any{"kind": "write_error", "error": err.Error()})
 			return
 		}
 		event(map[string]any{"kind": "server_frame", "peer": peer, "channel_id": chID, "hex": hex.EncodeToString(chRaw)})
-			var notice chan struct{}
-			var input <-chan gmInput
-			if *gmDir != "" {
-				notice = make(chan struct{}, 1)
-				stop := make(chan struct{})
-				defer close(stop)
-				defer gm.bind(notice, 0, 0)
-				input = gmReadFrames(c, stop)
-			}
-			for {
-				var frame wire.Frame
-				var err error
-				if input == nil {
-					frame, err = wire.ReadClient(c)
-				} else {
-					select {
-					case <-notice:
-						if selectedCharacterID != 0 {
-							if err := worldState.syncGrantedBag(developmentAccount, selectedCharacterID, sendPayload, event); err != nil {
-								event(map[string]any{"kind": "gm_inventory_update_error", "character_id": selectedCharacterID, "error": err.Error()})
-								return
-							}
-						}
-						continue
-					case in, ok := <-input:
-						if !ok {
+		var notice chan struct{}
+		var input <-chan gmInput
+		if *gmDir != "" {
+			notice = make(chan struct{}, 1)
+			stop := make(chan struct{})
+			defer close(stop)
+			defer gm.bind(notice, 0, 0)
+			input = gmReadFrames(c, stop)
+		}
+		for {
+			publishSnap()
+			var frame wire.Frame
+			var err error
+			if input == nil {
+				frame, err = wire.ReadClient(c)
+			} else {
+				select {
+				case <-notice:
+					if selectedCharacterID != 0 {
+						if err := worldState.syncGrantedBag(developmentAccount, selectedCharacterID, sendPayload, event); err != nil {
+							event(map[string]any{"kind": "gm_inventory_update_error", "character_id": selectedCharacterID, "error": err.Error()})
 							return
 						}
-						frame, err = in.frame, in.err
 					}
+					continue
+				case in, ok := <-input:
+					if !ok {
+						return
+					}
+					frame, err = in.frame, in.err
 				}
-				if err != nil {
-					event(map[string]any{"kind": "close", "peer": peer, "error": err.Error()})
-					return
-				}
-				entry := map[string]any{"kind": "client_frame", "peer": peer, "type": frame.Type, "id": frame.ID, "bytes": len(frame.Raw)}
-				var plaintext []byte
-				verified := false
-				// An implemented command always retains its body. Everything
-				// else is sampled up to a per-command cap, so the wire format
-				// of a feature this build does not implement is captured by
-				// ordinary play rather than guessed at from another build.
-				//
-				// A parameterless command is a bare 13-byte header. The client
-				// writes no fields, so there is no ciphertext at all; bodies are
-				// padded to 16, so any command that carries data arrives as 29
-				// bytes or more. command_layouts36.json lists 7 (leave game),
-				// 42 and 69 (dungeon exit), 63, 67, 120 and 1301 (village
-				// return) as body 0. Demanding 14 bytes before verifying made
-				// every one of them fail the checksum gate unread, which is why
-				// the escape menu did nothing: the frame is complete, its
-				// payload is simply empty, and the checksum then covers only
-				// the two header bytes.
-				retained := false
-				characterPreference := frame.Type == 1 && frame.ID == 439
-				targetPreference := frame.Type == 1 && frame.ID == 2065
-				openChild := frame.Type == 1 && frame.ID == 160
-				openPackage := frame.Type == 1 && frame.ID == 510
-				shopBuy := frame.Type == 1 && frame.ID == 64
-				adventureInfo := frame.Type == 1 && frame.ID == 1395
-				generalPreference := frame.Type == 1 && frame.ID == 197
-				if len(frame.Raw) >= wire.ClientHeaderSize && (openChild || openPackage || shopBuy || adventureInfo || targetPreference || characterPreference || generalPreference || retainRequestBody(frame.ID, bodySamples)) {
+			}
+			if err != nil {
+				event(map[string]any{"kind": "close", "peer": peer, "error": err.Error()})
+				return
+			}
+			netMetrics.FramesIn.Add(1)
+			netMetrics.BytesIn.Add(uint64(len(frame.Raw)))
+			entry := map[string]any{"kind": "client_frame", "peer": peer, "type": frame.Type, "id": frame.ID, "bytes": len(frame.Raw)}
+			var plaintext []byte
+			verified := false
+			// An implemented command always retains its body. Everything
+			// else is sampled up to a per-command cap, so the wire format
+			// of a feature this build does not implement is captured by
+			// ordinary play rather than guessed at from another build.
+			//
+			// A parameterless command is a bare 13-byte header. The client
+			// writes no fields, so there is no ciphertext at all; bodies are
+			// padded to 16, so any command that carries data arrives as 29
+			// bytes or more. command_layouts36.json lists 7 (leave game),
+			// 42 and 69 (dungeon exit), 63, 67, 120 and 1301 (village
+			// return) as body 0. Demanding 14 bytes before verifying made
+			// every one of them fail the checksum gate unread, which is why
+			// the escape menu did nothing: the frame is complete, its
+			// payload is simply empty, and the checksum then covers only
+			// the two header bytes.
+			retained := false
+			characterPreference := frame.Type == 1 && frame.ID == 439
+			targetPreference := frame.Type == 1 && frame.ID == 2065
+			openChild := frame.Type == 1 && frame.ID == 160
+			openPackage := frame.Type == 1 && frame.ID == 510
+			shopBuy := frame.Type == 1 && frame.ID == 64
+			adventureCmd := frame.Type == 1 && isAdventureCommand(frame.ID)
+			auctionCmd := frame.Type == 1 && (protocol.IsAuctionCommand(frame.ID) || (*townAuctionPilot && townAuctionMailboxCommand(frame.ID)))
+			generalPreference := frame.Type == 1 && frame.ID == 197
+			openDanji := frame.Type == 1 && frame.ID == 2052
+			sortItems := frame.Type == 1 && frame.ID == 20
+			deleteItems := frame.Type == 1 && frame.ID == protocol.CmdDeleteItem
+			expandInven := frame.Type == 1 && frame.ID == protocol.CmdExpandInventory
+			shouldRetain := openChild || openPackage || shopBuy || adventureCmd || auctionCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || retainRequestBody(frame.ID, bodySamples)
+			wantPluginDecrypt := pluginHost != nil && pluginHost.HasClientPacketHooks()
+			if len(frame.Raw) >= wire.ClientHeaderSize && (shouldRetain || wantPluginDecrypt) {
+				if shouldRetain {
 					retained = true
 					entry["hex"] = hex.EncodeToString(frame.Raw)
-					if p, e := wire.DecryptPayload(keys, frame.ID, frame.Raw[13:]); e == nil {
-						plaintext = p
+				}
+				if p, ok, e := wire.DecryptClientFrame(keys, frame); e == nil {
+					plaintext = p
+					verified = ok
+					if !verified {
+						netMetrics.ChecksumMismatches.Add(1)
+					}
+					if shouldRetain {
 						entry["plain_hex"] = hex.EncodeToString(p)
-						verified = wire.Checksum(append(append([]byte{}, frame.Raw[11:13]...), p...)) == frame.Raw[7]
 						entry["checksum_ok"] = verified
-						if !openChild && !openPackage && !shopBuy && !adventureInfo && !targetPreference && !characterPreference && !generalPreference && !observedGameRequest(frame.ID) {
+						if !openChild && !openPackage && !shopBuy && !adventureCmd && !auctionCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !observedGameRequest(frame.ID) {
 							entry["unimplemented_sample"] = true
 						}
-					} else {
+					}
+				} else {
+					netMetrics.DecryptErrors.Add(1)
+					if shouldRetain {
 						entry["decode_error"] = e.Error()
 					}
 				}
-				// 节流：未实现且未被保留正文的高频命令（如 465 NGS 上报）不再逐条
-				// 写事件，改为每 5000 次记一条计数汇总，防止 events.jsonl 无限膨胀。
-				if retained || observedGameRequest(frame.ID) {
-					event(entry)
-				} else if !observedGameRequest(frame.ID) {
-					throttledCalls[frame.ID]++
-					if throttledCalls[frame.ID]%5000 == 0 {
-						event(map[string]any{"kind": "throttled_client_frames", "peer": peer, "id": frame.ID, "total": throttledCalls[frame.ID]})
-					}
+			}
+			// 节流：未实现且未被保留正文的高频命令（如 465 NGS 上报）不再逐条
+			// 写事件，改为每 5000 次记一条计数汇总，防止 events.jsonl 无限膨胀。
+			if retained || observedGameRequest(frame.ID) {
+				event(entry)
+			} else if !observedGameRequest(frame.ID) {
+				throttledCalls[frame.ID]++
+				if throttledCalls[frame.ID]%5000 == 0 {
+					event(map[string]any{"kind": "throttled_client_frames", "peer": peer, "id": frame.ID, "total": throttledCalls[frame.ID]})
 				}
-				if frame.Type == 1 && (frame.ID == 1200 || frame.ID == 1201) && characters != nil && bootstrapped && verified {
-					plan, err := worldState.claimNeo(frame.ID, plaintext, developmentAccount, selectedCharacterID, characters.Store, lootService, wearService)
-					if err != nil {
-						event(map[string]any{"kind": "neo_claim_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
-						if sendPayload(1, frame.ID, protocol.Refusal(4)) != nil {
-							return
-						}
-						continue
-					}
-					for _, p := range plan {
-						if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-							return
-						}
-						event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
-					}
+			}
+			if pluginHost != nil && pluginHost.HasClientPacketHooks() {
+				verdict := pluginHost.OnClientPacket(publishSnap(), pluginhost.PacketView{
+					PacketID: frame.ID,
+					Kind:     frame.Type,
+					Verified: verified,
+					Payload:  plaintext,
+					RawLen:   uint32(len(frame.Raw)),
+				})
+				if verdict == pluginhost.ActionHandled || verdict == pluginhost.ActionBlock {
+					event(map[string]any{"kind": "plugin_intercepted_client_packet", "peer": peer, "type": frame.Type, "id": frame.ID, "action": verdict})
 					continue
 				}
-				if frame.ID == 19 && bootstrapped && verified && wearService != nil {
-					plan, e := equipmentState.handle(wearService, worldState, plaintext, frame.Raw)
-					if e != nil {
-						event(map[string]any{"kind": "equipment_move_refused", "reason": e.Error()})
-						r, _ := protocol.DecodeItemMove(plaintext)
-						if e = sendPayload(1, 19, protocol.ItemMoveRefused(r)); e != nil {
-							return
-						}
-						continue
-					}
-					prepared, e := preparePackets(keys, plan)
-					if e != nil {
-						event(map[string]any{"kind": "equipment_encode_error", "error": e.Error()})
-						return
-					}
-					if e = writePackets(c, prepared, func(p preparedPacket) {
-						event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID, "plain_hex": hex.EncodeToString(p.Payload)})
-					}); e != nil {
-						event(map[string]any{"kind": "equipment_write_error", "error": e.Error()})
+			}
+			if frame.Type == 1 && (frame.ID == 1200 || frame.ID == 1201) && characters != nil && bootstrapped && verified {
+				plan, err := worldState.claimNeo(frame.ID, plaintext, developmentAccount, selectedCharacterID, characters.Store, lootService, wearService)
+				if err != nil {
+					event(map[string]any{"kind": "neo_claim_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, frame.ID, protocol.Refusal(4)) != nil {
 						return
 					}
 					continue
 				}
-				if frame.Type == 1 && frame.ID == 26 && bootstrapped && verified && wearService != nil {
-					plan, e := disjointState.handle(wearService, worldState, plaintext, frame.Raw)
-					if e != nil {
-						event(map[string]any{"kind": "disjoint_refused", "character_id": selectedCharacterID, "reason": e.Error()})
-						code := uint16(4)
-						if strings.Contains(e.Error(), "bag category is full") {
-							code = 22
-						}
-						if sendPayload(1, 26, protocol.DisjointRefused(code)) != nil {
-							return
-						}
-						continue
-					}
-					prepared, e := preparePackets(keys, plan)
-					if e != nil {
-						event(map[string]any{"kind": "disjoint_encode_error", "error": e.Error()})
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
 						return
 					}
-					if e = writePackets(c, prepared, func(p preparedPacket) {
-						event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID, "plain_hex": hex.EncodeToString(p.Payload)})
-					}); e != nil {
-						event(map[string]any{"kind": "disjoint_write_error", "error": e.Error()})
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if openDanji {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				saved, plan, code, err := openDanjiPotWithFatigue(ctx, characters.Store, fatigueService, developmentAccount, worldState.role, lootService.Catalog, lootService.BagRules, frame.Raw, plaintext, nil)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "danji_open_refused", "character_id": selectedCharacterID, "code": code, "reason": err.Error()})
+					if sendPayload(1, 2052, protocol.Refusal(code)) != nil {
 						return
 					}
 					continue
 				}
-				if frame.Type != 1 {
-					event(map[string]any{"kind": "unsupported_client_type", "type": frame.Type})
+				worldState.role = saved
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if expandInven {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
 					continue
 				}
-				if openChild {
-					if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
-						continue
+				plan, err := worldState.expandInventory(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "expand_inventory_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
 					}
-					bonus := len(plaintext) == 8 && bytes.Equal(plaintext[2:], []byte{1, 0, 0, 0, 0, 0})
-					choice := len(plaintext) == 16 && bytes.Equal(plaintext[2:8], []byte{1, 0, 0, 0, 0, 0}) && bytes.Equal(plaintext[12:], make([]byte, 4))
-					if !bonus && !choice {
-						if sendPayload(1, 160, protocol.Refusal(4)) != nil {
-							return
-						}
-						continue
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdRequestEventGift {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleEventGiftCommand(ctx, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "event_gift_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, frame.ID, protocol.RequestEventGiftRefused(0x12)) != nil {
+						return
 					}
-					slot := binary.LittleEndian.Uint16(plaintext)
-					box, award := uint32(590005791), uint32(590005793)
-					quantity := uint32(1)
-					if choice {
-						box = 590005785
-						award = binary.LittleEndian.Uint32(plaintext[8:])
-						if n, ok := dailyGiftQuantity(award); ok {
-							box, quantity = 50002547, n
-						} else if award < 590005794 || award > 590005807 {
-							if sendPayload(1, 160, protocol.Refusal(4)) != nil {
-								return
-							}
-							continue
-						}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
 					}
-					grant := neoBoxGrant(lootService, slot, box, award, quantity)
-					key := fmt.Sprintf("neo160/%x", sha256.Sum256(frame.Raw))
-					var role storage.Character
-					var applied bool
-					var err error
-					if bonus {
-						role, applied, err = characters.Store.CommitNeoContractBox(context.Background(), developmentAccount, selectedCharacterID, lootService.Catalog.Source.Checksum, key, grant)
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdNPCShopBuybackList {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				plan, err := worldState.handleNPCShopBuybackList()
+				if err != nil {
+					event(map[string]any{"kind": "npc_shop_buyback_list_error", "character_id": selectedCharacterID, "reason": err.Error()})
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdNPCShopBuyback {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, code, err := worldState.handleNPCShopBuyback(ctx, frame.Raw, plaintext)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "npc_shop_buyback_refused", "character_id": selectedCharacterID, "code": code, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdNPCShopBuyback, protocol.NPCShopBuybackRefused(code)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdNPCShopSell {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, code, err := worldState.handleNPCShopSell(ctx, wearService, frame.Raw, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "npc_shop_sell_refused", "character_id": selectedCharacterID, "code": code, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdNPCShopSell, protocol.NPCShopSellRefused(code)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdUnsealMagicSeal {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleUnsealMagicSeal(ctx, frame.Raw, plaintext)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "magic_seal_unseal_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdNPCShopLimits {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				plan, npcID, err := worldState.handleNPCShopLimits(plaintext, time.Now())
+				if err != nil {
+					event(map[string]any{"kind": "npc_shop_limits_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID, "npc_id": npcID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdNPCShopBuy {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, code, err := worldState.handleNPCShopBuy(ctx, wearService, frame.Raw, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "npc_shop_buy_refused", "character_id": selectedCharacterID, "code": code, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdNPCShopBuy, protocol.NPCShopBuyRefused(code)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdRecoverStamina {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, code, err := worldState.handleRecoverStamina(ctx, frame.Raw)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "stamina_recovery_refused", "character_id": selectedCharacterID, "code": code, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdRecoverStamina, protocol.StaminaRecoveryRefused(code)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && (frame.ID == protocol.CmdMailboxOpen || frame.ID == protocol.CmdMailboxAttachments) &&
+				worldState.legacyMailboxEnabled() {
+				if !verified || !bootstrapped || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleLegacyPreviewMailbox(ctx, frame.ID, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "legacy_preview_mailbox_refused", "id": frame.ID, "reason": err.Error()})
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && (frame.ID == protocol.CmdEventAction || frame.ID == protocol.CmdEventQuery) {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleEventCommand(ctx, frame.ID, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "event_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, frame.ID, protocol.EventActionRefused(2, 0)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if deleteItems {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				saved, plan, space, code, err := deleteInventoryItems(ctx, characters.Store, developmentAccount, worldState.role, frame.Raw, plaintext)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "delete_items_refused", "character_id": selectedCharacterID, "space": space, "code": code, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdDeleteItem, protocol.DeleteItemsRefused(space, code)) != nil {
+						return
+					}
+					continue
+				}
+				if space == 1 && wornCloneAppearanceChanged(worldState.role.State, saved.State) &&
+					worldState.activeDungeon == nil && !worldState.selectingDungeon &&
+					saved.WireID != 0 && saved.WireID != 0xffff && saved.Name != "" {
+					if appearanceBody, aerr := characters.EntryBasicProbe(saved, worldState.channelCtx); aerr == nil {
+						plan = append(plan, outboundPacket{"town_appearance_updated", 0, 2, appearanceBody})
+					}
+				}
+				worldState.role = saved
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if sortItems {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				saved, plan, space, err := sortInventoryWithVaults(ctx, characters.Store, vaultService, developmentAccount, worldState.role, frame.Raw, plaintext)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "sort_items_refused", "character_id": selectedCharacterID, "space": space, "reason": err.Error()})
+					if sendPayload(1, 20, protocol.SortItemsRefused(space, 2)) != nil {
+						return
+					}
+					continue
+				}
+				worldState.role = saved
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && (frame.ID == protocol.CmdSortLock || frame.ID == protocol.CmdSortUnlock) {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				saved, plan, err := setSortLockWithVaults(ctx, characters.Store, vaultService, developmentAccount, worldState.role, frame.Raw, plaintext, frame.ID == protocol.CmdSortLock)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "sort_lock_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, frame.ID, protocol.SortLockRefused(4)) != nil {
+						return
+					}
+					continue
+				}
+				worldState.role = saved
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && (frame.ID == protocol.CmdItemLock || frame.ID == protocol.CmdItemUnlock || frame.ID == protocol.CmdItemCancelUnlock || frame.ID == protocol.CmdItemUnlockNow) {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				saved, plan, err := handleItemLockWithVaults(ctx, characters.Store, vaultService, developmentAccount, worldState.role, frame.ID, frame.Raw, plaintext)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "item_lock_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
+					refusal := protocol.Refusal(0x13)
+					if frame.ID == protocol.CmdItemUnlock {
+						refusal = protocol.ItemUnlockRefused(0x13, 0)
+					}
+					if sendPayload(1, frame.ID, refusal) != nil {
+						return
+					}
+					continue
+				}
+				worldState.role = saved
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.ID == 19 && bootstrapped && verified && wearService != nil {
+				plan, e := equipmentState.handle(wearService, worldState, plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "equipment_move_refused", "reason": e.Error()})
+					r, _ := protocol.DecodeItemMove(plaintext)
+					if e = sendPayload(1, 19, protocol.ItemMoveRefused(r)); e != nil {
+						return
+					}
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "equipment_encode_error", "error": e.Error()})
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID, "plain_hex": hex.EncodeToString(p.Payload)})
+				}); e != nil {
+					event(map[string]any{"kind": "equipment_write_error", "error": e.Error()})
+					return
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == 26 && bootstrapped && verified && wearService != nil {
+				plan, e := disjointState.handle(wearService, worldState, plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "disjoint_refused", "character_id": selectedCharacterID, "reason": e.Error()})
+					code := uint16(4)
+					if strings.Contains(e.Error(), "bag category is full") {
+						code = 22
+					}
+					if sendPayload(1, 26, protocol.DisjointRefused(code)) != nil {
+						return
+					}
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "disjoint_encode_error", "error": e.Error()})
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID, "plain_hex": hex.EncodeToString(p.Payload)})
+				}); e != nil {
+					event(map[string]any{"kind": "disjoint_write_error", "error": e.Error()})
+					return
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdExpertExtraction && bootstrapped && verified && worldState != nil && worldState.role.ID == selectedCharacterID {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, e := extractionState.handle(ctx, wearService, lootService, worldState, plaintext, frame.Raw)
+				cancel()
+				if e != nil {
+					event(map[string]any{"kind": "soul_extraction_refused", "character_id": selectedCharacterID, "reason": e.Error()})
+					if sendPayload(1, protocol.CmdExpertExtraction, soulExtractionRefusal(e)) != nil {
+						return
+					}
+					continue
+				}
+				if len(plan) == 0 {
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "soul_extraction_encode_error", "error": e.Error()})
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": selectedCharacterID, "id": p.ID})
+				}); e != nil {
+					event(map[string]any{"kind": "soul_extraction_write_error", "error": e.Error()})
+					return
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdFatigueExpress && bootstrapped && verified && worldState != nil && worldState.role.ID == selectedCharacterID {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, enabled, err := worldState.toggleFatigueExpress(ctx, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "fatigue_express_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdFatigueExpress, protocol.FatigueExpressAck(false, 1)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID, "enabled": enabled})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdUpgradeItem && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				saved, plan, res, err := handleUpgradeItem(ctx, characters.Store, wearService, ticketCatalog, developmentAccount, worldState.role, frame.Raw, plaintext, nil)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "upgrade_item_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdUpgradeItem, protocol.Refusal(4)) != nil {
+						return
+					}
+					continue
+				}
+				worldState.role = saved
+				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID, "mode": res.Mode, "old": res.OldLevel, "new": res.NewLevel, "outcome": res.Outcome})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdPurifyItem && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				saved, plan, err := handlePurifyItem(ctx, characters.Store, wearService, ticketCatalog, developmentAccount, worldState.role, frame.Raw, plaintext, nil)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "purify_item_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdPurifyItem, protocol.Refusal(4)) != nil {
+						return
+					}
+					continue
+				}
+				worldState.role = saved
+				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdInvestAmplifyOption && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				saved, plan, err := handleInvestAmplifyOption(ctx, characters.Store, wearService, ticketCatalog, developmentAccount, worldState.role, frame.Raw, plaintext, nil)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "invest_amplify_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdInvestAmplifyOption, protocol.Refusal(4)) != nil {
+						return
+					}
+					continue
+				}
+				worldState.role = saved
+				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && (frame.ID == protocol.CmdOpenAccountVault || frame.ID == protocol.CmdUpgradeAccountVault) && bootstrapped && verified && characters != nil && vaultService != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				av, err := vaultService.UpgradeAccount(ctx, developmentAccount, 0)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "account_vault_upgrade_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, frame.ID, protocol.Refusal(15)) != nil {
+						return
+					}
+					continue
+				}
+				if avPayload, encErr := vaultService.AccountVaultRestorePayload(context.Background(), developmentAccount); encErr == nil && len(avPayload) > 0 {
+					if sendPayload(0, 13, avPayload) != nil {
+						return
+					}
+				}
+				if sendPayload(1, frame.ID, protocol.AccountVaultAckSuccess()) != nil {
+					return
+				}
+				event(map[string]any{"kind": "account_vault_upgraded", "id": frame.ID, "character_id": selectedCharacterID, "slots": av.Slots})
+				continue
+			}
+			if frame.Type != 1 {
+				event(map[string]any{"kind": "unsupported_client_type", "type": frame.Type})
+				continue
+			}
+			if openChild {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				var slot uint16
+				if len(plaintext) >= 2 {
+					slot = binary.LittleEndian.Uint16(plaintext)
+				}
+				isWisdom := worldState.wisdomTicketBoxAt(slot) != 0
+				if isLotus := worldState.lotusBoxAt(slot); isWisdom || isLotus || worldState.spacetimeBoxAt(slot) {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					var plan []outboundPacket
+					var boxErr error
+					if isWisdom {
+						plan, boxErr = worldState.openWisdomTicketBox(ctx, frame.Raw, plaintext, time.Now())
+					} else if isLotus {
+						plan, boxErr = worldState.openLotusFinalBox(ctx, plaintext, time.Now())
 					} else {
-						model := "US224-neo-look-v1"
-						if box == 50002547 {
-							model = "US224-neo-daily-open-v1"
-						}
-						role, applied, err = characters.Store.CommitCharacterEvent(context.Background(), developmentAccount, selectedCharacterID, lootService.Catalog.Source.Checksum, key, model, grant)
+						plan, boxErr = worldState.openSpacetimeAura(ctx, plaintext, time.Now())
 					}
-					if err != nil {
-						event(map[string]any{"kind": "child_box_refused", "slot": slot, "reason": err.Error()})
+					cancel()
+					if boxErr != nil {
+						event(map[string]any{"kind": "legacy_event_box_refused", "slot": slot, "reason": boxErr.Error()})
 						if sendPayload(1, 160, protocol.Refusal(4)) != nil {
 							return
 						}
 						continue
 					}
-					role.WireID = worldState.role.WireID
-					worldState.role = role
-					bag, e := inventory.ReadBag(role.State)
-					if e != nil {
-						return
-					}
-					inv, e := protocol.US224InventoryRestore(bag.Rows())
-					if e != nil {
-						return
-					}
-					// v224 CMD160 success: flags, source item and slot, extra, reward count,
-					// then reward template, quantity and two display flags per reward.
-					ack := binary.LittleEndian.AppendUint32([]byte{1, 0}, box)
-					ack = binary.LittleEndian.AppendUint16(ack, slot)
-					ack = binary.LittleEndian.AppendUint32(ack, 0)
-					ack = binary.LittleEndian.AppendUint16(ack, 1)
-					ack = binary.LittleEndian.AppendUint32(ack, award)
-					ack = binary.LittleEndian.AppendUint32(ack, quantity)
-					ack = append(ack, 0, 0)
-					if applied && sendPayload(1, 160, ack) != nil {
-						return
-					}
-					if sendPayload(0, 13, inv) != nil {
-						return
-					}
-					if bonus {
-						entries, e := characters.Store.NeoPremiumSeconds(developmentAccount)
-						if e != nil {
+					for _, pkt := range plan {
+						if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
 							return
 						}
-						for _, v := range entries {
-							msg := binary.LittleEndian.AppendUint64([]byte{2, 0, v.Kind}, v.Seconds)
-							if sendPayload(0, 66, msg) != nil {
-								return
-							}
-						}
-						if fatigueService != nil {
-							if fp, ferr := fatigueService.State(context.Background(), developmentAccount, selectedCharacterID, time.Now()); ferr == nil {
-								if update, uerr := protocol.Fatigue(fp.Used, fp.Limit, fp.UsedMax); uerr == nil && sendPayload(0, 36, update) != nil {
-									return
-								}
-							}
-						}
 					}
-					event(map[string]any{"kind": "child_box_settled", "box": box, "award": award, "quantity": quantity, "slot": slot, "applied": applied})
 					continue
 				}
+				saved, plan, box, award, quantity, applied, err := openBoosterBox(
+					context.Background(),
+					characters.Store,
+					fatigueService,
+					lootService,
+					developmentAccount,
+					worldState.role,
+					frame.Raw,
+					plaintext,
+					nil,
+				)
+				if err != nil {
+					event(map[string]any{"kind": "child_box_refused", "slot": slot, "reason": err.Error()})
+					if sendPayload(1, 160, protocol.Refusal(4)) != nil {
+						return
+					}
+					continue
+				}
+				saved.WireID = worldState.role.WireID
+				worldState.role = saved
+				for _, pkt := range plan {
+					if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
+						return
+					}
+				}
+				event(map[string]any{"kind": "child_box_settled", "box": box, "award": award, "quantity": quantity, "slot": slot, "applied": applied})
+				continue
+			}
 
-				if openPackage {
-					if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
-						continue
+			if openPackage {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				if len(plaintext) != 8 || !bytes.Equal(plaintext[2:], make([]byte, 6)) {
+					if sendPayload(1, 510, protocol.Refusal(4)) != nil {
+						return
 					}
-					if len(plaintext) != 8 || !bytes.Equal(plaintext[2:], make([]byte, 6)) {
-						if sendPayload(1, 510, protocol.Refusal(4)) != nil {
-							return
-						}
-						continue
-					}
-					slot := binary.LittleEndian.Uint16(plaintext)
-					key := fmt.Sprintf("open510/%x", sha256.Sum256(frame.Raw))
-					role, applied, err := characters.Store.CommitCharacterEvent(context.Background(), developmentAccount, selectedCharacterID, lootService.Catalog.Source.Checksum, key, "US224-neo-cera-package-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
-						if current.ConfigVersion != "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69" || lootService.BagRules.Source != current.ConfigVersion {
-							return nil, nil, fmt.Errorf("package source mismatch")
-						}
-						b, e := inventory.ReadBag(current.State)
-						if e != nil {
-							return nil, nil, e
-						}
-						found := false
-						for i, it := range b.Items {
-							if it.Slot == slot && it.Template == neoShopSale.Template && it.Amount == 1 {
-								b.Items = append(b.Items[:i], b.Items[i+1:]...)
-								found = true
-								break
-							}
-						}
-						if !found {
-							return nil, nil, fmt.Errorf("slot does not hold the sealed Neo package")
-						}
-						// Exact (template, qty=1) pairs from US 00_pkg.stk [package data].
-						items := [...]uint32{590005785, 590005786, 590005787, 590005788, 590005789, 590005790, 590005791, 590005792}
-						for _, id := range items {
-							b, _, e = b.Add(lootService.Catalog, lootService.BagRules, id, 1)
-							if e != nil {
-								return nil, nil, e
-							}
-						}
-						if _, e = protocol.US224InventoryRestore(b.Rows()); e != nil {
-							return nil, nil, e
-						}
-						state, e := inventory.SaveBag(current.State, b)
-						if e != nil {
-							return nil, nil, e
-						}
-						receipt, e := json.Marshal(map[string]any{"slot": slot, "source": neoShopSale.Template, "contents": items})
-						return state, receipt, e
-					})
+					continue
+				}
+				slot := binary.LittleEndian.Uint16(plaintext)
+				if saved, plan, result, applied, handled, err := tryCeraEventOpen(context.Background(), characters.Store, fatigueService,
+					lootService, developmentAccount, worldState.role, 510, frame.Raw, plaintext, nil); handled {
 					if err != nil {
 						event(map[string]any{"kind": "package_open_refused", "character_id": selectedCharacterID, "slot": slot, "reason": err.Error()})
 						code := uint16(4)
-						if err.Error() == "bag category is full" {
+						if err.Error() == "bag category is full" || err.Error() == "avatar bag is full" {
 							code = 22
 						}
 						if sendPayload(1, 510, protocol.Refusal(code)) != nil {
@@ -1214,1353 +2317,1913 @@ func main() {
 						}
 						continue
 					}
-					role.WireID = worldState.role.WireID
-					worldState.role = role
-					b, e := inventory.ReadBag(role.State)
-					if e != nil {
-						return
-					}
-					body, e := protocol.US224InventoryRestore(b.Rows())
-					if e != nil {
-						return
-					}
-					// ACK510 removes one from the old slot. Do not repeat that
-					// client-side decrement when resending the authoritative list.
-					if applied && sendPayload(1, 510, binary.LittleEndian.AppendUint16([]byte{1}, slot)) != nil {
-						return
-					}
-					if sendPayload(0, 13, body) != nil {
-						return
-					}
-					event(map[string]any{"kind": "package_open_settled", "character_id": selectedCharacterID, "slot": slot, "applied": applied})
-					continue
-				}
-
-				if shopBuy {
-					if !verified || !bootstrapped || selectedCharacterID == 0 || characters == nil || worldState == nil || worldState.role.ID != selectedCharacterID {
-						continue
-					}
-					var product uint32
-					if len(plaintext) >= 10 {
-						product = binary.LittleEndian.Uint32(plaintext[6:])
-					}
-					isNeo := neoShopOrder(plaintext)
-					lines, parseErr := premiumOrder(plaintext)
-					if (!isNeo && parseErr != nil) || lootService == nil {
-						event(map[string]any{"kind": "shop_buy_refused", "product": product, "reason": fmt.Sprint(parseErr)})
-						if sendPayload(1, 64, neoShopAck(product, 20)) != nil {
-							return
-						}
-						continue
-					}
-					order := fmt.Sprintf("buy64/%d/%x", selectedCharacterID, sha256.Sum256(frame.Raw))
-					var applied bool
-					var e error
-					var delivery json.RawMessage
-					if isNeo {
-						var receipt storage.CashReceipt
-						receipt, applied, e = characters.Store.CompleteCashSale(context.Background(), developmentAccount, selectedCharacterID, order, neoShopSale, shopBagDelivery(lootService.Catalog, lootService.BagRules))
-						delivery = receipt.Delivery
-						lines = []storage.CartLine{{Product: product}}
-					} else {
-						var receipt storage.CartReceipt
-						receipt, applied, e = characters.Store.CompletePremiumCart(context.Background(), developmentAccount, selectedCharacterID, order, lines, premiumDelivery(lootService.Catalog, lootService.BagRules))
-						delivery = receipt.Delivery
-					}
-					if e != nil {
-						reason := uint16(20)
-						if e.Error() == "insufficient CERA" || e.Error() == "insufficient gold" {
-							reason = 11
-						} else if e.Error() == "bag category is full" {
-							reason = 4
-						}
-						event(map[string]any{"kind": "shop_buy_refused", "product": product, "reason": e.Error(), "character_id": selectedCharacterID, "lines": len(lines)})
-						for i, l := range lines {
-							if sendPayload(1, 64, cartAck(l.Product, reason, i, len(lines))) != nil {
-								return
-							}
-						}
-						continue
-					}
-					latest, e := characters.Store.LiveCharacter(developmentAccount, selectedCharacterID)
-					if e != nil {
-						return
-					}
-					bag, e := inventory.ReadBag(latest.State)
-					if e != nil {
-						return
-					}
-					inv, e := protocol.US224InventoryUpdate(bag.Rows())
-					if e != nil {
-						return
-					}
-					bal, e := characters.Store.AccountCera(context.Background(), developmentAccount)
-					if e != nil {
-						return
-					}
-					if bal > 2147483647 {
-						bal = 2147483647
-					}
-					funds := binary.LittleEndian.AppendUint32([]byte{1}, uint32(bal))
-					funds = binary.LittleEndian.AppendUint32(funds, 0)
-					latest.WireID = worldState.role.WireID
-					worldState.role = latest
-					event(map[string]any{"kind": "shop_buy_committed", "product": product, "character_id": selectedCharacterID, "delivery": delivery, "applied": applied, "lines": len(lines)})
-					if sendPayload(0, 14, inv) != nil || sendPayload(0, 53, funds) != nil {
-						return
-					}
-					changed := map[byte]bool{}
-					for _, l := range lines {
-						if term, ok := l.Contract(); ok {
-							changed[term.Kind] = true
-						}
-					}
-					if len(changed) > 0 {
-						entries, err := characters.Store.NeoPremiumSeconds(developmentAccount)
-						if err != nil {
-							event(map[string]any{"kind": "shop_premium_refresh_error", "reason": err.Error()})
-						}
-						for _, v := range entries {
-							if changed[v.Kind] && sendPayload(0, 66, binary.LittleEndian.AppendUint64([]byte{2, 0, v.Kind}, v.Seconds)) != nil {
-								return
-							}
-						}
-					}
-					for i, l := range lines {
-						if sendPayload(1, 64, cartAck(l.Product, 0, i, len(lines))) != nil {
+					saved.WireID = worldState.role.WireID
+					worldState.role = saved
+					for _, pkt := range plan {
+						if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
 							return
 						}
 					}
-					// Purchase is already committed. Refresh the same authoritative
-					// counters as character entry, without granting or consuming FP.
-					if changed[storage.NeoPremiumPlusKind] && fatigueService != nil {
-						fp, ferr := fatigueService.State(context.Background(), developmentAccount, selectedCharacterID, time.Now())
-						if ferr == nil {
-							var update []byte
-							update, ferr = protocol.Fatigue(fp.Used, fp.Limit, fp.UsedMax)
-							if ferr == nil && sendPayload(0, 36, update) != nil {
-								return
-							}
-						}
-						if ferr != nil {
-							event(map[string]any{"kind": "shop_fatigue_refresh_error", "reason": ferr.Error()})
-						}
-					}
+					event(map[string]any{"kind": "activity_shop_package_opened", "character_id": selectedCharacterID, "box": result.Box, "slot": slot, "applied": applied})
 					continue
 				}
-
-				if adventureInfo {
-					if !bootstrapped || !verified || characters == nil || selectedCharacterID == 0 || worldState == nil || worldState.role.ID != selectedCharacterID ||
-						len(plaintext) != 16 || binary.LittleEndian.Uint16(plaintext) != worldState.role.WireID || !bytes.Equal(plaintext[2:], make([]byte, 14)) {
-						event(map[string]any{"kind": "adventure_overview_rejected", "reason": "not current actor or unsupported view"})
-						continue
+				key := fmt.Sprintf("open510/%x", sha256.Sum256(frame.Raw))
+				role, applied, err := characters.Store.CommitCharacterEvent(context.Background(), developmentAccount, selectedCharacterID, lootService.Catalog.Source.Checksum, key, "US224-neo-cera-package-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+					if current.ConfigVersion != "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69" || lootService.BagRules.Source != current.ConfigVersion {
+						return nil, nil, fmt.Errorf("package source mismatch")
 					}
-					var account struct {
-						Created time.Time `json:"created_at"`
-					}
-					if ok, e := characters.Store.Database().Get("accounts", strconv.FormatInt(developmentAccount, 10), &account); e != nil || !ok || account.Created.IsZero() {
-						event(map[string]any{"kind": "adventure_overview_rejected", "reason": "missing account start date"})
-						continue
-					}
-					// US v2.24 CMD1395 success reader: actor, calendar date,
-					// four counters, u32, length-prefixed profile and name,
-					// u16 detail count, u32, u16, u8. Empty variable sections
-					// retain the native constructor defaults for an unranked club.
-					p := make([]byte, 32)
-					p[0] = 1
-					binary.LittleEndian.PutUint16(p[1:], worldState.role.WireID)
-					y, m, day := account.Created.Date()
-					binary.LittleEndian.PutUint32(p[3:], uint32(y*10000+int(m)*100+day))
-					if e := sendPayload(1, 1395, p); e != nil {
-						return
-					}
-					event(map[string]any{"kind": "adventure_overview_sent", "character_id": selectedCharacterID, "actor": worldState.role.WireID, "bytes": len(p)})
-					continue
-				}
-				if targetPreference {
-					if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
-						event(map[string]any{"kind": "guide_target_rejected", "reason": "no verified selected character"})
-						continue
-					}
-					v, e := updateGuideTargets(characters.Store, developmentAccount, selectedCharacterID, plaintext)
+					b, e := inventory.ReadBag(current.State)
 					if e != nil {
-						event(map[string]any{"kind": "guide_target_rejected", "error": e.Error()})
-						// Release the UI's pending-click state with the last committed list.
-						v = targetList{}
-						if _, e = characters.Store.Database().Get(targetEquipmentTable, characterOptionKey(developmentAccount, selectedCharacterID), &v); e != nil {
-							continue
+						return nil, nil, e
+					}
+					found := false
+					for i, it := range b.Items {
+						if it.Slot == slot && it.Template == neoShopSale.Template && it.Amount == 1 {
+							b.Items = append(b.Items[:i], b.Items[i+1:]...)
+							found = true
+							break
 						}
-					} else {
-						event(map[string]any{"kind": "guide_targets_saved", "character_id": selectedCharacterID, "templates": v})
 					}
-					if e = sendPayload(0, 2304, v.payload()); e != nil {
-						return
+					if !found {
+						return nil, nil, fmt.Errorf("slot does not hold the sealed Neo package")
 					}
-					continue
-				}
-				if frame.Type == 1 && frame.ID == 198 {
-					if !verified || !bootstrapped || characters == nil || selectedCharacterID == 0 {
-						continue
-					}
-					if _, ownErr := characters.Store.LiveCharacter(developmentAccount, selectedCharacterID); ownErr != nil {
-						continue
-					}
-					body, err := saveBasicKeys(characters.Store, developmentAccount, plaintext)
-					if err != nil {
-						event(map[string]any{"kind": "basic_keys_refused", "error": err.Error()})
-						continue
-					}
-					if body != nil {
-						if err = sendPayload(0, 440, body); err != nil {
-							return
-						}
-						event(map[string]any{"kind": "basic_keys_applied", "character_id": selectedCharacterID, "bytes": len(body) - 5})
-					}
-					continue
-				}
-				if generalPreference {
-					if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
-						event(map[string]any{"kind": "general_options_rejected", "reason": "no verified selected session"})
-					} else if e := saveGeneralOptions(characters.Store, developmentAccount, plaintext); e != nil {
-						event(map[string]any{"kind": "general_options_rejected", "error": e.Error()})
-					} else {
-						event(map[string]any{"kind": "general_options_saved", "ui_size": binary.LittleEndian.Uint16(plaintext[4+2*uiSizeIndex:])})
-					}
-					continue
-				}
-				if characterPreference {
-					if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
-						event(map[string]any{"kind": "character_options_rejected", "reason": "not verified and selected"})
-					} else if e := saveCharacterOptions(characters.Store, developmentAccount, selectedCharacterID, plaintext); e != nil {
-						event(map[string]any{"kind": "character_options_rejected", "error": e.Error()})
-					} else {
-						event(map[string]any{"kind": "character_options_saved", "character_id": selectedCharacterID})
-					}
-					continue
-				}
-				if bootstrapped && (frame.ID == 3 || frame.ID == 7 || frame.ID == 1301) {
-					if !verified {
-						event(map[string]any{"kind": "menu_rejected", "id": frame.ID, "reason": "checksum failed"})
-						continue
-					}
-					option, e := protocol.DecodeMenuRequest(frame.ID, plaintext)
-					if e != nil {
-						event(map[string]any{"kind": "menu_rejected", "id": frame.ID, "reason": e.Error()})
-						continue
-					}
-					payload := protocol.MenuLeaveSuccess()
-					if frame.ID == 1301 {
-						payload, e = worldState.returnDestination()
+					// Exact (template, qty=1) pairs from US 00_pkg.stk [package data].
+					items := [...]uint32{590005785, 590005786, 590005787, 590005788, 590005789, 590005790, 590005791, 590005792}
+					for _, id := range items {
+						b, _, e = b.Add(lootService.Catalog, lootService.BagRules, id, 1)
 						if e != nil {
-							event(map[string]any{"kind": "village_return_refused", "reason": e.Error()})
-							// Native refusal clears the manager wait at143ca6b3f.
-							payload = protocol.Refusal(4)
+							return nil, nil, e
 						}
 					}
-					if e = sendPayload(1, frame.ID, payload); e != nil {
+					if _, e = protocol.US224InventoryRestoreWithExpansion(b.ExpandedSlots, b.Rows()); e != nil {
+						return nil, nil, e
+					}
+					state, e := inventory.SaveBag(current.State, b)
+					if e != nil {
+						return nil, nil, e
+					}
+					receipt, e := json.Marshal(map[string]any{"slot": slot, "source": neoShopSale.Template, "contents": items})
+					return state, receipt, e
+				})
+				if err != nil {
+					event(map[string]any{"kind": "package_open_refused", "character_id": selectedCharacterID, "slot": slot, "reason": err.Error()})
+					code := uint16(4)
+					if err.Error() == "bag category is full" {
+						code = 22
+					}
+					if sendPayload(1, 510, protocol.Refusal(code)) != nil {
 						return
 					}
-					event(map[string]any{"kind": "menu_response", "id": frame.ID, "character_id": selectedCharacterID, "option": option, "plain_hex": hex.EncodeToString(payload)})
-					if frame.ID == 3 || frame.ID == 7 {
-						if notice != nil {
-							gm.bind(notice, 0, 0)
-						}
-						selectedCharacterID = 0
-						selectedBasic, selectedAddition = nil, nil
-						clearSelectedWorld(worldState)
-						if frame.ID == 3 {
-							bootstrapped = false
-						}
+					continue
+				}
+				role.WireID = worldState.role.WireID
+				worldState.role = role
+				b, e := inventory.ReadBag(role.State)
+				if e != nil {
+					return
+				}
+				body, e := space0RestorePayload(characters.Store, developmentAccount, b)
+				if e != nil {
+					return
+				}
+				// ACK510 removes one from the old slot. Do not repeat that
+				// client-side decrement when resending the authoritative list.
+				if applied && sendPayload(1, 510, binary.LittleEndian.AppendUint16([]byte{1}, slot)) != nil {
+					return
+				}
+				if sendPayload(0, 13, body) != nil {
+					return
+				}
+				event(map[string]any{"kind": "package_open_settled", "character_id": selectedCharacterID, "slot": slot, "applied": applied})
+				continue
+			}
+
+			if shopBuy {
+				if !verified || !bootstrapped || selectedCharacterID == 0 || characters == nil || worldState == nil || worldState.role.ID != selectedCharacterID {
+					continue
+				}
+				var product uint32
+				if len(plaintext) >= 10 {
+					product = binary.LittleEndian.Uint32(plaintext[6:])
+				}
+				isNeo := neoShopOrder(plaintext)
+				lines, parseErr := premiumOrder(plaintext)
+				if (!isNeo && parseErr != nil) || lootService == nil {
+					event(map[string]any{"kind": "shop_buy_refused", "product": product, "reason": fmt.Sprint(parseErr)})
+					if sendPayload(1, 64, neoShopAck(product, 20)) != nil {
+						return
 					}
 					continue
 				}
-				if characters != nil && bootstrapped && frame.Type == 1 && (frame.ID == 28 || frame.ID == 29 || frame.ID == 331) {
-					if !verified {
-						continue
+				order := fmt.Sprintf("buy64/%d/%x", selectedCharacterID, sha256.Sum256(frame.Raw))
+				var applied bool
+				var e error
+				var delivery json.RawMessage
+				if isNeo {
+					var receipt storage.CashReceipt
+					receipt, applied, e = characters.Store.CompleteCashSale(context.Background(), developmentAccount, selectedCharacterID, order, neoShopSale, shopBagDelivery(lootService.Catalog, lootService.BagRules))
+					delivery = receipt.Delivery
+					lines = []storage.CartLine{{Product: product}}
+				} else {
+					var receipt storage.CartReceipt
+					receipt, applied, e = characters.Store.CompletePremiumCart(context.Background(), developmentAccount, selectedCharacterID, order, lines, premiumDelivery(lootService.Catalog, lootService.BagRules))
+					delivery = receipt.Delivery
+				}
+				if e != nil {
+					reason := uint16(20)
+					if e.Error() == "insufficient CERA" || e.Error() == "insufficient gold" {
+						reason = 11
+					} else if e.Error() == "bag category is full" || e.Error() == "avatar bag is full" {
+						reason = 4
 					}
-					plan, e := skillState.handle(characters, worldState, frame.ID, plaintext, frame.Raw)
-					if e != nil {
-						event(map[string]any{"kind": "skill_refused", "id": frame.ID, "reason": e.Error()})
-						plan = []outboundPacket{{"skill_refused_response", 1, frame.ID, protocol.Refusal(4)}}
-					}
-					for _, packet := range plan {
-						if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+					event(map[string]any{"kind": "shop_buy_refused", "product": product, "reason": e.Error(), "character_id": selectedCharacterID, "lines": len(lines)})
+					for i, l := range lines {
+						if sendPayload(1, 64, cartAck(l.Product, reason, i, len(lines))) != nil {
 							return
 						}
-						event(map[string]any{"kind": packet.Name, "id": packet.ID, "character_id": selectedCharacterID, "plain_hex": hex.EncodeToString(packet.Payload)})
 					}
 					continue
 				}
-				if worldState != nil && bootstrapped && frame.ID == 44 && lootService != nil {
-					if !verified {
-						event(map[string]any{"kind": "item_use_rejected", "reason": "checksum failed"})
-						continue
+				latest, e := characters.Store.LiveCharacter(developmentAccount, selectedCharacterID)
+				if e != nil {
+					return
+				}
+				bag, e := inventory.ReadBag(latest.State)
+				if e != nil {
+					return
+				}
+				inv, e := protocol.US224InventoryUpdate(bag.Rows())
+				if e != nil {
+					return
+				}
+				var mileageAdded int64
+				var mileageTotal uint64
+				if applied {
+					var ceraSpent int64
+					if isNeo {
+						ceraSpent = neoShopSale.Cera
+					} else {
+						for _, l := range lines {
+							ceraSpent += l.Cera
+						}
 					}
-					plan, e := worldState.useStackable(plaintext)
-					if e != nil {
-						event(map[string]any{"kind": "item_use_refused", "character_id": worldState.role.ID, "reason": e.Error()})
-						if r, decodeErr := protocol.DecodeUseStackable(plaintext); decodeErr == nil {
-							if e = sendPayload(1, 44, protocol.UseStackableRefused(r)); e != nil {
+					if ceraSpent > 0 {
+						if ev := worldState.eventPolicy(); ev.Mileage.Enabled && ev.Mileage.ShopRebatePercent > 0 {
+							rebate := ceraSpent * int64(ev.Mileage.ShopRebatePercent) / 100
+							if rebate < 1 {
+								rebate = 1
+							}
+							mileageAdded, mileageTotal, _ = characters.Store.AddAccountMileage(context.Background(), developmentAccount, rebate, "", 0)
+						}
+					}
+				}
+				bal, mileage, e := characters.Store.AccountBalances(context.Background(), developmentAccount)
+				if e != nil {
+					return
+				}
+				funds := fundsPayload(bal)
+				latest.WireID = worldState.role.WireID
+				worldState.role = latest
+				worldState.lastSyncedCera = bal
+				worldState.lastSyncedMileage = mileage
+				event(map[string]any{"kind": "shop_buy_committed", "product": product, "character_id": selectedCharacterID, "delivery": delivery, "applied": applied, "lines": len(lines), "mileage_rebate": mileageAdded, "mileage_total": mileage})
+				if sendPayload(0, 14, inv) != nil || sendPayload(0, 53, funds) != nil {
+					return
+				}
+				if mileageAdded > 0 {
+					prevMileage := mileageTotal - uint64(mileageAdded)
+					daily := worldState.dailyMileage(context.Background(), time.Now())
+					if sendPayload(0, protocol.NotiMileageUpdate, protocol.MileageUpdate(protocol.MileageReasonShop, clampU32(prevMileage), clampU32(mileageTotal), daily)) != nil {
+						return
+					}
+				}
+				for _, l := range lines {
+					if isAccountEventSpace2AItem(l.Template) {
+						if djInv, djErr := danjiSpaceUpdatePayload(bag); djErr == nil {
+							if sendPayload(0, 14, djInv) != nil {
 								return
 							}
 						}
-						continue
+						break
 					}
-					for _, packet := range plan {
-						if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+				}
+				hasAvatar := false
+				hasCreature := false
+				hasInsignia := false
+				hasTalisman := false
+				for _, l := range lines {
+					if l.Kind == "avatar" {
+						hasAvatar = true
+					}
+					if inventory.IsCreatureTemplate(l.Template) || inventory.IsCreatureArtifactTemplate(l.Template) || inventory.IsCreatureStackableTemplate(l.Template) {
+						hasCreature = true
+					}
+					if inventory.IsInsigniaTemplate(l.Template) || inventory.IsFlagGemTemplate(l.Template) {
+						hasInsignia = true
+					}
+					if inventory.IsTalismanTemplate(l.Template) || inventory.IsRuneTemplate(l.Template) {
+						hasTalisman = true
+					}
+				}
+				if hasAvatar {
+					if avInv, aerr := inventory.AvatarPayload(latest.State); aerr == nil {
+						if sendPayload(0, 13, avInv) != nil {
 							return
 						}
-						event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
 					}
+				}
+				if hasCreature {
+					if ciPayload, cerr := inventory.CreatureInfoPayload(latest.State); cerr == nil && len(ciPayload) > 0 {
+						if sendPayload(0, protocol.NotiCreatureInfo, ciPayload) != nil {
+							return
+						}
+					}
+					if crInv, cerr := inventory.CreaturePayload(latest.State); cerr == nil {
+						if sendPayload(0, 13, crInv) != nil {
+							return
+						}
+					}
+				}
+				if hasInsignia {
+					if insInv, ierr := inventory.InsigniaPayload(latest.State); ierr == nil {
+						if sendPayload(0, 13, insInv) != nil {
+							return
+						}
+					}
+				}
+				if hasTalisman {
+					if talInv, terr := inventory.TalismanPayload(latest.State); terr == nil {
+						if sendPayload(0, 13, talInv) != nil {
+							return
+						}
+					}
+				}
+				hasExpand := false
+				for _, l := range lines {
+					if _, ok := inventoryExpandTarget(l.Template); ok {
+						hasExpand = true
+						break
+					}
+				}
+				if hasExpand && bag.ExpandedSlots > 0 {
+					if sendPayload(0, 66, protocol.InventoryExpandNoti(bag.ExpandedSlots)) != nil {
+						return
+					}
+					event(map[string]any{"kind": "inventory_expanded", "id": 66, "character_id": selectedCharacterID, "expanded_slots": bag.ExpandedSlots})
+				}
+				if vaultService != nil {
+					for _, l := range lines {
+						if vkind, vtarget, ok := vaultUpgradeTarget(l.Template); ok {
+							vctx, vcancel := context.WithTimeout(context.Background(), 5*time.Second)
+							vpkts, verr := applyVaultUpgrade(vctx, vaultService, developmentAccount, latest, vkind, vtarget, applied)
+							vcancel()
+							if verr != nil {
+								event(map[string]any{"kind": "shop_vault_upgrade_error", "product": l.Product, "template": l.Template, "reason": verr.Error()})
+								continue
+							}
+							for _, vp := range vpkts {
+								if sendPayload(vp.Kind, vp.ID, vp.Payload) != nil {
+									return
+								}
+								event(map[string]any{"kind": vp.Name, "id": vp.ID, "character_id": selectedCharacterID, "product": l.Product, "template": l.Template})
+							}
+						}
+					}
+				}
+				changed := map[byte]bool{}
+				for _, l := range lines {
+					if term, ok := l.Contract(); ok {
+						changed[term.Kind] = true
+					}
+				}
+				if len(changed) > 0 {
+					entries, err := characters.Store.NeoPremiumSeconds(developmentAccount)
+					if err != nil {
+						event(map[string]any{"kind": "shop_premium_refresh_error", "reason": err.Error()})
+					}
+					for _, v := range entries {
+						if changed[v.Kind] && sendPayload(0, 66, binary.LittleEndian.AppendUint64([]byte{2, 0, v.Kind}, v.Seconds)) != nil {
+							return
+						}
+					}
+				}
+				for i, l := range lines {
+					if sendPayload(1, 64, cartAck(l.Product, 0, i, len(lines))) != nil {
+						return
+					}
+				}
+				// Purchase is already committed. Refresh the same authoritative
+				// counters as character entry, without granting or consuming FP.
+				if changed[storage.NeoPremiumPlusKind] && fatigueService != nil {
+					fp, ferr := fatigueService.State(context.Background(), developmentAccount, selectedCharacterID, time.Now())
+					if ferr == nil {
+						var update []byte
+						update, ferr = protocol.Fatigue(fp.Used, fp.Limit, fp.UsedMax)
+						if ferr == nil && sendPayload(0, 36, update) != nil {
+							return
+						}
+					}
+					if ferr != nil {
+						event(map[string]any{"kind": "shop_fatigue_refresh_error", "reason": ferr.Error()})
+					}
+				}
+				continue
+			}
+
+			if auctionCmd {
+				if !bootstrapped || !verified || characters == nil || selectedCharacterID == 0 || worldState == nil || worldState.role.ID != selectedCharacterID {
+					event(map[string]any{"kind": "auction_command_rejected", "cmd": frame.ID, "reason": "no verified active character"})
 					continue
 				}
-				if characters != nil && bootstrapped && frame.ID == 143 {
-					if !verified || selectedCharacterID == 0 {
-						event(map[string]any{"kind": "tutorial_rejected", "reason": "invalid checksum or no selected character"})
-						continue
-					}
-					r, e := protocol.DecodeTutorialChange(plaintext)
-					if e != nil {
-						event(map[string]any{"kind": "tutorial_rejected", "reason": e.Error()})
-						continue
-					}
+				var plan []outboundPacket
+				var result string
+				if *townAuctionPilot {
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					e = characters.Store.SaveTutorialFlag(ctx, developmentAccount, selectedCharacterID, r.Index, r.Completed)
+					plan, result = worldState.townAuctionPlan(ctx, frame.ID, plaintext, frame.Raw)
 					cancel()
-					if e != nil {
-						event(map[string]any{"kind": "tutorial_save_error", "error": e.Error()})
-						continue
-					}
-					if e = sendPayload(1, 143, protocol.TutorialChangeSaved()); e != nil {
+				} else {
+					pkt, fallback := auctionCommandPlan(frame.ID, plaintext)
+					plan, result = []outboundPacket{pkt}, fallback
+				}
+				for _, pkt := range plan {
+					if e := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
 						return
 					}
-					event(map[string]any{"kind": "tutorial_flag_saved", "character_id": selectedCharacterID, "index": r.Index, "completed": r.Completed, "rewards_granted": false})
+				}
+				event(map[string]any{"kind": "auction_command_reply", "cmd": frame.ID, "character_id": selectedCharacterID, "result": result})
+				continue
+			}
+
+			if adventureCmd {
+				if !bootstrapped || !verified || characters == nil || selectedCharacterID == 0 || worldState == nil || worldState.role.ID != selectedCharacterID {
+					event(map[string]any{"kind": "adventure_command_rejected", "cmd": frame.ID, "reason": "no verified active character"})
 					continue
 				}
-				if worldState != nil && bootstrapped && frame.ID == 15 {
-					if !verified {
-						event(map[string]any{"kind": "dungeon_gate_rejected", "reason": "checksum failed"})
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, meta, err := worldState.handleAdventureCommandWithRaw(ctx, frame.ID, frame.Raw, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "adventure_command_error", "cmd": frame.ID, "character_id": selectedCharacterID, "error": err.Error()})
+					continue
+				}
+				for _, pkt := range plan {
+					if e := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+						return
+					}
+				}
+				ev := map[string]any{"kind": "adventure_command_handled", "cmd": frame.ID, "character_id": selectedCharacterID, "packets": len(plan)}
+				for k, v := range meta {
+					ev[k] = v
+				}
+				event(ev)
+				continue
+			}
+			if targetPreference {
+				if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
+					event(map[string]any{"kind": "guide_target_rejected", "reason": "no verified selected character"})
+					continue
+				}
+				v, e := updateGuideTargets(characters.Store, developmentAccount, selectedCharacterID, plaintext)
+				if e != nil {
+					event(map[string]any{"kind": "guide_target_rejected", "error": e.Error()})
+					// Release the UI's pending-click state with the last committed list.
+					v = targetList{}
+					if _, e = characters.Store.Database().Get(targetEquipmentTable, characterOptionKey(developmentAccount, selectedCharacterID), &v); e != nil {
 						continue
 					}
-					plan, e := worldState.dungeonGate(plaintext)
-					if e != nil {
-						event(map[string]any{"kind": "dungeon_gate_rejected", "reason": e.Error()})
-						if e = sendPayload(1, 15, protocol.Refusal(4)); e != nil {
+				} else {
+					event(map[string]any{"kind": "guide_targets_saved", "character_id": selectedCharacterID, "templates": v})
+				}
+				if e = sendPayload(0, 2304, v.payload()); e != nil {
+					return
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == 198 {
+				if !verified || !bootstrapped || characters == nil || selectedCharacterID == 0 {
+					continue
+				}
+				if _, ownErr := characters.Store.LiveCharacter(developmentAccount, selectedCharacterID); ownErr != nil {
+					continue
+				}
+				body, err := saveBasicKeys(characters.Store, developmentAccount, plaintext)
+				if err != nil {
+					event(map[string]any{"kind": "basic_keys_refused", "error": err.Error()})
+					continue
+				}
+				if body != nil {
+					if err = sendPayload(0, 440, body); err != nil {
+						return
+					}
+					event(map[string]any{"kind": "basic_keys_applied", "character_id": selectedCharacterID, "bytes": len(body) - 5})
+				}
+				continue
+			}
+			if generalPreference {
+				if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
+					event(map[string]any{"kind": "general_options_rejected", "reason": "no verified selected session"})
+				} else if e := saveGeneralOptions(characters.Store, developmentAccount, plaintext); e != nil {
+					event(map[string]any{"kind": "general_options_rejected", "error": e.Error()})
+				} else {
+					skipMode := binary.LittleEndian.Uint16(plaintext[4+2*cinematicSkipOptionIndex:])
+					event(map[string]any{"kind": "general_options_saved", "ui_size": binary.LittleEndian.Uint16(plaintext[4+2*uiSizeIndex:]), "cinematic_skip_mode": skipMode})
+					if seenBody, se := seenCinematicsOnEntry(characters.Store, developmentAccount); se == nil && len(seenBody) > 0 {
+						if err = sendPayload(0, protocol.NotiSeenCinematics, seenBody); err != nil {
 							return
 						}
-						continue
+						event(map[string]any{"kind": "seen_cinematics_synced", "cinematic_skip_mode": skipMode})
 					}
-					prepared, e := preparePackets(keys, plan)
-					if e != nil {
-						event(map[string]any{"kind": "dungeon_encode_error", "error": e.Error()})
-						continue
-					}
-					c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-					if e = writePackets(c, prepared, func(p preparedPacket) {
-						event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID, "plain_hex": hex.EncodeToString(p.Payload)})
-					}); e != nil {
-						event(map[string]any{"kind": "dungeon_write_error", "error": e.Error()})
-						return
-					}
-					worldState.selectingDungeon = true
-					continue
-				}
-				if bootstrapped && selectedCharacterID == 0 && selectAck[frame.ID] > 0 {
-					// Keep explicitly configured character-selection responses scoped
-					// to the roster, before the selected character's command handlers.
-					size := selectAck[frame.ID]
-					if size < 1 {
-						size = 1
-					}
-					payload := append([]byte{1}, make([]byte, size-1)...)
-					if e := sendPayload(1, frame.ID, payload); e != nil {
-						return
-					}
-					event(map[string]any{"kind": "select_ack_sent", "id": frame.ID, "bytes": size, "verified": verified})
-					continue
-				}
-				if worldState != nil && bootstrapped && frame.ID == 217 {
-					// v2.24 CMD217 is OVERFLOW_INFO. It can follow an unreadable
-					// server packet while the client is still on the selection screen.
-					event(map[string]any{"kind": "client_overflow_info", "id": frame.ID, "verified": verified, "character_id": worldState.role.ID, "plain_hex": hex.EncodeToString(plaintext)})
-					continue
-				}
-				if worldState != nil && bootstrapped && (frame.ID == 16 || frame.ID == 37 || frame.ID == 39 || frame.ID == 42 || frame.ID == 43 || frame.ID == 45 || frame.ID == 46 || frame.ID == 69 || frame.ID == 70 || frame.ID == 71 || frame.ID == 72 || frame.ID == 117 || frame.ID == 132 || frame.ID == 475) {
-					if !verified {
-						event(map[string]any{"kind": "dungeon_request_rejected", "id": frame.ID, "reason": "checksum failed"})
-						continue
-					}
-					var plan []outboundPacket
-					var pending *dungeon.Session
-					var e error
-					switch frame.ID {
-					case 16:
-						pending, plan, e = worldState.selectDungeon(plaintext)
-					case 37:
-						plan, e = worldState.finishDungeonLoading(plaintext)
-					case 39:
-						plan, e = worldState.monsterDeath(plaintext)
-					case 43:
-						plan, e = worldState.pickup(plaintext)
-					case 117:
-						plan, e = worldState.bossCheck(plaintext)
-					case 475:
-						plan, e = worldState.lorienFinale(plaintext)
-					case 45:
-						pending, plan, e = worldState.moveDungeonRoom(plaintext)
-					case 46:
-						plan, e = worldState.dungeonResult(plaintext)
-					case 69, 70:
-						plan, e = worldState.cardStage(frame.ID, plaintext)
-					case 71:
-						plan, e = worldState.cardPick(plaintext)
-					case 72:
-						pending, plan, e = worldState.settlementExit(plaintext)
-					case 132:
-						plan, e = worldState.returnFromDungeonSelection(plaintext)
-					case 42:
-						if len(plaintext) != 0 {
-							e = fmt.Errorf("unexpected give-up body")
-						} else {
-							plan, e = worldState.leaveDungeon()
-						}
-					}
-					if e != nil {
-						info := map[string]any{"kind": "dungeon_request_refused", "id": frame.ID, "reason": e.Error()}
-						if frame.ID == 16 {
-							if r, err := protocol.DecodeDungeonSelection(plaintext); err == nil {
-								info["dungeon_id"] = r.ID
-								info["difficulty"] = r.Difficulty
-								info["worldmap"] = worldState.gateWorldmap()
-								info["level"] = worldState.level
-							}
-						}
-						event(info)
-						if frame.ID == 69 || frame.ID == 70 {
-							continue
-						}
-						if frame.ID == 71 {
-							if sendPayload(1, 71, worldState.cardSnapshot()) != nil {
+					if worldState != nil && worldState.role.ID != 0 {
+						charLvl := characterLevelFromState(worldState.role.State)
+						if digestBody, de := storyDigestLevelOnEntry(characters.Store, developmentAccount, worldState.role.ID, charLvl); de == nil && len(digestBody) > 0 {
+							if err = sendPayload(0, protocol.NotiStoryDigestLevel, digestBody); err != nil {
 								return
 							}
-							continue
+							event(map[string]any{"kind": "story_digest_level_synced", "character_id": worldState.role.ID, "level": binary.LittleEndian.Uint32(digestBody)})
 						}
-						if frame.ID == 72 {
-							if request, err := protocol.DecodeSettlementExit(plaintext); err == nil {
-								if sendPayload(1, 72, protocol.SettlementExitRefused(request.Option)) != nil {
-									return
-								}
-							}
-							continue
+					}
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdRecordSeenCinematic {
+				if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
+					continue
+				}
+				if cid, decErr := protocol.DecodeRecordSeenCinematic(plaintext); decErr == nil {
+					if recErr := recordSeenCinematic(characters.Store, developmentAccount, cid); recErr == nil {
+						event(map[string]any{"kind": "seen_cinematic_recorded", "cinematic_id": cid})
+					}
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdStoryDigestUpdate {
+				if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
+					continue
+				}
+				var lvl uint32
+				if worldState != nil {
+					if cl := characterLevelFromState(worldState.role.State); cl > 0 {
+						lvl = uint32(cl)
+					}
+				}
+				if lvl == 0 {
+					if role, loadErr := characters.Store.LiveCharacter(developmentAccount, selectedCharacterID); loadErr == nil {
+						if cl := characterLevelFromState(role.State); cl > 0 {
+							lvl = uint32(cl)
 						}
-						if frame.ID == 43 {
-							if request, decodeErr := protocol.DecodePickup(plaintext); decodeErr == nil {
-								body, encodeErr := protocol.PickupRefused(request.Object)
-								if encodeErr != nil || sendPayload(1, 43, body) != nil {
-									return
-								}
-							}
-							continue
+					}
+				}
+				if lvl > 0 {
+					if recErr := recordStoryDigestLevel(characters.Store, selectedCharacterID, lvl); recErr == nil {
+						event(map[string]any{"kind": "story_digest_level_recorded", "character_id": selectedCharacterID, "level": lvl})
+					}
+				}
+				continue
+			}
+			if characterPreference {
+				if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
+					event(map[string]any{"kind": "character_options_rejected", "reason": "not verified and selected"})
+				} else if e := saveCharacterOptions(characters.Store, developmentAccount, selectedCharacterID, plaintext); e != nil {
+					event(map[string]any{"kind": "character_options_rejected", "error": e.Error()})
+				} else {
+					event(map[string]any{"kind": "character_options_saved", "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if bootstrapped && (frame.ID == 3 || frame.ID == 7 || frame.ID == 1301) {
+				if !verified {
+					event(map[string]any{"kind": "menu_rejected", "id": frame.ID, "reason": "checksum failed"})
+					continue
+				}
+				option, e := protocol.DecodeMenuRequest(frame.ID, plaintext)
+				if e != nil {
+					event(map[string]any{"kind": "menu_rejected", "id": frame.ID, "reason": e.Error()})
+					continue
+				}
+				payload := protocol.MenuLeaveSuccess()
+				if frame.ID == 1301 {
+					payload, e = worldState.returnDestination()
+					if e != nil {
+						event(map[string]any{"kind": "village_return_refused", "reason": e.Error()})
+						// Native refusal clears the manager wait at143ca6b3f.
+						payload = protocol.Refusal(4)
+					}
+				}
+				if e = sendPayload(1, frame.ID, payload); e != nil {
+					return
+				}
+				event(map[string]any{"kind": "menu_response", "id": frame.ID, "character_id": selectedCharacterID, "option": option, "plain_hex": hex.EncodeToString(payload)})
+				if frame.ID == 3 || frame.ID == 7 {
+					if notice != nil {
+						gm.bind(notice, 0, 0)
+					}
+					releasePilotRole()
+					selectedCharacterID = 0
+					selectedBasic, selectedAddition = nil, nil
+					clearSelectedWorld(worldState)
+					if frame.ID == 3 {
+						bootstrapped = false
+					}
+				}
+				continue
+			}
+			if characters != nil && bootstrapped && frame.Type == 1 && (frame.ID == 28 || frame.ID == 29 || frame.ID == 331 || frame.ID == protocol.CmdSkillInit || frame.ID == protocol.CmdUseRightChangeGrowType || frame.ID == protocol.CmdReGrowupChange || frame.ID == protocol.CmdChangeGrowType) {
+				if !verified {
+					continue
+				}
+				plan, e := skillState.handle(characters, worldState, frame.ID, plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "skill_refused", "id": frame.ID, "reason": e.Error()})
+					plan = []outboundPacket{{"skill_refused_response", 1, frame.ID, protocol.Refusal(4)}}
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "id": packet.ID, "character_id": selectedCharacterID, "plain_hex": hex.EncodeToString(packet.Payload)})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == 44 && lootService != nil {
+				if !verified {
+					event(map[string]any{"kind": "item_use_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, e := worldState.useStackable(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "item_use_refused", "character_id": worldState.role.ID, "reason": e.Error()})
+					if r, decodeErr := protocol.DecodeUseStackable(plaintext); decodeErr == nil {
+						if e = sendPayload(1, 44, protocol.UseStackableRefused(r)); e != nil {
+							return
 						}
-						// CMD39 failure reads a monster u16; NOTI132 has no generic
-						// command refusal. Never send the generic error shape there.
-						if frame.ID == 39 || frame.ID == 46 || frame.ID == 117 || frame.ID == 132 || frame.ID == 475 {
-							continue
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdUseStackableAction && lootService != nil {
+				if !verified {
+					event(map[string]any{"kind": "item_action_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, e := worldState.useStackableAction(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "item_action_refused", "character_id": worldState.role.ID, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdUseStackableAction, protocol.UseStackableActionRefused(4)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdCreatureEggHatch {
+				if !verified {
+					event(map[string]any{"kind": "creature_egg_hatch_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, e := worldState.handleCreatureEggHatch(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "creature_egg_hatch_error", "character_id": worldState.role.ID, "reason": e.Error()})
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdInstantEmoticon {
+				if !verified {
+					event(map[string]any{"kind": "instant_emoticon_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, e := worldState.handleInstantEmoticon(plaintext)
+				if e != nil {
+					event(map[string]any{"kind": "instant_emoticon_error", "character_id": worldState.role.ID, "reason": e.Error()})
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdWeaponSkinMold {
+				if !verified {
+					event(map[string]any{"kind": "weapon_skin_mold_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, e := worldState.handleWeaponSkinMold(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "weapon_skin_mold_error", "character_id": worldState.role.ID, "reason": e.Error()})
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdSkinStorageEquip {
+				if !verified {
+					event(map[string]any{"kind": "skin_storage_equip_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, e := worldState.handleSkinStorageEquip(plaintext)
+				if e != nil {
+					event(map[string]any{"kind": "skin_storage_equip_error", "character_id": worldState.role.ID, "reason": e.Error()})
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdEmoticonKeywordSave {
+				if !verified {
+					event(map[string]any{"kind": "emoticon_keyword_save_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, e := worldState.handleEmoticonKeywordSave(plaintext)
+				if e != nil {
+					event(map[string]any{"kind": "emoticon_keyword_save_error", "character_id": worldState.role.ID, "reason": e.Error()})
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if characters != nil && bootstrapped && frame.ID == 143 {
+				if !verified || selectedCharacterID == 0 {
+					event(map[string]any{"kind": "tutorial_rejected", "reason": "invalid checksum or no selected character"})
+					continue
+				}
+				r, e := protocol.DecodeTutorialChange(plaintext)
+				if e != nil {
+					event(map[string]any{"kind": "tutorial_rejected", "reason": e.Error()})
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				e = characters.Store.SaveTutorialFlag(ctx, developmentAccount, selectedCharacterID, r.Index, r.Completed)
+				cancel()
+				if e != nil {
+					event(map[string]any{"kind": "tutorial_save_error", "error": e.Error()})
+					continue
+				}
+				if e = sendPayload(1, 143, protocol.TutorialChangeSaved()); e != nil {
+					return
+				}
+				event(map[string]any{"kind": "tutorial_flag_saved", "character_id": selectedCharacterID, "index": r.Index, "completed": r.Completed, "rewards_granted": false})
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == 15 {
+				if !verified {
+					event(map[string]any{"kind": "dungeon_gate_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, e := worldState.dungeonGate(plaintext)
+				if e != nil {
+					event(map[string]any{"kind": "dungeon_gate_rejected", "reason": e.Error()})
+					if e = sendPayload(1, 15, protocol.Refusal(4)); e != nil {
+						return
+					}
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "dungeon_encode_error", "error": e.Error()})
+					continue
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID, "plain_hex": hex.EncodeToString(p.Payload)})
+				}); e != nil {
+					event(map[string]any{"kind": "dungeon_write_error", "error": e.Error()})
+					return
+				}
+				worldState.selectingDungeon = true
+				worldState.pixelWorldFight, worldState.pixelOpenedDay = nil, ""
+				continue
+			}
+			if bootstrapped && selectedCharacterID == 0 && selectAck[frame.ID] > 0 {
+				// Keep explicitly configured character-selection responses scoped
+				// to the roster, before the selected character's command handlers.
+				size := selectAck[frame.ID]
+				if size < 1 {
+					size = 1
+				}
+				payload := append([]byte{1}, make([]byte, size-1)...)
+				if e := sendPayload(1, frame.ID, payload); e != nil {
+					return
+				}
+				event(map[string]any{"kind": "select_ack_sent", "id": frame.ID, "bytes": size, "verified": verified})
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == 217 {
+				// v2.24 CMD217 is OVERFLOW_INFO. It can follow an unreadable
+				// server packet while the client is still on the selection screen.
+				event(map[string]any{"kind": "client_overflow_info", "id": frame.ID, "verified": verified, "character_id": worldState.role.ID, "plain_hex": hex.EncodeToString(plaintext)})
+				continue
+			}
+			if worldState != nil && bootstrapped && (frame.ID == 16 || frame.ID == 37 || frame.ID == 39 || frame.ID == 42 || frame.ID == 43 || frame.ID == 45 || frame.ID == 46 || frame.ID == 69 || frame.ID == 70 || frame.ID == 71 || frame.ID == 72 || frame.ID == 117 || frame.ID == 132 || frame.ID == 475) {
+				if !verified {
+					event(map[string]any{"kind": "dungeon_request_rejected", "id": frame.ID, "reason": "checksum failed"})
+					continue
+				}
+				var plan []outboundPacket
+				var pending *dungeon.Session
+				var e error
+				switch frame.ID {
+				case 16:
+					pending, plan, e = worldState.selectDungeon(plaintext)
+				case 37:
+					plan, e = worldState.finishDungeonLoading(plaintext)
+				case 39:
+					plan, e = worldState.monsterDeath(plaintext)
+				case 43:
+					plan, e = worldState.pickup(plaintext)
+				case 117:
+					plan, e = worldState.bossCheck(plaintext)
+				case 475:
+					plan, e = worldState.lorienFinale(plaintext)
+				case 45:
+					pending, plan, e = worldState.moveDungeonRoom(plaintext)
+				case 46:
+					plan, e = worldState.dungeonResult(plaintext)
+				case 69, 70:
+					plan, e = worldState.cardStage(frame.ID, plaintext)
+				case 71:
+					plan, e = worldState.cardPick(plaintext)
+				case 72:
+					pending, plan, e = worldState.settlementExit(plaintext)
+				case 132:
+					plan, e = worldState.returnFromDungeonSelection(plaintext)
+				case 42:
+					if len(plaintext) != 0 {
+						e = fmt.Errorf("unexpected give-up body")
+					} else {
+						plan, e = worldState.leaveDungeon()
+					}
+				}
+				if e != nil {
+					info := map[string]any{"kind": "dungeon_request_refused", "id": frame.ID, "reason": e.Error()}
+					if frame.ID == 16 {
+						if r, err := protocol.DecodeDungeonSelection(plaintext); err == nil {
+							info["dungeon_id"] = r.ID
+							info["difficulty"] = r.Difficulty
+							info["worldmap"] = worldState.gateWorldmap()
+							info["level"] = worldState.level
 						}
-						if e = sendPayload(1, frame.ID, protocol.Refusal(4)); e != nil {
+					}
+					event(info)
+					if frame.ID == 69 || frame.ID == 70 {
+						continue
+					}
+					if frame.ID == 71 {
+						if sendPayload(1, 71, worldState.cardSnapshot()) != nil {
 							return
 						}
 						continue
 					}
-					prepared, e := preparePackets(keys, plan)
-					if e != nil {
-						event(map[string]any{"kind": "dungeon_encode_error", "error": e.Error()})
-						// Domain state may already be committed. Close this failed
-						// transport and restore from storage on reconnect.
-						return
-					}
-					c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-					if e = writePackets(c, prepared, func(p preparedPacket) {
-						event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID, "plain_hex": hex.EncodeToString(p.Payload)})
-					}); e != nil {
-						return
-					}
-					if pending != nil {
-						if frame.ID == 16 || frame.ID == 72 {
-							worldState.deathSent = map[uint16]bool{}
-							worldState.drops = nil
-							worldState.resetCards()
+					if frame.ID == 72 {
+						if request, err := protocol.DecodeSettlementExit(plaintext); err == nil {
+							if sendPayload(1, 72, protocol.SettlementExitRefused(request.Option)) != nil {
+								return
+							}
 						}
-						worldState.activeDungeon = pending
-						worldState.wornScenePending = true // next accepted town position, after leaving this dungeon
+						continue
+					}
+					if frame.ID == 43 {
+						if request, decodeErr := protocol.DecodePickup(plaintext); decodeErr == nil {
+							body, encodeErr := protocol.PickupRefused(request.Object)
+							if encodeErr != nil || sendPayload(1, 43, body) != nil {
+								return
+							}
+						}
+						continue
+					}
+					// CMD39 failure reads a monster u16; NOTI132 has no generic
+					// command refusal. Never send the generic error shape there.
+					if frame.ID == 39 || frame.ID == 46 || frame.ID == 117 || frame.ID == 132 || frame.ID == 475 {
+						continue
+					}
+					if e = sendPayload(1, frame.ID, protocol.Refusal(4)); e != nil {
+						return
+					}
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "dungeon_encode_error", "error": e.Error()})
+					// Domain state may already be committed. Close this failed
+					// transport and restore from storage on reconnect.
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID, "plain_hex": hex.EncodeToString(p.Payload)})
+				}); e != nil {
+					return
+				}
+				if pending != nil {
+					if frame.ID == 16 || frame.ID == 72 {
+						worldState.deathSent = map[uint16]bool{}
+						worldState.drops = nil
+						worldState.resetCards()
+					}
+					worldState.activeDungeon = pending
+					worldState.wornScenePending = true // next accepted town position, after leaving this dungeon
+					worldState.completionSent = false
+					worldState.resultSent = false
+					worldState.selectingDungeon = false
+					event(map[string]any{"kind": "dungeon_session_started", "dungeon": pending.Definition.ID, "maze": pending.Maze.Index, "map": pending.Room.Map, "monsters": len(pending.Monsters), "quests_changed": false})
+				}
+				if frame.ID == 37 {
+					worldState.activeDungeon.Loaded = true
+				}
+				for _, p := range plan {
+					if p.Name == "solo_party_initialized" {
+						worldState.soloPartyReady = true
+					}
+					if p.Name == "card_scroll_ack" {
+						worldState.cardScrolled = true
+					}
+					if p.Name == "card_layout_ack" {
+						worldState.cardLayoutSent = true
+					}
+					if p.Name == "settlement_exit_ack" && pending == nil {
+						worldState.activeDungeon = nil
+						worldState.drops = nil
+						worldState.deathSent = nil
 						worldState.completionSent = false
 						worldState.resultSent = false
-						worldState.selectingDungeon = false
-						event(map[string]any{"kind": "dungeon_session_started", "dungeon": pending.Definition.ID, "maze": pending.Maze.Index, "map": pending.Room.Map, "monsters": len(pending.Monsters), "quests_changed": false})
+						worldState.resetCards()
+						worldState.selectingDungeon = p.Payload[2] == 1
 					}
-					if frame.ID == 37 {
-						worldState.activeDungeon.Loaded = true
-					}
-					for _, p := range plan {
-						if p.Name == "solo_party_initialized" {
-							worldState.soloPartyReady = true
+					if p.Name == "monster_death_confirmed" {
+						if worldState.deathSent == nil {
+							worldState.deathSent = map[uint16]bool{}
 						}
-						if p.Name == "card_scroll_ack" {
-							worldState.cardScrolled = true
-						}
-						if p.Name == "card_layout_ack" {
-							worldState.cardLayoutSent = true
-						}
-						if p.Name == "settlement_exit_ack" && pending == nil {
-							worldState.activeDungeon = nil
-							worldState.drops = nil
-							worldState.deathSent = nil
-							worldState.completionSent = false
-							worldState.resultSent = false
-							worldState.resetCards()
-							worldState.selectingDungeon = p.Payload[2] == 1
-						}
-						if p.Name == "monster_death_confirmed" {
-							if worldState.deathSent == nil {
-								worldState.deathSent = map[uint16]bool{}
-							}
-							entity := uint16(p.Payload[0]) | uint16(p.Payload[1])<<8
-							worldState.deathSent[entity] = true
-							if worldState.drops != nil && len(worldState.drops.Skipped[entity]) > 0 {
-								event(map[string]any{"kind": "drop_rules_pending", "entity": entity, "rules": worldState.drops.Skipped[entity]})
-							}
-						}
-						if p.Name == "dungeon_clear_enabled" {
-							worldState.completionSent = true
-						}
-						if p.Name == "dungeon_clear_reward" {
-							worldState.resultSent = true
+						entity := uint16(p.Payload[0]) | uint16(p.Payload[1])<<8
+						worldState.deathSent[entity] = true
+						if worldState.drops != nil && len(worldState.drops.Skipped[entity]) > 0 {
+							event(map[string]any{"kind": "drop_rules_pending", "entity": entity, "rules": worldState.drops.Skipped[entity]})
 						}
 					}
-					if frame.ID == 42 {
-						worldState.activeDungeon = nil
+					if p.Name == "dungeon_clear_enabled" {
+						worldState.completionSent = true
 					}
-					if frame.ID == 42 || frame.ID == 132 {
-						worldState.selectingDungeon = false
+					if p.Name == "dungeon_clear_reward" {
+						worldState.resultSent = true
 					}
+				}
+				if frame.ID == 42 {
+					worldState.activeDungeon = nil
+				}
+				if frame.ID == 42 || frame.ID == 132 {
+					worldState.selectingDungeon = false
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == 191 && verified {
+				r, e := protocol.DecodeStoryPause(plaintext)
+				if e != nil || worldState.activeDungeon == nil || worldState.role.ID == 0 {
+					event(map[string]any{"kind": "story_pause_refused", "reason": "invalid state or absent owned dungeon"})
 					continue
 				}
-				if worldState != nil && bootstrapped && frame.ID == 191 && verified {
-					r, e := protocol.DecodeStoryPause(plaintext)
-					if e != nil || worldState.activeDungeon == nil || worldState.role.ID == 0 {
-						event(map[string]any{"kind": "story_pause_refused", "reason": "invalid state or absent owned dungeon"})
-						continue
-					}
-					p, e := protocol.StoryPauseNotice(worldState.role.WireID, r)
-					if e != nil {
-						continue
-					}
-					if e = sendPayload(0, 170, p); e != nil {
+				p, e := protocol.StoryPauseNotice(worldState.role.WireID, r)
+				if e != nil {
+					continue
+				}
+				if e = sendPayload(0, 170, p); e != nil {
+					return
+				}
+				event(map[string]any{"kind": "story_pause_restored", "character_id": worldState.role.ID, "state": r.State, "story_kind": r.Kind})
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.Type == 1 && frame.ID == protocol.CmdSeriaReturnTown {
+				if worldState.activeDungeon != nil {
+					event(map[string]any{"kind": "dungeon_world_request_pending", "id": frame.ID, "origin_preserved": true})
+					continue
+				}
+				if !verified {
+					event(map[string]any{"kind": "world_rejected", "id": frame.ID, "error": "checksum rejected"})
+					continue
+				}
+				if e := worldState.handleSeriaReturnTown(sendPayload, event); e != nil {
+					event(map[string]any{"kind": "world_error", "id": frame.ID, "error": e.Error()})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && (frame.ID == 35 || frame.ID == 36) {
+				if worldState.activeDungeon != nil {
+					event(map[string]any{"kind": "dungeon_world_request_pending", "id": frame.ID, "origin_preserved": true})
+					continue
+				}
+				if !verified {
+					event(map[string]any{"kind": "world_rejected", "id": frame.ID, "error": "checksum rejected"})
+					continue
+				}
+				if e := worldState.handle(frame.ID, plaintext, sendPayload, event); e != nil {
+					event(map[string]any{"kind": "world_error", "id": frame.ID, "error": e.Error()})
+				}
+				continue
+			}
+			if questService != nil && bootstrapped && frame.ID == 33 && worldState != nil && verified {
+				plan, e := worldState.questInteraction(plaintext)
+				if e != nil {
+					event(map[string]any{"kind": "quest_interaction_refused", "reason": e.Error()})
+					continue
+				}
+				for _, p := range plan {
+					if e = sendPayload(p.Kind, p.ID, p.Payload); e != nil {
 						return
 					}
-					event(map[string]any{"kind": "story_pause_restored", "character_id": worldState.role.ID, "state": r.State, "story_kind": r.Kind})
+					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID})
+				}
+				continue
+			}
+			if questService != nil && bootstrapped && frame.ID == 34 {
+				if !verified || worldState.role.ID == 0 {
+					event(map[string]any{"kind": "quest_rejected", "error": "invalid checksum or no character"})
 					continue
 				}
-				if worldState != nil && bootstrapped && (frame.ID == 35 || frame.ID == 36) {
-					if worldState.activeDungeon != nil {
-						event(map[string]any{"kind": "dungeon_world_request_pending", "id": frame.ID, "origin_preserved": true})
-						continue
-					}
-					if !verified {
-						event(map[string]any{"kind": "world_rejected", "id": frame.ID, "error": "checksum rejected"})
-						continue
-					}
-					if e := worldState.handle(frame.ID, plaintext, sendPayload, event); e != nil {
-						event(map[string]any{"kind": "world_error", "id": frame.ID, "error": e.Error()})
-					}
+				r, e := protocol.DecodeQuestSubmit(plaintext)
+				if e != nil {
+					event(map[string]any{"kind": "quest_rejected", "error": e.Error()})
 					continue
 				}
-				if questService != nil && bootstrapped && frame.ID == 33 && worldState != nil && verified {
-					plan, e := worldState.questInteraction(plaintext)
-					if e != nil {
-						event(map[string]any{"kind": "quest_interaction_refused", "reason": e.Error()})
-						continue
-					}
-					for _, p := range plan {
-						if e = sendPayload(p.Kind, p.ID, p.Payload); e != nil {
-							return
-						}
-						event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID})
-					}
-					continue
-				}
-				if questService != nil && bootstrapped && frame.ID == 34 {
-					if !verified || worldState.role.ID == 0 {
-						event(map[string]any{"kind": "quest_rejected", "error": "invalid checksum or no character"})
-						continue
-					}
-					r, e := protocol.DecodeQuestSubmit(plaintext)
-					if e != nil {
-						event(map[string]any{"kind": "quest_rejected", "error": e.Error()})
-						continue
-					}
-					plan, e := worldState.finishQuest(r)
-					if e != nil {
-						event(map[string]any{"kind": "quest_submit_refused", "character_id": worldState.role.ID, "quest": r.ID, "reason": e.Error()})
-						if e = sendPayload(1, 34, protocol.QuestSubmitRefused()); e != nil {
-							return
-						}
-						continue
-					}
-					prepared, e := preparePackets(keys, plan)
-					if e != nil {
-						event(map[string]any{"kind": "quest_submit_encode_error", "error": e.Error()})
+				plan, e := worldState.finishQuest(r)
+				if e != nil {
+					event(map[string]any{"kind": "quest_submit_refused", "character_id": worldState.role.ID, "quest": r.ID, "reason": e.Error()})
+					if e = sendPayload(1, 34, protocol.QuestSubmitRefused()); e != nil {
 						return
 					}
-					if e = writePackets(c, prepared, func(p preparedPacket) {
-						event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "quest": r.ID})
-					}); e != nil {
-						event(map[string]any{"kind": "quest_submit_write_error", "quest": r.ID, "error": e.Error()})
-						return
-					}
-					if worldState.answeredQuests == nil {
-						worldState.answeredQuests = map[uint16]bool{}
-					}
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "quest_submit_encode_error", "error": e.Error()})
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "quest": r.ID})
+				}); e != nil {
+					event(map[string]any{"kind": "quest_submit_write_error", "quest": r.ID, "error": e.Error()})
+					return
+				}
+				if worldState.answeredQuests == nil {
+					worldState.answeredQuests = map[uint16]bool{}
+				}
+				if en := questService.Index().Entries[uint32(r.ID)]; en != nil && en.Repeatable != "" {
+					delete(acceptedReplies, r.ID)
+					delete(worldState.answeredQuests, r.ID)
+				} else {
 					worldState.answeredQuests[r.ID] = true
+				}
+				continue
+			}
+			if questService != nil && bootstrapped && (frame.ID == 31 || frame.ID == 32) {
+				if !verified || worldState.role.ID == 0 {
+					event(map[string]any{"kind": "quest_rejected", "error": "invalid checksum or no selected character"})
 					continue
 				}
-				if questService != nil && bootstrapped && (frame.ID == 31 || frame.ID == 32) {
-					if !verified || worldState.role.ID == 0 {
-						event(map[string]any{"kind": "quest_rejected", "error": "invalid checksum or no selected character"})
-						continue
-					}
-					qid, e := protocol.DecodeQuestRequest(frame.ID, plaintext)
-					if e != nil {
-						event(map[string]any{"kind": "quest_rejected", "error": e.Error()})
-						continue
-					}
-					// Re-ACKing an accepted child on a reliable connection repeatedly reopens its tracker.
-					if frame.ID == 31 && acceptedReplies[qid] {
-						continue
-					}
+				qid, e := protocol.DecodeQuestRequest(frame.ID, plaintext)
+				if e != nil {
+					event(map[string]any{"kind": "quest_rejected", "error": e.Error()})
+					continue
+				}
+				if isSpacetimeQuest(qid) {
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					var response []byte
-					if frame.ID == 31 {
-						var state storage.QuestState
-						state, e = questService.Accept(ctx, worldState.role, qid)
-						response = protocol.QuestAccepted(qid, state.Progress)
-					} else {
-						e = characters.Store.AbandonQuest(ctx, developmentAccount, worldState.role.ID, qid)
-						response = protocol.QuestAbandoned(qid)
+					op := storage.SpacetimeQuestAccept
+					if frame.ID == 32 {
+						op = storage.SpacetimeQuestAbandon
 					}
+					plan, err := worldState.handleSpacetimeQuest(ctx, qid, op, time.Now())
 					cancel()
-					if e != nil {
-						event(map[string]any{"kind": "quest_rejected", "quest": qid, "error": e.Error()})
+					if err != nil {
+						event(map[string]any{"kind": "spacetime_quest_refused", "quest": qid, "error": err.Error()})
 						continue
 					}
-					if e = sendPayload(1, frame.ID, response); e != nil {
-						return
-					}
-					if frame.ID == 31 {
-						acceptedReplies[qid] = true
-					} else {
-						delete(acceptedReplies, qid)
-						delete(worldState.answeredQuests, qid)
-					}
-					event(map[string]any{"kind": "quest_saved_and_sent", "character_id": worldState.role.ID, "quest": qid, "operation": frame.ID, "plain_hex": hex.EncodeToString(response), "client_acceptance": "pending"})
-					if frame.ID == 31 {
-						// A quest is normally accepted while standing at the
-						// very NPC it names, so its objective can already be
-						// satisfied the moment it is accepted.
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						e = worldState.settleProximityObjectives(ctx, sendPayload, event)
-						cancel()
-						if e != nil {
+					for _, p := range plan {
+						if sendPayload(p.Kind, p.ID, p.Payload) != nil {
 							return
 						}
 					}
-					ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-					list, le := worldState.availableQuestPayload(ctx2)
-					cancel2()
-					if le != nil {
-						event(map[string]any{"kind": "available_quests_refresh_error", "error": le.Error()})
-					} else if le = sendPayload(0, 21, list); le != nil {
-						return
-					}
-					// Publish the authoritative parent + child after updating the
-					// offered list. Reopening the quest book must not be required.
-					if qid == 3157 {
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						plan, te := worldState.activeTracker(ctx, "mirkwood_tracker_refresh")
-						cancel()
-						if te != nil {
-							event(map[string]any{"kind": "mirkwood_tracker_error", "error": te.Error()})
-							continue
-						}
-						for _, p := range plan {
-							if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-								return
-							}
-							event(map[string]any{"kind": p.Name, "character_id": selectedCharacterID, "quest": qid, "plain_hex": hex.EncodeToString(p.Payload)})
-						}
-					}
-
 					continue
 				}
-				if characters != nil && bootstrapped && frame.ID == 4 && selectProbe != nil {
-					if !verified {
-						event(map[string]any{"kind": "select_rejected", "error": "checksum or cipher rejected"})
-						continue
-					}
+				// Re-ACKing an accepted child on a reliable connection repeatedly reopens its tracker.
+				if frame.ID == 31 && acceptedReplies[qid] {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				var response []byte
+				if frame.ID == 31 {
+					var state storage.QuestState
+					state, e = questService.Accept(ctx, worldState.role, qid)
+					response = protocol.QuestAccepted(qid, state.Progress)
+				} else {
+					e = characters.Store.AbandonQuest(ctx, developmentAccount, worldState.role.ID, qid)
+					response = protocol.QuestAbandoned(qid)
+				}
+				cancel()
+				if e != nil {
+					event(map[string]any{"kind": "quest_rejected", "quest": qid, "error": e.Error()})
+					continue
+				}
+				if e = sendPayload(1, frame.ID, response); e != nil {
+					return
+				}
+				if frame.ID == 31 {
+					acceptedReplies[qid] = true
+				} else {
+					delete(acceptedReplies, qid)
+					delete(worldState.answeredQuests, qid)
+				}
+				event(map[string]any{"kind": "quest_saved_and_sent", "character_id": worldState.role.ID, "quest": qid, "operation": frame.ID, "plain_hex": hex.EncodeToString(response), "client_acceptance": "pending"})
+				if frame.ID == 31 {
+					// A quest is normally accepted while standing at the
+					// very NPC it names, so its objective can already be
+					// satisfied the moment it is accepted.
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					beforeSelect := gm.beforeSelect()
-					role, e := characters.Select(ctx, developmentAccount, plaintext)
+					e = worldState.settleProximityObjectives(ctx, sendPayload, event)
 					cancel()
 					if e != nil {
-						event(map[string]any{"kind": "select_rejected", "error": e.Error()})
-						continue
+						return
 					}
-					clear(acceptedReplies)
-					profile := *selectProbe
-					ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-					profile.TutorialCompleted, e = characters.Store.TutorialFlags(ctx, developmentAccount, role.ID)
+				}
+				ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+				list, le := worldState.availableQuestPayload(ctx2)
+				cancel2()
+				if le != nil {
+					event(map[string]any{"kind": "available_quests_refresh_error", "error": le.Error()})
+				} else if le = sendPayload(0, 21, list); le != nil {
+					return
+				}
+				// Publish the authoritative parent + child after updating the
+				// offered list. Reopening the quest book must not be required.
+				if qid == 3157 {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					plan, te := worldState.activeTracker(ctx, "mirkwood_tracker_refresh")
 					cancel()
-					if e != nil {
-						event(map[string]any{"kind": "tutorial_restore_error", "error": e.Error()})
+					if te != nil {
+						event(map[string]any{"kind": "mirkwood_tracker_error", "error": te.Error()})
 						continue
 					}
-					event(map[string]any{"kind": "tutorial_flags_restored", "character_id": role.ID, "completed": profile.TutorialCompleted})
-					profile.CreatedTime = uint32(role.CreatedAt.Unix())
-					// Cera is an account balance the client reads from this
-					// response. Without this it stayed at the configured zero,
-					// so an operator top-up could never be seen in game.
-					ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-					cera, ce := characters.Store.AccountCera(ctx, developmentAccount)
-					cancel()
-					if ce != nil {
-						event(map[string]any{"kind": "cera_restore_error", "error": ce.Error()})
-						continue
+					for _, p := range plan {
+						if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+							return
+						}
+						event(map[string]any{"kind": p.Name, "character_id": selectedCharacterID, "quest": qid, "plain_hex": hex.EncodeToString(p.Payload)})
 					}
-					if cera > 0xffffffff {
-						cera = 0xffffffff
-					}
-					profile.Cash = uint32(cera)
-					premiums, pe := characters.Store.NeoPremiumSeconds(developmentAccount)
-					if pe != nil {
-						event(map[string]any{"kind": "premium_restore_error", "reason": pe.Error()})
-						continue
-					}
-					profile.Premium = nil
-					for _, v := range premiums {
-						profile.Premium = append(profile.Premium, protocol.US224Premium{Kind: v.Kind, Seconds: v.Seconds})
-					}
+				}
 
-					event(map[string]any{"kind": "cera_restored", "account": developmentAccount, "cera": profile.Cash})
-					// This loopback probe has one development account. A shared
-					// multiplayer world will allocate its own unique actor IDs.
-					profile.ActorServerID = role.WireID
-					var fatiguePayload []byte
-					if fatigueService != nil {
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						fp, err := fatigueService.State(ctx, developmentAccount, role.ID, time.Now())
-						cancel()
-						if err != nil {
-							event(map[string]any{"kind": "fatigue_restore_error", "error": err.Error()})
-							continue
-						}
-						profile.Fatigue = [3]uint16{fp.Used, fp.Limit, fp.UsedMax}
-						fatiguePayload, err = protocol.Fatigue(fp.Used, fp.Limit, fp.UsedMax)
-						if err != nil {
-							event(map[string]any{"kind": "fatigue_restore_error", "error": err.Error()})
-							continue
-						}
-						event(map[string]any{"kind": "fatigue_restored", "character_id": role.ID, "state": fp})
+				continue
+			}
+			if characters != nil && bootstrapped && frame.ID == 4 && selectProbe != nil {
+				if !verified {
+					event(map[string]any{"kind": "select_rejected", "error": "checksum or cipher rejected"})
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				beforeSelect := gm.beforeSelect()
+				role, e := characters.Select(ctx, developmentAccount, plaintext)
+				cancel()
+				if e != nil {
+					event(map[string]any{"kind": "select_rejected", "error": e.Error()})
+					continue
+				}
+				if *townAuctionPilot && pilotRole != role.ID {
+					if selectedCharacterID != 0 {
+						event(map[string]any{"kind": "select_rejected", "error": "leave the current role before selecting another"})
+						return
 					}
-					if questService != nil {
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						profile.ActiveQuests, e = questService.Active(ctx, role)
-						cancel()
-						if e != nil {
-							// A character saved against an older archive must not be
-							// shown under the new source's quests, and a restore gap
-							// must not block town entry. Record the gap and enter with
-							// an empty active list; no legacy state is rewritten.
-							event(map[string]any{"kind": "quest_restore_rejected", "error": e.Error(), "character_id": role.ID})
-							profile.ActiveQuests = nil
-							e = nil
+					if _, busy := townAuctionRoleWriters.LoadOrStore(role.ID, struct{}{}); busy {
+						event(map[string]any{"kind": "select_rejected", "error": "pilot role already selected on another connection"})
+						return
+					}
+					releasePilotRole()
+					pilotRole = role.ID
+				}
+				clear(acceptedReplies)
+				profile := *selectProbe
+				ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+				profile.TutorialCompleted, e = characters.Store.TutorialFlags(ctx, developmentAccount, role.ID)
+				cancel()
+				if e != nil {
+					event(map[string]any{"kind": "tutorial_restore_error", "error": e.Error()})
+					continue
+				}
+				event(map[string]any{"kind": "tutorial_flags_restored", "character_id": role.ID, "completed": profile.TutorialCompleted})
+				profile.CreatedTime = uint32(role.CreatedAt.Unix())
+				// Cera is an account balance the client reads from this
+				// response. Without this it stayed at the configured zero,
+				// so an operator top-up could never be seen in game.
+				ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+				cera, entryMileage, ce := characters.Store.AccountBalances(ctx, developmentAccount)
+				cancel()
+				if ce != nil {
+					event(map[string]any{"kind": "cera_restore_error", "error": ce.Error()})
+					continue
+				}
+				if cera > 0xffffffff {
+					cera = 0xffffffff
+				}
+				profile.Cash = uint32(cera)
+				premiums, pe := characters.Store.NeoPremiumSeconds(developmentAccount)
+				if pe != nil {
+					event(map[string]any{"kind": "premium_restore_error", "reason": pe.Error()})
+					continue
+				}
+				profile.Premium = nil
+				for _, v := range premiums {
+					profile.Premium = append(profile.Premium, protocol.US224Premium{Kind: v.Kind, Seconds: v.Seconds})
+				}
+
+				event(map[string]any{"kind": "cera_restored", "account": developmentAccount, "cera": profile.Cash})
+				// This loopback probe has one development account. A shared
+				// multiplayer world will allocate its own unique actor IDs.
+				profile.ActorServerID = role.WireID
+				var fatiguePayload []byte
+				var fatigueExpressPayload []byte
+				if fatigueService != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					fp, err := fatigueService.State(ctx, developmentAccount, role.ID, time.Now())
+					cancel()
+					if err != nil {
+						event(map[string]any{"kind": "fatigue_restore_error", "error": err.Error()})
+						continue
+					}
+					profile.Fatigue = [3]uint16{fp.Used, fp.Limit, fp.UsedMax}
+					fatiguePayload, err = protocol.Fatigue(fp.Used, fp.Limit, fp.UsedMax)
+					if err != nil {
+						event(map[string]any{"kind": "fatigue_restore_error", "error": err.Error()})
+						continue
+					}
+					fatigueExpressPayload = protocol.FatigueExpressStatus(fp.Express, 100)
+					event(map[string]any{"kind": "fatigue_restored", "character_id": role.ID, "state": fp})
+				}
+				if questService != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					if role.ConfigVersion == questService.Catalog.Source.Checksum {
+						if _, refreshErr := questService.RefreshLedger(ctx, role); refreshErr != nil {
+							event(map[string]any{"kind": "quest_restore_ledger_error", "error": refreshErr.Error(), "character_id": role.ID})
 						}
 					}
-					var basic []byte
-					var addition []byte
-					var statProbe []byte
-					var statResend []byte
-					var vaultPayload []byte
-					if vaultService != nil {
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						vaultPayload, e = vaultService.Bootstrap(ctx, role)
-						cancel()
-						if e != nil {
-							event(map[string]any{"kind": "vault_entry_rejected", "error": e.Error()})
-							continue
+					profile.ActiveQuests, e = questService.Active(ctx, role)
+					if e == nil && worldState != nil && worldState.spacetime != nil {
+						if q, _, err := worldState.readSpacetimeQuestParts(ctx, role, time.Now()); err == nil {
+							profile.ActiveQuests = appendSpacetimeActive(profile.ActiveQuests, q)
 						}
 					}
-					var areaPayload []byte
-					if *townProbeFile != "" {
-						var state character.State
-						if e = json.Unmarshal(role.State, &state); e != nil || !townCatalog.Allows(state.Level, townPolicy.X, townPolicy.Y) {
-							event(map[string]any{"kind": "town_entry_rejected", "error": "character level or spawn policy incompatible with source area"})
-							continue
-						}
-						areaPayload, e = protocol.AreaUsers(townCatalog.TownID, townCatalog.AreaID, []protocol.AreaUser{{ActorServerID: role.WireID, X: townPolicy.X, Y: townPolicy.Y, Flags: townPolicy.Flags}})
-						if e != nil {
-							event(map[string]any{"kind": "town_entry_error", "error": e.Error()})
-							continue
-						}
+					cancel()
+					if e != nil {
+						// A character saved against an older archive must not be
+						// shown under the new source's quests, and a restore gap
+						// must not block town entry. Record the gap and enter with
+						// an empty active list; no legacy state is rewritten.
+						event(map[string]any{"kind": "quest_restore_rejected", "error": e.Error(), "character_id": role.ID})
+						profile.ActiveQuests = nil
+						e = nil
 					}
-					if *entryBasicProbe {
-						basic, e = characters.EntryBasicProbe(role, channelCtx)
-						if e != nil {
-							event(map[string]any{"kind": "entry_basic_error", "error": e.Error()})
-							continue
-						}
+				}
+				var basic []byte
+				var addition []byte
+				var statProbe []byte
+				var statResend []byte
+				var vaultPayload []byte
+				var vault2Payload []byte
+				var accountVaultPayload []byte
+				if vaultService != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					vaultPayload, vault2Payload, accountVaultPayload, e = vaultService.BootstrapAll(ctx, role)
+					cancel()
+					if e != nil {
+						event(map[string]any{"kind": "vault_entry_rejected", "error": e.Error()})
+						continue
 					}
-					if *entryAdditionProbe && *entryAdditionMarker {
-						// Semantic recovery: the US100 build reads a different
-						// mode-1 entry than the 2.38 layout; markers plus a
-						// frida read trace map the fields.
-						addition, e = protocol.UserInfoAdditionMarkerUS100(role.WireID, 0x1122334455667788)
-						if e != nil {
-							event(map[string]any{"kind": "entry_addition_error", "error": e.Error()})
-							continue
+				}
+				var areaPayload []byte
+				if *townProbeFile != "" {
+					var state character.State
+					if e = json.Unmarshal(role.State, &state); e != nil || !townCatalog.Allows(state.Level, townPolicy.X, townPolicy.Y) {
+						event(map[string]any{"kind": "town_entry_rejected", "error": "character level or spawn policy incompatible with source area"})
+						continue
+					}
+					areaPayload, e = protocol.AreaUsers(townCatalog.TownID, townCatalog.AreaID, []protocol.AreaUser{{ActorServerID: role.WireID, X: townPolicy.X, Y: townPolicy.Y, Flags: townPolicy.Flags}})
+					if e != nil {
+						event(map[string]any{"kind": "town_entry_error", "error": e.Error()})
+						continue
+					}
+				}
+				if *entryBasicProbe {
+					basic, e = characters.EntryBasicProbe(role, channelCtx)
+					if e != nil {
+						event(map[string]any{"kind": "entry_basic_error", "error": e.Error()})
+						continue
+					}
+				}
+				if *entryAdditionProbe && *entryAdditionMarker {
+					// Semantic recovery: the US100 build reads a different
+					// mode-1 entry than the 2.38 layout; markers plus a
+					// frida read trace map the fields.
+					addition, e = protocol.UserInfoAdditionMarkerUS100(role.WireID, 0x1122334455667788)
+					if e != nil {
+						event(map[string]any{"kind": "entry_addition_error", "error": e.Error()})
+						continue
+					}
+				} else if *entryNoneLong > 0 {
+					addition, e = protocol.UserInfoAdditionNoneLongUS100(role.WireID, *entryNoneLong)
+					if e != nil {
+						event(map[string]any{"kind": "entry_addition_error", "error": e.Error()})
+						addition = nil
+					}
+				} else if *entryNone {
+					addition = protocol.UserInfoAdditionNoneAppearanceUS100(role.WireID)
+				} else if *entryLong > 0 {
+					addition, e = protocol.UserInfoAdditionLongUS100(role.WireID, *entryLong)
+					if e != nil {
+						event(map[string]any{"kind": "entry_addition_error", "error": e.Error()})
+						addition = nil
+					}
+				} else if *entryRamp {
+					// Entry-phase probe: the block's semantics cannot be
+					// tested mid-session because the client settles stats
+					// only while it creates the actor.
+					addition = protocol.UserInfoAdditionRampUS100(role.WireID)
+				} else if *entryStub {
+					// Legacy comparison mode omits local character attributes.
+					addition = protocol.UserInfoAdditionStubUS100()
+				} else if *entryAdditionProbe {
+					// A probe payload must never block town entry: report the
+					// error and continue with the rest of the sequence, the
+					// same policy the quest/inventory gaps already use.
+					switch {
+					case *entryAppearanceProbe:
+						// Historical flag: the appearance-filled block is
+						// now the default, so this sends the zero variant.
+						addition, e = characters.EntryAdditionZeroBlockUS100(role)
+					case *entryAdditionHP:
+						if *entryAdditionFlag13 {
+							addition, e = characters.EntryAdditionHPFlag13US100(role)
+						} else {
+							addition, e = characters.EntryAdditionHPMaxUS100(role)
 						}
-					} else if *entryNoneLong > 0 {
-						addition, e = protocol.UserInfoAdditionNoneLongUS100(role.WireID, *entryNoneLong)
-						if e != nil {
-							event(map[string]any{"kind": "entry_addition_error", "error": e.Error()})
-							addition = nil
-						}
-					} else if *entryNone {
-						addition = protocol.UserInfoAdditionNoneAppearanceUS100(role.WireID)
-					} else if *entryLong > 0 {
-						addition, e = protocol.UserInfoAdditionLongUS100(role.WireID, *entryLong)
-						if e != nil {
-							event(map[string]any{"kind": "entry_addition_error", "error": e.Error()})
-							addition = nil
-						}
-					} else if *entryRamp {
-						// Entry-phase probe: the block's semantics cannot be
-						// tested mid-session because the client settles stats
-						// only while it creates the actor.
-						addition = protocol.UserInfoAdditionRampUS100(role.WireID)
-					} else if *entryStub {
-						// Legacy comparison mode omits local character attributes.
+					case *entryAdditionStats:
+						addition, e = characters.EntryAdditionStatsUS100(role)
+					default:
+						addition, e = characters.EntryAdditionUS100(role)
+					}
+					if e != nil {
+						event(map[string]any{"kind": "entry_addition_error", "error": e.Error()})
 						addition = protocol.UserInfoAdditionStubUS100()
-					} else if *entryAdditionProbe {
-						// A probe payload must never block town entry: report the
-						// error and continue with the rest of the sequence, the
-						// same policy the quest/inventory gaps already use.
-						switch {
-						case *entryAppearanceProbe:
-							// Historical flag: the appearance-filled block is
-							// now the default, so this sends the zero variant.
-							addition, e = characters.EntryAdditionZeroBlockUS100(role)
-						case *entryAdditionHP:
-							if *entryAdditionFlag13 {
-								addition, e = characters.EntryAdditionHPFlag13US100(role)
-							} else {
-								addition, e = characters.EntryAdditionHPMaxUS100(role)
-							}
-						case *entryAdditionStats:
-							addition, e = characters.EntryAdditionStatsUS100(role)
-						default:
-							addition, e = characters.EntryAdditionUS100(role)
-						}
-						if e != nil {
-							event(map[string]any{"kind": "entry_addition_error", "error": e.Error()})
-							addition = protocol.UserInfoAdditionStubUS100()
-						}
 					}
-					// The stat probe and the mode report sit AFTER the addition
-					// chain, not inside it: the chain picks the first matching
-					// branch (the marker payload wins over the plain probe), so
-					// anything nested in a later branch never runs. That is how
-					// the mode-6 packet stopped being sent on marker runs.
-					if *entryStatProbe {
-						statProbe, e = characters.EntryStatProbeUS100(role)
-						if e != nil {
-							event(map[string]any{"kind": "entry_stat_error", "error": e.Error()})
-							statProbe = nil
-						}
+				}
+				// The stat probe and the mode report sit AFTER the addition
+				// chain, not inside it: the chain picks the first matching
+				// branch (the marker payload wins over the plain probe), so
+				// anything nested in a later branch never runs. That is how
+				// the mode-6 packet stopped being sent on marker runs.
+				if *entryStatProbe {
+					statProbe, e = characters.EntryStatProbeUS100(role)
+					if e != nil {
+						event(map[string]any{"kind": "entry_stat_error", "error": e.Error()})
+						statProbe = nil
 					}
-					if *entryStatMarker {
-						// Distinctive values in the four u32 slots the mode-6 pair
-						// consumer reads, so a probe can tell whether the client
-						// consumed OUR structure or its own. Small and clean on
-						// purpose: the HUD is the readout, and 777/888 cannot be
-						// confused with the mode-1 block's hp_max×10 values
-						// (1800/1400 by default), so one run names the channel.
-						statProbe, e = protocol.UserInfoStatProbeUS100(role.WireID, statMarkerHP, statMarkerMP)
-						if e != nil {
-							event(map[string]any{"kind": "entry_stat_error", "error": e.Error()})
-							statProbe = nil
-						}
-						// The end-of-sequence resend carries marker+1 so the pair
-						// setters see changed values and run the consumption
-						// chain again — the re-settle that the entry ordering
-						// (settle fires inside mode-0, before any mode-1 apply)
-						// can never provide on its own.
-						statResend, e = protocol.UserInfoStatProbeUS100(role.WireID, statMarkerHP+1, statMarkerMP+1)
-						if e != nil {
-							event(map[string]any{"kind": "entry_stat_error", "error": e.Error()})
-							statResend = nil
-						}
+				}
+				if *entryStatMarker {
+					// Distinctive values in the four u32 slots the mode-6 pair
+					// consumer reads, so a probe can tell whether the client
+					// consumed OUR structure or its own. Small and clean on
+					// purpose: the HUD is the readout, and 777/888 cannot be
+					// confused with the mode-1 block's hp_max×10 values
+					// (1800/1400 by default), so one run names the channel.
+					statProbe, e = protocol.UserInfoStatProbeUS100(role.WireID, statMarkerHP, statMarkerMP)
+					if e != nil {
+						event(map[string]any{"kind": "entry_stat_error", "error": e.Error()})
+						statProbe = nil
 					}
-					addition = protocol.WithUserInfoContext(addition, channelCtx)
-					statProbe = protocol.WithUserInfoContext(statProbe, channelCtx)
-					statResend = protocol.WithUserInfoContext(statResend, channelCtx)
-					// Which entry payloads were actually resolved. The flags overlap
-					// (stub wins over probe, probe is required for marker), so
-					// without this line a run can look like a marker run while
-					// sending the stub.
-					event(map[string]any{"kind": "entry_addition_mode",
-						"probe": *entryAdditionProbe, "marker": *entryAdditionMarker,
-						"stub": *entryStub, "ramp": *entryRamp, "long": *entryLong,
-						"none": *entryNone, "none_long": *entryNoneLong,
-						"stat_probe": *entryStatProbe, "stat_marker": *entryStatMarker,
-						"stat_hp": statMarkerHP, "stat_mp": statMarkerMP,
-						"addition_hp":    *entryAdditionHP,
-						"addition_stats": *entryAdditionStats,
-						"addition_bytes": len(addition), "stat_bytes": len(statProbe)})
-					if worldState != nil {
-						e = worldState.enter(role, storage.WorldPosition{Town: townCatalog.TownID, Area: townCatalog.AreaID, X: townPolicy.X, Y: townPolicy.Y})
-						if e != nil {
-							event(map[string]any{"kind": "world_entry_error", "error": e.Error()})
-							continue
-						}
-						areaPayload, e = worldState.areaPayload()
-						if e != nil {
-							event(map[string]any{"kind": "world_entry_error", "error": e.Error()})
-							continue
-						}
+					// The end-of-sequence resend carries marker+1 so the pair
+					// setters see changed values and run the consumption
+					// chain again — the re-settle that the entry ordering
+					// (settle fires inside mode-0, before any mode-1 apply)
+					// can never provide on its own.
+					statResend, e = protocol.UserInfoStatProbeUS100(role.WireID, statMarkerHP+1, statMarkerMP+1)
+					if e != nil {
+						event(map[string]any{"kind": "entry_stat_error", "error": e.Error()})
+						statResend = nil
 					}
-					payload, e := protocol.SelectProbeSuccess(profile)
+				}
+				addition = protocol.WithUserInfoContext(addition, channelCtx)
+				statProbe = protocol.WithUserInfoContext(statProbe, channelCtx)
+				statResend = protocol.WithUserInfoContext(statResend, channelCtx)
+				// Which entry payloads were actually resolved. The flags overlap
+				// (stub wins over probe, probe is required for marker), so
+				// without this line a run can look like a marker run while
+				// sending the stub.
+				event(map[string]any{"kind": "entry_addition_mode",
+					"probe": *entryAdditionProbe, "marker": *entryAdditionMarker,
+					"stub": *entryStub, "ramp": *entryRamp, "long": *entryLong,
+					"none": *entryNone, "none_long": *entryNoneLong,
+					"stat_probe": *entryStatProbe, "stat_marker": *entryStatMarker,
+					"stat_hp": statMarkerHP, "stat_mp": statMarkerMP,
+					"addition_hp":    *entryAdditionHP,
+					"addition_stats": *entryAdditionStats,
+					"addition_bytes": len(addition), "stat_bytes": len(statProbe)})
+				if worldState != nil {
+					e = worldState.enter(role, storage.WorldPosition{Town: townCatalog.TownID, Area: townCatalog.AreaID, X: townPolicy.X, Y: townPolicy.Y})
+					if e != nil {
+						event(map[string]any{"kind": "world_entry_error", "error": e.Error()})
+						continue
+					}
+					areaPayload, e = worldState.areaPayload()
+					if e != nil {
+						event(map[string]any{"kind": "world_entry_error", "error": e.Error()})
+						continue
+					}
+				}
+				payload, e := protocol.SelectProbeSuccess(profile)
+				if e != nil {
+					event(map[string]any{"kind": "entry_prepare_error", "error": e.Error()})
+					continue
+				}
+				var userArea []byte
+				if worldState != nil && len(areaPayload) > 0 {
+					userArea, e = worldState.userAreaPayload()
 					if e != nil {
 						event(map[string]any{"kind": "entry_prepare_error", "error": e.Error()})
 						continue
 					}
-					var userArea []byte
-					if worldState != nil && len(areaPayload) > 0 {
-						userArea, e = worldState.userAreaPayload()
-						if e != nil {
-							event(map[string]any{"kind": "entry_prepare_error", "error": e.Error()})
-							continue
+				}
+				plan := entryPayloads{Select: payload, Basic: basic, Addition: addition, Stat: statProbe, StatResend: statResend, Vault: vaultPayload, Vault2: vault2Payload, AccountVault: accountVaultPayload, UserArea: userArea, Area: areaPayload, Fatigue: fatiguePayload, FatigueExpress: fatigueExpressPayload, AccountOptions: accountOptionsPayload}
+				var entryAccountMats map[uint32]uint32
+				if characters != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					migratedRole, accountMats, matErr := inventory.MigrateBagCubes(ctx, characters.Store, role)
+					cancel()
+					if matErr != nil {
+						event(map[string]any{"kind": "entry_account_materials_error", "error": matErr.Error(), "character_id": role.ID})
+					} else {
+						role = migratedRole
+						if worldState != nil {
+							worldState.role = role
 						}
-					}
-					plan := entryPayloads{Select: payload, Basic: basic, Addition: addition, Stat: statProbe, StatResend: statResend, Vault: vaultPayload, UserArea: userArea, Area: areaPayload, Fatigue: fatiguePayload, AccountOptions: accountOptionsPayload}
-					if characters != nil {
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						migratedRole, accountMats, matErr := inventory.MigrateBagCubes(ctx, characters.Store, role)
-						cancel()
-						if matErr != nil {
-							event(map[string]any{"kind": "entry_account_materials_error", "error": matErr.Error(), "character_id": role.ID})
-						} else {
-							role = migratedRole
-							if worldState != nil {
-								worldState.role = role
-							}
-							if matPayload, encErr := protocol.US224AccountMaterialsFromMap(true, accountMats); encErr != nil {
+						entryAccountMats = accountMats
+						if epicPieces := filterEpicPieceMaterials(accountMats); len(epicPieces) > 0 {
+							if matPayload, encErr := protocol.US224AccountMaterialsFromMap(true, epicPieces); encErr != nil {
 								event(map[string]any{"kind": "entry_account_materials_error", "error": encErr.Error(), "character_id": role.ID})
 							} else {
 								plan.AccountMaterials = matPayload
 							}
 						}
 					}
-					if wearService != nil {
-						plan.Worn, e = inventory.WornPayload(role.State)
-						if e == nil {
-							plan.WornUpdate, e = inventory.WornSpaceUpdate(role.State)
-						}
-						if e == nil {
-							plan.Avatars, e = inventory.AvatarPayload(role.State)
-						}
-						if e != nil {
-							event(map[string]any{"kind": "entry_worn_error", "error": e.Error()})
-							continue
-						}
+				}
+				if wearService != nil {
+					plan.Worn, e = inventory.WornPayload(role.State)
+					if e == nil {
+						plan.WornUpdate, e = inventory.WornSpaceUpdate(role.State)
 					}
-					if lootService != nil {
-						plan.Inventory, e = lootService.Bootstrap(role)
-						if e != nil {
-							// Same policy as quest/world migration gaps: a bag saved
-							// under an older archive is not reinterpreted, the
-							// character enters with the restore omitted, and the
-							// gap is recorded.
-							event(map[string]any{"kind": "entry_inventory_error", "error": e.Error(), "character_id": role.ID})
-							plan.Inventory = nil
-							e = nil
-						}
+					if e == nil {
+						plan.Avatars, e = inventory.AvatarPayload(role.State)
 					}
-					if progressionService != nil {
-						plan.Experience, e = character.ExperiencePayload(role)
-						if e != nil {
-							event(map[string]any{"kind": "entry_experience_error", "error": e.Error()})
-							continue
-						}
-						if questService != nil {
-							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-							ids, qe := questService.Completed(ctx, role)
-							if qe == nil {
-								plan.CompletedQuests, qe = protocol.CompletedQuests(ids)
-							}
-							if qe == nil {
-								available, ae := questService.Available(ctx, role)
-								if ae != nil {
-									qe = ae
-								} else {
-									plan.AvailableQuests, qe = protocol.AvailableQuests(plan.Experience[0], available)
-								}
-							}
-							cancel()
-							if qe != nil {
-								// Same policy as the active-quest restore above: an
-								// older archive's quest history stays out of this
-								// entry instead of blocking it. The completed and
-								// available lists both go empty.
-								event(map[string]any{"kind": "entry_completed_quests_error", "error": qe.Error(), "character_id": role.ID})
-								plan.CompletedQuests, plan.AvailableQuests = nil, nil
-							}
-						}
+					if e == nil {
+						plan.CreatureInfo, e = inventory.CreatureInfoPayload(role.State)
 					}
-					if len(addition) > 0 {
-						plan.Skills, e = characters.EntrySkills(role)
-						if e != nil {
-							// Skill state saved under an older archive is not
-							// reinterpreted; entry proceeds without the restore and
-							// the gap is recorded.
-							event(map[string]any{"kind": "entry_skills_error", "error": e.Error(), "character_id": role.ID})
-							plan.Skills = nil
-							e = nil
-						}
+					if e == nil {
+						plan.Creatures, e = inventory.CreaturePayload(role.State)
 					}
-					if len(addition) > 0 && len(areaPayload) > 0 {
-						plan.Complete = protocol.EnterGameworldComplete()
+					if e == nil {
+						plan.Insignias, e = inventory.InsigniaPayload(role.State)
 					}
-					if options, readErr := generalOptionsOnEntry(characters.Store, developmentAccount); readErr != nil {
-						event(map[string]any{"kind": "general_options_read_error", "error": readErr.Error()})
-					} else {
-						plan.GeneralOptions = options
+					if e == nil {
+						plan.Talismans, e = inventory.TalismanPayload(role.State)
 					}
-					packets := plan.packets()
-					if body, ke := basicKeysOnEntry(characters.Store, developmentAccount); ke != nil {
-						event(map[string]any{"kind": "basic_keys_read_error", "error": ke.Error()})
-					} else if body != nil {
-						packets = append(packets, outboundPacket{"basic_keys_restored", 0, 440, body})
-					}
-
-					if len(profile.ActiveQuests) > 0 {
-						if body, err := protocol.QuestTriggers(profile.ActiveQuests); err == nil {
-							packets = append(packets, outboundPacket{"active_quest_objectives_restored", 0, 291, body})
-						}
-					}
-					var goals targetList
-					if ok, err := characters.Store.Database().Get(targetEquipmentTable, characterOptionKey(developmentAccount, role.ID), &goals); err != nil {
-						event(map[string]any{"kind": "guide_target_read_error", "character_id": role.ID, "error": err.Error()})
-					} else if ok {
-						packets = append(packets, outboundPacket{"guide_targets_restored", 0, 2304, goals.payload()})
-					}
-					// Restore after skill initialization; omit a missing row so new
-					// characters retain the client's own defaults.
-					if options, readErr := loadCharacterOptions(characters.Store, developmentAccount, role.ID); readErr != nil {
-						event(map[string]any{"kind": "character_options_read_error", "character_id": role.ID, "error": readErr.Error()})
-					} else if options != nil {
-						packets = append(packets, outboundPacket{"character_options_restored", 0, 376, options})
-					}
-					prepared, e := preparePackets(keys, packets)
 					if e != nil {
-						event(map[string]any{"kind": "entry_encode_error", "character_id": role.ID, "error": e.Error(), "frames_sent": 0})
+						event(map[string]any{"kind": "entry_worn_error", "error": e.Error()})
 						continue
 					}
-					event(map[string]any{"kind": "entry_preflight_passed", "character_id": role.ID, "frame_count": len(prepared)})
-					c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-					e = writePackets(c, prepared, func(p preparedPacket) {
-						entry := map[string]any{"kind": p.Name, "character_id": role.ID, "actor_server_id": role.WireID, "type": p.Kind, "id": p.ID, "plain_bytes": len(p.Payload), "client_acceptance": "pending"}
-						// Layout recovery replays these payloads through
-						// -inject-watch, which needs the exact bytes.
-						if p.ID == 2 || p.ID == 4 || p.ID == 19 || p.ID == 23 || p.ID == 24 || p.ID == 36 {
-							entry["plain_hex"] = hex.EncodeToString(p.Payload)
-						}
-						if p.ID == 4 {
-							entry["name"] = role.Name
-						}
-						if p.ID == 23 || p.ID == 24 {
-							if worldState != nil {
-								entry["position"] = worldState.state.Position
-							} else {
-								entry["town_id"], entry["area_id"] = townCatalog.TownID, townCatalog.AreaID
-							}
-						}
-						if p.ID == 13 || p.ID == 36 {
-							entry["plain_hex"] = hex.EncodeToString(p.Payload)
-						}
-						event(entry)
-					})
+				}
+				if lootService != nil {
+					plan.Inventory, e = lootService.BootstrapWithAccountMaterials(role, entryAccountMats)
 					if e != nil {
-						event(map[string]any{"kind": "entry_write_error", "character_id": role.ID, "error": e.Error()})
-						return
+						// Same policy as quest/world migration gaps: a bag saved
+						// under an older archive is not reinterpreted, the
+						// character enters with the restore omitted, and the
+						// gap is recorded.
+						event(map[string]any{"kind": "entry_inventory_error", "error": e.Error(), "character_id": role.ID})
+						plan.Inventory = nil
+						e = nil
 					}
-					selectedCharacterID = role.ID
-					if notice != nil {
-						gm.bind(notice, role.ID, beforeSelect)
-					}
-					selectedBasic, selectedAddition = basic, addition
-					continue
 				}
-				if characters != nil && bootstrapped && selectedCharacterID == 0 && selectAck[frame.ID] > 0 {
-					// Commands the client sends while it is still on the character
-					// select screen and this server never answered. The reference
-					// session answers every command it receives there (SEASON /
-					// MERCENARY / HIDDEN all return "Result : Ok"), so an unanswered
-					// command is a candidate for a stalled select screen.
-					size := selectAck[frame.ID]
-					if size < 1 {
-						size = 1
-					}
-					payload := append([]byte{1}, make([]byte, size-1)...)
-					if e := sendPayload(1, frame.ID, payload); e != nil {
-						return
-					}
-					event(map[string]any{"kind": "select_ack_sent", "id": frame.ID, "bytes": size, "verified": verified})
-					continue
-				}
-				if characters != nil && bootstrapped && frame.ID == 637 {
-					if verified && len(plaintext) == 0 && selectedCharacterID == 0 {
-						// 145250040 reads the count of pending delayed deletions.
-						// Local archival is immediate, so no pending timer rows.
-						// The reference build received eight bytes for
-						// CHARAC_VIEW_HIDDEN_CHARAC_INFO ("(Size : 8) Result : Ok").
-						if e := sendPayload(1, 637, append([]byte{1}, make([]byte, 7)...)); e != nil {
-							return
-						}
-					}
-					continue
-				}
-				if characters != nil && bootstrapped && (frame.ID == 433 || frame.ID == 848) {
-					if !verified {
-						event(map[string]any{"kind": "roster_followup_rejected", "id": frame.ID, "error": "checksum or cipher rejected"})
+				if progressionService != nil {
+					plan.Experience, e = character.ExperiencePayload(role)
+					if e != nil {
+						event(map[string]any{"kind": "entry_experience_error", "error": e.Error()})
 						continue
 					}
-					var payload []byte
-					var e error
-					if frame.ID == 433 {
-						payload, e = protocol.EmptyMercenaryInfo(plaintext)
-					} else {
-						payload, e = protocol.ProbeRosterCounters(plaintext)
-					}
-					if e != nil {
-						event(map[string]any{"kind": "roster_followup_rejected", "id": frame.ID, "error": e.Error()})
-						continue
-					}
-					encrypted, e := wire.EncryptPayload(keys, frame.ID, payload)
-					if e != nil {
-						event(map[string]any{"kind": "roster_followup_error", "error": e.Error()})
-						return
-					}
-					response, e := wire.ServerFrame(1, frame.ID, encrypted)
-					if e != nil {
-						return
-					}
-					c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-					if _, e = io.Copy(c, bytes.NewReader(response)); e != nil {
-						return
-					}
-					// Log every reply shape: the KR client's request ids differ from the
-					// US reference, so "wrong reply size" is a prime suspect for the
-					// disabled select screen.
-					event(map[string]any{"kind": "roster_followup_response", "id": frame.ID,
-						"bytes": len(response), "payload": len(payload), "hex": hex.EncodeToString(payload)})
-					continue
-				}
-				if characters != nil && bootstrapped && (frame.ID == 5 || frame.ID == 6 || frame.ID == 684 || frame.ID == 8) {
-					if !verified {
-						event(map[string]any{"kind": "character_rejected", "id": frame.ID, "error": "request checksum or cipher unsupported"})
-						return
-					}
-					var userInfoMode byte
-					if frame.ID == 8 {
-						uid, mode, e := protocol.DecodeUserInfoRequest(plaintext)
-						if e != nil {
-							event(map[string]any{"kind": "userinfo_rejected", "error": e.Error()})
-							continue
-						}
-						userInfoMode = mode
-						if !((mode == 2 && uid == 0xffff) || (mode == 0 && uid == 0xffff && len(selectedBasic) > 0) || (mode == 1 && uid == 0xffff && len(selectedAddition) > 0)) {
-							event(map[string]any{"kind": "userinfo_mode_pending", "mode": mode, "uid": uid, "selected_character_id": selectedCharacterID})
-							continue
-						}
-					}
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					var payload []byte
-					created := false
-					var err error
-					kind, id := byte(1), frame.ID
-					switch frame.ID {
-					case 6:
-						var req protocol.DeleteCharacterRequest
-						var deletedID int64
-						req, err = protocol.DecodeDeleteCharacter(plaintext)
-						if err == nil && selectedCharacterID != 0 {
-							err = fmt.Errorf("delete requires character selection screen")
-						}
-						if err == nil {
-							deletedID, err = characters.Store.DeleteCharacter(ctx, developmentAccount, req.Slot, req.Name)
-						}
-						if err == nil {
-							created = true // refresh complete roster after the native removal callback
-							payload = protocol.DeleteCharacterSuccess(req.Slot)
-							event(map[string]any{"kind": "character_archived", "character_id": deletedID, "slot": req.Slot, "name": req.Name})
-						}
-					case 684:
-						payload, err = characters.CheckName(ctx, plaintext)
-					case 5:
-						var role storage.Character
-						role, err = characters.Create(ctx, developmentAccount, plaintext)
-						if err == nil {
-							var slot uint16
-							slot, err = characters.RosterSlot(ctx, developmentAccount, role.ID)
-							if err == nil {
-								created = true
-								payload = protocol.CreateSuccess(slot, role.Name)
-								// Only a character created from here on owes a
-								// starting route; every earlier character was
-								// backfilled as already finished.
-								owed := "not tracked"
-								if tutorialRoutes != nil {
-									if e := characters.Store.StartBirth(ctx, developmentAccount, role.ID); e != nil {
-										owed = "record failed: " + e.Error()
-									} else {
-										owed = "pending"
-									}
-								}
-								event(map[string]any{"kind": "character_committed", "id": role.WireID, "slot": slot, "name": role.Name, "profession": role.Profession, "config_version": role.ConfigVersion, "starting_route": owed})
-							}
-						}
-					case 8:
-						kind, id = 0, 2
-						// The reply shape is a development knob: the US reference
-						// answers NOTI 0/ID2 (its "entry character packet"), but the
-						// KR build may expect the character list under another
-						// kind/id, including as the command's own response.
-						if *userInfoReply != "" {
-							var rk, rid int
-							if _, serr := fmt.Sscanf(*userInfoReply, "%d:%d", &rk, &rid); serr == nil {
-								kind, id = uint8(rk), uint16(rid)
-							}
-						}
-						if *rosterDelay > 0 {
-							// The roster normally arrives about three seconds after
-							// connecting, while the select screen only appears much
-							// later; delaying the reply tests whether the UI builds
-							// its list only from a roster it is already waiting for.
-							time.Sleep(time.Duration(*rosterDelay) * time.Second)
-						}
-						if *noRoster {
-							// Development knob: leave the GET_USERINFO reply out so a
-							// roster injected under another id can be examined alone.
-							event(map[string]any{"kind": "roster_suppressed", "id": frame.ID})
-							continue
-						}
-						if userInfoMode == 0 {
-							payload = selectedBasic
-							if worldState != nil && worldState.role.ID == selectedCharacterID {
-								payload, err = characters.EntryBasicProbe(worldState.role, channelCtx)
-							}
-						} else if userInfoMode == 1 {
-							payload = selectedAddition
-							if worldState != nil && worldState.role.ID == selectedCharacterID {
-								if *rosterV224 && *entryAdditionProbe && *entryAdditionStats {
-									payload, err = characters.EntryAdditionStatsUS100(worldState.role)
-								} else {
-									payload, err = characters.EntryAddition(worldState.role)
-								}
-							}
-						} else {
-							payload, err = characters.ListWithFatigue(ctx, developmentAccount, fatigueService, time.Now())
-						}
-						if err == nil {
-							payload = protocol.WithUserInfoContext(payload, channelCtx)
-						}
-					}
-					cancel()
-					if err != nil {
-						event(map[string]any{"kind": "character_rejected", "id": frame.ID, "error": err.Error()})
-						// Both native creation/name handlers explicitly handle code 2
-						// and restore input state. Never drop a valid connection for
-						// a business refusal; other code meanings remain unverified.
-						kind, id = 1, frame.ID
-						payload = protocol.Refusal(2)
-					}
-					ciphertext, err := wire.EncryptPayload(keys, id, payload)
-					if err != nil {
-						event(map[string]any{"kind": "character_error", "error": err.Error()})
-						return
-					}
-					response, err := wire.ServerFrame(kind, id, ciphertext)
-					if err != nil {
-						return
-					}
-					c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-					if _, err = io.Copy(c, bytes.NewReader(response)); err != nil {
-						return
-					}
-					event(map[string]any{"kind": "character_response", "id": id, "bytes": len(response), "payload": len(payload), "roster_pad": protocol.RosterRowPad, "hex": hex.EncodeToString(response)})
-					// Development knob: re-send the same reply inside the SAME
-					// connection. The client parses a repeated roster into the
-					// buffers it already holds (the parse allocates nothing), which
-					// is what makes its writer catchable with a page watch.
-					if *rosterRepeat > 0 {
-						go func(resp []byte, rid uint16) {
-							for i := 0; i < *rosterRepeat; i++ {
-								time.Sleep(time.Duration(*rosterRepeatDelayMS) * time.Millisecond)
-								c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-								if _, werr := io.Copy(c, bytes.NewReader(resp)); werr != nil {
-									return
-								}
-								event(map[string]any{"kind": "roster_repeat", "n": i + 1, "id": rid, "bytes": len(resp)})
-							}
-						}(response, id)
-					}
-					if created {
+					if questService != nil {
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						list, e := characters.ListWithFatigue(ctx, developmentAccount, fatigueService, time.Now())
+						ids, qe := questService.Completed(ctx, role)
+						baseCompletedCount := len(ids)
+						var spacetimeOffer []uint32
+						if qe == nil && worldState != nil && worldState.spacetime != nil {
+							if q, offer, err := worldState.readSpacetimeQuestParts(ctx, role, time.Now()); err == nil {
+								ids, spacetimeOffer = appendSpacetimeDone(ids, q), offer
+							}
+						}
+						if qe == nil {
+							plan.CompletedQuests, qe = protocol.CompletedQuests(ids)
+							if worldState != nil {
+								worldState.lastSyncedCompletedQuests = baseCompletedCount
+								worldState.lastSyncedCompletedInit = true
+							}
+						}
+						if qe == nil {
+							available, ae := questService.Available(ctx, role)
+							if ae != nil {
+								qe = ae
+							} else {
+								plan.AvailableQuests, qe = protocol.AvailableQuests(plan.Experience[0], append(available, spacetimeOffer...))
+							}
+						}
 						cancel()
-						if e != nil {
-							event(map[string]any{"kind": "character_list_error", "error": e.Error()})
-							continue
+						if qe != nil {
+							// Same policy as the active-quest restore above: an
+							// older archive's quest history stays out of this
+							// entry instead of blocking it. The completed and
+							// available lists both go empty.
+							event(map[string]any{"kind": "entry_completed_quests_error", "error": qe.Error(), "character_id": role.ID})
+							plan.CompletedQuests, plan.AvailableQuests = nil, nil
 						}
-						list = protocol.WithUserInfoContext(list, channelCtx)
-						encrypted, e := wire.EncryptPayload(keys, 2, list)
-						if e != nil {
-							return
-						}
-						notification, e := wire.ServerFrame(0, 2, encrypted)
-						if e != nil {
-							return
-						}
-						c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-						if _, e = io.Copy(c, bytes.NewReader(notification)); e != nil {
-							return
-						}
-						event(map[string]any{"kind": "character_list_after_mutation", "request": frame.ID, "id": 2, "bytes": len(notification)})
 					}
+				}
+				if len(addition) > 0 {
+					plan.Skills, e = characters.EntrySkills(role)
+					if e != nil {
+						// Skill state saved under an older archive is not
+						// reinterpreted; entry proceeds without the restore and
+						// the gap is recorded.
+						event(map[string]any{"kind": "entry_skills_error", "error": e.Error(), "character_id": role.ID})
+						plan.Skills = nil
+						e = nil
+					}
+				}
+				if len(addition) > 0 && len(areaPayload) > 0 {
+					plan.Complete = protocol.EnterGameworldComplete()
+				}
+				if options, readErr := generalOptionsOnEntry(characters.Store, developmentAccount); readErr != nil {
+					event(map[string]any{"kind": "general_options_read_error", "error": readErr.Error()})
+				} else {
+					plan.GeneralOptions = options
+				}
+				if charOpts, readErr := loadCharacterOptions(characters.Store, developmentAccount, role.ID); readErr != nil {
+					event(map[string]any{"kind": "character_options_read_error", "character_id": role.ID, "error": readErr.Error()})
+				} else {
+					plan.CharacterOptions = charOpts
+				}
+				if seenBody, seenErr := seenCinematicsOnEntry(characters.Store, developmentAccount); seenErr != nil {
+					event(map[string]any{"kind": "seen_cinematics_read_error", "error": seenErr.Error()})
+				} else {
+					plan.SeenCinematics = seenBody
+				}
+				if digestBody, digestErr := storyDigestLevelOnEntry(characters.Store, developmentAccount, role.ID, characterLevelFromState(role.State)); digestErr != nil {
+					event(map[string]any{"kind": "story_digest_level_read_error", "error": digestErr.Error()})
+				} else {
+					plan.StoryDigestLevel = digestBody
+				}
+				nowEntry := time.Now()
+				plan.TimeSync = protocol.UserInfoTimeSyncUS100(uint32(nowEntry.Unix()))
+				var entryEvents events.Policy
+				if worldState != nil {
+					entryEvents = worldState.eventPolicy()
+				} else {
+					entryEvents = events.LoadBestEffort(eventsPath)
+				}
+				if eventsBody, evErr := buildActiveEventsPayload(entryEvents, nowEntry, worldState.halloweenCalendarActive(entryEvents, nowEntry), worldState.spacetimeAdvertised(entryEvents, nowEntry), worldState.wisdomAdvertised(nowEntry), worldState.pixelTrialAdvertised(nowEntry), worldState.lotusPreviewAdvertised(entryEvents, nowEntry)); evErr != nil {
+					event(map[string]any{"kind": "active_events_encode_error", "error": evErr.Error()})
+				} else {
+					plan.Events = eventsBody
+					if worldState != nil {
+						worldState.lastSyncedEvents = string(eventsBody)
+					}
+				}
+				if danjiBody, djErr := danjiStatusOnEntry(characters.Store, developmentAccount); djErr != nil {
+					event(map[string]any{"kind": "danji_status_read_error", "error": djErr.Error()})
+				} else {
+					plan.DanjiStatus = danjiBody
+				}
+				if djInv, djErr := danjiSpaceRestorePayload(role.State); djErr != nil {
+					event(map[string]any{"kind": "danji_inventory_read_error", "error": djErr.Error()})
+				} else {
+					plan.DanjiInventory = djInv
+				}
+				if locksBody, lockErr := itemLocksOnEntryWithVaults(context.Background(), role, vaultService); lockErr != nil {
+					event(map[string]any{"kind": "item_locks_read_error", "error": lockErr.Error()})
+				} else {
+					plan.ItemLocks = locksBody
+				}
+				packets := plan.packets()
+				var entryBoosters *catalog.BoosterCatalog
+				if lootService != nil {
+					entryBoosters = lootService.Boosters
+				}
+				packets = append(packets, skinStoragePacketsOnEntry(characters.Store, entryBoosters, developmentAccount, role.ID)...)
+				packets = append(packets, adventurePacketsOnEntryWithContext(characters.Store, developmentAccount, role.WireID, byte(serverID), characters.Equipment, time.Now())...)
+				if body, ke := basicKeysOnEntry(characters.Store, developmentAccount); ke != nil {
+					event(map[string]any{"kind": "basic_keys_read_error", "error": ke.Error()})
+				} else if body != nil {
+					packets = append(packets, outboundPacket{"basic_keys_restored", 0, 440, body})
+				}
+
+				if len(profile.ActiveQuests) > 0 {
+					if body, err := protocol.QuestTriggers(profile.ActiveQuests); err == nil {
+						packets = append(packets, outboundPacket{"active_quest_objectives_restored", 0, 291, body})
+					}
+				}
+				var goals targetList
+				if ok, err := characters.Store.Database().Get(targetEquipmentTable, characterOptionKey(developmentAccount, role.ID), &goals); err != nil {
+					event(map[string]any{"kind": "guide_target_read_error", "character_id": role.ID, "error": err.Error()})
+				} else if ok {
+					packets = append(packets, outboundPacket{"guide_targets_restored", 0, 2304, goals.payload()})
+				}
+				var entryDailyMileage uint32
+				if worldState != nil {
+					worldState.lastSyncedCera = cera
+					worldState.lastSyncedMileage = entryMileage
+					worldState.lastSyncedPremium = make(map[byte]uint64, len(premiums))
+					for _, v := range premiums {
+						worldState.lastSyncedPremium[v.Kind] = v.Seconds
+					}
+					worldState.lastSyncedPremiumInit = true
+					ctxDM, cancelDM := context.WithTimeout(context.Background(), 5*time.Second)
+					entryDailyMileage = worldState.dailyMileage(ctxDM, time.Now())
+					cancelDM()
+				}
+				packets = append(packets, outboundPacket{
+					"account_mileage_restored",
+					0,
+					protocol.NotiMileageRestore,
+					protocol.MileageRestore(clampU32(entryMileage), entryDailyMileage),
+				})
+				if worldState != nil && (eventsPath != "" || wisdom != nil) {
+					nowEv := time.Now()
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					autoPkts := worldState.onActivityLogin(ctx)
+					cancel()
+					if len(autoPkts) > 0 {
+						packets = append(packets, autoPkts...)
+					}
+					if evInit := worldState.interactiveEventInitPackets(events.LoadBestEffort(eventsPath), nowEv); len(evInit) > 0 {
+						packets = append(packets, evInit...)
+					}
+				}
+				if savedStamina, hasStamina := readCharacterStamina(role.State); hasStamina {
+					packets = append(packets, outboundPacket{
+						"stamina_restored",
+						0,
+						protocol.NotiStaminaSync,
+						protocol.StaminaSync(savedStamina),
+					})
+				}
+				prepared, e := preparePackets(keys, packets)
+				if e != nil {
+					event(map[string]any{"kind": "entry_encode_error", "character_id": role.ID, "error": e.Error(), "frames_sent": 0})
 					continue
 				}
-				if response, ok := responses[frame.ID]; ok {
-					c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-					if _, err := io.Copy(c, bytes.NewReader(response)); err != nil {
-						event(map[string]any{"kind": "write_error", "error": err.Error()})
+				event(map[string]any{"kind": "entry_preflight_passed", "character_id": role.ID, "frame_count": len(prepared)})
+				e = writeBatchLocked(prepared, func(p preparedPacket) {
+					entry := map[string]any{"kind": p.Name, "character_id": role.ID, "actor_server_id": role.WireID, "type": p.Kind, "id": p.ID, "plain_bytes": len(p.Payload), "client_acceptance": "pending"}
+					// Layout recovery replays these payloads through
+					// -inject-watch, which needs the exact bytes.
+					if p.ID == 2 || p.ID == 4 || p.ID == 19 || p.ID == 23 || p.ID == 24 || p.ID == 36 {
+						entry["plain_hex"] = hex.EncodeToString(p.Payload)
+					}
+					if p.ID == 4 {
+						entry["name"] = role.Name
+					}
+					if p.ID == 23 || p.ID == 24 {
+						if worldState != nil {
+							entry["position"] = worldState.state.Position
+						} else {
+							entry["town_id"], entry["area_id"] = townCatalog.TownID, townCatalog.AreaID
+						}
+					}
+					if p.ID == 13 || p.ID == 36 {
+						entry["plain_hex"] = hex.EncodeToString(p.Payload)
+					}
+					event(entry)
+				})
+				if e != nil {
+					event(map[string]any{"kind": "entry_write_error", "character_id": role.ID, "error": e.Error()})
+					return
+				}
+				selectedCharacterID = role.ID
+				if notice != nil {
+					gm.bind(notice, role.ID, beforeSelect)
+				}
+				selectedBasic, selectedAddition = basic, addition
+				if pluginHost != nil {
+					pluginHost.OnCharacterEnter(publishSnap())
+				}
+				continue
+			}
+			if characters != nil && bootstrapped && selectedCharacterID == 0 && selectAck[frame.ID] > 0 {
+				// Commands the client sends while it is still on the character
+				// select screen and this server never answered. The reference
+				// session answers every command it receives there (SEASON /
+				// MERCENARY / HIDDEN all return "Result : Ok"), so an unanswered
+				// command is a candidate for a stalled select screen.
+				size := selectAck[frame.ID]
+				if size < 1 {
+					size = 1
+				}
+				payload := append([]byte{1}, make([]byte, size-1)...)
+				if e := sendPayload(1, frame.ID, payload); e != nil {
+					return
+				}
+				event(map[string]any{"kind": "select_ack_sent", "id": frame.ID, "bytes": size, "verified": verified})
+				continue
+			}
+			if characters != nil && bootstrapped && frame.ID == 637 {
+				if verified && len(plaintext) == 0 && selectedCharacterID == 0 {
+					// 145250040 reads the count of pending delayed deletions.
+					// Local archival is immediate, so no pending timer rows.
+					// The reference build received eight bytes for
+					// CHARAC_VIEW_HIDDEN_CHARAC_INFO ("(Size : 8) Result : Ok").
+					if e := sendPayload(1, 637, append([]byte{1}, make([]byte, 7)...)); e != nil {
 						return
 					}
-					event(map[string]any{"kind": "server_response", "peer": peer, "id": frame.ID, "hex": hex.EncodeToString(response)})
-					if frame.ID == 1 {
-						bootstrapped = true
+				}
+				continue
+			}
+			if characters != nil && bootstrapped && (frame.ID == 433 || frame.ID == 848) {
+				if !verified {
+					event(map[string]any{"kind": "roster_followup_rejected", "id": frame.ID, "error": "checksum or cipher rejected"})
+					continue
+				}
+				var payload []byte
+				var e error
+				if frame.ID == 433 {
+					payload, e = protocol.EmptyMercenaryInfo(plaintext)
+				} else {
+					payload, e = protocol.ProbeRosterCounters(plaintext)
+				}
+				if e != nil {
+					event(map[string]any{"kind": "roster_followup_rejected", "id": frame.ID, "error": e.Error()})
+					continue
+				}
+				encrypted, e := wire.EncryptPayload(keys, frame.ID, payload)
+				if e != nil {
+					event(map[string]any{"kind": "roster_followup_error", "error": e.Error()})
+					return
+				}
+				response, e := wire.ServerFrame(1, frame.ID, encrypted)
+				if e != nil {
+					return
+				}
+				if e = writeRawLocked(response); e != nil {
+					return
+				}
+				// Log every reply shape: the KR client's request ids differ from the
+				// US reference, so "wrong reply size" is a prime suspect for the
+				// disabled select screen.
+				event(map[string]any{"kind": "roster_followup_response", "id": frame.ID,
+					"bytes": len(response), "payload": len(payload), "hex": hex.EncodeToString(payload)})
+				continue
+			}
+			if characters != nil && bootstrapped && (frame.ID == 5 || frame.ID == 6 || frame.ID == 684 || frame.ID == 8) {
+				if !verified {
+					event(map[string]any{"kind": "character_rejected", "id": frame.ID, "error": "request checksum or cipher unsupported"})
+					return
+				}
+				var userInfoMode byte
+				var userInfoUID uint16
+				if frame.ID == 8 {
+					uid, mode, e := protocol.DecodeUserInfoRequest(plaintext)
+					if e != nil {
+						event(map[string]any{"kind": "userinfo_rejected", "error": e.Error()})
+						continue
 					}
+					userInfoMode = mode
+					userInfoUID = uid
+					nameHistoryOK := mode == 5 && worldState != nil && worldState.role.ID == selectedCharacterID && selectedCharacterID != 0 && (uid == worldState.role.WireID || uid == 0xffff)
+					if !((mode == 2 && uid == 0xffff) || (mode == 0 && uid == 0xffff && len(selectedBasic) > 0) || (mode == 1 && uid == 0xffff && len(selectedAddition) > 0) || nameHistoryOK) {
+						event(map[string]any{"kind": "userinfo_mode_pending", "mode": mode, "uid": uid, "selected_character_id": selectedCharacterID})
+						continue
+					}
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				var payload []byte
+				created := false
+				var err error
+				kind, id := byte(1), frame.ID
+				switch frame.ID {
+				case 6:
+					var req protocol.DeleteCharacterRequest
+					var deletedID int64
+					req, err = protocol.DecodeDeleteCharacter(plaintext)
+					if err == nil && selectedCharacterID != 0 {
+						err = fmt.Errorf("delete requires character selection screen")
+					}
+					if err == nil {
+						deletedID, err = characters.Store.DeleteCharacter(ctx, developmentAccount, req.Slot, req.Name)
+					}
+					if err == nil {
+						created = true // refresh complete roster after the native removal callback
+						payload = protocol.DeleteCharacterSuccess(req.Slot)
+						event(map[string]any{"kind": "character_archived", "character_id": deletedID, "slot": req.Slot, "name": req.Name})
+					}
+				case 684:
+					payload, err = characters.CheckName(ctx, plaintext)
+				case 5:
+					var role storage.Character
+					role, err = characters.Create(ctx, developmentAccount, plaintext)
+					if err == nil {
+						var slot uint16
+						slot, err = characters.RosterSlot(ctx, developmentAccount, role.ID)
+						if err == nil {
+							created = true
+							payload = protocol.CreateSuccess(slot, role.Name)
+							// Only a character created from here on owes a
+							// starting route; every earlier character was
+							// backfilled as already finished.
+							owed := "not tracked"
+							if tutorialRoutes != nil {
+								if e := characters.Store.StartBirth(ctx, developmentAccount, role.ID); e != nil {
+									owed = "record failed: " + e.Error()
+								} else {
+									owed = "pending"
+								}
+							}
+							event(map[string]any{"kind": "character_committed", "id": role.WireID, "slot": slot, "name": role.Name, "profession": role.Profession, "config_version": role.ConfigVersion, "starting_route": owed})
+						}
+					}
+				case 8:
+					kind, id = 0, 2
+					// The reply shape is a development knob: the US reference
+					// answers NOTI 0/ID2 (its "entry character packet"), but the
+					// KR build may expect the character list under another
+					// kind/id, including as the command's own response.
+					if *userInfoReply != "" {
+						var rk, rid int
+						if _, serr := fmt.Sscanf(*userInfoReply, "%d:%d", &rk, &rid); serr == nil {
+							kind, id = uint8(rk), uint16(rid)
+						}
+					}
+					if *rosterDelay > 0 {
+						// The roster normally arrives about three seconds after
+						// connecting, while the select screen only appears much
+						// later; delaying the reply tests whether the UI builds
+						// its list only from a roster it is already waiting for.
+						time.Sleep(time.Duration(*rosterDelay) * time.Second)
+					}
+					if *noRoster {
+						// Development knob: leave the GET_USERINFO reply out so a
+						// roster injected under another id can be examined alone.
+						cancel()
+						event(map[string]any{"kind": "roster_suppressed", "id": frame.ID})
+						continue
+					}
+					if userInfoMode == 0 {
+						payload = selectedBasic
+						if worldState != nil && worldState.role.ID == selectedCharacterID {
+							payload, err = characters.EntryBasicProbe(worldState.role, channelCtx)
+						}
+					} else if userInfoMode == 1 {
+						payload = selectedAddition
+						if worldState != nil && worldState.role.ID == selectedCharacterID {
+							if *rosterV224 && *entryAdditionProbe && *entryAdditionStats {
+								payload, err = characters.EntryAdditionStatsUS100(worldState.role)
+							} else {
+								payload, err = characters.EntryAddition(worldState.role)
+							}
+						}
+					} else if userInfoMode == 5 && worldState != nil && worldState.role.ID == selectedCharacterID {
+						roleForHistory := worldState.role
+						if userInfoUID != 0 && userInfoUID != 0xffff {
+							roleForHistory.WireID = userInfoUID
+						}
+						payload, err = nameHistoryPayload(roleForHistory, channelCtx[0], time.Now())
+					} else {
+						payload, err = characters.ListWithFatigue(ctx, developmentAccount, fatigueService, time.Now())
+					}
+					if err == nil {
+						payload = protocol.WithUserInfoContext(payload, channelCtx)
+					}
+				}
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "character_rejected", "id": frame.ID, "error": err.Error()})
+					// Both native creation/name handlers explicitly handle code 2
+					// and restore input state. Never drop a valid connection for
+					// a business refusal; other code meanings remain unverified.
+					kind, id = 1, frame.ID
+					payload = protocol.Refusal(2)
+				}
+				ciphertext, err := wire.EncryptPayload(keys, id, payload)
+				if err != nil {
+					event(map[string]any{"kind": "character_error", "error": err.Error()})
+					return
+				}
+				response, err := wire.ServerFrame(kind, id, ciphertext)
+				if err != nil {
+					return
+				}
+				if err = writeRawLocked(response); err != nil {
+					return
+				}
+				event(map[string]any{"kind": "character_response", "id": id, "bytes": len(response), "payload": len(payload), "roster_pad": protocol.RosterRowPad, "hex": hex.EncodeToString(response)})
+				// Development knob: re-send the same reply inside the SAME
+				// connection. The client parses a repeated roster into the
+				// buffers it already holds (the parse allocates nothing), which
+				// is what makes its writer catchable with a page watch.
+				if *rosterRepeat > 0 {
+					go func(resp []byte, rid uint16) {
+						for i := 0; i < *rosterRepeat; i++ {
+							time.Sleep(time.Duration(*rosterRepeatDelayMS) * time.Millisecond)
+							if werr := writeRawLocked(resp); werr != nil {
+								return
+							}
+							event(map[string]any{"kind": "roster_repeat", "n": i + 1, "id": rid, "bytes": len(resp)})
+						}
+					}(response, id)
+				}
+				if created {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					list, e := characters.ListWithFatigue(ctx, developmentAccount, fatigueService, time.Now())
+					cancel()
+					if e != nil {
+						event(map[string]any{"kind": "character_list_error", "error": e.Error()})
+						continue
+					}
+					list = protocol.WithUserInfoContext(list, channelCtx)
+					encrypted, e := wire.EncryptPayload(keys, 2, list)
+					if e != nil {
+						return
+					}
+					notification, e := wire.ServerFrame(0, 2, encrypted)
+					if e != nil {
+						return
+					}
+					if e = writeRawLocked(notification); e != nil {
+						return
+					}
+					event(map[string]any{"kind": "character_list_after_mutation", "request": frame.ID, "id": 2, "bytes": len(notification)})
+				}
+				continue
+			}
+			if response, ok := responses[frame.ID]; ok && !usingDynamicKeys {
+				if err := writeRawLocked(response); err != nil {
+					event(map[string]any{"kind": "write_error", "error": err.Error()})
+					return
+				}
+				event(map[string]any{"kind": "server_response", "peer": peer, "id": frame.ID, "hex": hex.EncodeToString(response)})
+				if frame.ID == dnfpb.CmdLogin {
+					bootstrapped = true
+				}
+			} else if frame.Type == wire.PacketKindCmd && handshakeRouter.HasRoute(wire.PacketKindCmd, frame.ID) {
+				pkt := network.Packet{
+					Kind:      frame.Type,
+					ID:        frame.ID,
+					Raw:       frame.Raw,
+					Payload:   plaintext,
+					Decrypted: len(plaintext) > 0 || verified,
+					Verified:  verified,
+				}
+				if _, err := handshakeRouter.Dispatch(netSess, pkt); err != nil {
+					netMetrics.DispatchErrors.Add(1)
+					event(map[string]any{"kind": "write_error", "error": err.Error()})
+					return
+				}
+				event(map[string]any{"kind": "server_response", "peer": peer, "id": frame.ID, "dynamic": true})
+				if frame.ID == dnfpb.CmdLogin {
+					bootstrapped = true
 				}
 			}
+		}
 	}
 	var wg sync.WaitGroup
 	for _, cl := range listeners {

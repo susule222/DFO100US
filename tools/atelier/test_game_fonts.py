@@ -55,7 +55,11 @@ class GameFontChecks(unittest.TestCase):
             self.assertEqual(list(self.folder.iterdir()),[]);self.assertEqual(self.fonts.state(),{})
 
     def test_missing_fonts_report_before_start(self):
-        with patch.object(core.pre,'client_exe',return_value=self.folder.parent/'DFO.exe'),patch.object(core.subprocess,'Popen') as spawn:
+        with patch.object(core.pre,'client_exe',return_value=self.folder.parent/'DFO.exe'), \
+             patch.object(core,'db_exists',return_value=True), \
+             patch.object(core,'active_account',return_value='demo'), \
+             patch.object(core,'account_id',return_value=1), \
+             patch.object(core.subprocess,'Popen') as spawn:
             with self.assertRaisesRegex(ValueError,'calibri.ttf.*tahoma.ttf.*Mod 工坊'):core.login()
             spawn.assert_not_called()
 

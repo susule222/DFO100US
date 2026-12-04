@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"dfolan/internal/catalog"
 	"dfolan/internal/dungeon"
+	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"encoding/binary"
@@ -22,6 +23,17 @@ type Drop struct {
 type Session struct {
 	Abyss              *AbyssRule
 	GlobalDrop         *GlobalDropPolicy
+	HellParty          *events.HellPartyPolicy
+	DropMultiplier     float64
+	GoldMultiplier     float64
+	UnstableRiftActive bool
+	hellRoomDropped    bool
+	fixedBoss          *fixedBossAwards
+	fixedBossPaid      bool
+	terminalDrop       bool
+	terminalReport     uint16
+	terminalResult     Award
+	terminalRows       []protocol.SceneDrop
 	mu                 sync.Mutex
 	Catalog            catalog.LootCatalog
 	Tables             Tables
@@ -37,9 +49,86 @@ type Session struct {
 	Skipped            map[uint16][]string
 }
 
+// PlaceScriptedTerminalDrop publishes a single pre-recorded reward through
+// the ordinary owned scene object path. No monster/global roll is performed.
+func (s *Session) PlaceScriptedTerminalDrop(d *dungeon.Session, report uint16, a Award) ([]protocol.SceneDrop, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d == nil || d.RunID != s.Run || !d.Loaded || !d.Completed() || !d.Room.Boss || report == 0 || !d.Dead[report] || s.fixedBoss != nil ||
+		(a.Template == 0) != (a.Amount == 0) {
+		return nil, fmt.Errorf("invalid scripted terminal drop")
+	}
+	if s.terminalDrop {
+		if a != s.terminalResult {
+			return nil, fmt.Errorf("scripted terminal drop changed after issuance")
+		}
+		if report != s.terminalReport {
+			return nil, nil
+		}
+		return append([]protocol.SceneDrop(nil), s.terminalRows...), nil
+	}
+	if a.Template != 0 {
+		if d.NextEntity == 0 || d.NextEntity >= 65534 || s.next == 0 || s.next >= 65534 {
+			return nil, fmt.Errorf("terminal drop identity exhausted")
+		}
+		slot := uint16(s.next)
+		item := protocol.OrdinaryItem(slot, a.Template, a.Amount)
+		if !s.stackable(a.Template) {
+			if s.Equipment == nil || a.Amount != 1 {
+				return nil, fmt.Errorf("invalid terminal equipment")
+			}
+			durability, err := s.Equipment.Reward(a.Template)
+			if err != nil {
+				return nil, err
+			}
+			item = inventory.EquipmentRow(inventory.BagEquipment{Slot: slot, Template: a.Template, Durability: durability})
+		}
+		object := uint32(d.NextEntity)
+		d.NextEntity++
+		s.next++
+		s.Objects[object] = Drop{s.Run, d.Room.Map, s.Actor, object, slot, a}
+		s.terminalRows = []protocol.SceneDrop{{Object: object, Item: item, Sentinel: 65535, Owner: s.Actor}}
+	}
+	s.terminalDrop, s.terminalReport, s.terminalResult = true, report, a
+	return append([]protocol.SceneDrop(nil), s.terminalRows...), nil
+}
+
+func (s *Session) usesSceneRewardCatalog() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fixedBoss != nil || s.terminalDrop
+}
+
 func NewSession(c catalog.LootCatalog, t Tables, r Rules, equipment *inventory.EquipmentCatalog, run string, account, character int64, actor uint16) *Session {
 	return &Session{Catalog: c, Tables: t, Rules: r, Equipment: equipment, Run: run, Account: account, Character: character, Actor: actor, next: 1, seeds: map[uint32]uint32{}, deaths: map[uint16][]protocol.SceneDrop{}, Objects: map[uint32]Drop{}, Skipped: map[uint16][]string{}}
 }
+
+type fixedBossAwards struct {
+	dungeon, monster uint32
+	rows             []Award
+}
+
+// ConfigureFixedBossAwards restricts the owned run to source-validated event
+// rewards. Configure once before any death; all pickup IDs and receipts still
+// use the ordinary run/room/character ownership path.
+func (s *Session) ConfigureFixedBossAwards(dungeon, monster uint32, rows []Award) error {
+	if s == nil || dungeon == 0 || monster == 0 || len(rows) == 0 || len(rows) > 8 {
+		return fmt.Errorf("invalid fixed boss drop table")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fixedBoss != nil || len(s.deaths) != 0 {
+		return fmt.Errorf("cannot reconfigure boss drops")
+	}
+	for _, a := range rows {
+		if a.Template == 0 || a.Amount == 0 || !s.stackable(a.Template) {
+			return fmt.Errorf("invalid fixed boss drop")
+		}
+	}
+	s.fixedBoss = &fixedBossAwards{dungeon: dungeon, monster: monster, rows: append([]Award(nil), rows...)}
+	return nil
+}
+
 func (s *Session) Death(d *dungeon.Session, entity uint16) ([]protocol.SceneDrop, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -64,26 +153,47 @@ func (s *Session) Death(d *dungeon.Session, entity uint16) ([]protocol.SceneDrop
 		s.deaths[entity] = nil
 		return nil, nil
 	}
-	seed, ok := s.seeds[d.Room.Map]
-	if !ok {
-		if e := binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
+	var result Outcome
+	if s.fixedBoss != nil {
+		fixed := s.fixedBoss
+		if fixed.dungeon != d.Definition.ID {
+			return nil, fmt.Errorf("fixed boss drops outside their source dungeon")
+		}
+		if !s.fixedBossPaid && d.Room.Boss && monster.Rank == 3 && monster.Template == fixed.monster && !d.Unowned[entity] {
+			result.Awards = fixed.rows
+		}
+	} else {
+		seed, ok := s.seeds[d.Room.Map]
+		if !ok {
+			if e := binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
+				return nil, e
+			}
+		}
+		diff := d.Difficulty
+		if int(diff) >= len(s.Rules.DifficultyBonus) {
+			diff = byte(len(s.Rules.DifficultyBonus) - 1)
+		}
+		rollLevel := monster.Level
+		if (s.GlobalDrop != nil || (s.HellParty != nil && s.HellParty.Enabled)) && s.Catalog.MaximumGrade > 3 && uint32(rollLevel)+3 > s.Catalog.MaximumGrade {
+			rollLevel = byte(s.Catalog.MaximumGrade - 3)
+		}
+		dropMult := s.DropMultiplier
+		if dropMult <= 0 {
+			dropMult = 1.0
+		}
+		goldMult := s.GoldMultiplier
+		if goldMult <= 0 {
+			goldMult = 1.0
+		}
+		rolled, e := RollWithMultipliers(s.Catalog, s.Tables, s.Rules, s.Equipment.DropPool(), seed, rollLevel, monster.Rank, diff, dropMult, goldMult)
+		if e != nil {
 			return nil, e
 		}
+		result = rolled
+		s.GlobalDrop.apply(d, monster, s.Equipment, s.Catalog, &result)
+		s.applyHellPartyDrop(d, monster, &result)
+		s.Abyss.bonus(d.Room.Map, &result)
 	}
-	diff := d.Difficulty
-	if int(diff) >= len(s.Rules.DifficultyBonus) {
-		diff = byte(len(s.Rules.DifficultyBonus) - 1)
-	}
-	rollLevel := monster.Level
-	if s.GlobalDrop != nil && s.Catalog.MaximumGrade > 3 && uint32(rollLevel)+3 > s.Catalog.MaximumGrade {
-		rollLevel = byte(s.Catalog.MaximumGrade - 3)
-	}
-	result, e := Roll(s.Catalog, s.Tables, s.Rules, s.Equipment.DropPool(), seed, rollLevel, monster.Rank, diff)
-	if e != nil {
-		return nil, e
-	}
-	s.GlobalDrop.apply(d, monster, s.Equipment, s.Catalog, &result)
-	s.Abyss.bonus(d.Room.Map, &result)
 	if d.NextEntity == 0 || uint64(d.NextEntity)+uint64(len(result.Awards)) >= 65535 || uint64(s.next)+uint64(len(result.Awards)) >= 65535 {
 		return nil, fmt.Errorf("drop identity exhausted")
 	}
@@ -102,7 +212,9 @@ func (s *Session) Death(d *dungeon.Session, entity uint16) ([]protocol.SceneDrop
 		item := protocol.OrdinaryItem(slot, a.Template, a.Amount)
 		if s.Equipment != nil && !s.stackable(a.Template) {
 			durability, err := s.Equipment.Reward(a.Template)
-			if err != nil { return nil, err }
+			if err != nil {
+				return nil, err
+			}
 			item = inventory.EquipmentRow(inventory.BagEquipment{Slot: slot, Template: a.Template, Durability: durability})
 		}
 		rows = append(rows, protocol.SceneDrop{Object: object, Item: item, Sentinel: 65535, Owner: s.Actor})
@@ -110,13 +222,60 @@ func (s *Session) Death(d *dungeon.Session, entity uint16) ([]protocol.SceneDrop
 	s.seeds[d.Room.Map] = result.NextSeed
 	s.deaths[entity] = rows
 	s.Skipped[entity] = result.SkippedKinds
+	if s.fixedBoss != nil && len(rows) != 0 {
+		s.fixedBossPaid = true
+	}
 	return append([]protocol.SceneDrop(nil), rows...), nil
 }
+
 // stackable reports whether this identity belongs to the ordinary stackable
 // pool. The two source lists have independent identity spaces, so a stackable
 // always wins and gear is only assumed for identities it does not claim.
 func (s *Session) stackable(id uint32) bool {
 	return id == 0 || s.Catalog.Items[id].Kind == "stackable"
+}
+
+// applyHellPartyDrop bursts Hell Party epic/mythic drops when the last combat
+// monster in the NOTI 28 Random Hell room is defeated.
+func (s *Session) applyHellPartyDrop(d *dungeon.Session, monster *protocol.DungeonMonster, result *Outcome) {
+	if s.hellRoomDropped || s.HellParty == nil || !s.HellParty.Enabled || !d.IsHellRoom() || s.Equipment == nil || monster == nil || monster.NonCombat {
+		return
+	}
+	for _, m := range d.Monsters {
+		if !m.NonCombat && !d.Dead[m.Entity] {
+			return
+		}
+	}
+	s.hellRoomDropped = true
+	count := s.HellParty.DropCount
+	if count < 1 {
+		count = 1
+	}
+	if s.UnstableRiftActive {
+		count++
+	}
+	if count > 6 {
+		count = 6
+	}
+	pool := s.Equipment.RewardPool()
+	if len(pool) == 0 {
+		return
+	}
+	rng := RNG{Seed: result.NextSeed}
+	helper := &GlobalDropPolicy{
+		Lv100Abyss: Lv100AbyssPolicy{
+			Enabled:      true,
+			EpicWeight:   s.HellParty.EpicWeight,
+			MythicWeight: s.HellParty.MythicWeight,
+			PoolMode:     "lv100_all",
+		},
+	}
+	for i := 0; i < count; i++ {
+		if id := helper.pickLv100AbyssItem(&rng, pool, s.Catalog); id != 0 {
+			result.Awards = append(result.Awards, Award{id, 1})
+		}
+	}
+	result.NextSeed = rng.Seed
 }
 
 func (s *Session) Owned(d *dungeon.Session, account, character int64, actor uint16, object uint32) (Drop, error) {

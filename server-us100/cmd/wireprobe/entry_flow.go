@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"dfolan/internal/game/protocol"
 	"dfolan/internal/game/wire"
 	"fmt"
 	"io"
@@ -19,14 +20,26 @@ type preparedPacket struct {
 	Raw []byte
 }
 type entryPayloads struct {
-	Select, Basic, Addition, Skills, Vault, UserArea, Area, Fatigue, Complete []byte
+	Select, Basic, Addition, Skills, Vault, Vault2, AccountVault, UserArea, Area, Fatigue, FatigueExpress, Complete []byte
 	Experience, CompletedQuests, Inventory                                    []byte
+	DanjiInventory                                                            []byte
 	Avatars                                                                   []byte
+	CreatureInfo                                                              []byte
+	Creatures                                                                 []byte
+	Insignias                                                                 []byte
+	Talismans                                                                 []byte
 	AvailableQuests                                                           []byte
 	Worn                                                                      []byte
+	ItemLocks                                                                 []byte
 	AccountMaterials                                                          []byte
 	GeneralOptions                                                            []byte
+	CharacterOptions                                                          []byte
+	SeenCinematics                                                            []byte
+	StoryDigestLevel                                                          []byte
 	AccountOptions                                                            []byte
+	TimeSync                                                                  []byte
+	Events                                                                    []byte
+	DanjiStatus                                                               []byte
 	WornUpdate                                                                []byte
 	Stat                                                                      []byte
 	// StatResend is the end-of-sequence mode-6 copy. It must carry DIFFERENT
@@ -59,25 +72,50 @@ func (p entryPayloads) packets() []outboundPacket {
 	return []outboundPacket{
 		{"select_parser_response", 1, 4, p.Select},
 		{"account_options_restored", 0, 2826, p.AccountOptions},
+		// Register CreatureInfo map (0x1497cf930) BEFORE NOTI 2 mode-1 (slot 26)
+		// and Space 7/Space 3 restore so CreatureRender (0x14400b150) resolves each
+		// creature's instance ID immediately when mode-1 equips slot 26.
+		{"creature_info_restored", 0, protocol.NotiCreatureInfo, p.CreatureInfo},
 		{"entry_basic_probe_sent", 0, 2, p.Basic},
 		{"entry_addition_sent", 0, 2, p.Addition},
 		{"entry_stat_probe_sent", 0, 2, p.Stat},
 		{"entry_skills_sent", 0, 19, p.Skills},
 		{"vault_initialized", 0, 13, p.Vault},
+		{"vault2_initialized", 0, 13, p.Vault2},
+		{"account_vault_initialized", 0, 13, p.AccountVault},
 		{"inventory_restored", 0, 13, p.Inventory},
+		{"danji_inventory_restored", 0, 13, p.DanjiInventory},
 		{"avatar_inventory_restored", 0, 13, p.Avatars},
+		{"creature_inventory_restored", 0, 13, p.Creatures},
+		{"insignia_inventory_restored", 0, 13, p.Insignias},
+		{"talisman_inventory_restored", 0, 13, p.Talismans},
 		{"worn_equipment_restored", 0, 13, p.Worn},
+		{"item_locks_restored", 0, 251, p.ItemLocks},
 		{"account_materials_restored", 0, 1140, p.AccountMaterials},
 		// Restore the saved scale before the first town scene, not after world entry.
 		{"general_options_initialized", 0, 173, p.GeneralOptions},
+		// Restore per-character options (NOTI 376) after Basic/Skills and before first town spawn
+		// so CharacterOption[98] (Show Aura Effect, 0x14378dc80/0x143783e00) is active on first render.
+		{"character_options_restored", 0, 376, p.CharacterOptions},
+		// Restore seen-cinematic bitmask (NOTI 1352) so Option 82 ("跳过所有过场动画") takes effect.
+		{"seen_cinematics_initialized", 0, 1352, p.SeenCinematics},
+		// Restore StoryDigest seen level (NOTI 1370) before NOTI 124 so StoryDigest/MoviePlayer does not replay on every client launch.
+		{"story_digest_level_initialized", 0, protocol.NotiStoryDigestLevel, p.StoryDigestLevel},
+		// Sync server clock (CMD 1959) before NOTI 108 so EventCalendar renders
+		// today's real date and active event date ranges instead of 1970-01-01.
+		{"server_time_synced", 1, 1959, p.TimeSync},
+		{"active_events_initialized", 0, 108, p.Events},
+		{"danji_status_initialized", 0, 2279, p.DanjiStatus},
 		{"user_area_sent", 0, 23, p.UserArea},
 		{"town_entry_probe_sent", 0, 24, p.Area},
 		{"fatigue_sent", 0, 36, p.Fatigue},
+		{"fatigue_express_initialized", 0, protocol.NotiFatigueExpress, p.FatigueExpress},
 		{"enter_gameworld_complete_sent", 0, 124, p.Complete},
 		{"entry_experience_restored", 0, 37, p.Experience},
 		{"completed_quests_restored", 0, 342, p.CompletedQuests},
 		{"available_quests_restored", 0, 21, p.AvailableQuests},
 		{"entry_stat_resend_sent", 0, 2, p.statResend()},
+		{"entry_status_recalculated", 0, protocol.NotiBasePercentStatusRefresh, p.statusRefresh()},
 		{"worn_equipment_visuals_restored", 0, 14, p.WornUpdate},
 	}
 }
@@ -87,6 +125,13 @@ func (p entryPayloads) statResend() []byte {
 		return p.StatResend
 	}
 	return p.Stat
+}
+
+func (p entryPayloads) statusRefresh() []byte {
+	if len(p.Skills) == 0 && len(p.Addition) == 0 {
+		return nil
+	}
+	return protocol.BasePercentStatusRefresh()
 }
 
 // Prepare every frame before the first write. In particular, a missing cipher

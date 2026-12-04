@@ -25,10 +25,24 @@ type CharacterOp struct {
 	Action      string `json:"action"` // currency | level | advancement | bag | quest
 
 	// currency
-	CeraMode string `json:"cera_mode,omitempty"` // add | set
-	Cera     int64  `json:"cera,omitempty"`
-	GoldMode string `json:"gold_mode,omitempty"` // add | set
-	Gold     int64  `json:"gold,omitempty"`
+	CeraMode    string `json:"cera_mode,omitempty"`    // add | set
+	Cera        int64  `json:"cera,omitempty"`
+	MileageMode string `json:"mileage_mode,omitempty"` // add | set
+	Mileage     int64  `json:"mileage,omitempty"`
+	GoldMode    string `json:"gold_mode,omitempty"`    // add | set
+	Gold        int64  `json:"gold,omitempty"`
+
+	// contract / activity ops
+	ContractKind       byte                `json:"contract_kind,omitempty"` // 22/27/73/79/92/118/120/125 or 255=all
+	ContractDays       int64               `json:"contract_days,omitempty"` // 0=clear, >0=extend days
+	ActivityKey        string              `json:"activity_key,omitempty"`
+	ClaimDate          string              `json:"claim_date,omitempty"`
+	MileageCost        int64               `json:"mileage_cost,omitempty"`
+	RewardGold         uint32              `json:"reward_gold,omitempty"`
+	RewardMileage      int64               `json:"reward_mileage,omitempty"`
+	RewardItems        []storage.GrantItem `json:"reward_items,omitempty"`
+	RewardContracts    []byte              `json:"reward_contracts,omitempty"`
+	RewardContractDays int64               `json:"reward_contract_days,omitempty"`
 
 	// level / sp / tp
 	Level      int     `json:"level,omitempty"`
@@ -37,16 +51,18 @@ type CharacterOp struct {
 	TP         *int    `json:"tp,omitempty"`
 	SyncSP     bool    `json:"sync_sp,omitempty"`
 
-	// advancement
+	// advancement / awakening
 	Advancement int  `json:"advancement,omitempty"`
+	Awakening   *int `json:"awakening,omitempty"`
 	ResetSkills bool `json:"reset_skills,omitempty"`
 
 	// bag
-	Op       string `json:"op,omitempty"`
-	Slot     uint16 `json:"slot,omitempty"`
-	List     string `json:"list,omitempty"` // items | equipment
-	Amount   uint32 `json:"amount,omitempty"`
-	Category string `json:"category,omitempty"`
+	Op            string `json:"op,omitempty"`
+	Slot          uint16 `json:"slot,omitempty"`
+	List          string `json:"list,omitempty"` // items | equipment | avatars | creatures | creature_artifacts | creature_items | insignias | gems | talismans | runes
+	Amount        uint32 `json:"amount,omitempty"`
+	Category      string `json:"category,omitempty"`
+	ExpandedSlots uint16 `json:"expanded_slots,omitempty"`
 
 	// quest
 	QuestID     uint16 `json:"quest_id,omitempty"`
@@ -66,12 +82,15 @@ type OpReceipt struct {
 	CharacterID    int64  `json:"character_id,omitempty"`
 	Summary        string `json:"summary"`
 	CeraBalance    uint64 `json:"cera_balance,omitempty"`
+	MileageBalance uint64 `json:"mileage_balance,omitempty"`
 	GoldAfter      uint32 `json:"gold_after,omitempty"`
 	Level          byte   `json:"level,omitempty"`
 	Experience     uint64 `json:"experience,omitempty"`
 	SP             uint16 `json:"sp,omitempty"`
 	TP             uint16 `json:"tp,omitempty"`
 	Advancement    byte   `json:"advancement,omitempty"`
+	Awakening      byte   `json:"awakening,omitempty"`
+	ExpandedSlots  uint16 `json:"expanded_slots,omitempty"`
 	Affected       int    `json:"affected,omitempty"`
 	RelogHint      bool   `json:"relog_hint,omitempty"`
 }
@@ -164,6 +183,14 @@ func (s *Service) ApplyOp(ctx context.Context, op CharacterOp) (OpReceipt, bool,
 			return s.execQuest(atx, role, op)
 		case "avatar":
 			return s.execAvatar(role, op)
+		case "contract":
+			return s.execContract(atx, op)
+		case "mileage_redeem":
+			return s.execMileageRedeem(atx, role, op)
+		case "activity_claim":
+			return s.execActivityClaim(atx, role, op)
+		case "refresh_sync":
+			return s.execRefreshSync(atx, role, op)
 		default:
 			return nil, nil, fmt.Errorf("unsupported character op action %q", op.Action)
 		}
@@ -184,8 +211,8 @@ func (s *Service) ApplyOp(ctx context.Context, op CharacterOp) (OpReceipt, bool,
 }
 
 func (s *Service) execCurrency(atx *storage.AdminTx, role *storage.Character, op CharacterOp) (json.RawMessage, json.RawMessage, error) {
-	if op.CeraMode == "" && op.GoldMode == "" {
-		return nil, nil, fmt.Errorf("currency op requires cera_mode or gold_mode")
+	if op.CeraMode == "" && op.GoldMode == "" && op.MileageMode == "" {
+		return nil, nil, fmt.Errorf("currency op requires cera_mode, mileage_mode or gold_mode")
 	}
 	var parts []string
 	rec := OpReceipt{ID: op.ID, Action: "currency", CharacterID: op.CharacterID}
@@ -210,10 +237,34 @@ func (s *Service) execCurrency(atx *storage.AdminTx, role *storage.Character, op
 			return nil, nil, err
 		}
 		ceraCur = next
-		rec.RelogHint = true
 		parts = append(parts, fmt.Sprintf("点券余额 → %d", next))
 	}
 	rec.CeraBalance = uint64(ceraCur)
+
+	mileageCur, err := atx.AccountMileage()
+	if err != nil {
+		return nil, nil, err
+	}
+	if op.MileageMode != "" {
+		var next int64
+		switch op.MileageMode {
+		case "add":
+			next = mileageCur + op.Mileage
+		case "set":
+			next = op.Mileage
+		default:
+			return nil, nil, fmt.Errorf("invalid mileage_mode %q", op.MileageMode)
+		}
+		if next < 0 || next > math.MaxUint32 {
+			return nil, nil, fmt.Errorf("商城积分超出范围 (0..%d)", uint32(math.MaxUint32))
+		}
+		if err = atx.SetAccountMileage(next); err != nil {
+			return nil, nil, err
+		}
+		mileageCur = next
+		parts = append(parts, fmt.Sprintf("商城积分 → %d", next))
+	}
+	rec.MileageBalance = uint64(mileageCur)
 
 	var newState json.RawMessage
 	if op.GoldMode != "" {
@@ -353,11 +404,17 @@ func (s *Service) execAdvancement(role *storage.Character, op CharacterOp) (json
 	if op.Advancement < 0 || op.Advancement > 5 {
 		return nil, nil, fmt.Errorf("转职分支编号必须在 0 到 5 之间")
 	}
+	if op.Awakening != nil && (*op.Awakening < 0 || *op.Awakening > 3) {
+		return nil, nil, fmt.Errorf("觉醒阶段必须在 0 到 3 之间")
+	}
 	var state character.State
 	if err := json.Unmarshal(role.State, &state); err != nil {
 		return nil, nil, err
 	}
 	state.Advancement = byte(op.Advancement)
+	if op.Awakening != nil {
+		state.Awakening = byte(*op.Awakening)
+	}
 	if op.ResetSkills {
 		state.LearnedSkills = [2]map[uint16]byte{}
 		state.SkillSlots = [2]map[uint16]uint16{}
@@ -371,6 +428,10 @@ func (s *Service) execAdvancement(role *storage.Character, op CharacterOp) (json
 		return nil, nil, err
 	}
 	summary := fmt.Sprintf("转职分支 → %d", state.Advancement)
+	if op.Awakening != nil {
+		awakNames := [...]string{"未觉醒", "一次觉醒", "二次觉醒", "三次觉醒"}
+		summary += fmt.Sprintf(" · 觉醒 → %s", awakNames[state.Awakening])
+	}
 	if op.ResetSkills {
 		summary += fmt.Sprintf("（已重置技能，SP %d）", state.SkillPoints[0])
 	}
@@ -382,6 +443,7 @@ func (s *Service) execAdvancement(role *storage.Character, op CharacterOp) (json
 		Level:       state.Level,
 		SP:          state.SkillPoints[0],
 		Advancement: state.Advancement,
+		Awakening:   state.Awakening,
 		RelogHint:   true,
 	}
 	b, err := json.Marshal(rec)
@@ -430,30 +492,57 @@ func (s *Service) execBag(role *storage.Character, op CharacterOp) (json.RawMess
 		}
 
 	case "delete_slot":
-		if op.Slot == 0 {
-			return nil, nil, fmt.Errorf("invalid bag slot 0")
-		}
-		if op.List == "" || op.List == "items" {
-			kept := bag.Items[:0]
-			for _, it := range bag.Items {
-				if it.Slot == op.Slot {
-					affected++
-					continue
-				}
-				kept = append(kept, it)
-			}
-			bag.Items = kept
-		}
-		if affected == 0 && (op.List == "" || op.List == "equipment") {
-			kept := bag.Equipment[:0]
-			for _, eq := range bag.Equipment {
+		delEquip := func(src []inventory.BagEquipment) ([]inventory.BagEquipment, int) {
+			kept := src[:0]
+			n := 0
+			for _, eq := range src {
 				if eq.Slot == op.Slot {
-					affected++
+					n++
 					continue
 				}
 				kept = append(kept, eq)
 			}
-			bag.Equipment = kept
+			return kept, n
+		}
+		delItem := func(src []inventory.BagItem) ([]inventory.BagItem, int) {
+			kept := src[:0]
+			n := 0
+			for _, it := range src {
+				if it.Slot == op.Slot {
+					n++
+					continue
+				}
+				kept = append(kept, it)
+			}
+			return kept, n
+		}
+		switch op.List {
+		case "avatars":
+			bag.Avatars, affected = delEquip(bag.Avatars)
+		case "creatures":
+			bag.Creatures, affected = delEquip(bag.Creatures)
+		case "creature_artifacts":
+			bag.CreatureArtifacts, affected = delEquip(bag.CreatureArtifacts)
+		case "creature_items":
+			bag.CreatureItems, affected = delItem(bag.CreatureItems)
+		case "insignias":
+			bag.Insignias, affected = delEquip(bag.Insignias)
+		case "gems":
+			bag.Gems, affected = delItem(bag.Gems)
+		case "talismans":
+			bag.Talismans, affected = delEquip(bag.Talismans)
+		case "runes":
+			bag.Runes, affected = delItem(bag.Runes)
+		default:
+			if op.Slot == 0 {
+				return nil, nil, fmt.Errorf("invalid bag slot 0")
+			}
+			if op.List == "" || op.List == "items" {
+				bag.Items, affected = delItem(bag.Items)
+			}
+			if affected == 0 && (op.List == "" || op.List == "equipment") {
+				bag.Equipment, affected = delEquip(bag.Equipment)
+			}
 		}
 		if affected == 0 {
 			return nil, nil, fmt.Errorf("槽位 %d 为空或不存在", op.Slot)
@@ -507,7 +596,7 @@ func (s *Service) execBag(role *storage.Character, op CharacterOp) (json.RawMess
 			affected = len(bag.Equipment)
 			bag.Equipment = nil
 			summary = fmt.Sprintf("已清空装备栏 (%d 件)", affected)
-		case "throw", "material", "quest", "expert", "quick":
+		case "throw", "material", "quest", "expert", "emblem", "quick":
 			var rng [2]uint16
 			switch op.Category {
 			case "throw":
@@ -518,6 +607,8 @@ func (s *Service) execBag(role *storage.Character, op CharacterOp) (json.RawMess
 				rng = rules.Slots["[quest]"]
 			case "expert":
 				rng = rules.Slots["[material expert job]"]
+			case "emblem":
+				rng = rules.Slots[inventory.EmblemBagCategory]
 			case "quick":
 				rng = rules.QuickSlots
 			}
@@ -531,6 +622,26 @@ func (s *Service) execBag(role *storage.Character, op CharacterOp) (json.RawMess
 			}
 			bag.Items = kept
 			summary = fmt.Sprintf("已清空 %s 栏 (%d 格)", op.Category, affected)
+		case "avatars":
+			affected = len(bag.Avatars)
+			bag.Avatars = nil
+			summary = fmt.Sprintf("已清空装扮栏 (%d 件，保留已穿戴时装)", affected)
+		case "creatures":
+			affected = len(bag.Creatures) + len(bag.CreatureArtifacts) + len(bag.CreatureItems)
+			bag.Creatures = nil
+			bag.CreatureArtifacts = nil
+			bag.CreatureItems = nil
+			summary = fmt.Sprintf("已清空宠物栏 (%d 项)", affected)
+		case "insignias":
+			affected = len(bag.Insignias) + len(bag.Gems)
+			bag.Insignias = nil
+			bag.Gems = nil
+			summary = fmt.Sprintf("已清空勋章与守护珠栏 (%d 项)", affected)
+		case "talismans":
+			affected = len(bag.Talismans) + len(bag.Runes)
+			bag.Talismans = nil
+			bag.Runes = nil
+			summary = fmt.Sprintf("已清空护石与符文栏 (%d 项)", affected)
 		case "all":
 			affected = len(bag.Equipment) + len(bag.Items)
 			bag.Equipment = nil
@@ -538,6 +649,22 @@ func (s *Service) execBag(role *storage.Character, op CharacterOp) (json.RawMess
 			summary = fmt.Sprintf("已清空全部背包物品 (%d 项，保留金币与已穿戴装备)", affected)
 		default:
 			return nil, nil, fmt.Errorf("unknown bag category %q", op.Category)
+		}
+
+	case "expand":
+		target := op.ExpandedSlots
+		if target == 0 {
+			target = inventory.MaxExpandedInventorySlots
+		}
+		if target%8 != 0 || target > inventory.MaxExpandedInventorySlots {
+			return nil, nil, fmt.Errorf("物品栏扩展格数必须为 8 或 %d", inventory.MaxExpandedInventorySlots)
+		}
+		if bag.ExpandedSlots >= target {
+			summary = fmt.Sprintf("物品栏已处于扩展状态（每页 %d 格）", 40+int(bag.ExpandedSlots))
+		} else {
+			bag.ExpandedSlots = target
+			affected = int(target)
+			summary = fmt.Sprintf("物品栏已扩展至 %d 格/页（+%d 格）", 40+int(bag.ExpandedSlots), bag.ExpandedSlots)
 		}
 
 	case "sort":
@@ -565,6 +692,7 @@ func (s *Service) execBag(role *storage.Character, op CharacterOp) (json.RawMess
 			rules.Slots["[material]"],
 			rules.Slots["[quest]"],
 			rules.Slots["[material expert job]"],
+			rules.Slots[inventory.EmblemBagCategory],
 		}
 		compacted := append([]inventory.BagItem(nil), quick...)
 		for _, rng := range ranges {
@@ -634,13 +762,14 @@ func (s *Service) execBag(role *storage.Character, op CharacterOp) (json.RawMess
 		return nil, nil, err
 	}
 	rec := OpReceipt{
-		ID:          op.ID,
-		Action:      "bag",
-		Op:          op.Op,
-		CharacterID: role.ID,
-		GoldAfter:   bag.Gold,
-		Affected:    affected,
-		Summary:     summary,
+		ID:            op.ID,
+		Action:        "bag",
+		Op:            op.Op,
+		CharacterID:   role.ID,
+		GoldAfter:     bag.Gold,
+		ExpandedSlots: bag.ExpandedSlots,
+		Affected:      affected,
+		Summary:       summary,
 	}
 	b, err := json.Marshal(rec)
 	return newState, b, err
@@ -653,6 +782,25 @@ func questIsEpic(d catalog.QuestDefinition) bool {
 		}
 	}
 	return false
+}
+
+func questAwakeningReward(d catalog.QuestDefinition) byte {
+	on := false
+	isAwak := false
+	for _, c := range d.Script.Cells {
+		if c.Type == 3 {
+			on = c.Text == "[reward type]"
+			continue
+		}
+		if on && c.Text == "[awakening type]" {
+			isAwak = true
+			break
+		}
+	}
+	if !isAwak || len(d.RewardCells) != 1 || d.RewardCells[0].Type != 0 || d.RewardCells[0].Value <= 0 || d.RewardCells[0].Value > 3 {
+		return 0
+	}
+	return byte(d.RewardCells[0].Value)
 }
 
 func questGrowMatches(d catalog.QuestDefinition, adv byte) bool {
@@ -691,6 +839,8 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 	checksum := s.Quests.Catalog.Source.Checksum
 	affected := 0
 	var summary string
+	var updatedState json.RawMessage
+	relogHint := false
 
 	switch op.Op {
 	case "complete_objective":
@@ -785,6 +935,7 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 				doneMap[q.ID] = true
 			}
 		}
+		idx := s.Quests.Index()
 		var ids []int
 		for id := range s.Quests.Catalog.Quests {
 			if id > 0 && id < 40000 {
@@ -792,6 +943,7 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 			}
 		}
 		sort.Ints(ids)
+		initialAwak := state.Awakening
 		for _, rawID := range ids {
 			qid := uint16(rawID)
 			if doneMap[qid] {
@@ -801,7 +953,22 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 			if !questIsEpic(d) || d.MinimumLevel > maxLv {
 				continue
 			}
-			if !questJobMatches(d, job) || !questGrowMatches(d, state.Advancement) {
+			en := idx.Entries[uint32(qid)]
+			if en != nil {
+				if !quest.CharacterEligible(en, job, state.Advancement, state.Awakening) {
+					continue
+				}
+				conflicted := false
+				for _, cid := range en.Links.Conflicts {
+					if doneMap[cid] {
+						conflicted = true
+						break
+					}
+				}
+				if conflicted {
+					continue
+				}
+			} else if !questJobMatches(d, job) || !questGrowMatches(d, state.Advancement) {
 				continue
 			}
 			_, model, err := quest.InitialProgress(d)
@@ -817,7 +984,19 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 			}); err != nil {
 				return nil, nil, err
 			}
+			doneMap[qid] = true
+			if awak := questAwakeningReward(d); awak > state.Awakening {
+				state.Awakening = awak
+			}
 			affected++
+		}
+		if state.Awakening != initialAwak {
+			merged, err := mergeCharacterState(role.State, state)
+			if err != nil {
+				return nil, nil, err
+			}
+			updatedState = merged
+			relogHint = true
 		}
 		summary = fmt.Sprintf("已完成 Lv.%d 及以下主线任务 %d 个", maxLv, affected)
 
@@ -878,9 +1057,10 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 		CharacterID: role.ID,
 		Affected:    affected,
 		Summary:     summary,
+		RelogHint:   relogHint,
 	}
 	b, err := json.Marshal(rec)
-	return nil, b, err
+	return updatedState, b, err
 }
 
 func (s *Service) applyQuestFinishWithReward(ctx context.Context, op CharacterOp) (OpReceipt, bool, error) {

@@ -14,13 +14,15 @@ import (
 type Service struct {
 	AbyssPath      string
 	GlobalDropPath string
+	EventsPath     string
 	Store          *storage.Store
-	Catalog    catalog.LootCatalog
-	Rules      Rules
-	BagRules   inventory.BagRules
-	Tables     Tables
-	Equipment  *inventory.EquipmentCatalog
-	CardPolicy *CardRules
+	Catalog        catalog.LootCatalog
+	Rules          Rules
+	BagRules       inventory.BagRules
+	Tables         Tables
+	Equipment      *inventory.EquipmentCatalog
+	Boosters       *catalog.BoosterCatalog
+	CardPolicy     *CardRules
 }
 type PickupReceipt struct {
 	Run         string
@@ -31,6 +33,10 @@ type PickupReceipt struct {
 }
 
 func (s *Service) Bootstrap(role storage.Character) ([]byte, error) {
+	return s.BootstrapWithAccountMaterials(role, nil)
+}
+
+func (s *Service) BootstrapWithAccountMaterials(role storage.Character, accountMaterials map[uint32]uint32) ([]byte, error) {
 	if role.ConfigVersion != s.Catalog.Source.Checksum {
 		// Characters persisted against an older archive carry a bag saved under
 		// that archive's stackable dictionary. Its rows are not reinterpreted
@@ -42,17 +48,19 @@ func (s *Service) Bootstrap(role storage.Character) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
-	return protocol.US224InventoryRestore(b.Rows())
+	rows := inventory.MergeAccountCubeSoulRows(b.Rows(), accountMaterials)
+	return protocol.US224InventoryRestoreWithExpansion(b.ExpandedSlots, rows)
 }
-func (s *Service) Pickup(ctx context.Context, role storage.Character, session *Session, d *dungeon.Session, r protocol.PickupRequest) (storage.Character, PickupReceipt, bool, error) {
-	var result PickupReceipt
-	fail := func(e error) (storage.Character, PickupReceipt, bool, error) { return role, result, false, e }
+
+// ResolvePickup verifies the same owned scene object and request geometry
+// before either the standard bag or a source-specific account ledger is used.
+func (s *Service) ResolvePickup(role storage.Character, session *Session, d *dungeon.Session, r protocol.PickupRequest) (Drop, error) {
 	if session == nil || session.Catalog.Source.Checksum != s.Catalog.Source.Checksum || session.Rules.Model != s.Rules.Model {
-		return fail(fmt.Errorf("pickup without loot session"))
+		return Drop{}, fmt.Errorf("pickup without loot session")
 	}
 	drop, e := session.Owned(d, role.AccountID, role.ID, role.WireID, r.Object)
 	if e != nil {
-		return fail(e)
+		return Drop{}, e
 	}
 	distance := func(a, b uint16) int {
 		n := int(a) - int(b)
@@ -62,35 +70,69 @@ func (s *Service) Pickup(ctx context.Context, role storage.Character, session *S
 		return n
 	}
 	if distance(r.ActorX, r.DropX) > int(s.Rules.MaximumPickupX) || distance(r.ActorY, r.DropY) > int(s.Rules.MaximumPickupY) {
-		return fail(fmt.Errorf("pickup request coordinates are too far apart"))
+		return Drop{}, fmt.Errorf("pickup request coordinates are too far apart")
+	}
+	return drop, nil
+}
+
+func (s *Service) Pickup(ctx context.Context, role storage.Character, session *Session, d *dungeon.Session, r protocol.PickupRequest) (storage.Character, PickupReceipt, bool, error) {
+	var result PickupReceipt
+	fail := func(e error) (storage.Character, PickupReceipt, bool, error) { return role, result, false, e }
+	drop, e := s.ResolvePickup(role, session, d, r)
+	if e != nil {
+		return fail(e)
+	}
+	pickupCatalog := s.Catalog
+	if session.usesSceneRewardCatalog() {
+		pickupCatalog = session.Catalog
 	}
 	key := fmt.Sprintf("pickup:%s:%d", drop.Run, drop.Object)
-	saved, applied, e := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, s.Catalog.Source.Checksum, key, s.Rules.Model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
-		b, e := inventory.ReadBag(current.State)
-		if e != nil {
-			return nil, nil, e
-		}
-		var slot uint16
-		if drop.Award.Template != 0 && s.Catalog.Items[drop.Award.Template].Kind != "stackable" {
-			// Gear goes to the bag's equipment range with its own durability,
-			// not into a stackable category slot.
-			var slots []uint16
-			b, slots, e = b.AddEquipment(s.Equipment, s.BagRules.EquipmentSlots, drop.Award.Template, drop.Award.Amount)
+	var saved storage.Character
+	var applied bool
+	if inventory.IsAccountCubeOrSoul(drop.Award.Template) {
+		saved, _, applied, e = s.Store.CommitCharacterEventWithMaterialDeltas(ctx, role.AccountID, role.ID, s.Catalog.Source.Checksum, key, s.Rules.Model, func(current storage.Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+			if drop.Award.Amount == 0 {
+				return nil, nil, nil, fmt.Errorf("invalid zero pickup quantity")
+			}
+			slot, ok := inventory.AccountCubeSoulSlot(drop.Award.Template)
+			if !ok {
+				return nil, nil, nil, fmt.Errorf("unsupported account material %d", drop.Award.Template)
+			}
+			result = PickupReceipt{drop.Run, drop.Map, drop.Object, drop.Award, slot, s.Catalog.Source.Checksum}
+			receipt, e := json.Marshal(result)
+			if e != nil {
+				return nil, nil, nil, e
+			}
+			return current.State, receipt, map[uint32]int64{drop.Award.Template: int64(drop.Award.Amount)}, nil
+		})
+	} else {
+		saved, applied, e = s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, s.Catalog.Source.Checksum, key, s.Rules.Model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+			b, e := inventory.ReadBag(current.State)
 			if e != nil {
 				return nil, nil, e
 			}
-			slot = slots[0]
-		} else if b, slot, e = b.Add(s.Catalog, s.BagRules, drop.Award.Template, drop.Award.Amount); e != nil {
-			return nil, nil, e
-		}
-		updated, e := inventory.SaveBag(current.State, b)
-		if e != nil {
-			return nil, nil, e
-		}
-		result = PickupReceipt{drop.Run, drop.Map, drop.Object, drop.Award, slot, s.Catalog.Source.Checksum}
-		receipt, e := json.Marshal(result)
-		return updated, receipt, e
-	})
+			var slot uint16
+			if drop.Award.Template != 0 && pickupCatalog.Items[drop.Award.Template].Kind != "stackable" {
+				// Gear goes to the bag's equipment range with its own durability,
+				// not into a stackable category slot.
+				var slots []uint16
+				b, slots, e = b.AddEquipment(s.Equipment, s.BagRules.EquipmentSlots, drop.Award.Template, drop.Award.Amount)
+				if e != nil {
+					return nil, nil, e
+				}
+				slot = slots[0]
+			} else if b, slot, e = b.Add(pickupCatalog, s.BagRules, drop.Award.Template, drop.Award.Amount); e != nil {
+				return nil, nil, e
+			}
+			updated, e := inventory.SaveBag(current.State, b)
+			if e != nil {
+				return nil, nil, e
+			}
+			result = PickupReceipt{drop.Run, drop.Map, drop.Object, drop.Award, slot, s.Catalog.Source.Checksum}
+			receipt, e := json.Marshal(result)
+			return updated, receipt, e
+		})
+	}
 	if e != nil {
 		return fail(e)
 	}

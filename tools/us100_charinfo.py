@@ -127,6 +127,7 @@ def main():
     storage = rtdir / 'storage' / 'local.json'
     cmd = [str(SERVER_BIN), '-fixture', str(fixture), '-output', str(OUT),
            '-game-listen', '127.0.0.2:0', '-responses', str(OUT / 'responses.json'),
+           '-dynamic-keys=false',
            '-account', 'probe-us100', '-roster-v224', '-roster-markers',
            '-character-storage', str(storage),
            '-character-catalog', str(CFG_US100 / 'characters.generated.json'),

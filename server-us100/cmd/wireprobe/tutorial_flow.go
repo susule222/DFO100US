@@ -89,6 +89,7 @@ func (w *worldSession) selectTutorial(requested uint32) (*dungeon.Session, []out
 		return nil, nil, e
 	}
 	w.inTutorial = true
+	w.dungeonStatusSynced = false
 	return s, []outboundPacket{
 		{"tutorial_select_ack", 1, 16, protocol.DungeonSelectAckUS100()},
 		{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: requested, Maze: s.Maze.Index, Boss: s.Maze.Boss})},
@@ -113,6 +114,9 @@ func (w *worldSession) settleTutorialReturn() error {
 	next := storage.WorldPosition{Town: town, Area: area, X: position[0], Y: position[1]}
 	if e = w.service.ValidatePosition(w.level, next, w.questAccess()); e != nil {
 		return e
+	}
+	if seriaPos, changed := w.service.SeriaRoomEntry(w.level, next, next, w.questAccess()); changed {
+		next = seriaPos
 	}
 	saved, e := w.service.Store.SaveWorld(ctx, w.account, w.role.ID, w.state, next)
 	if e != nil {

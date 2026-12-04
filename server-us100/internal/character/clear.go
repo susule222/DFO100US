@@ -3,6 +3,7 @@ package character
 import (
 	"context"
 	"dfolan/internal/dungeon"
+	"dfolan/internal/game/protocol"
 	"dfolan/internal/progression"
 	"dfolan/internal/storage"
 	"encoding/hex"
@@ -20,8 +21,10 @@ type ClearReceipt struct {
 	NewRecord         bool
 	AllClear          bool
 	MonsterExperience uint32
-	NeoExperience     uint32 `json:"neo_experience,omitempty"`
-	GrowthExperience  uint32 `json:"growth_experience,omitempty"`
+	RankExperience    [4]uint32               `json:"rank_experience,omitempty"`
+	MonsterKillExp    []protocol.MonsterKillExp `json:"monster_kill_exp,omitempty"`
+	NeoExperience     uint32                  `json:"neo_experience,omitempty"`
+	GrowthExperience  uint32                  `json:"growth_experience,omitempty"`
 }
 
 func (s *ProgressionService) Clear(ctx context.Context, role storage.Character, run *dungeon.Session, rank byte, now time.Time) (storage.Character, ClearReceipt, bool, error) {
@@ -35,10 +38,11 @@ func (s *ProgressionService) Clear(ctx context.Context, role storage.Character, 
 		return fail(fmt.Errorf("invalid clear run identity"))
 	}
 	key := "clear:" + run.RunID
-	monsterTotal, e := s.Store.MonsterRunExperience(ctx, role.AccountID, role.ID, run.RunID)
+	kills, e := s.Store.MonsterRunKills(ctx, role.AccountID, role.ID, run.RunID)
 	if e != nil {
 		return fail(e)
 	}
+	monsterTotal, rankExp, killExp := aggregateRunKills(kills)
 	if monsterTotal > math.MaxUint32 {
 		return fail(fmt.Errorf("result monster experience out of range"))
 	}
@@ -46,10 +50,26 @@ func (s *ProgressionService) Clear(ctx context.Context, role storage.Character, 
 	if e != nil {
 		return fail(e)
 	}
+	expMult := s.expMultiplier(ctx, role, now, !run.Definition.NoFatigue)
 	saved, applied, e := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, s.Catalog.Source.Checksum, key, s.Rules.Model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		gain, e := progression.DungeonClear(s.Catalog, run.Definition, 0, rank)
 		if e != nil {
 			return nil, nil, e
+		}
+		if expMult > 1.0 {
+			scaledBase := math.Floor(float64(gain.Base) * expMult)
+			if scaledBase > float64(math.MaxUint32) {
+				scaledBase = float64(math.MaxUint32)
+			}
+			scaledScore := math.Floor(float64(gain.Score) * expMult)
+			if scaledScore > float64(math.MaxUint32) {
+				scaledScore = float64(math.MaxUint32)
+			}
+			if scaledBase+scaledScore > float64(math.MaxUint32) {
+				scaledScore = float64(math.MaxUint32) - scaledBase
+			}
+			gain.Base = uint32(scaledBase)
+			gain.Score = uint32(scaledScore)
 		}
 		baseTotal := uint64(gain.Base) + uint64(gain.Score)
 		var neoBonus, growthBonus uint32
@@ -101,6 +121,8 @@ func (s *ProgressionService) Clear(ctx context.Context, role storage.Character, 
 			NewRecord:         improved,
 			AllClear:          all,
 			MonsterExperience: uint32(monsterTotal),
+			RankExperience:    rankExp,
+			MonsterKillExp:    killExp,
 			NeoExperience:     neoBonus,
 			GrowthExperience:  growthBonus,
 		})
@@ -151,4 +173,46 @@ func saveClearRecord(raw json.RawMessage, dungeonID, elapsed uint32) (json.RawMe
 	fields["dungeon_best_times"], _ = json.Marshal(records)
 	out, err := json.Marshal(fields)
 	return out, best, improved, err
+}
+
+func clampUint32(v uint64) uint32 {
+	if v > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(v)
+}
+
+func aggregateRunKills(kills []storage.MonsterRunKill) (uint64, [4]uint32, []protocol.MonsterKillExp) {
+	var total uint64
+	var rankSums [4]uint64
+	var bossCount uint64
+	killExp := make([]protocol.MonsterKillExp, 0, len(kills))
+	for _, k := range kills {
+		total += k.Gain
+		switch {
+		case k.Rank == 3:
+			rankSums[3] += k.Gain
+			bossCount++
+		case k.Rank == 1:
+			rankSums[1] += k.Gain
+		case k.Rank == 2 || k.Named:
+			rankSums[2] += k.Gain
+		default:
+			rankSums[0] += k.Gain
+		}
+		if k.Entity > 0 && k.Gain > 0 {
+			killExp = append(killExp, protocol.MonsterKillExp{
+				Entity: k.Entity,
+				Exp:    clampUint32(k.Gain),
+			})
+		}
+	}
+	if bossCount > 1 {
+		rankSums[3] /= bossCount
+	}
+	var rankExp [4]uint32
+	for i := range rankSums {
+		rankExp[i] = clampUint32(rankSums[i])
+	}
+	return total, rankExp, killExp
 }

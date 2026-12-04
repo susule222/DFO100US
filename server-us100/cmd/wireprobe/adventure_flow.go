@@ -1,0 +1,2890 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"dfolan/internal/catalog"
+	"dfolan/internal/character"
+	"dfolan/internal/db100"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
+	"dfolan/internal/storage"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	adventureClubTable = "adventure_club_v224"
+
+	// PVF etc/adventurersystem/adventurersystem2018.etc constants.
+	adventureMaxLevel              uint32 = 50
+	adventureExpRate                      = 0.30
+	adventureHonorCrystalShopIdx   byte   = 0
+	adventureCoinShopIdx           byte   = 3
+	adventureHonorCrystalMaxPoints uint32 = 250
+	adventureHonorCrystalExpUnit   uint32 = 15_000_000
+	adventureCoinMaxPoints         uint32 = 10_000
+	adventureCoinPerDungeonClear   uint32 = 20
+
+	adventureCapsuleExpPerUnit uint64 = 58_457_475
+	adventureCapsuleMaxCount   uint64 = 20
+	adventureCapsuleGrantExp   uint64 = 5_000_000
+	adventureCapsuleMinLevel   byte   = 50
+	adventureCapsuleMaxLevel   byte   = 109
+)
+
+// Exact 1-indexed EXP table from PVF etc/adventurersystem/adventurersystem2018.etc
+// [adventure exp table]: entry N is the EXP required to advance from level N-1 to N.
+var adventureExpTable = [61]uint64{
+	0, // unused index 0
+	0,
+	500_000_000,
+	530_000_000,
+	561_800_000,
+	595_508_000,
+	631_238_480,
+	669_112_788,
+	709_259_556,
+	751_815_129,
+	796_924_037,
+	844_739_479,
+	895_423_848,
+	949_149_279,
+	1_006_098_235,
+	1_066_464_130,
+	1_130_451_977,
+	1_198_279_096,
+	1_270_175_842,
+	1_346_386_392,
+	1_427_169_576,
+	1_512_799_751,
+	1_603_567_736,
+	1_699_781_800,
+	1_801_768_708,
+	1_909_874_830,
+	2_024_467_320,
+	2_145_935_359,
+	2_274_691_481,
+	2_411_172_970,
+	2_555_843_348,
+	2_709_193_949,
+	2_871_745_586,
+	3_044_050_321,
+	3_226_693_340,
+	3_420_294_941,
+	9_616_082_053,
+	17_603_507_941,
+	27_587_790_301,
+	39_568_929_133,
+	51_550_067_965,
+	63_531_206_797,
+	75_512_345_629,
+	87_493_484_461,
+	99_474_623_293,
+	111_455_762_125,
+	123_436_900_957,
+	135_418_039_789,
+	147_399_178_621,
+	159_380_317_453,
+	171_361_456_285,
+	185_070_372_788,
+	199_876_002_611,
+	215_866_082_820,
+	233_135_369_445,
+	251_786_199_001,
+	271_929_094_921,
+	293_683_422_515,
+	317_178_096_316,
+	342_552_344_021,
+	369_956_531_543,
+}
+
+type adventureShopItem struct {
+	ItemTemplate uint32
+	MinClubLevel uint32
+	Cost         uint32
+	MaxBuy       uint32
+}
+
+// Exact shop catalog from PVF etc/adventurersystem/adventurersystem2018.etc:
+// Shop 0 = Honor Crystal (骁勇结晶), Shop 3 = Adventure Coin (冒险硬币).
+var adventureShopCatalog = map[byte]map[uint32]adventureShopItem{
+	adventureHonorCrystalShopIdx: {
+		10327304: {ItemTemplate: 10327304, MinClubLevel: 2, Cost: 1, MaxBuy: 20},
+		10327296: {ItemTemplate: 10327296, MinClubLevel: 4, Cost: 2, MaxBuy: 17},
+		10327297: {ItemTemplate: 10327297, MinClubLevel: 8, Cost: 5, MaxBuy: 12},
+		10327298: {ItemTemplate: 10327298, MinClubLevel: 12, Cost: 8, MaxBuy: 5},
+		10327299: {ItemTemplate: 10327299, MinClubLevel: 20, Cost: 50, MaxBuy: 5},
+		10327300: {ItemTemplate: 10327300, MinClubLevel: 25, Cost: 70, MaxBuy: 2},
+		10327301: {ItemTemplate: 10327301, MinClubLevel: 15, Cost: 100, MaxBuy: 1},
+		10327302: {ItemTemplate: 10327302, MinClubLevel: 20, Cost: 150, MaxBuy: 1},
+		10327303: {ItemTemplate: 10327303, MinClubLevel: 25, Cost: 200, MaxBuy: 1},
+		10327316: {ItemTemplate: 10327316, MinClubLevel: 10, Cost: 20, MaxBuy: 20},
+	},
+	adventureCoinShopIdx: {
+		10316361: {ItemTemplate: 10316361, MinClubLevel: 1, Cost: 100, MaxBuy: 150},
+		10332974: {ItemTemplate: 10332974, MinClubLevel: 1, Cost: 60, MaxBuy: 10},
+		10327351: {ItemTemplate: 10327351, MinClubLevel: 1, Cost: 250, MaxBuy: 3},
+		10327352: {ItemTemplate: 10327352, MinClubLevel: 1, Cost: 900, MaxBuy: 1},
+		10332975: {ItemTemplate: 10332975, MinClubLevel: 10, Cost: 100, MaxBuy: 10},
+		10332977: {ItemTemplate: 10332977, MinClubLevel: 10, Cost: 250, MaxBuy: 2},
+		10327353: {ItemTemplate: 10327353, MinClubLevel: 10, Cost: 400, MaxBuy: 5},
+		10332976: {ItemTemplate: 10332976, MinClubLevel: 10, Cost: 210, MaxBuy: 10},
+		10327350: {ItemTemplate: 10327350, MinClubLevel: 10, Cost: 1200, MaxBuy: 3},
+		10099775: {ItemTemplate: 10099775, MinClubLevel: 15, Cost: 250, MaxBuy: 3},
+		10332973: {ItemTemplate: 10332973, MinClubLevel: 15, Cost: 400, MaxBuy: 3},
+		10319284: {ItemTemplate: 10319284, MinClubLevel: 10, Cost: 100, MaxBuy: 5},
+	},
+}
+
+var defaultWeeklyDungeonCols = [5]byte{27, 26, 19, 22, 24}
+
+const (
+	adventureSpecialShopIdx     byte   = 2
+	adventureChallengeCoinBonus uint32 = 50
+	aradAdventureBattleCoins    uint32 = 40
+	aradAdventureSubjugCoins    uint32 = 60
+	aradAdventureExpedCoins     uint32 = 30
+	aradAdventureSlotDurationS  uint32 = 60
+)
+
+// Special Shop (Gabriel's Secret Shop, Shop 2, NOTI 1884 / CMD 1803 / CMD 1804)
+// items purchasable with Adventure Coins.
+var adventureSpecialShopCatalog = []adventureShopItem{
+	{ItemTemplate: 10327304, MinClubLevel: 1, Cost: 50, MaxBuy: 1},
+	{ItemTemplate: 10332974, MinClubLevel: 1, Cost: 100, MaxBuy: 1},
+	{ItemTemplate: 10327351, MinClubLevel: 1, Cost: 200, MaxBuy: 1},
+}
+
+// PVF aradadventure/conquer/conquer.lst & oculus.con / mtrangeofexile.con dungeon IDs and traits.
+var (
+	aradSubjugOculusDungeons = []uint32{30001, 30002, 30003, 30004, 30005, 30006, 30007}
+	aradSubjugExileDungeons  = []uint32{30008, 30009, 30010, 30011, 30012, 30013, 30014}
+)
+
+const aradSubjugRewardRubyID uint32 = 10316361
+
+// PVF etc/adventurersystem/adventurersystem2018.etc [masteryIcon rule set]:
+// mastery index 0..6 -> (threshold, iconID) pairs ascending.
+type masteryRule struct {
+	Threshold uint32
+	IconID    uint32
+}
+
+var adventureMasteryRules = [7][]masteryRule{
+	0: {{1, 0}, {1000, 1}, {100000, 2}, {1000000, 3}},
+	1: {{1, 4}, {10, 5}, {100, 6}, {1000, 7}},
+	2: {{1, 8}, {20, 9}, {100, 10}, {300, 11}},
+	3: {{1, 12}, {20, 13}, {100, 14}, {300, 15}},
+	4: {{1, 16}, {20, 17}, {100, 18}, {300, 19}},
+	5: {{1, 20}, {20, 21}, {100, 22}, {300, 23}},
+	6: {{1, 24}, {20, 25}, {100, 26}, {300, 27}},
+}
+
+type persistedAdventureClub struct {
+	Initialized          bool                                      `json:"initialized"`
+	ClubName             string                                    `json:"club_name,omitempty"`
+	ClubLevel            uint32                                    `json:"club_level"`
+	ClubExp              uint64                                    `json:"club_exp"`
+	LastLoginDay         string                                    `json:"last_login_day,omitempty"`
+	ConsecutiveLoginDays uint32                                    `json:"consecutive_login_days"`
+	ContentMastery       [7]uint32                                 `json:"content_mastery,omitempty"`
+	HonorCrystals        uint32                                    `json:"honor_crystals"`
+	HonorCrystalExp      uint32                                    `json:"honor_crystal_exp"`
+	AdventureCoins       uint32                                    `json:"adventure_coins"`
+	AdventureCoinExp     uint32                                    `json:"adventure_coin_exp"`
+	MonthKey             string                                    `json:"month_key,omitempty"`
+	Purchases            map[uint32]uint32                         `json:"purchases,omitempty"`
+	SpecialShopPurchases map[uint32]uint32                         `json:"special_shop_purchases,omitempty"`
+	Markers              [protocol.AdventureMarkerMaxSlots][3]byte `json:"markers,omitempty"`
+	GrowthCapsuleExp     uint64                                    `json:"growth_capsule_exp"`
+	GrowthCapsuleClaimed uint32                                    `json:"growth_capsule_claimed"`
+	WeekKey              string                                    `json:"week_key,omitempty"`
+	WeeklyDungeonCols    [5]byte                                   `json:"weekly_dungeon_cols,omitempty"`
+	WeeklyClears         map[byte]uint32                           `json:"weekly_clears,omitempty"`
+	CharOrder            []string                                  `json:"char_order,omitempty"`
+	// Legacy provisional fields: preserved on save, not used as COS progress.
+	AchievementPoints         uint32                               `json:"achievement_points"`
+	AchievementStage          uint32                               `json:"achievement_stage"`
+	ClaimedAchievements       map[uint32]uint32                    `json:"claimed_achievements,omitempty"`
+	ClaimedChallenges         map[uint32]uint32                    `json:"claimed_challenges,omitempty"`
+	MainChallengeID           uint32                               `json:"main_challenge_id"`
+	SquadRaw                  []byte                               `json:"squad_raw,omitempty"`
+	SquadCharSlots            []protocol.SquadSlot                 `json:"squad_char_slots,omitempty"`
+	SquadAPCSlots             []protocol.SquadSlot                 `json:"squad_apc_slots,omitempty"`
+	AradTabs                  [2]protocol.AradAdventureTabState    `json:"arad_tabs,omitempty"`
+	AradFormation             []byte                               `json:"arad_formation,omitempty"`
+	AradMercRecruits          map[uint32]string                    `json:"arad_merc_recruits,omitempty"`
+	AradMercs                 []persistedAradMerc                  `json:"arad_mercs,omitempty"`
+	AradNextMercUID           uint32                               `json:"arad_next_merc_uid,omitempty"`
+	AradGrowCapsules          uint32                               `json:"arad_grow_capsules,omitempty"`
+	AradWeeklyGoldSummonCount uint32                               `json:"arad_weekly_gold_summon_count,omitempty"`
+	AradFirstFreeSummonUsed   bool                                 `json:"arad_first_free_summon_used,omitempty"`
+	AradTutorialDone          bool                                 `json:"arad_tutorial_done"`
+	AradTotalRuns             uint32                               `json:"arad_total_runs"`
+	AradDayKey                string                               `json:"arad_day_key,omitempty"`
+	AradLimitRegionID         uint32                               `json:"arad_limit_region_id,omitempty"`
+	AradLimitDailyCleared     uint32                               `json:"arad_limit_daily_cleared,omitempty"`
+	AradNormalClearStages     [8]uint32                            `json:"arad_normal_clear_stages,omitempty"`
+	AradHardClearStages       [8]uint32                            `json:"arad_hard_clear_stages,omitempty"`
+	AradActiveBattleRegion    uint32                               `json:"arad_active_battle_region,omitempty"`
+	AradActiveBattleDungeon   uint32                               `json:"arad_active_battle_dungeon,omitempty"`
+	AradActiveBattleStartUnix uint32                               `json:"arad_active_battle_start_unix,omitempty"`
+	AradActiveConquerTab      uint32                               `json:"arad_active_conquer_tab,omitempty"`
+	AradSubjugWeeklyUsed      map[uint32]uint32                    `json:"arad_subjug_weekly_used,omitempty"`
+	AradAbilityLevels         [4]uint32                            `json:"arad_ability_levels,omitempty"`
+	AradPresets               [][]byte                             `json:"arad_presets,omitempty"`
+	AradCharOverrides         map[uint32]persistedAradCharOverride `json:"arad_char_overrides,omitempty"`
+	SpecialShopDismissed      bool                                 `json:"special_shop_dismissed,omitempty"`
+}
+
+type persistedAradCharOverride struct {
+	Level       uint32 `json:"level,omitempty"`
+	Exp         uint32 `json:"exp,omitempty"`
+	BonusPower  uint32 `json:"bonus_power,omitempty"`
+	PromoteTier uint32 `json:"promote_tier,omitempty"`
+}
+
+type persistedAradMerc struct {
+	UID         uint32 `json:"uid"`
+	Job         int8   `json:"job"`
+	GrowType    int8   `json:"grow_type"`
+	Grade       uint32 `json:"grade"`
+	Level       uint32 `json:"level"`
+	Exp         uint32 `json:"exp,omitempty"`
+	Power       uint32 `json:"power,omitempty"`
+	PromoteTier uint32 `json:"promote_tier,omitempty"`
+	Name        string `json:"name,omitempty"`
+}
+
+// Exact US100 Script.pvf aradadventure/aradadvinfo.evt [mercenary] constants.
+const (
+	aradMercWeeklyGoldLimit    uint32 = 1
+	aradMercGoldSummonCost     uint32 = 100000
+	aradMercGrowCapsuleCap     uint32 = 10000
+	aradMercGrowCapsuleBlockAt uint32 = 9869 // 0x268d client guard @ 0x141222abd
+)
+
+var (
+	aradMercGradeRates        = [4]uint32{8100, 1720, 150, 30}
+	aradMercGradeAntievil     = [4]uint32{6127, 8918, 11990, 14970}
+	aradMercDuplicateCapsules = [4]uint32{1, 4, 8, 12}
+	aradMercSummonTicketIDs   = []uint32{50080946, 50051939, 10316892, 10316385}
+	aradMercSummonRubyIDs     = []uint32{10316361, 10316410}
+)
+
+type aradMercDef struct {
+	ID       uint32
+	Job      int8
+	GrowType int8
+}
+
+// Exact 63 mercenary (ID, Job, GrowType) classes from US100 Script.pvf
+// (aradadventure/activescript.lst & activeobject/character/normal/*.evt).
+var aradMercPool = []aradMercDef{
+	{ID: 0, Job: 0, GrowType: 1},   // swordman_weaponmaster
+	{ID: 1, Job: 0, GrowType: 2},   // swordman_draklord
+	{ID: 2, Job: 0, GrowType: 3},   // swordman_bloodevil
+	{ID: 3, Job: 0, GrowType: 4},   // swordman_asura
+	{ID: 4, Job: 0, GrowType: 5},   // swordman_swordghost
+	{ID: 5, Job: 11, GrowType: 1},  // atswordman_majesty
+	{ID: 6, Job: 11, GrowType: 2},  // atswordman_nemesis
+	{ID: 7, Job: 11, GrowType: 3},  // atswordman_deicide
+	{ID: 8, Job: 11, GrowType: 4},  // atswordman_vagabond
+	{ID: 9, Job: 7, GrowType: 1},   // atfighter_nenmaster
+	{ID: 10, Job: 7, GrowType: 2},  // atfighter_striker
+	{ID: 11, Job: 7, GrowType: 3},  // atfighter_street
+	{ID: 12, Job: 7, GrowType: 4},  // atfighter_grab
+	{ID: 13, Job: 1, GrowType: 1},  // fighter_nenmaster
+	{ID: 14, Job: 1, GrowType: 2},  // fighter_striker
+	{ID: 15, Job: 1, GrowType: 3},  // fighter_street
+	{ID: 16, Job: 1, GrowType: 4},  // fighter_grab
+	{ID: 17, Job: 2, GrowType: 1},  // gunner_raven
+	{ID: 18, Job: 2, GrowType: 2},  // gunner_destroyer
+	{ID: 19, Job: 2, GrowType: 3},  // gunner_prime
+	{ID: 20, Job: 2, GrowType: 4},  // gunner_commander
+	{ID: 21, Job: 5, GrowType: 1},  // atgunner_crimsonrose
+	{ID: 22, Job: 5, GrowType: 2},  // atgunner_stormtrooper
+	{ID: 23, Job: 5, GrowType: 3},  // atgunner_optimus
+	{ID: 24, Job: 5, GrowType: 4},  // atgunner_freyja
+	{ID: 25, Job: 8, GrowType: 1},  // atmage_elemental
+	{ID: 26, Job: 8, GrowType: 2},  // atmage_glacial
+	{ID: 27, Job: 8, GrowType: 3},  // atmage_blood
+	{ID: 28, Job: 8, GrowType: 4},  // atmage_wind
+	{ID: 29, Job: 8, GrowType: 5},  // atmage_dimention
+	{ID: 30, Job: 3, GrowType: 1},  // mage_elemental
+	{ID: 31, Job: 3, GrowType: 2},  // mage_summon
+	{ID: 32, Job: 3, GrowType: 3},  // mage_battle
+	{ID: 33, Job: 3, GrowType: 4},  // mage_witch
+	{ID: 34, Job: 3, GrowType: 5},  // mage_hekate
+	{ID: 35, Job: 4, GrowType: 1},  // priest_saint
+	{ID: 36, Job: 4, GrowType: 2},  // priest_justice
+	{ID: 37, Job: 4, GrowType: 3},  // priest_exorcist
+	{ID: 38, Job: 4, GrowType: 4},  // priest_avenger
+	{ID: 39, Job: 14, GrowType: 1}, // atpriest_seraphim
+	{ID: 40, Job: 14, GrowType: 2}, // atpriest_inferno
+	{ID: 41, Job: 14, GrowType: 3}, // atpriest_shaman
+	{ID: 42, Job: 14, GrowType: 4}, // atpriest_redeemer
+	{ID: 43, Job: 6, GrowType: 1},  // thief_logue
+	{ID: 44, Job: 6, GrowType: 2},  // thief_necro
+	{ID: 45, Job: 6, GrowType: 3},  // thief_kuno
+	{ID: 46, Job: 6, GrowType: 4},  // thief_shadow
+	{ID: 47, Job: 12, GrowType: 1}, // knight_gaia
+	{ID: 48, Job: 12, GrowType: 2}, // knight_devilqueen
+	{ID: 49, Job: 12, GrowType: 3}, // knight_savior
+	{ID: 50, Job: 12, GrowType: 4}, // knight_dreadnought
+	{ID: 51, Job: 13, GrowType: 1}, // lancer_vanguard
+	{ID: 52, Job: 13, GrowType: 2}, // lancer_duelist
+	{ID: 53, Job: 13, GrowType: 3}, // lancer_dragonian
+	{ID: 54, Job: 13, GrowType: 4}, // lancer_dark
+	{ID: 55, Job: 15, GrowType: 1}, // gunblader_godfather
+	{ID: 56, Job: 15, GrowType: 2}, // gunblader_requiem
+	{ID: 57, Job: 15, GrowType: 3}, // gunblader_untouchable
+	{ID: 58, Job: 15, GrowType: 4}, // gunblader_pathfinder
+	{ID: 59, Job: 10, GrowType: 1}, // creator
+	{ID: 60, Job: 9, GrowType: 1},  // darknight
+	{ID: 61, Job: 11, GrowType: 5}, // atswordman_blade
+	{ID: 62, Job: 2, GrowType: 5},  // gunner_assault
+}
+
+func isAdventureCommand(id uint16) bool {
+	switch id {
+	case protocol.CmdAdventureOverview,
+		protocol.CmdAdventureShopBuy,
+		protocol.CmdAdventureClubNameSet,
+		protocol.CmdAdventureClubNameCheck,
+		protocol.CmdAdventureCollectionQuery,
+		protocol.CmdAdventureCollectionUpdate,
+		protocol.CmdAdventureCollectionClear,
+		protocol.CmdAdventureCapsuleClaim,
+		protocol.CmdAdventureSpecialShopBuy,
+		protocol.CmdAdventureSpecialShopQuery,
+		protocol.CmdAdventureCharOrder,
+		protocol.CmdAdventureWeeklyConfig,
+		protocol.CmdSquadSave,
+		protocol.CmdSquadQuery,
+		protocol.CmdAdventureAchievementClaim,
+		protocol.CmdAdventureMainChallengeSet,
+		protocol.CmdAradAdventureBattleStart,
+		protocol.CmdAradAdventureBattleClaim,
+		protocol.CmdAradAdventurePartySet,
+		protocol.CmdAradAdventureFormation,
+		protocol.CmdAradAdventureMercRecruit,
+		protocol.CmdAradAdventureModeToggle,
+		protocol.CmdAradAdventureAction1,
+		protocol.CmdAradAdventureAction2,
+		protocol.CmdAradAdventureRewardClaim,
+		protocol.CmdAradAdventureTutorial,
+		protocol.CmdAradAdventureSubjugDispatch,
+		protocol.CmdAradAdventureSubjugStop,
+		protocol.CmdAradAdventureSubjugClaim,
+		protocol.CmdAradAdventureSubjugStart,
+		protocol.CmdAradAdventureSync,
+		protocol.CmdAdventureExpeditionSet,
+		protocol.CmdAdventureExpeditionRun,
+		protocol.CmdAdventureExpeditionAct,
+		protocol.CmdAdventureExpeditionEnd,
+		protocol.CmdAdventureExpeditionSync:
+		return true
+	}
+	return false
+}
+
+func adventureClubKey(account int64) string {
+	return strconv.FormatInt(account, 10)
+}
+
+// adventureMonthKey implements the Explorer Club monthly reset rule:
+// resets on the 1st of every month at 06:00.
+func adventureMonthKey(now time.Time) string {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if now.Day() == 1 && now.Hour() < 6 {
+		return now.AddDate(0, -1, 0).Format("2006-01")
+	}
+	return now.Format("2006-01")
+}
+
+func adventureNextLevelExp(level uint32) uint64 {
+	if level >= adventureMaxLevel {
+		return 0
+	}
+	next := int(level) + 1
+	if next < 2 {
+		next = 2
+	}
+	if next >= len(adventureExpTable) {
+		return adventureExpTable[len(adventureExpTable)-1]
+	}
+	return adventureExpTable[next]
+}
+
+// addAdventureClubExp adds EXP to ClubLevel/ClubExp using the PVF per-level table.
+func addAdventureClubExp(level uint32, exp, gain uint64) (uint32, uint64) {
+	if level == 0 {
+		level = 1
+	}
+	if level >= adventureMaxLevel {
+		return adventureMaxLevel, 0
+	}
+	exp += gain
+	for level < adventureMaxLevel {
+		need := adventureNextLevelExp(level)
+		if need == 0 || exp < need {
+			break
+		}
+		exp -= need
+		level++
+	}
+	if level >= adventureMaxLevel {
+		return adventureMaxLevel, 0
+	}
+	return level, exp
+}
+
+func accountCreatedDateYYYYMMDD(store *storage.Store, account int64, now time.Time) uint32 {
+	if store != nil {
+		var acct struct {
+			Created time.Time `json:"created_at"`
+		}
+		if ok, err := store.Database().Get("accounts", strconv.FormatInt(account, 10), &acct); err == nil && ok && !acct.Created.IsZero() {
+			y, m, d := acct.Created.Date()
+			return uint32(y*10000 + int(m)*100 + d)
+		}
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	y, m, d := now.Date()
+	return uint32(y*10000 + int(m)*100 + d)
+}
+
+func buildAdventureCollection(ctx context.Context, store *storage.Store, account int64) ([]protocol.AdventureCollectionEntry, []storage.Character) {
+	if store == nil {
+		return nil, nil
+	}
+	chars, err := store.Characters(ctx, account)
+	if err != nil || len(chars) == 0 {
+		return nil, chars
+	}
+	best := make(map[protocol.AdventureCollectionClass]protocol.AdventureCollectionEntry, len(chars))
+	for _, ch := range chars {
+		entry, ok := collectionEntry(ch)
+		if !ok {
+			continue
+		}
+		k := collectionClass(entry)
+		prev, exists := best[k]
+		if !exists || entry.Level > prev.Level || (entry.Level == prev.Level && entry.CharID < prev.CharID) {
+			best[k] = entry
+		}
+	}
+	out := make([]protocol.AdventureCollectionEntry, 0, len(best))
+	for _, e := range best {
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Job != out[j].Job {
+			return out[i].Job < out[j].Job
+		}
+		if out[i].GrowType != out[j].GrowType {
+			return out[i].GrowType < out[j].GrowType
+		}
+		return out[i].CharID < out[j].CharID
+	})
+	return out, chars
+}
+
+// seedAdventureClubFromChars computes initial Explorer Club progress from
+// existing characters on first initialization so pre-existing high-level
+// accounts start with an authentic Club Level instead of Lv 1 / 0%.
+func seedAdventureClubFromChars(chars []storage.Character) (level uint32, exp uint64, crystals uint32) {
+	var totalExp uint64
+	var maxLv byte
+	for _, ch := range chars {
+		var st character.State
+		_ = json.Unmarshal(ch.State, &st)
+		if st.Level > maxLv {
+			maxLv = st.Level
+		}
+		if st.Level <= 1 {
+			continue
+		}
+		// Cumulative historical club EXP contribution from levels 2..st.Level.
+		// A single Lv.100 character contributes ~6.7B club EXP -> Club Lv 11.
+		for lv := uint64(2); lv <= uint64(st.Level); lv++ {
+			totalExp += lv * lv * 20_000
+		}
+	}
+	level, exp = addAdventureClubExp(1, 0, totalExp)
+	if maxLv >= 10 {
+		crystals = uint32(maxLv) / 2
+		if crystals > adventureHonorCrystalMaxPoints {
+			crystals = adventureHonorCrystalMaxPoints
+		}
+	}
+	return level, exp, crystals
+}
+
+// adventureDayKey implements the daily 06:00 reset rule.
+func adventureDayKey(now time.Time) string {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return now.Add(-6 * time.Hour).Format("2006-01-02")
+}
+
+// adventureWeekKey implements the Thursday 06:00 weekly reset rule
+// (PVF aradadventure/etc/dungeon_enterance.etc [reset day] 4).
+func adventureWeekKey(now time.Time) string {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	shifted := now.Add(-6 * time.Hour)
+	// Shift so Thursday is day 0 of the week.
+	offset := (int(shifted.Weekday()) - int(time.Thursday) + 7) % 7
+	thu := shifted.AddDate(0, 0, -offset)
+	return thu.Format("2006-01-02")
+}
+
+// updateConsecutiveLogin updates the account's consecutive login day streak.
+func updateConsecutiveLogin(st *persistedAdventureClub, now time.Time) bool {
+	if st == nil {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	today := now.Format("2006-01-02")
+	if st.LastLoginDay == today {
+		if st.ConsecutiveLoginDays == 0 {
+			st.ConsecutiveLoginDays = 1
+			return true
+		}
+		return false
+	}
+	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+	if st.LastLoginDay == yesterday && st.ConsecutiveLoginDays > 0 {
+		st.ConsecutiveLoginDays++
+	} else {
+		st.ConsecutiveLoginDays = 1
+	}
+	st.LastLoginDay = today
+	return true
+}
+
+// computeHonorRankID evaluates the highest Content Mastery badge icon ID from
+// PVF etc/adventurersystem/adventurersystem2018.etc [masteryIcon rule set].
+func computeHonorRankID(mastery [7]uint32) uint32 {
+	var bestTier int
+	var bestIcon uint32
+	for idx := 0; idx < 7; idx++ {
+		val := mastery[idx]
+		if val == 0 {
+			continue
+		}
+		for tier, r := range adventureMasteryRules[idx] {
+			if val >= r.Threshold && tier+1 >= bestTier {
+				bestTier = tier + 1
+				bestIcon = r.IconID + 1
+			}
+		}
+	}
+	return bestIcon
+}
+
+func defaultAradSubjugTraits(dungeonID uint32, isBoss bool) [5]uint32 {
+	base := dungeonID - 30001
+	t0 := uint32(1 + (base % 14))
+	t1 := uint32(15 + (base % 5))
+	t2 := uint32(20 + (base % 4))
+	if isBoss {
+		return [5]uint32{t0, t1, t2, uint32(1 + ((base + 3) % 14)), uint32(15 + ((base + 2) % 5))}
+	}
+	return [5]uint32{t0, t1, t2, 0, 0}
+}
+
+func aradSubjugCapInfo(dungeonID uint32) (capKey uint32, maxCap uint32, isBoss bool) {
+	switch {
+	case dungeonID >= 30001 && dungeonID <= 30006:
+		return 30001, 8, false
+	case dungeonID == 30007:
+		return 30007, 1, true
+	case dungeonID >= 30008 && dungeonID <= 30013:
+		return 30008, 8, false
+	case dungeonID == 30014:
+		return 30014, 1, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func activeConquerTab(st persistedAdventureClub) uint32 {
+	if st.AradActiveConquerTab == 2 {
+		return 2
+	}
+	return 1
+}
+
+func defaultAradAdventureTabs() [2]protocol.AradAdventureTabState {
+	var tabs [2]protocol.AradAdventureTabState
+	tabs[0].TabID = 1
+	for i, dgn := range aradSubjugOculusDungeons {
+		tabs[0].Slots[i] = protocol.AradAdventureSlotState{
+			AreaID: dgn,
+			Traits: defaultAradSubjugTraits(dgn, dgn == 30007),
+		}
+	}
+	tabs[1].TabID = 2
+	for i, dgn := range aradSubjugExileDungeons {
+		tabs[1].Slots[i] = protocol.AradAdventureSlotState{
+			AreaID: dgn,
+			Traits: defaultAradSubjugTraits(dgn, dgn == 30014),
+		}
+	}
+	return tabs
+}
+
+func ensureAradAdventureTabs(st *persistedAdventureClub) bool {
+	if st == nil {
+		return false
+	}
+	changed := false
+	if st.AradActiveConquerTab != 1 && st.AradActiveConquerTab != 2 {
+		st.AradActiveConquerTab = 1
+		changed = true
+	}
+	if st.AradTabs[0].TabID == 0 || st.AradTabs[1].TabID == 0 || st.AradTabs[0].Slots[0].AreaID < 30001 {
+		st.AradTabs = defaultAradAdventureTabs()
+		return true
+	}
+	return changed
+}
+
+func advanceAradAdventureTimers(st *persistedAdventureClub, now time.Time) bool {
+	if st == nil {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	nowUnix := uint32(now.Unix())
+	changed := false
+	for t := 0; t < 2; t++ {
+		for s := 0; s < protocol.AradAdventureSlotsPerTab; s++ {
+			slot := &st.AradTabs[t].Slots[s]
+			if slot.State == 1 && slot.EndTime > 0 && nowUnix >= slot.EndTime {
+				slot.State = 2 // completed & claimable
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func buildAradAdventureMercEntries(st persistedAdventureClub, _ []protocol.AdventureCollectionEntry) [][2]uint32 {
+	// PVF aradadventure/etc/dungeon_enterance.etc weekly used counts ([mgr+0x28f0]).
+	// Client (0x140fa47c0) computes remaining = pvfCap - usedCount for keys 30001, 30007, 30008, 30014.
+	used := func(key uint32) uint32 {
+		if st.AradSubjugWeeklyUsed == nil {
+			return 0
+		}
+		return st.AradSubjugWeeklyUsed[key]
+	}
+	return [][2]uint32{
+		{30001, used(30001)},
+		{30007, used(30007)},
+		{30008, used(30008)},
+		{30014, used(30014)},
+	}
+}
+
+func buildAradAdventureMercListRecords(st persistedAdventureClub) []protocol.AradMercRecord {
+	if len(st.AradMercs) == 0 {
+		return nil
+	}
+	out := make([]protocol.AradMercRecord, 0, len(st.AradMercs))
+	for _, m := range st.AradMercs {
+		if m.UID == 0 {
+			continue
+		}
+		grade := m.Grade
+		if grade >= uint32(len(aradMercGradeAntievil)) {
+			grade = uint32(len(aradMercGradeAntievil) - 1)
+		}
+		power := m.Power
+		if power == 0 {
+			power = aradMercGradeAntievil[grade]
+		}
+		lvl := m.Level
+		if lvl == 0 {
+			lvl = 1
+		}
+		name := m.Name
+		if st.AradMercRecruits != nil {
+			if renamed, ok := st.AradMercRecruits[m.UID]; ok && renamed != "" {
+				name = renamed
+			}
+		}
+		out = append(out, protocol.AradMercRecord{
+			ServerFlag:  0,
+			CharID:      0,
+			MercUID:     m.UID,
+			Name:        name,
+			Grade:       grade,
+			Job:         m.Job,
+			GrowType:    m.GrowType,
+			Level:       lvl,
+			Exp:         m.Exp,
+			CombatPower: power,
+			PromoteTier: m.PromoteTier,
+		})
+	}
+	return out
+}
+
+func aradAdventureServerID(w *worldSession) byte {
+	if w != nil && w.channelCtx[0] != 0 {
+		return w.channelCtx[0]
+	}
+	return 1
+}
+
+func aradAbilityTotalPoints(st persistedAdventureClub) uint32 {
+	pts := st.ClubLevel * 4
+	if pts < 10 {
+		pts = 10
+	}
+	if pts > 160 {
+		pts = 160
+	}
+	return pts
+}
+
+func buildAradAdventureAbilitiesPayload(st persistedAdventureClub) []byte {
+	var levels [4]uint32
+	var spent uint32
+	for i := 0; i < 4; i++ {
+		lv := st.AradAbilityLevels[i]
+		if lv > protocol.AradAdventureAbilityMaxLevel {
+			lv = protocol.AradAdventureAbilityMaxLevel
+		}
+		levels[i] = lv
+		spent += lv
+	}
+	total := aradAbilityTotalPoints(st)
+	var avail uint32
+	if total > spent {
+		avail = total - spent
+	}
+	return protocol.EncodeAradAdventureAbilities(avail, levels)
+}
+
+func ensureAradPresets(st *persistedAdventureClub) [][protocol.AradAdventurePresetSize]byte {
+	count := 5
+	if st != nil && len(st.AradPresets) > count {
+		count = len(st.AradPresets)
+	}
+	if count > 10 {
+		count = 10
+	}
+	out := make([][protocol.AradAdventurePresetSize]byte, count)
+	for i := 0; i < count; i++ {
+		if st != nil && i < len(st.AradPresets) {
+			copy(out[i][:], st.AradPresets[i])
+		}
+		binary.LittleEndian.PutUint32(out[i][0:4], uint32(i))
+		hasName := false
+		for _, b := range out[i][4:25] {
+			if b != 0 {
+				hasName = true
+				break
+			}
+		}
+		if !hasName {
+			defName := fmt.Sprintf("Preset %d", i+1)
+			copy(out[i][4:24], defName)
+		}
+	}
+	if st != nil {
+		raw := make([][]byte, count)
+		for i := 0; i < count; i++ {
+			b := make([]byte, protocol.AradAdventurePresetSize)
+			copy(b, out[i][:])
+			raw[i] = b
+		}
+		st.AradPresets = raw
+	}
+	return out
+}
+
+func buildAradAdventurePresetsPayload(st persistedAdventureClub) []byte {
+	return protocol.EncodeAradAdventurePresets(ensureAradPresets(&st))
+}
+
+func buildAradAdventureCharListRecords(ctx context.Context, store *storage.Store, account int64, serverID byte, eq *inventory.EquipmentCatalog, st persistedAdventureClub) []protocol.AradMercRecord {
+	if store == nil {
+		return nil
+	}
+	if serverID == 0 {
+		serverID = 1
+	}
+	chars, err := store.Characters(ctx, account)
+	if err != nil || len(chars) == 0 {
+		return nil
+	}
+	out := make([]protocol.AradMercRecord, 0, len(chars))
+	for _, ch := range chars {
+		var cs character.State
+		_ = json.Unmarshal(ch.State, &cs)
+		grow := int8(cs.Advancement)
+		if (ch.Profession == 9 || ch.Profession == 10) && grow == 0 {
+			grow = 1
+		}
+		if grow < 1 || grow > 5 {
+			continue
+		}
+		lv := uint32(cs.Level)
+		if lv == 0 {
+			lv = 1
+		}
+		var grade uint32
+		switch {
+		case lv >= 95 || cs.Awakening >= 2:
+			grade = 3
+		case lv >= 75:
+			grade = 2
+		case lv >= 50:
+			grade = 1
+		default:
+			grade = 0
+		}
+		power := aradMercGradeAntievil[grade]
+		if lv*150 > power {
+			power = lv * 150
+		}
+		if eq != nil {
+			if fame := eq.AdventurerFame(ch.State); fame > power {
+				power = fame
+			}
+		}
+		var exp, promoteTier uint32
+		if ov, ok := st.AradCharOverrides[uint32(ch.ID)]; ok {
+			if ov.Level > lv {
+				lv = ov.Level
+			}
+			exp = ov.Exp
+			power += ov.BonusPower
+			promoteTier = ov.PromoteTier
+		}
+		out = append(out, protocol.AradMercRecord{
+			ServerFlag:  serverID,
+			CharID:      uint32(ch.ID),
+			MercUID:     0,
+			Name:        ch.Name,
+			Grade:       grade,
+			Job:         int8(ch.Profession),
+			GrowType:    grow,
+			Level:       lv,
+			Exp:         exp,
+			CombatPower: power,
+			PromoteTier: promoteTier,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CharID < out[j].CharID
+	})
+	return out
+}
+
+func buildAradAdventureSummonInfoPayload(st persistedAdventureClub) []byte {
+	return protocol.EncodeAradAdventureSummonInfo(
+		st.AradGrowCapsules,
+		st.AradWeeklyGoldSummonCount,
+		st.AradTutorialDone,
+		st.AradFirstFreeSummonUsed,
+		true,
+	)
+}
+
+const aradAdventureRegionStageCount uint32 = 50
+
+// aradAdventureOpenRegions computes the highest unlocked Normal and Hard region
+// IDs stored at CAradAdventureManager+0x8a8 / +0x8ac via NOTI 1881 (0x140fa0690).
+// World Select (0x140fa1f40) checks worldDef->regionIDs[0] <= openRegionID:
+//   - World 1 (Grand Flores, grandflores.wld): regions 1..4 -> regionIDs[0] == 1
+//   - World 2 (Snow Mountain, icewall.wld):    regions 5..8 -> regionIDs[0] == 5
+func aradAdventureOpenRegions(st persistedAdventureClub) (normalOpen, hardOpen uint32) {
+	normalOpen = 1
+	for r := uint32(1); r <= 7; r++ {
+		if st.AradNormalClearStages[r-1] < aradAdventureRegionStageCount {
+			break
+		}
+		normalOpen = r + 1
+	}
+
+	world1NormalCleared := true
+	for i := 0; i < 4; i++ {
+		if st.AradNormalClearStages[i] < aradAdventureRegionStageCount {
+			world1NormalCleared = false
+			break
+		}
+	}
+	if !world1NormalCleared {
+		return normalOpen, 0
+	}
+	hardOpen = 1
+	for r := uint32(1); r <= 3; r++ {
+		if st.AradHardClearStages[r-1] < aradAdventureRegionStageCount {
+			return normalOpen, hardOpen
+		}
+		hardOpen = r + 1
+	}
+
+	world2NormalCleared := true
+	for i := 4; i < 8; i++ {
+		if st.AradNormalClearStages[i] < aradAdventureRegionStageCount {
+			world2NormalCleared = false
+			break
+		}
+	}
+	if world2NormalCleared && st.AradHardClearStages[3] >= aradAdventureRegionStageCount {
+		hardOpen = 5
+		for r := uint32(5); r <= 7; r++ {
+			if st.AradHardClearStages[r-1] < aradAdventureRegionStageCount {
+				break
+			}
+			hardOpen = r + 1
+		}
+	}
+	return normalOpen, hardOpen
+}
+
+func buildAradAdventureRegionsPayload(st persistedAdventureClub) []byte {
+	regions := make([]protocol.AradAdventureRegionState, 0, 8)
+	for r := uint32(1); r <= 8; r++ {
+		regions = append(regions, protocol.AradAdventureRegionState{
+			RegionID:         r,
+			NormalClearStage: st.AradNormalClearStages[r-1],
+			HardClearStage:   st.AradHardClearStages[r-1],
+			Traits: [3]byte{
+				byte(1 + (r-1)%14),
+				byte(15 + (r-1)%5),
+				byte(20 + (r-1)%4),
+			},
+		})
+	}
+	limitRegion := st.AradLimitRegionID
+	if limitRegion == 0 || limitRegion > 8 {
+		limitRegion = 1
+	}
+	normalOpen, hardOpen := aradAdventureOpenRegions(st)
+	return protocol.EncodeAradAdventureRegions(limitRegion, st.AradLimitDailyCleared, normalOpen, hardOpen, regions)
+}
+
+func rollAradMercGrade(nextRand func(uint32) uint32) uint32 {
+	var total uint32
+	for _, w := range aradMercGradeRates {
+		total += w
+	}
+	r := nextRand(total)
+	var acc uint32
+	for grade, w := range aradMercGradeRates {
+		acc += w
+		if r < acc {
+			return uint32(grade)
+		}
+	}
+	return 0
+}
+
+func consumeBagItemsByPriority(bag *inventory.Bag, templateIDs []uint32, need uint32) ([]uint16, bool) {
+	if need == 0 {
+		return nil, true
+	}
+	if bag == nil {
+		return nil, false
+	}
+	var total uint64
+	for _, tpl := range templateIDs {
+		total += uint64(bagTemplateTotal(*bag, tpl))
+	}
+	if total < uint64(need) {
+		return nil, false
+	}
+	rem := need
+	var emptied []uint16
+	for _, tpl := range templateIDs {
+		if rem == 0 {
+			break
+		}
+		for i := 0; i < len(bag.Items) && rem > 0; {
+			if bag.Items[i].Template != tpl || bag.Items[i].Amount == 0 {
+				i++
+				continue
+			}
+			take := bag.Items[i].Amount
+			if take > rem {
+				take = rem
+			}
+			bag.Items[i].Amount -= take
+			rem -= take
+			if bag.Items[i].Amount == 0 {
+				emptied = append(emptied, bag.Items[i].Slot)
+				bag.Items = append(bag.Items[:i], bag.Items[i+1:]...)
+				continue
+			}
+			i++
+		}
+	}
+	return emptied, rem == 0
+}
+
+func specialShopRemainingCount(st persistedAdventureClub) bool {
+	for _, it := range adventureSpecialShopCatalog {
+		bought := uint32(0)
+		if st.SpecialShopPurchases != nil {
+			bought = st.SpecialShopPurchases[it.ItemTemplate]
+		}
+		if bought < it.MaxBuy {
+			return true
+		}
+	}
+	return false
+}
+
+func buildSpecialShopPayload(st persistedAdventureClub) []byte {
+	items := make([]protocol.AdventureSpecialShopItem, 0, len(adventureSpecialShopCatalog))
+	var usedCount uint32
+	for _, it := range adventureSpecialShopCatalog {
+		bought := uint32(0)
+		if st.SpecialShopPurchases != nil {
+			bought = st.SpecialShopPurchases[it.ItemTemplate]
+		}
+		usedCount += bought
+		items = append(items, protocol.AdventureSpecialShopItem{
+			ItemTemplate: it.ItemTemplate,
+			BoughtCount:  bought,
+			Cost:         it.Cost,
+		})
+	}
+	enabled := !st.SpecialShopDismissed && len(items) > 0 && specialShopRemainingCount(st)
+	return protocol.AdventureSpecialShopState(enabled, usedCount, items)
+}
+
+func grantAdventureCoins(st *persistedAdventureClub, delta uint32) (oldCoins, newCoins uint32) {
+	if st == nil || delta == 0 {
+		return 0, 0
+	}
+	oldCoins = st.AdventureCoins
+	if st.AdventureCoins < adventureCoinMaxPoints {
+		next := st.AdventureCoins + delta
+		if next > adventureCoinMaxPoints {
+			next = adventureCoinMaxPoints
+		}
+		st.AdventureCoins = next
+	}
+	return oldCoins, st.AdventureCoins
+}
+
+func loadAdventureClub(ctx context.Context, store *storage.Store, account int64, now time.Time) (persistedAdventureClub, []protocol.AdventureCollectionEntry, error) {
+	var st persistedAdventureClub
+	if store == nil {
+		st.ClubLevel = 1
+		st.ConsecutiveLoginDays = 1
+		st.WeeklyDungeonCols = defaultWeeklyDungeonCols
+		st.MonthKey = adventureMonthKey(now)
+		st.WeekKey = adventureWeekKey(now)
+		st.AradTabs = defaultAradAdventureTabs()
+		return st, nil, nil
+	}
+	collection, chars := buildAdventureCollection(ctx, store, account)
+	key := adventureClubKey(account)
+	ok, err := store.Database().Get(adventureClubTable, key, &st)
+	if err != nil {
+		return st, collection, err
+	}
+	dirty := false
+	if !ok || !st.Initialized {
+		lvl, exp, crystals := seedAdventureClubFromChars(chars)
+		st.Initialized = true
+		st.ClubLevel = lvl
+		st.ClubExp = exp
+		st.HonorCrystals = crystals
+		st.WeeklyDungeonCols = defaultWeeklyDungeonCols
+		st.MonthKey = adventureMonthKey(now)
+		st.WeekKey = adventureWeekKey(now)
+		st.AradTabs = defaultAradAdventureTabs()
+		for i := 0; i < protocol.AdventureMarkerMaxSlots; i++ {
+			st.Markers[i] = [3]byte{byte(i), 0, 0}
+		}
+		dirty = true
+	}
+	if st.ClubLevel == 0 {
+		st.ClubLevel = 1
+		dirty = true
+	}
+	if st.WeeklyDungeonCols == ([5]byte{}) {
+		st.WeeklyDungeonCols = defaultWeeklyDungeonCols
+		dirty = true
+	}
+	if ensureAradAdventureTabs(&st) {
+		dirty = true
+	}
+	if advanceAradAdventureTimers(&st, now) {
+		dirty = true
+	}
+	if updateConsecutiveLogin(&st, now) {
+		dirty = true
+	}
+	if !st.AradTutorialDone && (st.AradFirstFreeSummonUsed || len(st.AradMercs) > 0 || st.AradTotalRuns > 0) {
+		st.AradTutorialDone = true
+		dirty = true
+	}
+	curDay := adventureDayKey(now)
+	if st.AradDayKey != curDay {
+		st.AradDayKey = curDay
+		st.AradLimitDailyCleared = 0
+		if st.AradLimitRegionID == 0 || st.AradLimitRegionID > 8 {
+			st.AradLimitRegionID = 1
+		}
+		dirty = true
+	}
+	curMonth := adventureMonthKey(now)
+	if st.MonthKey != curMonth {
+		st.MonthKey = curMonth
+		st.Purchases = nil
+		st.SpecialShopPurchases = nil
+		st.SpecialShopDismissed = false
+		st.AdventureCoins = 0
+		st.AdventureCoinExp = 0
+		dirty = true
+	}
+	curWeek := adventureWeekKey(now)
+	if st.WeekKey != curWeek {
+		st.WeekKey = curWeek
+		st.WeeklyClears = nil
+		st.AradWeeklyGoldSummonCount = 0
+		st.AradSubjugWeeklyUsed = nil
+		for t := 0; t < 2; t++ {
+			for s := 0; s < protocol.AradAdventureSlotsPerTab; s++ {
+				if st.AradTabs[t].Slots[s].AreaID != 0 {
+					st.AradTabs[t].Slots[s].ClearCount = 0
+					st.AradTabs[t].Slots[s].ClearStatus = 0
+				}
+			}
+		}
+		dirty = true
+	}
+	if dirty {
+		if err := saveAdventureClub(store, account, st); err != nil {
+			return st, collection, err
+		}
+	}
+	return st, collection, nil
+}
+
+func saveAdventureClub(store *storage.Store, account int64, st persistedAdventureClub) error {
+	if store == nil {
+		return nil
+	}
+	return store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put(adventureClubTable, adventureClubKey(account), st)
+	})
+}
+
+func buildAdventureOverviewPayload(store *storage.Store, account int64, actorID uint16, serverID byte, st persistedAdventureClub, collection []protocol.AdventureCollectionEntry, now time.Time) protocol.AdventureOverview {
+	purchases := make([]protocol.AdventureShopPurchase, 0, len(st.Purchases))
+	for tpl, cnt := range st.Purchases {
+		if tpl == 0 || cnt == 0 {
+			continue
+		}
+		purchases = append(purchases, protocol.AdventureShopPurchase{
+			ItemTemplate: tpl,
+			BoughtCount:  cnt,
+		})
+	}
+	sort.Slice(purchases, func(i, j int) bool {
+		return purchases[i].ItemTemplate < purchases[j].ItemTemplate
+	})
+
+	var shops [protocol.AdventureShopSlotCount]protocol.AdventureShopBalance
+	shops[adventureHonorCrystalShopIdx] = protocol.AdventureShopBalance{
+		Points: st.HonorCrystals,
+		Exp:    st.HonorCrystalExp,
+	}
+	shops[adventureCoinShopIdx] = protocol.AdventureShopBalance{
+		Points: st.AdventureCoins,
+		Exp:    st.AdventureCoinExp,
+	}
+
+	var markerClears [protocol.AdventureMarkerMaxSlots]uint32
+	for i := 0; i < protocol.AdventureMarkerMaxSlots; i++ {
+		if st.WeeklyClears != nil {
+			markerClears[i] = st.WeeklyClears[st.Markers[i][0]]
+		}
+	}
+
+	loginDays := st.ConsecutiveLoginDays
+	if loginDays == 0 {
+		loginDays = 1
+	}
+
+	return protocol.AdventureOverview{
+		ActorID:              actorID,
+		CreatedDate:          accountCreatedDateYYYYMMDD(store, account, now),
+		ClubName:             st.ClubName,
+		ClubLevel:            st.ClubLevel,
+		ClubExp:              st.ClubExp,
+		ConsecutiveLoginDays: loginDays,
+		ContentMastery:       st.ContentMastery,
+		Collection:           adventureRepresentatives(store, account, collection),
+		CollectionServer:     serverID,
+		Shops:                shops,
+		Purchases:            purchases,
+		Markers:              st.Markers,
+		MarkerClears:         markerClears,
+		GrowthCapsuleExp:     st.GrowthCapsuleExp,
+		GrowthCapsuleClaimed: st.GrowthCapsuleClaimed,
+		HonorRankID:          computeHonorRankID(st.ContentMastery),
+	}
+}
+
+// adventurePacketsOnEntry emits initial restore packets for ALL Explorer Club tabs:
+//   - NOTI 1331: Basic Info, Traits, Collection, Shop balances/limits, Weekly clears
+//   - NOTI 1884: Adventure Special Shop state
+//   - NOTI 2175: Achievements, Challenges, Stage, and Main Challenge
+//   - NOTI 1969 + NOTI 1970: Arad Adventure board, expeditions/subjugation, and mercs
+//   - NOTI 1888 + NOTI 1889: Elite Characters / Squad slots
+func adventurePacketsOnEntry(store *storage.Store, account int64, actorID uint16, now time.Time) []outboundPacket {
+	return adventurePacketsOnEntryWithContext(store, account, actorID, 1, nil, now)
+}
+
+func adventurePacketsOnEntryWithContext(store *storage.Store, account int64, actorID uint16, serverID byte, eq *inventory.EquipmentCatalog, now time.Time) []outboundPacket {
+	if store == nil {
+		return nil
+	}
+	if serverID == 0 {
+		serverID = 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, collection, err := loadAdventureClub(ctx, store, account, now)
+	if err != nil {
+		return nil
+	}
+	overview := buildAdventureOverviewPayload(store, account, actorID, serverID, st, collection, now)
+	overview.Achievements = explorerAchievementSnapshot(ctx, store, account, eq, st.MainChallengeID)
+	return []outboundPacket{
+		{
+			Name:    "adventure_overview_restored",
+			Kind:    0,
+			ID:      protocol.NotiAdventureOverview,
+			Payload: protocol.AdventureOverviewBody(overview),
+		},
+		{
+			Name:    "adventure_special_shop_restored",
+			Kind:    0,
+			ID:      protocol.NotiAdventureSpecialShop,
+			Payload: buildSpecialShopPayload(st),
+		},
+		{
+			Name:    "adventure_achievements_restored",
+			Kind:    0,
+			ID:      protocol.NotiAdventureAchievements,
+			Payload: protocol.EncodeAdventureAchievements(overview.Achievements),
+		},
+		{
+			Name:    "arad_adventure_board_restored",
+			Kind:    0,
+			ID:      protocol.NotiAradAdventureBoard,
+			Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs),
+		},
+		{
+			Name:    "arad_adventure_mercs_restored",
+			Kind:    0,
+			ID:      protocol.NotiAradAdventureMercs,
+			Payload: protocol.EncodeAradAdventureMercs(buildAradAdventureMercEntries(st, collection)),
+		},
+		{
+			Name:    "arad_adventure_regions_restored",
+			Kind:    0,
+			ID:      protocol.NotiAradAdventureRegions,
+			Payload: buildAradAdventureRegionsPayload(st),
+		},
+		{
+			Name:    "arad_adventure_merc_list_restored",
+			Kind:    0,
+			ID:      protocol.NotiAradAdventureMercList,
+			Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st)),
+		},
+		{
+			Name:    "arad_adventure_summon_info_restored",
+			Kind:    0,
+			ID:      protocol.NotiAradAdventureSummonInfo,
+			Payload: buildAradAdventureSummonInfoPayload(st),
+		},
+		{
+			Name:    "arad_adventure_abilities_restored",
+			Kind:    0,
+			ID:      protocol.NotiAradAdventureAbilities,
+			Payload: buildAradAdventureAbilitiesPayload(st),
+		},
+		{
+			Name:    "arad_adventure_presets_restored",
+			Kind:    0,
+			ID:      protocol.NotiAradAdventurePresets,
+			Payload: buildAradAdventurePresetsPayload(st),
+		},
+		{
+			Name:    "arad_adventure_char_list_restored",
+			Kind:    0,
+			ID:      protocol.NotiAradAdventureCharList,
+			Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureCharListRecords(ctx, store, account, serverID, eq, st)),
+		},
+		{
+			Name:    "adventure_squad_clear",
+			Kind:    0,
+			ID:      protocol.NotiSquadClear,
+			Payload: nil,
+		},
+		{
+			Name:    "adventure_squad_restored",
+			Kind:    0,
+			ID:      protocol.NotiSquadSync,
+			Payload: protocol.SquadSyncPayload(st.SquadCharSlots, st.SquadAPCSlots),
+		},
+	}
+}
+
+func adventureCommandEventKey(prefix string, rawFrame []byte, fallback string) string {
+	if len(rawFrame) > 0 {
+		sum := sha256.Sum256(rawFrame)
+		return fmt.Sprintf("%s:raw:%x", prefix, sum)
+	}
+	return fmt.Sprintf("%s:%s", prefix, fallback)
+}
+
+func aradAdventureRewardClaimOnce(ctx context.Context, store *storage.Store, role storage.Character, cmdID uint16, rawFrame []byte) bool {
+	if len(rawFrame) == 0 || store == nil || role.ID == 0 {
+		return true
+	}
+	eventKey := adventureCommandEventKey(fmt.Sprintf("arad_adventure_claim_%d", cmdID), rawFrame, "")
+	_, applied, err := store.CommitCharacterEvent(ctx, role.AccountID, role.ID, role.ConfigVersion, eventKey, "arad_adventure_claim", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		return current.State, json.RawMessage(`{}`), nil
+	})
+	if err != nil {
+		return false
+	}
+	return applied
+}
+
+func (w *worldSession) deliverAdventureShopItem(ctx context.Context, template, amount uint32, rawFrame []byte, now time.Time) ([]outboundPacket, bool, error) {
+	if w == nil || w.characters == nil || w.loot == nil || w.role.ID == 0 {
+		return nil, false, fmt.Errorf("missing character or loot service")
+	}
+	eventKey := adventureCommandEventKey("adventure_shop_buy", rawFrame, fmt.Sprintf("%d:%d:%d", template, amount, now.UnixNano()))
+	var (
+		saved     storage.Character
+		finalMats map[uint32]uint32
+		applied   bool
+		err       error
+	)
+	if inventory.IsAccountCubeOrSoul(template) {
+		saved, finalMats, applied, err = w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "adventure_shop_buy", func(current storage.Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+			if amount == 0 {
+				return nil, nil, nil, fmt.Errorf("invalid adventure shop quantity")
+			}
+			receipt, rerr := json.Marshal(map[string]any{"template": template, "amount": amount})
+			if rerr != nil {
+				return nil, nil, nil, rerr
+			}
+			return current.State, receipt, map[uint32]int64{template: int64(amount)}, nil
+		})
+	} else {
+		saved, applied, err = w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "adventure_shop_buy", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+			bag, err := inventory.ReadBag(current.State)
+			if err != nil {
+				return nil, nil, err
+			}
+			switch {
+			case inventory.IsAvatarTemplate(template):
+				ids := make([]uint32, amount)
+				for i := range ids {
+					ids[i] = template
+				}
+				bag, _, err = bag.AddAvatars(ids)
+			case inventory.IsCreatureTemplate(template):
+				ids := make([]uint32, amount)
+				for i := range ids {
+					ids[i] = template
+				}
+				bag, _, err = bag.AddCreatures(ids)
+			case inventory.IsCreatureArtifactTemplate(template):
+				ids := make([]uint32, amount)
+				for i := range ids {
+					ids[i] = template
+				}
+				bag, _, err = bag.AddCreatureArtifacts(ids)
+			case inventory.IsCreatureStackableTemplate(template):
+				bag, _, err = bag.AddCreatureItems(template, amount)
+			case inventory.IsInsigniaTemplate(template):
+				ids := make([]uint32, amount)
+				for i := range ids {
+					ids[i] = template
+				}
+				bag, _, err = bag.AddInsignias(ids)
+			case inventory.IsFlagGemTemplate(template):
+				bag, _, err = bag.AddGems(template, amount)
+			case inventory.IsTalismanTemplate(template):
+				ids := make([]uint32, amount)
+				for i := range ids {
+					ids[i] = template
+				}
+				bag, _, err = bag.AddTalismans(ids)
+			case inventory.IsRuneTemplate(template):
+				bag, _, err = bag.AddRunes(template, amount)
+			case inventory.IsKnownOrdinaryEquipment(template):
+				bag, _, err = bag.AddRawEquipment(w.loot.BagRules.EquipmentSlots, template, inventory.OrdinaryEquipmentDurability(template), amount)
+			default:
+				local := catalog.LootCatalog{
+					Source: w.loot.Catalog.Source,
+					Items: map[uint32]catalog.LootItem{
+						template: localCatalogEntry(w.loot.Catalog, template, amount),
+					},
+				}
+				bag, _, err = bag.Add(local, w.loot.BagRules, template, amount)
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			nextState, err := inventory.SaveBag(current.State, bag)
+			if err != nil {
+				return nil, nil, err
+			}
+			receipt, err := json.Marshal(map[string]any{"template": template, "amount": amount})
+			return nextState, receipt, err
+		})
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	saved.WireID = w.role.WireID
+	w.role = saved
+
+	var out []outboundPacket
+	if bag, err := inventory.ReadBag(saved.State); err == nil {
+		rows := bag.Rows()
+		if len(finalMats) > 0 {
+			rows = inventory.MergeAccountCubeSoulRows(rows, finalMats)
+		}
+		if upd, err := protocol.US224InventoryUpdate(rows); err == nil {
+			out = append(out, outboundPacket{"adventure_shop_inventory", 0, 14, upd})
+		}
+		if isAccountEventSpace2AItem(template) {
+			if djUpd, djErr := aradAdventureSpace2AUpdatePayload(bag); djErr == nil {
+				out = append(out, outboundPacket{"adventure_shop_space2a", 0, 14, djUpd})
+			}
+		}
+		restoredSpace := false
+		if inventory.IsAvatarTemplate(template) {
+			if avInv, err := protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows()); err == nil {
+				out = append(out, outboundPacket{"adventure_shop_avatars", 0, 13, avInv})
+				restoredSpace = true
+			}
+		}
+		if inventory.IsCreatureTemplate(template) || inventory.IsCreatureArtifactTemplate(template) || inventory.IsCreatureStackableTemplate(template) {
+			if entries := bag.CreatureInfoEntries(); len(entries) > 0 {
+				out = append(out, outboundPacket{"adventure_shop_creature_info", 0, protocol.NotiCreatureInfo, protocol.CreatureInfoList(entries)})
+			}
+			if crInv, err := protocol.US224CreatureRestore(bag.CreatureRows()); err == nil {
+				out = append(out, outboundPacket{"adventure_shop_creatures", 0, 13, crInv})
+				restoredSpace = true
+			}
+		}
+		if inventory.IsInsigniaTemplate(template) || inventory.IsFlagGemTemplate(template) {
+			if insInv, err := protocol.US224InsigniaRestore(bag.InsigniaRows()); err == nil {
+				out = append(out, outboundPacket{"adventure_shop_insignias", 0, 13, insInv})
+				restoredSpace = true
+			}
+		}
+		if inventory.IsTalismanTemplate(template) || inventory.IsRuneTemplate(template) {
+			if talInv, err := protocol.US224TalismanRestore(bag.TalismanRows()); err == nil {
+				out = append(out, outboundPacket{"adventure_shop_talismans", 0, 13, talInv})
+				restoredSpace = true
+			}
+		}
+		if restoredSpace {
+			locks := bag.LockedItemEntries(now.Unix())
+			if w.vaults != nil {
+				locks = append(locks, w.vaults.LockedItemEntries(ctx, saved, now.Unix())...)
+			}
+			if len(locks) > 0 {
+				if lockBody, lockErr := protocol.ItemLockListNoti(locks); lockErr == nil {
+					out = append(out, outboundPacket{"adventure_shop_locks", 0, protocol.NotiItemLockList, lockBody})
+				}
+			}
+		}
+	}
+	return out, applied, nil
+}
+
+func adventureRefusal(code uint16) []byte {
+	return []byte{0, byte(code), byte(code >> 8)}
+}
+
+func (w *worldSession) deductAradSummonCost(ctx context.Context, rawFrame []byte, now time.Time, goldCost uint32, itemGroups [][]uint32, itemNeed uint32) ([]outboundPacket, bool, uint16, error) {
+	if w == nil || w.characters == nil || w.role.ID == 0 {
+		return nil, false, protocol.AradMercSummonErrGeneric, fmt.Errorf("missing character")
+	}
+	if goldCost == 0 && itemNeed == 0 {
+		return nil, true, 0, nil
+	}
+	eventKey := adventureCommandEventKey("arad_merc_summon_cost", rawFrame, fmt.Sprintf("%d:%d:%d", goldCost, itemNeed, now.UnixNano()))
+	var (
+		emptied      []uint16
+		usedSpace2A  bool
+		insufficient bool
+	)
+	saved, applied, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "arad_merc_summon_cost", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		bag, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, err
+		}
+		if goldCost > 0 {
+			if bag.Gold < goldCost {
+				insufficient = true
+				return nil, nil, fmt.Errorf("insufficient gold: have %d need %d", bag.Gold, goldCost)
+			}
+			bag.Gold -= goldCost
+		}
+		if itemNeed > 0 {
+			paid := false
+			for _, grp := range itemGroups {
+				if slots, ok := consumeBagItemsByPriority(&bag, grp, itemNeed); ok {
+					emptied = slots
+					paid = true
+					usedSpace2A = true
+					break
+				}
+			}
+			if !paid {
+				insufficient = true
+				return nil, nil, fmt.Errorf("insufficient summon tickets or rubies (need %d)", itemNeed)
+			}
+		}
+		nextState, err := inventory.SaveBag(current.State, bag)
+		if err != nil {
+			return nil, nil, err
+		}
+		receipt, err := json.Marshal(map[string]any{"gold": goldCost, "item_need": itemNeed})
+		return nextState, receipt, err
+	})
+	if err != nil {
+		if insufficient {
+			return nil, false, protocol.AradMercSummonErrInsufficient, err
+		}
+		return nil, false, protocol.AradMercSummonErrGeneric, err
+	}
+	saved.WireID = w.role.WireID
+	w.role = saved
+
+	var out []outboundPacket
+	if bag, err := inventory.ReadBag(saved.State); err == nil {
+		rows := append([][protocol.CurrentItemRecordSize]byte(nil), bag.Rows()...)
+		if len(emptied) > 0 {
+			occupied := make(map[uint16]bool, len(rows))
+			for _, r := range rows {
+				occupied[binary.LittleEndian.Uint16(r[0:2])] = true
+			}
+			for _, s := range emptied {
+				if !occupied[s] {
+					rows = append(rows, protocol.EmptySlotItem(s))
+					occupied[s] = true
+				}
+			}
+			sort.Slice(rows, func(i, j int) bool {
+				return binary.LittleEndian.Uint16(rows[i][0:2]) < binary.LittleEndian.Uint16(rows[j][0:2])
+			})
+		}
+		if upd, err := protocol.US224InventoryUpdate(rows); err == nil {
+			out = append(out, outboundPacket{Name: "arad_summon_inventory_sync", Kind: 0, ID: 14, Payload: upd})
+		}
+		if usedSpace2A {
+			if djUpd, djErr := aradAdventureSpace2AUpdatePayload(bag); djErr == nil {
+				out = append(out, outboundPacket{Name: "arad_summon_space2a_sync", Kind: 0, ID: 14, Payload: djUpd})
+			}
+		}
+	}
+	return out, applied, 0, nil
+}
+
+func (w *worldSession) handleAdventureCommand(ctx context.Context, cmdID uint16, plaintext []byte, now time.Time) ([]outboundPacket, map[string]any, error) {
+	return w.handleAdventureCommandWithRaw(ctx, cmdID, nil, plaintext, now)
+}
+
+func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID uint16, rawFrame, plaintext []byte, now time.Time) ([]outboundPacket, map[string]any, error) {
+	if w == nil || w.characters == nil || w.role.ID == 0 {
+		return nil, nil, fmt.Errorf("no active character")
+	}
+	if cmdID == protocol.CmdAdventureAchievementClaim {
+		return w.handleExplorerAchievementClaim(ctx, plaintext)
+	}
+	if cmdID == protocol.CmdAradAdventureTutorial {
+		if _, err := protocol.DecodeNewCharacterPassUIAction(plaintext); err == nil {
+			// The on-wire Blitz adapter is not enabled. Intercept its exact
+			// envelope before opening or mutating the unrelated Adventure row.
+			return nil, map[string]any{"legacy_pass_disabled": true}, nil
+		}
+		if _, err := protocol.DecodeAradAdventureTutorialAction(plaintext); err != nil {
+			return nil, nil, err
+		}
+	}
+	store := w.characters.Store
+	st, collection, err := loadAdventureClub(ctx, store, w.account, now)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	switch cmdID {
+	case protocol.CmdAdventureOverview:
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+		overview.Achievements = w.explorerAchievementSnapshot(ctx, st.MainChallengeID)
+		ack := protocol.AdventureOverviewAck(overview)
+		return []outboundPacket{
+				{Name: "adventure_overview_ack", Kind: 1, ID: protocol.CmdAdventureOverview, Payload: ack},
+				{Name: "adventure_special_shop_sync", Kind: 0, ID: protocol.NotiAdventureSpecialShop, Payload: buildSpecialShopPayload(st)},
+				{Name: "adventure_achievements_sync", Kind: 0, ID: protocol.NotiAdventureAchievements, Payload: protocol.EncodeAdventureAchievements(overview.Achievements)},
+			}, map[string]any{
+				"club_level":     st.ClubLevel,
+				"login_days":     st.ConsecutiveLoginDays,
+				"honor_crystals": st.HonorCrystals,
+				"coins":          st.AdventureCoins,
+				"collection":     len(collection),
+				"bytes":          len(ack),
+			}, nil
+
+	case protocol.CmdAdventureShopBuy:
+		shopIdx, itemID, count, err := protocol.DecodeAdventureShopBuy(plaintext)
+		if err != nil {
+			return []outboundPacket{{Name: "adventure_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureShopBuy, Payload: adventureRefusal(3)}},
+				map[string]any{"reason": err.Error()}, nil
+		}
+		if count == 0 {
+			count = 1
+		}
+		shopItems, ok := adventureShopCatalog[shopIdx]
+		if !ok {
+			return []outboundPacket{{Name: "adventure_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureShopBuy, Payload: adventureRefusal(3)}},
+				map[string]any{"reason": "unknown shop", "shop": shopIdx, "item": itemID}, nil
+		}
+		item, ok := shopItems[itemID]
+		if !ok {
+			return []outboundPacket{{Name: "adventure_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureShopBuy, Payload: adventureRefusal(3)}},
+				map[string]any{"reason": "unknown shop item", "shop": shopIdx, "item": itemID}, nil
+		}
+		if st.ClubLevel < item.MinClubLevel {
+			return []outboundPacket{{Name: "adventure_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureShopBuy, Payload: adventureRefusal(4)}},
+				map[string]any{"reason": "club level too low", "have": st.ClubLevel, "need": item.MinClubLevel, "item": itemID}, nil
+		}
+		if st.Purchases == nil {
+			st.Purchases = map[uint32]uint32{}
+		}
+		bought := st.Purchases[itemID]
+		if uint64(bought)+uint64(count) > uint64(item.MaxBuy) {
+			return []outboundPacket{{Name: "adventure_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureShopBuy, Payload: adventureRefusal(5)}},
+				map[string]any{"reason": "monthly purchase limit reached", "bought": bought, "count": count, "max": item.MaxBuy, "item": itemID}, nil
+		}
+		totalCost := uint64(item.Cost) * uint64(count)
+		switch shopIdx {
+		case adventureHonorCrystalShopIdx:
+			if uint64(st.HonorCrystals) < totalCost {
+				return []outboundPacket{{Name: "adventure_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureShopBuy, Payload: adventureRefusal(6)}},
+					map[string]any{"reason": "insufficient honor crystals", "have": st.HonorCrystals, "cost": totalCost}, nil
+			}
+		case adventureCoinShopIdx:
+			if uint64(st.AdventureCoins) < totalCost {
+				return []outboundPacket{{Name: "adventure_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureShopBuy, Payload: adventureRefusal(6)}},
+					map[string]any{"reason": "insufficient adventure coins", "have": st.AdventureCoins, "cost": totalCost}, nil
+			}
+		}
+
+		bagPackets, applied, err := w.deliverAdventureShopItem(ctx, itemID, count, rawFrame, now)
+		if err != nil {
+			return []outboundPacket{{Name: "adventure_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureShopBuy, Payload: adventureRefusal(7)}},
+				map[string]any{"reason": err.Error(), "item": itemID}, nil
+		}
+		if applied {
+			switch shopIdx {
+			case adventureHonorCrystalShopIdx:
+				st.HonorCrystals -= uint32(totalCost)
+			case adventureCoinShopIdx:
+				st.AdventureCoins -= uint32(totalCost)
+			}
+			st.Purchases[itemID] = bought + count
+			if err := saveAdventureClub(store, w.account, st); err != nil {
+				return nil, nil, err
+			}
+		}
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+		plan := make([]outboundPacket, 0, len(bagPackets)+2)
+		plan = append(plan, bagPackets...)
+		plan = append(plan,
+			outboundPacket{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
+			outboundPacket{Name: "adventure_shop_buy_ack", Kind: 1, ID: protocol.CmdAdventureShopBuy, Payload: []byte{1}},
+		)
+		return plan, map[string]any{
+			"shop":           shopIdx,
+			"item":           itemID,
+			"count":          count,
+			"cost":           totalCost,
+			"bought":         st.Purchases[itemID],
+			"honor_crystals": st.HonorCrystals,
+			"coins":          st.AdventureCoins,
+		}, nil
+
+	case protocol.CmdAdventureClubNameSet:
+		name, err := protocol.DecodeAdventureClubNameSet(plaintext)
+		if err != nil {
+			return []outboundPacket{{Name: "adventure_club_name_refused", Kind: 1, ID: protocol.CmdAdventureClubNameSet, Payload: adventureRefusal(1)}},
+				map[string]any{"reason": err.Error()}, nil
+		}
+		name = strings.TrimSpace(name)
+		if len(name) == 0 || len(name) > 16 {
+			return []outboundPacket{{Name: "adventure_club_name_refused", Kind: 1, ID: protocol.CmdAdventureClubNameSet, Payload: adventureRefusal(2)}},
+				map[string]any{"reason": "invalid club name length", "len": len(name)}, nil
+		}
+		st.ClubName = name
+		if err := saveAdventureClub(store, w.account, st); err != nil {
+			return nil, nil, err
+		}
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+		return []outboundPacket{
+			{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
+			{Name: "adventure_club_name_ack", Kind: 1, ID: protocol.CmdAdventureClubNameSet, Payload: protocol.AdventureClubNameAck(name)},
+		}, map[string]any{"club_name": name}, nil
+
+	case protocol.CmdAdventureClubNameCheck:
+		name, err := protocol.DecodeAdventureClubNameCheck(plaintext)
+		if err != nil {
+			return []outboundPacket{{Name: "adventure_club_name_check_refused", Kind: 1, ID: protocol.CmdAdventureClubNameCheck, Payload: adventureRefusal(1)}},
+				map[string]any{"reason": err.Error()}, nil
+		}
+		name = strings.TrimSpace(name)
+		if len(name) == 0 || len(name) > 16 {
+			return []outboundPacket{{Name: "adventure_club_name_check_refused", Kind: 1, ID: protocol.CmdAdventureClubNameCheck, Payload: adventureRefusal(2)}},
+				map[string]any{"reason": "invalid club name length", "len": len(name)}, nil
+		}
+		st.ClubName = name
+		if err := saveAdventureClub(store, w.account, st); err != nil {
+			return nil, nil, err
+		}
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+		return []outboundPacket{
+			{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
+			{Name: "adventure_club_name_check_ack", Kind: 1, ID: protocol.CmdAdventureClubNameCheck, Payload: protocol.AdventureClubNameCheckAck(name, 1)},
+		}, map[string]any{"club_name": name}, nil
+
+	case protocol.CmdAdventureCollectionQuery, protocol.CmdAdventureCollectionUpdate, protocol.CmdAdventureCollectionClear:
+		return w.handleAdventureCollection(ctx, cmdID, plaintext, st)
+
+	case protocol.CmdAdventureCapsuleClaim:
+		count, err := protocol.DecodeAdventureCapsuleClaim(plaintext)
+		if err != nil {
+			return []outboundPacket{{Name: "adventure_capsule_refused", Kind: 1, ID: protocol.CmdAdventureCapsuleClaim, Payload: adventureRefusal(3)}},
+				map[string]any{"reason": err.Error()}, nil
+		}
+		if count == 0 {
+			count = 1
+		}
+		if w.level < adventureCapsuleMinLevel || w.level > adventureCapsuleMaxLevel {
+			return []outboundPacket{{Name: "adventure_capsule_refused", Kind: 1, ID: protocol.CmdAdventureCapsuleClaim, Payload: adventureRefusal(4)}},
+				map[string]any{"reason": "character level out of capsule range", "level": w.level}, nil
+		}
+		avail := st.GrowthCapsuleExp / adventureCapsuleExpPerUnit
+		if uint64(count) > avail {
+			return []outboundPacket{{Name: "adventure_capsule_refused", Kind: 1, ID: protocol.CmdAdventureCapsuleClaim, Payload: adventureRefusal(5)}},
+				map[string]any{"reason": "insufficient growth capsules", "have": avail, "want": count}, nil
+		}
+		gainExp := uint64(count) * adventureCapsuleGrantExp
+		prevLevel := w.level
+		var expNoti []byte
+		capsuleApplied := w.progression == nil
+		if w.progression != nil {
+			eventKey := adventureCommandEventKey("adventure_capsule_claim", rawFrame, fmt.Sprintf("%d:%d", count, now.UnixNano()))
+			saved, applied, err := store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "adventure_capsule_claim", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+				updated, adv, err := w.progression.ApplyGain(current, gainExp)
+				if err != nil {
+					return nil, nil, err
+				}
+				receipt, err := json.Marshal(map[string]any{"capsules": count, "gain": gainExp, "level": adv.Level, "exp": adv.Experience})
+				return updated.State, receipt, err
+			})
+			if err != nil {
+				return []outboundPacket{{Name: "adventure_capsule_refused", Kind: 1, ID: protocol.CmdAdventureCapsuleClaim, Payload: adventureRefusal(6)}},
+					map[string]any{"reason": err.Error()}, nil
+			}
+			capsuleApplied = applied
+			saved.WireID = w.role.WireID
+			if payload, perr := character.ExperiencePayload(saved); perr == nil {
+				expNoti = payload
+				w.level = payload[0]
+			}
+			w.role = saved
+		}
+		if capsuleApplied {
+			st.GrowthCapsuleExp -= uint64(count) * adventureCapsuleExpPerUnit
+			st.GrowthCapsuleClaimed += uint32(count)
+			if err := saveAdventureClub(store, w.account, st); err != nil {
+				return nil, nil, err
+			}
+		}
+		plan := make([]outboundPacket, 0, 8)
+		if expNoti != nil {
+			plan = append(plan, outboundPacket{Name: "adventure_capsule_experience", Kind: 0, ID: 37, Payload: expNoti})
+		}
+		if w.level > prevLevel {
+			if w.characters != nil {
+				if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
+					plan = append(plan, outboundPacket{Name: "adventure_capsule_skills_updated", Kind: 0, ID: 19, Payload: skillsBody})
+				}
+			}
+			if availBody, qerr := w.availableQuestPayload(ctx); qerr == nil {
+				plan = append(plan, outboundPacket{Name: "adventure_capsule_available_quests", Kind: 0, ID: 21, Payload: availBody})
+			}
+			plan = append(plan, w.onInteractiveEventLevelUp(now)...)
+			collection, _ = buildAdventureCollection(ctx, store, w.account)
+		}
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+		plan = append(plan,
+			outboundPacket{
+				Name: "adventure_level_exp_updated",
+				Kind: 0,
+				ID:   protocol.NotiAdventureLevelExp,
+				Payload: protocol.AdventureLevelExpUpdate(
+					w.role.WireID, st.ClubLevel, st.ClubExp, adventureNextLevelExp(st.ClubLevel),
+					st.GrowthCapsuleExp, st.GrowthCapsuleClaimed, [4]byte{},
+				),
+			},
+			outboundPacket{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
+			outboundPacket{Name: "adventure_capsule_claim_ack", Kind: 1, ID: protocol.CmdAdventureCapsuleClaim, Payload: []byte{1}},
+		)
+		return plan, map[string]any{"capsules": count, "gain_exp": gainExp, "remaining_capsule_exp": st.GrowthCapsuleExp}, nil
+
+	case protocol.CmdAdventureSpecialShopQuery:
+		st.SpecialShopDismissed = true
+		if err := saveAdventureClub(store, w.account, st); err != nil {
+			return nil, nil, err
+		}
+		return []outboundPacket{
+			{Name: "adventure_special_shop_query_ack", Kind: 1, ID: protocol.CmdAdventureSpecialShopQuery, Payload: []byte{1}},
+			{Name: "adventure_special_shop_sync", Kind: 0, ID: protocol.NotiAdventureSpecialShop, Payload: buildSpecialShopPayload(st)},
+		}, map[string]any{"enabled": false, "items": len(adventureSpecialShopCatalog)}, nil
+
+	case protocol.CmdAdventureSpecialShopBuy:
+		itemID, err := protocol.DecodeAdventureSpecialShopBuy(plaintext)
+		if err != nil {
+			return []outboundPacket{{Name: "adventure_special_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureSpecialShopBuy, Payload: adventureRefusal(3)}},
+				map[string]any{"reason": err.Error()}, nil
+		}
+		if st.SpecialShopDismissed {
+			return []outboundPacket{{Name: "adventure_special_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureSpecialShopBuy, Payload: adventureRefusal(0x13)}},
+				map[string]any{"reason": "special shop dismissed", "item": itemID}, nil
+		}
+		var specItem *adventureShopItem
+		for i := range adventureSpecialShopCatalog {
+			if adventureSpecialShopCatalog[i].ItemTemplate == itemID {
+				specItem = &adventureSpecialShopCatalog[i]
+				break
+			}
+		}
+		if specItem == nil {
+			return []outboundPacket{{Name: "adventure_special_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureSpecialShopBuy, Payload: adventureRefusal(3)}},
+				map[string]any{"reason": "unknown special shop item", "item": itemID}, nil
+		}
+		if st.SpecialShopPurchases == nil {
+			st.SpecialShopPurchases = map[uint32]uint32{}
+		}
+		bought := st.SpecialShopPurchases[itemID]
+		if bought >= specItem.MaxBuy {
+			return []outboundPacket{{Name: "adventure_special_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureSpecialShopBuy, Payload: adventureRefusal(5)}},
+				map[string]any{"reason": "special shop limit reached", "item": itemID, "bought": bought}, nil
+		}
+		if st.AdventureCoins < specItem.Cost {
+			return []outboundPacket{{Name: "adventure_special_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureSpecialShopBuy, Payload: adventureRefusal(4)}},
+				map[string]any{"reason": "insufficient adventure coins", "have": st.AdventureCoins, "cost": specItem.Cost}, nil
+		}
+		bagPackets, applied, err := w.deliverAdventureShopItem(ctx, itemID, 1, rawFrame, now)
+		if err != nil {
+			return []outboundPacket{{Name: "adventure_special_shop_buy_refused", Kind: 1, ID: protocol.CmdAdventureSpecialShopBuy, Payload: adventureRefusal(7)}},
+				map[string]any{"reason": err.Error(), "item": itemID}, nil
+		}
+		if applied {
+			st.AdventureCoins -= specItem.Cost
+			st.SpecialShopPurchases[itemID] = bought + 1
+			if !specialShopRemainingCount(st) {
+				st.SpecialShopDismissed = true
+			}
+			if err := saveAdventureClub(store, w.account, st); err != nil {
+				return nil, nil, err
+			}
+		}
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+		plan := make([]outboundPacket, 0, len(bagPackets)+3)
+		plan = append(plan, bagPackets...)
+		plan = append(plan,
+			outboundPacket{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
+			outboundPacket{Name: "adventure_special_shop_sync", Kind: 0, ID: protocol.NotiAdventureSpecialShop, Payload: buildSpecialShopPayload(st)},
+			outboundPacket{Name: "adventure_special_shop_buy_ack", Kind: 1, ID: protocol.CmdAdventureSpecialShopBuy, Payload: []byte{1}},
+		)
+		return plan, map[string]any{"item": itemID, "cost": specItem.Cost, "coins": st.AdventureCoins, "bought": st.SpecialShopPurchases[itemID], "enabled": !st.SpecialShopDismissed}, nil
+
+	case protocol.CmdAdventureCharOrder:
+		if _, _, names, derr := protocol.DecodeAdventureCharOrder(plaintext); derr == nil && len(names) > 0 {
+			st.CharOrder = names
+			_ = saveAdventureClub(store, w.account, st)
+		}
+		return []outboundPacket{
+			{Name: "adventure_char_order_ack", Kind: 1, ID: protocol.CmdAdventureCharOrder, Payload: []byte{1}},
+		}, map[string]any{"bytes": len(plaintext), "ordered": len(st.CharOrder)}, nil
+
+	case protocol.CmdAdventureWeeklyConfig:
+		if cols, err := protocol.DecodeAdventureWeeklyConfig(plaintext); err == nil {
+			st.WeeklyDungeonCols = cols
+			for i := 0; i < 5; i++ {
+				if cols[i] != 0 {
+					st.Markers[i][0] = cols[i]
+				}
+			}
+			_ = saveAdventureClub(store, w.account, st)
+			overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+			return []outboundPacket{
+				{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
+			}, map[string]any{"weekly_cols": cols}, nil
+		}
+		return nil, map[string]any{"bytes": len(plaintext)}, nil
+
+	case protocol.CmdSquadQuery:
+		return []outboundPacket{
+			{Name: "adventure_squad_query_ack", Kind: 1, ID: protocol.CmdSquadQuery, Payload: []byte{1}},
+			{Name: "adventure_squad_clear", Kind: 0, ID: protocol.NotiSquadClear, Payload: nil},
+			{Name: "adventure_squad_sync", Kind: 0, ID: protocol.NotiSquadSync, Payload: protocol.SquadSyncPayload(st.SquadCharSlots, st.SquadAPCSlots)},
+		}, map[string]any{"char_slots": len(st.SquadCharSlots), "apc_slots": len(st.SquadAPCSlots)}, nil
+
+	case protocol.CmdSquadSave:
+		st.SquadRaw = append([]byte(nil), plaintext...)
+		if charSlots, apcSlots, serr := protocol.DecodeSquadSave(plaintext); serr == nil {
+			st.SquadCharSlots = charSlots
+			st.SquadAPCSlots = apcSlots
+		}
+		if err := saveAdventureClub(store, w.account, st); err != nil {
+			return nil, nil, err
+		}
+		return []outboundPacket{
+			{Name: "adventure_squad_save_ack", Kind: 1, ID: protocol.CmdSquadSave, Payload: []byte{1}},
+			{Name: "adventure_squad_clear", Kind: 0, ID: protocol.NotiSquadClear, Payload: nil},
+			{Name: "adventure_squad_sync", Kind: 0, ID: protocol.NotiSquadSync, Payload: protocol.SquadSyncPayload(st.SquadCharSlots, st.SquadAPCSlots)},
+		}, map[string]any{"bytes": len(plaintext), "char_slots": len(st.SquadCharSlots), "apc_slots": len(st.SquadAPCSlots)}, nil
+
+	case protocol.CmdAdventureMainChallengeSet:
+		challengeID, derr := protocol.DecodeAdventureMainChallengeSet(plaintext)
+		if derr != nil {
+			return []outboundPacket{{Name: "adventure_main_challenge_refused", Kind: 1, ID: protocol.CmdAdventureMainChallengeSet, Payload: adventureRefusal(1)}},
+				map[string]any{"reason": derr.Error()}, nil
+		}
+		st.MainChallengeID = challengeID
+		if err := saveAdventureClub(store, w.account, st); err != nil {
+			return nil, nil, err
+		}
+		return []outboundPacket{
+			{Name: "adventure_achievements_updated", Kind: 0, ID: protocol.NotiAdventureAchievements, Payload: protocol.EncodeAdventureAchievements(w.explorerAchievementSnapshot(ctx, st.MainChallengeID))},
+			{Name: "adventure_main_challenge_ack", Kind: 1, ID: protocol.CmdAdventureMainChallengeSet, Payload: protocol.AdventureMainChallengeSetAck(challengeID)},
+		}, map[string]any{"main_challenge": challengeID}, nil
+
+	case protocol.CmdAradAdventureSubjugDispatch:
+		conquerID, dungeonID, parties, derr := protocol.DecodeAradAdventureSubjugDispatch(plaintext)
+		if derr != nil || (conquerID != 1 && conquerID != 2) {
+			return []outboundPacket{{Name: "arad_subjug_dispatch_refused", Kind: 1, ID: protocol.CmdAradAdventureSubjugDispatch, Payload: adventureRefusal(3)}},
+				map[string]any{"reason": "invalid subjugation dispatch payload", "err": derr, "conquer_id": conquerID}, nil
+		}
+		tabIdx := int(conquerID - 1)
+		var matched *protocol.AradAdventureSlotState
+		for i := 0; i < protocol.AradAdventureSlotsPerTab; i++ {
+			if st.AradTabs[tabIdx].Slots[i].AreaID == dungeonID {
+				matched = &st.AradTabs[tabIdx].Slots[i]
+				break
+			}
+		}
+		if matched == nil || matched.State != 0 {
+			return []outboundPacket{{Name: "arad_subjug_dispatch_refused", Kind: 1, ID: protocol.CmdAradAdventureSubjugDispatch, Payload: adventureRefusal(3)}},
+				map[string]any{"reason": "slot unavailable", "conquer_id": conquerID, "dungeon_id": dungeonID}, nil
+		}
+		capKey, maxCap, _ := aradSubjugCapInfo(dungeonID)
+		if maxCap > 0 {
+			if st.AradSubjugWeeklyUsed == nil {
+				st.AradSubjugWeeklyUsed = map[uint32]uint32{}
+			}
+			if st.AradSubjugWeeklyUsed[capKey] >= maxCap {
+				return []outboundPacket{{Name: "arad_subjug_dispatch_refused", Kind: 1, ID: protocol.CmdAradAdventureSubjugDispatch, Payload: adventureRefusal(3)}},
+					map[string]any{"reason": "weekly entrance limit reached", "dungeon_id": dungeonID, "used": st.AradSubjugWeeklyUsed[capKey], "max": maxCap}, nil
+			}
+			st.AradSubjugWeeklyUsed[capKey]++
+		}
+		nowUnix := uint32(now.Unix())
+		matched.StartTime = nowUnix
+		matched.EndTime = nowUnix + aradAdventureSlotDurationS
+		matched.RewardCnt = aradAdventureSlotDurationS
+		matched.PartyPower = 15000
+		matched.State = 1
+		matched.Parties = parties
+		st.AradActiveConquerTab = conquerID
+		if err := saveAdventureClub(store, w.account, st); err != nil {
+			return nil, nil, err
+		}
+		return []outboundPacket{
+			{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			{Name: "arad_adventure_mercs_updated", Kind: 0, ID: protocol.NotiAradAdventureMercs, Payload: protocol.EncodeAradAdventureMercs(buildAradAdventureMercEntries(st, collection))},
+			{Name: "arad_subjug_dispatch_ack", Kind: 1, ID: protocol.CmdAradAdventureSubjugDispatch, Payload: []byte{1}},
+		}, map[string]any{"conquer_id": conquerID, "dungeon_id": dungeonID, "end_time": matched.EndTime}, nil
+
+	case protocol.CmdAradAdventureSubjugStart:
+		serverID, charID, mercUID, derr := protocol.DecodeAradAdventureSubjugStart(plaintext)
+		if derr != nil {
+			return []outboundPacket{{Name: "arad_subjug_start_refused", Kind: 1, ID: protocol.CmdAradAdventureSubjugStart, Payload: adventureRefusal(1)}},
+				map[string]any{"reason": derr.Error()}, nil
+		}
+		if mercUID > 0 {
+			for i := range st.AradMercs {
+				if st.AradMercs[i].UID == mercUID {
+					st.AradMercs[i].PromoteTier++
+					st.AradMercs[i].Exp += 10
+					if st.AradMercs[i].Power == 0 {
+						grade := st.AradMercs[i].Grade
+						if grade >= uint32(len(aradMercGradeAntievil)) {
+							grade = uint32(len(aradMercGradeAntievil) - 1)
+						}
+						st.AradMercs[i].Power = aradMercGradeAntievil[grade]
+					}
+					st.AradMercs[i].Power += 250
+					if err := saveAdventureClub(store, w.account, st); err != nil {
+						return nil, nil, err
+					}
+					break
+				}
+			}
+			return []outboundPacket{
+				{Name: "arad_adventure_merc_list_updated", Kind: 0, ID: protocol.NotiAradAdventureMercList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st))},
+				{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
+				{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+				{Name: "arad_subjug_start_ack", Kind: 1, ID: protocol.CmdAradAdventureSubjugStart, Payload: []byte{1}},
+			}, map[string]any{"server": serverID, "char_id": charID, "merc_uid": mercUID}, nil
+		}
+		if charID > 0 {
+			if st.AradCharOverrides == nil {
+				st.AradCharOverrides = map[uint32]persistedAradCharOverride{}
+			}
+			ov := st.AradCharOverrides[charID]
+			ov.PromoteTier++
+			ov.Exp += 10
+			ov.BonusPower += 250
+			st.AradCharOverrides[charID] = ov
+			if err := saveAdventureClub(store, w.account, st); err != nil {
+				return nil, nil, err
+			}
+		}
+		srv := serverID
+		if srv == 0 {
+			srv = aradAdventureServerID(w)
+		}
+		var eq *inventory.EquipmentCatalog
+		if w.characters != nil {
+			eq = w.characters.Equipment
+		}
+		return []outboundPacket{
+			{Name: "arad_adventure_char_list_updated", Kind: 0, ID: protocol.NotiAradAdventureCharList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureCharListRecords(ctx, store, w.account, srv, eq, st))},
+			{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
+			{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			{Name: "arad_subjug_start_ack", Kind: 1, ID: protocol.CmdAradAdventureSubjugStart, Payload: []byte{1}},
+		}, map[string]any{"server": srv, "char_id": charID, "merc_uid": mercUID}, nil
+
+	case protocol.CmdAradAdventureSubjugStop:
+		tabID, areaID, derr := protocol.DecodeAradAdventureSubjugPair(plaintext)
+		if derr == nil {
+			for t := 0; t < 2; t++ {
+				if st.AradTabs[t].TabID != tabID && tabID != 0 {
+					continue
+				}
+				for i := 0; i < protocol.AradAdventureSlotsPerTab; i++ {
+					slot := &st.AradTabs[t].Slots[i]
+					if slot.AreaID == areaID {
+						if slot.State == 1 {
+							if capKey, _, _ := aradSubjugCapInfo(areaID); capKey != 0 && st.AradSubjugWeeklyUsed != nil && st.AradSubjugWeeklyUsed[capKey] > 0 {
+								st.AradSubjugWeeklyUsed[capKey]--
+							}
+						}
+						slot.State = 0
+						slot.StartTime = 0
+						slot.EndTime = 0
+						slot.RewardCnt = 0
+						slot.PartyPower = 0
+						slot.Parties = [protocol.AradAdventurePartyBlobSize]byte{}
+					}
+				}
+			}
+			_ = saveAdventureClub(store, w.account, st)
+		}
+		return []outboundPacket{
+			{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			{Name: "arad_adventure_mercs_updated", Kind: 0, ID: protocol.NotiAradAdventureMercs, Payload: protocol.EncodeAradAdventureMercs(buildAradAdventureMercEntries(st, collection))},
+			{Name: "arad_subjug_stop_ack", Kind: 1, ID: protocol.CmdAradAdventureSubjugStop, Payload: []byte{1}},
+		}, map[string]any{"tab": tabID, "area": areaID}, nil
+
+	case protocol.CmdAradAdventureSubjugClaim:
+		tabID, areaID, derr := protocol.DecodeAradAdventureSubjugPair(plaintext)
+		claimed := false
+		if derr == nil {
+			for t := 0; t < 2; t++ {
+				if st.AradTabs[t].TabID != tabID && tabID != 0 {
+					continue
+				}
+				for i := 0; i < protocol.AradAdventureSlotsPerTab; i++ {
+					slot := &st.AradTabs[t].Slots[i]
+					if slot.AreaID == areaID && (slot.State == 2 || slot.State == 1) {
+						slot.State = 0
+						slot.StartTime = 0
+						slot.EndTime = 0
+						slot.RewardCnt = 0
+						slot.PartyPower = 0
+						slot.Parties = [protocol.AradAdventurePartyBlobSize]byte{}
+						slot.ClearCount++
+						claimed = true
+					}
+				}
+			}
+		}
+		if tabID == 1 || tabID == 2 {
+			st.AradActiveConquerTab = tabID
+		}
+		var (
+			oldCoins, newCoins uint32
+			bagPackets         []outboundPacket
+		)
+		if claimed {
+			st.AradTotalRuns++
+			oldCoins, newCoins = grantAdventureCoins(&st, aradAdventureSubjugCoins)
+			if st.SpecialShopDismissed {
+				st.SpecialShopDismissed = false
+				st.SpecialShopPurchases = nil
+			}
+			if w.loot != nil {
+				if bp, _, berr := w.deliverAdventureShopItem(ctx, aradSubjugRewardRubyID, 1, rawFrame, now); berr == nil {
+					bagPackets = bp
+				}
+			}
+			if err := saveAdventureClub(store, w.account, st); err != nil {
+				return nil, nil, err
+			}
+		}
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+		plan := make([]outboundPacket, 0, len(bagPackets)+8)
+		plan = append(plan, bagPackets...)
+		if newCoins > oldCoins {
+			plan = append(plan, outboundPacket{
+				Name:    "adventure_coin_toast",
+				Kind:    0,
+				ID:      protocol.NotiAdventureShopToast,
+				Payload: protocol.AdventureShopToast(oldCoins, newCoins, adventureCoinShopIdx),
+			})
+		}
+		plan = append(plan,
+			outboundPacket{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			outboundPacket{Name: "arad_adventure_mercs_updated", Kind: 0, ID: protocol.NotiAradAdventureMercs, Payload: protocol.EncodeAradAdventureMercs(buildAradAdventureMercEntries(st, collection))},
+			outboundPacket{Name: "adventure_special_shop_sync", Kind: 0, ID: protocol.NotiAdventureSpecialShop, Payload: buildSpecialShopPayload(st)},
+			outboundPacket{Name: "adventure_achievements_updated", Kind: 0, ID: protocol.NotiAdventureAchievements, Payload: protocol.EncodeAdventureAchievements(w.explorerAchievementSnapshot(ctx, st.MainChallengeID))},
+			outboundPacket{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
+			outboundPacket{Name: "arad_subjug_claim_ack", Kind: 1, ID: protocol.CmdAradAdventureSubjugClaim, Payload: []byte{1}},
+		)
+		return plan, map[string]any{"tab": tabID, "area": areaID, "claimed": claimed, "coins": st.AdventureCoins}, nil
+
+	case protocol.CmdAradAdventureBattleStart:
+		regionID, dungeonID, mode, _ := protocol.DecodeAradAdventureBattleStart(plaintext)
+		st.AradActiveBattleRegion = regionID
+		st.AradActiveBattleDungeon = dungeonID
+		st.AradActiveBattleStartUnix = uint32(now.Unix())
+		st.AradTotalRuns++
+		_ = saveAdventureClub(store, w.account, st)
+		return []outboundPacket{
+			{Name: "arad_adventure_regions_updated", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
+			{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			{Name: "arad_adventure_mercs_updated", Kind: 0, ID: protocol.NotiAradAdventureMercs, Payload: protocol.EncodeAradAdventureMercs(buildAradAdventureMercEntries(st, collection))},
+			{Name: "arad_battle_start_ack", Kind: 1, ID: protocol.CmdAradAdventureBattleStart, Payload: []byte{1}},
+		}, map[string]any{"region": regionID, "dungeon": dungeonID, "mode": mode, "runs": st.AradTotalRuns}, nil
+
+	case protocol.CmdAradAdventureBattleClaim:
+		result, hasPayload := protocol.DecodeAradAdventureBattleEnd(plaintext)
+		nowUnix := uint32(now.Unix())
+		elapsedSec := uint32(30)
+		if st.AradActiveBattleStartUnix > 0 && nowUnix > st.AradActiveBattleStartUnix {
+			diff := nowUnix - st.AradActiveBattleStartUnix
+			if diff > 3600 {
+				diff = 3600
+			}
+			elapsedSec = diff
+		}
+		regionID := st.AradActiveBattleRegion
+		dungeonID := st.AradActiveBattleDungeon
+		if hasPayload && result == 0 {
+			st.AradActiveBattleRegion = 0
+			st.AradActiveBattleDungeon = 0
+			st.AradActiveBattleStartUnix = 0
+			_ = saveAdventureClub(store, w.account, st)
+			return []outboundPacket{
+				{Name: "arad_adventure_regions_updated", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
+				{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+				{Name: "arad_battle_claim_ack", Kind: 1, ID: protocol.CmdAradAdventureBattleClaim, Payload: protocol.AradAdventureBattleClaimAck(0, 0, elapsedSec, 0, st.AdventureCoins, 0)},
+			}, map[string]any{"region": regionID, "dungeon": dungeonID, "win": false, "elapsed": elapsedSec}, nil
+		}
+
+		var (
+			oldCoins, newCoins uint32
+			earnedCoins        uint32
+			isFirst            byte
+		)
+		if aradAdventureRewardClaimOnce(ctx, store, w.role, cmdID, rawFrame) {
+			reward := aradAdventureBattleCoins
+			if dungeonID >= 20001 && dungeonID <= 20032 {
+				st.AradLimitDailyCleared++
+				reward = 60
+				isFirst = 1
+			} else if regionID >= 1 && regionID <= 8 {
+				idx := int(regionID - 1)
+				if dungeonID >= 10001 && dungeonID < 20000 {
+					stage := (dungeonID-10001)%50 + 1
+					if stage > st.AradHardClearStages[idx] {
+						st.AradHardClearStages[idx] = stage
+						isFirst = 1
+					}
+				} else if dungeonID > 0 {
+					stage := (dungeonID-1)%50 + 1
+					if stage > st.AradNormalClearStages[idx] {
+						st.AradNormalClearStages[idx] = stage
+						isFirst = 1
+					}
+				}
+			}
+			oldCoins, newCoins = grantAdventureCoins(&st, reward)
+			earnedCoins = reward
+			if st.SpecialShopDismissed {
+				st.SpecialShopDismissed = false
+				st.SpecialShopPurchases = nil
+			}
+			st.AradActiveBattleRegion = 0
+			st.AradActiveBattleDungeon = 0
+			st.AradActiveBattleStartUnix = 0
+			_ = saveAdventureClub(store, w.account, st)
+		}
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+		plan := make([]outboundPacket, 0, 7)
+		if newCoins > oldCoins {
+			plan = append(plan, outboundPacket{
+				Name:    "adventure_coin_toast",
+				Kind:    0,
+				ID:      protocol.NotiAdventureShopToast,
+				Payload: protocol.AdventureShopToast(oldCoins, newCoins, adventureCoinShopIdx),
+			})
+		}
+		plan = append(plan,
+			outboundPacket{Name: "arad_adventure_regions_updated", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
+			outboundPacket{Name: "adventure_special_shop_sync", Kind: 0, ID: protocol.NotiAdventureSpecialShop, Payload: buildSpecialShopPayload(st)},
+			outboundPacket{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			outboundPacket{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
+			outboundPacket{Name: "arad_battle_claim_ack", Kind: 1, ID: protocol.CmdAradAdventureBattleClaim, Payload: protocol.AradAdventureBattleClaimAck(1, isFirst, elapsedSec, earnedCoins, st.AdventureCoins, 0)},
+		)
+		return plan, map[string]any{"region": regionID, "dungeon": dungeonID, "win": true, "elapsed": elapsedSec, "coins": st.AdventureCoins, "limit_cleared": st.AradLimitDailyCleared}, nil
+
+	case protocol.CmdAradAdventurePartySet:
+		abilityIdx, targetLevel, derr := protocol.DecodeAradAdventureAbility(plaintext)
+		if derr == nil {
+			if abilityIdx == 4 {
+				st.AradAbilityLevels = [4]uint32{}
+			} else if abilityIdx < 4 {
+				var otherSpent uint32
+				for i := 0; i < 4; i++ {
+					if uint32(i) != abilityIdx {
+						lv := st.AradAbilityLevels[i]
+						if lv > protocol.AradAdventureAbilityMaxLevel {
+							lv = protocol.AradAdventureAbilityMaxLevel
+						}
+						otherSpent += lv
+					}
+				}
+				total := aradAbilityTotalPoints(st)
+				var maxAllowed uint32
+				if total > otherSpent {
+					maxAllowed = total - otherSpent
+				}
+				if maxAllowed > protocol.AradAdventureAbilityMaxLevel {
+					maxAllowed = protocol.AradAdventureAbilityMaxLevel
+				}
+				if targetLevel > maxAllowed {
+					targetLevel = maxAllowed
+				}
+				st.AradAbilityLevels[abilityIdx] = targetLevel
+			}
+			_ = saveAdventureClub(store, w.account, st)
+		}
+		return []outboundPacket{
+			{Name: "arad_adventure_abilities_updated", Kind: 0, ID: protocol.NotiAradAdventureAbilities, Payload: buildAradAdventureAbilitiesPayload(st)},
+			{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			{Name: "arad_ability_ack", Kind: 1, ID: cmdID, Payload: protocol.AradAdventureAbilityAck(abilityIdx)},
+		}, map[string]any{"ability_idx": abilityIdx, "target_level": targetLevel}, nil
+
+	case protocol.CmdAradAdventureFormation:
+		st.AradFormation = append([]byte(nil), plaintext...)
+		var presetIdx uint32
+		if len(plaintext) >= protocol.AradAdventurePresetSize {
+			presetIdx = binary.LittleEndian.Uint32(plaintext[0:4])
+			if presetIdx < 10 {
+				presets := ensureAradPresets(&st)
+				if int(presetIdx) >= len(presets) {
+					for len(presets) <= int(presetIdx) {
+						var blank [protocol.AradAdventurePresetSize]byte
+						idx := uint32(len(presets))
+						binary.LittleEndian.PutUint32(blank[0:4], idx)
+						copy(blank[4:24], fmt.Sprintf("Preset %d", idx+1))
+						presets = append(presets, blank)
+					}
+				}
+				var entry [protocol.AradAdventurePresetSize]byte
+				copy(entry[:], plaintext[:protocol.AradAdventurePresetSize])
+				binary.LittleEndian.PutUint32(entry[0:4], presetIdx)
+				hasName := false
+				for _, b := range entry[4:25] {
+					if b != 0 {
+						hasName = true
+						break
+					}
+				}
+				if !hasName {
+					copy(entry[4:25], presets[presetIdx][4:25])
+				}
+				presets[presetIdx] = entry
+				raw := make([][]byte, len(presets))
+				for i := range presets {
+					b := make([]byte, protocol.AradAdventurePresetSize)
+					copy(b, presets[i][:])
+					raw[i] = b
+				}
+				st.AradPresets = raw
+			}
+		}
+		_ = saveAdventureClub(store, w.account, st)
+		return []outboundPacket{
+			{Name: "arad_adventure_presets_updated", Kind: 0, ID: protocol.NotiAradAdventurePresets, Payload: buildAradAdventurePresetsPayload(st)},
+			{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			{Name: "arad_formation_ack", Kind: 1, ID: cmdID, Payload: []byte{1}},
+		}, map[string]any{"bytes": len(plaintext), "preset_idx": presetIdx}, nil
+
+	case protocol.CmdAradAdventureMercRecruit:
+		presetIdx, name, derr := protocol.DecodeAradAdventurePresetRename(plaintext)
+		if derr != nil || presetIdx >= 10 {
+			return []outboundPacket{{Name: "arad_preset_rename_refused", Kind: 1, ID: cmdID, Payload: adventureRefusal(3)}},
+				map[string]any{"reason": "invalid preset rename payload", "preset_idx": presetIdx, "err": derr}, nil
+		}
+		presets := ensureAradPresets(&st)
+		for len(presets) <= int(presetIdx) {
+			var blank [protocol.AradAdventurePresetSize]byte
+			idx := uint32(len(presets))
+			binary.LittleEndian.PutUint32(blank[0:4], idx)
+			copy(blank[4:24], fmt.Sprintf("Preset %d", idx+1))
+			presets = append(presets, blank)
+		}
+		for i := 4; i < 25; i++ {
+			presets[presetIdx][i] = 0
+		}
+		nameBytes := []byte(strings.TrimSpace(name))
+		if len(nameBytes) > 20 {
+			nameBytes = nameBytes[:20]
+		}
+		copy(presets[presetIdx][4:24], nameBytes)
+		raw := make([][]byte, len(presets))
+		for i := range presets {
+			b := make([]byte, protocol.AradAdventurePresetSize)
+			copy(b, presets[i][:])
+			raw[i] = b
+		}
+		st.AradPresets = raw
+		_ = saveAdventureClub(store, w.account, st)
+		return []outboundPacket{
+			{Name: "arad_adventure_presets_updated", Kind: 0, ID: protocol.NotiAradAdventurePresets, Payload: buildAradAdventurePresetsPayload(st)},
+			{Name: "arad_preset_rename_ack", Kind: 1, ID: protocol.CmdAradAdventureMercRecruit, Payload: []byte{1}},
+		}, map[string]any{"preset_idx": presetIdx, "name": strings.TrimSpace(name)}, nil
+
+	case protocol.CmdAradAdventureAction1:
+		summonType, derr := protocol.DecodeAradAdventureMercSummon(plaintext)
+		if derr != nil || summonType > protocol.AradMercSummonGold10 {
+			return []outboundPacket{
+				{Name: "arad_merc_summon_refused", Kind: 1, ID: cmdID, Payload: adventureRefusal(protocol.AradMercSummonErrGeneric)},
+			}, map[string]any{"reason": "invalid summon mode", "mode": summonType}, nil
+		}
+		if st.AradGrowCapsules >= aradMercGrowCapsuleBlockAt {
+			return []outboundPacket{
+				{Name: "arad_merc_summon_refused", Kind: 1, ID: cmdID, Payload: adventureRefusal(protocol.AradMercSummonErrGeneric)},
+			}, map[string]any{"reason": "grow capsules near cap", "capsules": st.AradGrowCapsules}, nil
+		}
+
+		var (
+			summonCount int
+			goldCost    uint32
+			itemNeed    uint32
+			usedFree    bool
+		)
+		switch summonType {
+		case protocol.AradMercSummonRuby1:
+			summonCount = 1
+			itemNeed = 1
+		case protocol.AradMercSummonRuby10:
+			summonCount = 11
+			if !st.AradFirstFreeSummonUsed {
+				usedFree = true
+			} else {
+				itemNeed = 10
+			}
+		case protocol.AradMercSummonGold10:
+			summonCount = 11
+			if st.AradWeeklyGoldSummonCount >= aradMercWeeklyGoldLimit {
+				return []outboundPacket{
+					{Name: "arad_merc_summon_refused", Kind: 1, ID: cmdID, Payload: adventureRefusal(protocol.AradMercSummonErrWeeklyLimit)},
+				}, map[string]any{"reason": "weekly gold summon limit reached", "count": st.AradWeeklyGoldSummonCount}, nil
+			}
+			goldCost = aradMercGoldSummonCost
+		}
+
+		costPackets, applied, errCode, cerr := w.deductAradSummonCost(
+			ctx, rawFrame, now, goldCost,
+			[][]uint32{aradMercSummonTicketIDs, aradMercSummonRubyIDs},
+			itemNeed,
+		)
+		if cerr != nil {
+			return []outboundPacket{
+				{Name: "arad_merc_summon_refused", Kind: 1, ID: cmdID, Payload: adventureRefusal(errCode)},
+			}, map[string]any{"reason": cerr.Error(), "mode": summonType, "code": errCode}, nil
+		}
+		if !applied {
+			plan := make([]outboundPacket, 0, len(costPackets)+3)
+			plan = append(plan, costPackets...)
+			plan = append(plan,
+				outboundPacket{Name: "arad_adventure_regions_updated", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
+				outboundPacket{Name: "arad_adventure_merc_list_updated", Kind: 0, ID: protocol.NotiAradAdventureMercList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st))},
+				outboundPacket{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
+				outboundPacket{Name: "arad_merc_summon_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeAradAdventureMercSummonAck(nil)},
+			)
+			return plan, map[string]any{"mode": summonType, "replayed": true}, nil
+		}
+
+		st.AradTutorialDone = true
+		if usedFree {
+			st.AradFirstFreeSummonUsed = true
+		}
+		if summonType == protocol.AradMercSummonGold10 {
+			st.AradWeeklyGoldSummonCount++
+		}
+
+		type mercKey struct {
+			job  int8
+			grow int8
+		}
+		ownedIdx := make(map[mercKey]int, len(st.AradMercs))
+		for i, m := range st.AradMercs {
+			ownedIdx[mercKey{job: m.Job, grow: m.GrowType}] = i
+			if m.UID >= st.AradNextMercUID {
+				st.AradNextMercUID = m.UID
+			}
+		}
+
+		results := make([]protocol.AradMercSummonResult, 0, summonCount)
+		for i := 0; i < summonCount; i++ {
+			pick := aradMercPool[cryptoRandUint32(uint32(len(aradMercPool)))]
+			grade := rollAradMercGrade(cryptoRandUint32)
+			key := mercKey{job: pick.Job, grow: pick.GrowType}
+			idx, exists := ownedIdx[key]
+			if !exists {
+				st.AradNextMercUID++
+				uid := st.AradNextMercUID
+				st.AradMercs = append(st.AradMercs, persistedAradMerc{
+					UID:      uid,
+					Job:      pick.Job,
+					GrowType: pick.GrowType,
+					Grade:    grade,
+					Level:    1,
+					Power:    aradMercGradeAntievil[grade],
+				})
+				ownedIdx[key] = len(st.AradMercs) - 1
+				results = append(results, protocol.AradMercSummonResult{
+					MercUID:     uid,
+					Grade:       grade,
+					Job:         uint32(uint8(pick.Job)),
+					GrowType:    uint32(uint8(pick.GrowType)),
+					IsDuplicate: false,
+				})
+			} else if grade > st.AradMercs[idx].Grade {
+				st.AradMercs[idx].Grade = grade
+				st.AradMercs[idx].Power = aradMercGradeAntievil[grade]
+				results = append(results, protocol.AradMercSummonResult{
+					MercUID:     st.AradMercs[idx].UID,
+					Grade:       grade,
+					Job:         uint32(uint8(pick.Job)),
+					GrowType:    uint32(uint8(pick.GrowType)),
+					IsDuplicate: false,
+				})
+			} else {
+				capGain := aradMercDuplicateCapsules[grade]
+				if st.AradGrowCapsules+capGain > aradMercGrowCapsuleCap {
+					st.AradGrowCapsules = aradMercGrowCapsuleCap
+				} else {
+					st.AradGrowCapsules += capGain
+				}
+				results = append(results, protocol.AradMercSummonResult{
+					MercUID:     st.AradMercs[idx].UID,
+					Grade:       grade,
+					Job:         uint32(uint8(pick.Job)),
+					GrowType:    uint32(uint8(pick.GrowType)),
+					IsDuplicate: true,
+				})
+			}
+		}
+
+		if err := saveAdventureClub(store, w.account, st); err != nil {
+			return nil, nil, err
+		}
+
+		plan := make([]outboundPacket, 0, len(costPackets)+3)
+		plan = append(plan, costPackets...)
+		plan = append(plan,
+			outboundPacket{Name: "arad_adventure_regions_updated", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
+			outboundPacket{Name: "arad_adventure_merc_list_updated", Kind: 0, ID: protocol.NotiAradAdventureMercList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st))},
+			outboundPacket{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
+			outboundPacket{Name: "arad_merc_summon_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeAradAdventureMercSummonAck(results)},
+		)
+		return plan, map[string]any{
+			"mode":         summonType,
+			"count":        len(results),
+			"free":         usedFree,
+			"gold_cost":    goldCost,
+			"item_need":    itemNeed,
+			"mercs_total":  len(st.AradMercs),
+			"grow_capsule": st.AradGrowCapsules,
+		}, nil
+
+	case protocol.CmdAradAdventureModeToggle:
+		reqSrv := protocol.DecodeAradAdventureCharQuery(plaintext)
+		srv := reqSrv
+		if srv == 0 {
+			srv = aradAdventureServerID(w)
+		}
+		var eq *inventory.EquipmentCatalog
+		if w.characters != nil {
+			eq = w.characters.Equipment
+		}
+		return []outboundPacket{
+			{Name: "arad_adventure_char_list_updated", Kind: 0, ID: protocol.NotiAradAdventureCharList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureCharListRecords(ctx, store, w.account, srv, eq, st))},
+			{Name: "arad_adventure_merc_list_updated", Kind: 0, ID: protocol.NotiAradAdventureMercList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st))},
+			{Name: "arad_adventure_action_ack", Kind: 1, ID: cmdID, Payload: []byte{1}},
+		}, map[string]any{"server_id": srv}, nil
+
+	case protocol.CmdAradAdventureAction2:
+		serverID, charID, mercUID, count, derr := protocol.DecodeAradAdventureMercFeed(plaintext)
+		fed := uint32(0)
+		fedChar := false
+		if derr == nil && count > 0 && st.AradGrowCapsules > 0 {
+			use := count
+			if use > st.AradGrowCapsules {
+				use = st.AradGrowCapsules
+			}
+			if mercUID > 0 {
+				for i := range st.AradMercs {
+					if st.AradMercs[i].UID == mercUID {
+						st.AradGrowCapsules -= use
+						st.AradMercs[i].Exp += use * 10
+						if st.AradMercs[i].Level < 100 {
+							st.AradMercs[i].Level += use
+							if st.AradMercs[i].Level > 100 {
+								st.AradMercs[i].Level = 100
+							}
+						}
+						if st.AradMercs[i].Power == 0 {
+							grade := st.AradMercs[i].Grade
+							if grade >= uint32(len(aradMercGradeAntievil)) {
+								grade = uint32(len(aradMercGradeAntievil) - 1)
+							}
+							st.AradMercs[i].Power = aradMercGradeAntievil[grade]
+						}
+						st.AradMercs[i].Power += use * 50
+						fed = use
+						_ = saveAdventureClub(store, w.account, st)
+						break
+					}
+				}
+			} else if charID > 0 {
+				st.AradGrowCapsules -= use
+				if st.AradCharOverrides == nil {
+					st.AradCharOverrides = map[uint32]persistedAradCharOverride{}
+				}
+				ov := st.AradCharOverrides[charID]
+				ov.Exp += use * 10
+				ov.BonusPower += use * 50
+				st.AradCharOverrides[charID] = ov
+				fed = use
+				fedChar = true
+				_ = saveAdventureClub(store, w.account, st)
+			}
+		}
+		if fed > 0 && fedChar {
+			srv := serverID
+			if srv == 0 {
+				srv = aradAdventureServerID(w)
+			}
+			var eq *inventory.EquipmentCatalog
+			if w.characters != nil {
+				eq = w.characters.Equipment
+			}
+			return []outboundPacket{
+				{Name: "arad_adventure_char_list_updated", Kind: 0, ID: protocol.NotiAradAdventureCharList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureCharListRecords(ctx, store, w.account, srv, eq, st))},
+				{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
+				{Name: "arad_adventure_action_ack", Kind: 1, ID: cmdID, Payload: []byte{1}},
+			}, map[string]any{"char_id": charID, "capsules_used": fed}, nil
+		}
+		if fed > 0 {
+			return []outboundPacket{
+				{Name: "arad_adventure_merc_list_updated", Kind: 0, ID: protocol.NotiAradAdventureMercList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st))},
+				{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
+				{Name: "arad_adventure_action_ack", Kind: 1, ID: cmdID, Payload: []byte{1}},
+			}, map[string]any{"merc_uid": mercUID, "capsules_used": fed}, nil
+		}
+		return []outboundPacket{
+			{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			{Name: "arad_adventure_action_ack", Kind: 1, ID: cmdID, Payload: []byte{1}},
+		}, map[string]any{"bytes": len(plaintext)}, nil
+
+	case protocol.CmdAradAdventureRewardClaim:
+		var oldCoins, newCoins uint32
+		if aradAdventureRewardClaimOnce(ctx, store, w.role, cmdID, rawFrame) {
+			oldCoins, newCoins = grantAdventureCoins(&st, adventureChallengeCoinBonus)
+			_ = saveAdventureClub(store, w.account, st)
+		}
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+		srv := aradAdventureServerID(w)
+		var eq *inventory.EquipmentCatalog
+		if w.characters != nil {
+			eq = w.characters.Equipment
+		}
+		plan := make([]outboundPacket, 0, 9)
+		if newCoins > oldCoins {
+			plan = append(plan, outboundPacket{
+				Name:    "adventure_coin_toast",
+				Kind:    0,
+				ID:      protocol.NotiAdventureShopToast,
+				Payload: protocol.AdventureShopToast(oldCoins, newCoins, adventureCoinShopIdx),
+			})
+		}
+		plan = append(plan,
+			outboundPacket{Name: "arad_adventure_regions_updated", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
+			outboundPacket{Name: "arad_adventure_board_updated", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			outboundPacket{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
+			outboundPacket{Name: "arad_adventure_abilities_updated", Kind: 0, ID: protocol.NotiAradAdventureAbilities, Payload: buildAradAdventureAbilitiesPayload(st)},
+			outboundPacket{Name: "arad_adventure_presets_updated", Kind: 0, ID: protocol.NotiAradAdventurePresets, Payload: buildAradAdventurePresetsPayload(st)},
+			outboundPacket{Name: "arad_adventure_char_list_updated", Kind: 0, ID: protocol.NotiAradAdventureCharList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureCharListRecords(ctx, store, w.account, srv, eq, st))},
+			outboundPacket{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
+			outboundPacket{Name: "arad_reward_claim_ack", Kind: 1, ID: protocol.CmdAradAdventureRewardClaim, Payload: protocol.AradAdventureRewardClaimAck(adventureChallengeCoinBonus)},
+		)
+		return plan, map[string]any{"coins": st.AdventureCoins}, nil
+
+	case protocol.CmdAradAdventureTutorial:
+		st.AradTutorialDone = true
+		_ = saveAdventureClub(store, w.account, st)
+		return []outboundPacket{
+			{Name: "arad_tutorial_noti", Kind: 0, ID: protocol.NotiAradAdventureTutorial, Payload: protocol.AradAdventureTutorialNoti(1, 1)},
+			{Name: "arad_notice_noti", Kind: 0, ID: protocol.NotiAradAdventureNotice, Payload: protocol.AradAdventureNoticeNoti(0)},
+			{Name: "arad_adventure_summon_info_updated", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
+		}, map[string]any{"tutorial_done": true}, nil
+
+	case protocol.CmdAradAdventureSync:
+		srv := aradAdventureServerID(w)
+		var eq *inventory.EquipmentCatalog
+		if w.characters != nil {
+			eq = w.characters.Equipment
+		}
+		return []outboundPacket{
+			{Name: "arad_adventure_regions_sync", Kind: 0, ID: protocol.NotiAradAdventureRegions, Payload: buildAradAdventureRegionsPayload(st)},
+			{Name: "arad_adventure_board_sync", Kind: 0, ID: protocol.NotiAradAdventureBoard, Payload: protocol.EncodeAradAdventureBoard(activeConquerTab(st), st.AradTabs)},
+			{Name: "arad_adventure_mercs_sync", Kind: 0, ID: protocol.NotiAradAdventureMercs, Payload: protocol.EncodeAradAdventureMercs(buildAradAdventureMercEntries(st, collection))},
+			{Name: "arad_adventure_merc_list_sync", Kind: 0, ID: protocol.NotiAradAdventureMercList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureMercListRecords(st))},
+			{Name: "arad_adventure_summon_info_sync", Kind: 0, ID: protocol.NotiAradAdventureSummonInfo, Payload: buildAradAdventureSummonInfoPayload(st)},
+			{Name: "arad_adventure_abilities_sync", Kind: 0, ID: protocol.NotiAradAdventureAbilities, Payload: buildAradAdventureAbilitiesPayload(st)},
+			{Name: "arad_adventure_presets_sync", Kind: 0, ID: protocol.NotiAradAdventurePresets, Payload: buildAradAdventurePresetsPayload(st)},
+			{Name: "arad_adventure_char_list_sync", Kind: 0, ID: protocol.NotiAradAdventureCharList, Payload: protocol.EncodeAradAdventureMercList(0, buildAradAdventureCharListRecords(ctx, store, w.account, srv, eq, st))},
+		}, map[string]any{}, nil
+
+	case protocol.CmdAdventureExpeditionSet:
+		return []outboundPacket{
+			{Name: "adventure_expedition_set_ack", Kind: 1, ID: protocol.CmdAdventureExpeditionSet, Payload: []byte{1}},
+		}, map[string]any{"bytes": len(plaintext)}, nil
+
+	case protocol.CmdAdventureExpeditionRun:
+		var oldCoins, newCoins uint32
+		if aradAdventureRewardClaimOnce(ctx, store, w.role, cmdID, rawFrame) {
+			st.AradTotalRuns++
+			oldCoins, newCoins = grantAdventureCoins(&st, aradAdventureExpedCoins)
+			_ = saveAdventureClub(store, w.account, st)
+		}
+		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+		plan := make([]outboundPacket, 0, 3)
+		if newCoins > oldCoins {
+			plan = append(plan, outboundPacket{
+				Name:    "adventure_coin_toast",
+				Kind:    0,
+				ID:      protocol.NotiAdventureShopToast,
+				Payload: protocol.AdventureShopToast(oldCoins, newCoins, adventureCoinShopIdx),
+			})
+		}
+		plan = append(plan,
+			outboundPacket{Name: "adventure_overview_updated", Kind: 0, ID: protocol.NotiAdventureOverview, Payload: protocol.AdventureOverviewBody(overview)},
+			outboundPacket{Name: "adventure_expedition_run_ack", Kind: 1, ID: protocol.CmdAdventureExpeditionRun, Payload: protocol.AdventureExpeditionRunAck(aradAdventureExpedCoins)},
+		)
+		return plan, map[string]any{"bytes": len(plaintext), "coins": st.AdventureCoins}, nil
+
+	case protocol.CmdAdventureExpeditionAct:
+		return []outboundPacket{
+			{Name: "adventure_expedition_act_ack", Kind: 1, ID: protocol.CmdAdventureExpeditionAct, Payload: []byte{1}},
+		}, map[string]any{"bytes": len(plaintext)}, nil
+
+	case protocol.CmdAdventureExpeditionEnd:
+		return []outboundPacket{
+			{Name: "adventure_expedition_end_ack", Kind: 1, ID: protocol.CmdAdventureExpeditionEnd, Payload: []byte{1}},
+		}, map[string]any{"bytes": len(plaintext)}, nil
+
+	case protocol.CmdAdventureExpeditionSync:
+		return []outboundPacket{
+			{Name: "adventure_expedition_sync_ack", Kind: 1, ID: protocol.CmdAdventureExpeditionSync, Payload: protocol.AdventureExpeditionSyncAck(1)},
+		}, map[string]any{"bytes": len(plaintext)}, nil
+	}
+	return nil, nil, nil
+}
+
+// onAdventureDungeonClear awards Explorer Club EXP (30% of clear EXP),
+// Honor Crystal EXP (15M per crystal, max 250), Adventure Coins (+20/clear, max 10,000),
+// Growth Capsule EXP (for Lv.100+ characters, 58,457,475/capsule, max 20),
+// Content Mastery 0 (Recommended Dungeon Clears), Weekly Dungeon clears, and live Achievements.
+func (w *worldSession) onAdventureDungeonClear(ctx context.Context, clearExp uint64, now time.Time) []outboundPacket {
+	if w == nil || w.characters == nil || w.role.ID == 0 {
+		return nil
+	}
+	store := w.characters.Store
+	st, collection, err := loadAdventureClub(ctx, store, w.account, now)
+	if err != nil {
+		return nil
+	}
+
+	clubGain := uint64(float64(clearExp) * adventureExpRate)
+	if clubGain < 1_000_000 {
+		clubGain = 1_000_000
+	}
+	st.ClubLevel, st.ClubExp = addAdventureClubExp(st.ClubLevel, st.ClubExp, clubGain)
+	// Tab 1 Content Mastery 0: Recommended Dungeon Clears.
+	st.ContentMastery[0]++
+	// Tab 7 Weekly Dungeon Info: track weekly clears for the primary pinned slot.
+	if st.WeeklyClears == nil {
+		st.WeeklyClears = map[byte]uint32{}
+	}
+	st.WeeklyClears[st.WeeklyDungeonCols[0]]++
+
+	var out []outboundPacket
+
+	// Honor Crystal EXP accumulation (Shop 0: 15,000,000 EXP -> +1 crystal, cap 250).
+	crystalExpGain := clearExp
+	if crystalExpGain < 1_500_000 {
+		crystalExpGain = 1_500_000
+	}
+	oldCrystals := st.HonorCrystals
+	if st.HonorCrystals < adventureHonorCrystalMaxPoints {
+		total := uint64(st.HonorCrystalExp) + crystalExpGain
+		earned := total / uint64(adventureHonorCrystalExpUnit)
+		rem := total % uint64(adventureHonorCrystalExpUnit)
+		if uint64(st.HonorCrystals)+earned >= uint64(adventureHonorCrystalMaxPoints) {
+			st.HonorCrystals = adventureHonorCrystalMaxPoints
+			st.HonorCrystalExp = 0
+		} else {
+			st.HonorCrystals += uint32(earned)
+			st.HonorCrystalExp = uint32(rem)
+		}
+	}
+	if st.HonorCrystals > oldCrystals {
+		out = append(out, outboundPacket{
+			Name:    "adventure_honor_crystal_toast",
+			Kind:    0,
+			ID:      protocol.NotiAdventureShopToast,
+			Payload: protocol.AdventureShopToast(oldCrystals, st.HonorCrystals, adventureHonorCrystalShopIdx),
+		})
+	}
+
+	// Adventure Coin reward per clear (Shop 3: +20 coins, cap 10,000).
+	oldCoins, newCoins := grantAdventureCoins(&st, adventureCoinPerDungeonClear)
+	if newCoins > oldCoins {
+		out = append(out, outboundPacket{
+			Name:    "adventure_coin_toast",
+			Kind:    0,
+			ID:      protocol.NotiAdventureShopToast,
+			Payload: protocol.AdventureShopToast(oldCoins, newCoins, adventureCoinShopIdx),
+		})
+	}
+
+	// Growth Capsule accumulation on Lv.100+ characters (58,457,475 EXP per capsule, max 20).
+	if w.level >= 100 {
+		capGain := clearExp
+		if capGain < 2_000_000 {
+			capGain = 2_000_000
+		}
+		maxCapExp := adventureCapsuleExpPerUnit * adventureCapsuleMaxCount
+		if st.GrowthCapsuleExp+capGain > maxCapExp {
+			st.GrowthCapsuleExp = maxCapExp
+		} else {
+			st.GrowthCapsuleExp += capGain
+		}
+	}
+
+	if err := saveAdventureClub(store, w.account, st); err != nil {
+		return nil
+	}
+
+	overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
+	out = append(out,
+		outboundPacket{
+			Name: "adventure_level_exp_updated",
+			Kind: 0,
+			ID:   protocol.NotiAdventureLevelExp,
+			Payload: protocol.AdventureLevelExpUpdate(
+				w.role.WireID, st.ClubLevel, st.ClubExp, adventureNextLevelExp(st.ClubLevel),
+				st.GrowthCapsuleExp, st.GrowthCapsuleClaimed, [4]byte{},
+			),
+		},
+		outboundPacket{
+			Name:    "adventure_achievements_updated",
+			Kind:    0,
+			ID:      protocol.NotiAdventureAchievements,
+			Payload: protocol.EncodeAdventureAchievements(w.explorerAchievementSnapshot(ctx, st.MainChallengeID)),
+		},
+		outboundPacket{
+			Name:    "adventure_overview_updated",
+			Kind:    0,
+			ID:      protocol.NotiAdventureOverview,
+			Payload: protocol.AdventureOverviewBody(overview),
+		},
+	)
+	return out
+}

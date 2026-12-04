@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"dfolan/internal/catalog"
 	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
+	"dfolan/internal/quest"
+	"dfolan/internal/storage"
 	"encoding/binary"
 	"fmt"
 	"time"
@@ -19,6 +22,12 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if isSpacetimeQuest(r.ID) {
+		if r.RewardSelection != 65535 || r.Option != 1 {
+			return nil, fmt.Errorf("Spacetime quest has no selectable reward")
+		}
+		return w.handleSpacetimeQuest(ctx, r.ID, storage.SpacetimeQuestHandIn, time.Now())
+	}
 	result, e := w.quests.Finish(ctx, w.role, r)
 	if e != nil {
 		return nil, e
@@ -35,7 +44,11 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	if e != nil {
 		return nil, e
 	}
-	triggers, e := protocol.QuestTriggers(active)
+	triggers, e := w.mergedQuestTriggers(active)
+	if e != nil {
+		return nil, e
+	}
+	done, e = w.mergedCompletedQuestIDs(ctx, result.Role, done)
 	if e != nil {
 		return nil, e
 	}
@@ -65,18 +78,93 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	// shows quest 3149 crediting 4300 gold with no items and no NOTI13, so the
 	// on-screen number stayed put until the next relog.
 	if len(result.Receipt.Items) > 0 || result.Receipt.Gold > 0 || result.Receipt.Consumed {
+		prevBag, _ := inventory.ReadBag(w.role.State)
 		bag, e := inventory.ReadBag(result.Role.State)
 		if e != nil {
 			return nil, e
 		}
-		body, e := protocol.US224InventoryRestore(bag.Rows())
+		var store *storage.Store
+		if w.characters != nil {
+			store = w.characters.Store
+		} else if w.quests != nil {
+			store = w.quests.Store
+		}
+		body, e := space0RestorePayload(store, result.Role.AccountID, bag)
 		if e != nil {
 			return nil, e
 		}
 		plan = append(plan, outboundPacket{"quest_inventory_committed", 0, 13, body})
+		var touched2A []uint32
+		var syncAvatars, syncCreatures, syncInsignias, syncTalismans bool
+		for _, it := range result.Receipt.Items {
+			tpl := it.Template
+			if isAccountEventSpace2AItem(tpl) {
+				touched2A = append(touched2A, tpl)
+			}
+			if inventory.IsAvatarTemplate(tpl) {
+				syncAvatars = true
+			}
+			if inventory.IsCreatureTemplate(tpl) || inventory.IsCreatureArtifactTemplate(tpl) || inventory.IsCreatureStackableTemplate(tpl) {
+				syncCreatures = true
+			}
+			if inventory.IsInsigniaTemplate(tpl) || inventory.IsFlagGemTemplate(tpl) {
+				syncInsignias = true
+			}
+			if inventory.IsTalismanTemplate(tpl) || inventory.IsRuneTemplate(tpl) {
+				syncTalismans = true
+			}
+		}
+		changed2A := space2ADeltaTemplates(prevBag, bag)
+		if len(touched2A) > 0 || len(changed2A) > 0 {
+			if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, append(changed2A, touched2A...)...); djErr == nil {
+				plan = append(plan, outboundPacket{"quest_space2a_updated", 0, 14, djUpd})
+			}
+		}
+		if syncAvatars {
+			if avInv, aerr := protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows()); aerr == nil {
+				plan = append(plan, outboundPacket{"quest_avatars_committed", 0, 13, avInv})
+			}
+		}
+		if syncCreatures {
+			if entries := bag.CreatureInfoEntries(); len(entries) > 0 {
+				plan = append(plan, outboundPacket{"quest_creature_info_committed", 0, protocol.NotiCreatureInfo, protocol.CreatureInfoList(entries)})
+			}
+			if crInv, cerr := protocol.US224CreatureRestore(bag.CreatureRows()); cerr == nil {
+				plan = append(plan, outboundPacket{"quest_creatures_committed", 0, 13, crInv})
+			}
+		}
+		if syncInsignias {
+			if insInv, ierr := protocol.US224InsigniaRestore(bag.InsigniaRows()); ierr == nil {
+				plan = append(plan, outboundPacket{"quest_insignias_committed", 0, 13, insInv})
+			}
+		}
+		if syncTalismans {
+			if talInv, terr := protocol.US224TalismanRestore(bag.TalismanRows()); terr == nil {
+				plan = append(plan, outboundPacket{"quest_talismans_committed", 0, 13, talInv})
+			}
+		}
 	}
 	plan = append(plan, outboundPacket{"quest_experience", 0, 37, experience}, outboundPacket{"quest_triggers_updated", 0, 291, triggers}, outboundPacket{"completed_quests_updated", 0, 342, completed})
+	if w.characters != nil {
+		if result.Receipt.Awakening > 0 || result.Receipt.TP > 0 {
+			if skillsBody, serr := w.characters.EntrySkills(result.Role); serr == nil {
+				plan = append(plan, outboundPacket{"quest_awakening_skills_updated", 0, 19, skillsBody})
+			}
+		}
+		if (result.Receipt.Awakening > 0 || result.Receipt.ExpertJob > 0) && w.activeDungeon == nil && !w.selectingDungeon && result.Role.WireID != 0 && result.Role.WireID != 0xffff && result.Role.Name != "" {
+			if appearanceBody, aerr := w.characters.EntryBasicProbe(result.Role, w.channelCtx); aerr == nil {
+				plan = append(plan, outboundPacket{"quest_awakening_appearance_updated", 0, 2, appearanceBody})
+			}
+		}
+	}
+	previousLevel := w.level
 	w.role, w.level = result.Role, experience[0]
+	if w.level > previousLevel {
+		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+	} else if result.Receipt.Awakening > 0 {
+		plan = append(plan, w.levelUpStatusPackets()...)
+	}
+	plan = append(plan, w.onInteractiveEventQuestFinish(time.Now())...)
 	available, e := w.availableQuestPayload(ctx)
 	if e != nil {
 		return nil, e
@@ -90,11 +178,16 @@ func (w *worldSession) availableQuestPayload(ctx context.Context) ([]byte, error
 	if e != nil {
 		return nil, e
 	}
+	if w.spacetime != nil {
+		if _, offer, err := w.readSpacetimeQuestParts(ctx, w.role, time.Now()); err == nil {
+			ids = append(ids, offer...)
+		}
+	}
 	return protocol.AvailableQuests(w.level, ids)
 }
 
 func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
-	if w == nil || w.role.ID == 0 || w.quests == nil || w.activeDungeon != nil {
+	if w == nil || w.role.ID == 0 || w.quests == nil {
 		return nil, fmt.Errorf("NPC interaction requires an owned town character")
 	}
 	// US100 sends the short, 8-byte check on NPC dialogue as well as
@@ -108,26 +201,107 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		}
 	}
 	id := binary.LittleEndian.Uint16(p[2:])
-	d, ok := w.quests.Catalog.Quests[uint32(id)]
-	if !ok || d.Kind != "[meet npc]" || len(d.ObjectiveCells) != 1 {
+	if isSpacetimeQuest(id) {
+		if id == catalog.SpacetimeFinalQuestID {
+			return nil, nil // CMD33 is a display probe, not a dungeon clear.
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return w.handleSpacetimeQuest(ctx, id, storage.SpacetimeQuestMeet, time.Now())
+	}
+	en := w.quests.Index().Entries[uint32(id)]
+	if en == nil || !en.Implemented {
 		return nil, nil
 	}
-	npc := uint32(d.ObjectiveCells[0].Value)
-	if !w.service.HasNPC(w.state.Position, npc) {
-		return nil, fmt.Errorf("quest NPC is absent from current source area")
+	npcPresentInArea := func(npc uint32) bool {
+		if w.service.HasNPC(w.state.Position, npc) {
+			return true
+		}
+		// Phase-only NPCs (spawned on alternate [phase] maps absent from the
+		// base-phase world catalog, e.g. Lv.82+ and Lv.95-100 scenario NPCs)
+		// cannot appear in base [NPC] lists; allow them in any valid town area.
+		return !w.service.CatalogHasNPC(npc) && w.service.HasArea(w.state.Position)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if e := w.quests.MeetNPC(ctx, w.role, id, npc); e != nil {
-		return nil, e
+	switch en.Model {
+	case "single-meet-npc-remaining-v1":
+		if w.activeDungeon != nil {
+			return nil, fmt.Errorf("NPC interaction requires an owned town character")
+		}
+		if !npcPresentInArea(en.NPC) {
+			return nil, fmt.Errorf("quest NPC is absent from current source area")
+		}
+		if e := w.quests.MeetNPC(ctx, w.role, id, en.NPC); e != nil {
+			return nil, e
+		}
+	case "single-reach-range-remaining-v1":
+		if w.activeDungeon != nil {
+			return nil, fmt.Errorf("NPC interaction requires an owned town character")
+		}
+		if en.Range.NPC != 0 {
+			if !npcPresentInArea(en.Range.NPC) {
+				return nil, fmt.Errorf("quest range NPC is absent from current source area")
+			}
+		} else if w.state.Position.Town != en.Range.Town || w.state.Position.Area != en.Range.Area {
+			return nil, fmt.Errorf("character is not in target quest area %d/%d", en.Range.Town, en.Range.Area)
+		}
+		if e := w.quests.SettleReachRange(ctx, w.role, id); e != nil {
+			return nil, e
+		}
+	case "seek-items-and-meet-npc-remaining-v1":
+		if w.activeDungeon != nil {
+			return nil, fmt.Errorf("NPC interaction requires an owned town character")
+		}
+		if !npcPresentInArea(en.NPC) {
+			return nil, fmt.Errorf("quest NPC is absent from current source area")
+		}
+		if e := w.quests.SettleSeekAndMeetNPC(ctx, w.role, id); e != nil {
+			return nil, e
+		}
+	case quest.CollectItems:
+		// The journal sends this check when its local counter has enough
+		// items, including old saves whose material grant never refreshed 291.
+		ready, err := w.quests.SettleCollection(ctx, w.role, id)
+		if err != nil || !ready {
+			return nil, err
+		}
+	case "look-cinematic-client-gated-v1", "question-client-gated-v1", "use-item-client-gated-v1", "play-only-client-gated-v1", "client-gated-v1":
+		// Already ready at Progress=0 (including in-dungeon [look cinematic]
+		// scenario quests); fall through to emit NOTI 291 confirmation.
+	default:
+		// Dungeon-tracked quests (such as [clear map] on boss/cutscene clear)
+		// also emit CMD 33 as a client sync probe; ignore quietly without error.
+		return nil, nil
 	}
 	active, e := w.quests.Active(ctx, w.role)
 	if e != nil {
 		return nil, e
 	}
-	body, e := protocol.QuestTriggers(active)
+	body, e := w.mergedQuestTriggers(active)
 	if e != nil {
 		return nil, e
 	}
-	return []outboundPacket{{"quest_npc_objective", 0, 291, body}}, nil
+	name := "quest_npc_objective"
+	if en.Model == quest.CollectItems {
+		name = "quest_collection_objective"
+	}
+	return []outboundPacket{{name, 0, 291, body}}, nil
+}
+
+// Inventory producers call this only after they commit the real item grant.
+// Return no packet when no accepted objective transitioned to ready.
+func (w *worldSession) refreshInventoryQuestTriggers(ctx context.Context) ([]byte, error) {
+	if w.quests == nil {
+		return nil, nil
+	}
+	changed, err := w.quests.RefreshLedger(ctx, w.role)
+	if err != nil || len(changed) == 0 {
+		return nil, err
+	}
+	active, err := w.quests.Active(ctx, w.role)
+	if err != nil {
+		return nil, err
+	}
+	return w.mergedQuestTriggers(active)
 }

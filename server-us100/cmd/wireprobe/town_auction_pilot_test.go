@@ -1,0 +1,319 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"path/filepath"
+	"testing"
+
+	"dfolan/internal/catalog"
+	"dfolan/internal/catalog/pvf"
+	"dfolan/internal/character"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/game/wire"
+	"dfolan/internal/inventory"
+	"dfolan/internal/loot"
+	"dfolan/internal/storage"
+)
+
+func auctionFixtureAccount(t *testing.T, store *storage.Store, name string) int64 {
+	t.Helper()
+	a, err := store.DevelopmentAccount(context.Background(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func auctionFixtureActor(t *testing.T, store *storage.Store, a int64, name string, b inventory.Bag) *worldSession {
+	t.Helper()
+	b.Version = "ordinary-bag-v1"
+	raw, err := inventory.SaveBag([]byte(`{"other":"keep"}`), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := store.CreateCharacter(context.Background(), storage.Character{AccountID: a, Name: name, ConfigVersion: townAuctionCatalog, State: raw}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.WireID = 77
+	return &worldSession{
+		role: r, account: a, characters: &character.Service{Store: store},
+		loot: &loot.Service{
+			Store: store, Catalog: catalog.LootCatalog{Source: pvf.ArchiveSnapshot{Checksum: townAuctionCatalog}},
+			BagRules: inventory.BagRules{Source: townAuctionCatalog, Slots: map[string][2]uint16{"[material]": {121, 122}}, MissingStackLimit: 1000},
+		},
+	}
+}
+
+func auctionNative(t *testing.T, w *worldSession, id, seq uint16, body []byte) []outboundPacket {
+	t.Helper()
+	keys := bytes.Repeat([]byte{byte(w.role.ID%100 + 1)}, wire.SessionKeyBytes)
+	raw, e := wire.BuildClientFrame(keys, wire.PacketKindCmd, id, seq, body)
+	if e != nil {
+		t.Fatal(e)
+	}
+	plain, verified, e := wire.DecryptClientFrame(keys, wire.Frame{ID: id, Raw: raw})
+	if e != nil || !verified {
+		t.Fatalf("CMD %d fixture wire: %v (verified=%v)", id, e, verified)
+	}
+	plan, result := w.townAuctionPlan(context.Background(), id, plain, raw)
+	if len(plan) == 0 {
+		t.Fatalf("CMD %d empty plan: %s", id, result)
+	}
+	for _, p := range plan {
+		if _, err := wire.EncodeServerFrame(keys, p.Kind, p.ID, p.Payload); err != nil {
+			t.Fatalf("cannot encode CMD %d response %s: %v", id, p.Name, err)
+		}
+	}
+	return plan
+}
+
+func auctionExpectAck(t *testing.T, plan []outboundPacket, id uint16, ok bool) []byte {
+	t.Helper()
+	for _, p := range plan {
+		if p.Kind == 1 && p.ID == id && len(p.Payload) > 0 && (p.Payload[0] == 1) == ok {
+			return p.Payload
+		}
+	}
+	t.Fatalf("CMD %d ACK want success=%v, got %+v", id, ok, plan)
+	return nil
+}
+
+func auctionFixtureList(item, count, unit uint32) []byte {
+	p := make([]byte, 32)
+	binary.LittleEndian.PutUint16(p[1:], 121)
+	binary.LittleEndian.PutUint32(p[3:], item)
+	binary.LittleEndian.PutUint32(p[7:], count)
+	binary.LittleEndian.PutUint32(p[11:], 0xffffffff)
+	binary.LittleEndian.PutUint32(p[15:], count*unit)
+	binary.LittleEndian.PutUint32(p[19:], unit)
+	return p
+}
+
+func auctionFixtureSearch(item uint32) []byte {
+	p := make([]byte, 82)
+	p[6] = 1
+	binary.LittleEndian.PutUint32(p[9:], item)
+	return p
+}
+
+func auctionFixtureBuy(total, qty uint32, id uint64, item uint32) []byte {
+	p := binary.LittleEndian.AppendUint32(nil, total)
+	if qty != 0 {
+		p = binary.LittleEndian.AppendUint32(p, qty)
+	}
+	return binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint64(p, id), item)
+}
+
+func auctionFixtureCollect(ids ...uint64) []byte {
+	p := binary.LittleEndian.AppendUint32(nil, uint32(len(ids)))
+	for _, id := range ids {
+		p = binary.LittleEndian.AppendUint64(p, id)
+	}
+	mode := uint16(0)
+	if len(ids) == 1 {
+		mode = 2
+	}
+	return binary.LittleEndian.AppendUint16(p, mode)
+}
+
+func auctionFixtureBag(t *testing.T, w *worldSession) inventory.Bag {
+	t.Helper()
+	r, e := w.characters.Store.LiveCharacter(w.account, w.role.ID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	b, e := inventory.ReadBag(r.State)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !bytes.Contains(r.State, []byte(`"other":"keep"`)) || w.role.WireID != 77 {
+		t.Fatalf("role state or wire identity not preserved: %s wire=%d", r.State, w.role.WireID)
+	}
+	return b
+}
+
+func auctionFixtureOffers(t *testing.T, w *worldSession) []storage.TownAuctionOffer {
+	t.Helper()
+	o, e := w.characters.Store.TownAuctionOffers(context.Background(), w.account, w.role.ID, true, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return o
+}
+
+func auctionFixtureMail(t *testing.T, w *worldSession) []storage.TownAuctionDelivery {
+	t.Helper()
+	m, e := w.characters.Store.TownAuctionDeliveries(context.Background(), w.account, w.role.ID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return m
+}
+
+func TestAuctionPilotNativeSettlementAndPersistence(t *testing.T) {
+	const item = 3166
+	ctx := context.Background()
+	cfg := storage.Config{DBPath: filepath.Join(t.TempDir(), "auction.db"), SkipSeed: true}
+	store, err := storage.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	// The installed gateway currently serves one configured account. Switching
+	// characters is the real pilot acceptance path, not running two DB writers.
+	a := auctionFixtureAccount(t, store, "test_market")
+	seller := auctionFixtureActor(t, store, a, "Seller", inventory.Bag{Gold: 5, Items: []inventory.BagItem{{Slot: 121, Template: item, Amount: 20}}})
+	buyer := auctionFixtureActor(t, store, a, "Buyer", inventory.Bag{Gold: 500})
+	poor := auctionFixtureActor(t, store, auctionFixtureAccount(t, store, "test_other"), "Other", inventory.Bag{Gold: 199})
+
+	list := auctionFixtureList(item, 20, 10)
+	p := auctionNative(t, seller, 183, 1, list)
+	auctionExpectAck(t, p, 183, true)
+	if len(p) != 2 || p[1].ID != 14 || !bytes.Equal(p[1].Payload[:3], []byte{0, 1, 0}) ||
+		binary.LittleEndian.Uint32(p[1].Payload[5:]) != 0xffffffff || len(auctionFixtureBag(t, seller).Items) != 0 {
+		t.Fatalf("listing did not remove escrow client/server slot: %+v", p)
+	}
+	auctionExpectAck(t, auctionNative(t, seller, 183, 1, list), 183, false)
+	own := auctionFixtureOffers(t, seller)
+	if len(own) != 1 {
+		t.Fatalf("want one offer, got %+v", own)
+	}
+	id := own[0].ID
+	encoded := auctionExpectAck(t, auctionNative(t, buyer, 186, 2, auctionFixtureSearch(item)), 186, true)
+	if len(encoded) != 7+protocol.AuctionRowSize || binary.LittleEndian.Uint64(encoded[7:]) != id ||
+		binary.LittleEndian.Uint32(encoded[7+0x10:]) != 200 || binary.LittleEndian.Uint32(encoded[7+0x14:]) != 20 ||
+		binary.LittleEndian.Uint32(encoded[7+0x1b:]) != item {
+		t.Fatalf("incorrect native result row: %x", encoded)
+	}
+	if own := auctionExpectAck(t, auctionNative(t, seller, 186, 2, auctionFixtureSearch(item)), 186, true); len(own) != 7 {
+		t.Fatal("same character must not see its offer in buy results")
+	}
+	if wrong := auctionExpectAck(t, auctionNative(t, buyer, 186, 3, auctionFixtureSearch(3167)), 186, true); len(wrong) != 7 {
+		t.Fatal("wrong template included in native results")
+	}
+	if own := auctionExpectAck(t, auctionNative(t, seller, 188, 4, nil), 188, true); len(own) != 3+protocol.AuctionRowSize || own[2] != 1 {
+		t.Fatal("missing seller row")
+	}
+	if _, err := store.DeleteCharacter(ctx, a, 0, "Seller"); err == nil {
+		t.Fatal("could delete role with escrowed items")
+	}
+	cancel := binary.LittleEndian.AppendUint64(nil, id)
+	auctionExpectAck(t, auctionNative(t, buyer, 184, 5, cancel), 184, false)
+	auctionExpectAck(t, auctionNative(t, seller, 185, 5, auctionFixtureBuy(200, 0, id, item)), 185, false)
+	auctionExpectAck(t, auctionNative(t, poor, 185, 5, auctionFixtureBuy(200, 0, id, item)), 185, false)
+	auctionExpectAck(t, auctionNative(t, buyer, 334, 6, auctionFixtureBuy(69, 7, id, item)), 334, false)
+	p = auctionNative(t, buyer, 334, 7, auctionFixtureBuy(70, 7, id, item))
+	auctionExpectAck(t, p, 334, true)
+	if len(p) != 2 || p[0].ID != 334 || p[1].ID != 14 || auctionFixtureBag(t, buyer).Gold != 430 {
+		t.Fatal("quantity checkout did not apply once before authoritative update")
+	}
+	auctionExpectAck(t, auctionNative(t, buyer, 334, 7, auctionFixtureBuy(70, 7, id, item)), 334, false)
+	auctionExpectAck(t, auctionNative(t, buyer, 185, 8, auctionFixtureBuy(200, 0, id, item)), 185, false)
+	if o := auctionFixtureOffers(t, seller); len(o) != 1 || o[0].Count != 13 {
+		t.Fatalf("partial trade did not conserve escrow: %+v", o)
+	}
+	auctionExpectAck(t, auctionNative(t, seller, 184, 9, cancel), 184, true)
+	if len(auctionFixtureOffers(t, seller)) != 0 {
+		t.Fatal("cancel did not close the offer")
+	}
+
+	// Close and reopen between settlement and claims: neither attachment
+	// relies on the previous connection, process, or a pending packet.
+	store.Close()
+	reopened, err := storage.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for _, w := range []*worldSession{seller, buyer, poor} {
+		w.characters.Store = reopened
+	}
+	sm, bm := auctionFixtureMail(t, seller), auctionFixtureMail(t, buyer)
+	if len(sm) != 2 || len(bm) != 1 || sm[0].Gold != 70 || sm[1].Count != 13 || bm[0].Count != 7 || len(auctionFixtureMail(t, poor)) != 0 {
+		t.Fatalf("settlement delivery mismatch: seller=%+v buyer=%+v", sm, bm)
+	}
+	if _, err := reopened.DeleteCharacter(ctx, a, 0, "Seller"); err == nil {
+		t.Fatal("could delete role with pending delivery")
+	}
+	p = auctionNative(t, seller, 96, 10, nil)
+	auctionExpectAck(t, p, 96, true)
+	if len(p) != 2 || p[0].ID != 97 || p[0].Payload[0] != 2 ||
+		binary.LittleEndian.Uint64(p[0].Payload[2:]) != sm[0].ID ||
+		binary.LittleEndian.Uint32(p[0].Payload[21:]) != 70 {
+		t.Fatal("seller snapshot missed the gold-only row")
+	}
+	auctionExpectAck(t, auctionNative(t, poor, 134, 11, auctionFixtureCollect(sm[0].ID)), 134, false)
+	auctionExpectAck(t, auctionNative(t, buyer, 134, 11, auctionFixtureCollect(sm[0].ID)), 134, false)
+	auctionExpectAck(t, auctionNative(t, seller, 134, 12, auctionFixtureCollect(sm[0].ID, sm[1].ID)), 134, true)
+	auctionExpectAck(t, auctionNative(t, buyer, 134, 13, auctionFixtureCollect(bm[0].ID)), 134, true)
+	auctionExpectAck(t, auctionNative(t, buyer, 134, 13, auctionFixtureCollect(bm[0].ID)), 134, true)
+	bs, bb := auctionFixtureBag(t, seller), auctionFixtureBag(t, buyer)
+	if bs.Gold != 75 || bb.Gold != 430 || len(bs.Items) != 1 || bs.Items[0].Amount != 13 ||
+		len(bb.Items) != 1 || bb.Items[0].Amount != 7 || len(auctionFixtureMail(t, seller)) != 0 ||
+		len(auctionFixtureMail(t, buyer)) != 0 || auctionFixtureBag(t, poor).Gold != 199 {
+		t.Fatalf("final conservation mismatch: seller=%+v buyer=%+v", bs, bb)
+	}
+}
+
+func TestAuctionPilotFullBagRollsBackAndRaidStaysClosed(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "auction.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a := auctionFixtureAccount(t, store, "test_market")
+	seller := auctionFixtureActor(t, store, a, "Seller", inventory.Bag{Items: []inventory.BagItem{{Slot: 121, Template: 3166, Amount: 3}}})
+	buyer := auctionFixtureActor(t, store, a, "Buyer", inventory.Bag{
+		Gold: 40, Items: []inventory.BagItem{{Slot: 121, Template: 3166, Amount: 10, SortLocked: true},
+			{Slot: 122, Template: 3167, Amount: 10}},
+	})
+	auctionExpectAck(t, auctionNative(t, buyer, 183, 1, auctionFixtureList(3166, 1, 1)), 183, false)
+	auctionExpectAck(t, auctionNative(t, seller, 183, 2, auctionFixtureList(3166, 3, 2)), 183, true)
+	id := auctionFixtureOffers(t, seller)[0].ID
+	auctionExpectAck(t, auctionNative(t, buyer, 185, 3, auctionFixtureBuy(6, 0, id, 3166)), 185, true)
+	auctionExpectAck(t, auctionNative(t, buyer, 185, 4, auctionFixtureBuy(6, 0, id, 3166)), 185, false)
+	ids := auctionFixtureMail(t, buyer)
+	auctionExpectAck(t, auctionNative(t, buyer, 134, 5, auctionFixtureCollect(ids[0].ID)), 134, false)
+	if b := auctionFixtureBag(t, buyer); b.Gold != 34 || b.Items[0].Amount != 10 || len(auctionFixtureMail(t, buyer)) != 1 || len(auctionFixtureMail(t, seller)) != 1 {
+		t.Fatalf("claim failure lost asset or changed locked inventory: %+v", b)
+	}
+	if got := auctionExpectAck(t, auctionNative(t, buyer, 1901, 6, []byte{1, 10, 0, 0, 0}), 1901, false); !bytes.Equal(got, []byte{0, 19, 0}) {
+		t.Fatalf("town pilot activated a phantom raid auction: %x", got)
+	}
+}
+
+func TestAuctionPilotFullMailboxRollsBackBothSides(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "auction.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a := auctionFixtureAccount(t, store, "test_market")
+	n := uint32(storage.TownAuctionMailLimit)
+	seller := auctionFixtureActor(t, store, a, "Seller", inventory.Bag{Items: []inventory.BagItem{{Slot: 121, Template: 3166, Amount: n + 1}}})
+	buyer := auctionFixtureActor(t, store, a, "Buyer", inventory.Bag{Gold: n})
+	last := auctionFixtureActor(t, store, a, "LastBuyer", inventory.Bag{Gold: 1})
+	auctionExpectAck(t, auctionNative(t, seller, 183, 1, auctionFixtureList(3166, n+1, 1)), 183, true)
+	id := auctionFixtureOffers(t, seller)[0].ID
+	for i := uint32(0); i < n; i++ {
+		auctionExpectAck(t, auctionNative(t, buyer, 334, uint16(i)+1, auctionFixtureBuy(1, 1, id, 3166)), 334, true)
+	}
+	p := auctionFixtureBuy(1, 0, id, 3166)
+	auctionExpectAck(t, auctionNative(t, last, 185, 1, p), 185, false)
+	sm := auctionFixtureMail(t, seller)
+	if len(sm) != int(n) || len(auctionFixtureMail(t, last)) != 0 || auctionFixtureBag(t, last).Gold != 1 ||
+		auctionFixtureOffers(t, seller)[0].Count != 1 {
+		t.Fatal("failed seller mail insert did not roll back buyer mail, gold, and escrow")
+	}
+	auctionExpectAck(t, auctionNative(t, seller, 134, 2, auctionFixtureCollect(sm[0].ID)), 134, true)
+	auctionExpectAck(t, auctionNative(t, last, 185, 1, p), 185, true) // the failed attempt left no receipt
+	if len(auctionFixtureOffers(t, seller)) != 0 || len(auctionFixtureMail(t, last)) != 1 ||
+		auctionFixtureBag(t, last).Gold != 0 {
+		t.Fatal("could not complete checkout after releasing a mailbox slot")
+	}
+}

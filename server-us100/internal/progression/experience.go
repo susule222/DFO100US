@@ -63,6 +63,20 @@ func section(c []pvf.Token, name string) []pvf.Token {
 	return r
 }
 
+// IsNamedMonster reports whether m is classified as a named/elite monster in
+// dungeon d via Rank 2 or the dungeon script's [named monster] list.
+func IsNamedMonster(d catalog.DungeonDefinition, m protocol.DungeonMonster) bool {
+	if m.Rank == 2 {
+		return true
+	}
+	for _, t := range section(d.Script.Cells, "[named monster]") {
+		if t.Type == 0 && uint32(t.Value) == m.Template {
+			return true
+		}
+	}
+	return false
+}
+
 func MonsterGain(c catalog.Progression, r Rules, d catalog.DungeonDefinition, m protocol.DungeonMonster, level, difficulty byte) (uint64, error) {
 	if m.NonCombat {
 		return 0, nil
@@ -93,16 +107,17 @@ func MonsterGain(c catalog.Progression, r Rules, d catalog.DungeonDefinition, m 
 		rank = int(m.Rank)
 	}
 	rate := c.MonsterRates[rank]
-	if m.Rank != 3 {
-		for _, t := range section(d.Script.Cells, "[named monster]") {
-			if t.Type != 0 {
-				return 0, fmt.Errorf("invalid named monster list")
-			}
-			if uint32(t.Value) == m.Template {
-				rate *= r.NamedMultiplier
-				break
-			}
+	named := m.Rank == 2
+	for _, t := range section(d.Script.Cells, "[named monster]") {
+		if t.Type != 0 {
+			return 0, fmt.Errorf("invalid named monster list")
 		}
+		if uint32(t.Value) == m.Template {
+			named = true
+		}
+	}
+	if named || (int(m.Rank) >= len(c.MonsterRates) && m.Rank > 0) {
+		rate *= r.NamedMultiplier
 	}
 	penalty, ok := r.Penalty[int(m.Level)-int(level)]
 	if !ok {

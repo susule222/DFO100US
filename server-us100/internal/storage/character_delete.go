@@ -34,6 +34,9 @@ func (s *Store) DeleteCharacter(ctx context.Context, account int64, slot uint16,
 		if name == "" || target.Name != name {
 			return errors.New("delete confirmation does not match current roster")
 		}
+		if err := verifyNoPendingTownAuction(tx, target.ID); err != nil {
+			return err
+		}
 		at := nowStamp()
 		target.DeletedAt = &at
 		id = target.ID

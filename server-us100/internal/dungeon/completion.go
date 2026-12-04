@@ -5,22 +5,70 @@ import (
 	"fmt"
 )
 
+func (s *Session) isLoadedBossRoom() bool {
+	return s != nil && s.Loaded && s.Room.Boss && [2]byte{s.Room.X, s.Room.Y} == s.Maze.Boss && !s.Definition.MovableEvenBossDie && !s.Definition.IsLostLand()
+}
+
+func (s *Session) bossMonsterCount() int {
+	n := 0
+	for _, m := range s.Monsters {
+		if m.Rank == 3 {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Session) hasCombatMonster() bool {
+	for _, m := range s.Monsters {
+		if !m.NonCombat {
+			return true
+		}
+	}
+	return false
+}
+
 // BossCheck may precede the target death. Retain its identity and wait for
 // the actual room reports; do not manufacture story-dummy or actor deaths.
 func (s *Session) BossCheck(r protocol.BossCheckRequest, actor uint16) error {
+	if s != nil && s.Loaded && r.Actor == actor && (s.Definition.MovableEvenBossDie || s.Definition.IsLostLand()) {
+		// Forgotten Land has regional bosses rather than a single run-ending boss room;
+		// killing one does not complete or end the exploration run.
+		return nil
+	}
 	if s == nil || !s.Loaded || r.Actor != actor || !s.Room.Boss || [2]byte{s.Room.X, s.Room.Y} != s.Maze.Boss {
 		return fmt.Errorf("boss check requires the owned loaded boss room")
 	}
 	found := false
+	targetNonCombat := false
 	for _, m := range s.Monsters {
 		if m.Entity == r.Target && m.Rank == 3 {
 			found = true
+			targetNonCombat = m.NonCombat
+			break
 		}
+	}
+	if !found && s.bossMonsterCount() == 0 && (s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0) {
+		// Boss rooms whose boss is an enemy [ai character] ([monster] [boss]) or
+		// spawned by a layered [CHANGE MAP] overlay assign the boss entity client-side.
+		if s.DynamicBosses == nil {
+			s.DynamicBosses = map[uint16]bool{}
+		}
+		s.DynamicBosses[r.Target] = true
+		found = true
 	}
 	if !found {
 		return fmt.Errorf("boss check target is not a source boss in this room")
 	}
 	if s.completionTarget != 0 && s.completionTarget != r.Target {
+		// Multi-boss rooms emit one CMD 117 per defeated real boss while the
+		// encounter is still active. Keep the first confirmed boss target without
+		// refusing subsequent live combat bosses; once completed or for a dummy
+		// target, a conflicting replay is still rejected.
+		if !s.completed && !targetNonCombat {
+			s.tryComplete()
+			return nil
+		}
 		return fmt.Errorf("conflicting boss completion target")
 	}
 	s.completionTarget = r.Target
@@ -33,20 +81,103 @@ func (s *Session) BossCheck(r protocol.BossCheckRequest, actor uint16) error {
 // completion must not wait for those reports. Every source boss in the room
 // still requires its own death report before the run is complete.
 func (s *Session) tryComplete() {
-	if s.completionTarget == 0 || !s.Dead[s.completionTarget] {
+	if !s.isLoadedBossRoom() {
 		return
 	}
-	// Cinematic display bosses remain in NOTI29 and require their own death
-	// report for final completion, even though they do not block ordinary doors.
-	for _, m := range s.Monsters {
-		if m.Rank == 3 && !s.Dead[m.Entity] {
+	bossCount := s.bossMonsterCount()
+	if s.completionTarget != 0 {
+		if !s.Dead[s.completionTarget] {
 			return
 		}
+		// Cinematic display bosses remain in NOTI29 and require their own death
+		// report for final completion, even though they do not block ordinary doors.
+		for _, m := range s.Monsters {
+			if m.Rank == 3 && !s.Dead[m.Entity] {
+				return
+			}
+		}
+		s.completed = true
+		return
+	}
+	// Scenario boss rooms whose bosses are all [dummy]/[displayhuntdummy]/team0
+	// or killed by a cutscene script (killer=0xFFFF / Unowned) never emit CMD 117
+	// because the client only sends BossCheck when an actor kills a real boss.
+	// Complete once every source boss in the room has been confirmed dead.
+	if bossCount > 0 {
+		for _, m := range s.Monsters {
+			if m.Rank != 3 {
+				continue
+			}
+			if !s.Dead[m.Entity] {
+				return
+			}
+			if !m.NonCombat && !s.Unowned[m.Entity] {
+				// A player-killed combat boss must still pass through BossCheck (CMD 117).
+				return
+			}
+		}
+		s.completed = true
+		return
+	}
+	// Non-tutorial boss rooms with no [boss] row and no enemy APC / layered boss
+	// (e.g. Q3295 map 92066, Q7906 map 655614, D517 map 15351) complete when all
+	// combat monsters in the boss room are defeated.
+	if !s.Definition.Tutorial && s.EnemyAIBossCount == 0 && len(s.Room.LayeredMaps) == 0 && s.hasCombatMonster() && s.RoomCleared() {
+		s.completed = true
+		return
+	}
+	// Boss rooms whose boss is a script-destroyed enemy [ai character] ([monster] [boss])
+	// or layered-map dummy boss (killer=0xFFFF, so no CMD 117 is sent) complete once
+	// a dynamic boss death has been confirmed and any source combat mobs are cleared.
+	if !s.Definition.Tutorial && (s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0) && s.RoomCleared() {
+		for entity := range s.DynamicEntities {
+			if s.Dead[entity] && s.Unowned[entity] {
+				s.completed = true
+				return
+			}
+		}
+	}
+}
+
+// CompletePassiveBossRoom completes a non-tutorial boss room that has no bosses,
+// no combat monsters, no enemy AI bosses, and no layered maps (e.g. Q3205 map 53493,
+// Q3210 map 53508, Q3446 map 53627) once its target passive object is destroyed.
+func (s *Session) CompletePassiveBossRoom() bool {
+	if !s.isLoadedBossRoom() || s.Definition.Tutorial || s.completed || s.completionTarget != 0 {
+		return false
+	}
+	if s.bossMonsterCount() > 0 || s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0 || s.hasCombatMonster() {
+		return false
 	}
 	s.completed = true
+	return true
 }
 
 func (s *Session) Completed() bool { return s != nil && s.completed }
+
+// CompleteScriptedTerminal ends a source-checked boss room whose native ACT
+// destroys a fixed fixture rather than a rank-3 boss. Only the server's
+// resolved event definition supplies both template IDs.
+func (s *Session) CompleteScriptedTerminal(fixture, sourceObject uint32) bool {
+	if fixture == 0 || sourceObject == 0 || !s.isLoadedBossRoom() || s.Definition.Tutorial || s.completionTarget != 0 ||
+		s.bossMonsterCount() != 0 || s.EnemyAIBossCount != 0 || !s.HasPassiveObject(sourceObject) || !s.RoomCleared() {
+		return false
+	}
+	found := false
+	for _, m := range s.Monsters {
+		if m.Template != fixture {
+			continue
+		}
+		if found || !s.Dead[m.Entity] || !s.Unowned[m.Entity] {
+			return false
+		}
+		found = true
+	}
+	if found {
+		s.completed = true
+	}
+	return found
+}
 func (s *Session) CompletionTarget() uint16 {
 	if !s.Completed() {
 		return 0

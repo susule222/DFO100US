@@ -7,11 +7,27 @@ import (
 	"dfolan/internal/game/protocol"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"time"
 )
 
 func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
-	if w == nil || w.progression == nil || w.activeDungeon == nil || !w.activeDungeon.Completed() || !w.completionSent {
+	if w.nativeWisdomEntryRun() {
+		if !w.wisdomTerminalSettled() || !w.completionSent {
+			return nil, fmt.Errorf("Wisdom preview requires a verified pillar settlement")
+		}
+		r, err := protocol.DecodePlayResult(p)
+		if err != nil || r.Actor != w.role.WireID {
+			return nil, fmt.Errorf("invalid Wisdom terminal play result")
+		}
+		if w.resultSent {
+			return nil, nil
+		}
+		// The staged material remains on the ground until picked up. Never
+		// pay ordinary clear EXP, FP, cards, quest credit or simulator coins.
+		return w.legacyDungeonResult("wisdom")
+	}
+	if w == nil || w.activeDungeon == nil || !w.activeDungeon.Completed() || !w.completionSent {
 		return nil, fmt.Errorf("result before committed boss completion")
 	}
 	r, e := protocol.DecodePlayResult(p)
@@ -23,6 +39,28 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	}
 	if w.resultSent {
 		return nil, nil
+	}
+	if w.nativeHalloweenRun() {
+		return w.legacyDungeonResult("halloween")
+	}
+	if w.nativeSpacetimeRun() {
+		if !w.spacetimeTerminalCleared() {
+			return nil, fmt.Errorf("spacetime result before source terminal destruction")
+		}
+		plan, err := w.legacyDungeonResult("spacetime")
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		charge, err := w.settleSpacetimeNormal(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return append(plan, charge...), nil
+	}
+	if w.progression == nil {
+		return nil, fmt.Errorf("normal result requires source progression")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -45,6 +83,8 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		NeoExperience:     receipt.NeoExperience,
 		GrowthExperience:  receipt.GrowthExperience,
 		MonsterExperience: receipt.MonsterExperience,
+		RankExperience:    receipt.RankExperience,
+		MonsterKillExp:    receipt.MonsterKillExp,
 	}
 	if w.loot != nil && w.loot.CardPolicy != nil {
 		if w.cardPlan == nil {
@@ -60,12 +100,28 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		}
 		// Solo participant 0: physical card choice is reported separately by 71.
 		rewards.Cards[0] = []protocol.CardReward{{Template: 0, Amount: w.cardPlan.Gold}}
-		if w.cardPlan.NeoBonusGold > 0 {
-			rewards.NeoCards[0] = append(rewards.NeoCards[0], protocol.CardReward{Template: 0, Amount: w.cardPlan.NeoBonusGold})
-			rewards.NeoCardStyle = 1
+		for _, it := range w.cardPlan.Items {
+			rewards.Cards[0] = append(rewards.Cards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
 		}
-		if w.cardPlan.VIPBonusGold > 0 {
-			rewards.NeoCards[0] = append(rewards.NeoCards[0], protocol.CardReward{Template: 0, Amount: w.cardPlan.VIPBonusGold})
+		if len(w.cardPlan.PaidItems) > 0 {
+			rewards.GoldCardCost = w.cardPlan.GoldCardCost
+			rewards.GoldCards[0] = []protocol.CardReward{{Template: 0, Amount: 0}}
+			for _, it := range w.cardPlan.PaidItems {
+				rewards.GoldCards[0] = append(rewards.GoldCards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
+			}
+		}
+		if w.cardPlan.NeoBonusGold > 0 || w.cardPlan.VIPBonusGold > 0 || len(w.cardPlan.NeoItems) > 0 {
+			neoGold := uint64(w.cardPlan.NeoBonusGold) + uint64(w.cardPlan.VIPBonusGold)
+			if neoGold > math.MaxUint32 {
+				neoGold = math.MaxUint32
+			}
+			rewards.NeoCards[0] = []protocol.CardReward{{Template: 0, Amount: uint32(neoGold)}}
+			for _, it := range w.cardPlan.NeoItems {
+				rewards.NeoCards[0] = append(rewards.NeoCards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
+			}
+			if w.cardPlan.NeoBonusGold > 0 {
+				rewards.NeoCardStyle = 1
+			}
 		}
 	}
 	reward, e := protocol.ClearRewardUS224(rewards)
@@ -76,8 +132,12 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	if e != nil {
 		return nil, e
 	}
+	previousLevel := w.level
 	w.role, w.level = role, experience[0]
 	plan := []outboundPacket{{"dungeon_play_result", 0, 34, notice}, {"dungeon_clear_experience", 0, 37, experience}, {"dungeon_clear_reward", 0, 35, reward}}
+	if w.level > previousLevel {
+		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+	}
 	if w.quests != nil {
 		available, e := w.availableQuestPayload(ctx)
 		if e != nil {
@@ -85,5 +145,10 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		}
 		plan = append(plan, outboundPacket{"clear_available_quests", 0, 21, available})
 	}
+	plan = append(plan, w.onSummerDungeonClear(ctx, time.Now(), previousLevel)...)
+	w.onLotusProperClear(ctx, time.Now(), previousLevel)
+	plan = append(plan, w.onActivityClear(ctx)...)
+	clearExp := uint64(receipt.Base) + uint64(receipt.Score) + uint64(receipt.NeoExperience) + uint64(receipt.GrowthExperience) + uint64(receipt.MonsterExperience)
+	plan = append(plan, w.onAdventureDungeonClear(ctx, clearExp, time.Now())...)
 	return plan, nil
 }

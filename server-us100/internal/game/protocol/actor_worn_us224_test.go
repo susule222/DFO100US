@@ -13,25 +13,46 @@ func TestActorWornUS224EntryEquipmentAndSuffix(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	w := []ActorWornUS224{{Slot: 8, Template: 42215, Avatar: true}, {Slot: 19, Template: 20002, Durability: 42, Upgrade: 7}, {Slot: 0, Template: 39165, Avatar: true}}
+	w := []ActorWornUS224{
+		{Slot: 8, Template: 42215, Avatar: true},
+		{Slot: 9, Template: 501590378, Avatar: true},
+		{Slot: 10, Template: 501600810, Avatar: true},
+		{Slot: 19, Template: 20002, Durability: 42, Upgrade: 7},
+		{Slot: 26, Template: 500990710, CreatureID: 7},
+		{Slot: 31, Template: 100350001},
+		{Slot: 33, Template: 100401044},
+		{Slot: 0, Template: 39165, Avatar: true},
+	}
 	p, e := UserInfoAdditionWithWornUS224(10, EntryAdditionBlock{Level: 7}, stats[:], skills, w)
 	if e != nil {
 		t.Fatal(e)
 	}
 	const count = 42 + 89 + 1
-	if !bytes.Equal(p[:count], known[:count]) || p[count] != 3 {
+	if !bytes.Equal(p[:count], known[:count]) || p[count] != byte(len(w)) {
 		t.Fatal("actor/stats header changed")
 	}
 	i := count + 1
-	// Offsets independently counted from the US224 compact actor row reader.
+	// Offsets independently counted from the US224 compact actor row reader (0x1434eae00):
+	//   - avatars (0..11, [item+0x828]<=0xb): 107 bytes (99 + 8B emblem/extra trailers)
+	//   - creature (26, [item+0x828]==0x1a):  104 bytes (99 + 4B creatureID + 1B flag at offset +36)
+	//   - ordinary & other special slots (12..25, 27..35): 99 bytes
 	for _, v := range w {
 		if p[i] != byte(v.Slot) || binary.LittleEndian.Uint32(p[i+1:]) != v.Template || p[i+9] != v.Upgrade || binary.LittleEndian.Uint16(p[i+10:]) != v.Durability {
 			t.Fatal("identity or item data", v)
 		}
-		if v.Template == 20002 {
-			i += 99
-		} else {
+		switch {
+		case v.Avatar:
 			i += 107
+		case v.Slot == 26:
+			if gotItemData := binary.LittleEndian.Uint32(p[i+5 : i+9]); gotItemData != v.CreatureID {
+				t.Fatalf("slot 26 itemData: got %d, want %d", gotItemData, v.CreatureID)
+			}
+			if gotID := binary.LittleEndian.Uint32(p[i+36 : i+40]); gotID != v.CreatureID || p[i+40] != 0 {
+				t.Fatalf("slot 26 creature block: got id=%d flag=%d, want id=%d flag=0", gotID, p[i+40], v.CreatureID)
+			}
+			i += 104
+		default:
+			i += 99
 		}
 	}
 	if !bytes.Equal(p[i:], known[count+1:]) {
@@ -41,9 +62,134 @@ func TestActorWornUS224EntryEquipmentAndSuffix(t *testing.T) {
 	if e != nil || !bytes.Equal(nilRows, known) {
 		t.Fatal("empty character changed")
 	}
-	for _, bad := range [][]ActorWornUS224{{{Slot: 26, Template: 123}}, {{Slot: 0, Template: 1}}, {{Slot: 1, Template: 0, Avatar: true}}, {{Slot: 0, Template: 2, Avatar: true}, {Slot: 0, Template: 2, Avatar: true}}} {
+	for _, bad := range [][]ActorWornUS224{{{Slot: 36, Template: 123}}, {{Slot: 0, Template: 1}}, {{Slot: 12, Template: 1, Avatar: true}}, {{Slot: 1, Template: 0, Avatar: true}}, {{Slot: 0, Template: 2, Avatar: true}, {Slot: 0, Template: 2, Avatar: true}}} {
 		if _, e := appendActorWornUS224(nil, bad); e == nil {
 			t.Fatal("unsupported persisted slots", bad)
 		}
+	}
+}
+
+func TestActorWornAndAppearanceCloneLookUS224(t *testing.T) {
+	// 1. Mode-1 (appendActorWornUS224):
+	//    - Non-aura avatar (slot 7): 107 bytes, CloneTemplate at row+24..28.
+	//    - Aura avatar (slot 9) with CloneTemplate > 0: 111 bytes (+4B u32(0) emblem len at row+28..32).
+	worn := []ActorWornUS224{
+		{Slot: 7, Template: 42613, CloneTemplate: 101530876, Avatar: true},
+		{Slot: 9, Template: 101590001, CloneTemplate: 501590378, Avatar: true},
+	}
+	raw, err := appendActorWornUS224(nil, worn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1B count + 107B slot7 + 111B slot9 + 13B shared tail = 232 bytes.
+	if len(raw) != 1+107+111+13 {
+		t.Fatalf("mode-1 worn len=%d want=%d", len(raw), 1+107+111+13)
+	}
+	row7 := raw[1 : 1+107]
+	if got := binary.LittleEndian.Uint32(row7[24:28]); got != 101530876 {
+		t.Fatalf("slot 7 mode-1 CloneTemplate=%d want=101530876", got)
+	}
+	row9 := raw[1+107 : 1+107+111]
+	if got := binary.LittleEndian.Uint32(row9[24:28]); got != 501590378 {
+		t.Fatalf("slot 9 mode-1 CloneTemplate=%d want=501590378", got)
+	}
+	if got := binary.LittleEndian.Uint32(row9[28:32]); got != 0 {
+		t.Fatalf("slot 9 mode-1 extra emblem len=%d want=0", got)
+	}
+
+	// 2. Mode-0 / Mode-2 (appendAppearanceRowsV224):
+	//    - Non-aura avatar (slot 7): 31 bytes, CloneItem at row+22..26.
+	//    - Aura avatar (slot 9) with CloneItem > 0: 35 bytes (+4B u32(0) emblem len at row+26..30).
+	app, err := appendAppearanceRowsV224(nil, []Equipment{
+		{Slot: 7, Item: 42613, CloneItem: 101530876},
+		{Slot: 9, Item: 101590001, CloneItem: 501590378},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(app) != 1+31+35 {
+		t.Fatalf("mode-0 appearance len=%d want=%d", len(app), 1+31+35)
+	}
+	if got := binary.LittleEndian.Uint32(app[1+22 : 1+26]); got != 101530876 {
+		t.Fatalf("slot 7 mode-0 CloneItem=%d want=101530876", got)
+	}
+	if got := binary.LittleEndian.Uint32(app[1+31+22 : 1+31+26]); got != 501590378 {
+		t.Fatalf("slot 9 mode-0 CloneItem=%d want=501590378", got)
+	}
+	if got := binary.LittleEndian.Uint32(app[1+31+26 : 1+31+30]); got != 0 {
+		t.Fatalf("slot 9 mode-0 extra emblem len=%d want=0", got)
+	}
+}
+
+func TestActorWornCombatModifiersAndStatusRefreshUS224(t *testing.T) {
+	if NotiBasePercentStatusRefresh != 33 {
+		t.Fatalf("NotiBasePercentStatusRefresh=%d want=33", NotiBasePercentStatusRefresh)
+	}
+	if got := BasePercentStatusRefresh(); !bytes.Equal(got, []byte{100}) {
+		t.Fatalf("BasePercentStatusRefresh=%x want=64", got)
+	}
+
+	baseItem := ActorWornUS224{
+		Slot:       12,
+		Template:   101010938,
+		Durability: 45,
+		Upgrade:    7,
+	}
+	baseRaw, err := appendActorWornUS224(nil, []ActorWornUS224{baseItem})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	modItem := baseItem
+	modItem.EnchantCard = 490001234
+	modItem.EnchantUpgrade = 2
+	modItem.AmplifyType = 1
+	modItem.AmplifyValue = 345
+	modItem.RuneSockets = [3]byte{11, 22, 33}
+	modItem.SortLocked = true
+	modItem.MagicSeal = &ActorMagicSeal{
+		Options: []ActorMagicSealOption{
+			{ID: 5, Ratio1: 12, Ratio2: 34},
+			{ID: 9, Ratio1: 56, Ratio2: 78},
+		},
+		RerollCount: 3,
+	}
+	modRaw, err := appendActorWornUS224(nil, []ActorWornUS224{modItem})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Extra bytes vs zero-modifier item:
+	// - 2 magic seal options * 3B + RerollCount (1B) + MagicSealExtraNone (1B) = +8B
+	// - non-zero RuneSockets adds 5B payload after the u32(5) length = +5B
+	wantDelta := 8 + 5
+	if len(modRaw) != len(baseRaw)+wantDelta {
+		t.Fatalf("modified worn len=%d want=%d (base=%d + %d)", len(modRaw), len(baseRaw)+wantDelta, len(baseRaw), wantDelta)
+	}
+
+	var wantEnchant [8]byte
+	binary.LittleEndian.PutUint32(wantEnchant[0:4], 490001234)
+	wantEnchant[4] = 2
+	wantEnchant[5] = 1
+	binary.LittleEndian.PutUint16(wantEnchant[6:8], 345)
+	if !bytes.Contains(modRaw, wantEnchant[:]) {
+		t.Fatalf("serialized EnchantCard/Upgrade/Amplify %x missing from %x", wantEnchant, modRaw)
+	}
+
+	wantMagicSeal := []byte{2, 5, 12, 34, 9, 56, 78, 3, MagicSealExtraNone}
+	if !bytes.Contains(modRaw, wantMagicSeal) {
+		t.Fatalf("serialized MagicSeal %x missing from %x", wantMagicSeal, modRaw)
+	}
+
+	wantRunes := []byte{5, 0, 0, 0, 11, 22, 33, 0, 0}
+	if !bytes.Contains(modRaw, wantRunes) {
+		t.Fatalf("serialized RuneSockets %x missing from %x", wantRunes, modRaw)
+	}
+
+	// SortLocked sits in the 5-byte block right after the 5-byte u8*3+u16 footer.
+	sealIdx := bytes.Index(modRaw, wantMagicSeal)
+	sortLockOffset := sealIdx + len(wantMagicSeal) + 5 + 4
+	if modRaw[sortLockOffset] != 1 {
+		t.Fatalf("SortLocked byte=%d want=1", modRaw[sortLockOffset])
 	}
 }

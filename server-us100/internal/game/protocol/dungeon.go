@@ -242,10 +242,23 @@ func DecodeDungeonSelection(p []byte) (r DungeonSelection, e error) {
 // is the separate CANCEL_ITEMTRADE message.
 func DungeonSelectAckUS100() []byte { return []byte{1} }
 
+// NotiDungeonDailyEnterCount is S0/0219 (537, 0x1434f2e40): updates per-dungeon
+// remaining character and account daily entry counts shown in the selection
+// tooltip (GlobalString 0xbb8a) and checked before CMD 16.
+const NotiDungeonDailyEnterCount = 537
+
+// DungeonDailyEnterCount encodes NOTI 537: u32 dungeon_id | u8 char_remain | u8 account_remain.
+func DungeonDailyEnterCount(dungeonID uint32, charRemain, accountRemain byte) []byte {
+	p := add32(nil, dungeonID)
+	return append(p, charRemain, accountRemain)
+}
+
 type DungeonInfoState struct {
 	ID               uint32
 	Difficulty, Maze byte
 	Boss             [2]byte
+	HasRandomHell    bool
+	RandomHell       [2]byte
 }
 
 // DungeonInfo encodes the ordinary solo branch of US100 NOTI28. The group
@@ -257,21 +270,26 @@ func DungeonInfo(s DungeonInfoState) []byte {
 	p[4] = s.Difficulty
 	p[7] = s.Maze
 	p[8], p[9] = s.Boss[0], s.Boss[1]
-	p[10], p[11] = 0xff, 0xff // no random-hell room
+	if s.HasRandomHell {
+		p[10], p[11] = s.RandomHell[0], s.RandomHell[1]
+	} else {
+		p[10], p[11] = 0xff, 0xff // no random-hell room
+	}
 	binary.LittleEndian.PutUint16(p[16:], 0x000c)
 	binary.LittleEndian.PutUint32(p[19:], 0xffffffff) // skip seed application
 	return p
 }
 
 type DungeonMonster struct {
-	Entity      uint16
-	SourceIndex uint32
-	Level       byte
-	Template    uint32
-	Rank        byte     // Original map parser1471e92ac..9368: normal0, champion1, super2, boss3.
-	Team        uint32   // Current actor affiliation: source team0 friendly, default100 enemy.
-	NonCombat   bool     // Source team0/dummy; still spawned for native cinematic scripts.
-	SourceTail  [2]int32 // Map row fields6/7, retained separately from spawn count.
+	Entity              uint16
+	SourceIndex         uint32
+	Level               byte
+	Template            uint32
+	Rank                byte     // Original map parser1471e92ac..9368: normal0, champion1, super2, boss3.
+	Team                uint32   // Current actor affiliation: source team0 friendly, default100 enemy.
+	NonCombat           bool     // Source team0/dummy; still spawned for native cinematic scripts.
+	SourceTail          [2]int32 // Map row fields6/7, retained separately from spawn count.
+	HalloweenWispSeason string   `json:"-"` // Local spawn provenance; not written to NOTI 29.
 }
 type StartMapState struct {
 	Position  [2]byte
@@ -327,7 +345,7 @@ func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byt
 	p = append(p, byte(len(monsters)))
 	seen := make(map[uint16]bool, len(monsters))
 	for _, m := range monsters {
-		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || m.Rank > 3 || (m.Team != 0 && m.Team != 100) {
+		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || m.Rank > 3 || (m.Team != 0 && m.Team != 50 && m.Team != 100 && m.Team != 110 && m.Team != 150 && m.Team != 151 && m.Team != 200) {
 			return nil, fmt.Errorf("invalid monster identity")
 		}
 		seen[m.Entity] = true

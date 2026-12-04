@@ -100,17 +100,27 @@ func ClearReward(p ClearRewardState) ([]byte, error) {
 	return append(append(out[:131:131], group...), out[139:]...), nil
 }
 
+// MonsterKillExp pairs a dungeon room monster entity ID with its EXP gain for
+// the NOTI 35 kill-breakdown map ([tracker + 0xb68] at 0x1434d4474).
+type MonsterKillExp struct {
+	Entity uint32 `json:"entity"`
+	Exp    uint32 `json:"exp"`
+}
+
 // ClearRewardUS224State encodes US100 v2.24 NOTI35 (handler 0x1434d3cc0):
-// 131B EXP prefix, Group 0 (8B rows), u32 gold card cost, Group 1 (8B rows),
-// Group 2 Neo/PC-Bang extra card (8B rows + u8 style when non-empty), 26B
-// result flags/monster EXP, 8B card mode flags, and Groups 5..9 (8B rows).
-// Empty-group total is 233B.
+// 131B EXP prefix (bytes 111..126 = 4*u32 RankExperience, 127..130 = u32
+// MonsterKillExp count), count*8B MonsterKillExp entries, Group 0 (8B rows),
+// u32 gold card cost, Group 1 (8B rows), Group 2 Neo/PC-Bang extra card
+// (8B rows + u8 style when non-empty), 26B result flags/monster EXP, 8B card
+// mode flags, and Groups 5..9 (8B rows). Empty-group total is 233B.
 type ClearRewardUS224State struct {
 	BaseExperience    uint32
 	ScoreExperience   uint32
 	NeoExperience     uint32
 	GrowthExperience  uint32
 	MonsterExperience uint32
+	RankExperience    [4]uint32
+	MonsterKillExp    []MonsterKillExp
 	GoldCardCost      uint32
 	NeoCardStyle      byte
 	Cards             [8][]CardReward
@@ -125,7 +135,7 @@ func appendUS224CardGroup(dst []byte, groups [8][]CardReward, withStyle bool, st
 		}
 		dst = append(dst, byte(len(rows)))
 		for _, row := range rows {
-			if row.Amount == 0 {
+			if row.Amount == 0 && !(row.Template == 0 && len(rows) > 1) {
 				return nil, fmt.Errorf("empty card reward")
 			}
 			dst = add32(add32(dst, row.Template), row.Amount)
@@ -138,8 +148,22 @@ func appendUS224CardGroup(dst []byte, groups [8][]CardReward, withStyle bool, st
 }
 
 func ClearRewardUS224(p ClearRewardUS224State) ([]byte, error) {
+	if p.BaseExperience == 0 {
+		return nil, fmt.Errorf("invalid committed clear reward")
+	}
+	return encodeClearRewardUS224(p)
+}
+
+// EmptyEventClearRewardUS224 lets activity dungeons finish the native result
+// window without claiming regular experience or card items. Event awards
+// have their own separately committed pickup, progress or quest receipts.
+func EmptyEventClearRewardUS224() ([]byte, error) {
+	return encodeClearRewardUS224(ClearRewardUS224State{})
+}
+
+func encodeClearRewardUS224(p ClearRewardUS224State) ([]byte, error) {
 	total := uint64(p.BaseExperience) + uint64(p.ScoreExperience) + uint64(p.NeoExperience) + uint64(p.GrowthExperience)
-	if p.BaseExperience == 0 || total > 0xffffffff {
+	if total > 0xffffffff {
 		return nil, fmt.Errorf("invalid committed clear reward")
 	}
 	// Native 0x1434d3f85 subtracts offset 8 (Neo/PC-Bang EXP) from offset 0
@@ -148,11 +172,18 @@ func ClearRewardUS224(p ClearRewardUS224State) ([]byte, error) {
 	if wireBase > 0xffffffff {
 		return nil, fmt.Errorf("clear base experience overflow")
 	}
-	out := make([]byte, 131, 260)
+	out := make([]byte, 131, 260+len(p.MonsterKillExp)*8)
 	binary.LittleEndian.PutUint32(out[0:], uint32(wireBase))
 	binary.LittleEndian.PutUint32(out[4:], p.ScoreExperience)
 	binary.LittleEndian.PutUint32(out[8:], p.NeoExperience)
 	binary.LittleEndian.PutUint32(out[33:], p.GrowthExperience)
+	for i, exp := range p.RankExperience {
+		binary.LittleEndian.PutUint32(out[111+i*4:], exp)
+	}
+	binary.LittleEndian.PutUint32(out[127:], uint32(len(p.MonsterKillExp)))
+	for _, entry := range p.MonsterKillExp {
+		out = add32(add32(out, entry.Entity), entry.Exp)
+	}
 
 	var e error
 	if out, e = appendUS224CardGroup(out, p.Cards, false, 0); e != nil {

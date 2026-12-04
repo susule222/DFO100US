@@ -24,6 +24,53 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 	if e != nil {
 		return nil, e
 	}
+	// Personal Safe I (0x02), Personal Safe II (0x2d), and Account Vault (0x0c)
+	// transfers: Bag <-> Vault, within Vault, and Vault <-> Vault.
+	if protocol.IsVaultSpace(r.SourceList) || protocol.IsVaultSpace(r.DestinationList) {
+		if w.vaults == nil {
+			return nil, fmt.Errorf("vault service unavailable")
+		}
+		if !s.initialized {
+			if _, e = rand.Read(s.nonce[:]); e != nil {
+				return nil, e
+			}
+			s.initialized = true
+		}
+		hash := sha256.Sum256(raw)
+		key := fmt.Sprintf("vaultmove:%x:%x", s.nonce, hash)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		saved, movedCount, srcRows, dstRows, err := w.vaults.MoveItem(ctx, w.role, service.BagRules, key, r)
+		if err != nil {
+			return nil, err
+		}
+		w.role = saved
+		plan := []outboundPacket{
+			{"vault_move_committed", 1, 19, protocol.ItemMoveSuccess(r, movedCount)},
+		}
+		if len(srcRows) > 0 {
+			body, err := protocol.US224InventorySpaceUpdate(r.SourceList, srcRows)
+			if err != nil {
+				return nil, err
+			}
+			plan = append(plan, outboundPacket{"vault_src_slots_updated", 0, 14, body})
+		}
+		if r.DestinationList != r.SourceList && len(dstRows) > 0 {
+			body, err := protocol.US224InventorySpaceUpdate(r.DestinationList, dstRows)
+			if err != nil {
+				return nil, err
+			}
+			plan = append(plan, outboundPacket{"vault_dst_slots_updated", 0, 14, body})
+		}
+		if (r.SourceList == 0 || r.DestinationList == 0) && (isAccountEventSpace2AItem(r.SourceItem) || isAccountEventSpace2AItem(r.DestinationItem)) {
+			if bagAfter, berr := inventory.ReadBag(saved.State); berr == nil {
+				if djUpd, djErr := danjiSpaceUpdatePayloadFor(bagAfter, r.SourceItem, r.DestinationItem); djErr == nil {
+					plan = append(plan, outboundPacket{"vault_space2a_updated", 0, 14, djUpd})
+				}
+			}
+		}
+		return plan, nil
+	}
 	// CMD19 carries every bag move, not only equipment. A stack going onto
 	// the quick-use belt belongs to the stackable path; anything it does not
 	// recognise falls through to the equipment move unchanged.
@@ -49,19 +96,32 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 		return nil, e
 	}
 	// US100 v2.24 ACK 19 (0x1434b3a20) only dispatches EquipSwap (0x143b149d0)
-	// when SourceList is a bag (0/1/...) and DestinationList is 3 (worn); it has
-	// no branch for SourceList=3 -> DestinationList=0/1. Normalize drag-unequip
+	// when SourceList is a bag (0/1/0x2b/...) and DestinationList is 3 (worn); it has
+	// no branch for SourceList=3 -> DestinationList=0/1/0x2b. Normalize drag-unequip
 	// replies so EquipSwap always unlocks the bag, updates CUser, and recalculates
 	// character stats in real time.
 	ackReq := r
-	if ackReq.SourceList == 3 && (ackReq.DestinationList == 0 || ackReq.DestinationList == 1) {
+	if ackReq.SourceList == 3 && (ackReq.DestinationList == 0 || ackReq.DestinationList == 1 || ackReq.DestinationList == protocol.CreatureSpace || ackReq.DestinationList == protocol.InsigniaSpace || ackReq.DestinationList == protocol.TalismanSpace) {
 		ackReq.SourceList, ackReq.DestinationList = ackReq.DestinationList, ackReq.SourceList
 		ackReq.SourceSlot, ackReq.DestinationSlot = ackReq.DestinationSlot, ackReq.SourceSlot
 		ackReq.SourceItem, ackReq.DestinationItem = ackReq.DestinationItem, ackReq.SourceItem
 	}
 	plan := []outboundPacket{{"equipment_move_committed", 1, 19, protocol.ItemMoveSuccess(ackReq, 1)}}
+	isCreatureMove := r.SourceList == protocol.CreatureSpace || r.DestinationList == protocol.CreatureSpace ||
+		(r.SourceList == 3 && (r.SourceSlot == inventory.WornCreatureSlot || r.SourceSlot == inventory.WornCreatureSkinSlot)) ||
+		(r.DestinationList == 3 && (r.DestinationSlot == inventory.WornCreatureSlot || r.DestinationSlot == inventory.WornCreatureSkinSlot))
+	if isCreatureMove {
+		if entries := b.CreatureInfoEntries(); len(entries) > 0 {
+			plan = append(plan, outboundPacket{
+				"creature_info_updated",
+				0,
+				protocol.NotiCreatureInfo,
+				protocol.CreatureInfoList(entries),
+			})
+		}
+	}
 	isAvatarMove := r.SourceList == 1 || r.DestinationList == 1
-	for _, space := range []byte{0, 1, 3} {
+	for _, space := range []byte{0, 1, 3, protocol.CreatureSpace, protocol.InsigniaSpace, protocol.TalismanSpace} {
 		var rows [][protocol.CurrentItemRecordSize]byte
 		for _, loc := range []struct {
 			space byte
@@ -71,11 +131,60 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 				continue
 			}
 			// US100 v2.24 NOTI 14 (0x1435106e0) checks template == 0xffffffff (-1)
-			// across spaces 0, 1, and 3 to delete/skip an emptied slot cleanly.
+			// across spaces 0, 1, 3, 7, 0x25, and 0x2b to delete/skip an emptied slot cleanly.
 			row := protocol.EmptySlotItem(loc.slot)
+			if space == protocol.TalismanSpace && loc.slot >= inventory.RuneSlotStart {
+				for _, rn := range b.Runes {
+					if rn.Slot == loc.slot {
+						row = protocol.OrdinaryItem(rn.Slot, rn.Template, rn.Amount)
+						if rn.SortLocked {
+							row[protocol.ItemSortLockOffset] = 1
+						}
+						break
+					}
+				}
+				rows = append(rows, row)
+				continue
+			}
+			if space == protocol.CreatureSpace && loc.slot >= inventory.CreatureItemSlotStart {
+				for _, ci := range b.CreatureItems {
+					if ci.Slot == loc.slot {
+						row = protocol.OrdinaryItem(ci.Slot, ci.Template, ci.Amount)
+						if ci.SortLocked {
+							row[protocol.ItemSortLockOffset] = 1
+						}
+						break
+					}
+				}
+				rows = append(rows, row)
+				continue
+			}
+			if space == protocol.InsigniaSpace && loc.slot >= inventory.GemSlotStart {
+				for _, gm := range b.Gems {
+					if gm.Slot == loc.slot {
+						row = protocol.OrdinaryItem(gm.Slot, gm.Template, gm.Amount)
+						if gm.SortLocked {
+							row[protocol.ItemSortLockOffset] = 1
+						}
+						break
+					}
+				}
+				rows = append(rows, row)
+				continue
+			}
 			items := b.Equipment
 			if space == 1 {
 				items = b.Avatars
+			} else if space == protocol.CreatureSpace {
+				if loc.slot >= inventory.ArtifactSlotStart {
+					items = b.CreatureArtifacts
+				} else {
+					items = b.Creatures
+				}
+			} else if space == protocol.InsigniaSpace {
+				items = b.Insignias
+			} else if space == protocol.TalismanSpace {
+				items = b.Talismans
 			} else if space == 3 {
 				if isAvatarMove || loc.slot <= 11 {
 					items = b.WornAvatars
@@ -100,8 +209,11 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 		}
 	}
 	w.role = saved
-	if (r.SourceList == 3 || r.DestinationList == 3) && w.role.WireID != 0 && w.role.WireID != 0xffff {
-		fameBody, err := protocol.AdventurerFameUpdate(w.role.WireID, service.Catalog.BagAdventurerFame(b))
+	fameChanged := r.SourceList == 3 || r.DestinationList == 3 ||
+		isEquippedRuneSlot(r.SourceList, r.SourceSlot) ||
+		isEquippedRuneSlot(r.DestinationList, r.DestinationSlot)
+	if fameChanged && w.role.WireID != 0 && w.role.WireID != 0xffff {
+		fameBody, err := protocol.AdventurerFameUpdate(w.role.WireID, service.Catalog.AdventurerFame(saved.State))
 		if err != nil {
 			return nil, err
 		}
@@ -116,7 +228,7 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 	if touchesTownVisualSlot(r) && w.activeDungeon == nil && !w.selectingDungeon && w.role.WireID != 0 && w.role.WireID != 0xffff && w.role.Name != "" {
 		charSvc := w.characters
 		if charSvc == nil {
-			charSvc = &character.Service{Equipment: service.Catalog}
+			charSvc = &character.Service{Equipment: service.Catalog, Store: service.Store}
 		}
 		appearanceBody, err := charSvc.EntryBasicProbe(saved, w.channelCtx)
 		if err != nil {
@@ -133,4 +245,8 @@ func touchesTownVisualSlot(r protocol.ItemMoveRequest) bool {
 
 func isTownVisualWornSlot(list byte, slot uint16) bool {
 	return list == 3 && (slot <= 13 || slot == 26 || slot == 32)
+}
+
+func isEquippedRuneSlot(list byte, slot uint16) bool {
+	return list == protocol.TalismanSpace && slot >= inventory.EquippedRuneStart && slot <= inventory.EquippedRuneEnd
 }

@@ -32,7 +32,10 @@ func CheckEntryRoute(c catalog.DungeonCatalog, d catalog.DungeonDefinition, m ca
 		}
 	}
 	start, boss := [2]int{int(m.Start[0]), int(m.Start[1])}, [2]int{int(m.Boss[0]), int(m.Boss[1])}
-	if !coords[start] || !coords[boss] {
+	if !coords[start] {
+		return fmt.Errorf("start outside room set")
+	}
+	if !d.MovableEvenBossDie && !d.IsLostLand() && !coords[boss] {
 		return fmt.Errorf("start or boss outside room set")
 	}
 	q := [][2]int{start}
@@ -45,9 +48,51 @@ func CheckEntryRoute(c catalog.DungeonCatalog, d catalog.DungeonDefinition, m ca
 				q = append(q, next)
 			}
 		}
+		for _, w := range d.Warps {
+			if (w.From[0] == int8(q[i][0]) && w.From[1] == int8(q[i][1])) || (w.From[0] == -1 && w.From[1] == -1) {
+				next := [2]int{int(w.To[0]), int(w.To[1])}
+				if coords[next] && !seen[next] {
+					seen[next] = true
+					q = append(q, next)
+				}
+			}
+		}
 	}
 	if len(seen) != len(coords) {
 		return fmt.Errorf("disconnected room set")
 	}
 	return nil
+}
+
+// CheckScriptedTerminal checks the exact source fixture/object pair for a
+// route that ends via a scripted object rather than a rank-3 monster.
+func CheckScriptedTerminal(c catalog.DungeonCatalog, d catalog.DungeonDefinition, m catalog.DungeonMaze, fixture, object uint32) error {
+	for _, room := range m.Rooms {
+		if !room.Boss || [2]byte{room.X, room.Y} != m.Boss {
+			continue
+		}
+		script, ok := c.Maps[room.Map]
+		if !ok {
+			return fmt.Errorf("missing source terminal map %d", room.Map)
+		}
+		actors, err := fixedMonsters(script, d.BasisLevel)
+		if err != nil {
+			return err
+		}
+		var count int
+		for _, actor := range actors {
+			if actor.Rank == 3 {
+				return fmt.Errorf("scripted terminal unexpectedly has a rank-3 boss")
+			}
+			if actor.Template == fixture {
+				count++
+			}
+		}
+		objects, _, _ := parseRoomMeta(script)
+		if count != 1 || objects[object] != 1 {
+			return fmt.Errorf("missing or duplicated scripted terminal fixture/object")
+		}
+		return nil
+	}
+	return fmt.Errorf("source terminal room missing")
 }

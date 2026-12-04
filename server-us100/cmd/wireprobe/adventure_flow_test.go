@@ -1,0 +1,1334 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"dfolan/internal/catalog"
+	"dfolan/internal/character"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
+	"dfolan/internal/loot"
+	"dfolan/internal/progression"
+	"dfolan/internal/storage"
+	"encoding/binary"
+	"encoding/json"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func setupAdventureTestEnv(t *testing.T, charLevel byte, advancement byte) (*worldSession, *storage.Store, int64) {
+	t.Helper()
+	ctx := context.Background()
+
+	charsCat, err := catalog.LoadCharacters("../../configs/us100/characters.generated.json")
+	if err != nil {
+		t.Fatalf("load characters catalog: %v", err)
+	}
+	lootCat, err := catalog.LoadLoot("../../configs/us100/loot.generated.json")
+	if err != nil {
+		t.Fatalf("load loot catalog: %v", err)
+	}
+	bagRules, err := inventory.LoadBagRules("../../configs/us100/rules.bag.json")
+	if err != nil {
+		t.Fatalf("load bag rules: %v", err)
+	}
+	progCat, err := catalog.LoadProgression("../../configs/us100/progression.generated.json")
+	if err != nil {
+		t.Fatalf("load progression catalog: %v", err)
+	}
+	progRules, err := progression.LoadRules("../../configs/us100/rules.experience.json")
+	if err != nil {
+		t.Fatalf("load progression rules: %v", err)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "adventure_test.db")
+	store, err := storage.Open(ctx, storage.Config{DBPath: dbPath, SkipSeed: true})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(store.Close)
+	acctID, err := store.DevelopmentAccount(ctx, "adv_tester")
+	if err != nil {
+		t.Fatalf("ensure account: %v", err)
+	}
+
+	charSvc, err := character.New(store, charsCat, character.Rules{MaxCharacters: 20, InitialLevel: 1})
+	if err != nil {
+		t.Fatalf("new character service: %v", err)
+	}
+	prof := charsCat.Professions[0]
+	attrs := make(map[string]float32, len(prof.InitialAttributes))
+	for k, v := range prof.InitialAttributes {
+		attrs[k] = v
+	}
+	var initExp uint64
+	if charLevel > 1 && int(charLevel)-2 < len(progCat.Thresholds) {
+		initExp = progCat.Thresholds[int(charLevel)-2]
+	}
+	st := character.State{
+		Level:        charLevel,
+		Experience:   initExp,
+		Advancement:  advancement,
+		Awakening:    2,
+		Attributes:   attrs,
+		SourcePath:   prof.Path,
+		SourceSHA256: prof.RawSHA256,
+	}
+	rawState, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("marshal state: %v", err)
+	}
+	bag := inventory.Bag{Version: "ordinary-bag-v1"}
+	rawState, err = inventory.SaveBag(rawState, bag)
+	if err != nil {
+		t.Fatalf("save bag: %v", err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "HeroOne",
+		Profession:    0,
+		ConfigVersion: charsCat.Source.Checksum,
+		State:         rawState,
+	}, 20)
+	if err != nil {
+		t.Fatalf("create character: %v", err)
+	}
+	role.WireID = 1001
+
+	progSvc := &character.ProgressionService{
+		Store:       store,
+		Catalog:     progCat,
+		Professions: charsCat,
+		Rules:       progRules,
+	}
+	lootSvc := &loot.Service{
+		Store:    store,
+		Catalog:  lootCat,
+		BagRules: bagRules,
+	}
+	ws := &worldSession{
+		account:     acctID,
+		role:        role,
+		level:       charLevel,
+		characters:  charSvc,
+		progression: progSvc,
+		loot:        lootSvc,
+	}
+	return ws, store, acctID
+}
+
+func TestAdventureProtocolBlobAndPacketLayouts(t *testing.T) {
+	o := protocol.AdventureOverview{
+		ActorID:     77,
+		CreatedDate: 20261129,
+		ClubName:    "AradClub",
+		ClubLevel:   15,
+		ClubExp:     123456789,
+		Collection: []protocol.AdventureCollectionEntry{
+			{Job: 0, GrowType: 1, Level: 100, CharID: 10, Name: "SlayerA", Awakening: 3},
+		},
+		Shops: [protocol.AdventureShopSlotCount]protocol.AdventureShopBalance{
+			0: {Points: 42, Exp: 7_500_000},
+			3: {Points: 350, Exp: 0},
+		},
+		Purchases: []protocol.AdventureShopPurchase{
+			{ItemTemplate: 10327304, BoughtCount: 3},
+		},
+		GrowthCapsuleExp:     58_457_475 * 2,
+		GrowthCapsuleClaimed: 1,
+	}
+
+	blob := protocol.EncodeAdventurerInfoBlob(o)
+	if len(blob) != protocol.AdventurerInfoBlobSize {
+		t.Fatalf("expected blob size 0x%x, got 0x%x", protocol.AdventurerInfoBlobSize, len(blob))
+	}
+	if got := binary.LittleEndian.Uint32(blob[0x0000:0x0004]); got != 15 {
+		t.Fatalf("club level=%d want 15", got)
+	}
+	if got := binary.LittleEndian.Uint64(blob[0x0008:0x0010]); got != 123456789 {
+		t.Fatalf("club exp=%d want 123456789", got)
+	}
+	if got := binary.LittleEndian.Uint16(blob[0x0044:0x0046]); got != 1 {
+		t.Fatalf("collection count=%d want 1", got)
+	}
+	if got := binary.LittleEndian.Uint32(blob[0x1498:0x149c]); got != 42 {
+		t.Fatalf("honor crystals=%d want 42", got)
+	}
+	if got := binary.LittleEndian.Uint32(blob[0x14b0:0x14b4]); got != 350 {
+		t.Fatalf("adventure coins=%d want 350", got)
+	}
+	if got := binary.LittleEndian.Uint32(blob[0x14c0:0x14c4]); got != 10327304 {
+		t.Fatalf("purchase[0].item=%d want 10327304", got)
+	}
+	if got := binary.LittleEndian.Uint32(blob[0x14c4:0x14c8]); got != 3 {
+		t.Fatalf("purchase[0].bought=%d want 3", got)
+	}
+	if got := binary.LittleEndian.Uint64(blob[0x2500:0x2508]); got != 58_457_475*2 {
+		t.Fatalf("capsule exp=%d", got)
+	}
+
+	ack := protocol.AdventureOverviewAck(o)
+	if ack[0] != 1 {
+		t.Fatalf("ACK 1395 result=%d want 1", ack[0])
+	}
+	// READ_BLOB length sits at offset 1 + 14 = 15.
+	blobLen := binary.LittleEndian.Uint32(ack[15:19])
+	if blobLen != protocol.AdventurerInfoBlobSize {
+		t.Fatalf("ACK 1395 READ_BLOB len=%d want %d (len=0 triggers CMD 217 overflow)", blobLen, protocol.AdventurerInfoBlobSize)
+	}
+
+	// Verify NOTI 1337 exact length: 2 (actor) + 4 (blob len) + 40 (blob) + 4 (flags) = 50.
+	lvlNoti := protocol.AdventureLevelExpUpdate(77, 15, 100, 1000, 200, 1, [4]byte{})
+	if len(lvlNoti) != 50 {
+		t.Fatalf("NOTI 1337 len=%d want 50", len(lvlNoti))
+	}
+	// Verify NOTI 1343 exact length: 4 + 4 + 1 = 9.
+	if got := len(protocol.AdventureShopToast(10, 11, 0)); got != 9 {
+		t.Fatalf("NOTI 1343 len=%d want 9", got)
+	}
+	// Verify NOTI 1889 empty squad sync exact length: 2 bytes ({0, 0}).
+	if got := protocol.SquadSyncPayload(nil, nil); len(got) != 2 || got[0] != 0 || got[1] != 0 {
+		t.Fatalf("NOTI 1889 empty=%x want 0000", got)
+	}
+}
+
+func TestAdventureOverviewShopBuyClubNameCollectionCapsuleAndDungeonClear(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+
+	// 1. Login entry packets push all 8-tab restore NOTIs (1331, 1884, 2175, 1969, 1970, 1881, 1882, 1883, 1878, 1879, 1880, 1888, 1889)
+	// and seed Lv.100 hero's Club Level (>= 10) + ConsecutiveLoginDays = 1.
+	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
+	if len(entryPkts) != 13 ||
+		entryPkts[0].ID != protocol.NotiAdventureOverview ||
+		entryPkts[1].ID != protocol.NotiAdventureSpecialShop ||
+		entryPkts[2].ID != protocol.NotiAdventureAchievements ||
+		entryPkts[3].ID != protocol.NotiAradAdventureBoard ||
+		entryPkts[4].ID != protocol.NotiAradAdventureMercs ||
+		entryPkts[5].ID != protocol.NotiAradAdventureRegions ||
+		entryPkts[6].ID != protocol.NotiAradAdventureMercList ||
+		entryPkts[7].ID != protocol.NotiAradAdventureSummonInfo ||
+		entryPkts[8].ID != protocol.NotiAradAdventureAbilities ||
+		entryPkts[9].ID != protocol.NotiAradAdventurePresets ||
+		entryPkts[10].ID != protocol.NotiAradAdventureCharList ||
+		entryPkts[11].ID != protocol.NotiSquadClear ||
+		entryPkts[12].ID != protocol.NotiSquadSync {
+		t.Fatalf("unexpected entry packets: %+v", entryPkts)
+	}
+	if len(entryPkts[8].Payload) != 12 {
+		t.Fatalf("NOTI 1878 len=%d want 12", len(entryPkts[8].Payload))
+	}
+	if availPts := binary.LittleEndian.Uint32(entryPkts[8].Payload[0:4]); availPts < 10 {
+		t.Fatalf("NOTI 1878 availPts=%d want >= 10", availPts)
+	}
+	if wantPresetLen := 4 + 5*protocol.AradAdventurePresetSize; len(entryPkts[9].Payload) != wantPresetLen || binary.LittleEndian.Uint32(entryPkts[9].Payload[0:4]) != 5 {
+		t.Fatalf("NOTI 1879 len=%d count=%d want len=%d count=5", len(entryPkts[9].Payload), binary.LittleEndian.Uint32(entryPkts[9].Payload[0:4]), wantPresetLen)
+	}
+	if wantCharListLen := 8 + protocol.AradAdventureMercRecordSize; len(entryPkts[10].Payload) != wantCharListLen || binary.LittleEndian.Uint32(entryPkts[10].Payload[4:8]) != 1 {
+		t.Fatalf("NOTI 1880 len=%d want %d (1 HeroOne char)", len(entryPkts[10].Payload), wantCharListLen)
+	}
+	charRec := entryPkts[10].Payload[8:]
+	if charRec[0] != 1 || binary.LittleEndian.Uint32(charRec[1:5]) == 0 || binary.LittleEndian.Uint32(charRec[5:9]) != 0 || charRec[0x2c] != 1 || binary.LittleEndian.Uint32(charRec[0x35:0x39]) == 0 {
+		t.Fatalf("unexpected NOTI 1880 record: server=%d charID=%d mercUID=%d grow=%d power=%d",
+			charRec[0], binary.LittleEndian.Uint32(charRec[1:5]), binary.LittleEndian.Uint32(charRec[5:9]),
+			charRec[0x2c], binary.LittleEndian.Uint32(charRec[0x35:0x39]))
+	}
+	wantRegionsLen := 20 + 8*protocol.AradAdventureRegionRecordSize
+	if len(entryPkts[5].Payload) != wantRegionsLen {
+		t.Fatalf("NOTI 1881 len=%d want %d", len(entryPkts[5].Payload), wantRegionsLen)
+	}
+	if limitRegion := binary.LittleEndian.Uint32(entryPkts[5].Payload[0:4]); limitRegion != 1 {
+		t.Fatalf("NOTI 1881 limitRegionID=%d want 1", limitRegion)
+	}
+	if normalOpen := binary.LittleEndian.Uint32(entryPkts[5].Payload[8:12]); normalOpen != 1 {
+		t.Fatalf("NOTI 1881 normalOpenRegionID=%d want 1", normalOpen)
+	}
+	if hardOpen := binary.LittleEndian.Uint32(entryPkts[5].Payload[12:16]); hardOpen != 0 {
+		t.Fatalf("NOTI 1881 hardOpenRegionID=%d want 0", hardOpen)
+	}
+	if regionCount := binary.LittleEndian.Uint32(entryPkts[5].Payload[16:20]); regionCount != 8 {
+		t.Fatalf("NOTI 1881 regionCount=%d want 8", regionCount)
+	}
+	for r := uint32(1); r <= 8; r++ {
+		off := 20 + int(r-1)*protocol.AradAdventureRegionRecordSize
+		if gotID := binary.LittleEndian.Uint32(entryPkts[5].Payload[off : off+4]); gotID != r {
+			t.Fatalf("NOTI 1881 region[%d].ID=%d want %d", r-1, gotID, r)
+		}
+		t0, t1, t2 := entryPkts[5].Payload[off+12], entryPkts[5].Payload[off+13], entryPkts[5].Payload[off+14]
+		if t0 < 1 || t0 > 14 || t1 < 15 || t1 > 19 || t2 < 20 || t2 > 23 {
+			t.Fatalf("NOTI 1881 region[%d] invalid PVF traits (%d,%d,%d)", r, t0, t1, t2)
+		}
+	}
+	if len(entryPkts[3].Payload) != 4+protocol.AradAdventureBoardSize {
+		t.Fatalf("NOTI 1969 len=%d want %d", len(entryPkts[3].Payload), 4+protocol.AradAdventureBoardSize)
+	}
+	if len(entryPkts[4].Payload) != protocol.AradAdventureMercsSize {
+		t.Fatalf("NOTI 1970 len=%d want %d", len(entryPkts[4].Payload), protocol.AradAdventureMercsSize)
+	}
+	st, col, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ClubLevel < 10 {
+		t.Fatalf("expected seeded Lv.100 character to reach Club Level >= 10, got %d", st.ClubLevel)
+	}
+	if st.ConsecutiveLoginDays != 1 {
+		t.Fatalf("expected ConsecutiveLoginDays=1 on first login, got %d", st.ConsecutiveLoginDays)
+	}
+	if st.HonorCrystals < 50 {
+		t.Fatalf("expected seeded Lv.100 character to have >= 50 honor crystals, got %d", st.HonorCrystals)
+	}
+	if len(col) != 1 || col[0].Name != "HeroOne" || col[0].GrowType != 1 {
+		t.Fatalf("unexpected collection: %+v", col)
+	}
+
+	// 2. CMD 1395 overview returns zero-overflow ACK 1395 (with Achievements trailer) + NOTI 1884 + NOTI 2175.
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAdventureOverview, make([]byte, 16), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan) != 3 || plan[0].ID != protocol.CmdAdventureOverview || plan[2].ID != protocol.NotiAdventureAchievements {
+		t.Fatalf("unexpected CMD 1395 plan: len=%d", len(plan))
+	}
+	// Verify ACK 1395 exact length: 1 + len(NOTI 1331) + len(NOTI 2175) (zero CMD 217 overflow).
+	wantAck1395Len := 1 + len(entryPkts[0].Payload) + len(entryPkts[2].Payload)
+	if len(plan[0].Payload) != wantAck1395Len {
+		t.Fatalf("ACK 1395 len=%d want %d (must include Achievements trailer for 0x141fa3c95)", len(plan[0].Payload), wantAck1395Len)
+	}
+
+	// 3. CMD 1430 Club Name set persists and returns ACK 1430 + NOTI 1331.
+	nameReq := append([]byte{8, 0, 0, 0}, []byte("MyClubUS")...)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureClubNameSet, nameReq, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan) != 2 || plan[1].ID != protocol.CmdAdventureClubNameSet || plan[1].Payload[0] != 1 {
+		t.Fatalf("unexpected CMD 1430 plan: %+v", plan)
+	}
+	st, _, _ = loadAdventureClub(ctx, store, acctID, now)
+	if st.ClubName != "MyClubUS" {
+		t.Fatalf("club name not persisted: %q", st.ClubName)
+	}
+
+	// 4. CMD 1406 Shop 0 buy: item 10327304 (min Lv 2, cost 1, max 20) x 2 -> deducts 2 crystals & delivers to bag.
+	buyReq := make([]byte, 9)
+	buyReq[0] = adventureHonorCrystalShopIdx
+	binary.LittleEndian.PutUint32(buyReq[1:5], 10327304)
+	binary.LittleEndian.PutUint32(buyReq[5:9], 2)
+	prevCrystals := st.HonorCrystals
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureShopBuy, buyReq, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawBuyAck, sawInvUpdate, sawOverview bool
+	for _, p := range plan {
+		if p.Kind == 1 && p.ID == protocol.CmdAdventureShopBuy && len(p.Payload) == 1 && p.Payload[0] == 1 {
+			sawBuyAck = true
+		}
+		if p.Kind == 0 && p.ID == 14 {
+			sawInvUpdate = true
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiAdventureOverview {
+			sawOverview = true
+		}
+	}
+	if !sawBuyAck || !sawInvUpdate || !sawOverview {
+		t.Fatalf("missing buy packets: ack=%v inv=%v overview=%v", sawBuyAck, sawInvUpdate, sawOverview)
+	}
+	st, _, _ = loadAdventureClub(ctx, store, acctID, now)
+	if st.HonorCrystals != prevCrystals-2 || st.Purchases[10327304] != 2 {
+		t.Fatalf("shop 0 buy state mismatch: crystals=%d bought=%d", st.HonorCrystals, st.Purchases[10327304])
+	}
+	bag, err := inventory.ReadBag(ws.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundItem := false
+	for _, item := range bag.Items {
+		if item.Template == 10327304 && item.Amount == 2 {
+			foundItem = true
+		}
+	}
+	if !foundItem {
+		t.Fatalf("purchased item 10327304 x2 not found in bag: %+v", bag.Items)
+	}
+
+	// Buying past monthly limit (20) must be refused cleanly.
+	binary.LittleEndian.PutUint32(buyReq[5:9], 19)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureShopBuy, buyReq, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan) != 1 || plan[0].Payload[0] != 0 {
+		t.Fatalf("expected refusal when exceeding monthly limit, got %+v", plan)
+	}
+
+	// 5. Dungeon clear awards Club EXP, Honor Crystal (+toast), Adventure Coins (+toast), and Growth Capsule EXP (Lv 100).
+	clearPkts := ws.onAdventureDungeonClear(ctx, 60_000_000, now)
+	var sawCrystalToast, sawCoinToast, sawLevelNoti bool
+	for _, p := range clearPkts {
+		if p.ID == protocol.NotiAdventureShopToast && len(p.Payload) == 9 {
+			if p.Payload[8] == adventureHonorCrystalShopIdx {
+				sawCrystalToast = true
+			}
+			if p.Payload[8] == adventureCoinShopIdx {
+				sawCoinToast = true
+			}
+		}
+		if p.ID == protocol.NotiAdventureLevelExp {
+			sawLevelNoti = true
+		}
+	}
+	if !sawCrystalToast || !sawCoinToast || !sawLevelNoti {
+		t.Fatalf("expected crystal toast=%v coin toast=%v level noti=%v", sawCrystalToast, sawCoinToast, sawLevelNoti)
+	}
+	st, _, _ = loadAdventureClub(ctx, store, acctID, now)
+	if st.AdventureCoins != adventureCoinPerDungeonClear {
+		t.Fatalf("coins=%d want %d", st.AdventureCoins, adventureCoinPerDungeonClear)
+	}
+	if st.GrowthCapsuleExp != 60_000_000 {
+		t.Fatalf("capsule exp=%d want 60000000", st.GrowthCapsuleExp)
+	}
+
+	// 6. CMD 1491 Growth Capsule claim consumes 1 capsule (58,457,475) and grants 5,000,000 EXP.
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureCapsuleClaim, []byte{1}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawExp37, sawCapAck bool
+	for _, p := range plan {
+		if p.Kind == 0 && p.ID == 37 {
+			sawExp37 = true
+		}
+		if p.Kind == 1 && p.ID == protocol.CmdAdventureCapsuleClaim && p.Payload[0] == 1 {
+			sawCapAck = true
+		}
+	}
+	if !sawExp37 || !sawCapAck {
+		t.Fatalf("expected NOTI 37=%v and ACK 1491=%v", sawExp37, sawCapAck)
+	}
+	st, _, _ = loadAdventureClub(ctx, store, acctID, now)
+	if st.GrowthCapsuleClaimed != 1 || st.GrowthCapsuleExp != 60_000_000-adventureCapsuleExpPerUnit {
+		t.Fatalf("unexpected capsule state after claim: claimed=%d exp=%d", st.GrowthCapsuleClaimed, st.GrowthCapsuleExp)
+	}
+
+	// 7. CMD 1468/1469/1470 Collection, CMD 783 Weekly Dungeon config, CMD 1810/1718 Squad.
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureCollectionQuery, []byte{0, 0x21}, now)
+	if err != nil || len(plan) != 1 || plan[0].ID != protocol.CmdAdventureCollectionQuery || len(plan[0].Payload) != 56 || plan[0].Payload[0] != 1 || plan[0].Payload[3] != 1 {
+		t.Fatalf("CMD 1468 failed: err=%v plan=%+v", err, plan)
+	}
+	updReq := make([]byte, 7)
+	updReq[0] = aradAdventureServerID(ws)
+	binary.LittleEndian.PutUint32(updReq[1:5], uint32(ws.role.ID))
+	updReq[5] = 0
+	updReq[6] = 0x21
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureCollectionUpdate, updReq, now)
+	if err != nil || len(plan) != 1 || plan[0].ID != protocol.CmdAdventureCollectionUpdate || plan[0].Payload[0] != 1 {
+		t.Fatalf("CMD 1469 failed: err=%v plan=%+v", err, plan)
+	}
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureCollectionClear, []byte{0, 0x21}, now)
+	if err != nil || len(plan) != 1 || plan[0].ID != protocol.CmdAdventureCollectionClear || plan[0].Payload[0] != 1 {
+		t.Fatalf("CMD 1470 failed: err=%v plan=%+v", err, plan)
+	}
+
+	_, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureWeeklyConfig, []byte{1, 2, 3, 4, 5}, now)
+	if err != nil {
+		t.Fatalf("CMD 783 failed: %v", err)
+	}
+	st, _, _ = loadAdventureClub(ctx, store, acctID, now)
+	if st.WeeklyDungeonCols != [5]byte{1, 2, 3, 4, 5} {
+		t.Fatalf("weekly cols not saved: %v", st.WeeklyDungeonCols)
+	}
+
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdSquadQuery, nil, now)
+	if err != nil || len(plan) != 3 || plan[1].ID != protocol.NotiSquadClear || plan[2].ID != protocol.NotiSquadSync || len(plan[2].Payload) != 2 {
+		t.Fatalf("CMD 1810 failed: err=%v plan=%+v", err, plan)
+	}
+
+	// 8. Monthly reset on next month 1st 06:00 clears purchases & adventure coins while preserving honor crystals & club level.
+	nextMonth := time.Date(2026, 12, 1, 6, 0, 0, 0, time.UTC)
+	stBeforeReset := st
+	stAfterReset, _, err := loadAdventureClub(ctx, store, acctID, nextMonth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stAfterReset.Purchases) != 0 || stAfterReset.AdventureCoins != 0 {
+		t.Fatalf("expected monthly reset of purchases & coins, got purchases=%v coins=%d", stAfterReset.Purchases, stAfterReset.AdventureCoins)
+	}
+	if stAfterReset.HonorCrystals != stBeforeReset.HonorCrystals || stAfterReset.ClubLevel != stBeforeReset.ClubLevel {
+		t.Fatalf("monthly reset should preserve honor crystals & club level")
+	}
+}
+
+func TestAdventureAllEightModulesDeepFunctionality(t *testing.T) {
+	ctx := context.Background()
+	day1 := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+
+	// --- Tab 1: Basic Info (Consecutive Login Days + Content Mastery + Zero-Overflow ACK 1395) ---
+	st, _, err := loadAdventureClub(ctx, store, acctID, day1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ConsecutiveLoginDays != 1 {
+		t.Fatalf("day1 login days=%d want 1", st.ConsecutiveLoginDays)
+	}
+	// Next day increments consecutive login streak to 2.
+	day2 := day1.AddDate(0, 0, 1)
+	st, _, err = loadAdventureClub(ctx, store, acctID, day2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ConsecutiveLoginDays != 2 {
+		t.Fatalf("day2 login days=%d want 2", st.ConsecutiveLoginDays)
+	}
+	// Dungeon clear increments ContentMastery[0] & weekly clear counter & populates HonorRankID.
+	clearPkts := ws.onAdventureDungeonClear(ctx, 20_000_000, day2)
+	var sawAchUpdate bool
+	for _, p := range clearPkts {
+		if p.ID == protocol.NotiAdventureAchievements {
+			sawAchUpdate = true
+		}
+	}
+	if !sawAchUpdate {
+		t.Fatalf("expected NOTI 2175 achievement update on dungeon clear")
+	}
+	st, col, _ := loadAdventureClub(ctx, store, acctID, day2)
+	if st.ContentMastery[0] != 1 {
+		t.Fatalf("ContentMastery[0]=%d want 1", st.ContentMastery[0])
+	}
+	ov := buildAdventureOverviewPayload(store, acctID, ws.role.WireID, aradAdventureServerID(ws), st, col, day2)
+	blob := protocol.EncodeAdventurerInfoBlob(ov)
+	if got := binary.LittleEndian.Uint32(blob[0x0010:0x0014]); got != 1 {
+		t.Fatalf("AdventurerInfo+0x10 (Optimal Clears)=%d want 1", got)
+	}
+	if got := binary.LittleEndian.Uint32(blob[0x0014:0x0018]); got != 2 {
+		t.Fatalf("AdventurerInfo+0x14 (Consecutive Login Days)=%d want 2", got)
+	}
+	if ov.HonorRankID == 0 {
+		t.Fatalf("expected non-zero HonorRankID after dungeon clear mastery")
+	}
+
+	// --- Tab 3: Achievements (CMD 1982 claim + CMD 1983 Main Challenge pin + NOTI 2175) ---
+	pinReq := make([]byte, 4)
+	binary.LittleEndian.PutUint32(pinReq, 8) // Lv.100 challenge ID 8
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAdventureMainChallengeSet, pinReq, day2)
+	if err != nil || len(plan) != 2 || plan[1].ID != protocol.CmdAdventureMainChallengeSet || len(plan[1].Payload) != 5 {
+		t.Fatalf("CMD 1983 failed: err=%v plan=%+v", err, plan)
+	}
+	if got := binary.LittleEndian.Uint32(plan[1].Payload[1:5]); got != 8 {
+		t.Fatalf("ACK 1983 mainChallengeID=%d want 8", got)
+	}
+
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureAchievementClaim, explorerClaimRequest(2, explorerJobLevelFirst), day2)
+	if err != nil || len(plan) == 0 || plan[0].ID != protocol.CmdAdventureAchievementClaim || plan[0].Payload[0] != 1 {
+		t.Fatalf("CMD 1982 did not claim Lv.100 Slayer achievement: err=%v plan=%+v", err, plan)
+	}
+	claims, err := store.ExplorerAchievementClaims(acctID)
+	if err != nil || claims.Objectives[explorerJobLevelFirst] != 9 || explorerPoints(claims) != 111 {
+		t.Fatalf("achievement tier/points not persisted: claims=%+v err=%v", claims, err)
+	}
+	after, _, err := loadAdventureClub(ctx, store, acctID, day2)
+	if err != nil || after.MainChallengeID != 8 || after.AdventureCoins != st.AdventureCoins {
+		t.Fatalf("claim altered pinned challenge or adventure coins: %+v err=%v", after, err)
+	}
+
+	// --- Tab 5: Arad Adventure 2020 (CMD 1833 Dispatch -> Timer Complete -> CMD 1835 Claim + Battle + Legacy) ---
+	dispatchReq := make([]byte, protocol.AradAdventureSubjugDispatchSize)
+	binary.LittleEndian.PutUint32(dispatchReq[0:4], 1)     // Oculus conquer tab 1
+	binary.LittleEndian.PutUint32(dispatchReq[4:8], 30001) // Dungeon 30001
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchReq, day2)
+	if err != nil || len(plan) != 3 || plan[0].ID != protocol.NotiAradAdventureBoard || len(plan[0].Payload) != 4+protocol.AradAdventureBoardSize || plan[2].ID != protocol.CmdAradAdventureSubjugDispatch || plan[2].Payload[0] != 1 {
+		t.Fatalf("CMD 1833 dispatch failed: err=%v plan=%+v", err, plan)
+	}
+	// Advance 90 seconds so slot transitions from state=1 (running) to state=2 (claimable).
+	later := day2.Add(90 * time.Second)
+	st, _, _ = loadAdventureClub(ctx, store, acctID, later)
+	if st.AradTabs[0].Slots[0].State != 2 {
+		t.Fatalf("expected Arad slot 0 (30001) to auto-complete to State=2, got %d", st.AradTabs[0].Slots[0].State)
+	}
+	claimSubjReq := make([]byte, 8)
+	binary.LittleEndian.PutUint32(claimSubjReq[0:4], 1)
+	binary.LittleEndian.PutUint32(claimSubjReq[4:8], 30001)
+	coinsBeforeSubj := st.AdventureCoins
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugClaim, claimSubjReq, later)
+	if err != nil {
+		t.Fatalf("CMD 1835 claim failed: %v", err)
+	}
+	st, _, _ = loadAdventureClub(ctx, store, acctID, later)
+	if st.AdventureCoins != coinsBeforeSubj+aradAdventureSubjugCoins || st.AradTabs[0].Slots[0].State != 0 || st.AradTabs[0].Slots[0].ClearCount != 1 || st.AradTotalRuns != 1 {
+		t.Fatalf("unexpected Arad subjug claim state: coins=%d state=%d clears=%d runs=%d", st.AdventureCoins, st.AradTabs[0].Slots[0].State, st.AradTabs[0].Slots[0].ClearCount, st.AradTotalRuns)
+	}
+	// Battle claim (CMD 1794) returns exact 19-byte ACK 1794 and awards Adventure Coins.
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureBattleClaim, []byte{1, 0, 0, 0}, later)
+	if err != nil {
+		t.Fatalf("CMD 1794 failed: %v", err)
+	}
+	lastPkt := plan[len(plan)-1]
+	if lastPkt.ID != protocol.CmdAradAdventureBattleClaim || len(lastPkt.Payload) != 19 || lastPkt.Payload[0] != 1 {
+		t.Fatalf("unexpected ACK 1794: id=%d len=%d", lastPkt.ID, len(lastPkt.Payload))
+	}
+	// Legacy Expedition CMD 1452 succeeds (no longer refused) and CMD 1453 awards coins.
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureExpeditionSet, []byte{1}, later)
+	if err != nil || len(plan) != 1 || plan[0].Payload[0] != 1 {
+		t.Fatalf("CMD 1452 should succeed, got err=%v plan=%+v", err, plan)
+	}
+
+	// --- Tab 6: Special Shop (CMD 1803 buy with Adventure Coins -> CMD 1804 dismiss/close) ---
+	specBuyReq := make([]byte, 4)
+	binary.LittleEndian.PutUint32(specBuyReq, 10327304) // cost 50 Adventure Coins
+	st, _, _ = loadAdventureClub(ctx, store, acctID, later)
+	coinsBeforeSpec := st.AdventureCoins
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureSpecialShopBuy, specBuyReq, later)
+	if err != nil {
+		t.Fatalf("CMD 1803 failed: %v", err)
+	}
+	st, _, _ = loadAdventureClub(ctx, store, acctID, later)
+	if st.AdventureCoins != coinsBeforeSpec-50 || st.SpecialShopPurchases[10327304] != 1 {
+		t.Fatalf("special shop buy mismatch: coins=%d bought=%d", st.AdventureCoins, st.SpecialShopPurchases[10327304])
+	}
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureSpecialShopQuery, nil, later)
+	if err != nil || len(plan) != 2 || plan[1].ID != protocol.NotiAdventureSpecialShop || binary.LittleEndian.Uint32(plan[1].Payload[0:4]) != 0 {
+		t.Fatalf("CMD 1804 dismiss failed: err=%v plan=%+v", err, plan)
+	}
+
+	// --- Tab 7: Weekly Dungeon Info (CMD 782 Char Order + Weekly Thursday Reset) ---
+	orderReq := []byte{1, 0, 1, 7, 0, 0, 0}
+	orderReq = append(orderReq, []byte("HeroOne")...)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureCharOrder, orderReq, later)
+	if err != nil || len(plan) != 1 || plan[0].Payload[0] != 1 {
+		t.Fatalf("CMD 782 failed: err=%v plan=%+v", err, plan)
+	}
+	st, _, _ = loadAdventureClub(ctx, store, acctID, later)
+	if len(st.CharOrder) != 1 || st.CharOrder[0] != "HeroOne" {
+		t.Fatalf("char order not persisted: %v", st.CharOrder)
+	}
+	// Next Thursday 06:00 resets weekly clears.
+	nextThu := time.Date(2026, 12, 3, 6, 0, 0, 0, time.UTC)
+	stNextWeek, _, _ := loadAdventureClub(ctx, store, acctID, nextThu)
+	if len(stNextWeek.WeeklyClears) != 0 {
+		t.Fatalf("expected weekly clears reset on Thursday 06:00, got %v", stNextWeek.WeeklyClears)
+	}
+
+	// --- Tab 8: Elite Characters / Squad (CMD 1718 decode/persist + CMD 1810 real NOTI 1889 sync) ---
+	squadBlob := make([]byte, protocol.SquadSaveBlobSize)
+	// Slot 0: Account character index 2
+	squadBlob[0x10] = 0
+	binary.LittleEndian.PutUint32(squadBlob[0x27:0x2b], 2)
+	// Slot 1: APC ID 11
+	squadBlob[0x11] = 1
+	binary.LittleEndian.PutUint32(squadBlob[0x1b:0x1f], 11)
+	binary.LittleEndian.PutUint32(squadBlob[0x2b:0x2f], 0xFFFFFFFF)
+	// Slot 2: Empty
+	squadBlob[0x12] = 0
+	binary.LittleEndian.PutUint32(squadBlob[0x2f:0x33], 0xFFFFFFFF)
+
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdSquadSave, squadBlob, later)
+	if err != nil || len(plan) != 3 || plan[2].ID != protocol.NotiSquadSync {
+		t.Fatalf("CMD 1718 failed: err=%v plan=%+v", err, plan)
+	}
+	// Verify NOTI 1889 payload carries 1 char slot (idx=2, type=1) and 1 APC slot (idx=11, type=2):
+	// [01, 02, 01, 00, 01, 0b, 02, 00] (8 bytes).
+	wantSync := []byte{1, 2, 1, 0, 1, 11, 2, 0}
+	if string(plan[2].Payload) != string(wantSync) {
+		t.Fatalf("NOTI 1889 payload=%x want %x", plan[2].Payload, wantSync)
+	}
+	// Verify CMD 1810 query returns the persisted squad slots.
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdSquadQuery, nil, later)
+	if err != nil || len(plan) != 3 || string(plan[2].Payload) != string(wantSync) {
+		t.Fatalf("CMD 1810 persisted sync mismatch: err=%v payload=%x", err, plan[2].Payload)
+	}
+}
+
+func TestAradAdventureMercSummon(t *testing.T) {
+	ctx := context.Background()
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	now := time.Date(2026, 11, 29, 7, 3, 0, 0, time.UTC)
+
+	findPkt := func(plan []outboundPacket, kind byte, id uint16) (outboundPacket, bool) {
+		for _, p := range plan {
+			if p.Kind == kind && p.ID == id {
+				return p, true
+			}
+		}
+		return outboundPacket{}, false
+	}
+
+	// 1. Live-capture free first-time 10+1 gem summon:
+	// CMD 1801 payload 01000000000000000000000000000000 (Blowfish 16B padded, summonType=1).
+	freeReq := make([]byte, 16)
+	binary.LittleEndian.PutUint32(freeReq[0:4], protocol.AradMercSummonRuby10)
+	plan, _, err := ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("live-free-10"), freeReq, now)
+	if err != nil {
+		t.Fatalf("free 10+1 summon error: %v", err)
+	}
+	ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureAction1)
+	if !ok {
+		t.Fatalf("missing ACK 1801 in plan: %+v", plan)
+	}
+	if len(ack.Payload) != 1+4+11*17 || ack.Payload[0] != 1 {
+		t.Fatalf("unexpected ACK 1801 payload: len=%d first=%d want=%d", len(ack.Payload), ack.Payload[0], 1+4+11*17)
+	}
+	if cnt := binary.LittleEndian.Uint32(ack.Payload[1:5]); cnt != 11 {
+		t.Fatalf("expected 11 summon results, got %d", cnt)
+	}
+	infoPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || len(infoPkt.Payload) != 11 || infoPkt.Payload[8] != 1 || infoPkt.Payload[9] != 1 {
+		t.Fatalf("expected NOTI 1883 with tutorialDone=1 and firstFreeUsed=1, got ok=%v payload=%x", ok, infoPkt.Payload)
+	}
+	idxOf := func(plan []outboundPacket, kind byte, id uint16) int {
+		for i, p := range plan {
+			if p.Kind == kind && p.ID == id {
+				return i
+			}
+		}
+		return -1
+	}
+	regIdx := idxOf(plan, 0, protocol.NotiAradAdventureRegions)
+	listIdx := idxOf(plan, 0, protocol.NotiAradAdventureMercList)
+	if regIdx < 0 || listIdx < 0 || regIdx >= listIdx {
+		t.Fatalf("expected NOTI 1881 before NOTI 1882 on CMD 1801, got regIdx=%d listIdx=%d", regIdx, listIdx)
+	}
+	listPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureMercList)
+	if !ok || len(listPkt.Payload) < 8+protocol.AradAdventureMercRecordSize {
+		t.Fatalf("expected NOTI 1882 with summoned mercs, got ok=%v len=%d", ok, len(listPkt.Payload))
+	}
+
+	// Entry restore must also emit persisted NOTI 1882 and NOTI 1883.
+	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
+	entryInfo, ok := findPkt(entryPkts, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || len(entryInfo.Payload) != 11 || entryInfo.Payload[8] != 1 || entryInfo.Payload[9] != 1 {
+		t.Fatalf("entry restore missing NOTI 1883 tutorialDone=1 & firstFreeUsed=1: ok=%v payload=%x", ok, entryInfo.Payload)
+	}
+	entryList, ok := findPkt(entryPkts, 0, protocol.NotiAradAdventureMercList)
+	if !ok || binary.LittleEndian.Uint32(entryList.Payload[4:8]) == 0 {
+		t.Fatalf("entry restore missing persisted mercs in NOTI 1882: ok=%v", ok)
+	}
+
+	// Second click of ruby_10 with 0 Gems/Tickets must be refused with 0x010f (insufficient).
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("second-free-10"), freeReq, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("second ruby_10 returned unexpected err: %v", err)
+	}
+	ack, ok = findPkt(plan, 1, protocol.CmdAradAdventureAction1)
+	if !ok || len(ack.Payload) != 3 || ack.Payload[0] != 0 || binary.LittleEndian.Uint16(ack.Payload[1:3]) != protocol.AradMercSummonErrInsufficient {
+		t.Fatalf("expected refusal 0x010f, got %x", ack.Payload)
+	}
+
+	// 2. Gold 10+1 summon (summonType=2): requires 100,000 Gold, enforces weekly limit 1.
+	goldReq := make([]byte, 16)
+	binary.LittleEndian.PutUint32(goldReq[0:4], protocol.AradMercSummonGold10)
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("gold-short"), goldReq, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("short gold summon err: %v", err)
+	}
+	if ack, _ := findPkt(plan, 1, protocol.CmdAradAdventureAction1); len(ack.Payload) != 3 || binary.LittleEndian.Uint16(ack.Payload[1:3]) != protocol.AradMercSummonErrInsufficient {
+		t.Fatalf("expected insufficient gold refusal 0x010f, got %x", ack.Payload)
+	}
+
+	// Seed 500,000 Gold, 3 Summon Tickets (10316385), and 15 Adventure Rubies (10316361).
+	savedChar, _, err := store.CommitCharacterEvent(ctx, acctID, ws.role.ID, ws.role.ConfigVersion, "seed-summon-currency", "test_seed", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, err
+		}
+		b.Gold = 500_000
+		b.Items = append(b.Items,
+			inventory.BagItem{Slot: 16, Template: 10316385, Amount: 3},
+			inventory.BagItem{Slot: 17, Template: 10316361, Amount: 15},
+		)
+		ns, err := inventory.SaveBag(current.State, b)
+		return ns, json.RawMessage(`{}`), err
+	})
+	if err != nil {
+		t.Fatalf("commit seed currency: %v", err)
+	}
+	savedChar.WireID = ws.role.WireID
+	ws.role = savedChar
+
+	// Space 0x2a restore must report both Rubies (10316361=15) and Tickets (10316385=3).
+	// 10316361 = 0x009d6a29 (actually 10316361 = 0x009d6a49 LE [49 6a 9d 00]), 10316385 = 0x009d6a61 LE [61 6a 9d 00].
+	var rubyLE, ticketLE [4]byte
+	binary.LittleEndian.PutUint32(rubyLE[:], 10316361)
+	binary.LittleEndian.PutUint32(ticketLE[:], 10316385)
+	if djRestore, err := danjiSpaceRestorePayload(ws.role.State); err != nil || !bytes.Contains(djRestore, rubyLE[:]) || !bytes.Contains(djRestore, ticketLE[:]) {
+		t.Fatalf("expected Space 0x2a to mirror ruby (10316361) & ticket (10316385): err=%v len=%d", err, len(djRestore))
+	}
+
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("gold-ok"), goldReq, now.Add(3*time.Second))
+	if err != nil {
+		t.Fatalf("gold 10+1 summon error: %v", err)
+	}
+	if ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureAction1); !ok || len(ack.Payload) != 1+4+11*17 || ack.Payload[0] != 1 {
+		t.Fatalf("expected 11-entry gold summon ACK, got ok=%v len=%d", ok, len(ack.Payload))
+	}
+	afterGoldBag, _ := inventory.ReadBag(ws.role.State)
+	if afterGoldBag.Gold != 400_000 {
+		t.Fatalf("expected Gold 400000 after 100000 deduction, got %d", afterGoldBag.Gold)
+	}
+	if invPkt, ok := findPkt(plan, 0, 14); !ok || len(invPkt.Payload) == 0 {
+		t.Fatalf("expected NOTI 14 gold update packet")
+	}
+
+	// Second gold summon same week must fail with weekly limit 0x00f6.
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("gold-limit"), goldReq, now.Add(4*time.Second))
+	if err != nil {
+		t.Fatalf("second gold summon err: %v", err)
+	}
+	if ack, _ := findPkt(plan, 1, protocol.CmdAradAdventureAction1); len(ack.Payload) != 3 || binary.LittleEndian.Uint16(ack.Payload[1:3]) != protocol.AradMercSummonErrWeeklyLimit {
+		t.Fatalf("expected weekly limit refusal 0x00f6, got %x", ack.Payload)
+	}
+
+	// 3. Ruby 1x (summonType=0) consumes Ticket first (3 -> 2), leaving Rubies at 15.
+	ruby1Req := make([]byte, 16)
+	binary.LittleEndian.PutUint32(ruby1Req[0:4], protocol.AradMercSummonRuby1)
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("ruby-1-ticket"), ruby1Req, now.Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("ruby_1 ticket summon err: %v", err)
+	}
+	if ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureAction1); !ok || len(ack.Payload) != 1+4+17 || ack.Payload[0] != 1 {
+		t.Fatalf("expected 22-byte ruby_1 ACK, got ok=%v len=%d", ok, len(ack.Payload))
+	}
+	afterTicketBag, _ := inventory.ReadBag(ws.role.State)
+	if got := bagTemplateTotal(afterTicketBag, 10316385); got != 2 {
+		t.Fatalf("expected 2 tickets remaining, got %d", got)
+	}
+	if got := bagTemplateTotal(afterTicketBag, 10316361); got != 15 {
+		t.Fatalf("expected 15 rubies untouched when ticket available, got %d", got)
+	}
+
+	// 4. Paid Ruby 10+1 (tickets only has 2 < 10 -> consumes 10 Rubies: 15 -> 5).
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureAction1, []byte("ruby-10-paid"), freeReq, now.Add(6*time.Second))
+	if err != nil {
+		t.Fatalf("paid ruby_10 summon err: %v", err)
+	}
+	if ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureAction1); !ok || len(ack.Payload) != 1+4+11*17 || ack.Payload[0] != 1 {
+		t.Fatalf("expected 192-byte ruby_10 ACK, got ok=%v len=%d", ok, len(ack.Payload))
+	}
+	afterRubyBag, _ := inventory.ReadBag(ws.role.State)
+	if got := bagTemplateTotal(afterRubyBag, 10316361); got != 5 {
+		t.Fatalf("expected 5 rubies remaining, got %d", got)
+	}
+
+	// 5. CMD 1805 (tab open / reward claim) must emit NOTI 1881 before NOTI 1969 and keep ACK 1805 last.
+	claimPlan, _, err := ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureRewardClaim, []byte("tab-open-1805"), nil, now.Add(7*time.Second))
+	if err != nil {
+		t.Fatalf("CMD 1805 err: %v", err)
+	}
+	claimRegIdx := idxOf(claimPlan, 0, protocol.NotiAradAdventureRegions)
+	claimBoardIdx := idxOf(claimPlan, 0, protocol.NotiAradAdventureBoard)
+	if claimRegIdx < 0 || claimBoardIdx < 0 || claimRegIdx >= claimBoardIdx {
+		t.Fatalf("expected NOTI 1881 before NOTI 1969 on CMD 1805, got regIdx=%d boardIdx=%d", claimRegIdx, claimBoardIdx)
+	}
+	claimInfo, ok := findPkt(claimPlan, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || len(claimInfo.Payload) != 11 || claimInfo.Payload[8] != 1 || claimInfo.Payload[9] != 1 {
+		t.Fatalf("expected NOTI 1883 with tutorialDone=1 and firstFreeUsed=1 on CMD 1805, got ok=%v payload=%x", ok, claimInfo.Payload)
+	}
+	if last := claimPlan[len(claimPlan)-1]; last.Kind != 1 || last.ID != protocol.CmdAradAdventureRewardClaim {
+		t.Fatalf("expected ACK 1805 last, got %+v", last)
+	}
+}
+
+func TestAradAdventureSubjugationLimitedDungeonAndGabrielFlows(t *testing.T) {
+	ctx := context.Background()
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+
+	findPkt := func(plan []outboundPacket, kind byte, id uint16) (outboundPacket, bool) {
+		for _, p := range plan {
+			if p.Kind == kind && p.ID == id {
+				return p, true
+			}
+		}
+		return outboundPacket{}, false
+	}
+
+	// 1. Fresh entry packets: activeTab=1, Oculus 30001..30007, Exile 30008..30014,
+	//    NOTI 1970 usedCount=0, NOTI 1881 limitDailyCleared=0, NOTI 1884 enabled=1 with real Costs.
+	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
+	board, ok := findPkt(entryPkts, 0, protocol.NotiAradAdventureBoard)
+	if !ok || binary.LittleEndian.Uint32(board.Payload[0:4]) != 1 {
+		t.Fatalf("NOTI 1969 activeTab=%v", ok)
+	}
+	if dgn0 := binary.LittleEndian.Uint32(board.Payload[4+0x10 : 4+0x14]); dgn0 != 30001 {
+		t.Fatalf("Oculus slot 0 AreaID=%d want 30001", dgn0)
+	}
+	if dgnExile := binary.LittleEndian.Uint32(board.Payload[4+protocol.AradAdventureTabSize+0x10 : 4+protocol.AradAdventureTabSize+0x14]); dgnExile != 30008 {
+		t.Fatalf("Exile slot 0 AreaID=%d want 30008", dgnExile)
+	}
+	mercs, ok := findPkt(entryPkts, 0, protocol.NotiAradAdventureMercs)
+	if !ok || binary.LittleEndian.Uint32(mercs.Payload[0:4]) != 30001 || binary.LittleEndian.Uint32(mercs.Payload[4:8]) != 0 {
+		t.Fatalf("NOTI 1970 should report 0 used for 30001, got (%d,%d)", binary.LittleEndian.Uint32(mercs.Payload[0:4]), binary.LittleEndian.Uint32(mercs.Payload[4:8]))
+	}
+	shop, ok := findPkt(entryPkts, 0, protocol.NotiAdventureSpecialShop)
+	if !ok || binary.LittleEndian.Uint32(shop.Payload[0:4]) != 1 || binary.LittleEndian.Uint32(shop.Payload[4:8]) != 0 || binary.LittleEndian.Uint32(shop.Payload[20:24]) != 50 {
+		t.Fatalf("unexpected NOTI 1884 header/item0: %x", shop.Payload)
+	}
+
+	// 2. CMD 1833 dispatch on (1, 30001) emits NOTI 1969 BEFORE ACK 1833 and sets State=1 + Parties.
+	dispatchReq := make([]byte, protocol.AradAdventureSubjugDispatchSize)
+	binary.LittleEndian.PutUint32(dispatchReq[0:4], 1)
+	binary.LittleEndian.PutUint32(dispatchReq[4:8], 30001)
+	binary.LittleEndian.PutUint32(dispatchReq[8:12], 1)
+	binary.LittleEndian.PutUint32(dispatchReq[12:16], uint32(ws.role.ID))
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchReq, now)
+	if err != nil {
+		t.Fatalf("CMD 1833 err: %v", err)
+	}
+	boardIdx, ackIdx := -1, -1
+	for i, p := range plan {
+		if p.Kind == 0 && p.ID == protocol.NotiAradAdventureBoard {
+			boardIdx = i
+		}
+		if p.Kind == 1 && p.ID == protocol.CmdAradAdventureSubjugDispatch {
+			ackIdx = i
+		}
+	}
+	if boardIdx < 0 || ackIdx < 0 || boardIdx >= ackIdx {
+		t.Fatalf("NOTI 1969 (%d) must precede ACK 1833 (%d)", boardIdx, ackIdx)
+	}
+	if state := binary.LittleEndian.Uint32(plan[boardIdx].Payload[4+0x08+0x44 : 4+0x08+0x48]); state != 1 {
+		t.Fatalf("expected dispatched slot+0x44 State=1, got %d", state)
+	}
+	if merPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureMercs); !ok || binary.LittleEndian.Uint32(merPkt.Payload[4:8]) != 1 {
+		t.Fatalf("expected NOTI 1970 usedCount=1 for 30001")
+	}
+
+	// 3. CMD 1834 stop resets State=0 and refunds weekly entrance count to 0.
+	stopReq := make([]byte, 8)
+	binary.LittleEndian.PutUint32(stopReq[0:4], 1)
+	binary.LittleEndian.PutUint32(stopReq[4:8], 30001)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugStop, stopReq, now.Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("CMD 1834 err: %v", err)
+	}
+	if merPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureMercs); !ok || binary.LittleEndian.Uint32(merPkt.Payload[4:8]) != 0 {
+		t.Fatalf("expected CMD 1834 to refund NOTI 1970 usedCount back to 0")
+	}
+
+	// 4. Limited Dungeon CMD 1793 (1, 20001, 2) -> CMD 1794 win updates limitDailyCleared=1 & returns exact ACK 1794.
+	bStart := make([]byte, 12)
+	binary.LittleEndian.PutUint32(bStart[0:4], 1)
+	binary.LittleEndian.PutUint32(bStart[4:8], 20001)
+	binary.LittleEndian.PutUint32(bStart[8:12], 2)
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureBattleStart, []byte("limit-start"), bStart, now)
+	if err != nil {
+		t.Fatalf("CMD 1793 err: %v", err)
+	}
+	bEnd := make([]byte, 4)
+	binary.LittleEndian.PutUint32(bEnd, 1)
+	plan, _, err = ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureBattleClaim, []byte("limit-end"), bEnd, now.Add(45*time.Second))
+	if err != nil {
+		t.Fatalf("CMD 1794 err: %v", err)
+	}
+	regPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureRegions)
+	if !ok || binary.LittleEndian.Uint32(regPkt.Payload[4:8]) != 1 {
+		t.Fatalf("expected NOTI 1881 limitDailyCleared=1 after limited dungeon win, got ok=%v", ok)
+	}
+	ack1794, ok := findPkt(plan, 1, protocol.CmdAradAdventureBattleClaim)
+	if !ok || len(ack1794.Payload) != 19 || ack1794.Payload[0] != 1 || ack1794.Payload[1] != 1 {
+		t.Fatalf("unexpected ACK 1794: ok=%v payload=%x", ok, ack1794.Payload)
+	}
+	if elapsed := binary.LittleEndian.Uint32(ack1794.Payload[3:7]); elapsed != 45 {
+		t.Fatalf("ACK 1794 elapsed=%d want 45", elapsed)
+	}
+	if earned := binary.LittleEndian.Uint32(ack1794.Payload[7:11]); earned != 60 {
+		t.Fatalf("ACK 1794 earnedCoins=%d want 60", earned)
+	}
+
+	// Next day 06:00 resets daily limit clear counter back to 0.
+	nextDay := time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC)
+	stNextDay, _, _ := loadAdventureClub(ctx, store, acctID, nextDay)
+	if stNextDay.AradLimitDailyCleared != 0 {
+		t.Fatalf("expected daily limit counter reset at 06:00, got %d", stNextDay.AradLimitDailyCleared)
+	}
+
+	// 5. CMD 1795 Ability Enhancement upgrade + reset returns exact 5-byte ACK 1795.
+	abUp := make([]byte, 8)
+	binary.LittleEndian.PutUint32(abUp[0:4], 1)
+	binary.LittleEndian.PutUint32(abUp[4:8], 3)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventurePartySet, abUp, nextDay)
+	if err != nil {
+		t.Fatalf("CMD 1795 upgrade err: %v", err)
+	}
+	ack1795, ok := findPkt(plan, 1, protocol.CmdAradAdventurePartySet)
+	if !ok || len(ack1795.Payload) != 5 || binary.LittleEndian.Uint32(ack1795.Payload[1:5]) != 1 {
+		t.Fatalf("unexpected ACK 1795 upgrade: ok=%v payload=%x", ok, ack1795.Payload)
+	}
+	abReset := make([]byte, 6)
+	binary.LittleEndian.PutUint32(abReset[0:4], 4)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventurePartySet, abReset, nextDay)
+	if err != nil {
+		t.Fatalf("CMD 1795 reset err: %v", err)
+	}
+	ack1795Reset, ok := findPkt(plan, 1, protocol.CmdAradAdventurePartySet)
+	if !ok || len(ack1795Reset.Payload) != 5 || binary.LittleEndian.Uint32(ack1795Reset.Payload[1:5]) != 4 {
+		t.Fatalf("unexpected ACK 1795 reset: ok=%v payload=%x", ok, ack1795Reset.Payload)
+	}
+}
+
+func TestAradAdventureTutorialAutoHealLegacyState(t *testing.T) {
+	ctx := context.Background()
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+	findPkt := func(plan []outboundPacket, kind byte, id uint16) (outboundPacket, bool) {
+		for _, p := range plan {
+			if p.Kind == kind && p.ID == id {
+				return p, true
+			}
+		}
+		return outboundPacket{}, false
+	}
+
+	st, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatalf("initial loadAdventureClub err: %v", err)
+	}
+	st.AradFirstFreeSummonUsed = true
+	st.AradTutorialDone = false
+	if err := saveAdventureClub(store, acctID, st); err != nil {
+		t.Fatalf("saveAdventureClub err: %v", err)
+	}
+
+	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
+	entryInfo, ok := findPkt(entryPkts, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || len(entryInfo.Payload) != 11 || entryInfo.Payload[8] != 1 || entryInfo.Payload[9] != 1 {
+		t.Fatalf("expected auto-healed NOTI 1883 tutorialDone=1 & firstFreeUsed=1, got ok=%v payload=%x", ok, entryInfo.Payload)
+	}
+
+	healed, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatalf("reloaded loadAdventureClub err: %v", err)
+	}
+	if !healed.AradTutorialDone {
+		t.Fatalf("expected AradTutorialDone=true persisted after auto-heal")
+	}
+
+	cmd1832 := []byte{0x23, 0xdb, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0}
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureTutorial, cmd1832, now)
+	if err != nil {
+		t.Fatalf("CMD 1832 err: %v", err)
+	}
+	tutInfo, ok := findPkt(plan, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || len(tutInfo.Payload) != 11 || tutInfo.Payload[8] != 1 {
+		t.Fatalf("expected NOTI 1883 tutorialDone=1 on CMD 1832, got ok=%v payload=%x", ok, tutInfo.Payload)
+	}
+}
+
+func TestAradAdventureMyCharsAbilitiesPresetsAndManageFlows(t *testing.T) {
+	ctx := context.Background()
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	now := time.Date(2026, 11, 29, 13, 0, 0, 0, time.UTC)
+
+	findPkt := func(plan []outboundPacket, kind byte, id uint16) (outboundPacket, bool) {
+		for _, p := range plan {
+			if p.Kind == kind && p.ID == id {
+				return p, true
+			}
+		}
+		return outboundPacket{}, false
+	}
+
+	// Seed an unadvanced Swordman (adv=0 -> skipped) and an unadvanced Dark Knight (job=9, adv=0 -> treated as grow=1).
+	unadvState, _ := json.Marshal(character.State{Level: 10, Advancement: 0})
+	if _, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "BaseNoAdv",
+		Profession:    0,
+		ConfigVersion: ws.role.ConfigVersion,
+		State:         unadvState,
+	}, 20); err != nil {
+		t.Fatal(err)
+	}
+	dkRole, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "DarkKnightZero",
+		Profession:    9,
+		ConfigVersion: ws.role.ConfigVersion,
+		State:         unadvState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CMD 1800 (RequestServerChars serverID=1) emits NOTI 1880 with HeroOne + DarkKnightZero (2 records, skips BaseNoAdv).
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureModeToggle, []byte{1}, now)
+	if err != nil {
+		t.Fatalf("CMD 1800 failed: %v", err)
+	}
+	charPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureCharList)
+	if !ok || len(charPkt.Payload) != 8+2*protocol.AradAdventureMercRecordSize {
+		t.Fatalf("expected 2 records in NOTI 1880, got ok=%v len=%d", ok, len(charPkt.Payload))
+	}
+	if ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureModeToggle); !ok || len(ack.Payload) != 1 || ack.Payload[0] != 1 {
+		t.Fatalf("expected 1-byte ACK 1800, got ok=%v payload=%x", ok, ack.Payload)
+	}
+	rec1 := charPkt.Payload[8+protocol.AradAdventureMercRecordSize:]
+	if binary.LittleEndian.Uint32(rec1[1:5]) != uint32(dkRole.ID) || rec1[0x2b] != 9 || rec1[0x2c] != 1 {
+		t.Fatalf("expected Dark Knight fallback grow=1, got id=%d job=%d grow=%d",
+			binary.LittleEndian.Uint32(rec1[1:5]), rec1[0x2b], rec1[0x2c])
+	}
+
+	// 2. CMD 1795 (Ability Enhancement) clamps max 40 & total points, emits NOTI 1878, and reset restores full points.
+	stInit, _, _ := loadAdventureClub(ctx, store, acctID, now)
+	totalPts := aradAbilityTotalPoints(stInit)
+	upReq := make([]byte, 8)
+	binary.LittleEndian.PutUint32(upReq[0:4], 0)
+	binary.LittleEndian.PutUint32(upReq[4:8], 50) // exceeds max 40 -> clamped to min(40, totalPts)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventurePartySet, upReq, now)
+	if err != nil {
+		t.Fatalf("CMD 1795 upgrade failed: %v", err)
+	}
+	abPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureAbilities)
+	if !ok || len(abPkt.Payload) != 12 {
+		t.Fatalf("expected 12B NOTI 1878 on CMD 1795, got ok=%v len=%d", ok, len(abPkt.Payload))
+	}
+	wantLv0 := uint32(40)
+	if totalPts < wantLv0 {
+		wantLv0 = totalPts
+	}
+	gotAvail := binary.LittleEndian.Uint32(abPkt.Payload[0:4])
+	gotLv0 := uint32(binary.LittleEndian.Uint16(abPkt.Payload[4:6]))
+	if gotLv0 != wantLv0 || gotAvail != totalPts-wantLv0 {
+		t.Fatalf("NOTI 1878 mismatch: avail=%d lv0=%d want avail=%d lv0=%d", gotAvail, gotLv0, totalPts-wantLv0, wantLv0)
+	}
+
+	resetReq := make([]byte, 6)
+	binary.LittleEndian.PutUint32(resetReq[0:4], 4)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventurePartySet, resetReq, now)
+	if err != nil {
+		t.Fatalf("CMD 1795 reset failed: %v", err)
+	}
+	abPkt, ok = findPkt(plan, 0, protocol.NotiAradAdventureAbilities)
+	if !ok || binary.LittleEndian.Uint32(abPkt.Payload[0:4]) != totalPts || binary.LittleEndian.Uint16(abPkt.Payload[4:6]) != 0 {
+		t.Fatalf("NOTI 1878 after reset mismatch: ok=%v payload=%x", ok, abPkt.Payload)
+	}
+
+	// 3. CMD 1798 (Save Preset) + CMD 1799 (Rename Preset -> 1-byte ACK) + CMD 1798 preserves name.
+	saveReq := make([]byte, protocol.AradAdventurePresetSize)
+	binary.LittleEndian.PutUint32(saveReq[0:4], 1)
+	saveReq[0x19] = 1
+	binary.LittleEndian.PutUint32(saveReq[0x1a:0x1e], uint32(ws.role.ID))
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureFormation, saveReq, now)
+	if err != nil {
+		t.Fatalf("CMD 1798 save failed: %v", err)
+	}
+	if _, ok := findPkt(plan, 0, protocol.NotiAradAdventurePresets); !ok {
+		t.Fatalf("expected NOTI 1879 on CMD 1798")
+	}
+
+	renameReq := make([]byte, 8+len("BossTeam"))
+	binary.LittleEndian.PutUint32(renameReq[0:4], 1)
+	binary.LittleEndian.PutUint32(renameReq[4:8], uint32(len("BossTeam")))
+	copy(renameReq[8:], "BossTeam")
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureMercRecruit, renameReq, now)
+	if err != nil {
+		t.Fatalf("CMD 1799 rename failed: %v", err)
+	}
+	ack1799, ok := findPkt(plan, 1, protocol.CmdAradAdventureMercRecruit)
+	if !ok || len(ack1799.Payload) != 1 || ack1799.Payload[0] != 1 {
+		t.Fatalf("expected 1-byte ACK 1799, got ok=%v payload=%x", ok, ack1799.Payload)
+	}
+	// Saving slot 1 again with zeroed name bytes [4:25] must preserve "BossTeam".
+	saveReq[0x1a] = byte(dkRole.ID)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureFormation, saveReq, now)
+	if err != nil {
+		t.Fatalf("second CMD 1798 save failed: %v", err)
+	}
+	presetPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventurePresets)
+	if !ok {
+		t.Fatalf("expected NOTI 1879 on second CMD 1798")
+	}
+	entry1 := presetPkt.Payload[4+protocol.AradAdventurePresetSize : 4+2*protocol.AradAdventurePresetSize]
+	gotName := string(bytes.TrimRight(entry1[4:25], "\x00"))
+	if gotName != "BossTeam" || entry1[0x1a] != byte(dkRole.ID) {
+		t.Fatalf("preset 1 mismatch after second save: name=%q partyByte=%d", gotName, entry1[0x1a])
+	}
+
+	// 4. CMD 1836 & CMD 1802 work for both Mercenaries (NOTI 1882) and My Characters (NOTI 1880).
+	stMut, _, _ := loadAdventureClub(ctx, store, acctID, now)
+	stMut.AradGrowCapsules = 5
+	stMut.AradMercs = []persistedAradMerc{{UID: 77, Job: 0, GrowType: 1, Grade: 1, Level: 1, Power: 8918}}
+	if err := saveAdventureClub(store, acctID, stMut); err != nil {
+		t.Fatal(err)
+	}
+	// Promote merc 77 via CMD 1836.
+	promMerc := make([]byte, 9)
+	promMerc[0] = 0
+	binary.LittleEndian.PutUint32(promMerc[1:5], 0)
+	binary.LittleEndian.PutUint32(promMerc[5:9], 77)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugStart, promMerc, now)
+	if err != nil {
+		t.Fatalf("CMD 1836 merc failed: %v", err)
+	}
+	mercPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureMercList)
+	if !ok || len(mercPkt.Payload) != 8+protocol.AradAdventureMercRecordSize || binary.LittleEndian.Uint32(mercPkt.Payload[8+0x3d:8+0x41]) != 1 {
+		t.Fatalf("expected merc PromoteTier=1 in NOTI 1882, got ok=%v len=%d", ok, len(mercPkt.Payload))
+	}
+
+	// Feed character HeroOne via CMD 1802.
+	feedChar := make([]byte, 13)
+	feedChar[0] = 1
+	binary.LittleEndian.PutUint32(feedChar[1:5], uint32(ws.role.ID))
+	binary.LittleEndian.PutUint32(feedChar[5:9], 0)
+	binary.LittleEndian.PutUint32(feedChar[9:13], 2)
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureAction2, feedChar, now)
+	if err != nil {
+		t.Fatalf("CMD 1802 char feed failed: %v", err)
+	}
+	feedCharPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureCharList)
+	if !ok {
+		t.Fatalf("expected NOTI 1880 on CMD 1802 char feed")
+	}
+	heroRec := feedCharPkt.Payload[8 : 8+protocol.AradAdventureMercRecordSize]
+	if binary.LittleEndian.Uint32(heroRec[0x31:0x35]) != 20 {
+		t.Fatalf("expected HeroOne exp=20 after feeding 2 capsules, got %d", binary.LittleEndian.Uint32(heroRec[0x31:0x35]))
+	}
+	infoAfterFeed, ok := findPkt(plan, 0, protocol.NotiAradAdventureSummonInfo)
+	if !ok || binary.LittleEndian.Uint32(infoAfterFeed.Payload[0:4]) != 3 {
+		t.Fatalf("expected 3 grow capsules remaining in NOTI 1883, got ok=%v", ok)
+	}
+}
+
+func TestAdventurePacketsOnEntryWithContextUsesServerIDAndEquipment(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 40, 1)
+	now := time.Unix(1700000000, 0).UTC()
+
+	lootCat, err := catalog.LoadLoot("../../configs/us100/loot.generated.json")
+	if err != nil {
+		t.Fatalf("load loot catalog: %v", err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog("../../configs/us100/equipment.generated.json", lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatalf("load equipment catalog: %v", err)
+	}
+	ctx := context.Background()
+	worn := []inventory.BagEquipment{
+		{Slot: 13, Template: 500330547},
+		{Slot: 26, Template: 500990710, CreatureID: 1},
+		{Slot: 12, Template: 100050897, Upgrade: 15},
+		{Slot: 14, Template: 100050898, Upgrade: 15},
+		{Slot: 15, Template: 100050899, Upgrade: 15},
+		{Slot: 16, Template: 100050867, Upgrade: 15},
+		{Slot: 17, Template: 100050882, Upgrade: 15},
+		{Slot: 18, Template: 100050891, Upgrade: 15},
+		{Slot: 19, Template: 100050892, Upgrade: 15},
+		{Slot: 20, Template: 100050893, Upgrade: 15},
+		{Slot: 21, Template: 100050894, Upgrade: 15},
+		{Slot: 22, Template: 100050895, Upgrade: 15},
+	}
+	bag := inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Worn:    worn,
+		WornAvatars: []inventory.BagEquipment{
+			{Slot: 8, Template: 42215},
+			{Slot: 9, Template: 501590378},
+			{Slot: 10, Template: 501600810},
+			{Slot: 0, Template: 42601, CloneTemplate: 101550957},
+			{Slot: 1, Template: 42603, CloneTemplate: 101561096},
+			{Slot: 2, Template: 42605, CloneTemplate: 101570856},
+			{Slot: 3, Template: 42609, CloneTemplate: 101501116},
+			{Slot: 4, Template: 42611, CloneTemplate: 101511276},
+			{Slot: 5, Template: 42615, CloneTemplate: 101541032},
+			{Slot: 6, Template: 42607, CloneTemplate: 101520917},
+			{Slot: 7, Template: 42613, CloneTemplate: 101530876},
+		},
+	}
+	role, _, err := store.CommitCharacterEvent(ctx, acctID, ws.role.ID, ws.role.ConfigVersion, "test_equip_loadout", "test_equip", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		nextState, saveErr := inventory.SaveBag(current.State, bag)
+		if saveErr != nil {
+			return nil, nil, saveErr
+		}
+		return nextState, json.RawMessage(`{}`), nil
+	})
+	if err != nil {
+		t.Fatalf("update role inventory: %v", err)
+	}
+	wantPower := eqCat.AdventurerFame(role.State)
+	if wantPower <= aradMercGradeAntievil[0] {
+		t.Fatalf("test setup expected fame (%d) > fallback (%d)", wantPower, aradMercGradeAntievil[0])
+	}
+
+	pkts := adventurePacketsOnEntryWithContext(store, acctID, ws.role.WireID, 7, eqCat, now)
+	var charList *outboundPacket
+	for i := range pkts {
+		if pkts[i].Kind == 0 && pkts[i].ID == protocol.NotiAradAdventureCharList {
+			charList = &pkts[i]
+			break
+		}
+	}
+	if charList == nil || len(charList.Payload) < 8+protocol.AradAdventureMercRecordSize {
+		t.Fatalf("missing NOTI 1880 in entry packets: %v", charList)
+	}
+	rec := charList.Payload[8 : 8+protocol.AradAdventureMercRecordSize]
+	if gotServerID := rec[0]; gotServerID != 7 {
+		t.Fatalf("NOTI 1880 ServerFlag=%d want 7", gotServerID)
+	}
+	if gotPower := binary.LittleEndian.Uint32(rec[0x35:0x39]); gotPower != wantPower {
+		t.Fatalf("NOTI 1880 Power=%d want %d from EquipmentCatalog", gotPower, wantPower)
+	}
+}
+
+func TestAradAdventureOpenRegionProgression(t *testing.T) {
+	cases := []struct {
+		name       string
+		normal     [8]uint32
+		hard       [8]uint32
+		wantNormal uint32
+		wantHard   uint32
+	}{
+		{
+			name:       "fresh account unlocks Grand Flores Normal only",
+			wantNormal: 1,
+			wantHard:   0,
+		},
+		{
+			name:       "regions 1-2 cleared advances Normal to 3 while Hard stays locked",
+			normal:     [8]uint32{50, 50, 12, 0, 0, 0, 0, 0},
+			wantNormal: 3,
+			wantHard:   0,
+		},
+		{
+			name:       "Grand Flores Normal cleared unlocks Snow Mountain Normal (5) and Grand Flores Hard (1)",
+			normal:     [8]uint32{50, 50, 50, 50, 0, 0, 0, 0},
+			wantNormal: 5,
+			wantHard:   1,
+		},
+		{
+			name:       "World 1 Hard and World 2 Normal cleared unlocks Snow Mountain Hard (5)",
+			normal:     [8]uint32{50, 50, 50, 50, 50, 50, 50, 50},
+			hard:       [8]uint32{50, 50, 50, 50, 0, 0, 0, 0},
+			wantNormal: 8,
+			wantHard:   5,
+		},
+		{
+			name:       "full clear reaches (8, 8)",
+			normal:     [8]uint32{50, 50, 50, 50, 50, 50, 50, 50},
+			hard:       [8]uint32{50, 50, 50, 50, 50, 50, 50, 50},
+			wantNormal: 8,
+			wantHard:   8,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := persistedAdventureClub{
+				AradNormalClearStages: tc.normal,
+				AradHardClearStages:   tc.hard,
+			}
+			gotN, gotH := aradAdventureOpenRegions(st)
+			if gotN != tc.wantNormal || gotH != tc.wantHard {
+				t.Fatalf("aradAdventureOpenRegions() = (%d, %d), want (%d, %d)", gotN, gotH, tc.wantNormal, tc.wantHard)
+			}
+			raw := buildAradAdventureRegionsPayload(st)
+			if n := binary.LittleEndian.Uint32(raw[8:12]); n != tc.wantNormal {
+				t.Fatalf("NOTI 1881 [+0x8a8] normalOpenRegionID = %d, want %d", n, tc.wantNormal)
+			}
+			if h := binary.LittleEndian.Uint32(raw[12:16]); h != tc.wantHard {
+				t.Fatalf("NOTI 1881 [+0x8ac] hardOpenRegionID = %d, want %d", h, tc.wantHard)
+			}
+		})
+	}
+}

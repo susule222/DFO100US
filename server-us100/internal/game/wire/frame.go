@@ -1,4 +1,5 @@
-// Package wire contains the framing verified against DFO 2.38.2.34.
+// Package wire implements the US100 (DFO v2.24.0.124) framing, session key
+// generation, XOR/ROL banner cipher, checksums, and payload stream codecs.
 // Payload codecs and game rules deliberately live outside this package.
 package wire
 
@@ -11,6 +12,7 @@ import (
 const ClientHeaderSize = 13
 const ServerHeaderSize = 16
 const MaxPacketSize = 1 << 20
+const ChannelBannerKeyBytes = 1024
 
 type Frame struct {
 	Type byte

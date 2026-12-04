@@ -48,6 +48,35 @@ func (s *Service) RefreshLedger(ctx context.Context, role storage.Character) ([]
 	return s.refreshObjectives(ctx, role, storage.WorldPosition{}, nil, false)
 }
 
+// SettleCollection checks only the requested item-collection objective. An
+// already ready quest may be acknowledged again; items are only consumed by
+// the reward transaction, which checks the current inventory again.
+func (s *Service) SettleCollection(ctx context.Context, role storage.Character, id uint16) (bool, error) {
+	en := s.Index().Entries[uint32(id)]
+	if en == nil || !en.Implemented || en.Unverified != "" || en.Model != CollectItems || role.ConfigVersion != s.Catalog.Source.Checksum {
+		return false, nil
+	}
+	bag, err := inventory.ReadBag(role.State)
+	if err != nil {
+		return false, err
+	}
+	needs := collection(s.Catalog.Quests[uint32(id)])
+	var mats map[uint32]uint32
+	for _, need := range needs {
+		if inventory.IsAccountCubeOrSoul(need.Template) {
+			mats, err = s.Store.AccountMaterials(role.AccountID)
+			if err != nil {
+				return false, err
+			}
+			break
+		}
+	}
+	if _, _, enough := takeItemsWithAccountMaterials(bag, mats, needs); !enough {
+		return false, nil
+	}
+	return s.Store.SettleQuestObjective(ctx, role.AccountID, role.ID, id, s.Catalog.Source.Checksum, CollectItems)
+}
+
 func (s *Service) refreshObjectives(ctx context.Context, role storage.Character, at storage.WorldPosition, locate NPCLocator, inTown bool) ([]uint16, error) {
 	states, e := s.Store.Quests(ctx, role.AccountID, role.ID)
 	if e != nil {
@@ -61,7 +90,7 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 			continue
 		}
 		en := x.Entries[uint32(q.ID)]
-		if en == nil || !en.Implemented || q.ProgressModel != en.Model {
+		if en == nil || !en.Implemented || en.Unverified != "" || q.ProgressModel != en.Model {
 			continue
 		}
 		satisfied := false
@@ -69,7 +98,27 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 		case SingleMeetNPC:
 			satisfied = nearNPC(en.NPC, at, locate)
 		case SingleReachRange:
-			satisfied = inTown && en.Range.Contains(at)
+			if inTown {
+				if en.Range.NPC != 0 {
+					if locate != nil {
+						if p, ok := locate(en.Range.NPC); ok {
+							dx := int(at.X) - int(p[0])
+							if dx < 0 {
+								dx = -dx
+							}
+							dy := int(at.Y) - int(p[1])
+							if dy < 0 {
+								dy = -dy
+							}
+							rx := max(int(en.Range.W), ProximityRadius)
+							ry := max(int(en.Range.H), ProximityRadius)
+							satisfied = dx <= rx && dy <= ry
+						}
+					}
+				} else {
+					satisfied = en.Range.Contains(at)
+				}
+			}
 		case ClearNamedQuest:
 			satisfied = true
 			for _, ref := range s.Catalog.Quests[uint32(q.ID)].ObjectiveCells {
@@ -91,10 +140,14 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 					return advanced, e
 				}
 			}
+			var acctMats map[uint32]uint32
+			if s.Store != nil && role.AccountID != 0 {
+				acctMats, _ = s.Store.AccountMaterials(role.AccountID)
+			}
 			if en.Model == CollectItems {
-				_, satisfied = takeItems(bag, collection(s.Catalog.Quests[uint32(q.ID)]))
+				_, _, satisfied = takeItemsWithAccountMaterials(bag, acctMats, collection(s.Catalog.Quests[uint32(q.ID)]))
 			} else {
-				_, satisfied = takeItems(bag, en.Seek.Items)
+				_, _, satisfied = takeItemsWithAccountMaterials(bag, acctMats, en.Seek.Items)
 				satisfied = satisfied && nearNPC(en.NPC, at, locate)
 			}
 		}

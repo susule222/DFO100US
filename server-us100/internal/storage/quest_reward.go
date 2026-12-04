@@ -26,6 +26,16 @@ type QuestRewardCommit struct {
 }
 
 func (s *Store) CommitQuestReward(ctx context.Context, account, id int64, qid uint16, version, progressModel, rewardModel string, apply func(Character) (json.RawMessage, json.RawMessage, error), links ...QuestLinks) (QuestRewardCommit, error) {
+	if apply == nil {
+		return QuestRewardCommit{}, fmt.Errorf("invalid quest reward request")
+	}
+	return s.CommitQuestRewardWithMaterials(ctx, account, id, qid, version, progressModel, rewardModel, func(role Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+		state, receipt, e := apply(role)
+		return state, receipt, nil, e
+	}, links...)
+}
+
+func (s *Store) CommitQuestRewardWithMaterials(ctx context.Context, account, id int64, qid uint16, version, progressModel, rewardModel string, apply func(Character, map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error), links ...QuestLinks) (QuestRewardCommit, error) {
 	var out QuestRewardCommit
 	if qid == 0 || qid == 65535 || len(version) != 64 || progressModel == "" || rewardModel == "" || apply == nil {
 		return out, fmt.Errorf("invalid quest reward request")
@@ -71,17 +81,31 @@ func (s *Store) CommitQuestReward(ctx context.Context, account, id int64, qid ui
 		if e := checkQuestLinks(tx, id, version, links); e != nil {
 			return e
 		}
+		var currentMat map[uint32]uint32
+		if _, e := tx.Get(accountMaterialsTable, idKey(account), &currentMat); e != nil {
+			return e
+		}
+		if currentMat == nil {
+			currentMat = map[uint32]uint32{}
+		}
 		role, e := row.character()
 		if e != nil {
 			return e
 		}
 		out.Character = role
-		state, receipt, e := apply(role)
+		snapshot := make(map[uint32]uint32, len(currentMat))
+		for k, v := range currentMat {
+			snapshot[k] = v
+		}
+		state, receipt, deltas, e := apply(role, snapshot)
 		if e != nil {
 			return e
 		}
 		if !json.Valid(state) || !json.Valid(receipt) {
 			return fmt.Errorf("invalid quest reward JSON")
+		}
+		if _, e = applyMaterialDeltasTx(tx, account, currentMat, deltas); e != nil {
+			return e
 		}
 		rec := questRewardRow{CharacterID: id, QuestID: int(qid), SourceVersion: version, Model: rewardModel, Receipt: receipt, CreatedAt: nowStamp()}
 		if e = tx.Put("character_quest_rewards", questKey(id, qid), rec); e != nil {

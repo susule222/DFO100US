@@ -117,3 +117,103 @@ func TestCardSelectedWithExtraNeoFlag(t *testing.T) {
 		t.Fatalf("card slot 2 owner=%d, want 0", withExtra[9])
 	}
 }
+
+func TestUS224ClearRewardWithItemCardsAndPaidSelection(t *testing.T) {
+	s := ClearRewardUS224State{
+		BaseExperience:    1000,
+		ScoreExperience:   100,
+		NeoExperience:     110,
+		MonsterExperience: 500,
+		GoldCardCost:      840,
+		NeoCardStyle:      1,
+	}
+	s.Cards[0] = []CardReward{{Template: 0, Amount: 420}, {Template: 27001, Amount: 1}}
+	s.GoldCards[0] = []CardReward{{Template: 0, Amount: 0}, {Template: 27002, Amount: 1}}
+	s.NeoCards[0] = []CardReward{{Template: 0, Amount: 430}, {Template: 27003, Amount: 1}}
+
+	pkt, err := ClearRewardUS224(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Empty total 233 + G0(2*8=16) + G1(2*8=16) + G2(2*8+1=17) = 282.
+	if len(pkt) != 282 {
+		t.Fatalf("expected 282-byte NOTI 35 with G0+G1+G2 item cards, got %d", len(pkt))
+	}
+	// Group 0 participant 0 at offset 131: count=2, row0=(0,420), row1=(27001,1).
+	if pkt[131] != 2 || binary.LittleEndian.Uint32(pkt[140:]) != 27001 || binary.LittleEndian.Uint32(pkt[144:]) != 1 {
+		t.Fatalf("group 0 item row mismatch: %x", pkt[131:148])
+	}
+	// Group 0: 8 participants -> participant 0 is 1+16=17B, participants 1..7 are 7*1=7B => 24B.
+	// GoldCardCost sits at 131 + 24 = 155; Group 1 starts at 159.
+	if got := binary.LittleEndian.Uint32(pkt[155:]); got != 840 {
+		t.Fatalf("gold card cost=%d, want 840", got)
+	}
+	// Group 1 participant 0 starts at 159: count=2, row0=(0,0), row1=(27002,1).
+	if pkt[159] != 2 || binary.LittleEndian.Uint32(pkt[160:]) != 0 || binary.LittleEndian.Uint32(pkt[164:]) != 0 ||
+		binary.LittleEndian.Uint32(pkt[168:]) != 27002 || binary.LittleEndian.Uint32(pkt[172:]) != 1 {
+		t.Fatalf("group 1 paid card mismatch: %x", pkt[159:176])
+	}
+
+	snap, err := CardSelectedFull(1, 3, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap) != 33 {
+		t.Fatalf("expected 33B CMD 71 snapshot, got %d", len(snap))
+	}
+	// Row 1 byte 0 (1 + 1*4 = 5): free owner 0.
+	if snap[5] != 0 || snap[6] != 255 {
+		t.Fatalf("free card row mismatch: %x", snap[5:9])
+	}
+	// Row 3 byte 1 (1 + 3*4 + 1 = 14): paid owner 0.
+	if snap[13] != 255 || snap[14] != 0 {
+		t.Fatalf("paid card row mismatch: %x", snap[13:17])
+	}
+	// Row 0 byte 3 (1 + 3 = 4): neo extra flag 1.
+	if snap[4] != 1 {
+		t.Fatalf("neo extra flag=%d, want 1", snap[4])
+	}
+}
+
+func TestUS224ClearRewardRankAndMonsterKillExp(t *testing.T) {
+	s := ClearRewardUS224State{
+		BaseExperience:    1000,
+		ScoreExperience:   200,
+		MonsterExperience: 30000,
+		RankExperience:    [4]uint32{5000, 6000, 9000, 10000},
+		MonsterKillExp: []MonsterKillExp{
+			{Entity: 0x101b, Exp: 16195},
+			{Entity: 0x103a, Exp: 16195},
+		},
+	}
+	s.Cards[0] = []CardReward{{Template: 0, Amount: 420}}
+
+	pkt, err := ClearRewardUS224(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Empty base is 233B + 2*8B (MonsterKillExp) + 8B (Group 0 row) = 257B.
+	if len(pkt) != 257 {
+		t.Fatalf("expected 257-byte NOTI 35, got %d", len(pkt))
+	}
+	for i, want := range s.RankExperience {
+		if got := binary.LittleEndian.Uint32(pkt[111+i*4:]); got != want {
+			t.Fatalf("RankExperience[%d]=%d, want %d", i, got, want)
+		}
+	}
+	if got := binary.LittleEndian.Uint32(pkt[127:]); got != 2 {
+		t.Fatalf("kill map count=%d, want 2", got)
+	}
+	if binary.LittleEndian.Uint32(pkt[131:]) != 0x101b || binary.LittleEndian.Uint32(pkt[135:]) != 16195 ||
+		binary.LittleEndian.Uint32(pkt[139:]) != 0x103a || binary.LittleEndian.Uint32(pkt[143:]) != 16195 {
+		t.Fatalf("kill map entries mismatch: %x", pkt[131:147])
+	}
+	// Group 0 shifted by +16 to offset 147.
+	if pkt[147] != 1 || binary.LittleEndian.Uint32(pkt[148:]) != 0 || binary.LittleEndian.Uint32(pkt[152:]) != 420 {
+		t.Fatalf("shifted Group 0 row mismatch: %x", pkt[147:156])
+	}
+	// MonsterExperience shifted by +16 +8 = +24 from 169 to 193.
+	if got := binary.LittleEndian.Uint32(pkt[193:]); got != 30000 {
+		t.Fatalf("shifted MonsterExperience=%d, want 30000", got)
+	}
+}

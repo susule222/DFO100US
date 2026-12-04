@@ -83,7 +83,7 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 		JumpPower:      attributeWireU16(v, "[jump power]"),
 		BasePercent:    100,
 	}
-	trees, err := entrySkillTrees(state)
+	trees, err := s.entrySkillTrees(role, state)
 	if err != nil {
 		return nil, err
 	}
@@ -93,22 +93,65 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 	}
 	var fame uint32
 	if s != nil {
-		fame = s.Equipment.BagAdventurerFame(bag)
+		fame = s.Equipment.BagAdventurerFameAtLevel(bag, int32(state.Level))
 	}
 	block := protocol.EntryAdditionBlock{Level: uint32(state.Level), Experience: state.Experience, Value19: fame}
 	worn := make([]protocol.ActorWornUS224, 0, len(bag.WornAvatars)+len(bag.Worn))
-	for _, group := range []struct {
-		items  []inventory.BagEquipment
-		avatar bool
-	}{{bag.WornAvatars, true}, {bag.Worn, false}} {
-		for _, item := range group.items {
-			var upgrade byte
-			if item.RentalUntil > 0 {
-				upgrade = 7
-			}
-			worn = append(worn, protocol.ActorWornUS224{Slot: item.Slot, Template: item.Template, Durability: item.Durability, Upgrade: upgrade, Avatar: group.avatar})
+	for _, item := range bag.WornAvatars {
+		if item.Slot >= 12 || item.Template == 0 || item.Template == 0xffffffff {
+			continue
 		}
+		worn = append(worn, protocol.ActorWornUS224{
+			Slot:          item.Slot,
+			Template:      item.Template,
+			CloneTemplate: bag.EffectiveCloneTemplate(item),
+			Durability:    item.Durability,
+			Upgrade:       item.EffectiveUpgrade(),
+			Avatar:        true,
+			SortLocked:    item.SortLocked,
+		})
 	}
+	for _, item := range bag.Worn {
+		// NOTI 13 ignores Space 3 (GetInventoryBySpace(3)==NULL at 0x143a74b60)
+		// and NOTI 14 Space 3 (0x143510a50) only mutates already-equipped slots
+		// (leaving empty avatar 0..11, weapon 12, and special 26..35 slots blank).
+		// NOTI 2 mode-1 (0x1434eae00) is the sole login initializer for all 36
+		// worn slots (0..35), including Creature (slot 26, type 0x1a with its
+		// 5-byte creatureInstanceID+flag block), Artifacts (27..29), Insignia (31),
+		// and Talismans (33..35).
+		if item.Slot < 12 || item.Slot >= 36 || item.Template == 0 || item.Template == 0xffffffff {
+			continue
+		}
+		var magicSeal *protocol.ActorMagicSeal
+		if item.MagicSeal != nil && len(item.MagicSeal.Options) > 0 {
+			opts := make([]protocol.ActorMagicSealOption, len(item.MagicSeal.Options))
+			for i, opt := range item.MagicSeal.Options {
+				opts[i] = protocol.ActorMagicSealOption{
+					ID:     opt.ID,
+					Ratio1: opt.Ratio1,
+					Ratio2: opt.Ratio2,
+				}
+			}
+			magicSeal = &protocol.ActorMagicSeal{
+				Options:     opts,
+				RerollCount: item.MagicSeal.RerollCount,
+			}
+		}
+		worn = append(worn, protocol.ActorWornUS224{
+			Slot:         item.Slot,
+			Template:     item.Template,
+			Durability:   item.Durability,
+			Upgrade:      item.EffectiveUpgrade(),
+			Avatar:       false,
+			CreatureID:   item.CreatureID,
+			AmplifyType:  item.AmplifyType,
+			AmplifyValue: item.AmplifyValue,
+			RuneSockets:  item.RuneSockets,
+			MagicSeal:    magicSeal,
+			SortLocked:   item.SortLocked,
+		})
+	}
+	sort.Slice(worn, func(i, j int) bool { return worn[i].Slot < worn[j].Slot })
 	return protocol.UserInfoAdditionWithWornUS224(role.WireID, block, blob.Bytes(), trees, worn)
 }
 
@@ -315,17 +358,17 @@ func (s *Service) EntryAddition(role storage.Character) ([]byte, error) {
 	if failure != nil {
 		return nil, failure
 	}
-	trees, err := entrySkillTrees(state)
+	trees, err := s.entrySkillTrees(role, state)
 	if err != nil {
 		return nil, err
 	}
 	return protocol.UserInfoAdditionProbe(protocol.EntryAdditionProbe{ActorServerID: role.WireID, Experience: state.Experience, Stats: stats, SkillTrees: trees})
 }
 
-func entrySkillTrees(state State) ([2][]protocol.EntrySkill, error) {
+func (s *Service) entrySkillTrees(role storage.Character, state State) ([2][]protocol.EntrySkill, error) {
 	var trees [2][]protocol.EntrySkill
 	for i := range trees {
-		known, e := knownSkills(state, i)
+		known, e := s.effectiveSkillRanks(role, state, i)
 		if e != nil {
 			return trees, e
 		}
@@ -383,7 +426,7 @@ func (s *Service) EntrySkills(role storage.Character) ([]byte, error) {
 			}
 			var missing []int
 			for id, d := range s.Learning.index[role.Profession] {
-				if !seen[id] && d.ForAdvancement(int(state.Advancement)) {
+				if !seen[id] && d.ForAdvancementAwakening(int(state.Advancement), int(state.Awakening)) {
 					missing = append(missing, int(id))
 				}
 			}

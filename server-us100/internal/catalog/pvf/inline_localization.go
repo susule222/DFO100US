@@ -71,9 +71,13 @@ func (a *Archive) stageInlineLocalization(plan string, entries map[int][]byte, g
 		if len(data[path]) == 0 {
 			return nil, fmt.Errorf("empty inline localization plan: %s", path)
 		}
+		wisdomQuest := path == "event/universal/guideofwisdomsimulator.evt" && data[path][0].Field == "[quest display]"
 		for _, row := range data[path] {
 			if shop {
 				break
+			}
+			if wisdomQuest && row.Field == "[quest display]" {
+				continue
 			}
 			if (!cinema && row.Field != "[name]" && row.Field != "[desc]") ||
 				(cinema && row.Field != "[notice]" && row.Field != "[speech]") {
@@ -96,6 +100,8 @@ func (a *Archive) stageInlineLocalization(plan string, entries map[int][]byte, g
 		var patched []byte
 		if shop {
 			patched, err = a.translateShopCheckoutDisplay(raw, data[path], add)
+		} else if wisdomQuest {
+			patched, err = a.translateWisdomQuestDisplay(raw, data[path], add)
 		} else {
 			patched, err = a.translateInlineDisplay(raw, data[path], add)
 		}
@@ -109,6 +115,58 @@ func (a *Archive) stageInlineLocalization(plan string, entries map[int][]byte, g
 		return nil, fmt.Errorf("expanded wide pool too large")
 	}
 	return wide, nil
+}
+
+// Unlike [name] and [desc], the goal display text is the last cell of a
+// six-column typed row. Match the complete 4165 source table before changing
+// any string pointer so no condition, reward or technical label gets edited.
+func (a *Archive) translateWisdomQuestDisplay(raw []byte, rows []inlineTranslation, add func(string) uint32) ([]byte, error) {
+	type goal struct {
+		kind, period  string
+		target, award int
+		en, zh        string
+	}
+	goals := [...]goal{
+		{"item get", "daily", 10, 50, "Obtain 10 items", "获得10件装备"},
+		{"disassemble", "weekly", 30, 400, "Disassemble 30 items", "分解30件装备"},
+		{"mysthic get", "accum", 1, 1000, "Obtain 1 Mythic (Drop only)", "从掉落中获得1件神话装备"},
+		{"all upgrade", "accum", 1, 1500, "Complete all upgrades", "完成全部升级"},
+	}
+	if len(raw)%5 != 0 || len(rows) != len(goals) {
+		return nil, fmt.Errorf("invalid Wisdom quest display plan")
+	}
+	val := func(at int) int { return readInt32(raw[at+1 : at+5]) }
+	header := -1
+	for off := 0; off < len(raw); off += 5 {
+		if raw[off] == 3 && a.resolveString(val(off)) == "[quest]" {
+			if header >= 0 {
+				return nil, fmt.Errorf("ambiguous Wisdom quest section")
+			}
+			header = off
+		}
+	}
+	footer := header + (1+6*len(goals))*5
+	if header < 0 || footer+5 > len(raw) || raw[footer] != 3 || a.resolveString(val(footer)) != "[/quest]" {
+		return nil, fmt.Errorf("missing or resized Wisdom quest section")
+	}
+	for i, g := range goals {
+		at := header + (1+6*i)*5
+		if rows[i] != (inlineTranslation{"[quest display]", g.en, g.zh, 1}) ||
+			raw[at] != 6 || a.usInlineString(val(at)) != g.kind ||
+			raw[at+5] != 6 || a.usInlineString(val(at+5)) != g.period ||
+			raw[at+10] != 0 || val(at+10) != g.target ||
+			raw[at+15] != 0 || val(at+15) != 50051693 ||
+			raw[at+20] != 0 || val(at+20) != g.award ||
+			raw[at+25] != 6 || a.usInlineString(val(at+25)) != g.en {
+			return nil, fmt.Errorf("unexpected native Wisdom quest %d", i+1)
+		}
+	}
+	out := bytes.Clone(raw)
+	for i, g := range goals {
+		at := header + (6+6*i)*5
+		binary.LittleEndian.PutUint32(out[at+1:at+5], add(g.zh))
+	}
+	return out, nil
 }
 
 // Only the display string for the vetted 100US offer is writable; validate the

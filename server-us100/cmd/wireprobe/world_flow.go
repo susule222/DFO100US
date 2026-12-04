@@ -17,38 +17,84 @@ import (
 )
 
 type worldSession struct {
-	service            *world.Service
-	account            int64
-	role               storage.Character
-	level              byte
-	state              storage.WorldState
-	flags              [3]byte
-	dungeons           *catalog.DungeonCatalog
-	tutorials          *catalog.TutorialCatalog
-	tutorialDungeons   *catalog.DungeonCatalog
-	professions        catalog.Characters
-	inTutorial         bool
-	fatigue            *character.FatigueService
-	characters         *character.Service
-	quests             *quest.Service
-	progression        *character.ProgressionService
-	loot               *loot.Service
-	drops              *loot.Session
-	deathSent          map[uint16]bool
-	activeDungeon      *dungeon.Session
-	selectingDungeon   bool
-	wornScenePending   bool
-	completionSent     bool
-	resultSent         bool
-	cardPlan           *loot.CardPlan
-	cardScrolled       bool
-	cardLayoutSent     bool
-	cardReceipt        *loot.CardReceipt
-	answeredQuests     map[uint16]bool
-	soloPartyBootstrap bool
-	soloPartyReady     bool
-	channelCtx         [2]byte
-	gateSet            gateSetOptions
+	service                   *world.Service
+	account                   int64
+	role                      storage.Character
+	level                     byte
+	state                     storage.WorldState
+	flags                     [3]byte
+	dungeons                  *catalog.DungeonCatalog
+	tutorials                 *catalog.TutorialCatalog
+	tutorialDungeons          *catalog.DungeonCatalog
+	professions               catalog.Characters
+	inTutorial                bool
+	fatigue                   *character.FatigueService
+	characters                *character.Service
+	vaults                    *inventory.VaultService
+	quests                    *quest.Service
+	progression               *character.ProgressionService
+	loot                      *loot.Service
+	drops                     *loot.Session
+	deathSent                 map[uint16]bool
+	activeDungeon             *dungeon.Session
+	selectingDungeon          bool
+	wornScenePending          bool
+	dungeonStatusSynced       bool
+	completionSent            bool
+	resultSent                bool
+	cardPlan                  *loot.CardPlan
+	cardScrolled              bool
+	cardLayoutSent            bool
+	cardReceipt               *loot.CardReceipt
+	paidCardReceipt           *loot.CardReceipt
+	answeredQuests            map[uint16]bool
+	soloPartyBootstrap        bool
+	soloPartyReady            bool
+	channelCtx                [2]byte
+	gateSet                   gateSetOptions
+	eventsPath                string
+	lastSyncedCera            uint64
+	lastSyncedMileage         uint64
+	lastSyncedFatigue         [3]uint16
+	lastSyncedPremium         map[byte]uint64
+	lastSyncedPremiumInit     bool
+	lastSyncedEvents          string
+	lastSyncedCompletedQuests int
+	lastSyncedCompletedInit   bool
+	eventLastTickAt           time.Time
+
+	summerLastTick                 time.Time
+	summerSeason, summerLastStatus string
+	summerMailboxCandidate         bool // queue 612 rewards for the disposable batch inbox
+	legacyPassMailFlows            []storage.LegacyPassFlow
+
+	halloween                 *halloweenRuntime
+	halloweenPermit           halloweenGatePermit
+	halloweenRunSeason        string
+	halloweenNextProgressPoll time.Time
+	halloweenLastProgress     string
+	spacetime                 *spacetimeRuntime
+	spacetimePermit           spacetimeGatePermit
+	spacetimeRunSeason        string
+	spacetimeRunStage         uint8
+	spacetimeLastSeason       string
+	spacetimeLastStage        uint8
+	lotus                     *lotusRuntime
+	lotusBinding              string
+	lotusLastProgress         string
+	lotusPollAt               time.Time
+	lotusTokenBalance         uint32
+	lotusLab                  *lotusLabView
+	wisdom                    *wisdomRuntime
+	wisdomPlay                wisdomCursor
+	wisdomEntryPermit         wisdomEntryPermit
+	wisdomEntryRun            string
+	wisdomTerminalPickup      *wisdomReplayPickupScene
+	wisdomTerminalArcade      *wisdomWorldArcade
+	pixelOpenView             pixelActivityReplay
+	pixelWorldFight           *pixelEncounterReplay
+	pixelOpenedDay            string
+	legacyBatchPreview        bool
 }
 
 func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition) error {
@@ -58,13 +104,32 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if e := w.stopWisdom(ctx); e != nil {
+		return e
+	}
+	if e := w.stopLotusWorldLab(ctx, time.Now()); e != nil {
+		return e
+	}
 	saved, e := w.service.Enter(ctx, w.account, role.ID, state.Level, spawn)
 	if e != nil {
 		return e
 	}
 	w.role, w.level, w.state = role, state.Level, saved
+	w.summerLastTick, w.summerSeason, w.summerLastStatus = time.Time{}, "", ""
+	w.halloweenPermit = halloweenGatePermit{}
+	w.halloweenRunSeason = ""
+	w.spacetimePermit, w.spacetimeRunSeason = spacetimeGatePermit{}, ""
+	w.spacetimeRunStage, w.spacetimeLastSeason, w.spacetimeLastStage = 0, "", 0
+	w.wisdomEntryPermit, w.wisdomEntryRun = wisdomEntryPermit{}, ""
+	w.wisdomTerminalPickup, w.wisdomTerminalArcade = nil, nil
+	w.pixelOpenView = pixelActivityReplay{}
+	w.pixelWorldFight, w.pixelOpenedDay = nil, ""
+	w.lotusBinding, w.lotusLastProgress, w.lotusPollAt = "", "", time.Time{}
+	w.lotusTokenBalance = 0
+	w.halloweenNextProgressPoll, w.halloweenLastProgress = time.Time{}, ""
 	w.activeDungeon = nil
 	w.wornScenePending = true
+	w.dungeonStatusSynced = false
 	w.soloPartyReady = false
 	w.selectingDungeon = false
 	w.completionSent = false
@@ -109,7 +174,7 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		}
 		next, e = w.service.Transition(w.level, old.Position, r, w.questAccess())
 		if e != nil {
-			event(map[string]any{"kind": "area_refused", "town": r.Town, "area": r.Area, "reason": e.Error()})
+			event(map[string]any{"kind": "area_refused", "town": r.Town, "area": r.Area, "x": r.X, "y": r.Y, "reason": e.Error()})
 			// Code 8 is the native level refusal; code 4 reaches the generic refusal
 			// and clears the client's in-flight transition at 145297a9b.
 			code := uint16(4)
@@ -210,7 +275,7 @@ func (w *worldSession) settleProximityObjectives(ctx context.Context, send func(
 	if e != nil {
 		return e
 	}
-	body, e := protocol.QuestTriggers(active)
+	body, e := w.mergedQuestTriggers(active)
 	if e != nil {
 		return e
 	}
@@ -219,4 +284,17 @@ func (w *worldSession) settleProximityObjectives(ctx context.Context, send func(
 	}
 	event(map[string]any{"kind": "quest_proximity_advanced", "character_id": w.role.ID, "quests": advanced, "position": w.state.Position})
 	return nil
+}
+
+func (w *worldSession) handleSeriaReturnTown(send func(byte, uint16, []byte) error, event func(map[string]any)) error {
+	if w.role.ID == 0 {
+		return errors.New("seria return town before character selection")
+	}
+	town, err := w.service.SeriaReturnTown(w.state.Position)
+	if err != nil {
+		event(map[string]any{"kind": "seria_return_town_refused", "character_id": w.role.ID, "position": w.state.Position, "reason": err.Error()})
+		return send(1, protocol.CmdSeriaReturnTown, protocol.SeriaReturnTownRefused(4))
+	}
+	event(map[string]any{"kind": "seria_return_town_sent", "character_id": w.role.ID, "town": town, "position": w.state.Position})
+	return send(1, protocol.CmdSeriaReturnTown, protocol.SeriaReturnTownSuccess(town))
 }

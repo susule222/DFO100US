@@ -1,7 +1,7 @@
 package protocol
 
 import (
-	"encoding/binary"
+	"dfolan/internal/game/dnfpb"
 	"fmt"
 )
 
@@ -28,38 +28,39 @@ func SkillInfoTrees(level byte, trees [2]SkillTree) ([]byte, error) {
 	if level == 0 {
 		return nil, fmt.Errorf("invalid skill bootstrap")
 	}
-	pbint := func(p []byte, tag byte, v uint64) []byte { p = append(p, tag); return binary.AppendUvarint(p, v) }
-	body := binary.AppendUvarint([]byte{8}, uint64(level))
-	for _, state := range trees {
+	msg := dnfpb.SkillInfoPB{Level: level}
+	for i, state := range trees {
 		if len(state.Skills) > 1024 {
 			return nil, fmt.Errorf("too many skills")
 		}
-		tree := pbint(nil, 8, uint64(state.SP))
-		tree = pbint(tree, 16, uint64(state.TP))
-		tree = pbint(tree, 32, 0)
+		pbTree := dnfpb.SkillTreePB{
+			SP:     uint32(state.SP),
+			TP:     uint32(state.TP),
+			Skills: make([]dnfpb.SkillEntryPB, 0, len(state.Skills)),
+		}
 		seen := map[uint16]bool{}
 		for _, s := range state.Skills {
 			if s.ID == 0 || seen[s.ID] || (s.Level == 0 && s.Slot < 14) {
 				return nil, fmt.Errorf("invalid learned skill")
 			}
 			seen[s.ID] = true
-			item := pbint(nil, 8, uint64(s.Slot))
-			item = pbint(item, 16, uint64(s.ID))
-			item = pbint(item, 24, uint64(s.Level))
+			entry := dnfpb.SkillEntryPB{
+				Slot:  s.Slot,
+				ID:    s.ID,
+				Level: uint16(s.Level),
+			}
 			if keys := state.Commands[s.ID]; s.Level > 0 && len(keys) > 0 {
 				if !ValidSkillCommand(keys) {
 					return nil, fmt.Errorf("invalid saved skill command")
 				}
-				// SkillInfo entry protobuf field 4, native repeated integer tokens.
-				for _, k := range keys {
-					item = pbint(item, 32, uint64(k))
+				entry.Commands = make([]uint16, len(keys))
+				for idx, k := range keys {
+					entry.Commands[idx] = uint16(k)
 				}
 			}
-			tree = pbint(tree, 26, uint64(len(item)))
-			tree = append(tree, item...)
+			pbTree.Skills = append(pbTree.Skills, entry)
 		}
-		body = pbint(body, 18, uint64(len(tree)))
-		body = append(body, tree...)
+		msg.Trees[i] = pbTree
 	}
-	return append(add32(nil, uint32(len(body))), body...), nil
+	return msg.MarshalWire(), nil
 }

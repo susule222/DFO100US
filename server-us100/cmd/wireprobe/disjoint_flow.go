@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"fmt"
@@ -48,11 +49,18 @@ func (s *disjointSession) handle(service *inventory.WearService, w *worldSession
 		plan = append(plan, outboundPacket{"disjoint_ack", 1, 26, ack})
 	}
 
-	// Clear dismantled equipment/avatar slots authoritatively via NOTI 14.
+	// Authoritatively update Space 0 (clears dismantled equipment slots and/or
+	// writes updated Cube Fragment & Soul totals into fixed slots 363..374) and
+	// Space 1 (clears dismantled avatar slots when Space == 1).
 	if req.Space == 0 {
-		rows := make([][protocol.CurrentItemRecordSize]byte, 0, len(req.Items))
+		rows := make([][protocol.CurrentItemRecordSize]byte, 0, len(req.Items)+len(rewards))
 		for _, it := range req.Items {
-			rows = append(rows, protocol.OrdinaryItem(it.Slot, 0, 0))
+			rows = append(rows, protocol.EmptySlotItem(it.Slot))
+		}
+		for _, r := range rewards {
+			if amt := accountMaterials[r.Template]; amt > 0 {
+				rows = append(rows, protocol.OrdinaryItem(r.Slot, r.Template, amt))
+			}
 		}
 		sort.Slice(rows, func(i, j int) bool {
 			return uint16(rows[i][0])|uint16(rows[i][1])<<8 < uint16(rows[j][0])|uint16(rows[j][1])<<8
@@ -63,35 +71,49 @@ func (s *disjointSession) handle(service *inventory.WearService, w *worldSession
 		}
 		plan = append(plan, outboundPacket{"disjoint_slots_updated", 0, 14, body})
 	} else if req.Space == 1 {
-		rows := make([][protocol.CurrentItemRecordSize]byte, 0, len(req.Items))
+		avatarRows := make([][protocol.CurrentItemRecordSize]byte, 0, len(req.Items))
 		for _, it := range req.Items {
-			rows = append(rows, protocol.EmptySlotItem(it.Slot))
+			avatarRows = append(avatarRows, protocol.EmptySlotItem(it.Slot))
 		}
-		sort.Slice(rows, func(i, j int) bool {
-			return uint16(rows[i][0])|uint16(rows[i][1])<<8 < uint16(rows[j][0])|uint16(rows[j][1])<<8
+		sort.Slice(avatarRows, func(i, j int) bool {
+			return uint16(avatarRows[i][0])|uint16(avatarRows[i][1])<<8 < uint16(avatarRows[j][0])|uint16(avatarRows[j][1])<<8
 		})
-		body, err := protocol.US224InventorySpaceUpdate(1, rows)
+		avatarBody, err := protocol.US224InventorySpaceUpdate(1, avatarRows)
 		if err != nil {
 			return nil, err
 		}
-		plan = append(plan, outboundPacket{"disjoint_avatar_slots_updated", 0, 14, body})
+		plan = append(plan, outboundPacket{"disjoint_avatar_slots_updated", 0, 14, avatarBody})
+
+		if len(rewards) > 0 {
+			matRows := make([][protocol.CurrentItemRecordSize]byte, 0, len(rewards))
+			for _, r := range rewards {
+				if amt := accountMaterials[r.Template]; amt > 0 {
+					matRows = append(matRows, protocol.OrdinaryItem(r.Slot, r.Template, amt))
+				}
+			}
+			if len(matRows) > 0 {
+				sort.Slice(matRows, func(i, j int) bool {
+					return uint16(matRows[i][0])|uint16(matRows[i][1])<<8 < uint16(matRows[j][0])|uint16(matRows[j][1])<<8
+				})
+				matBody, err := protocol.US224InventorySpaceUpdate(0, matRows)
+				if err != nil {
+					return nil, err
+				}
+				plan = append(plan, outboundPacket{"disjoint_cube_soul_updated", 0, 14, matBody})
+			}
+		}
 	}
 
-	// Sync updated Cube Fragment balances to the client's Account Material /
-	// Cube Warehouse (NOTI 1140, mode=1 incremental update -> UI 0x175 refresh).
-	if len(rewards) > 0 {
-		entries := make([]protocol.AccountMaterialEntry, 0, len(rewards))
-		for _, r := range rewards {
-			entries = append(entries, protocol.AccountMaterialEntry{
-				Template: r.Template,
-				Amount:   accountMaterials[r.Template],
-			})
+	if req.Space == 1 && wornCloneAppearanceChanged(w.role.State, saved.State) &&
+		w.activeDungeon == nil && !w.selectingDungeon &&
+		saved.WireID != 0 && saved.WireID != 0xffff && saved.Name != "" {
+		charSvc := w.characters
+		if charSvc == nil {
+			charSvc = &character.Service{Equipment: service.Catalog, Store: service.Store}
 		}
-		matBody, err := protocol.US224AccountMaterials(false, entries)
-		if err != nil {
-			return nil, err
+		if appearanceBody, aerr := charSvc.EntryBasicProbe(saved, w.channelCtx); aerr == nil {
+			plan = append(plan, outboundPacket{"town_appearance_updated", 0, 2, appearanceBody})
 		}
-		plan = append(plan, outboundPacket{"account_materials_updated", 0, 1140, matBody})
 	}
 
 	w.role = saved

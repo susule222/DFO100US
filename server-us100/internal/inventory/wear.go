@@ -37,11 +37,12 @@ func LoadWearRules(path, source string) (WearRules, error) {
 }
 
 type WearService struct {
-	Store       *storage.Store
-	Catalog     *EquipmentCatalog
-	Professions catalog.Characters
-	BagRules    BagRules
-	Rules       WearRules
+	Store        *storage.Store
+	Catalog      *EquipmentCatalog
+	Professions  catalog.Characters
+	BagRules     BagRules
+	Rules        WearRules
+	DisjointMeta DisjointMetaLookup
 }
 
 func (s *WearService) conquerorBonus(accountID int64) byte {
@@ -58,6 +59,9 @@ func (s *WearService) conquerorBonus(accountID int64) byte {
 func (s *WearService) wearable(role storage.Character, item BagEquipment, slot uint16, extraLevel byte) error {
 	d, ok := s.Catalog.index[item.Template]
 	if !ok {
+		if IsKnownOrdinaryEquipment(item.Template) && slot >= 12 && slot <= 25 {
+			return nil
+		}
 		return fmt.Errorf("equipment definition missing")
 	}
 	// Wearing uses the structural reward check, NOT the drop-pool Basic rule.
@@ -71,6 +75,11 @@ func (s *WearService) wearable(role storage.Character, item BagEquipment, slot u
 	// validity + slot fit + WearableBy (level/job/grow) is the wear gate.
 	if _, e := s.Catalog.Reward(item.Template); e != nil {
 		return e
+	}
+	if ro := d.Fields["[random option]"]; len(ro) > 0 && ro[0].Type == 0 && ro[0].Value == 1 {
+		if item.MagicSeal == nil || len(item.MagicSeal.Options) == 0 {
+			return fmt.Errorf("equipment magic seal must be unsealed before equipping")
+		}
 	}
 	kind := d.Fields["[equipment type]"]
 	expected, ok := s.Rules.Slots[kind[0].Text]
@@ -105,7 +114,13 @@ func (s *WearService) moveOrdinary(role storage.Character, r protocol.ItemMoveRe
 	if s == nil || s.Catalog == nil || s.Catalog.Source.Checksum != role.ConfigVersion || s.Rules.Source != role.ConfigVersion || s.Professions.Source.Checksum != role.ConfigVersion {
 		return nil, fmt.Errorf("wear service source mismatch")
 	}
-	if (r.SourceList != 0 && r.SourceList != 1 && r.SourceList != 3) || (r.DestinationList != 0 && r.DestinationList != 1 && r.DestinationList != 3) || r.Count > 1 || r.Extra != 0 || r.Selection != 0xffffffff || r.Flags != [3]byte{} {
+	allowedSpace := func(list byte) bool {
+		return list == 0 || list == 1 || list == 3 || list == protocol.CreatureSpace || list == protocol.InsigniaSpace || list == protocol.TalismanSpace
+	}
+	isStackMove := (r.SourceList == protocol.CreatureSpace && r.DestinationList == protocol.CreatureSpace && r.SourceSlot >= CreatureItemSlotStart && r.DestinationSlot >= CreatureItemSlotStart) ||
+		(r.SourceList == protocol.InsigniaSpace && r.DestinationList == protocol.InsigniaSpace && r.SourceSlot >= GemSlotStart && r.DestinationSlot >= GemSlotStart)
+	if !allowedSpace(r.SourceList) || !allowedSpace(r.DestinationList) ||
+		(!isStackMove && r.Count > 1) || r.Extra != 0 || r.Selection != 0xffffffff || r.Flags != [3]byte{} {
 		return nil, fmt.Errorf("unsupported ordinary equipment move")
 	}
 	if r.SourceList == r.DestinationList && r.SourceSlot == r.DestinationSlot {
@@ -114,6 +129,348 @@ func (s *WearService) moveOrdinary(role storage.Character, r protocol.ItemMoveRe
 	b, e := ReadBag(role.State)
 	if e != nil {
 		return nil, e
+	}
+	// Creature & Artifact move path (space 7 <-> space 3 slots 26..29 & 32, or within space 7).
+	if r.SourceList == protocol.CreatureSpace || r.DestinationList == protocol.CreatureSpace ||
+		(r.SourceList == 3 && (r.SourceSlot == WornCreatureSlot || r.SourceSlot == WornCreatureSkinSlot || (r.SourceSlot >= WornArtifactSlotMin && r.SourceSlot <= WornArtifactSlotMax))) ||
+		(r.DestinationList == 3 && (r.DestinationSlot == WornCreatureSlot || r.DestinationSlot == WornCreatureSkinSlot || (r.DestinationSlot >= WornArtifactSlotMin && r.DestinationSlot <= WornArtifactSlotMax))) {
+		if (r.SourceList != protocol.CreatureSpace && r.SourceList != 3) || (r.DestinationList != protocol.CreatureSpace && r.DestinationList != 3) {
+			return nil, fmt.Errorf("cannot move creature item into unrelated bag")
+		}
+		if r.SourceList == protocol.CreatureSpace && r.DestinationList == protocol.CreatureSpace &&
+			r.SourceSlot >= CreatureItemSlotStart && r.DestinationSlot >= CreatureItemSlotStart {
+			if r.SourceSlot > CreatureItemSlotEnd || r.DestinationSlot > CreatureItemSlotEnd {
+				return nil, fmt.Errorf("slot outside creature consumable inventory")
+			}
+			findCI := func(slot uint16) *BagItem {
+				for _, v := range b.CreatureItems {
+					if v.Slot == slot {
+						cp := v
+						return &cp
+					}
+				}
+				return nil
+			}
+			a, z := findCI(r.SourceSlot), findCI(r.DestinationSlot)
+			if a == nil && z == nil {
+				return nil, fmt.Errorf("both creature consumable locations are empty")
+			}
+			replaceCI := func(slot uint16, item *BagItem) {
+				kept := make([]BagItem, 0, len(b.CreatureItems)+1)
+				for _, v := range b.CreatureItems {
+					if v.Slot != slot {
+						kept = append(kept, v)
+					}
+				}
+				if item != nil {
+					v := *item
+					v.Slot = slot
+					kept = append(kept, v)
+				}
+				b.CreatureItems = kept
+			}
+			replaceCI(r.SourceSlot, z)
+			replaceCI(r.DestinationSlot, a)
+			return SaveBag(role.State, b)
+		}
+		isArtifact := (r.SourceList == protocol.CreatureSpace && r.SourceSlot >= ArtifactSlotStart && r.SourceSlot <= ArtifactSlotEnd) ||
+			(r.DestinationList == protocol.CreatureSpace && r.DestinationSlot >= ArtifactSlotStart && r.DestinationSlot <= ArtifactSlotEnd) ||
+			(r.SourceList == 3 && r.SourceSlot >= WornArtifactSlotMin && r.SourceSlot <= WornArtifactSlotMax) ||
+			(r.DestinationList == 3 && r.DestinationSlot >= WornArtifactSlotMin && r.DestinationSlot <= WornArtifactSlotMax)
+		findCreature := func(list byte, slot uint16) (*BagEquipment, error) {
+			rows := b.Worn
+			if list == protocol.CreatureSpace {
+				if isArtifact {
+					if slot < ArtifactSlotStart || slot > ArtifactSlotEnd {
+						return nil, fmt.Errorf("slot outside creature artifact bag")
+					}
+					rows = b.CreatureArtifacts
+				} else {
+					if slot > CreatureSlotEnd {
+						return nil, fmt.Errorf("slot outside creature bag")
+					}
+					rows = b.Creatures
+				}
+			} else if isArtifact {
+				if slot < WornArtifactSlotMin || slot > WornArtifactSlotMax {
+					return nil, fmt.Errorf("slot outside worn creature artifact slots")
+				}
+			} else if slot != WornCreatureSlot && slot != WornCreatureSkinSlot {
+				return nil, fmt.Errorf("slot outside worn creature slot")
+			}
+			for _, v := range rows {
+				if v.Slot == slot {
+					cp := v
+					return &cp, nil
+				}
+			}
+			return nil, nil
+		}
+		a, err := findCreature(r.SourceList, r.SourceSlot)
+		if err != nil {
+			return nil, err
+		}
+		z, err := findCreature(r.DestinationList, r.DestinationSlot)
+		if err != nil {
+			return nil, err
+		}
+		if a == nil && z == nil {
+			return nil, fmt.Errorf("both creature locations are empty")
+		}
+		if (a == nil && r.SourceItem != 0) || (a != nil && r.SourceItem != 0 && r.SourceItem != a.Template) || (r.DestinationItem != 0 && (z == nil || r.DestinationItem != z.Template)) {
+			return nil, fmt.Errorf("stale creature identity")
+		}
+		replaceCreature := func(list byte, slot uint16, item *BagEquipment) {
+			rows := &b.Worn
+			if list == protocol.CreatureSpace {
+				if isArtifact {
+					rows = &b.CreatureArtifacts
+				} else {
+					rows = &b.Creatures
+				}
+			}
+			kept := make([]BagEquipment, 0, len(*rows)+1)
+			for _, v := range *rows {
+				if v.Slot != slot {
+					kept = append(kept, v)
+				}
+			}
+			if item != nil {
+				v := *item
+				v.Slot = slot
+				kept = append(kept, v)
+			}
+			*rows = kept
+		}
+		if !isArtifact {
+			// Auto-hatch sealed Creature Eggs when equipped into Space 3 slot 26
+			// (e.g. right-clicking egg 500980049 sends CMD 19 Space 7 -> Space 3:26),
+			// and guarantee a non-zero CreatureID for NOTI 105 rendering.
+			if a != nil {
+				if r.DestinationList == 3 && (r.DestinationSlot == WornCreatureSlot || r.DestinationSlot == WornCreatureSkinSlot) {
+					if hatched := CreatureEggOutput(a.Template); hatched != 0 {
+						a.Template = hatched
+					}
+				}
+				if a.CreatureID == 0 {
+					a.CreatureID = b.nextCreatureID()
+				}
+			}
+			if z != nil {
+				if r.SourceList == 3 && (r.SourceSlot == WornCreatureSlot || r.SourceSlot == WornCreatureSkinSlot) {
+					if hatched := CreatureEggOutput(z.Template); hatched != 0 {
+						z.Template = hatched
+					}
+				}
+				if z.CreatureID == 0 {
+					z.CreatureID = b.nextCreatureID()
+				}
+			}
+		}
+		replaceCreature(r.SourceList, r.SourceSlot, z)
+		replaceCreature(r.DestinationList, r.DestinationSlot, a)
+		return SaveBag(role.State, b)
+	}
+	// Insignia & Gem move path (space 0x25 <-> space 3 slot 31, or within space 0x25).
+	if r.SourceList == protocol.InsigniaSpace || r.DestinationList == protocol.InsigniaSpace ||
+		(r.SourceList == 3 && r.SourceSlot == WornInsigniaSlot) ||
+		(r.DestinationList == 3 && r.DestinationSlot == WornInsigniaSlot) {
+		if (r.SourceList != protocol.InsigniaSpace && r.SourceList != 3) || (r.DestinationList != protocol.InsigniaSpace && r.DestinationList != 3) {
+			return nil, fmt.Errorf("cannot move insignia or gem into unrelated bag")
+		}
+		if r.SourceList == protocol.InsigniaSpace && r.DestinationList == protocol.InsigniaSpace &&
+			r.SourceSlot >= GemSlotStart && r.DestinationSlot >= GemSlotStart {
+			if r.SourceSlot > GemSlotEnd || r.DestinationSlot > GemSlotEnd {
+				return nil, fmt.Errorf("slot outside flag gem inventory")
+			}
+			findGem := func(slot uint16) *BagItem {
+				for _, v := range b.Gems {
+					if v.Slot == slot {
+						cp := v
+						return &cp
+					}
+				}
+				return nil
+			}
+			a, z := findGem(r.SourceSlot), findGem(r.DestinationSlot)
+			if a == nil && z == nil {
+				return nil, fmt.Errorf("both flag gem locations are empty")
+			}
+			replaceGem := func(slot uint16, item *BagItem) {
+				kept := make([]BagItem, 0, len(b.Gems)+1)
+				for _, v := range b.Gems {
+					if v.Slot != slot {
+						kept = append(kept, v)
+					}
+				}
+				if item != nil {
+					v := *item
+					v.Slot = slot
+					kept = append(kept, v)
+				}
+				b.Gems = kept
+			}
+			replaceGem(r.SourceSlot, z)
+			replaceGem(r.DestinationSlot, a)
+			return SaveBag(role.State, b)
+		}
+		findIns := func(list byte, slot uint16) (*BagEquipment, error) {
+			rows := b.Worn
+			if list == protocol.InsigniaSpace {
+				if slot > InsigniaSlotEnd {
+					return nil, fmt.Errorf("slot outside insignia bag")
+				}
+				rows = b.Insignias
+			} else if slot != WornInsigniaSlot {
+				return nil, fmt.Errorf("slot outside worn insignia slot")
+			}
+			for _, v := range rows {
+				if v.Slot == slot {
+					cp := v
+					return &cp, nil
+				}
+			}
+			return nil, nil
+		}
+		a, err := findIns(r.SourceList, r.SourceSlot)
+		if err != nil {
+			return nil, err
+		}
+		z, err := findIns(r.DestinationList, r.DestinationSlot)
+		if err != nil {
+			return nil, err
+		}
+		if a == nil && z == nil {
+			return nil, fmt.Errorf("both insignia locations are empty")
+		}
+		if (a == nil && r.SourceItem != 0) || (a != nil && r.SourceItem != 0 && r.SourceItem != a.Template) || (r.DestinationItem != 0 && (z == nil || r.DestinationItem != z.Template)) {
+			return nil, fmt.Errorf("stale insignia identity")
+		}
+		replaceIns := func(list byte, slot uint16, item *BagEquipment) {
+			rows := &b.Worn
+			if list == protocol.InsigniaSpace {
+				rows = &b.Insignias
+			}
+			kept := make([]BagEquipment, 0, len(*rows)+1)
+			for _, v := range *rows {
+				if v.Slot != slot {
+					kept = append(kept, v)
+				}
+			}
+			if item != nil {
+				v := *item
+				v.Slot = slot
+				kept = append(kept, v)
+			}
+			*rows = kept
+		}
+		replaceIns(r.SourceList, r.SourceSlot, z)
+		replaceIns(r.DestinationList, r.DestinationSlot, a)
+		return SaveBag(role.State, b)
+	}
+	// Talisman & Rune move path:
+	//   - Talismans: space 0x2b (0..79) <-> space 3 (worn slots 33..35 = 0x21..0x23) or within 0x2b (0..79)
+	//   - Runes:     space 0x2b (80..328, bag 80..319 and equipped 320..328) <-> space 0x2b (80..328)
+	if r.SourceList == protocol.TalismanSpace || r.DestinationList == protocol.TalismanSpace ||
+		(r.SourceList == 3 && r.SourceSlot >= WornTalismanSlotMin && r.SourceSlot <= WornTalismanSlotMax) ||
+		(r.DestinationList == 3 && r.DestinationSlot >= WornTalismanSlotMin && r.DestinationSlot <= WornTalismanSlotMax) {
+		if r.SourceList == 0 || r.DestinationList == 0 || r.SourceList == 1 || r.DestinationList == 1 {
+			return nil, fmt.Errorf("cannot move talisman or rune into ordinary/avatar bag")
+		}
+		isRuneMove := r.SourceList == protocol.TalismanSpace && r.DestinationList == protocol.TalismanSpace &&
+			r.SourceSlot >= RuneSlotStart && r.DestinationSlot >= RuneSlotStart
+		if isRuneMove {
+			if r.SourceSlot >= TalismanBagCapacity || r.DestinationSlot >= TalismanBagCapacity {
+				return nil, fmt.Errorf("slot outside rune inventory")
+			}
+			findRune := func(slot uint16) *BagItem {
+				for _, v := range b.Runes {
+					if v.Slot == slot {
+						cp := v
+						return &cp
+					}
+				}
+				return nil
+			}
+			a := findRune(r.SourceSlot)
+			z := findRune(r.DestinationSlot)
+			if a == nil && z == nil {
+				return nil, fmt.Errorf("both rune locations are empty")
+			}
+			if (a == nil && r.SourceItem != 0) || (a != nil && r.SourceItem != 0 && r.SourceItem != a.Template) || (r.DestinationItem != 0 && (z == nil || r.DestinationItem != z.Template)) {
+				return nil, fmt.Errorf("stale rune identity")
+			}
+			replaceRune := func(slot uint16, item *BagItem) {
+				kept := make([]BagItem, 0, len(b.Runes)+1)
+				for _, v := range b.Runes {
+					if v.Slot != slot {
+						kept = append(kept, v)
+					}
+				}
+				if item != nil {
+					v := *item
+					v.Slot = slot
+					kept = append(kept, v)
+				}
+				b.Runes = kept
+			}
+			replaceRune(r.SourceSlot, z)
+			replaceRune(r.DestinationSlot, a)
+			return SaveBag(role.State, b)
+		}
+		findTalisman := func(list byte, slot uint16) (*BagEquipment, error) {
+			rows := b.Worn
+			if list == protocol.TalismanSpace {
+				if slot >= TalismanSlotCount {
+					return nil, fmt.Errorf("slot outside talisman bag")
+				}
+				rows = b.Talismans
+			} else if slot < WornTalismanSlotMin || slot > WornTalismanSlotMax {
+				return nil, fmt.Errorf("slot outside worn talisman slots")
+			}
+			for _, v := range rows {
+				if v.Slot == slot {
+					cp := v
+					return &cp, nil
+				}
+			}
+			return nil, nil
+		}
+		a, err := findTalisman(r.SourceList, r.SourceSlot)
+		if err != nil {
+			return nil, err
+		}
+		z, err := findTalisman(r.DestinationList, r.DestinationSlot)
+		if err != nil {
+			return nil, err
+		}
+		if a == nil && z == nil {
+			return nil, fmt.Errorf("both talisman locations are empty")
+		}
+		if (a == nil && r.SourceItem != 0) || (a != nil && r.SourceItem != 0 && r.SourceItem != a.Template) || (r.DestinationItem != 0 && (z == nil || r.DestinationItem != z.Template)) {
+			return nil, fmt.Errorf("stale talisman identity")
+		}
+		replaceTalisman := func(list byte, slot uint16, item *BagEquipment) {
+			rows := &b.Worn
+			if list == protocol.TalismanSpace {
+				rows = &b.Talismans
+			}
+			kept := make([]BagEquipment, 0, len(*rows)+1)
+			for _, v := range *rows {
+				if v.Slot != slot {
+					kept = append(kept, v)
+				}
+			}
+			if item != nil {
+				v := *item
+				v.Slot = slot
+				kept = append(kept, v)
+			}
+			*rows = kept
+		}
+		replaceTalisman(r.SourceList, r.SourceSlot, z)
+		replaceTalisman(r.DestinationList, r.DestinationSlot, a)
+		return SaveBag(role.State, b)
 	}
 	// Avatar move path: list 1 (Avatar Bag 0..279) <-> list 3 (Worn Avatars 0..11)
 	if r.SourceList == 1 || r.DestinationList == 1 {
@@ -169,6 +526,58 @@ func (s *WearService) moveOrdinary(role storage.Character, r protocol.ItemMoveRe
 				kept = append(kept, v)
 			}
 			*rows = kept
+		}
+		// Mirror native CUser::EquipItem (DFO_unpacked.exe 0x143c7d273..0x143c7d574)
+		// and CUser::UnequipItem (0x143c7b6a2) clone-avatar rules:
+		//   - Clone Avatar equipped over a worn regular Avatar -> clones its template ID.
+		//   - Clone Avatar equipped over a worn Clone Avatar -> inherits its CloneTemplate.
+		//   - Clone Avatar equipped onto an empty slot -> transparent (CloneTemplate = 0).
+		//   - Any Avatar unequipped to / moved within Space 1 -> CloneTemplate = 0.
+		if r.SourceList == 1 && r.DestinationList == 3 {
+			if a != nil {
+				if IsCloneAvatarTemplate(a.Template) {
+					if z != nil {
+						if IsCloneAvatarTemplate(z.Template) {
+							a.CloneTemplate = z.CloneTemplate
+						} else {
+							a.CloneTemplate = z.Template
+						}
+					} else {
+						a.CloneTemplate = 0
+					}
+				} else {
+					a.CloneTemplate = 0
+				}
+			}
+			if z != nil {
+				z.CloneTemplate = 0
+			}
+		} else if r.SourceList == 3 && r.DestinationList == 1 {
+			if z != nil {
+				if IsCloneAvatarTemplate(z.Template) {
+					if a != nil {
+						if IsCloneAvatarTemplate(a.Template) {
+							z.CloneTemplate = a.CloneTemplate
+						} else {
+							z.CloneTemplate = a.Template
+						}
+					} else {
+						z.CloneTemplate = 0
+					}
+				} else {
+					z.CloneTemplate = 0
+				}
+			}
+			if a != nil {
+				a.CloneTemplate = 0
+			}
+		} else {
+			if a != nil {
+				a.CloneTemplate = 0
+			}
+			if z != nil {
+				z.CloneTemplate = 0
+			}
 		}
 		replaceAvatar(r.SourceList, r.SourceSlot, z)
 		replaceAvatar(r.DestinationList, r.DestinationSlot, a)
@@ -312,4 +721,50 @@ func AvatarPayload(state json.RawMessage) ([]byte, error) {
 		return nil, e
 	}
 	return protocol.US224AvatarRestore(AvatarBagCapacity, b.AvatarRows())
+}
+
+// TalismanPayload encodes NOTI13 space 0x2b (Talisman & Rune Inventory / 护石栏)
+// for character entry.
+func TalismanPayload(state json.RawMessage) ([]byte, error) {
+	b, e := ReadBag(state)
+	if e != nil {
+		return nil, e
+	}
+	return protocol.US224TalismanRestore(b.TalismanRows())
+}
+
+// CreaturePayload encodes NOTI13 space 7 (Creature / Artifact / Creature Item Inventory / 宠物栏)
+// for character entry.
+func CreaturePayload(state json.RawMessage) ([]byte, error) {
+	b, e := ReadBag(state)
+	if e != nil {
+		return nil, e
+	}
+	return protocol.US224CreatureRestore(b.CreatureRows())
+}
+
+// CreatureInfoPayload encodes NOTI 105 (0x69, CreatureInfo map registration)
+// for all creatures owned by the character. Must be sent before Space 7 / Space 3
+// restore or update packets so the client's CreatureRender (0x14400b150) resolves
+// each creature's ItemExtra+0x00 instance ID in 0x1497cf930.
+func CreatureInfoPayload(state json.RawMessage) ([]byte, error) {
+	b, e := ReadBag(state)
+	if e != nil {
+		return nil, e
+	}
+	entries := b.CreatureInfoEntries()
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	return protocol.CreatureInfoList(entries), nil
+}
+
+// InsigniaPayload encodes NOTI13 space 0x25 (Insignia & Gem Inventory / 勋章栏)
+// for character entry.
+func InsigniaPayload(state json.RawMessage) ([]byte, error) {
+	b, e := ReadBag(state)
+	if e != nil {
+		return nil, e
+	}
+	return protocol.US224InsigniaRestore(b.InsigniaRows())
 }

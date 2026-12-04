@@ -126,20 +126,10 @@ def resolve_npk_dirs(cfg: dict | None = None) -> tuple[Path, list[Path], str]:
 
 
 def pvf_fingerprint(path: Path | None) -> dict | None:
-    if path is None or not path.is_file():
-        return None
-    resolved = path.resolve()
-    st = resolved.stat()
-    raw = f'{str(resolved).lower()}|{st.st_size}|{st.st_mtime_ns}'.encode('utf-8')
-    key = hashlib.sha256(raw).hexdigest()[:20]
-    return {
-        'path': str(resolved),
-        'name': resolved.name,
-        'size': st.st_size,
-        'mtime_ns': st.st_mtime_ns,
-        'key': key,
-        'inner': is_inner_pvf(resolved),
-    }
+    fp = rt.pvf_identity(path)
+    if fp:
+        fp['inner'] = is_inner_pvf(Path(fp['path']))
+    return fp
 
 
 def npk_snapshot(npk_dir: Path, extra_dirs: list[Path] | None = None) -> dict:
@@ -184,24 +174,13 @@ def current_meta() -> dict | None:
 
 def is_catalog_synced(fp: dict | None) -> bool:
     """Return True if the active runtime/atelier-data/current.json matches the given PVF fingerprint."""
-    if not fp:
-        return False
     meta = current_meta()
-    if not meta:
+    if rt.mod_transaction_pending() or not isinstance(meta, dict) or not rt.matches_pvf(meta, fp):
         return False
-    if meta.get('inputs') != rt.inputs():
+    try:
+        return rt.check_generation(meta) is not None
+    except (OSError, ValueError):
         return False
-    gen = meta.get('generation', '')
-    if not gen or not (rt.DATA / gen / 'items.sqlite').is_file():
-        return False
-    pvf = meta.get('pvf') or {}
-    if pvf.get('key') and pvf.get('key') == fp['key']:
-        return True
-    if (pvf.get('path', '').lower() == fp['path'].lower()
-            and pvf.get('size') == fp['size']
-            and pvf.get('mtime_ns') == fp['mtime_ns']):
-        return True
-    return False
 
 
 def _load_index() -> dict:
@@ -221,23 +200,19 @@ def _save_index(idx: dict) -> None:
 
 def try_fast_activate(fp: dict) -> dict | None:
     """If this exact PVF fingerprint was already indexed before, switch current.json instantly."""
-    if not fp:
+    if not fp or rt.mod_transaction_pending():
         return None
-    idx = _load_index()
-    entry = idx.get(fp['key'])
-    if not isinstance(entry, dict):
+    entry = _load_index().get(fp['key'])
+    if not isinstance(entry, dict) or not rt.matches_pvf(entry, fp):
         return None
-    gen = entry.get('generation', '')
-    folder = rt.DATA / gen
-    if not gen or not (folder / 'items.sqlite').is_file():
+    try:
+        rt.check_generation(entry)
+    except (OSError, ValueError):
         return None
-    baseline = rt.inputs()
-    if entry.get('inputs') != baseline:
+    if not rt.matches_pvf(entry, rt.pvf_identity(fp['path'])) or rt.mod_transaction_pending():
         return None
-    meta = dict(entry)
-    meta['pvf'] = dict(fp)
-    core.atomic(rt.DATA / 'current.json', meta)
-    return meta
+    core.atomic(rt.DATA / 'current.json', entry)
+    return entry
 
 
 def _find_key_files(pvf_path: Path) -> tuple[Path, Path]:
@@ -405,6 +380,8 @@ def _prune_old_generations(keep_gens: set[str], max_extra: int = 3) -> None:
 
 def sync_pvf(pvf_path: Path, progress=None, force: bool = False) -> dict:
     """Synchronize the launcher's SQLite catalog with the chosen live PVF (auto-unwrapping if needed)."""
+    if rt.mod_transaction_pending():
+        raise ValueError('Mod 事务尚未完成，请完成应用或回滚后再同步 PVF。')
     pvf_path = Path(pvf_path)
     if not pvf_path.is_file():
         raise FileNotFoundError(f'未找到 PVF 文件：{pvf_path}')
@@ -436,7 +413,11 @@ def sync_pvf(pvf_path: Path, progress=None, force: bool = False) -> dict:
         if progress:
             progress('正在构建实时物品与时装索引数据库…')
         import build_library
-        meta = build_library.build_from_jsonl(raw_out, pvf_meta=fp, activate=True)
+        meta = build_library.build_from_jsonl(raw_out, pvf_meta=fp, activate=False)
+        if not rt.matches_pvf(meta, rt.pvf_identity(pvf_path)) or rt.mod_transaction_pending():
+            raise RuntimeError('PVF 在同步过程中发生变更，未切换目录；请重新同步。')
+        rt.check_generation(meta)
+        core.atomic(rt.DATA / 'current.json', meta)
 
     idx = _load_index()
     idx[fp['key']] = meta

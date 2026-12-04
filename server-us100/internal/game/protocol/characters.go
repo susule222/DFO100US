@@ -97,18 +97,21 @@ func CreateSuccess(slot uint16, name string) []byte { return addName(add16([]byt
 func Refusal(code uint16) []byte                    { return add16([]byte{0}, code) }
 
 type Equipment struct {
-	Slot byte
-	Item uint32
+	Slot      byte
+	Item      uint32
+	CloneItem uint32
 }
 type CharacterRow struct {
 	Slot             uint16
 	Name             string
 	Profession       byte
 	Advancement      byte
+	Awakening        byte
 	Level            byte
 	Equipment        []Equipment
 	FatigueRemaining uint16
 	FatigueBonus     uint16
+	HideAura         bool
 }
 
 // Native list parser 0x145637a20, row parser 0x14563e280. Unknown scalar
@@ -226,7 +229,7 @@ func CharacterListV224(capacity uint16, roles []CharacterRow) ([]byte, error) {
 	p = add32(p, 0)
 	p = add16(p, uint16(len(roles)))
 	for index, r := range roles {
-		if r.Slot != uint16(index) || r.Level == 0 || len(r.Equipment) > 0 {
+		if r.Slot != uint16(index) || r.Level == 0 {
 			return nil, fmt.Errorf("invalid character row")
 		}
 		if _, _, e := parseName(addName(nil, r.Name)); e != nil {
@@ -236,19 +239,20 @@ func CharacterListV224(capacity uint16, roles []CharacterRow) ([]byte, error) {
 			return nil, fmt.Errorf("roster fatigue exceeds native signed range")
 		}
 		p = addName(add16(p, r.Slot), r.Name)
-		// Six bytes after the name. Field semantics were settled by a one-run
-		// bisect (service.RosterLayoutProbe) with four candidate rows whose
-		// values were all "3 = mage" and whose labels travelled with the row:
-		// the row carrying 3 in the *second* byte's low nibble rendered the
-		// Mage portrait and the "Mage" class text, while 3 in the first byte
-		// changed nothing and 3 in the second byte's bits 4-6 blanked the row.
-		// So byte 1 = zero, byte 2 = job in the low nibble (0-15 holds every
-		// base profession) with the advancement in bits 4-6, byte 3 = zero,
-		// byte 4 = level. Putting the packed job in byte 3 earlier produced
-		// the Slayer portrait with the "berserker" class text.
-		p = append(p, 0, r.Profession&0xf|(r.Advancement&7)<<4, 0, r.Level, 0, 0)
+		// Native mode 2: 0x1438075aa reads the leading byte, 0x1438075fe
+		// reads the entire base profession byte, and 0x143807616 reads the
+		// separate growth byte (low nibble = advancement, bits 4-6 = awakening).
+		// Combining profession with advancement made Ghostblade job 0x50 and
+		// stranded the preview with a valid name and level but no model.
+		p = append(p, 0, r.Profession, packGrowTypeV224(r.Advancement, r.Awakening), r.Level, 0, 0)
 		p = add32(add32(p, 0), 0)
-		p = append(p, 0)
+		// 0x143807725 calls the exact same 0x143803660 appearance parser as
+		// NOTI 2 mode 0: u8 count followed by 31 bytes per worn avatar/weapon slot.
+		var err error
+		p, err = appendAppearanceRowsV224(p, r.Equipment)
+		if err != nil {
+			return nil, err
+		}
 		p = add32(p, 0)
 		p = append(p, 0, 0, 0, 0)
 		p = add32(add32(p, 0), 0)
@@ -258,7 +262,17 @@ func CharacterListV224(capacity uint16, roles []CharacterRow) ([]byte, error) {
 		p = add32(p, 0)
 		p = append(p, make([]byte, 26)...)
 		p = add32(p, 0)
-		p = add16(p, 0)
+		// 0x143807cc2..0x143807cd9 reads u16 showAura, sets [UserInfo+0x49a] = (v == 1),
+		// and calls CTownUser::SetShowAura(v == 1) for the character-select preview.
+		showAura := uint16(1)
+		if r.HideAura {
+			showAura = 0
+		}
+		p = add16(p, showAura)
+		// The first byte here is the ordinary/alternate roster group.
+		// 0x143807CF7 writes it to the metadata +0x49c. Stock V224 lists
+		// use only the ordinary group; do not turn on the alternate lane
+		// implicitly in clients that use the Royal character chooser.
 		p = append(p, 0, 0, 0)
 		p = add32(p, 0)
 		p = add16(p, r.FatigueRemaining)
@@ -269,6 +283,10 @@ func CharacterListV224(capacity uint16, roles []CharacterRow) ([]byte, error) {
 	p = add32(p, 0)
 	p = add32(p, 0)
 	return p, nil
+}
+
+func packGrowTypeV224(advancement, awakening byte) byte {
+	return (advancement & 0x0f) | ((awakening & 0x07) << 4)
 }
 
 // V224ProbeRow carries the six post-name bytes explicitly for the roster

@@ -5,6 +5,7 @@
 /tools/go/
 /tools/gocache/
 /tools/gopath/
+/tools/gotmp/
 
 # Python caches
 **/__pycache__/
@@ -15,6 +16,11 @@
 /server-us100/bin/
 /server-us100/configs/server.local.json
 /server-us100/configs/launcher.local.json
+
+# C/C++ compiler intermediates
+*.obj
+*.lib
+*.exp
 
 # OS / editor / temp files
 *.log

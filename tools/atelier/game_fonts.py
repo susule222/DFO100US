@@ -102,9 +102,10 @@ class GameFonts:
         return core.read(path) if path.exists() else {}
     def originals_dir(self):
         cache=self.root/'originals'
+        shared_originals=core.ROOT/'runtime'/'atelier-fonts'/'originals'
         for n,h in ORIGINAL.items():
             if (cache/n).is_file() and core.digest(cache/n)==h:continue
-            p=next((p for p in (self.originals/n,self.folder/n) if p.is_file() and core.digest(p)==h),None)
+            p=next((p for p in (self.originals/n,shared_originals/n,self.folder/n) if p.is_file() and core.digest(p)==h),None)
             if not p:raise ValueError('缺少与 100US 清单一致的原版字体：'+n)
             core.file_copy(p,cache/n)
         return cache
@@ -136,7 +137,7 @@ class GameFonts:
     def commit(self,staged,state,before):
         if core.client_up() or self.hashes()!=before:raise ValueError('游戏已启动或字体已变化，未应用。')
         previous=self.state()
-        if previous and previous['hashes']!=before:raise ValueError('游戏字体已被外部修改，不覆盖；请先核对备份。')
+        if previous and any(before[n] is not None and before[n]!=previous['hashes'].get(n) for n in ORIGINAL):raise ValueError('游戏字体已被外部修改，不覆盖；请先核对备份。')
         after={n:core.digest(staged/n) for n in ORIGINAL}
         key=uuid.uuid4().hex;backup=self.root/'backups'/key
         for n in ORIGINAL:

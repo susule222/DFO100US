@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 )
 
@@ -20,6 +21,7 @@ type EquipmentCatalog struct {
 	Source     pvf.ArchiveSnapshot   `json:"source"`
 	Rows       []EquipmentDefinition `json:"rows"`
 	index      map[uint32]EquipmentDefinition
+	fame       *FameCatalog
 	pool       []EquipmentDrop
 	rewardPool []RewardDrop
 }
@@ -158,14 +160,128 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 	if err := c.includeNeoRentals(); err != nil {
 		return nil, err
 	}
+	famePath := filepath.Join(filepath.Dir(path), "fame.generated.json.gz")
+	if _, statErr := os.Stat(famePath); statErr == nil {
+		fc, ferr := LoadFameCatalog(famePath, "")
+		if ferr != nil {
+			return nil, ferr
+		}
+		c.fame = fc
+	}
 	return &c, nil
 }
 
+type MagicSealOption struct {
+	ID     byte `json:"id"`
+	Ratio1 byte `json:"r1"`
+	Ratio2 byte `json:"r2"`
+}
+
+type MagicSealState struct {
+	Options     []MagicSealOption `json:"options,omitempty"`
+	RerollCount byte              `json:"reroll_count,omitempty"`
+}
+
+func (m *MagicSealState) Clone() *MagicSealState {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	if len(m.Options) > 0 {
+		cp.Options = append([]MagicSealOption(nil), m.Options...)
+	}
+	return &cp
+}
+
 type BagEquipment struct {
-	RentalUntil int64  `json:"neo_rental_until,omitempty"`
-	Slot        uint16 `json:"slot"`
-	Template    uint32 `json:"template"`
-	Durability  uint16 `json:"durability"`
+	RentalUntil   int64           `json:"neo_rental_until,omitempty"`
+	Slot          uint16          `json:"slot"`
+	Template      uint32          `json:"template"`
+	CloneTemplate uint32          `json:"clone_template,omitempty"`
+	Durability    uint16          `json:"durability"`
+	CreatureID    uint32          `json:"creature_id,omitempty"`
+	CreatureEXP   uint32          `json:"creature_exp,omitempty"`
+	Upgrade       byte            `json:"upgrade,omitempty"`
+	AmplifyType   byte            `json:"amplify_type,omitempty"`
+	AmplifyValue  uint16          `json:"amplify_value,omitempty"`
+	RuneSockets   [3]byte         `json:"rune_sockets,omitempty"`
+	MagicSeal     *MagicSealState `json:"magic_seal,omitempty"`
+	SortLocked    bool            `json:"sort_locked,omitempty"`
+	ItemLock      byte            `json:"item_lock,omitempty"`
+	UnlockAt      int64           `json:"unlock_at,omitempty"`
+}
+
+// Has reports whether equipment template id exists in the loaded equipment catalog.
+func (c *EquipmentCatalog) Has(id uint32) bool {
+	if c == nil || id == 0 {
+		return false
+	}
+	_, ok := c.index[id]
+	return ok
+}
+
+// IsTalismanTemplate reports whether an equipment template ID belongs to the
+// US100 PVF talisman namespace (all 1,513 entries in list/equipment.lst under
+// equipment/character/common/talisman/*.equ live exclusively in [100400000..100401470]
+// and [400400000..400400071] with zero non-talisman overlap).
+func IsTalismanTemplate(id uint32) bool {
+	return (id >= 100400000 && id <= 100401470) || (id >= 400400000 && id <= 400400071)
+}
+
+// IsTalisman reports whether template id is a talisman according to either the
+// loaded equipment catalog ([equipment type] == [talisman]) or the US100 PVF
+// talisman template bands.
+func (c *EquipmentCatalog) IsTalisman(id uint32) bool {
+	if c != nil {
+		if def, ok := c.index[id]; ok {
+			if k := def.Fields["[equipment type]"]; len(k) > 0 && k[0].Text == "[talisman]" {
+				return true
+			}
+			return false
+		}
+	}
+	return IsTalismanTemplate(id)
+}
+
+// EffectiveUpgrade returns the displayed reinforcement/amplification level.
+// PC rental equipment defaults to +7 when no explicit upgrade level is saved.
+func (i BagEquipment) EffectiveUpgrade() byte {
+	if i.Upgrade > 0 {
+		return i.Upgrade
+	}
+	if i.RentalUntil > 0 {
+		return 7
+	}
+	return 0
+}
+
+// Meta returns (minLevel, rarity, ok) for an equipment template from the catalog
+// (falling back to the full PVF fame catalog when absent from drop tables).
+func (c *EquipmentCatalog) Meta(id uint32) (minLevel, rarity int32, ok bool) {
+	if c == nil {
+		return 0, 0, false
+	}
+	r, found := c.index[id]
+	if !found {
+		if c.fame != nil {
+			if fm, fok := c.fame.Entries[id]; fok {
+				return fm.MinLevel, fm.Rarity, true
+			}
+		}
+		return 0, 0, false
+	}
+	if m := r.Fields["[minimum level]"]; len(m) == 1 && m[0].Type == 0 && m[0].Value > 0 {
+		minLevel = m[0].Value
+	}
+	if minLevel == 0 {
+		if g := r.Fields["[grade]"]; len(g) == 1 && g[0].Type == 0 && g[0].Value > 0 {
+			minLevel = g[0].Value
+		}
+	}
+	if rr := r.Fields["[rarity]"]; len(rr) == 1 && rr[0].Type == 0 && rr[0].Value >= 0 {
+		rarity = rr[0].Value
+	}
+	return minLevel, rarity, true
 }
 
 // Reward accepts the gear a quest or an operator hands out. It keeps every
@@ -215,16 +331,54 @@ func (c *EquipmentCatalog) Basic(id uint32) (uint16, error) {
 	return d, nil
 }
 func EquipmentRow(i BagEquipment) [protocol.CurrentItemRecordSize]byte {
-	// Current NOTI13 logs name slot+0, template+2, Data+6, ext_data1+10,
-	// Durability+11, isSealed+13. Fresh free basic gear has zero extensions.
-	r := protocol.OrdinaryItem(i.Slot, i.Template, 0)
-	if i.RentalUntil > 0 {
-		r[10] = 7
-	} // US224 equipment upgrade byte; PC rental selection is +7.
+	// Current NOTI13 logs (0x1434fc780..0x1434fc966) verify exact US224 row offsets:
+	//   +0x00 u16 slot, +0x02 u32 template, +0x06 u32 data (creature instance ID for creatures),
+	//   +0x0a u8 upgrade, +0x0b u16 durability, +0x0d u8 isSealed, +0x0e u32 enchantCard,
+	//   +0x12 u8 enchantUpgrade, +0x13 u8 amplify_type, +0x14 u16 amplify_value,
+	//   +0x55 u8 sortLocked, +0x67..0x69 [3]u8 talisman rune socket colors (1..5).
+	r := protocol.OrdinaryItem(i.Slot, i.Template, i.CreatureID)
+	r[10] = i.EffectiveUpgrade()
 	binary.LittleEndian.PutUint16(r[11:], i.Durability)
+	if i.AmplifyType != 0 {
+		r[19] = i.AmplifyType
+		binary.LittleEndian.PutUint16(r[20:], i.AmplifyValue)
+	}
+	if i.RuneSockets != [3]byte{} {
+		r[protocol.TalismanRuneSocketsOffset] = i.RuneSockets[0]
+		r[protocol.TalismanRuneSocketsOffset+1] = i.RuneSockets[1]
+		r[protocol.TalismanRuneSocketsOffset+2] = i.RuneSockets[2]
+	}
+	if i.MagicSeal != nil && len(i.MagicSeal.Options) > 0 {
+		n := len(i.MagicSeal.Options)
+		if n > 3 {
+			n = 3
+		}
+		r[protocol.MagicSealOptionCountOffset] = byte(n)
+		for idx := 0; idx < n; idx++ {
+			opt := i.MagicSeal.Options[idx]
+			r[protocol.MagicSealOptionIDsOffset+idx] = opt.ID
+			r[protocol.MagicSealOptionRatio1Offset+idx] = opt.Ratio1
+			r[protocol.MagicSealOptionRatio2Offset+idx] = opt.Ratio2
+		}
+		r[protocol.MagicSealRerollCountOffset] = i.MagicSeal.RerollCount
+		r[protocol.MagicSealExtraIndexOffset] = protocol.MagicSealExtraNone
+	}
+	if i.SortLocked {
+		r[protocol.ItemSortLockOffset] = 1
+	}
 	return r
 }
 func (b Bag) AddEquipment(c *EquipmentCatalog, slots [2]uint16, id, count uint32) (Bag, []uint16, error) {
+	if c != nil && c.IsTalisman(id) {
+		if count == 0 || count > uint32(TalismanSlotCount) {
+			return b, nil, fmt.Errorf("invalid talisman award")
+		}
+		ids := make([]uint32, count)
+		for i := range ids {
+			ids[i] = id
+		}
+		return b.AddTalismans(ids)
+	}
 	if c == nil || slots[0] == 0 || slots[0] > slots[1] || count == 0 || count > uint32(slots[1]-slots[0]+1) {
 		return b, nil, fmt.Errorf("invalid equipment award")
 	}
@@ -254,6 +408,49 @@ func (b Bag) AddEquipment(c *EquipmentCatalog, slots [2]uint16, id, count uint32
 	b.Equipment = append([]BagEquipment(nil), b.Equipment...)
 	for _, n := range available {
 		b.Equipment = append(b.Equipment, BagEquipment{Slot: n, Template: id, Durability: d})
+	}
+	return b, available, nil
+}
+
+// AddRawEquipment places count copies of equipment template id (with source
+// PVF durability) into free slots in the equipment tab (slots[0]..slots[1]).
+// Talismans are automatically routed to the Talisman tab (space 0x2b, 0..79).
+// Used by PVF-backed booster/selection/package boxes whose reward items may
+// not be in the monster-drop equipment.generated.json pool (e.g. Lv.100 event
+// weapons, epics, titles, talismans).
+func (b Bag) AddRawEquipment(slots [2]uint16, id uint32, durability uint16, count uint32) (Bag, []uint16, error) {
+	if IsTalismanTemplate(id) {
+		if count == 0 || count > uint32(TalismanSlotCount) {
+			return b, nil, fmt.Errorf("invalid talisman award")
+		}
+		ids := make([]uint32, count)
+		for i := range ids {
+			ids[i] = id
+		}
+		return b.AddTalismans(ids)
+	}
+	if id == 0 || slots[0] == 0 || slots[0] > slots[1] || count == 0 || count > uint32(slots[1]-slots[0]+1) {
+		return b, nil, fmt.Errorf("invalid equipment award")
+	}
+	occupied := map[uint16]bool{}
+	for _, i := range b.Items {
+		occupied[i.Slot] = true
+	}
+	for _, i := range b.Equipment {
+		occupied[i.Slot] = true
+	}
+	var available []uint16
+	for n := uint32(slots[0]); n <= uint32(slots[1]) && len(available) < int(count); n++ {
+		if !occupied[uint16(n)] {
+			available = append(available, uint16(n))
+		}
+	}
+	if len(available) != int(count) {
+		return b, nil, fmt.Errorf("equipment bag is full")
+	}
+	b.Equipment = append([]BagEquipment(nil), b.Equipment...)
+	for _, n := range available {
+		b.Equipment = append(b.Equipment, BagEquipment{Slot: n, Template: id, Durability: durability})
 	}
 	return b, available, nil
 }

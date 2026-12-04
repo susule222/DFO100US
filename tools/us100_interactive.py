@@ -11,6 +11,7 @@
 再留下占着 7001 的孤儿服务端；客户端**不进** Job，退出时照旧保留。
 """
 import json
+import os
 import pathlib
 import shutil
 import struct
@@ -31,10 +32,51 @@ OUT = ROOT / 'runtime' / 'interactive'
 SHOT = ROOT / 'tools' / 'shot_clean.ps1'
 SHOTS = ROOT / 'runtime' / 'shots'
 
-MODE = sys.argv[1] if len(sys.argv) > 1 else '3'
-STYLE = sys.argv[2] if len(sys.argv) > 2 else 'normal'
-FORCE = '--force' in sys.argv
-NO_CLIENT = '--no-client' in sys.argv
+def _parse_cli(argv):
+    pos = []
+    account = 'probe-us100'
+    require_account = False
+    force = False
+    no_client = False
+    listen_host = '0.0.0.0'
+    advertise_host = ''
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == '--force':
+            force = True
+        elif arg == '--no-client':
+            no_client = True
+        elif arg == '--require-account':
+            require_account = True
+        elif arg == '--account' and i + 1 < len(argv):
+            account = argv[i + 1].strip() or account
+            i += 1
+        elif arg.startswith('--account='):
+            val = arg.split('=', 1)[1].strip()
+            if val:
+                account = val
+        elif arg == '--listen-host' and i + 1 < len(argv):
+            listen_host = argv[i + 1].strip() or listen_host
+            i += 1
+        elif arg.startswith('--listen-host='):
+            val = arg.split('=', 1)[1].strip()
+            if val:
+                listen_host = val
+        elif arg == '--advertise-host' and i + 1 < len(argv):
+            advertise_host = argv[i + 1].strip()
+            i += 1
+        elif arg.startswith('--advertise-host='):
+            advertise_host = arg.split('=', 1)[1].strip()
+        elif not arg.startswith('--'):
+            pos.append(arg)
+        i += 1
+    mode = pos[0] if len(pos) > 0 else '3'
+    style = pos[1] if len(pos) > 1 else 'normal'
+    return mode, style, force, no_client, account, require_account, listen_host, advertise_host
+
+
+MODE, STYLE, FORCE, NO_CLIENT, ACCOUNT, REQUIRE_ACCOUNT, LISTEN_HOST, ADVERTISE_HOST = _parse_cli(sys.argv)
 try:
     LOG = open(ROOT / 'runtime' / 'us100_interactive.log', 'a', encoding='utf-8')
 except OSError:
@@ -173,6 +215,14 @@ def main():
     # path), the server binary's freshness (a stale binary silently ran a whole
     # test round), port 7001, the database location, and whether an instance is
     # already up. Nothing here is started while a check is failing.
+    from atelier_runtime import gateway_current
+    client_pvf = preflight.client_exe().parent / 'Script.pvf'
+    try:
+        atelier = gateway_current(client_pvf)
+    except (OSError, ValueError) as exc:
+        log(f'PVF 目录预检失败，未启动网关：{exc}')
+        return 1
+
     log('=== build ===')
     try:
         preflight.build_server()
@@ -186,6 +236,15 @@ def main():
             log('preflight failed; not starting. Fix the items above, or re-run with --force.')
             return
         log('preflight failed but --force was given; continuing anyway')
+
+    # The build can take minutes. Recheck before touching run state or
+    # spawning a gateway in case the PVF/index changed during compilation.
+    try:
+        atelier = gateway_current(client_pvf)
+    except (OSError, ValueError) as exc:
+        log(f'PVF 目录预检失败，未启动网关：{exc}')
+        return 1
+    log(f'PVF 目录：{atelier if atelier is not None else "内置基础目录"}')
 
     log('=== storage ===')
     try:
@@ -208,20 +267,26 @@ def main():
             shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
     SHOTS.mkdir(parents=True, exist_ok=True)
-    fixture = OUT / 'channelinfo.bin'
-    make_fixture(fixture)
     rtdir = ROOT / 'server-us100' / 'runtime'
-    responses = {str(k): str(rtdir / v) for k, v in (
-        (1554, 'precheck_ok.bin'), (1, 'login_ok.bin'),
-        (8, 'characters_ok.bin'), (684, 'name_ok.bin'))}
-    (OUT / 'responses.json').write_text(json.dumps(responses))
     storage = rtdir / 'storage' / 'local.json'
-    from atelier_runtime import current as atelier_generation
-    atelier = atelier_generation()
-    cmd = [str(SERVER_BIN), '-fixture', str(fixture), '-output', str(OUT),
-           '-game-listen', '127.0.0.2:0', '-responses', str(OUT / 'responses.json'),
-           '-account', 'probe-us100', '-roster-v224',
-           '-launcher-gm', str(ROOT / 'runtime' / 'launcher-gm')]
+    if REQUIRE_ACCOUNT:
+        cfg = preflight.storage_config()
+        db_file = pathlib.Path(cfg['db_path']) if cfg.get('db_path') else (rtdir / 'us100.db')
+        if not db_file.is_file():
+            log('database not created yet (%s); create an account in the launcher first.' % db_file)
+            return 1
+    webauth_host = os.environ.get('WEBAUTH_HOST', '127.0.0.1')
+    cmd = [str(SERVER_BIN), '-output', str(OUT),
+           '-game-listen', '%s:0' % LISTEN_HOST,
+           '-nudp-listen', '%s:0' % LISTEN_HOST,
+           '-webauth-listen', '%s:0' % webauth_host,
+           '-account', ACCOUNT,
+           '-launcher-gm', str(ROOT / 'runtime' / 'launcher-gm'),
+           '-plugins-dir', str(ROOT / 'plugins' / 'server')]
+    if ADVERTISE_HOST:
+        cmd += ['-advertise-host', ADVERTISE_HOST]
+    if REQUIRE_ACCOUNT:
+        cmd.append('-require-account')
     if STYLE == 'markers':
         cmd.append('-roster-markers')
     if STYLE == 'probe':
@@ -272,6 +337,7 @@ def main():
             '-progression-catalog', str(CFG_US100 / 'progression.generated.json'),
             '-progression-rules', str(CFG_US100 / 'rules.experience.json'),
             '-loot-catalog', str(atelier/'loot.json' if atelier else CFG_US100/'loot.generated.json'),
+            '-booster-catalog', str(CFG_US100 / 'boosters.generated.json.gz'),
             '-loot-rules', str(CFG_US100 / 'rules.drop.json'),
             '-bag-rules', str(CFG_US100 / 'rules.bag.json'),
             '-card-rules', str(CFG_US100 / 'rules.cards.json'),
@@ -314,10 +380,12 @@ def main():
         return
     log('server ready at %s:%d (channel directory %s:%d)' % (host, port, channel_host, channel_port))
     record_run(server.pid, port)
+    connect_host = (ADVERTISE_HOST or '127.0.0.1') if host == '0.0.0.0' else host
+    connect_ch_host = (ADVERTISE_HOST or '127.0.0.1') if channel_host == '0.0.0.0' else channel_host
     if MODE == '3':
-        payload = '3?%s?%d?probe?00000000000000000000000000000000?0?0?30?0?0?0' % (channel_host, channel_port)
+        payload = '3?%s?%d?probe?00000000000000000000000000000000?0?0?30?0?0?0' % (connect_ch_host, channel_port)
     else:
-        payload = '13?%s?%d?probe?00000000000000000000000000000000?0?0?30?0?0?0' % (host, port)
+        payload = '13?%s?%d?probe?00000000000000000000000000000000?0?0?30?0?0?0' % (connect_host, port)
     client_exe = preflight.client_exe()
     if NO_CLIENT:
         # Server-only run: the client is started by something else (a frida probe
@@ -364,4 +432,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

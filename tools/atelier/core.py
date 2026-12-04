@@ -1,8 +1,11 @@
+from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -35,9 +38,111 @@ def atomic(path, value):
         tmp.unlink(missing_ok=True)
 
 
+PBKDF2_SCHEME = 'pbkdf2_sha256'
+PBKDF2_ITERATIONS = 100000
+PBKDF2_SALT_BYTES = 16
+PBKDF2_KEY_BYTES = 32
+USERNAME_RE = re.compile(r'^[A-Za-z0-9_.-]{3,32}$')
+
+_ACTIVE_ACCOUNT = None
+
+
 def db_path():
     config = pre.storage_config()
     return Path(config['db_path']) if config.get('db_path') else SERVER/'runtime'/'us100.db'
+
+
+def db_exists():
+    return db_path().is_file()
+
+
+def database_summary():
+    """Return lightweight metadata about the current local database file."""
+    db = db_path()
+    if not db.is_file():
+        return {
+            'exists': False,
+            'db_path': str(db),
+            'size_bytes': 0,
+            'account_count': 0,
+            'character_count': 0,
+            'corrupted': False,
+        }
+    size_bytes = db.stat().st_size
+    account_count = 0
+    character_count = 0
+    corrupted = False
+    try:
+        tables = read(db).get('tables', {})
+        if isinstance(tables, dict):
+            accts = tables.get('accounts', {})
+            if isinstance(accts, dict):
+                account_count = sum(
+                    1 for r in accts.values()
+                    if isinstance(r, dict) and str(r.get('username') or '').strip()
+                )
+            chars = tables.get('characters', {})
+            if isinstance(chars, dict):
+                character_count = sum(
+                    1 for r in chars.values()
+                    if isinstance(r, dict) and not r.get('deleted_at')
+                )
+    except Exception:
+        corrupted = True
+    return {
+        'exists': True,
+        'db_path': str(db),
+        'size_bytes': size_bytes,
+        'account_count': account_count,
+        'character_count': character_count,
+        'corrupted': corrupted,
+    }
+
+
+def delete_database(clear_pending=True):
+    """Delete local us100.db cleanly so users can reset forgotten credentials without creating extra DBs."""
+    if client_up():
+        raise ValueError('游戏客户端正在运行，请先退出游戏后再删除数据库。')
+    db = db_path()
+    if not db.is_file():
+        raise ValueError(f'当前不存在可删除的数据库文件：{db}')
+
+    summary = database_summary()
+    server_stopped = False
+    if gateway() is not None:
+        stop_server()
+        server_stopped = True
+
+    db.unlink()
+    for suffix in ('-wal', '-shm', '-journal', '.tmp'):
+        sidecar = db.with_name(db.name + suffix)
+        try:
+            sidecar.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    pending_cleared = 0
+    if clear_pending:
+        pending_dir = DATA / 'pending'
+        if pending_dir.is_dir():
+            for p in pending_dir.glob('*.json'):
+                try:
+                    p.unlink(missing_ok=True)
+                    pending_cleared += 1
+                except OSError:
+                    pass
+
+    logout_account()
+    return {
+        'deleted': True,
+        'db_path': str(db),
+        'size_bytes': summary['size_bytes'],
+        'account_count': summary['account_count'],
+        'character_count': summary['character_count'],
+        'corrupted': summary['corrupted'],
+        'server_stopped': server_stopped,
+        'pending_cleared': pending_cleared,
+    }
 
 
 def _load_db_tables():
@@ -47,30 +152,447 @@ def _load_db_tables():
     return read(db).get('tables', {})
 
 
-def account_id(username='probe-us100'):
+def validate_account_credentials(username, password, confirm_password=None):
+    user = (username or '').strip()
+    if not USERNAME_RE.fullmatch(user):
+        raise ValueError('账号长度需为 3~32 位，仅支持字母、数字、下划线(_)、点(.)或短横线(-)。')
+    pwd = password or ''
+    if len(pwd) < 4 or len(pwd) > 64:
+        raise ValueError('密码长度需为 4~64 位。')
+    if confirm_password is not None and pwd != confirm_password:
+        raise ValueError('两次输入的密码不一致，请重新确认。')
+    return user, pwd
+
+
+def hash_password(password):
+    pwd = password or ''
+    if len(pwd) < 4 or len(pwd) > 64:
+        raise ValueError('密码长度需为 4~64 位。')
+    salt = secrets.token_bytes(PBKDF2_SALT_BYTES)
+    dk = hashlib.pbkdf2_hmac('sha256', pwd.encode('utf-8'), salt, PBKDF2_ITERATIONS, dklen=PBKDF2_KEY_BYTES)
+    return f'{PBKDF2_SCHEME}${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}'
+
+
+def verify_password(stored, password):
+    if not stored or not password:
+        return False
+    parts = str(stored).split('$')
+    if len(parts) != 4 or parts[0] != PBKDF2_SCHEME:
+        return False
+    try:
+        iterations = int(parts[1])
+        if iterations < 1000 or iterations > 2000000:
+            return False
+        salt = bytes.fromhex(parts[2])
+        expected = bytes.fromhex(parts[3])
+    except ValueError:
+        return False
+    if not salt or not expected:
+        return False
+    actual = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, iterations, dklen=len(expected))
+    return hmac.compare_digest(actual, expected)
+
+
+def list_accounts(include_dev=False):
+    tables = _load_db_tables()
+    rows = []
+    for raw in tables.get('accounts', {}).values():
+        if not isinstance(raw, dict):
+            continue
+        uname = str(raw.get('username') or '').strip()
+        if not uname:
+            continue
+        has_pwd = bool(raw.get('password_hash'))
+        dev_only = bool(raw.get('development_only', False))
+        if not include_dev and not has_pwd:
+            continue
+        rows.append({
+            'id': int(raw.get('id', 0) or 0),
+            'username': uname,
+            'has_password': has_pwd,
+            'development_only': dev_only,
+            'created_at': str(raw.get('created_at') or ''),
+        })
+    rows.sort(key=lambda r: (r['id'], r['username'].lower()))
+    return rows
+
+
+def active_account():
+    return _ACTIVE_ACCOUNT
+
+
+def set_active_account(username):
+    global _ACTIVE_ACCOUNT
+    _ACTIVE_ACCOUNT = (username or '').strip() or None
+    return _ACTIVE_ACCOUNT
+
+
+def logout_account():
+    global _ACTIVE_ACCOUNT
+    _ACTIVE_ACCOUNT = None
+
+
+def create_account(username, password, confirm_password=None):
+    """Create a password-protected account and initialize us100.db on first creation."""
+    user, pwd = validate_account_credentials(username, password, confirm_password=confirm_password)
+    if client_up():
+        raise ValueError('游戏客户端正在运行，请先退出游戏后再创建新账号。')
+    if gateway() is not None:
+        # db100 keeps an in-memory snapshot in wireprobe; stop the idle gateway
+        # before writing us100.db so the new account is never overwritten.
+        stop_server()
+
+    db = db_path()
+    existed = db.is_file()
+    if existed:
+        doc = read(db)
+        if doc.get('magic') != 'US100DB1' or int(doc.get('version', 0) or 0) != 1:
+            raise ValueError(f'数据库文件格式不受支持：{db}')
+        tables = doc.setdefault('tables', {})
+    else:
+        doc = {'magic': 'US100DB1', 'version': 1, 'revision': 0, 'tables': {}}
+        tables = doc['tables']
+
+    accounts = tables.setdefault('accounts', {})
+    meta = tables.setdefault('meta', {})
+    want = user.lower()
+    max_id = int(meta.get('seq:accounts', 0) or 0)
+    for k, row in accounts.items():
+        if isinstance(row, dict):
+            try:
+                max_id = max(max_id, int(row.get('id', 0) or 0))
+            except (TypeError, ValueError):
+                pass
+            if str(row.get('username') or '').strip().lower() == want:
+                raise ValueError(f'账号「{user}」已存在，请直接登录或更换其他账号名。')
+        try:
+            max_id = max(max_id, int(k))
+        except (TypeError, ValueError):
+            pass
+
+    next_id = max_id + 1
+    now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+    accounts[str(next_id)] = {
+        'id': next_id,
+        'username': user,
+        'password_hash': hash_password(pwd),
+        'development_only': False,
+        'created_at': now_iso,
+    }
+    meta['seq:accounts'] = next_id
+    doc['revision'] = int(doc.get('revision', 0) or 0) + 1
+    atomic(db, doc)
+    set_active_account(user)
+    return {
+        'id': next_id,
+        'username': user,
+        'db_created': not existed,
+        'db_path': str(db),
+    }
+
+
+def migrate_account_data(src_username, dst_username, backup=True):
+    """Re-assign characters and all account-scoped tables from src_username to dst_username."""
+    if client_up():
+        raise ValueError('游戏客户端正在运行，请先退出游戏后再迁移存档。')
+    if gateway() is not None:
+        stop_server()
+
+    db = db_path()
+    if not db.is_file():
+        raise ValueError(f'数据库文件不存在：{db}')
+    doc = read(db)
+    tables = doc.setdefault('tables', {})
+    accounts = tables.get('accounts', {})
+
+    def _find_acct(name):
+        want = (name or '').strip().lower()
+        for row in accounts.values():
+            if isinstance(row, dict) and str(row.get('username') or '').strip().lower() == want:
+                return int(row['id']), str(row['username'])
+        return None, None
+
+    src_id, src_name = _find_acct(src_username)
+    dst_id, dst_name = _find_acct(dst_username)
+    if src_id is None:
+        raise ValueError(f'源账号「{src_username}」不存在。')
+    if dst_id is None:
+        raise ValueError(f'目标账号「{dst_username}」不存在。')
+    if src_id == dst_id:
+        raise ValueError('源账号与目标账号相同，无需迁移。')
+
+    backup_path = None
+    if backup:
+        stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+        backup_path = db.with_name(f'{db.name}.bak.{stamp}')
+        file_copy(db, backup_path)
+
+    src_key, dst_key = str(src_id), str(dst_id)
+    src_prefix, dst_prefix = f'{src_key}/', f'{dst_key}/'
+    stats = {'characters': 0, 'live_characters': 0, 'tables_moved': {}}
+
+    # 1. Characters (re-assign account_id; keep wire_ids conflict-free)
+    chars = tables.get('characters', {})
+    max_wire = 0
+    for row in chars.values():
+        if isinstance(row, dict) and int(row.get('account_id', 0) or 0) == dst_id:
+            max_wire = max(max_wire, int(row.get('wire_id', 0) or 0))
+    src_chars = sorted(
+        (row for row in chars.values() if isinstance(row, dict) and int(row.get('account_id', 0) or 0) == src_id),
+        key=lambda r: (int(r.get('wire_id', 0) or 0), int(r.get('id', 0) or 0)),
+    )
+    for row in src_chars:
+        row['account_id'] = dst_id
+        if max_wire > 0:
+            max_wire += 1
+            row['wire_id'] = max_wire
+        stats['characters'] += 1
+        if not row.get('deleted_at'):
+            stats['live_characters'] += 1
+
+    # 2. Single-key account tables (key == str(account_id))
+    def _move_exact(table_name, merge_fn=None):
+        tbl = tables.get(table_name)
+        if not isinstance(tbl, dict) or src_key not in tbl:
+            return
+        src_val = tbl.pop(src_key)
+        if dst_key in tbl and merge_fn is not None:
+            tbl[dst_key] = merge_fn(tbl[dst_key], src_val)
+        else:
+            if merge_fn is not None:
+                tbl[dst_key] = merge_fn(None, src_val)
+            else:
+                tbl[dst_key] = src_val
+        stats['tables_moved'][table_name] = 1
+
+    def _merge_currency(dst_val, src_val):
+        out = dict(src_val or {})
+        out['account_id'] = dst_id
+        if isinstance(dst_val, dict):
+            out['cera'] = int(dst_val.get('cera', 0) or 0) + int(out.get('cera', 0) or 0)
+            out['mileage'] = int(dst_val.get('mileage', 0) or 0) + int(out.get('mileage', 0) or 0)
+        return out
+
+    def _merge_premium(dst_val, src_val):
+        out = dict(dst_val or {})
+        for k, v in (src_val or {}).items():
+            out[k] = max(int(out.get(k, 0) or 0), int(v or 0))
+        return out
+
+    def _merge_materials(dst_val, src_val):
+        out = dict(dst_val or {})
+        for k, v in (src_val or {}).items():
+            out[k] = int(out.get(k, 0) or 0) + int(v or 0)
+        return out
+
+    def _merge_danji(dst_val, src_val):
+        out = dict(src_val or {})
+        if isinstance(dst_val, dict):
+            out['stack'] = int(dst_val.get('stack', 0) or 0) + int(out.get('stack', 0) or 0)
+        return out
+
+    def _fix_acct_field(dst_val, src_val):
+        out = dict(src_val or {})
+        if 'account_id' in out:
+            out['account_id'] = dst_id
+        return out
+
+    _move_exact('account_currency', _merge_currency)
+    _move_exact('account_mileage_daily', _fix_acct_field)
+    _move_exact('us224_account_premium', _merge_premium)
+    _move_exact('us224_account_materials', _merge_materials)
+    _move_exact('danji_stack_v224', _merge_danji)
+    _move_exact('account_basic_keys_v224')
+    _move_exact('account_game_options_v224')
+    _move_exact('adventure_club_v224', _fix_acct_field)
+    _move_exact('account_vaults', _fix_acct_field)
+    _move_exact('account_seen_cinematics_v224')
+    _move_exact('skin_storage_acct_v224')
+
+    # 3. Prefix-keyed account tables (key == "<account_id>/...")
+    for tname in (
+        'character_options_v224',
+        'character_options_aura_v1',
+        'character_target_equipment_v224',
+        'skin_storage_v224',
+        'neo_daily_claims',
+        'cashshop_receipts',
+        'premium_cart_receipts',
+        'shop_contract_reconciliation',
+    ):
+        tbl = tables.get(tname)
+        if not isinstance(tbl, dict):
+            continue
+        moved = 0
+        for old_k in [k for k in list(tbl.keys()) if k.startswith(src_prefix)]:
+            val = tbl.pop(old_k)
+            new_k = dst_prefix + old_k[len(src_prefix):]
+            if isinstance(val, dict):
+                if val.get('Account') == src_id:
+                    val['Account'] = dst_id
+                if val.get('account_id') == src_id:
+                    val['account_id'] = dst_id
+            tbl[new_k] = val
+            moved += 1
+        if moved:
+            stats['tables_moved'][tname] = moved
+
+    # 3b. "account:<account_id>"-keyed tables (preserving "char:<char_id>" rows)
+    src_acct_k = f'account:{src_id}'
+    dst_acct_k = f'account:{dst_id}'
+    for tname in ('event_ui_state', 'npc_shop_limits_v224'):
+        tbl = tables.get(tname)
+        if isinstance(tbl, dict) and src_acct_k in tbl:
+            tbl[dst_acct_k] = tbl.pop(src_acct_k)
+            stats['tables_moved'][tname] = 1
+
+    # 4. admin_grants audit records
+    grants = tables.get('admin_grants')
+    if isinstance(grants, dict):
+        moved = 0
+        for row in grants.values():
+            if isinstance(row, dict) and row.get('account_id') == src_id:
+                row['account_id'] = dst_id
+                if isinstance(row.get('request'), dict) and row['request'].get('account_id') == src_id:
+                    row['request']['account_id'] = dst_id
+                moved += 1
+        if moved:
+            stats['tables_moved']['admin_grants'] = moved
+
+    doc['revision'] = int(doc.get('revision', 0) or 0) + 1
+    atomic(db, doc)
+    return {
+        'src_id': src_id,
+        'src_username': src_name,
+        'dst_id': dst_id,
+        'dst_username': dst_name,
+        'backup_path': str(backup_path) if backup_path else None,
+        **stats,
+    }
+
+
+def authenticate_account(username, password):
+    """Verify username and password against us100.db and activate the session."""
+    user = (username or '').strip()
+    pwd = password or ''
+    if not user or not pwd:
+        raise ValueError('请输入账号与密码。')
+    if not db_exists():
+        raise ValueError('尚未创建账号，数据库未生成。请先在主页输入账号及密码并点击「创建账号」。')
+    tables = _load_db_tables()
+    want = user.lower()
+    matched = None
+    for row in tables.get('accounts', {}).values():
+        if isinstance(row, dict) and str(row.get('username') or '').strip().lower() == want:
+            matched = row
+            break
+    if matched is None:
+        raise ValueError(f'账号「{user}」不存在，请先点击「创建账号」。')
+    stored_hash = matched.get('password_hash')
+    if not stored_hash:
+        raise ValueError(f'账号「{user}」未设置密码（旧开发账号），请新建带密码的账号再登录。')
+    if not verify_password(stored_hash, pwd):
+        raise ValueError('密码错误，请检查后重试。')
+    real_name = str(matched['username'])
+    set_active_account(real_name)
+    return {
+        'id': int(matched['id']),
+        'username': real_name,
+        'created_at': str(matched.get('created_at') or ''),
+    }
+
+
+def _resolve_username(username):
+    if username is not None:
+        return username
+    return active_account()
+
+
+def account_id(username=None):
+    target = _resolve_username(username)
+    if not target:
+        return None
+    want = target.lower()
     tables = _load_db_tables()
     for a in tables.get('accounts', {}).values():
-        if a.get('username') == username:
+        if str(a.get('username') or '').lower() == want:
             return a.get('id')
     return None
 
 
-def account_cera(username='probe-us100'):
-    tables = _load_db_tables()
-    aid = None
-    for a in tables.get('accounts', {}).values():
-        if a.get('username') == username:
-            aid = a.get('id')
-            break
+def account_cera(username=None):
+    aid = account_id(username)
     if aid is None:
         return 0
+    tables = _load_db_tables()
     row = tables.get('account_currency', {}).get(str(aid), {})
     return max(0, int(row.get('cera', 0) or 0))
 
 
-def roles():
+def account_mileage(username=None):
+    aid = account_id(username)
+    if aid is None:
+        return 0
     tables = _load_db_tables()
-    accounts = {a['id'] for a in tables.get('accounts', {}).values() if a.get('username') == 'probe-us100'}
+    row = tables.get('account_currency', {}).get(str(aid), {})
+    return max(0, int(row.get('mileage', 0) or 0))
+
+
+def account_contracts(username=None):
+    aid = account_id(username)
+    if aid is None:
+        return {}
+    tables = _load_db_tables()
+    raw = tables.get('us224_account_premium', {}).get(str(aid), {})
+    now = int(time.time())
+    out = {}
+    if isinstance(raw, dict):
+        for k, end_ts in raw.items():
+            try:
+                kind = int(k)
+                rem = int(end_ts) - now
+                if rem > 0:
+                    out[kind] = rem
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def activity_progress(role_id):
+    tables = _load_db_tables()
+    row = tables.get('character_activity_progress', {}).get(str(role_id))
+    if not isinstance(row, dict):
+        return {
+            'day': '', 'daily_kills': 0, 'daily_clears': 0,
+            'daily_kill_claimed': False, 'daily_clear_claimed': False,
+            'week': '', 'weekly_clears': 0,
+            'total_kills': 0, 'total_clears': 0, 'total_hell_clears': 0,
+            'claims': {},
+        }
+    return {
+        'day': str(row.get('day') or ''),
+        'daily_kills': int(row.get('daily_kills', 0) or 0),
+        'daily_clears': int(row.get('daily_clears', 0) or 0),
+        'daily_kill_claimed': bool(row.get('daily_kill_claimed', False)),
+        'daily_clear_claimed': bool(row.get('daily_clear_claimed', False)),
+        'week': str(row.get('week') or ''),
+        'weekly_clears': int(row.get('weekly_clears', 0) or 0),
+        'total_kills': int(row.get('total_kills', 0) or 0),
+        'total_clears': int(row.get('total_clears', 0) or 0),
+        'total_hell_clears': int(row.get('total_hell_clears', 0) or 0),
+        'claims': dict(row.get('claims') or {}),
+    }
+
+
+def roles(username=None):
+    target = _resolve_username(username)
+    if not target:
+        return []
+    want = target.lower()
+    tables = _load_db_tables()
+    accounts = {a['id'] for a in tables.get('accounts', {}).values() if str(a.get('username') or '').lower() == want}
+    if not accounts:
+        return []
     return sorted((r['id'], r['name']) for r in tables.get('characters', {}).values()
                   if r['account_id'] in accounts and not r.get('deleted_at'))
 
@@ -105,20 +627,37 @@ def character_snapshot(role_id):
         level=int(state.get('level', 1) or 1),
         experience=int(state.get('experience', 0) or 0),
         advancement=int(state.get('advancement', 0) or 0),
+        awakening=int(state.get('awakening', 0) or 0),
         skill_points=list(state.get('skill_points') or [0, 0]),
         technique_points=list(state.get('technique_points') or [0, 0]),
         attributes=dict(state.get('attributes') or {}),
         cera=max(0, int(cera_row.get('cera', 0) or 0)),
+        mileage=max(0, int(cera_row.get('mileage', 0) or 0)),
         gold=int(inv.get('gold', 0) or 0),
+        expanded_slots=int(inv.get('expanded_slots', 0) or 0),
         items=list(inv.get('items') or []),
         equipment=list(inv.get('equipment') or []),
         worn=list(inv.get('worn') or []),
+        avatars=list(inv.get('avatars') or []),
+        worn_avatars=list(inv.get('worn_avatars') or []),
+        creatures=list(inv.get('creatures') or []),
+        creature_artifacts=list(inv.get('creature_artifacts') or []),
+        creature_items=list(inv.get('creature_items') or []),
+        insignias=list(inv.get('insignias') or []),
+        gems=list(inv.get('gems') or []),
+        talismans=list(inv.get('talismans') or []),
+        runes=list(inv.get('runes') or []),
+        account_materials=dict(tables.get('us224_account_materials', {}).get(str(aid), {}) or {}),
+        adventure_club=dict(tables.get('adventure_club_v224', {}).get(str(aid), {}) or {}),
         quests=quests,
     )
 
 
 def submit_op(action, payload, reason='GM 角色属性操作', directory=DATA):
-    if action not in ('currency', 'level', 'advancement', 'bag', 'quest', 'avatar'):
+    if action not in (
+        'currency', 'level', 'advancement', 'bag', 'quest', 'avatar',
+        'contract', 'mileage_redeem', 'activity_claim', 'refresh_sync',
+    ):
         raise ValueError(f'不支持的操作类型: {action}')
     body = dict(payload)
     body['action'] = action
@@ -330,30 +869,302 @@ def save_global_drop(policy, directory=DATA):
     return directory / 'global_drop.json'
 
 
+CONTRACT_SPECS = (
+    (118, 'Neo 尊享特权 Plus', '273疲劳 · +10%通关经验 · 翻牌金币 · 每日礼盒/租赁武器'),
+    (120, 'VIP 会员契约', '通关额外黄金翻牌金币奖励'),
+    (22,  '霸王之契约', '可穿戴高于自身等级 +10 级装备'),
+    (27,  '达人之契约', '可学习高于自身等级 +5 级技能'),
+    (79,  '成长之契约', '+20% 通关经验 · +20% 怪物基础掉落率'),
+    (92,  '晶体契约', '晶体契约计时与客户端槽位激活'),
+    (73,  '加百利之契约', '通关有 35% 概率触发加百利额外材料与金币补给'),
+    (125, '不稳定裂缝契约', '深渊派对房间额外增加 +1 件史诗/神话掉落判定'),
+)
+
+# Verified US100 PVF etc/mileageshop.etc & stackable catalog rewards
+MILEAGE_SHOP_ITEMS = (
+    (590704678, '[M] 忠实材料礼袋', 10, 1, 'etc/mileageshop.etc 官方积分商品'),
+    (590704679, '[M] 忠实材料礼袋 (10个装)', 100, 1, 'etc/mileageshop.etc 官方积分商品'),
+    (50020670,  '3倍成长药剂 [30分钟]', 10, 1, 'etc/mileageshop.etc 刷图升级加速'),
+    (10000844,  '账号绑定大喇叭', 5, 1, 'etc/mileageshop.etc'),
+    (590704706, '[M] 神器符文自选礼盒', 75, 1, 'etc/mileageshop.etc 官方积分商品'),
+    (590704707, '[M] 圣痕护石自选礼盒', 150, 1, 'etc/mileageshop.etc 官方积分商品'),
+    (10326026,  '[M] 胜·深渊之鳞装备自选礼盒', 250, 1, 'etc/mileageshop.etc 换装装备'),
+    (10326027,  '[M] 胜·深渊之鳞武器S自选礼盒', 500, 1, 'etc/mileageshop.etc 换装武器'),
+    (10307650,  '[M] 稀有装扮属性变更券', 200, 1, 'etc/mileageshop.etc'),
+    (10334101,  '[M] 一次性材质转换器', 300, 1, 'etc/mileageshop.etc'),
+    (10327281,  '炉岩核 ×50', 20, 50, 'US100 强化/养成通用材料'),
+    (10327282,  '协调结晶体 ×30', 30, 30, 'US100 增幅/养成通用材料'),
+)
+
+
+def default_events_policy(active=False):
+    return {
+        'version': 1,
+        'exp_event_enabled': bool(active),
+        'exp_multiplier': 2.0 if active else 1.0,
+        'drop_event_enabled': bool(active),
+        'drop_rate_multiplier': 2.0 if active else 1.0,
+        'gold_multiplier': 2.0 if active else 1.0,
+        'card_event_enabled': bool(active),
+        'card_gold_multiplier': 2.0 if active else 1.0,
+        'fatigue': {
+            'weekend_double': bool(active),
+            'bonus_limit': 0,
+            'zero_cost': False,
+            'burning_enabled': bool(active),
+        },
+        'mileage': {
+            'enabled': bool(active),
+            'dungeon_clear_points': 2,
+            'daily_cap': 50,
+            'shop_rebate_percent': 5,
+        },
+        'hell_party': {
+            'enabled': bool(active),
+            'trigger_chance': 35,
+            'min_dungeon_level': 1,
+            'drop_count': 2,
+            'epic_weight': 85,
+            'mythic_weight': 15,
+        },
+        'daily_challenge': {
+            'enabled': bool(active),
+            'kill_target': 15,
+            'clear_target': 3,
+            'reward_gold': 200000,
+            'reward_mileage': 10,
+            'reward_template': 10327281,
+            'reward_amount': 30,
+        },
+        'weekly_dungeon': {
+            'enabled': bool(active),
+            'weekly_limit': 6,
+            'reset_weekday': 2,
+            'reward_gold': 500000,
+            'reward_mileage': 15,
+            'reward_template': 10327282,
+            'reward_amount': 20,
+        },
+        'contracts': {
+            'growth_drop_bonus': bool(active),
+            'gabriel_bonus': bool(active),
+            'unstable_rift_bonus': bool(active),
+        },
+        'extra': {
+            'daily_checkin_enabled': bool(active),
+            'seria_welcome_enabled': bool(active),
+            'returnee_care_enabled': bool(active),
+            'otp_security_enabled': bool(active),
+            'pcbang_bonus_enabled': False,
+        },
+        'summer_attendance': {'enabled': False, 'starts_at': '', 'ends_at': ''},
+    }
+
+
+def _summer_schedule(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        'enabled': raw.get('enabled') is True,
+        'starts_at': str(raw.get('starts_at') or '').strip(),
+        'ends_at': str(raw.get('ends_at') or '').strip(),
+    }
+
+
+def _validate_summer_schedule(schedule):
+    if not schedule['enabled']:
+        return
+    pattern = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})'
+    a, b = schedule['starts_at'], schedule['ends_at']
+    if re.fullmatch(pattern, a) and re.fullmatch(pattern, b):
+        try:
+            start = datetime.fromisoformat(a.replace('Z', '+00:00')).timestamp()
+            end = datetime.fromisoformat(b.replace('Z', '+00:00')).timestamp()
+            if 0 < start < end <= 2147483647:
+                return
+        except (ValueError, OverflowError, OSError):
+            pass
+    raise ValueError('夏日签到需要有效的开始/结束时间（如 2026-12-01T08:00:00+08:00），结束须晚于开始')
+
+
+def load_events_policy(directory=None):
+    directory = DATA if directory is None else directory
+    p = directory / 'events.json'
+    if not p.is_file():
+        return default_events_policy(active=False), False
+    raw = read(p)
+    out = default_events_policy(active=False)
+    out['exp_event_enabled'] = bool(raw.get('exp_event_enabled', False))
+    out['exp_multiplier'] = max(1.0, min(10.0, float(raw.get('exp_multiplier', 1.0) or 1.0)))
+    out['drop_event_enabled'] = bool(raw.get('drop_event_enabled', False))
+    out['drop_rate_multiplier'] = max(1.0, min(10.0, float(raw.get('drop_rate_multiplier', 1.0) or 1.0)))
+    out['gold_multiplier'] = max(1.0, min(10.0, float(raw.get('gold_multiplier', 1.0) or 1.0)))
+    out['card_event_enabled'] = bool(raw.get('card_event_enabled', False))
+    out['card_gold_multiplier'] = max(1.0, min(5.0, float(raw.get('card_gold_multiplier', 1.0) or 1.0)))
+    for section in ('fatigue', 'mileage', 'hell_party', 'daily_challenge', 'weekly_dungeon', 'contracts', 'extra'):
+        src = raw.get(section)
+        if isinstance(src, dict):
+            for k, default_v in out[section].items():
+                if k in src:
+                    if isinstance(default_v, bool):
+                        out[section][k] = bool(src[k])
+                    elif isinstance(default_v, int):
+                        out[section][k] = int(src[k])
+                    else:
+                        out[section][k] = src[k]
+    out['summer_attendance'] = _summer_schedule(raw.get('summer_attendance'))
+    return out, True
+
+
+def save_events_policy(policy, directory=None):
+    directory = DATA if directory is None else directory
+    if not isinstance(policy, dict):
+        raise ValueError('无效的服务器活动配置')
+    payload = default_events_policy(active=False)
+    payload['exp_event_enabled'] = bool(policy.get('exp_event_enabled', False))
+    payload['exp_multiplier'] = round(max(1.0, min(10.0, float(policy.get('exp_multiplier', 1.0) or 1.0))), 2)
+    payload['drop_event_enabled'] = bool(policy.get('drop_event_enabled', False))
+    payload['drop_rate_multiplier'] = round(max(1.0, min(10.0, float(policy.get('drop_rate_multiplier', 1.0) or 1.0))), 2)
+    payload['gold_multiplier'] = round(max(1.0, min(10.0, float(policy.get('gold_multiplier', 1.0) or 1.0))), 2)
+    payload['card_event_enabled'] = bool(policy.get('card_event_enabled', False))
+    payload['card_gold_multiplier'] = round(max(1.0, min(5.0, float(policy.get('card_gold_multiplier', 1.0) or 1.0))), 2)
+    for section in ('fatigue', 'mileage', 'hell_party', 'daily_challenge', 'weekly_dungeon', 'contracts', 'extra'):
+        src = policy.get(section)
+        if isinstance(src, dict):
+            for k, default_v in payload[section].items():
+                if k in src:
+                    if isinstance(default_v, bool):
+                        payload[section][k] = bool(src[k])
+                    elif isinstance(default_v, int):
+                        payload[section][k] = int(src[k])
+    payload['summer_attendance'] = _summer_schedule(policy.get('summer_attendance'))
+    _validate_summer_schedule(payload['summer_attendance'])
+    payload['version'] = 1
+    atomic(directory / 'events.json', payload)
+    return directory / 'events.json'
+
+
 def client_up():
     return any(str(p.info['name']).lower()=='dfo.exe' for p in psutil.process_iter(['name']))
 
 
 def gateway():
     try:
+        import ipaddress
         state = read(READY)
         p = psutil.Process(state['pid'])
         if Path(p.exe()).resolve()!=pre.SERVER_BIN.resolve():
             return None
         host,port = state['address'].rsplit(':',1)
-        if host not in ('127.0.0.1','127.0.0.2'):
-            return None
-        if any(c.status=='LISTEN' and c.laddr==(host,int(port)) for c in p.net_connections(kind='tcp')):
+        ipaddress.IPv4Address(host)
+        if any(c.status=='LISTEN' and len(c.laddr)>=2 and c.laddr[1]==int(port) and c.laddr[0] in (host,'0.0.0.0') for c in p.net_connections(kind='tcp')):
             return state
     except (OSError,ValueError,KeyError,psutil.Error):
         pass
     return None
 
 
-def login(server_only=False):
+def network_isolation_status():
+    """Inspect client-level firewall isolation (and legacy hosts block status) without mutating system state."""
+    try:
+        import us100_net_isolate as net_iso
+        cdir = pre.client_dir()
+        if cdir is None:
+            return {'active': False, 'rules': 0, 'missing_rules': 0, 'hosts_ok': False, 'hosts_count': 0}
+        expected = net_iso.expected_rule_names(cdir)
+        installed = net_iso.list_existing_rules()
+        missing = [r for r in expected if r not in installed]
+        hosts_ok, hosts_cnt = net_iso.hosts_sinkhole_active()
+        return {
+            'active': not missing,
+            'rules': len(installed),
+            'missing_rules': len(missing),
+            'hosts_ok': bool(hosts_ok),
+            'hosts_count': int(hosts_cnt),
+        }
+    except Exception:
+        return {'active': False, 'rules': 0, 'missing_rules': 0, 'hosts_ok': False, 'hosts_count': 0}
+
+
+def server_status_summary(state=None):
+    """Build structured status metadata from the refactored US100 v2.24 ready.json."""
+    st = state if state is not None else gateway()
+    if not st:
+        return {'online': False}
+    channels = st.get('channels') or []
+    plugins = st.get('server_plugins') or []
+    stack_tags = []
+    if st.get('dynamic_keys'):
+        stack_tags.append('动态密钥')
+    if st.get('channel_refresh_address'):
+        ch_lbl = f'频道 {st["channel_refresh_address"]}'
+        if channels:
+            ch_lbl += f' ({len(channels)}线)'
+        stack_tags.append(ch_lbl)
+    if st.get('nudp_address'):
+        stack_tags.append('NUDP')
+    if st.get('webauth_address'):
+        stack_tags.append('WebAuth')
+    if plugins:
+        stack_tags.append(f'插件×{len(plugins)}')
+    return {
+        'online': True,
+        'address': str(st.get('address') or ''),
+        'pid': st.get('pid', '-'),
+        'account': str(st.get('account') or ''),
+        'dynamic_keys': bool(st.get('dynamic_keys', False)),
+        'channel_refresh_address': str(st.get('channel_refresh_address') or ''),
+        'channel_count': len(channels),
+        'nudp_address': str(st.get('nudp_address') or ''),
+        'webauth_address': str(st.get('webauth_address') or ''),
+        'plugin_count': len(plugins),
+        'stack_summary': ' · '.join(stack_tags),
+    }
+
+
+def login(server_only=False, account=None):
+    acct = (account if account is not None else active_account())
+    if not db_exists() or not acct:
+        raise ValueError('请先在主页创建账号及密码并登录，生成数据库后方可进入游戏选频道游玩。')
+    if account_id(acct) is None:
+        raise ValueError(f'账号「{acct}」不在当前数据库中，请重新创建或登录账号。')
     if not server_only and client_up():
         raise ValueError('客户端已经打开；不会启动第二个窗口。')
     if not server_only:
+        try:
+            import fix_channel_select_ui as _fcu
+            _fcu.apply_staged_if_pending()
+        except Exception:
+            pass
+        try:
+            import deploy_stub as _dstub
+            _dstub.apply_staged_if_pending()
+        except Exception:
+            pass
+        try:
+            import localize_event_tooltips as _let
+            _let.apply_staged_if_pending()
+        except Exception:
+            pass
+        try:
+            import fix_event_detail_ui as _fed
+            _fed.apply_staged_if_pending()
+        except Exception:
+            pass
+        try:
+            import fix_everyday_connect_ui as _fec
+            _fec.apply_staged_if_pending()
+        except Exception:
+            pass
+        try:
+            import us100_localize_events_ui as _leu
+            _leu.apply_staged_if_pending()
+        except Exception:
+            pass
+        try:
+            import fix_seria_event_npcs as _fsn
+            _fsn.apply_staged_if_pending()
+        except Exception:
+            pass
         from game_fonts import ORIGINAL
         directory=pre.client_exe().parent/'Fonts'
         missing=[n for n in ORIGINAL if not (directory/n).is_file()]
@@ -361,6 +1172,11 @@ def login(server_only=False):
             detail=('缺少 '+', '.join(missing)) if missing else '字体切换尚未完成'
             raise ValueError(detail+'。请先到「Mod 工坊 → 游戏字体」应用字体或还原原版，再启动游戏。')
     state = gateway()
+    if state is not None and str(state.get('account') or '').lower() != acct.lower():
+        if client_up():
+            raise ValueError(f'客户端正在运行其他账号（{state.get("account") or "未知"}），请先退出游戏后再切换账号。')
+        stop_server()
+        state = None
     py = Path(sys.executable).with_name('python.exe')
     logs = ROOT/'runtime'/'launcher.log'
     with logs.open('ab') as log:
@@ -368,22 +1184,36 @@ def login(server_only=False):
             return subprocess.Popen([str(py),'-u',*args],cwd=ROOT,stdin=subprocess.DEVNULL,
                                     stdout=log,stderr=log,creationflags=subprocess.CREATE_NO_WINDOW)
         if state is None:
-            proc = spawn(['tools/us100_interactive.py','3','normal','--no-client'])
+            log_offset = logs.stat().st_size if logs.exists() else 0
+            proc = spawn(['tools/us100_interactive.py','3','normal','--no-client','--account',acct,'--require-account'])
             for _ in range(600):
                 if proc.poll() is not None:
-                    raise ValueError('网关未启动，请查看 runtime/launcher.log 的预检结果')
+                    detail = ''
+                    try:
+                        with logs.open('rb') as rf:
+                            rf.seek(log_offset)
+                            chunk = rf.read().decode('utf-8', errors='replace').strip()
+                        if chunk:
+                            lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+                            if lines:
+                                detail = '\n' + '\n'.join(lines[-4:])
+                    except OSError:
+                        pass
+                    raise ValueError('网关未启动，请查看 runtime/launcher.log 的预检结果' + detail)
                 state=gateway()
                 if state: break
                 time.sleep(.25)
             if not state: raise TimeoutError('网关就绪超时；请查看 runtime/launcher.log')
         if server_only:
-            if state.get('online_item_grants'):return '网关已就绪，支持在线和离线物品发放。'
-            return '网关已就绪，自动处理离线发放。' if state.get('launcher_gm') else '旧网关不支持 GM，请先正常停止旧网关。'
+            summary = server_status_summary(state)
+            net_tag = f' [{summary["stack_summary"]}]' if summary.get('stack_summary') else ''
+            if state.get('online_item_grants'):return f'网关已就绪（账号：{acct}）{net_tag}，支持在线和离线物品发放。'
+            return f'网关已就绪（账号：{acct}）{net_tag}，自动处理离线发放。' if state.get('launcher_gm') else '旧网关不支持 GM，请先正常停止旧网关。'
         # This existing entry verifies a single client and records its PID.
         proc=spawn(['tools/us100_client.py'])
         for _ in range(60):
             if proc.poll() is not None: raise ValueError('客户端已退出，请查看 runtime/launcher.log')
-            if client_up(): return '客户端已启动，请在游戏窗口选择角色。'
+            if client_up(): return f'客户端已启动（账号：{acct}），请在游戏窗口选择频道并进入游戏。'
             time.sleep(.25)
         raise TimeoutError('未确认客户端进程，请查看 runtime/launcher.log')
 
@@ -457,10 +1287,13 @@ def stop_server():
     return f'已关闭本地 100 级服务端（已停止 {len(targets) or len(wrappers)} 个进程）。'
 
 
-def restart_server():
-    """Stop the running US100 gateway (if any) and launch a fresh instance."""
+def restart_server(account=None):
+    """Stop the running US100 gateway (if any) and launch a fresh instance for the active account."""
+    acct = (account if account is not None else active_account())
+    if not db_exists() or not acct:
+        raise ValueError('请先在主页创建账号及密码并登录，生成数据库后方可重启服务端。')
     stop_server()
-    return login(server_only=True)
+    return login(server_only=True, account=acct)
 
 
 def digest(path):

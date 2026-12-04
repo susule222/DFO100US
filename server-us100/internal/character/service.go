@@ -26,6 +26,9 @@ type State struct {
 	TechniquePoints [2]uint16          `json:"technique_points,omitempty"`
 	CurrencySlot2   uint32             `json:"currency_slot2,omitempty"`
 	Advancement     byte               `json:"advancement"`
+	Awakening       byte               `json:"awakening,omitempty"`
+	ExpertJob       byte               `json:"expert_job,omitempty"`
+	ExpertJobExp    uint32             `json:"expert_job_exp,omitempty"`
 	Attributes      map[string]float32 `json:"attributes"`
 	InitialSkills   []int32            `json:"initial_skill_cells"`
 	// Only ranks bought above the natural level using an active Tactician contract.
@@ -126,7 +129,7 @@ func (s *Service) ListWithFatigue(ctx context.Context, account int64, fatigue *F
 		if e = json.Unmarshal(c.State, &state); e != nil {
 			return nil, e
 		}
-		row := protocol.CharacterRow{Slot: uint16(slot), Name: c.Name, Profession: c.Profession, Advancement: state.Advancement, Level: state.Level}
+		row := protocol.CharacterRow{Slot: uint16(slot), Name: c.Name, Profession: c.Profession, Advancement: state.Advancement, Awakening: state.Awakening, Level: state.Level}
 		if fatigue != nil {
 			fp, err := fatigue.State(ctx, account, c.ID, now)
 			if err != nil {
@@ -141,6 +144,11 @@ func (s *Service) ListWithFatigue(ctx context.Context, account int64, fatigue *F
 		// this tests whether the block is what makes a character drawable.
 		if len(RosterEquipment) > 0 {
 			row.Equipment = RosterEquipment
+		} else if s.V224 {
+			if bag, bagErr := inventory.ReadBag(c.State); bagErr == nil {
+				row.Equipment = mode0Appearance(bag)
+			}
+			row.HideAura = s.isAuraExplicitlyHidden(account, c.ID)
 		}
 		rows = append(rows, row)
 	}
@@ -219,36 +227,181 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 		return nil, err
 	}
 	appearance := mode0Appearance(bag)
+	var creatureTemplate, creatureSkinTemplate uint32
+	for _, item := range bag.Worn {
+		switch item.Slot {
+		case inventory.WornCreatureSlot:
+			if item.Template != 0 {
+				creatureTemplate = item.Template
+			}
+		case 32:
+			if item.Template != 0 {
+				creatureSkinTemplate = item.Template
+			}
+		}
+	}
+	if creatureSkinTemplate == 0 {
+		for _, item := range bag.WornAvatars {
+			if item.Slot == 32 && item.Template != 0 {
+				creatureSkinTemplate = item.Template
+				break
+			}
+		}
+	}
 	var fame uint32
+	var neoPremiumKind byte
+	var partyFrame, partyReqFrame, weaponSkin uint32
+	expertJob := state.ExpertJob
+	expertJobExp := state.ExpertJobExp
 	if s != nil {
-		fame = s.Equipment.BagAdventurerFame(bag)
+		fame = s.Equipment.BagAdventurerFameAtLevel(bag, int32(state.Level))
+		if s.Store != nil && role.AccountID > 0 {
+			if active, perr := s.Store.ActivePremiumKinds(role.AccountID, time.Now()); perr == nil {
+				switch {
+				case active[storage.NeoPremiumPlusKind]:
+					neoPremiumKind = storage.NeoPremiumPlusKind
+				case active[120]:
+					neoPremiumKind = 120
+				case active[117]:
+					neoPremiumKind = 117
+				}
+			}
+			partyFrame, partyReqFrame, weaponSkin = s.equippedTownSkins(role.AccountID, role.ID)
+			if expertJob == 0 && role.ID > 0 {
+				expertJob = s.CompletedExpertJob(role.AccountID, role.ID)
+			}
+		}
 	} else {
-		fame = (*inventory.EquipmentCatalog)(nil).BagAdventurerFame(bag)
+		fame = (*inventory.EquipmentCatalog)(nil).BagAdventurerFameAtLevel(bag, int32(state.Level))
 	}
 	return protocol.UserInfoBasicProbe(protocol.EntryBasicProbe{
-		ActorServerID: role.WireID,
-		Context:       channelContext,
-		Fame:          fame,
+		ActorServerID:        role.WireID,
+		Context:              channelContext,
+		Fame:                 fame,
+		PartyFrame:           partyFrame,
+		PartyRequestFrame:    partyReqFrame,
+		WeaponSkin:           weaponSkin,
+		CreatureTemplate:     creatureTemplate,
+		CreatureActive:       creatureTemplate != 0,
+		CreatureSkinTemplate: creatureSkinTemplate,
+		NeoPremiumKind:       neoPremiumKind,
+		ExpertJob:            expertJob,
+		ExpertJobExp:         expertJobExp,
 		Character: protocol.CharacterRow{
 			Name:        role.Name,
 			Profession:  role.Profession,
 			Advancement: state.Advancement,
+			Awakening:   state.Awakening,
 			Level:       state.Level,
 			Equipment:   appearance,
 		},
 	})
 }
 
+// CompletedExpertJob derives the active Expert Job (1=Enchanter, 2=Alchemist,
+// 3=Disassembler, 4=Animator) from completed promotion quests for legacy saves
+// written before State.ExpertJob was persisted on quest finish.
+func (s *Service) CompletedExpertJob(accountID, charID int64) byte {
+	if s == nil || s.Store == nil || charID <= 0 {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	quests, err := s.Store.Quests(ctx, accountID, charID)
+	if err != nil {
+		return 0
+	}
+	var bestJob byte
+	var bestAt string
+	var bestQID uint16
+	for _, q := range quests {
+		if q.Status != "completed" {
+			continue
+		}
+		var job byte
+		switch q.ID {
+		case 2702:
+			job = 1
+		case 2708:
+			job = 2
+		case 2710:
+			job = 3
+		case 2712:
+			job = 4
+		default:
+			continue
+		}
+		if bestJob == 0 || q.CompletedAt > bestAt || (q.CompletedAt == bestAt && q.ID > bestQID) {
+			bestJob = job
+			bestAt = q.CompletedAt
+			bestQID = q.ID
+		}
+	}
+	return bestJob
+}
+
+func (s *Service) equippedTownSkins(accountID, charID int64) (partyFrame, partyReqFrame, weaponSkin uint32) {
+	if s == nil || s.Store == nil || s.Store.Database() == nil || charID == 0 {
+		return 0, 0, 0
+	}
+	var skin struct {
+		Equipped map[byte][]uint32 `json:"equipped,omitempty"`
+	}
+	ok, err := s.Store.Database().Get("skin_storage_v224", fmt.Sprintf("%d/%d", accountID, charID), &skin)
+	if err != nil || !ok || len(skin.Equipped) == 0 {
+		return 0, 0, 0
+	}
+	if slots := skin.Equipped[protocol.SkinCatPartyFrame]; len(slots) > 0 {
+		partyFrame = slots[0]
+	}
+	if slots := skin.Equipped[protocol.SkinCatPartyRequestFrame]; len(slots) > 0 {
+		partyReqFrame = slots[0]
+	}
+	if slots := skin.Equipped[protocol.SkinCatWeapon]; len(slots) > 0 {
+		weaponSkin = slots[0]
+	}
+	return partyFrame, partyReqFrame, weaponSkin
+}
+
+// isAuraExplicitlyHidden reports whether the player explicitly turned off
+// CharacterOption[98] (0x62, "Show Aura Effect" / optiongrapic.xui ID=121)
+// after the aura-default migration. Characters without the migration marker
+// default to showing their aura so legacy 0xFFFF/0 rows never hide auras.
+func (s *Service) isAuraExplicitlyHidden(accountID, charID int64) bool {
+	if s == nil || s.Store == nil || s.Store.Database() == nil || charID == 0 {
+		return false
+	}
+	key := fmt.Sprintf("%d/%d", accountID, charID)
+	var migrated bool
+	ok, err := s.Store.Database().Get("character_options_aura_v1", key, &migrated)
+	if err != nil || !ok || !migrated {
+		return false
+	}
+	var saved []byte
+	ok, err = s.Store.Database().Get("character_options_v224", key, &saved)
+	if err != nil || !ok || len(saved) < (98+1)*2 {
+		return false
+	}
+	return saved[98*2] == 0 && saved[98*2+1] == 0
+}
+
 func mode0Appearance(bag inventory.Bag) []protocol.Equipment {
-	bySlot := map[byte]uint32{}
+	bySlot := map[byte]protocol.Equipment{}
 	for _, item := range bag.WornAvatars {
 		if (item.Slot <= 11 || item.Slot == 26 || item.Slot == 32) && item.Template != 0 {
-			bySlot[byte(item.Slot)] = item.Template
+			bySlot[byte(item.Slot)] = protocol.Equipment{
+				Slot:      byte(item.Slot),
+				Item:      item.Template,
+				CloneItem: bag.EffectiveCloneTemplate(item),
+			}
 		}
 	}
 	for _, item := range bag.Worn {
 		if (item.Slot == 12 || item.Slot == 13 || item.Slot == 26 || item.Slot == 32) && item.Template != 0 {
-			bySlot[byte(item.Slot)] = item.Template
+			bySlot[byte(item.Slot)] = protocol.Equipment{
+				Slot: byte(item.Slot),
+				Item: item.Template,
+			}
 		}
 	}
 	if len(bySlot) == 0 {
@@ -261,7 +414,7 @@ func mode0Appearance(bag inventory.Bag) []protocol.Equipment {
 	sort.Ints(slots)
 	out := make([]protocol.Equipment, 0, len(slots))
 	for _, slot := range slots {
-		out = append(out, protocol.Equipment{Slot: byte(slot), Item: bySlot[byte(slot)]})
+		out = append(out, bySlot[byte(slot)])
 	}
 	return out
 }

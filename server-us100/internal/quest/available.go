@@ -6,7 +6,98 @@ import (
 	"dfolan/internal/storage"
 	"encoding/json"
 	"fmt"
+	"time"
 )
+
+func matchesCharacterFilter(f CharacterFilter, job string, adv, awakening byte) bool {
+	if f.Job != "[all]" && f.Job != job {
+		return false
+	}
+	if f.Grow >= 0 && f.Grow != int32(adv) {
+		return false
+	}
+	if f.Awakening == 0 && awakening != 0 {
+		return false
+	}
+	if f.Awakening > 0 && int32(awakening) < f.Awakening {
+		return false
+	}
+	return true
+}
+
+// CharacterEligible reports whether a character with the given job, advancement,
+// and awakening stage satisfies the quest's [target character], [non target character],
+// [job], and [grow type] filters.
+func CharacterEligible(en *Entry, job string, adv, awakening byte) bool {
+	if en == nil {
+		return false
+	}
+	return characterEligible(en, job, adv, awakening)
+}
+
+func characterEligible(en *Entry, job string, adv, awakening byte) bool {
+	if job == "" {
+		return false
+	}
+	if len(en.TargetCharacters) > 0 {
+		matched := false
+		for _, f := range en.TargetCharacters {
+			if matchesCharacterFilter(f, job, adv, awakening) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	} else {
+		allowed := len(en.Jobs) == 0
+		for _, j := range en.Jobs {
+			if j == "[all]" || j == job {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return false
+		}
+	}
+	for _, f := range en.NonTargetCharacters {
+		if matchesCharacterFilter(f, job, adv, awakening) {
+			return false
+		}
+	}
+	for _, g := range en.GrowTypes {
+		if g >= 0 && g != int32(adv) {
+			return false
+		}
+	}
+	return true
+}
+
+func prerequisitesSatisfied(en *Entry, status map[uint32]string) bool {
+	if len(en.PrerequisiteGroups) > 0 {
+		for _, group := range en.PrerequisiteGroups {
+			allDone := true
+			for _, p := range group {
+				if status[p] != "completed" {
+					allDone = false
+					break
+				}
+			}
+			if allDone {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range en.Prerequisites {
+		if status[p] != "completed" {
+			return false
+		}
+	}
+	return true
+}
 
 func (s *Service) Available(ctx context.Context, role storage.Character) ([]uint32, error) {
 	var state character.State
@@ -21,21 +112,37 @@ func (s *Service) Available(ctx context.Context, role storage.Character) ([]uint
 		return nil, e
 	}
 	status := map[uint32]string{}
+	completedAt := map[uint32]string{}
 	for _, q := range states {
 		status[uint32(q.ID)] = q.Status
+		if q.CompletedAt != "" {
+			completedAt[uint32(q.ID)] = q.CompletedAt
+		}
 	}
+	today := time.Now().UTC().Format("2006-01-02")
 	job := s.Professions.Professions[role.Profession].Job
 	x := s.Index()
 	var ids []uint32
 	for _, id := range x.Ordered {
-		if id == 0 || id >= 40000 || status[id] == "completed" {
+		if id == 0 || id >= 40000 {
 			continue
+		}
+		en := x.Entries[id]
+		if status[id] == "completed" {
+			switch en.Repeatable {
+			case "repeat":
+			case "daily":
+				if len(completedAt[id]) >= 10 && completedAt[id][:10] == today {
+					continue
+				}
+			default:
+				continue
+			}
 		}
 		// Ongoing quests are restored in SELECT, never offered again in NOTI21.
 		if status[id] == "accepted" {
 			continue
 		}
-		en := x.Entries[id]
 		// A quest whose objective or reward this build cannot settle must not
 		// be offered: accepting one strands the character on a quest that can
 		// be handed in forever without ever completing.
@@ -48,23 +155,16 @@ func (s *Service) Available(ctx context.Context, role storage.Character) ([]uint
 		if uint32(state.Level) < en.MinimumLevel || uint32(state.Level) > en.MaximumLevel {
 			continue
 		}
-		allowed := job != "" && len(en.Jobs) == 0
-		for _, j := range en.Jobs {
-			allowed = allowed || j == "[all]" || j == job
+		if !characterEligible(en, job, state.Advancement, state.Awakening) {
+			continue
 		}
-		for _, p := range en.Prerequisites {
-			if status[p] != "completed" {
-				allowed = false
-			}
+		if !prerequisitesSatisfied(en, status) {
+			continue
 		}
-		for _, g := range en.GrowTypes {
-			if g >= 0 && g != int32(state.Advancement) {
-				allowed = false
-			}
+		if en.PreAnswerQuest != 0 && (status[en.PreAnswerQuest] != "completed" || en.PreAnswerChoice != 0) {
+			continue
 		}
-		if allowed {
-			ids = append(ids, id)
-		}
+		ids = append(ids, id)
 	}
 	return ids, nil
 }

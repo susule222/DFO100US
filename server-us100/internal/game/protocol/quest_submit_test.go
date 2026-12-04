@@ -21,10 +21,24 @@ func TestCapturedQuestSubmit(t *testing.T) {
 }
 func TestVaultNativeBoundary(t *testing.T) {
 	p, e := EmptyPersonalVault(8)
-	if e != nil || !bytes.Equal(p, []byte{2, 8, 0, 0, 0}) {
+	if e != nil || !bytes.Equal(p, []byte{2, 8, 0, 0, 0, 0}) {
 		t.Fatalf("vault native empty row boundary: %x %v", p, e)
 	}
 	if _, e = EmptyPersonalVault(0); e == nil {
 		t.Fatal("uninitialized vault grade accepted")
+	}
+	for _, cnt := range []int{3, 11} {
+		rows := make([][CurrentItemRecordSize]byte, cnt)
+		for i := range rows {
+			rows[i][0] = byte(i)
+		}
+		p, e = US224PersonalVaultRestore(264, rows)
+		if e != nil {
+			t.Fatalf("cnt=%d restore failed: %v", cnt, e)
+		}
+		wantLen := 5 + cnt*0xb1 + 1
+		if len(p) != wantLen || p[len(p)-1] != 0 {
+			t.Fatalf("cnt=%d restore len=%d last=%d, want len=%d last=0", cnt, len(p), p[len(p)-1], wantLen)
+		}
 	}
 }

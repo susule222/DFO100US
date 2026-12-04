@@ -60,82 +60,154 @@ func (d LearningDefinition) Ints(tag string) []int {
 }
 func (d LearningDefinition) Active() bool {
 	ts := d.Fields["[type]"]
-	return len(ts) == 1 && ts[0].Text == "[active]"
+	if len(ts) == 1 {
+		return ts[0].Text == "[active]"
+	}
+	return len(ts) == 0 && (len(d.Ints("[growtype maximum level]")) > 0 || len(d.Ints("[awakening maximum level]")) > 0)
+}
+
+// MaxAdvancement returns the highest valid subclass branch index for a base profession.
+// Male Slayer (0), Male Gunner (2), Female Mage (3), Male Mage (8), and Female Slayer (11)
+// have 5 subclasses; Dark Knight (9) and Creator (10) are Gaiden classes with 0; all others have 4.
+func MaxAdvancement(profession byte) byte {
+	switch profession {
+	case 0, 2, 3, 8, 11:
+		return 5
+	case 9, 10:
+		return 0
+	default:
+		return 4
+	}
+}
+
+// IsTechnique reports whether this skill consumes TP rather than SP.
+func (d LearningDefinition) IsTechnique() bool {
+	return len(d.Fields["[special purchase cost]"]) > 0 || len(d.Fields["[feature skill type]"]) > 0
+}
+
+func (d LearningDefinition) validType() bool {
+	t := d.Fields["[type]"]
+	if len(t) == 1 {
+		return t[0].Text == "[active]" || t[0].Text == "[passive]"
+	}
+	return len(t) == 0 && (len(d.Ints("[growtype maximum level]")) > 0 || len(d.Ints("[awakening maximum level]")) > 0)
+}
+
+func (d LearningDefinition) growCap(adv, awakening int) int {
+	if caps := d.Ints("[growtype maximum level]"); len(caps) > 0 {
+		if adv >= 0 && adv < len(caps) && caps[adv] > 0 {
+			return caps[adv]
+		}
+		if acaps := d.Ints("[awakening maximum level]"); len(acaps) > 0 && awakening >= 1 && awakening <= 3 {
+			idx := (awakening-1)*6 + adv
+			if idx >= 0 && idx < len(acaps) && acaps[idx] > 0 {
+				return acaps[idx]
+			}
+		}
+		return 0
+	}
+	if acaps := d.Ints("[awakening maximum level]"); len(acaps) > 0 {
+		if awakening >= 1 && awakening <= 3 {
+			idx := (awakening-1)*6 + adv
+			if idx >= 0 && idx < len(acaps) && acaps[idx] > 0 {
+				return acaps[idx]
+			}
+		}
+		return 0
+	}
+	return -1
 }
 
 // Explicit source profession eligibility for unlearned skill definitions.
 // Existing .chr free grants do not depend on manual learning eligibility.
-func (d LearningDefinition) ForAdvancement(adv int) bool {
-	cap := d.Ints("[growtype maximum level]")
-	if adv < 0 || len(cap) > 0 && (adv >= len(cap) || cap[adv] <= 0) {
+// In DNF PVF .skl files, [growtype maximum level] (and [awakening maximum level]
+// for 1A/2A/3A skills) is the authoritative per-advancement rank cap (0 means
+// ineligible, >0 means learnable), whereas [skill fitness growtype] only
+// indicates subclass affinity/tab grouping.
+func (d LearningDefinition) ForAdvancementAwakening(adv, awakening int) bool {
+	if adv < 0 || adv > 5 || awakening < 0 || awakening > 3 {
 		return false
 	}
-	t := d.Fields["[type]"]
-	if len(t) != 1 || (t[0].Text != "[active]" && t[0].Text != "[passive]") {
+	if !d.validType() {
 		return false
 	}
-	grow := d.Ints("[skill fitness growtype]")
-	for _, g := range grow {
-		if g == adv {
-			return true
+	if cap := d.growCap(adv, awakening); cap >= 0 {
+		return cap > 0
+	}
+	if grow := d.Ints("[skill fitness growtype]"); len(grow) > 0 {
+		for _, g := range grow {
+			if g == adv {
+				return true
+			}
 		}
-	}
-	if len(grow) > 0 {
 		return false
 	}
-	return adv >= 0 && adv < len(cap) && cap[adv] > 0
+	return adv >= 1
+}
+
+func (d LearningDefinition) ForAdvancement(adv int) bool {
+	return d.ForAdvancementAwakening(adv, 0)
 }
 func (d LearningDefinition) rankNeed(rank int) int {
 	req := d.Ints("[required level]")
-	if len(req) != 1 {
+	need := 1
+	if len(req) == 1 {
+		need = req[0]
+	} else if len(req) > 1 {
 		return 1 << 30
 	}
-	need := req[0]
 	step := d.Ints("[required level range]")
 	if rank > 1 && len(step) == 1 && step[0] > 0 {
 		need += (rank - 1) * step[0]
 	}
 	return need
 }
-func (d LearningDefinition) Cost(level, advancement, target int, known map[uint16]byte) (int, error) {
-	if advancement < 0 || advancement > 5 || target < 1 || target > 255 || !d.ForAdvancement(advancement) {
-		return 0, fmt.Errorf("unsupported skill advancement/level")
+func (d LearningDefinition) CostWithAwakening(level, advancement, awakening, target int, known map[uint16]byte) (int, bool, error) {
+	if advancement < 0 || advancement > 5 || awakening < 0 || awakening > 3 || target < 1 || target > 255 || !d.ForAdvancementAwakening(advancement, awakening) {
+		return 0, false, fmt.Errorf("unsupported skill advancement/level")
 	}
-	required, max, cost := d.Ints("[required level]"), d.Ints("[maximum level]"), d.Ints("[purchase cost]")
-	if len(required) != 1 || len(max) != 1 || len(cost) != 1 || cost[0] < 0 {
-		return 0, fmt.Errorf("skill learning fields unavailable")
+	max := d.Ints("[maximum level]")
+	if len(max) != 1 {
+		return 0, false, fmt.Errorf("skill learning fields unavailable")
 	}
-	if len(d.Fields["[special purchase cost]"]) > 0 || len(d.Fields["[feature skill type]"]) > 0 {
-		return 0, fmt.Errorf("technique skill learning pending")
+	isTP := d.IsTechnique()
+	var cost []int
+	if isTP {
+		cost = d.Ints("[special purchase cost]")
+	} else {
+		cost = d.Ints("[purchase cost]")
 	}
-	grow := d.Ints("[skill fitness growtype]")
-	if len(grow) > 0 {
-		allowed := false
-		for _, v := range grow {
-			allowed = allowed || v == advancement
-		}
-		if !allowed {
-			return 0, fmt.Errorf("skill belongs to another advancement")
-		}
+	if len(cost) == 0 {
+		return 0, false, fmt.Errorf("skill learning fields unavailable")
+	}
+	priceIdx := target - 1
+	if priceIdx >= len(cost) {
+		priceIdx = len(cost) - 1
+	}
+	price := cost[priceIdx]
+	if price < 0 {
+		return 0, false, fmt.Errorf("skill learning fields unavailable")
 	}
 	limit := max[0]
-	if caps := d.Ints("[growtype maximum level]"); len(caps) > advancement {
-		if caps[advancement] < limit {
-			limit = caps[advancement]
-		}
+	if gc := d.growCap(advancement, awakening); gc > 0 && gc < limit {
+		limit = gc
 	}
 	need := d.rankNeed(target)
 	if target > limit || level < need {
-		return 0, fmt.Errorf("character level does not allow skill rank")
+		return 0, false, fmt.Errorf("character level does not allow skill rank")
 	}
 	pre := d.Ints("[pre required skill]")
 	if len(pre)%2 != 0 {
-		return 0, fmt.Errorf("invalid skill prerequisite")
+		return 0, false, fmt.Errorf("invalid skill prerequisite")
 	}
 	for i := 0; i < len(pre); i += 2 {
 		if int(known[uint16(pre[i])]) < pre[i+1] {
-			return 0, fmt.Errorf("skill prerequisite not learned")
+			return 0, false, fmt.Errorf("skill prerequisite not learned")
 		}
 	}
-	return cost[0], nil
+	return price, isTP, nil
+}
+func (d LearningDefinition) Cost(level, advancement, target int, known map[uint16]byte) (int, error) {
+	price, _, err := d.CostWithAwakening(level, advancement, 0, target, known)
+	return price, err
 }

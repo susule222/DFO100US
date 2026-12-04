@@ -27,9 +27,11 @@ from PySide6.QtWidgets import (
 import core
 from character_data import (
     ATTR_LABELS,
+    AWAKENING_OPTIONS,
     QuestCatalog,
     advancement_name,
     advancement_options,
+    awakening_name,
     bag_section_label,
     profession_name,
     profession_token,
@@ -250,16 +252,24 @@ class CharacterPage(QWidget):
         adv_row.addWidget(self.adv_combo, 1)
         adv_lay.addLayout(adv_row)
 
+        awak_row = QHBoxLayout()
+        awak_row.addWidget(QLabel("觉醒阶段:"))
+        self.awakening_combo = QComboBox()
+        for aid, label in AWAKENING_OPTIONS:
+            self.awakening_combo.addItem(f"{aid} - {label}", aid)
+        awak_row.addWidget(self.awakening_combo, 1)
+        adv_lay.addLayout(awak_row)
+
         self.reset_skills_chk = QCheckBox("转职时重置已学技能并按当前等级返还 SP（推荐）")
         self.reset_skills_chk.setChecked(True)
         adv_lay.addWidget(self.reset_skills_chk)
 
-        hint = QLabel("说明：转职后将自动解锁对应分支的技能学习、装备穿戴与转职任务。\n角色列表职业名与城镇外观需返回角色选择界面重新进城生效。")
+        hint = QLabel("说明：转职与觉醒修改将实时同步技能表与城镇外观，角色列表职业名需返回选角刷新。")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #a99f8d; font-size: 11px; border: none;")
         adv_lay.addWidget(hint)
 
-        adv_lay.addWidget(_btn("✦ 确认执行转职", self._apply_advancement, gold=True))
+        adv_lay.addWidget(_btn("✦ 确认执行转职 / 觉醒", self._apply_advancement, gold=True))
         adv_lay.addStretch()
         top.addWidget(adv_card, 1)
         lay.addLayout(top)
@@ -331,12 +341,51 @@ class CharacterPage(QWidget):
         c_lay.addLayout(q1)
 
         c_lay.addWidget(_btn("💎 确认修改点券", self._apply_cera, gold=True))
-        c_note = QLabel("说明：点券保存在 account_currency 表（全账号角色共享）。游戏内商城余额在选角进城时下发，修改后返回选角重进即可刷新显示。")
+        c_note = QLabel("说明：点券保存在 account_currency 表（全账号共享），网关在线时通过 NOTI 53 实时刷新至商城，无需退游戏。")
         c_note.setWordWrap(True)
         c_note.setStyleSheet("color: #a99f8d; font-size: 11px; border: none;")
         c_lay.addWidget(c_note)
         c_lay.addStretch()
         lay.addWidget(cera_card, 1)
+
+        # Mileage card
+        mile_card = QFrame()
+        mile_card.setObjectName("PanelCard")
+        m_lay = QVBoxLayout(mile_card)
+        m_lay.setContentsMargins(18, 16, 18, 16)
+        m_lay.setSpacing(10)
+        m_title = QLabel("商城积分 (Mileage · 账号共享)")
+        m_title.setStyleSheet("font-size: 15px; font-weight: bold; color: #38bdf8; border: none;")
+        m_lay.addWidget(m_title)
+
+        self.mileage_now_lbl = QLabel("当前积分：0 积分")
+        self.mileage_now_lbl.setStyleSheet("font-size: 18px; font-weight: bold; color: #38bdf8; border: none;")
+        m_lay.addWidget(self.mileage_now_lbl)
+
+        self.mileage_mode = QComboBox()
+        self.mileage_mode.addItem("增加 / 扣除积分（填负数可扣除）", "add")
+        self.mileage_mode.addItem("直接设为指定积分余额", "set")
+        m_lay.addWidget(QLabel("操作方式:"))
+        m_lay.addWidget(self.mileage_mode)
+
+        self.mileage_input = QLineEdit("1000")
+        self.mileage_input.setPlaceholderText("输入整数，如 1000")
+        m_lay.addWidget(QLabel("积分数额:"))
+        m_lay.addWidget(self.mileage_input)
+
+        qm = QHBoxLayout()
+        qm.addWidget(_btn("+100", lambda: self._set_currency_input(self.mileage_mode, self.mileage_input, 'add', 100)))
+        qm.addWidget(_btn("+1000", lambda: self._set_currency_input(self.mileage_mode, self.mileage_input, 'add', 1000)))
+        qm.addWidget(_btn("+1万", lambda: self._set_currency_input(self.mileage_mode, self.mileage_input, 'add', 10000)))
+        m_lay.addLayout(qm)
+
+        m_lay.addWidget(_btn("✦ 确认修改商城积分", self._apply_mileage, gold=True))
+        m_note = QLabel("说明：商城积分通过 NOTI 413 实时同步到游戏内积分商城与活动中心，可直接兑换官方商品。")
+        m_note.setWordWrap(True)
+        m_note.setStyleSheet("color: #a99f8d; font-size: 11px; border: none;")
+        m_lay.addWidget(m_note)
+        m_lay.addStretch()
+        lay.addWidget(mile_card, 1)
 
         # Gold card
         gold_card = QFrame()
@@ -388,7 +437,11 @@ class CharacterPage(QWidget):
 
         fbar = QHBoxLayout()
         self.bag_filter_combo = QComboBox()
-        self.bag_filter_combo.addItems(['全部分区', '已穿戴', '装备栏', '消耗品', '材料', '任务道具', '副职业材料', '快捷栏'])
+        self.bag_filter_combo.addItems([
+            '全部分区', '已穿戴', '装备栏', '消耗品', '材料', '任务道具', '副职业材料',
+            '徽章栏', '晶体/灵魂', '快捷栏', '装扮栏', '宠物栏', '宠物装备', '宠物道具',
+            '勋章栏', '守护珠栏', '护石栏', '符文栏',
+        ])
         self.bag_filter_combo.currentTextChanged.connect(self._render_bag_table)
 
         self.bag_search = QLineEdit()
@@ -432,6 +485,8 @@ class CharacterPage(QWidget):
         row1.addStretch()
         row1.addWidget(_btn("整理合并背包", self._bag_sort))
         row1.addWidget(_btn("修复全部耐久", self._bag_repair_all))
+        self.bag_expand_btn = _btn("扩展物品栏至满级 (56格)", self._bag_expand)
+        row1.addWidget(self.bag_expand_btn)
         lay.addLayout(row1)
 
         row2 = QHBoxLayout()
@@ -443,7 +498,12 @@ class CharacterPage(QWidget):
             ('材料栏', 'material'),
             ('任务道具栏', 'quest'),
             ('副职业材料栏', 'expert'),
-            ('全部背包 (保留金币与已穿戴)', 'all'),
+            ('徽章栏', 'emblem'),
+            ('装扮栏 (不含已穿戴)', 'avatars'),
+            ('宠物栏 (含宠物装备/道具)', 'creatures'),
+            ('勋章与守护珠栏', 'insignias'),
+            ('护石与符文栏', 'talismans'),
+            ('全部普通背包 (保留金币与已穿戴)', 'all'),
         ]:
             self.bag_clear_combo.addItem(label, key)
         row2.addWidget(self.bag_clear_combo)
@@ -526,7 +586,7 @@ class CharacterPage(QWidget):
         search_row = QHBoxLayout()
         search_row.addWidget(QLabel("目录任务搜索:"))
         self.quest_cat_grade = QComboBox()
-        self.quest_cat_grade.addItems(['全部类型', '主线', '普通', '每日', '成就', '修炼', '称号'])
+        self.quest_cat_grade.addItems(['全部类型', '主线', '普通', '每日', '成就', '修炼', '称号', '剧情', '重复', '活动'])
         self.quest_cat_search = QLineEdit()
         self.quest_cat_search.setPlaceholderText("输入任务 ID 或中文名称关键词，点击搜索…")
         self.quest_cat_search.returnPressed.connect(self._search_quest_catalog)
@@ -592,30 +652,46 @@ class CharacterPage(QWidget):
 
         pname = profession_name(snap['profession'])
         aname = advancement_name(snap['profession'], snap['advancement'])
+        awak = int(snap.get('awakening', 0) or 0)
+        awak_txt = awakening_name(awak)
         sp0 = snap['skill_points'][0] if snap['skill_points'] else 0
         tp0 = snap['technique_points'][0] if snap['technique_points'] else 0
         active_q = sum(1 for q in snap['quests'] if q['status'] == 'accepted')
         done_q = sum(1 for q in snap['quests'] if q['status'] == 'completed')
-        bag_total = len(snap['items']) + len(snap['equipment']) + len(snap['worn'])
+        expanded = int(snap.get('expanded_slots', 0) or 0)
+        mileage = int(snap.get('mileage', core.account_mileage()) or 0)
+        bag_total = (
+            len(snap['items']) + len(snap['equipment']) + len(snap['worn'])
+            + len(snap.get('avatars') or [])
+            + len(snap.get('creatures') or []) + len(snap.get('creature_artifacts') or []) + len(snap.get('creature_items') or [])
+            + len(snap.get('insignias') or []) + len(snap.get('gems') or [])
+            + len(snap.get('talismans') or []) + len(snap.get('runes') or [])
+        )
 
-        self.badge_job.setText(f"{pname} · {aname}")
+        self.badge_job.setText(f"{pname} · {aname}" + (f" ({awak_txt})" if awak > 0 else ""))
         self.badge_level.setText(f"Lv.{snap['level']}  ·  SP {sp0}  ·  TP {tp0}")
         self.badge_cera.setText(f"{snap['cera']:,}")
+        self.badge_cera.setToolTip(f"账号点券 {snap['cera']:,} · 商城积分 {mileage:,}")
         self.badge_gold.setText(f"{snap['gold']:,}")
-        self.badge_bag.setText(f"物品 {bag_total}  ·  任务 {active_q}/{done_q}")
+        self.badge_bag.setText(f"物品 {bag_total} · {40+expanded}格 · 任务 {active_q}/{done_q}")
 
         # Update Level/Job controls
         self.level_spin.setValue(max(1, min(100, snap['level'])))
         self.epic_level_spin.setValue(max(1, min(100, snap['level'])))
         self.sp_spin.setValue(max(0, min(65535, sp0)))
         self.tp_spin.setValue(max(0, min(65535, tp0)))
-        self.adv_current_lbl.setText(f"当前基础职业：{pname} (ID {snap['profession']})  ·  当前转职：{aname} (分支 {snap['advancement']})")
+        self.adv_current_lbl.setText(
+            f"当前基础职业：{pname} (ID {snap['profession']})  ·  当前转职：{aname} (分支 {snap['advancement']})  ·  {awak_txt}"
+        )
         self.adv_combo.clear()
         for gid, label in advancement_options(snap['profession']):
             self.adv_combo.addItem(f"{gid} - {label}", gid)
         aidx = self.adv_combo.findData(snap['advancement'])
         if aidx >= 0:
             self.adv_combo.setCurrentIndex(aidx)
+        aw_idx = self.awakening_combo.findData(awak)
+        if aw_idx >= 0:
+            self.awakening_combo.setCurrentIndex(aw_idx)
 
         attrs = snap.get('attributes') or {}
         for key, lbl in self.attr_labels.items():
@@ -624,7 +700,13 @@ class CharacterPage(QWidget):
 
         # Update currency labels
         self.cera_now_lbl.setText(f"当前余额：{snap['cera']:,} 点券")
+        self.mileage_now_lbl.setText(f"当前积分：{mileage:,} 积分")
         self.gold_now_lbl.setText(f"当前金币：{snap['gold']:,}")
+        if hasattr(self, 'bag_expand_btn'):
+            self.bag_expand_btn.setText(
+                f"物品栏已满 ({40+expanded}格)" if expanded >= 16 else f"扩展物品栏至满级 ({40+expanded}→56格)"
+            )
+            self.bag_expand_btn.setEnabled(expanded < 16)
 
         # Update Bag & Quest tables
         self._render_bag_table()
@@ -710,16 +792,19 @@ class CharacterPage(QWidget):
         adv = self.adv_combo.currentData()
         if adv is None:
             raise ValueError('请选择有效的转职分支。')
+        awak = int(self.awakening_combo.currentData() or 0)
         label = self.adv_combo.currentText()
+        awak_label = self.awakening_combo.currentText()
         reset = self.reset_skills_chk.isChecked()
         note = '并重置已学技能返还 SP' if reset else '保留已学技能'
-        if QMessageBox.question(self, '确认执行转职', f'将当前角色转职为【{label}】（{note}）？') != QMessageBox.Yes:
+        if QMessageBox.question(self, '确认执行转职', f'将当前角色设为【{label} / {awak_label}】（{note}）？') != QMessageBox.Yes:
             return
         self._submit('advancement', {
             'character_id': role_id,
             'advancement': int(adv),
+            'awakening': awak,
             'reset_skills': reset,
-        }, f'转职 {label}')
+        }, f'转职 {label} / {awak_label}')
 
     # ---------------- Currency Actions ----------------
     def _set_currency_input(self, combo, line_edit, mode_key, value):
@@ -748,6 +833,21 @@ class CharacterPage(QWidget):
             'cera_mode': mode,
             'cera': val,
         }, f'点券 {desc}')
+
+    def _apply_mileage(self):
+        role_id = self.role_combo.currentData() or 0
+        mode = self.mileage_mode.currentData()
+        val = self._parse_int(self.mileage_input.text(), '商城积分数额')
+        if mode == 'set' and val < 0:
+            raise ValueError('商城积分余额不能为负数。')
+        desc = f'设为 {val:,}' if mode == 'set' else f'变动 {val:+,}'
+        if QMessageBox.question(self, '确认修改商城积分', f'确认将账号商城积分 {desc}？') != QMessageBox.Yes:
+            return
+        self._submit('currency', {
+            'character_id': int(role_id),
+            'mileage_mode': mode,
+            'mileage': val,
+        }, f'商城积分 {desc}')
 
     def _apply_gold(self):
         role_id = self._require_role()
@@ -803,7 +903,14 @@ class CharacterPage(QWidget):
             raw_entries.append(('equipment', int(eq['slot']), int(eq['template']), int(eq.get('durability', 0))))
         for it in sorted(self.snapshot['items'], key=lambda x: x.get('slot', 0)):
             raw_entries.append(('items', int(it['slot']), int(it['Template']), int(it['Amount'])))
+        for list_kind in ('avatars', 'creatures', 'creature_artifacts', 'insignias', 'talismans'):
+            for eq in sorted(self.snapshot.get(list_kind) or [], key=lambda x: x.get('slot', 0)):
+                raw_entries.append((list_kind, int(eq['slot']), int(eq['template']), int(eq.get('durability', 0))))
+        for list_kind in ('creature_items', 'gems', 'runes'):
+            for it in sorted(self.snapshot.get(list_kind) or [], key=lambda x: x.get('slot', 0)):
+                raw_entries.append((list_kind, int(it['slot']), int(it['Template']), int(it['Amount'])))
 
+        equip_like = {'worn', 'equipment', 'avatars', 'creatures', 'creature_artifacts', 'insignias', 'talismans'}
         for list_kind, slot, tpl, val in raw_entries:
             sec = bag_section_label(slot, list_kind)
             if section_filter != '全部分区' and sec != section_filter:
@@ -826,7 +933,12 @@ class CharacterPage(QWidget):
                 name_item.setIcon(ic)
             self.bag_table.setItem(r, 2, name_item)
             self.bag_table.setItem(r, 3, QTableWidgetItem(str(tpl)))
-            val_text = f"耐久 {val}" if list_kind in ('worn', 'equipment') else f"× {val}"
+            if list_kind in ('worn', 'equipment'):
+                val_text = f"耐久 {val}"
+            elif list_kind in equip_like:
+                val_text = "独立件"
+            else:
+                val_text = f"× {val}"
             self.bag_table.setItem(r, 4, QTableWidgetItem(val_text))
             self.bag_table.setItem(r, 5, QTableWidgetItem(cat))
 
@@ -888,6 +1000,12 @@ class CharacterPage(QWidget):
     def _bag_repair_all(self):
         role_id = self._require_role()
         self._submit('bag', {'character_id': role_id, 'op': 'repair_all'}, '修复全部装备耐久')
+
+    def _bag_expand(self):
+        role_id = self._require_role()
+        if QMessageBox.question(self, '确认扩展物品栏', '将当前角色物品栏一键扩展至满级（2阶段 · 每页 56 格）？\n网关在线时实时生效，无需重启客户端。') != QMessageBox.Yes:
+            return
+        self._submit('bag', {'character_id': role_id, 'op': 'expand', 'expanded_slots': 16}, '一键扩展物品栏至 56 格')
 
     def _bag_clear_category(self):
         role_id = self._require_role()

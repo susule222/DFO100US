@@ -5,6 +5,39 @@ import (
 	"fmt"
 )
 
+// ItemSortLockOffset is the byte index within the 0xb1-byte US224 item row
+// that maps to CItem::sortLocked (+0x62b). Verified from DFO_unpacked.exe:
+// 0x14391b6e6 reads [raw+0x55] -> [decoded+0xd2], then 0x143260f95 writes
+// [decoded+0xd2] -> [item+0x62b].
+const ItemSortLockOffset = 0x55
+
+// TalismanRuneSocketsOffset is the 3-byte offset within the 0xb1-byte US224
+// item row that maps to the talisman's 3 rune socket colors (1..5). Verified
+// from DFO_unpacked.exe: 0x14391b717 copies [raw+0x67..0x6a] -> [decoded+0xe4..0xe7],
+// and 0x141405d76 -> 0x14391db40 reads [decoded+0xe4+idx] for idx=0..2.
+const TalismanRuneSocketsOffset = 0x67
+
+// Specialized US224 inventory spaces verified from DFO_unpacked.exe (0x143a88660..0x143a886fa):
+//   - CreatureSpace (0x07): cap 0x110 (272 slots: 0..159 creatures/eggs, 160..215 artifacts, 216..271 creature items)
+//   - InsigniaSpace (0x25): cap 0x70  (112 slots: 0..55 insignias [flag], 56..111 gems [flag gem])
+//   - TalismanSpace (0x2b): cap 0x149 (329 slots: 0..79 talismans, 80..319 runes, 320..328 equipped runes)
+const (
+	CreatureSpace byte = 0x07
+	InsigniaSpace byte = 0x25
+	TalismanSpace byte = 0x2b
+
+	// CmdCreatureEggHatch is CMD 102 (0x66), sent by DFO_unpacked.exe (0x143b29597)
+	// when right-clicking a Creature Egg in Space 7: u8 space (=7), u16 slot.
+	// ACK 102 (0x1434b91c0): u8 1, u16 slot, u8 space (=7).
+	CmdCreatureEggHatch uint16 = 102
+
+	// NotiCreatureInfo is NOTI 105 (0x69), handled by DFO_unpacked.exe (0x1434f2390).
+	// Populates the client's CreatureMap (0x1497cf930) keyed by creatureInstanceID
+	// (matching raw[0x06..0x0a] of the 0xb1 creature item row) so equipped creatures
+	// render in the Creature Window summon circle and follow the character in town.
+	NotiCreatureInfo uint16 = 105
+)
+
 // OrdinaryItem is the current 181-byte base row. Special equipment branches
 // require extra source/type validation and are deliberately separate.
 func OrdinaryItem(slot uint16, template, amount uint32) [CurrentItemRecordSize]byte {
@@ -41,12 +74,44 @@ func itemRows(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
 // US224 uses 0xb1 bytes per ordinary (space 0) row in both client
 // readers: NOTI13 at 1434fc638 and NOTI14 at 1435109b0. Keep the
 // reference row builders unchanged for other record types and fixtures.
+//
+// In NOTI13 space 0 (0x1434fc195..0x1434fc2a5), the client reads u8 space=0,
+// then u16 expandedSlots (shifted right by 3 to compute expanded rows: 0, 8, 16),
+// then u16 rowCount followed by 0xb1-byte rows.
 func US224InventoryRestore(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
-	return us224OrdinaryList([]byte{0, 0, 0}, rows)
+	return US224InventoryRestoreWithExpansion(0, rows)
+}
+
+func US224InventoryRestoreWithExpansion(expandedSlots uint16, rows [][CurrentItemRecordSize]byte) ([]byte, error) {
+	return us224OrdinaryList(add16([]byte{0}, expandedSlots), rows)
 }
 
 func US224InventoryUpdate(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
 	return us224OrdinaryList([]byte{0}, rows)
+}
+
+// CmdExpandInventory is CMD 422 (0x1a6), sent by DFO_unpacked.exe (0x1439b1136)
+// when using an inventory expansion ticket from the bag: u16 slot.
+const CmdExpandInventory uint16 = 422
+
+// DecodeExpandInventory decodes CMD 422 (u16 slot + Blowfish 8-byte zero padding).
+func DecodeExpandInventory(p []byte) (uint16, error) {
+	if len(p) != 2 && len(p) != 8 {
+		return 0, fmt.Errorf("expand inventory requires 2 or 8 bytes, got %d", len(p))
+	}
+	for _, b := range p[2:] {
+		if b != 0 {
+			return 0, fmt.Errorf("unexpected expand inventory padding")
+		}
+	}
+	return binary.LittleEndian.Uint16(p[:2]), nil
+}
+
+// InventoryExpandNoti encodes NOTI 66 (0x42) subType 12 (0x000c), verified at
+// DFO_unpacked.exe 0x1434ef2b0 -> 0x1434ef96b:
+//   u16 subType=12, u16 expandedSlots (8 = stage 1/+1 row, 16 = stage 2/+2 rows).
+func InventoryExpandNoti(expandedSlots uint16) []byte {
+	return add16(add16(nil, 12), expandedSlots)
 }
 
 // us224AvatarList encodes US224 space 1 (Avatar Inventory) rows.
@@ -94,9 +159,112 @@ func US224AvatarUpdate(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
 	return us224AvatarList([]byte{1}, rows)
 }
 
+// US224TalismanRestore encodes NOTI13 space 0x2b (Talisman & Rune Inventory / 护石栏):
+// u8 space=0x2b, u16 count, count * 0xb1 bytes (no capacity header, no avatar trailers;
+// verified at 0x1434fc010 and trailer predicates 0x143a4cd70 / 0x143a4cdb0).
+func US224TalismanRestore(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
+	return us224OrdinaryList([]byte{TalismanSpace}, rows)
+}
+
+// US224TalismanUpdate encodes NOTI14 space 0x2b (live online Talisman & Rune update):
+// u8 space=0x2b, u16 count, count * 0xb1 bytes (0x14351074b..0x143510a08).
+func US224TalismanUpdate(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
+	return us224OrdinaryList([]byte{TalismanSpace}, rows)
+}
+
+// US224CreatureRestore encodes NOTI13 space 7 (Creature / Artifact / Creature Item tab):
+// u8 space=7, u16 count, count * 0xb1 bytes (verified at 0x1434fc010 & trailer preds 0x143a4cd70/0x143a4cdb0).
+func US224CreatureRestore(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
+	return us224OrdinaryList([]byte{CreatureSpace}, rows)
+}
+
+// US224CreatureUpdate encodes NOTI14 space 7 (live Creature tab update):
+// u8 space=7, u16 count, count * 0xb1 bytes.
+func US224CreatureUpdate(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
+	return us224OrdinaryList([]byte{CreatureSpace}, rows)
+}
+
+// US224InsigniaRestore encodes NOTI13 space 0x25 (Insignia & Gem tab / 勋章栏):
+// u8 space=0x25, u16 count, count * 0xb1 bytes.
+func US224InsigniaRestore(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
+	return us224OrdinaryList([]byte{InsigniaSpace}, rows)
+}
+
+// US224InsigniaUpdate encodes NOTI14 space 0x25 (live Insignia & Gem update):
+// u8 space=0x25, u16 count, count * 0xb1 bytes.
+func US224InsigniaUpdate(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
+	return us224OrdinaryList([]byte{InsigniaSpace}, rows)
+}
+
+// DecodeCreatureEggHatch decodes CMD 102 (0x66, 0x143b295f4): u8 space, u16 slot (+ Blowfish pad).
+func DecodeCreatureEggHatch(p []byte) (space byte, slot uint16, err error) {
+	if len(p) < 3 {
+		return 0, 0, fmt.Errorf("creature egg hatch requires at least 3 bytes, got %d", len(p))
+	}
+	return p[0], binary.LittleEndian.Uint16(p[1:3]), nil
+}
+
+// CreatureEggHatchSuccess encodes ACK 102 (0x66, 0x1434b91c0): u8 1, u16 slot, u8 space.
+func CreatureEggHatchSuccess(space byte, slot uint16) []byte {
+	p := add16([]byte{1}, slot)
+	return append(p, space)
+}
+
+// CreatureInfoEntry describes one creature registered in the client's CreatureMap
+// (0x1497cf930) via NOTI 105 (0x69, 0x1434f2390).
+type CreatureInfoEntry struct {
+	InstanceID  uint32
+	Stamina     byte   // 0..100 loyalty / fullness (default 100)
+	Level       byte   // >= 1 (default 1)
+	Exp         uint32 // creature experience
+	Name        string // optional custom name (< 30 bytes; empty uses PVF default)
+	NameChanged bool
+}
+
+// CreatureInfoList encodes NOTI 105 (0x69, verified at DFO_unpacked.exe 0x1434f2390):
+//
+//	u8 count
+//	for each entry:
+//	  u32 instanceID, u8 stamina, u8 isEvolved(0), u32 exp, u8 level,
+//	  u32 nameLen + nameBytes (0x144e6eec0), u8 nameChanged.
+func CreatureInfoList(entries []CreatureInfoEntry) []byte {
+	if len(entries) > 255 {
+		entries = entries[:255]
+	}
+	p := make([]byte, 0, 1+len(entries)*16)
+	p = append(p, byte(len(entries)))
+	for _, e := range entries {
+		stamina := e.Stamina
+		if stamina == 0 {
+			stamina = 100
+		}
+		level := e.Level
+		if level == 0 {
+			level = 1
+		}
+		nameBytes := []byte(e.Name)
+		if len(nameBytes) >= 30 {
+			nameBytes = nameBytes[:29]
+		}
+		var nameChanged byte
+		if e.NameChanged {
+			nameChanged = 1
+		}
+		p = add32(p, e.InstanceID)
+		p = append(p, stamina, 0) // stamina, isEvolved=0
+		p = add32(p, e.Exp)
+		p = append(p, level)
+		p = add32(p, uint32(len(nameBytes)))
+		p = append(p, nameBytes...)
+		p = append(p, nameChanged)
+	}
+	return p
+}
+
 // Space 3 has the same item framing in the US224 restore and update
 // readers: 0xb1 bytes; two length-prefixed extras for an avatar template.
-// The inventory layer keeps avatars and ordinary equipment in disjoint slots.
+// The inventory layer keeps avatars, ordinary equipment, and worn talismans
+// (slots 33..35 = 0x21..0x23) in disjoint slots.
 func us224WornList(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
 	const size = 0xb1
 	if len(rows) > 65535 {
@@ -106,7 +274,7 @@ func us224WornList(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
 	p := add16([]byte{3}, uint16(len(rows)))
 	for _, r := range rows {
 		slot := binary.LittleEndian.Uint16(r[:])
-		if slot > 25 {
+		if slot > 35 {
 			return nil, fmt.Errorf("unsupported worn slot %d", slot)
 		}
 		if seen[slot] {
@@ -145,6 +313,18 @@ func US224InventorySpaceUpdate(space byte, rows [][CurrentItemRecordSize]byte) (
 	}
 	if space == 3 {
 		return US224WornUpdate(rows)
+	}
+	if space == TalismanSpace {
+		return US224TalismanUpdate(rows)
+	}
+	if space == CreatureSpace {
+		return US224CreatureUpdate(rows)
+	}
+	if space == InsigniaSpace {
+		return US224InsigniaUpdate(rows)
+	}
+	if IsVaultSpace(space) {
+		return us224OrdinaryList([]byte{space}, rows)
 	}
 	return InventorySpaceUpdate(space, rows)
 }

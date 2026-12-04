@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -24,13 +25,27 @@ func randomSeed() (uint32, error) {
 }
 
 func (w *worldSession) dungeonGate(p []byte) ([]outboundPacket, error) {
+	return w.dungeonGateAt(p, time.Now())
+}
+
+func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket, error) {
 	if w == nil || w.role.ID == 0 {
 		return nil, fmt.Errorf("dungeon gate without selected character")
 	}
+	w.wisdomEntryPermit = wisdomEntryPermit{}
 	requested, e := protocol.DecodeDungeonGate(p)
 	if e != nil {
 		return nil, e
 	}
+	w.spacetimePermit = spacetimeGatePermit{}
+	if isSpacetimeRoute(requested) {
+		w.halloweenPermit = halloweenGatePermit{}
+		return w.openSpacetimeGate(requested, now)
+	}
+	if isHalloweenForest(requested) {
+		return w.openHalloweenGate(requested, now)
+	}
+	w.halloweenPermit = halloweenGatePermit{}
 	// The town gate sends zero. The client's own tutorial sender (146cce650)
 	// supplies a source dungeon ID instead; accept that only when it is this
 	// character's own starting route and the route is still owed.
@@ -42,6 +57,9 @@ func (w *worldSession) dungeonGate(p []byte) ([]outboundPacket, error) {
 	}
 	if e = w.checkTownGate(); e != nil {
 		return nil, e
+	}
+	if w.gateSet.EnterSelect {
+		w.primeWisdomEntryPermit(now)
 	}
 	return w.enterSelectPlan(), nil
 }
@@ -66,13 +84,14 @@ func (w *worldSession) checkTownGate() error {
 func (w *worldSession) enterSelectPlan() []outboundPacket {
 	parts := w.gatePackets()
 	if w.gateSet.ReferenceOrder {
-		// 0164 -> license/guild -> 0005 -> 0017 -> 0003 -> 001A -> 001B -> 0009
-		plan := make([]outboundPacket, 0, 9)
+		// 0164 -> license/guild -> 0005 -> daily limits -> 0017 -> 0003 -> 001A -> 001B -> 0009
+		plan := make([]outboundPacket, 0, 10)
 		plan = append(plan, parts.gateAck...)
 		plan = append(plan, parts.finishedQuests...)
 		plan = append(plan, parts.license...)
 		plan = append(plan, parts.guild...)
 		plan = append(plan, parts.permissions...)
+		plan = append(plan, parts.dailyLimits...)
 		plan = append(plan, parts.area...)
 		plan = append(plan, parts.userState)
 		plan = append(plan, parts.udpHost)
@@ -80,15 +99,16 @@ func (w *worldSession) enterSelectPlan() []outboundPacket {
 		plan = append(plan, parts.party...)
 		return plan
 	}
-	// Proven order: 0003 -> 001A -> license/guild -> 0164 -> 0005 -> 0017 ->
+	// Proven order: 0003 -> 001A -> license/guild -> 0164 -> 0005 -> daily limits -> 0017 ->
 	// 0009 -> 001B.
-	plan := make([]outboundPacket, 0, 9)
+	plan := make([]outboundPacket, 0, 10)
 	plan = append(plan, parts.gateAck...)
 	plan = append(plan, parts.userState, parts.udpHost)
 	plan = append(plan, parts.license...)
 	plan = append(plan, parts.guild...)
 	plan = append(plan, parts.finishedQuests...)
 	plan = append(plan, parts.permissions...)
+	plan = append(plan, parts.dailyLimits...)
 	plan = append(plan, parts.area...)
 	plan = append(plan, parts.party...)
 	plan = append(plan, parts.enterSelect...)
@@ -104,6 +124,7 @@ type gatePacketParts struct {
 	guild          []outboundPacket
 	finishedQuests []outboundPacket
 	permissions    []outboundPacket
+	dailyLimits    []outboundPacket
 	area           []outboundPacket
 	party          []outboundPacket
 	enterSelect    []outboundPacket
@@ -150,6 +171,7 @@ func (w *worldSession) gatePackets() gatePacketParts {
 			parts.enterSelect = []outboundPacket{{"dungeon_selection_sent", 0, 27, w.enterSelectBody()}}
 		}
 		parts.permissions = w.sourceGatePermissions()
+		parts.dailyLimits = w.gateDailyLimits(time.Now())
 		return parts
 	}
 	// The two license-dungeon packets (S0/02FD, S0/02FE) used to be sent for
@@ -253,6 +275,7 @@ func (w *worldSession) gatePackets() gatePacketParts {
 			parts.permissions = []outboundPacket{{"dungeon_permission_sent", 0, 5, p}}
 		}
 	}
+	parts.dailyLimits = w.gateDailyLimits(time.Now())
 	// USER_AREA with area = 0xFF is what the reference sends between the
 	// permission rows and ENTER_SELECT, and it documents it as the signal that
 	// raises the dungeon selection screen: "Force area 0xFF for select UI (doc:
@@ -332,7 +355,13 @@ func (w *worldSession) sourceGateRows() []protocol.DungeonPermissionRow {
 			status[q.ID] = q.Status
 		}
 	}
-	return gateRows(w.dungeons, w.gateWorldmap(), w.level, status)
+	rows := gateRows(w.dungeons, w.gateWorldmap(), w.level, status)
+	if w.wisdomEntryOffered() && status[catalog.WisdomDungeonQuest] == "completed" &&
+		!slices.ContainsFunc(rows, func(r protocol.DungeonPermissionRow) bool { return r.ID == catalog.WisdomDungeonID }) {
+		rows = append(rows, protocol.DungeonPermissionRow{ID: catalog.WisdomDungeonID, State: 1})
+		sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
+	}
+	return rows
 }
 
 func (w *worldSession) sourceGatePermissions() []outboundPacket {
@@ -344,6 +373,75 @@ func (w *worldSession) sourceGatePermissions() []outboundPacket {
 		return nil
 	}
 	return []outboundPacket{{"dungeon_gate_permissions", 0, 5, body}}
+}
+
+const forgottenLandDungeonID uint32 = 4000
+
+func dungeonDailyLimit(id uint32) uint16 {
+	if id == forgottenLandDungeonID {
+		return 1
+	}
+	return 0
+}
+
+func (w *worldSession) dailyLimitDay(now time.Time) string {
+	if w != nil && w.fatigue != nil {
+		return w.fatigue.Day(now)
+	}
+	local := now.In(time.Local)
+	if local.Hour() < 6 {
+		local = local.AddDate(0, 0, -1)
+	}
+	return local.Format("2006-01-02")
+}
+
+func (w *worldSession) gateDailyLimits(now time.Time) []outboundPacket {
+	if w == nil {
+		return nil
+	}
+	ids := w.selectWorldmapDungeons()
+	if len(ids) == 0 {
+		return nil
+	}
+	day := w.dailyLimitDay(now)
+	seen := map[uint32]bool{}
+	var out []outboundPacket
+	for _, id := range ids {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		limit := dungeonDailyLimit(id)
+		if limit == 0 {
+			continue
+		}
+		var used uint16
+		if w.service != nil && w.service.Store != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			u, err := w.service.Store.LoadDungeonDailyUsed(ctx, w.account, w.role.ID, id, day)
+			cancel()
+			if err != nil {
+				log.Printf("daily dungeon limit lookup (%d): %v", id, err)
+				continue
+			}
+			used = u
+		}
+		remain := byte(0)
+		if used < limit {
+			r := limit - used
+			if r > 255 {
+				r = 255
+			}
+			remain = byte(r)
+		}
+		out = append(out, outboundPacket{
+			Name:    "dungeon_daily_enter_count",
+			Kind:    0,
+			ID:      protocol.NotiDungeonDailyEnterCount,
+			Payload: protocol.DungeonDailyEnterCount(id, remain, remain),
+		})
+	}
+	return out
 }
 
 func gateRows(c *catalog.DungeonCatalog, gate uint32, level byte, status map[uint16]string) []protocol.DungeonPermissionRow {
@@ -417,16 +515,35 @@ func (w *worldSession) allowedDungeonID() uint32 {
 }
 
 func (w *worldSession) selectDungeon(p []byte) (*dungeon.Session, []outboundPacket, error) {
+	return w.selectDungeonAt(p, time.Now())
+}
+
+func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Session, []outboundPacket, error) {
 	if w == nil || w.dungeons == nil || w.role.ID == 0 {
 		return nil, nil, fmt.Errorf("dungeon catalog or character unavailable")
 	}
 	if w.activeDungeon != nil {
 		return nil, nil, fmt.Errorf("dungeon entry already active")
 	}
+	permit := w.wisdomEntryPermit
+	w.wisdomEntryPermit = wisdomEntryPermit{}
 	r, e := protocol.DecodeDungeonSelection(p)
 	if e != nil {
 		return nil, nil, e
 	}
+	if r.ID == catalog.WisdomDungeonID && w.wisdom != nil && w.wisdom.entry != nil {
+		w.halloweenPermit, w.spacetimePermit = halloweenGatePermit{}, spacetimeGatePermit{}
+		return w.selectWisdomEntry(r, permit, now)
+	}
+	if isSpacetimeRoute(r.ID) {
+		w.halloweenPermit = halloweenGatePermit{}
+		return w.selectSpacetimeDungeon(r, now)
+	}
+	w.spacetimePermit = spacetimeGatePermit{}
+	if isHalloweenForest(r.ID) {
+		return w.selectHalloweenDungeon(r, now)
+	}
+	w.halloweenPermit = halloweenGatePermit{}
 	// A starting route names its own dungeon and has no town gate to stand
 	// at, so it is resolved before the ordinary gate check.
 	if w.tutorialDungeons != nil {
@@ -474,7 +591,7 @@ func (w *worldSession) selectDungeon(p []byte) (*dungeon.Session, []outboundPack
 	if e != nil {
 		return nil, nil, e
 	}
-	if w.fatigue != nil && !s.Definition.NoFatigue && w.fatigue.Rules.RoomCost > 0 {
+	if w.fatigue != nil && w.fatigue.EffectiveRoomCost(s.Definition.NoFatigue) > 0 {
 		fp, err := w.fatigue.State(ctx, w.account, w.role.ID, time.Now())
 		if err != nil {
 			return nil, nil, err
@@ -487,6 +604,11 @@ func (w *worldSession) selectDungeon(p []byte) (*dungeon.Session, []outboundPack
 	if e = binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
 		return nil, nil, e
 	}
+	if ev := w.eventPolicy(); ev.HellParty.Enabled {
+		s.AssignRandomHell(seed, ev.HellParty.TriggerChance, ev.HellParty.MinDungeonLevel)
+	}
+	w.addHalloweenWisp(s, time.Now())
+	w.dungeonStatusSynced = false
 	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: s.Monsters})
 	if e != nil {
 		return nil, nil, e
@@ -499,8 +621,32 @@ func (w *worldSession) selectDungeon(p []byte) (*dungeon.Session, []outboundPack
 		}
 		plan = append(plan, outboundPacket{"solo_party_initialized", 0, 9, party})
 	}
+	var dailyLimitPackets []outboundPacket
+	if limit := dungeonDailyLimit(r.ID); limit > 0 {
+		remain := byte(0)
+		if w.service != nil && w.service.Store != nil {
+			used, err := w.service.Store.ConsumeDungeonDailyEntry(ctx, w.account, w.role.ID, r.ID, w.dailyLimitDay(time.Now()), limit)
+			if err != nil {
+				return nil, nil, err
+			}
+			if used < limit {
+				diff := limit - used
+				if diff > 255 {
+					diff = 255
+				}
+				remain = byte(diff)
+			}
+		}
+		dailyLimitPackets = []outboundPacket{{
+			Name:    "dungeon_daily_enter_count",
+			Kind:    0,
+			ID:      protocol.NotiDungeonDailyEnterCount,
+			Payload: protocol.DungeonDailyEnterCount(r.ID, remain, remain),
+		}}
+	}
+	plan = append(plan, dailyLimitPackets...)
 	plan = append(plan, []outboundPacket{
-		{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss})},
+		{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss, HasRandomHell: s.HasHellRoom, RandomHell: s.HellRoom})},
 		{"dungeon_start_map_sent", 0, 29, start},
 	}...)
 	return s, plan, nil
@@ -532,11 +678,14 @@ func (w *worldSession) finishDungeonLoading(p []byte) ([]outboundPacket, error) 
 		}
 		plan = append(plan, outboundPacket{"dungeon_experience_restored", 0, 37, p})
 	}
-	if w.fatigue != nil {
+	if !w.dungeonStatusSynced {
+		w.dungeonStatusSynced = true
+		plan = append(plan, statusRecalcPacket("dungeon_entry_status_recalculated"))
+	}
+	if w.fatigue != nil && !w.nativeSpacetimeRun() && !w.nativeWisdomEntryRun() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		d := w.activeDungeon
-		fp, _, e := w.fatigue.EnterRoom(ctx, w.account, w.role.ID, d.RunID, d.Room.Map, d.Definition.NoFatigue, time.Now())
+		fp, charged, creatureUpdate, e := w.chargeDungeonRoomFatigue(ctx, time.Now())
 		if e != nil {
 			return nil, e
 		}
@@ -545,6 +694,16 @@ func (w *worldSession) finishDungeonLoading(p []byte) ([]outboundPacket, error) 
 			return nil, e
 		}
 		plan = append(plan, outboundPacket{"dungeon_fatigue_updated", 0, 36, p})
+		if creatureUpdate != nil {
+			plan = append(plan, *creatureUpdate)
+		}
+		if charged {
+			spent := fp.LastCharged
+			if spent == 0 {
+				spent = 1
+			}
+			plan = append(plan, w.onInteractiveEventFatigue(time.Now(), spent)...)
+		}
 	}
 	return plan, nil
 }
@@ -573,6 +732,13 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	if e != nil {
 		return nil, e
 	}
+	w.dungeonStatusSynced = false
+	w.halloweenPermit = halloweenGatePermit{}
+	w.halloweenRunSeason = ""
+	w.spacetimePermit, w.spacetimeRunSeason = spacetimeGatePermit{}, ""
+	w.spacetimeRunStage = 0
+	w.wisdomEntryPermit, w.wisdomEntryRun = wisdomEntryPermit{}, ""
+	w.wisdomTerminalPickup, w.wisdomTerminalArcade = nil, nil
 	return []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}, {"dungeon_return_users", 0, 24, area}}, nil
 }
 
@@ -588,8 +754,15 @@ func (w *worldSession) returnFromDungeonSelection(p []byte) ([]outboundPacket, e
 	return plan, nil
 }
 func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
+	return w.monsterDeathAt(p, time.Now())
+}
+
+func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket, error) {
 	if w.activeDungeon == nil {
 		return nil, fmt.Errorf("death without active run")
+	}
+	if w.nativeWisdomEntryRun() {
+		return w.confirmWisdomFixedDeath(p)
 	}
 	r, e := protocol.DecodeMonsterDeath(p)
 	if e != nil {
@@ -603,16 +776,75 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 		defer cancel()
 		return w.sceneObjectDeath(ctx)
 	}
+	// General destructible passive object deaths (CMD 39 with Entity=templateID,
+	// Killer=0xFFFF, e.g. 80458 in Q3205, 80456 in Q3210, 80454 in Q3446, 8824
+	// in Q3519): not a spawned monster entity, so acknowledge cleanly, credit
+	// matching [hunt enemy] type-3 quests, and complete passive-object-only
+	// scenario boss rooms.
+	if r.Killer == 65535 && (r.Entity >= 65535 || !w.activeDungeon.HasMonster(uint16(r.Entity))) {
+		if seq, ok := w.activeDungeon.ConfirmPassiveObjectDeath(r.Entity, r.Killer); ok {
+			plan := []outboundPacket{{"monster_death_ack", 1, 39, []byte{1}}}
+			var credited bool
+			if w.quests != nil && !w.nativeLegacyDungeonRun() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				changed, err := w.quests.PassiveObjectDestroyed(ctx, w.role, w.activeDungeon, r.Entity, seq)
+				if err != nil {
+					cancel()
+					return nil, err
+				}
+				credited = changed
+				if changed {
+					active, err := w.quests.Active(ctx, w.role)
+					if err != nil {
+						cancel()
+						return nil, err
+					}
+					payload, err := w.mergedQuestTriggers(active)
+					if err != nil {
+						cancel()
+						return nil, err
+					}
+					plan = append(plan, outboundPacket{"hunt_quest_triggers", 0, 291, payload})
+				}
+				cancel()
+			}
+			if !w.nativeLegacyDungeonRun() && (credited || (w.quests != nil && w.quests.HasPassiveObjectTarget(w.activeDungeon, r.Entity))) && w.activeDungeon.CompletePassiveBossRoom() {
+				completed, err := w.completeDungeon()
+				if err != nil {
+					return nil, err
+				}
+				plan = append(plan, completed...)
+			}
+			return plan, nil
+		}
+	}
+	if w.nativeSpacetimeRun() && w.activeDungeon.Room.Boss && r.Killer != 65535 {
+		fixture := w.spacetime.fixtures[w.activeDungeon.Definition.ID]
+		for _, m := range w.activeDungeon.Monsters {
+			if uint32(m.Entity) == r.Entity && m.Template == fixture {
+				return nil, fmt.Errorf("Spacetime terminal is destroyed by its native sandglass script")
+			}
+		}
+	}
 	if _, e = w.activeDungeon.ConfirmDeath(r.Entity, r.Killer, w.role.WireID); e != nil {
 		return nil, e
+	}
+	if w.nativeSpacetimeRun() {
+		w.activeDungeon.CompleteScriptedTerminal(w.spacetime.fixtures[w.activeDungeon.Definition.ID], 109083376)
+	}
+	if spawnSeason := halloweenWispInRoom(w.activeDungeon, uint16(r.Entity)); spawnSeason != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return w.finishHalloweenWispDeath(ctx, spawnSeason, uint16(r.Entity), now)
 	}
 	// A monster the boss took with it is confirmed dead so the room can
 	// clear, but it was not killed by this character: it pays no drops and
 	// no experience. Both are skipped rather than rolled and discarded, so
 	// nothing is charged against the run's drop budget either.
 	unowned := w.activeDungeon.Unowned[uint16(r.Entity)]
+	hasSourceMonster := w.activeDungeon.HasMonster(uint16(r.Entity))
 	plan := []outboundPacket{{"monster_death_ack", 1, 39, []byte{1}}}
-	if w.quests != nil && !unowned {
+	if w.quests != nil && hasSourceMonster && !w.nativeLegacyDungeonRun() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		changed, err := w.quests.MonsterKilled(ctx, w.role, w.activeDungeon, uint16(r.Entity))
@@ -624,7 +856,7 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 			if err != nil {
 				return nil, err
 			}
-			payload, err := protocol.QuestTriggers(active)
+			payload, err := w.mergedQuestTriggers(active)
 			if err != nil {
 				return nil, err
 			}
@@ -633,18 +865,49 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 	}
 	if !w.deathSent[uint16(r.Entity)] {
 		body := protocol.MonsterDeathConfirmed(uint16(r.Entity))
-		if w.loot != nil && !unowned {
-			if w.drops == nil || w.drops.Run != w.activeDungeon.RunID {
-				// Drops span every job's gear at every level by design; that
-				// breadth is a feature, not a bug, so the pool is not narrowed
-				// to what this character can wear.
-				w.drops = loot.NewSession(w.loot.Catalog, w.loot.Tables, w.loot.Rules, w.loot.Equipment, w.activeDungeon.RunID, w.account, w.role.ID, w.role.WireID)
-				rule, ruleErr := loot.LoadAbyss(w.loot.AbyssPath, w.loot.Equipment)
-				if ruleErr == nil && (rule == nil || w.loot.Catalog.Items[rule.Template].Kind != "stackable") {
-					w.drops.Abyss = rule
+		if w.nativeSpacetimeRun() && w.spacetime.terminalDrops != nil {
+			rows, err := w.spacetimeTerminalDrops(uint16(r.Entity))
+			if err != nil {
+				return nil, err
+			}
+			if len(rows) > 0 {
+				body, err = protocol.MonsterDeathDrops(uint16(r.Entity), rows)
+				if err != nil {
+					return nil, err
 				}
-				if gd, gdErr := loot.LoadGlobalDrop(w.loot.GlobalDropPath, w.loot.Equipment, w.loot.Catalog); gdErr == nil {
-					w.drops.GlobalDrop = gd
+			}
+		}
+		if w.loot != nil && !unowned && hasSourceMonster && !w.nativeSpacetimeRun() {
+			if w.drops == nil || w.drops.Run != w.activeDungeon.RunID {
+				if w.nativeHalloweenRun() {
+					w.drops, e = w.halloweenLootSession()
+					if e != nil {
+						return nil, e
+					}
+				} else {
+					// Drops span every job's gear at every level by design; that
+					// breadth is a feature, not a bug, so the pool is not narrowed
+					// to what this character can wear.
+					w.drops = loot.NewSession(w.loot.Catalog, w.loot.Tables, w.loot.Rules, w.loot.Equipment, w.activeDungeon.RunID, w.account, w.role.ID, w.role.WireID)
+					rule, ruleErr := loot.LoadAbyss(w.loot.AbyssPath, w.loot.Equipment)
+					if ruleErr == nil && (rule == nil || w.loot.Catalog.Items[rule.Template].Kind != "stackable") {
+						w.drops.Abyss = rule
+					}
+					if gd, gdErr := loot.LoadGlobalDrop(w.loot.GlobalDropPath, w.loot.Equipment, w.loot.Catalog); gdErr == nil {
+						w.drops.GlobalDrop = gd
+					}
+					ev := w.eventPolicy()
+					var activeContracts map[byte]bool
+					if w.characters != nil {
+						activeContracts, _ = w.characters.Store.ActivePremiumKinds(w.account, time.Now())
+					}
+					w.drops.DropMultiplier = ev.EffectiveDropMultiplier(activeContracts[storage.GrowthContractKind])
+					w.drops.GoldMultiplier = ev.EffectiveGoldMultiplier()
+					w.drops.UnstableRiftActive = ev.Contracts.UnstableRiftBonus && activeContracts[unstableRiftContractKind]
+					if ev.HellParty.Enabled {
+						hp := ev.HellParty
+						w.drops.HellParty = &hp
+					}
 				}
 			}
 			rows, err := w.drops.Death(w.activeDungeon, uint16(r.Entity))
@@ -658,7 +921,7 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 		}
 		plan = append(plan, outboundPacket{"monster_death_confirmed", 0, 38, body})
 	}
-	if w.progression != nil && !unowned {
+	if w.progression != nil && !unowned && hasSourceMonster && !w.nativeLegacyDungeonRun() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		previousLevel := w.level
 		saved, _, err := w.progression.Monster(ctx, w.role, w.activeDungeon, uint16(r.Entity))
@@ -676,6 +939,9 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 		w.role = saved
 		w.level = p[0]
 		plan = append(plan, outboundPacket{"monster_experience_updated", 0, 37, p})
+		if w.level > previousLevel {
+			plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+		}
 		if w.quests != nil && w.level != previousLevel {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			available, err := w.availableQuestPayload(ctx)
@@ -686,6 +952,11 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 			plan = append(plan, outboundPacket{"level_available_quests", 0, 21, available})
 		}
 	}
+	if !unowned && hasSourceMonster && !w.nativeLegacyDungeonRun() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		plan = append(plan, w.onActivityKill(ctx)...)
+		cancel()
+	}
 	completed, err := w.completeDungeon()
 	if err != nil {
 		return nil, err
@@ -694,6 +965,9 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 }
 
 func (w *worldSession) bossCheck(p []byte) ([]outboundPacket, error) {
+	if w.nativeWisdomEntryRun() {
+		return nil, fmt.Errorf("Wisdom preview requires the original pillar settlement")
+	}
 	r, err := protocol.DecodeBossCheck(p)
 	if err != nil {
 		return nil, err
@@ -709,7 +983,7 @@ func (w *worldSession) completeDungeon() ([]outboundPacket, error) {
 		return nil, nil
 	}
 	var plan []outboundPacket
-	if w.quests != nil && w.dungeons != nil {
+	if w.quests != nil && w.dungeons != nil && !w.nativeLegacyDungeonRun() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		stage := false
@@ -724,7 +998,7 @@ func (w *worldSession) completeDungeon() ([]outboundPacket, error) {
 		if err != nil {
 			return nil, err
 		}
-		triggers, err := protocol.QuestTriggers(active)
+		triggers, err := w.mergedQuestTriggers(active)
 		if err != nil {
 			return nil, err
 		}
@@ -753,13 +1027,27 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	if w.activeDungeon == nil || w.dungeons == nil {
 		return nil, nil, fmt.Errorf("room transition without active run")
 	}
+	if w.wisdomTerminalSettled() {
+		return nil, nil, fmt.Errorf("settled Wisdom terminal must exit to town, not reopen a room")
+	}
 	xy, e := protocol.DecodeMoveDungeonRoom(p)
 	if e != nil {
 		return nil, nil, e
 	}
-	next, e := w.activeDungeon.Move(*w.dungeons, xy)
+	source := w.dungeons
+	if w.nativeHalloweenRun() {
+		source = &w.halloween.catalog
+	} else if w.nativeSpacetimeRun() {
+		source = &w.spacetime.catalog
+	} else if w.nativeWisdomEntryRun() {
+		source = &w.wisdom.entry.catalog
+	}
+	next, e := w.activeDungeon.Move(*source, xy)
 	if e != nil {
 		return nil, nil, e
+	}
+	if _, seen := w.activeDungeon.Visited[next.Room.Map]; !seen {
+		w.addHalloweenWisp(next, time.Now())
 	}
 	var seed uint32
 	if e = binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
@@ -783,4 +1071,25 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 		return nil, nil, e
 	}
 	return next, []outboundPacket{{"dungeon_move_ack", 1, 45, []byte{1}}, {"dungeon_next_map_sent", 0, 29, body}}, nil
+}
+
+func (w *worldSession) toggleFatigueExpress(ctx context.Context, p []byte, now time.Time) ([]outboundPacket, bool, error) {
+	if w == nil || w.role.ID == 0 || w.fatigue == nil {
+		return nil, false, fmt.Errorf("fatigue express requires active character and fatigue service")
+	}
+	if w.activeDungeon != nil {
+		return nil, false, fmt.Errorf("cannot toggle fatigue express inside an active dungeon")
+	}
+	enabled, err := protocol.DecodeFatigueExpress(p)
+	if err != nil {
+		return nil, false, err
+	}
+	fp, err := w.fatigue.SetExpress(ctx, w.account, w.role.ID, enabled, now)
+	if err != nil {
+		return nil, false, err
+	}
+	return []outboundPacket{
+		{"fatigue_express_ack", 1, protocol.CmdFatigueExpress, protocol.FatigueExpressAck(true, 0)},
+		{"fatigue_express_updated", 0, protocol.NotiFatigueExpress, protocol.FatigueExpressStatus(fp.Express, 100)},
+	}, fp.Express, nil
 }

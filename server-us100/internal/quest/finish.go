@@ -16,6 +16,9 @@ type FinishReceipt struct {
 	Quest      uint16                   `json:"quest"`
 	Experience uint32                   `json:"experience"`
 	Gold       uint32                   `json:"gold,omitempty"`
+	Awakening  byte                     `json:"awakening,omitempty"`
+	TP         uint16                   `json:"tp,omitempty"`
+	ExpertJob  byte                     `json:"expert_job,omitempty"`
 	Source     string                   `json:"source"`
 	Model      string                   `json:"model"`
 	Items      []inventory.AwardReceipt `json:"items,omitempty"`
@@ -69,8 +72,9 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 	if !rewardUsable(d) {
 		return out, ErrRewardPending
 	}
-	commit, e := s.Store.CommitQuestReward(ctx, role.AccountID, role.ID, r.ID, s.Catalog.Source.Checksum, model, s.Progression.Rules.Model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+	commit, e := s.Store.CommitQuestRewardWithMaterials(ctx, role.AccountID, role.ID, r.ID, s.Catalog.Source.Checksum, model, s.Progression.Rules.Model, func(current storage.Character, currentMats map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
 		var state character.State
+		var matDeltas map[uint32]int64
 		consumed := model == CollectItems || model == SeekAndMeetNPC
 		if consumed {
 			needs := collection(d)
@@ -80,44 +84,67 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 			}
 			bag, err := inventory.ReadBag(current.State)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
-			bag, enough := takeItems(bag, needs)
+			var enough bool
+			bag, matDeltas, enough = takeItemsWithAccountMaterials(bag, currentMats, needs)
 			if !enough {
-				return nil, nil, fmt.Errorf("required quest items missing")
+				return nil, nil, nil, fmt.Errorf("required quest items missing")
 			}
 			current.State, err = inventory.SaveBag(current.State, bag)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		if e := json.Unmarshal(current.State, &state); e != nil {
-			return nil, nil, e
+			return nil, nil, nil, e
 		}
 		reward := d.RewardCells
 		kind := cells(d.Script.Cells, "[reward type]")
 		percent := len(kind) == 1 && kind[0].Text == "[percent exp]"
+		isOpHope := len(kind) == 1 && kind[0].Text == "[operation hope]"
+		isTitleQuest := false
+		if en := s.Index().Entries[uint32(r.ID)]; en != nil && en.Grade == "[title]" {
+			isTitleQuest = true
+		}
+		var awakeningReward byte
+		var tpReward uint16
+		var expertJobReward byte
 		if percent {
 			reward = nil
+		} else if len(kind) == 1 && kind[0].Text == "[awakening type]" && len(d.RewardCells) == 1 && d.RewardCells[0].Type == 0 && d.RewardCells[0].Value > 0 {
+			awakeningReward = byte(d.RewardCells[0].Value)
+			reward = nil
+		} else if len(kind) == 1 && kind[0].Text == "[expert job]" && len(d.RewardCells) == 1 && d.RewardCells[0].Type == 0 && d.RewardCells[0].Value >= 1 && d.RewardCells[0].Value <= 4 {
+			expertJobReward = byte(d.RewardCells[0].Value)
+			reward = nil
+		} else if len(kind) == 1 {
+			switch kind[0].Text {
+			case "[tp]":
+				tpReward = 2
+				reward = nil
+			case "[evolve step up]", "[slot expansion]", "[expert job]", "[hell challenge]", "[inferno challenge]", "[cosmo challenge]", "[beast dungeon challenge]", "[hell legend]":
+				reward = nil
+			}
 		}
 		awards, e := progression.ItemRewards(reward, current.Profession, state.Advancement)
 		if e != nil {
-			return nil, nil, e
+			return nil, nil, nil, e
 		}
 		choices, e := progression.ItemRewards(cells(d.Script.Cells, "[reward selection int data]"), current.Profession, state.Advancement)
 		if e != nil {
-			return nil, nil, e
+			return nil, nil, nil, e
 		}
 		if len(choices) > 0 {
 			if int(r.RewardSelection) >= len(choices) {
-				return nil, nil, fmt.Errorf("choose an eligible quest reward")
+				return nil, nil, nil, fmt.Errorf("choose an eligible quest reward")
 			}
 			awards = append(awards, choices[r.RewardSelection])
 		} else if r.RewardSelection != 65535 {
-			return nil, nil, fmt.Errorf("unexpected reward selection")
+			return nil, nil, nil, fmt.Errorf("unexpected reward selection")
 		}
 		if len(awards) > 0 && s.Inventory == nil {
-			return nil, nil, ErrRewardPending
+			return nil, nil, nil, ErrRewardPending
 		}
 		// EXP, gold, inventory and completion are prepared within one
 		// transaction.
@@ -131,15 +158,60 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 			}
 		}
 		if e != nil {
-			return nil, nil, e
+			return nil, nil, nil, e
 		}
 		gold, e := progression.QuestGold(s.Progression.Catalog, d, state.Level)
 		if e != nil {
-			return nil, nil, e
+			return nil, nil, nil, e
 		}
 		saved, _, e := s.Progression.ApplyGain(current, uint64(gain))
 		if e != nil {
-			return nil, nil, e
+			return nil, nil, nil, e
+		}
+		var grantedAwakening byte
+		var grantedExpertJob byte
+		if awakeningReward > state.Awakening || tpReward > 0 || (expertJobReward > 0 && expertJobReward != state.ExpertJob) {
+			var doc map[string]json.RawMessage
+			if e := json.Unmarshal(saved.State, &doc); e != nil {
+				return nil, nil, nil, e
+			}
+			if awakeningReward > state.Awakening {
+				rawAwak, e := json.Marshal(awakeningReward)
+				if e != nil {
+					return nil, nil, nil, e
+				}
+				doc["awakening"] = rawAwak
+				grantedAwakening = awakeningReward
+			}
+			if expertJobReward > 0 && expertJobReward != state.ExpertJob {
+				rawEJ, e := json.Marshal(expertJobReward)
+				if e != nil {
+					return nil, nil, nil, e
+				}
+				doc["expert_job"] = rawEJ
+				doc["expert_job_exp"] = json.RawMessage("0")
+				grantedExpertJob = expertJobReward
+			}
+			if tpReward > 0 {
+				tp := state.TechniquePoints
+				if rawCurTP, ok := doc["technique_points"]; ok {
+					var curTP [2]uint16
+					if json.Unmarshal(rawCurTP, &curTP) == nil {
+						tp = curTP
+					}
+				}
+				tp[0] += tpReward
+				tp[1] += tpReward
+				rawTP, e := json.Marshal(tp)
+				if e != nil {
+					return nil, nil, nil, e
+				}
+				doc["technique_points"] = rawTP
+			}
+			saved.State, e = json.Marshal(doc)
+			if e != nil {
+				return nil, nil, nil, e
+			}
 		}
 		// Completion gold comes from the [gold reward table], not from the
 		// quest's own cells; it is credited to the wallet (award id 0) in the
@@ -148,24 +220,40 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 		// unconfigured, as long as the wallet can take it.
 		if gold > 0 {
 			if s.Inventory == nil {
-				return nil, nil, ErrRewardPending
+				return nil, nil, nil, ErrRewardPending
 			}
 			saved.State, _, e = s.Inventory.Grant(saved.State, 0, gold)
 			if e != nil {
-				return nil, nil, e
+				return nil, nil, nil, e
 			}
 		}
 		var items []inventory.AwardReceipt
 		for _, a := range awards {
+			if inventory.IsAccountCubeOrSoul(a.Template) {
+				if matDeltas == nil {
+					matDeltas = map[uint32]int64{}
+				}
+				matDeltas[a.Template] += int64(a.Amount)
+				slot, _ := inventory.AccountCubeSoulSlot(a.Template)
+				items = append(items, inventory.AwardReceipt{Template: a.Template, Amount: a.Amount, Slots: []uint16{slot}})
+				continue
+			}
 			var item inventory.AwardReceipt
-			saved.State, item, e = s.Inventory.Grant(saved.State, a.Template, a.Amount)
+			if isOpHope {
+				saved.State, item, e = s.Inventory.GrantMaterial(saved.State, a.Template, a.Amount)
+			} else {
+				saved.State, item, e = s.Inventory.Grant(saved.State, a.Template, a.Amount)
+				if e != nil && isTitleQuest {
+					saved.State, item, e = s.Inventory.GrantTitleEquipment(saved.State, a.Template, a.Amount)
+				}
+			}
 			if e != nil {
-				return nil, nil, e
+				return nil, nil, nil, e
 			}
 			items = append(items, item)
 		}
-		receipt, e := json.Marshal(FinishReceipt{Quest: r.ID, Experience: gain, Gold: gold, Source: s.Catalog.Source.Checksum, Model: s.Progression.Rules.Model, Items: items, Consumed: consumed})
-		return saved.State, receipt, e
+		receipt, e := json.Marshal(FinishReceipt{Quest: r.ID, Experience: gain, Gold: gold, Awakening: grantedAwakening, TP: tpReward, ExpertJob: grantedExpertJob, Source: s.Catalog.Source.Checksum, Model: s.Progression.Rules.Model, Items: items, Consumed: consumed})
+		return saved.State, receipt, matDeltas, e
 	}, s.Index().Entries[uint32(r.ID)].Links)
 	if e != nil {
 		return out, e

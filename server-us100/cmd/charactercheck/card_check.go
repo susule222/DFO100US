@@ -65,7 +65,7 @@ func cardCheck(ctx context.Context, s, reopened *storage.Store, role storage.Cha
 	if e != nil {
 		return e
 	}
-	if p2, e := service.FreezeCards(ctx, role, run, policy, 999999); e != nil || p2 != p {
+	if p2, e := service.FreezeCards(ctx, role, run, policy, 999999); e != nil || !p2.Equal(p) {
 		return fmt.Errorf("card plan rerolled: %v", e)
 	}
 	foreign := role

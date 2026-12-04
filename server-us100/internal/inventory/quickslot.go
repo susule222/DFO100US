@@ -18,6 +18,9 @@ func (b Bag) MoveStackable(rules BagRules, from, to uint16, template uint32) (Ba
 	if from == to {
 		return b, fmt.Errorf("identical stack locations")
 	}
+	if to == GoldSlot || to == LifeTokenSlot || to == MedalSlot {
+		return b, fmt.Errorf("destination slot %d is a reserved currency slot", to)
+	}
 	source := -1
 	target := -1
 	for i, v := range b.Items {

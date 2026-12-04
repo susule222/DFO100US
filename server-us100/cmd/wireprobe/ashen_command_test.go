@@ -14,7 +14,8 @@ func TestAshenFirstPurchaseAndRetry(t *testing.T) {
 	var sess skillSession
 	for i := 0; i < 2; i++ {
 		plan, err := sess.handle(cs, w, 29, payload, payload)
-		if err != nil || len(plan) != 1+i || plan[0].ID != 29 {
+		wantLen := 2 + i
+		if err != nil || len(plan) != wantLen || plan[0].ID != 29 || plan[wantLen-1].ID != 33 {
 			t.Fatalf("attempt %d: %+v %v", i, plan, err)
 		}
 		b := plan[0].Payload

@@ -40,20 +40,30 @@ func CardSelected(index int) ([]byte, error) {
 // CardSelectedWithExtra sets the participant-0 Neo/PC-Bang extra-card reveal
 // flag (byte 3 -> 0x144bb2ad0) when neoExtra is true and a card has been picked.
 func CardSelectedWithExtra(index int, neoExtra bool) ([]byte, error) {
-	if index < -1 || index > 3 {
+	return CardSelectedFull(index, -1, neoExtra)
+}
+
+// CardSelectedFull encodes the 8-card CMD 71 snapshot with participant 0's free
+// card index, optional paid gold card index, and Neo/PC-Bang extra reveal flag.
+func CardSelectedFull(freeIndex, paidIndex int, neoExtra bool) ([]byte, error) {
+	if freeIndex < -1 || freeIndex > 3 || paidIndex < -1 || paidIndex > 3 {
 		return nil, fmt.Errorf("invalid selected card")
 	}
 	p := []byte{1}
 	for i := 0; i < 8; i++ {
-		a := byte(255)
-		if i == index {
-			a = 0
+		freeOwner := byte(255)
+		if i == freeIndex {
+			freeOwner = 0
+		}
+		paidOwner := byte(255)
+		if i == paidIndex {
+			paidOwner = 0
 		}
 		extra := byte(0)
-		if neoExtra && index >= 0 && i == 0 {
+		if neoExtra && freeIndex >= 0 && i == 0 {
 			extra = 1
 		}
-		p = append(p, a, 255, 0, extra)
+		p = append(p, freeOwner, paidOwner, 0, extra)
 	}
 	return p, nil
 }

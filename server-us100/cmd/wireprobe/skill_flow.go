@@ -7,6 +7,7 @@ import (
 	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/storage"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -30,6 +31,10 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 	key := fmt.Sprintf("skill:%x:%x", s.nonce, h)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	var spByLevel map[uint16]uint16
+	if w.progression != nil {
+		spByLevel = w.progression.Catalog.SkillPoints
+	}
 	var saved storage.Character
 	var applied bool
 	var body []byte
@@ -66,6 +71,18 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 			body, e = cs.LearningResponse(saved, r)
 			ackOnly = e == nil && applied && cs.AshenFirstRankAckOnly(saved, r)
 		}
+	case protocol.CmdSkillInit:
+		var tree byte
+		tree, _, e = protocol.DecodeSkillInit(p)
+		if e == nil {
+			saved, applied, e = cs.ResetSkills(ctx, w.role, key, tree, spByLevel)
+		}
+		if e == nil {
+			body = protocol.SkillInitSuccess(tree)
+			refreshPalette = true
+		}
+	case protocol.CmdChangeGrowType, protocol.CmdReGrowupChange, protocol.CmdUseRightChangeGrowType:
+		return s.handleAdvancement(ctx, cs, w, id, key, p, spByLevel)
 	default:
 		return nil, fmt.Errorf("unsupported skill mutation")
 	}
@@ -82,5 +99,75 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 		}
 		plan = append(plan, outboundPacket{"skill_state_restored", 0, 19, restore})
 	}
+	if id == 29 || id == protocol.CmdSkillInit {
+		plan = append(plan, statusRecalcPacket("skill_status_recalculated"))
+	}
+	return plan, nil
+}
+
+func (s *skillSession) handleAdvancement(ctx context.Context, cs *character.Service, w *worldSession, id uint16, key string, p []byte, spByLevel map[uint16]uint16) ([]outboundPacket, error) {
+	var targetAdv byte
+	var ackBody []byte
+	var e error
+	switch id {
+	case protocol.CmdChangeGrowType:
+		targetAdv, e = protocol.DecodeChangeGrowType(p)
+		ackBody = protocol.ChangeGrowTypeSuccess()
+	case protocol.CmdReGrowupChange:
+		targetAdv, _, e = protocol.DecodeReGrowupChange(p)
+		ackBody = protocol.ReGrowupChangeSuccess(targetAdv)
+	case protocol.CmdUseRightChangeGrowType:
+		_, targetAdv, e = protocol.DecodeUseRightChangeGrowType(p)
+		ackBody = protocol.UseRightChangeGrowTypeSuccess()
+	default:
+		return nil, fmt.Errorf("unsupported advancement command %d", id)
+	}
+	if e != nil {
+		return nil, e
+	}
+	allowRechange := id != protocol.CmdChangeGrowType
+	saved, _, e := cs.ChangeAdvancement(ctx, w.role, key, targetAdv, allowRechange, spByLevel)
+	if e != nil {
+		return nil, e
+	}
+	w.role = saved
+	var plan []outboundPacket
+	// ACK 1880 and ACK 494 immediately read GetMyUser()->basicInfo->growType, so push
+	// NOTI 2 mode 0 and NOTI 19 BEFORE the ACK packet.
+	if w.activeDungeon == nil && !w.selectingDungeon && saved.WireID != 0 && saved.WireID != 0xffff && saved.Name != "" {
+		if basic, berr := cs.EntryBasicProbe(saved, w.channelCtx); berr == nil {
+			plan = append(plan, outboundPacket{"advancement_userinfo_updated", 0, 2, basic})
+		}
+	}
+	skillsBody, e := cs.EntrySkills(saved)
+	if e != nil {
+		return nil, e
+	}
+	plan = append(plan,
+		outboundPacket{"advancement_skills_updated", 0, 19, skillsBody},
+		outboundPacket{"advancement_committed_response", 1, id, ackBody},
+	)
+	if w.quests != nil {
+		if _, rerr := w.quests.RefreshLedger(ctx, saved); rerr == nil {
+			lv := w.level
+			if lv == 0 {
+				var st character.State
+				if uerr := json.Unmarshal(saved.State, &st); uerr == nil {
+					lv = st.Level
+				}
+			}
+			if avail, aerr := w.quests.Available(ctx, saved); aerr == nil && lv > 0 {
+				if availPayload, perr := protocol.AvailableQuests(lv, avail); perr == nil {
+					plan = append(plan, outboundPacket{"advancement_available_quests", 0, 21, availPayload})
+				}
+			}
+			if active, aerr := w.quests.Active(ctx, saved); aerr == nil {
+				if trigPayload, perr := w.mergedQuestTriggers(active); perr == nil {
+					plan = append(plan, outboundPacket{"advancement_quest_triggers", 0, 291, trigPayload})
+				}
+			}
+		}
+	}
+	plan = append(plan, statusRecalcPacket("advancement_status_recalculated"))
 	return plan, nil
 }
