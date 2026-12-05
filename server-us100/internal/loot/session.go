@@ -159,7 +159,7 @@ func (s *Session) Death(d *dungeon.Session, entity uint16) ([]protocol.SceneDrop
 		if fixed.dungeon != d.Definition.ID {
 			return nil, fmt.Errorf("fixed boss drops outside their source dungeon")
 		}
-		if !s.fixedBossPaid && d.Room.Boss && monster.Rank == 3 && monster.Template == fixed.monster && !d.Unowned[entity] {
+		if !s.fixedBossPaid && d.Room.Boss && protocol.IsBossRank(monster.Rank) && monster.Template == fixed.monster && !d.Unowned[entity] {
 			result.Awards = fixed.rows
 		}
 	} else {

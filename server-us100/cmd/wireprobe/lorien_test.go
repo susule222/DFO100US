@@ -46,8 +46,12 @@ func TestLorienFinalRoom475(t *testing.T) {
 		t.Fatal("unloaded finale")
 	}
 	s.Loaded = true
+	if len(s.Monsters) != 5 {
+		t.Fatalf("expected 5 finale enemies, got %d", len(s.Monsters))
+	}
 	// Order from the real final encounter, not the source-template order.
-	for _, entity := range []uint32{0x100b, 0x100f, 0x100d, 0x100c, 0x100e} {
+	for _, idx := range []int{0, 4, 2, 1, 3} {
+		entity := uint32(s.Monsters[idx].Entity)
 		if _, e = w.lorienFinale(nil); e == nil {
 			t.Fatal("one or more enemies still alive")
 		}

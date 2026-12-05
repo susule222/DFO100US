@@ -593,5 +593,71 @@ func fixedMonsters(script catalog.ScriptRecord, basis uint32) ([]protocol.Dungeo
 			out[i].NonCombat = out[i].NonCombat || team == 0
 		}
 	}
+	// In online mode (0x143b65e4f), the US100 client skips its local .map
+	// [ai character] spawn loop and spawns every [ai character] row strictly
+	// from NOTI 29 (0x143b67307 -> 0x145640440 -> 0x143b62190) when Rank is in
+	// 5..8 (5=normal, 6=champion, 7=named, 8=boss) and SourceIndex indexes the
+	// map's [ai character] table (0..63). Omitting these rows prevents story
+	// AI bosses (e.g. Q3213 map 53529 Aganzo, Q3203 map 53399, Q3463 map 70300)
+	// and ally APCs from spawning at all, permanently stalling the boss room.
+	var aiCells []int
+	active = false
+	for i := range c {
+		if c[i].Type == 3 {
+			active = c[i].Text == "[ai character]"
+			continue
+		}
+		if active {
+			aiCells = append(aiCells, i)
+		}
+	}
+	aiLevel := basis
+	if aiLevel < 1 {
+		aiLevel = 1
+	}
+	if aiLevel > 255 {
+		aiLevel = 255
+	}
+	for rowIdx, i := 0, 0; i+7 < len(aiCells) && rowIdx < 64 && len(out) < 255; rowIdx, i = rowIdx+1, i+8 {
+		idTok := c[aiCells[i]]
+		teamTok := c[aiCells[i+4]]
+		rankTok := c[aiCells[i+5]]
+		if idTok.Type != 0 || idTok.Value <= 0 || teamTok.Type != 6 || rankTok.Type != 6 {
+			continue
+		}
+		var team uint32
+		var nonCombat bool
+		switch teamTok.Text {
+		case "[character]":
+			team = 0
+			nonCombat = true
+		case "[monster]":
+			team = 100
+		default:
+			continue
+		}
+		var rank byte
+		switch rankTok.Text {
+		case "[normal]":
+			rank = 5
+		case "[champion]":
+			rank = 6
+		case "[named]", "[super]":
+			rank = 7
+		case "[boss]":
+			rank = 8
+		default:
+			rank = 5
+		}
+		out = append(out, protocol.DungeonMonster{
+			Entity:      uint16(4096 + len(out)),
+			SourceIndex: uint32(rowIdx),
+			Level:       byte(aiLevel),
+			Template:    uint32(idTok.Value),
+			Rank:        rank,
+			Team:        team,
+			NonCombat:   nonCombat,
+		})
+	}
 	return out, nil
 }

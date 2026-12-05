@@ -66,7 +66,7 @@ func section(c []pvf.Token, name string) []pvf.Token {
 // IsNamedMonster reports whether m is classified as a named/elite monster in
 // dungeon d via Rank 2 or the dungeon script's [named monster] list.
 func IsNamedMonster(d catalog.DungeonDefinition, m protocol.DungeonMonster) bool {
-	if m.Rank == 2 {
+	if protocol.CombatMonsterRank(m.Rank) == 2 {
 		return true
 	}
 	for _, t := range section(d.Script.Cells, "[named monster]") {
@@ -81,9 +81,10 @@ func MonsterGain(c catalog.Progression, r Rules, d catalog.DungeonDefinition, m 
 	if m.NonCombat {
 		return 0, nil
 	}
-	if level == 0 || m.Level == 0 || m.Rank > 3 || int(difficulty) >= len(c.DifficultyRates) || len(c.MonsterRates) == 0 {
+	if level == 0 || m.Level == 0 || (m.Rank > 3 && !protocol.IsAICharacterRank(m.Rank)) || int(difficulty) >= len(c.DifficultyRates) || len(c.MonsterRates) == 0 {
 		return 0, fmt.Errorf("invalid monster experience source")
 	}
+	combatRank := protocol.CombatMonsterRank(m.Rank)
 	base, ok := c.MonsterExperience[uint16(m.Level)]
 	if !ok {
 		return 0, fmt.Errorf("missing monster level table")
@@ -103,11 +104,11 @@ func MonsterGain(c catalog.Progression, r Rules, d catalog.DungeonDefinition, m 
 		}
 	}
 	rank := 0
-	if int(m.Rank) < len(c.MonsterRates) {
-		rank = int(m.Rank)
+	if int(combatRank) < len(c.MonsterRates) {
+		rank = int(combatRank)
 	}
 	rate := c.MonsterRates[rank]
-	named := m.Rank == 2
+	named := combatRank == 2
 	for _, t := range section(d.Script.Cells, "[named monster]") {
 		if t.Type != 0 {
 			return 0, fmt.Errorf("invalid named monster list")
@@ -116,7 +117,7 @@ func MonsterGain(c catalog.Progression, r Rules, d catalog.DungeonDefinition, m 
 			named = true
 		}
 	}
-	if named || (int(m.Rank) >= len(c.MonsterRates) && m.Rank > 0) {
+	if named || (int(combatRank) >= len(c.MonsterRates) && combatRank > 0) {
 		rate *= r.NamedMultiplier
 	}
 	penalty, ok := r.Penalty[int(m.Level)-int(level)]

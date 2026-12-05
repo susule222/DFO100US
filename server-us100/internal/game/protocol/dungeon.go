@@ -338,6 +338,26 @@ func StartMap(s StartMapState) ([]byte, error) {
 	return append(p, 0, 0, 0, 255), nil // no extra APC/group rows; no other-party actor
 }
 
+// IsAICharacterRank reports whether rank selects the US100 CAICharacter spawn
+// branch (0x145640440: (rank - 5) <= 3 -> 5=normal, 6=champion, 7=named, 8=boss).
+func IsAICharacterRank(rank byte) bool {
+	return rank >= 5 && rank <= 8
+}
+
+// IsBossRank reports whether rank is a monster boss (3) or AI character boss (8).
+func IsBossRank(rank byte) bool {
+	return rank == 3 || rank == 8
+}
+
+// CombatMonsterRank maps AI character ranks (5..8) onto monster combat ranks (0..3)
+// for experience, drop-rate, and clear-receipt tables.
+func CombatMonsterRank(rank byte) byte {
+	if IsAICharacterRank(rank) {
+		return rank - 5
+	}
+	return rank
+}
+
 func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byte) ([]byte, error) {
 	if len(monsters) > 255 {
 		return nil, fmt.Errorf("too many start map monsters: %d", len(monsters))
@@ -345,7 +365,7 @@ func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byt
 	p = append(p, byte(len(monsters)))
 	seen := make(map[uint16]bool, len(monsters))
 	for _, m := range monsters {
-		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || m.Rank > 3 || (m.Team != 0 && m.Team != 50 && m.Team != 100 && m.Team != 110 && m.Team != 150 && m.Team != 151 && m.Team != 200) {
+		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || (m.Rank > 3 && !IsAICharacterRank(m.Rank)) || (m.Team != 0 && m.Team != 50 && m.Team != 100 && m.Team != 110 && m.Team != 150 && m.Team != 151 && m.Team != 200) {
 			return nil, fmt.Errorf("invalid monster identity")
 		}
 		seen[m.Entity] = true

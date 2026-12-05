@@ -177,6 +177,9 @@ func RollWithMultipliers(c catalog.LootCatalog, t Tables, r Rules, pool []invent
 	for _, kind := range r.SupportedKinds {
 		enabled[kind] = true
 	}
+	if rank >= 5 && rank <= 8 {
+		rank -= 5
+	}
 	if level == 0 || rank > 3 || int(difficulty) >= len(r.DifficultyBonus) || uint32(level)+3 > c.MaximumGrade {
 		return out, fmt.Errorf("drop source range is not imported")
 	}

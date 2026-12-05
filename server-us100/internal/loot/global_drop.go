@@ -224,7 +224,7 @@ func (p *GlobalDropPolicy) apply(d *dungeon.Session, monster *protocol.DungeonMo
 	}
 	pool := gear.RewardPool()
 	rng := RNG{Seed: result.NextSeed}
-	isBossOrElite := monster.Rank >= 2 || d.Room.Boss
+	isBossOrElite := protocol.CombatMonsterRank(monster.Rank) >= 2 || d.Room.Boss
 
 	// 1. Global per-difficulty equipment drop
 	if p.Global.Enabled {

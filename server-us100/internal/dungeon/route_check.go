@@ -81,8 +81,8 @@ func CheckScriptedTerminal(c catalog.DungeonCatalog, d catalog.DungeonDefinition
 		}
 		var count int
 		for _, actor := range actors {
-			if actor.Rank == 3 {
-				return fmt.Errorf("scripted terminal unexpectedly has a rank-3 boss")
+			if protocol.IsBossRank(actor.Rank) {
+				return fmt.Errorf("scripted terminal unexpectedly has a boss")
 			}
 			if actor.Template == fixture {
 				count++

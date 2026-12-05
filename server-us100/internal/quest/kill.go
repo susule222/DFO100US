@@ -5,6 +5,7 @@ import (
 	"dfolan/internal/catalog"
 	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/dungeon"
+	"dfolan/internal/game/protocol"
 	"dfolan/internal/storage"
 )
 
@@ -153,9 +154,9 @@ func (s *Service) MonsterKilled(ctx context.Context, role storage.Character, run
 				d := s.Catalog.Quests[uint32(id)]
 				c := d.ObjectiveCells
 				for slot, i := 0, 0; i+4 < len(c); slot, i = slot+1, i+5 {
-					// targetClass -3 requires a boss monster (Rank == 3);
+					// targetClass -3 requires a boss monster (Rank == 3 or AI Boss Rank == 8);
 					// -1 / other values accept any combat monster kill.
-					if c[i+3].Value == -3 && m.Rank != 3 {
+					if c[i+3].Value == -3 && !protocol.IsBossRank(m.Rank) {
 						continue
 					}
 					addSlotCredit(&monsterCredits, id, slot, d)

@@ -135,7 +135,7 @@ func TestAllUS100DummyOnlyBossRoomsComplete(t *testing.T) {
 				}
 				bossCount, nonCombatBoss := 0, 0
 				for _, mob := range mons {
-					if mob.Rank == 3 {
+					if protocol.IsBossRank(mob.Rank) {
 						bossCount++
 						if mob.NonCombat {
 							nonCombatBoss++
@@ -156,7 +156,7 @@ func TestAllUS100DummyOnlyBossRoomsComplete(t *testing.T) {
 				}
 				sess.applyRoomMeta(c.Maps[r.Map])
 				for _, mob := range mons {
-					if mob.Rank == 3 {
+					if protocol.IsBossRank(mob.Rank) {
 						if _, err := sess.ConfirmDeath(uint32(mob.Entity), 65535, 10); err != nil {
 							t.Fatalf("d%d q%d map %d death: %v", did, m.Quest, r.Map, err)
 						}
@@ -278,7 +278,7 @@ func TestEnemyAIBossAndLayeredBossRoomsComplete(t *testing.T) {
 		}
 	}
 
-	// 2. D26 Q3213 Map 53529 (enemy AI boss 2004 destroyed by 53529.act at HP<=50% with killer=0xFFFF)
+	// 2. D26 Q3213 Map 53529 (enemy AI boss 2004 Aganzo spawned via NOTI 29 Rank=8)
 	{
 		d := c.Dungeons[26]
 		var maze catalog.DungeonMaze
@@ -294,13 +294,72 @@ func TestEnemyAIBossAndLayeredBossRoomsComplete(t *testing.T) {
 				bossRoom = r
 			}
 		}
-		s := &Session{Definition: d, Maze: maze, Room: bossRoom, Loaded: true, Dead: map[uint16]bool{}, Visited: map[uint32][]protocol.DungeonMonster{53529: nil}}
+		mons, err := fixedMonsters(c.Maps[53529], d.BasisLevel)
+		if err != nil {
+			t.Fatalf("fixedMonsters(53529): %v", err)
+		}
+		if len(mons) != 1 || mons[0].Template != 2004 || mons[0].Rank != 8 || mons[0].Team != 100 || mons[0].SourceIndex != 0 || mons[0].NonCombat {
+			t.Fatalf("map 53529 expected AI boss 2004 (Rank=8 Team=100 SourceIndex=0), got %+v", mons)
+		}
+		if _, err := protocol.StartMapUS100(protocol.StartMapState{Position: [2]byte{bossRoom.X, bossRoom.Y}, Seed: 1, Map: 53529, Monsters: mons}); err != nil {
+			t.Fatalf("StartMapUS100(53529) failed: %v", err)
+		}
+		// 2a. Script-destroyed by 53529.act at HP<=50% (killer=0xFFFF, no CMD 117)
+		s := &Session{Definition: d, Maze: maze, Room: bossRoom, Monsters: mons, Loaded: true, Dead: map[uint16]bool{}, Visited: map[uint32][]protocol.DungeonMonster{53529: mons}}
 		s.applyRoomMeta(c.Maps[53529])
-		if _, err := s.ConfirmDeath(0x2002, 65535, 10); err != nil {
+		if _, err := s.ConfirmDeath(uint32(mons[0].Entity), 65535, 10); err != nil {
 			t.Fatalf("map 53529 script death on enemy AI boss: %v", err)
 		}
 		if !s.Completed() {
 			t.Fatal("map 53529 failed to complete after script-killed enemy AI boss")
+		}
+		// 2b. Directly killed by player (CMD 117 + CMD 39 killer=actor)
+		s2 := &Session{Definition: d, Maze: maze, Room: bossRoom, Monsters: mons, Loaded: true, Dead: map[uint16]bool{}, Visited: map[uint32][]protocol.DungeonMonster{53529: mons}}
+		s2.applyRoomMeta(c.Maps[53529])
+		if err := s2.BossCheck(protocol.BossCheckRequest{Actor: 10, Target: mons[0].Entity}, 10); err != nil {
+			t.Fatalf("map 53529 BossCheck on enemy AI boss: %v", err)
+		}
+		if _, err := s2.ConfirmDeath(uint32(mons[0].Entity), 10, 10); err != nil {
+			t.Fatalf("map 53529 player kill on enemy AI boss: %v", err)
+		}
+		if !s2.Completed() || s2.CompletionTarget() != mons[0].Entity {
+			t.Fatalf("map 53529 failed to complete on direct kill: completed=%v target=%x", s2.Completed(), s2.CompletionTarget())
+		}
+	}
+
+	// 2c. D159 Q3463 Map 70300 (enemy AI boss 806 + ally AI 5009: ally is NonCombat and never blocks completion)
+	{
+		d := c.Dungeons[159]
+		var maze catalog.DungeonMaze
+		for _, m := range d.Mazes {
+			if m.Quest == 3463 {
+				maze = m
+				break
+			}
+		}
+		var bossRoom catalog.DungeonRoom
+		for _, r := range maze.Rooms {
+			if r.Map == 70300 {
+				bossRoom = r
+			}
+		}
+		mons, err := fixedMonsters(c.Maps[70300], d.BasisLevel)
+		if err != nil {
+			t.Fatalf("fixedMonsters(70300): %v", err)
+		}
+		if len(mons) != 2 || mons[0].Template != 806 || mons[0].Rank != 8 || mons[0].Team != 100 || mons[1].Template != 5009 || mons[1].Rank != 5 || mons[1].Team != 0 || !mons[1].NonCombat {
+			t.Fatalf("map 70300 unexpected AI rows: %+v", mons)
+		}
+		s := &Session{Definition: d, Maze: maze, Room: bossRoom, Monsters: mons, Loaded: true, Dead: map[uint16]bool{}, Visited: map[uint32][]protocol.DungeonMonster{70300: mons}}
+		s.applyRoomMeta(c.Maps[70300])
+		if err := s.BossCheck(protocol.BossCheckRequest{Actor: 10, Target: mons[0].Entity}, 10); err != nil {
+			t.Fatalf("map 70300 BossCheck: %v", err)
+		}
+		if _, err := s.ConfirmDeath(uint32(mons[0].Entity), 10, 10); err != nil {
+			t.Fatalf("map 70300 ConfirmDeath: %v", err)
+		}
+		if !s.Completed() {
+			t.Fatal("map 70300 failed to complete while ally AI 5009 remained alive")
 		}
 	}
 
