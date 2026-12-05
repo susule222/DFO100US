@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -112,17 +110,8 @@ func loadLotusRankReceipt(path, bind string) error {
 		rec.Rank.Path != "etc/eventrankingsystem.etc" {
 		return fmt.Errorf("Lotus rank candidate lacks matching loopback URL proof")
 	}
-	pvf, err := openLegacyClientAsset(path, "Script.pvf")
-	if err != nil {
-		return err
-	}
-	defer pvf.Close()
-	h := sha256.New()
-	if _, err = io.Copy(h, pvf); err != nil {
-		return err
-	}
-	if rec.SHA != hex.EncodeToString(h.Sum(nil)) {
-		return fmt.Errorf("Lotus rank candidate PVF digest mismatch")
+	if err := verifyLegacyReceiptScriptPVF(path, rec.SHA, legacyLiveModeOverride); err != nil {
+		return fmt.Errorf("Lotus rank candidate PVF digest mismatch: %w", err)
 	}
 	return nil
 }

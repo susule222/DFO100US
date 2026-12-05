@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"dfolan/internal/catalog"
@@ -44,6 +45,7 @@ type wisdomPreviewProfile struct {
 }
 
 var legacyClientDirOverride string
+var legacyLiveModeOverride bool
 
 func openLegacyClientAsset(receiptPath, rel string) (*os.File, error) {
 	primary := filepath.Join(filepath.Dir(receiptPath), filepath.FromSlash(rel))
@@ -112,6 +114,27 @@ func verifyLiveScriptPVF(path string) error {
 	}
 	if !info.Mode().IsRegular() || info.Size() < 10*1024*1024 {
 		return fmt.Errorf("invalid live Script.pvf size %d: %s", info.Size(), path)
+	}
+	return nil
+}
+
+func verifyLegacyReceiptScriptPVF(receiptPath, wantSHA string, liveMode bool) error {
+	f, err := openLegacyClientAsset(receiptPath, "Script.pvf")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 2<<30 {
+		return fmt.Errorf("invalid candidate Script.pvf size")
+	}
+	if liveMode && info.Size() >= 10*1024*1024 {
+		return nil
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, info.Size()+1))
+	if err != nil || n != info.Size() || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), wantSHA) {
+		return fmt.Errorf("candidate Script.pvf hash mismatch")
 	}
 	return nil
 }

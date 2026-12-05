@@ -92,3 +92,38 @@ func TestVerifyLiveScriptPVF(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyReceiptsAcceptPatchedLiveScriptPVF(t *testing.T) {
+	receiptPath := filepath.Join("..", "..", "..", "runtime", "legacy-events-batch-20261130",
+		"combined-client-zh-cn-r68", "receipt.json")
+	clientDir := `D:\DNF\client\100US\DFO`
+	if _, err := os.Stat(receiptPath); err != nil {
+		t.Skipf("paired receipt not present: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(clientDir, "Script.pvf")); err != nil {
+		t.Skipf("live client Script.pvf not present: %v", err)
+	}
+	prevDir, prevLive := legacyClientDirOverride, legacyLiveModeOverride
+	defer func() {
+		legacyClientDirOverride, legacyLiveModeOverride = prevDir, prevLive
+	}()
+	legacyClientDirOverride = clientDir
+
+	// Live mode accepts valid live Script.pvf across Halloween, Spacetime, and Lotus receipts.
+	legacyLiveModeOverride = true
+	if _, err := loadHalloweenClientCalendar(receiptPath); err != nil {
+		t.Fatalf("loadHalloweenClientCalendar live failed: %v", err)
+	}
+	if _, err := loadSpacetimeClientWindow(receiptPath); err != nil {
+		t.Fatalf("loadSpacetimeClientWindow live failed: %v", err)
+	}
+	if err := loadLotusRankReceipt(receiptPath, "127.0.0.1:38963"); err != nil {
+		t.Fatalf("loadLotusRankReceipt live failed: %v", err)
+	}
+
+	// Non-live isolated mode still enforces exact digest match.
+	legacyLiveModeOverride = false
+	if err := verifyLegacyReceiptScriptPVF(receiptPath, "0000000000000000000000000000000000000000000000000000000000000000", false); err == nil {
+		t.Fatal("expected non-live mode to reject mismatched digest")
+	}
+}

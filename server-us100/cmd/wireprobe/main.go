@@ -415,6 +415,7 @@ func main() {
 	if *legacyClientDir != "" {
 		legacyClientDirOverride = *legacyClientDir
 	}
+	legacyLiveModeOverride = *legacyLiveEnable
 	if *legacyBatchNativeTrace && (*legacyBatchSchedulePath == "" || *wisdomProfile == "" ||
 		(!*legacyLiveEnable && (*gmDir != "" || *pluginsDir != "" || *injectWatch != "" || *injectWatchDir != ""))) {
 		log.Fatal("native batch trace requires an isolated profile and schedule, with no GM, plugins or injection watches")
