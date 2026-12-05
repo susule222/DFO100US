@@ -201,11 +201,14 @@ type BagEquipment struct {
 	Durability    uint16          `json:"durability"`
 	CreatureID    uint32          `json:"creature_id,omitempty"`
 	CreatureEXP   uint32          `json:"creature_exp,omitempty"`
-	Upgrade       byte            `json:"upgrade,omitempty"`
-	AmplifyType   byte            `json:"amplify_type,omitempty"`
-	AmplifyValue  uint16          `json:"amplify_value,omitempty"`
-	RuneSockets   [3]byte                       `json:"rune_sockets,omitempty"`
-	EmblemSockets *protocol.AvatarEmblemSockets `json:"emblem_sockets,omitempty"`
+	Upgrade        byte                          `json:"upgrade,omitempty"`
+	EnchantCard    uint32                        `json:"enchant_card,omitempty"`
+	EnchantUpgrade byte                          `json:"enchant_upgrade,omitempty"`
+	AmplifyType    byte                          `json:"amplify_type,omitempty"`
+	AmplifyValue   uint16                        `json:"amplify_value,omitempty"`
+	RuneSockets    [3]byte                       `json:"rune_sockets,omitempty"`
+	FlagGems       [protocol.FlagGemSocketCount]uint32 `json:"flag_gems,omitempty"`
+	EmblemSockets  *protocol.AvatarEmblemSockets `json:"emblem_sockets,omitempty"`
 	MagicSeal     *MagicSealState               `json:"magic_seal,omitempty"`
 	SortLocked    bool            `json:"sort_locked,omitempty"`
 	ItemLock      byte            `json:"item_lock,omitempty"`
@@ -348,9 +351,16 @@ func EquipmentRow(i BagEquipment) [protocol.CurrentItemRecordSize]byte {
 	r := protocol.OrdinaryItem(i.Slot, i.Template, i.CreatureID)
 	r[10] = i.EffectiveUpgrade()
 	binary.LittleEndian.PutUint16(r[11:], i.Durability)
+	if i.EnchantCard != 0 {
+		binary.LittleEndian.PutUint32(r[protocol.EnchantCardRowOffset:], i.EnchantCard)
+		r[protocol.EnchantUpgradeRowOffset] = i.EnchantUpgrade
+	}
 	if i.AmplifyType != 0 {
 		r[19] = i.AmplifyType
 		binary.LittleEndian.PutUint16(r[20:], i.AmplifyValue)
+	}
+	if rawGems, hasGems := protocol.EncodeFlagGems(i.FlagGems); hasGems {
+		copy(r[protocol.FlagGemsRowOffset:protocol.FlagGemsRowOffset+len(rawGems)], rawGems[:])
 	}
 	if i.RuneSockets != [3]byte{} {
 		r[protocol.TalismanRuneSocketsOffset] = i.RuneSockets[0]

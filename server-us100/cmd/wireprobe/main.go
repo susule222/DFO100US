@@ -3015,6 +3015,48 @@ func main() {
 				}
 				continue
 			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdUseEnchantBead {
+				if !verified {
+					event(map[string]any{"kind": "use_enchant_bead_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleUseEnchantBead(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "use_enchant_bead_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdUseEnchantBead, protocol.UseEnchantBeadRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdMountFlagGem {
+				if !verified {
+					event(map[string]any{"kind": "mount_flag_gem_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleMountFlagGem(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "mount_flag_gem_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdMountFlagGem, protocol.MountFlagGemRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
 			if worldState != nil && bootstrapped && frame.ID == protocol.CmdUseStackableAction && lootService != nil {
 				if !verified {
 					event(map[string]any{"kind": "item_action_rejected", "reason": "checksum failed"})

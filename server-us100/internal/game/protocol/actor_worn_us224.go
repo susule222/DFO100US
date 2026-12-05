@@ -31,6 +31,7 @@ type ActorWornUS224 struct {
 	AmplifyType    byte
 	AmplifyValue   uint16
 	RuneSockets    [3]byte
+	FlagGems       [FlagGemSocketCount]uint32 // slot 31 ([flag] Insignia): 4 Guild Gem template IDs
 	EmblemSockets  AvatarEmblemSockets
 	MagicSeal      *ActorMagicSeal
 	SortLocked     bool
@@ -105,7 +106,14 @@ func appendActorWornUS224(p []byte, worn []ActorWornUS224) ([]byte, error) {
 		p = append(p, 0, 0, 0, 0, sortLock)
 		// 2.24 reads ten length-prefixed optional payloads, interspersed
 		// with three byte flags and one scalar. Zero lengths, not raw structs.
-		p = add32(add32(p, 0), 0)
+		p = add32(p, 0) // payload #1 ([rbp-0x48] -> 0xb1[+0x56])
+		if rawGems, hasGems := EncodeFlagGems(w.FlagGems); hasGems {
+			// payload #2 (0x1434eb39a -> [rbp+0xf0] -> [rbp+0x8a] = 0xb1[+0x5a]):
+			// 8 bytes = 4 * u16LE(gemTemplate - 89999) for Guild Insignia ([flag]).
+			p = append(add32(p, uint32(len(rawGems))), rawGems[:]...)
+		} else {
+			p = add32(p, 0)
+		}
 		p = append(p, 0)
 		if w.RuneSockets != [3]byte{} {
 			p = append(add32(p, 5), w.RuneSockets[0], w.RuneSockets[1], w.RuneSockets[2], 0, 0)

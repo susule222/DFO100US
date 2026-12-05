@@ -1,0 +1,79 @@
+package inventory
+
+import (
+	"encoding/binary"
+	"testing"
+
+	"dfolan/internal/game/protocol"
+)
+
+func TestEnchantBeadLookupAndResolution(t *testing.T) {
+	// Single-card bead: 10327785 -> 10327792
+	if !IsEnchantBeadTemplate(10327785) {
+		t.Fatal("10327785 should be recognized as an enchant bead")
+	}
+	if !IsMonsterCardTemplate(10327792) {
+		t.Fatal("10327792 should be recognized as a monster card")
+	}
+	card, ok := ResolveBeadEnchantCard(10327785, 0, 0)
+	if !ok || card != 10327792 {
+		t.Fatalf("ResolveBeadEnchantCard(10327785) = (%d, %v), want (10327792, true)", card, ok)
+	}
+
+	// Single-card bead: 2600295 -> 3601
+	card2, ok := ResolveBeadEnchantCard(2600295, 0, 0)
+	if !ok || card2 != 3601 {
+		t.Fatalf("ResolveBeadEnchantCard(2600295) = (%d, %v), want (3601, true)", card2, ok)
+	}
+
+	// Multi-card selectable bead: 10096030 contains 10096033..10096046
+	cardSel, ok := ResolveBeadEnchantCard(10096030, 10096040, 0)
+	if !ok || cardSel != 10096040 {
+		t.Fatalf("ResolveBeadEnchantCard(10096030, selected=10096040) = (%d, %v), want (10096040, true)", cardSel, ok)
+	}
+	cardAuto, ok := ResolveBeadEnchantCard(10096030, 0, 7)
+	if !ok || cardAuto < 10096033 || cardAuto > 10096046 {
+		t.Fatalf("ResolveBeadEnchantCard(10096030, auto) = (%d, %v), want in [10096033..10096046]", cardAuto, ok)
+	}
+
+	// Drop-prob bead: 10158322 ([monster card id drop prob])
+	cardProb, ok := ResolveBeadEnchantCard(10158322, 0, 123)
+	if !ok || cardProb == 0 {
+		t.Fatalf("ResolveBeadEnchantCard(10158322) = (%d, %v), want valid card", cardProb, ok)
+	}
+
+	// Non-bead, non-card item should be rejected
+	if _, ok := ResolveBeadEnchantCard(1, 0, 0); ok {
+		t.Fatal("Life Token (1) should not resolve as an enchant bead")
+	}
+}
+
+func TestEquipmentRowEncodesEnchantAndFlagGems(t *testing.T) {
+	eq := BagEquipment{
+		Slot:           14,
+		Template:       100331339,
+		Durability:     35,
+		EnchantCard:    10327792,
+		EnchantUpgrade: 2,
+		FlagGems:       [protocol.FlagGemSocketCount]uint32{90000, 90010, 0, 94209},
+	}
+	row := EquipmentRow(eq)
+	if got := binary.LittleEndian.Uint32(row[protocol.EnchantCardRowOffset:]); got != 10327792 {
+		t.Fatalf("row[+0x0e] EnchantCard = %d, want 10327792", got)
+	}
+	if got := row[protocol.EnchantUpgradeRowOffset]; got != 2 {
+		t.Fatalf("row[+0x12] EnchantUpgrade = %d, want 2", got)
+	}
+	if got := binary.LittleEndian.Uint16(row[protocol.FlagGemsRowOffset:]); got != 1 {
+		t.Fatalf("row[+0x5a] gem0 = %d, want 1", got)
+	}
+	if got := binary.LittleEndian.Uint16(row[protocol.FlagGemsRowOffset+2:]); got != 11 {
+		t.Fatalf("row[+0x5c] gem1 = %d, want 11", got)
+	}
+	if got := binary.LittleEndian.Uint16(row[protocol.FlagGemsRowOffset+4:]); got != 0 {
+		t.Fatalf("row[+0x5e] gem2 = %d, want 0", got)
+	}
+	if got := binary.LittleEndian.Uint16(row[protocol.FlagGemsRowOffset+6:]); got != 4210 {
+		t.Fatalf("row[+0x60] gem3 = %d, want 4210", got)
+	}
+}

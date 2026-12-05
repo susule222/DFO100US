@@ -1784,8 +1784,11 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 							if bag.Insignias[i].Slot == added[0] {
 								bag.Insignias[i].Durability = entry.Equip.Durability
 								bag.Insignias[i].Upgrade = entry.Equip.Upgrade
+								bag.Insignias[i].EnchantCard = entry.Equip.EnchantCard
+								bag.Insignias[i].EnchantUpgrade = entry.Equip.EnchantUpgrade
 								bag.Insignias[i].AmplifyType = entry.Equip.AmplifyType
 								bag.Insignias[i].AmplifyValue = entry.Equip.AmplifyValue
+								bag.Insignias[i].FlagGems = entry.Equip.FlagGems
 								break
 							}
 						}
