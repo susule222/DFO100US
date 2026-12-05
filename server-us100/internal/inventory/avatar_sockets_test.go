@@ -191,3 +191,35 @@ func TestAddAvatarsAndReadBagBackfillEmblemSockets(t *testing.T) {
 		t.Fatalf("backfilled worn Aura sockets = %+v", loaded.WornAvatars[1].AvatarEmblems())
 	}
 }
+
+func TestMigrateDeadCNSocketGenerators(t *testing.T) {
+	state, err := json.Marshal(map[string]any{
+		"inventory": map[string]any{
+			"version": "ordinary-bag-v1",
+			"items": []map[string]any{
+				{"slot": 72, "Template": 490022744, "Amount": 11},
+				{"slot": 73, "Template": 490708923, "Amount": 1},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	bag, err := ReadBag(state)
+	if err != nil {
+		t.Fatalf("ReadBag: %v", err)
+	}
+	var total uint32
+	for _, it := range bag.Items {
+		if it.Template != USSkinAvatarSocketGenerator {
+			t.Fatalf("expected all dead CN generators migrated to %d, got %+v", USSkinAvatarSocketGenerator, it)
+		}
+		if it.Amount > USSkinAvatarSocketGeneratorStackLimit {
+			t.Fatalf("stack exceeds limit %d: %+v", USSkinAvatarSocketGeneratorStackLimit, it)
+		}
+		total += it.Amount
+	}
+	if total != 12 || len(bag.Items) != 3 {
+		t.Fatalf("expected 3 stacks totaling 12 of %d, got %+v", USSkinAvatarSocketGenerator, bag.Items)
+	}
+}

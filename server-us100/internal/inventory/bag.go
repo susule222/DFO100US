@@ -706,8 +706,74 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 		b.Items = keptItems
 	}
 	b.ensureAvatarSockets()
+	b.migrateDeadCNSocketGenerators()
 	b.ensureCreatureIDs()
 	return b, nil
+}
+
+// migrateDeadCNSocketGenerators converts China-only [add equipment socket]
+// items (490022744 / 490708923, which are unclickable [etc] leftovers in US224
+// DFO.exe) into US100's native working Skin Avatar Socket Generator (50002361,
+// [waste] `[add avatar socket] 3`, stack limit 10), splitting stacks > 10 across
+// free consumable slots (65..120).
+func (b *Bag) migrateDeadCNSocketGenerators() {
+	if len(b.Items) == 0 {
+		return
+	}
+	var hasDead bool
+	for _, it := range b.Items {
+		if IsDeadCNEquipmentSocketGenerator(it.Template) {
+			hasDead = true
+			break
+		}
+	}
+	if !hasDead {
+		return
+	}
+	occupied := make(map[uint16]bool, len(b.Items)+len(b.Equipment))
+	for _, eq := range b.Equipment {
+		occupied[eq.Slot] = true
+	}
+	for _, it := range b.Items {
+		occupied[it.Slot] = true
+	}
+	var overflow []BagItem
+	for i := range b.Items {
+		if !IsDeadCNEquipmentSocketGenerator(b.Items[i].Template) {
+			continue
+		}
+		b.Items[i].Template = USSkinAvatarSocketGenerator
+		if b.Items[i].Amount > USSkinAvatarSocketGeneratorStackLimit {
+			rem := b.Items[i].Amount - USSkinAvatarSocketGeneratorStackLimit
+			b.Items[i].Amount = USSkinAvatarSocketGeneratorStackLimit
+			for rem > 0 {
+				take := rem
+				if take > USSkinAvatarSocketGeneratorStackLimit {
+					take = USSkinAvatarSocketGeneratorStackLimit
+				}
+				placed := false
+				for slot := uint16(65); slot <= 120; slot++ {
+					if !occupied[slot] {
+						occupied[slot] = true
+						overflow = append(overflow, BagItem{
+							Slot:     slot,
+							Template: USSkinAvatarSocketGenerator,
+							Amount:   take,
+						})
+						placed = true
+						break
+					}
+				}
+				if !placed {
+					break
+				}
+				rem -= take
+			}
+		}
+	}
+	if len(overflow) > 0 {
+		b.Items = append(b.Items, overflow...)
+	}
 }
 
 // ensureAvatarSockets backfills native US100 PVF default emblem sockets on any
@@ -1363,7 +1429,19 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 		b.Space2A = nextMap
 		return b, slot, nil
 	}
+	if IsDeadCNEquipmentSocketGenerator(id) {
+		id = USSkinAvatarSocketGenerator
+	}
 	item, ok := c.Items[id]
+	if (!ok || item.Kind != "stackable") && id == USSkinAvatarSocketGenerator {
+		item = catalog.LootItem{
+			ID:            USSkinAvatarSocketGenerator,
+			Kind:          "stackable",
+			StackableType: "[waste]",
+			StackLimit:    USSkinAvatarSocketGeneratorStackLimit,
+		}
+		ok = true
+	}
 	if !ok || item.Kind != "stackable" {
 		return b, 0, fmt.Errorf("unsupported source item")
 	}

@@ -15,6 +15,25 @@ import (
 //go:embed avatar_sockets.bin.gz
 var avatarSocketsGZ []byte
 
+// US100 PVF socket generator normalization:
+//   - 490022744 (chn_490022744.stk) and 490708923 (chn_490708923.stk) are the
+//     only two [action type] `[add equipment socket]` items in US100 Script.pvf.
+//     Both are China-only [etc] leftovers whose click handler and CMD 907/908
+//     protocol are compiled out of US v2.24 DFO.exe (right-clicking sends 0 packets).
+//   - 50002361 (stackable/dfo/cash/2015/0707/hotsummer/1_socket_generator.stk)
+//     is US100's native permanent [waste] `[add avatar socket] 3` generator
+//     (stack limit 10, [free] attach) that triggers CMD 206 in DFO.exe.
+const (
+	USSkinAvatarSocketGenerator           uint32 = 50002361
+	USSkinAvatarSocketGeneratorStackLimit uint32 = 10
+)
+
+// IsDeadCNEquipmentSocketGenerator reports whether id is one of the two China-only
+// [add equipment socket] items (490022744, 490708923) that US v2.24 DFO.exe ignores.
+func IsDeadCNEquipmentSocketGenerator(id uint32) bool {
+	return id == 490022744 || id == 490708923
+}
+
 // avatarSocketBand stores a contiguous inclusive range [start, end] of US100
 // avatar equipment template IDs sharing the same native PVF default emblem
 // socket configuration (kind 1..6).
