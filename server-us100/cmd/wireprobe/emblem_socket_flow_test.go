@@ -265,3 +265,65 @@ func TestUseEmblemRefusesUnopenedSocketAndInvalidEmblem(t *testing.T) {
 		t.Fatalf("expected 0x04 refusal on unopened socket, got code=0x%x err=%v", code, err)
 	}
 }
+
+func TestUseEmblemOnDefaultSocketedRareCloneCoat(t *testing.T) {
+	const (
+		rareCoatTemplate uint32 = 42609   // Rare Clone Coat: auto-backfilled 1x Platinum + 2x Green
+		platEmblem       uint32 = 2500001 // valid avatar emblem
+		greenEmblem      uint32 = 2500002
+	)
+	seedBag := inventory.Bag{
+		Items: []inventory.BagItem{
+			{Slot: 289, Template: platEmblem, Amount: 1},
+			{Slot: 290, Template: greenEmblem, Amount: 2},
+		},
+		WornAvatars: []inventory.BagEquipment{
+			{Slot: 4, Template: rareCoatTemplate}, // no saved sockets -> ReadBag auto-backfills Platinum + 2x Green
+		},
+	}
+	ws, store := newEmblemTestWorldSession(t, seedBag)
+
+	// CMD 201 on Space 3 slot 4: socket 0 (Platinum) + sockets 1 & 2 (Green).
+	req := make([]byte, 32)
+	req[0] = 3
+	binary.LittleEndian.PutUint16(req[1:3], 4)
+	binary.LittleEndian.PutUint32(req[3:7], rareCoatTemplate)
+	req[7] = 3
+	binary.LittleEndian.PutUint16(req[8:10], 289)
+	binary.LittleEndian.PutUint32(req[10:14], platEmblem)
+	req[14] = 0
+	binary.LittleEndian.PutUint16(req[15:17], 290)
+	binary.LittleEndian.PutUint32(req[17:21], greenEmblem)
+	req[21] = 1
+	binary.LittleEndian.PutUint16(req[22:24], 290)
+	binary.LittleEndian.PutUint32(req[24:28], greenEmblem)
+	req[28] = 2
+
+	plan, code, err := ws.handleUseEmblem(req, append([]byte{0x01, 0xc9, 0x00, 0x06}, req...))
+	if err != nil || code != 0 {
+		t.Fatalf("handleUseEmblem(rare coat) failed: code=0x%x err=%v", code, err)
+	}
+	wantSockets := protocol.AvatarEmblemSockets{
+		{Color: protocol.EmblemColorPlatinum, Emblem: platEmblem},
+		{Color: protocol.EmblemColorGreen, Emblem: greenEmblem},
+		{Color: protocol.EmblemColorGreen, Emblem: greenEmblem},
+	}
+	if !bytes.Contains(plan[0].Payload, wantSockets.EncodeTrailer()) {
+		t.Fatal("NOTI 14 space 3 missing Rare Clone Coat Platinum+2xGreen emblem trailer")
+	}
+	bagAfter, err := inventory.ReadBag(ws.role.State)
+	if err != nil {
+		t.Fatalf("ReadBag: %v", err)
+	}
+	if bagAfter.WornAvatars[0].AvatarEmblems() != wantSockets {
+		t.Fatalf("persisted Rare Clone Coat sockets = %+v, want %+v", bagAfter.WornAvatars[0].AvatarEmblems(), wantSockets)
+	}
+	charSvc := &character.Service{Store: store}
+	entryStats, err := charSvc.EntryAdditionStatsUS100(ws.role)
+	if err != nil {
+		t.Fatalf("EntryAdditionStatsUS100: %v", err)
+	}
+	if !bytes.Contains(entryStats, wantSockets.EncodeTrailer()) {
+		t.Fatal("EntryAdditionStatsUS100 missing Rare Clone Coat Platinum+2xGreen emblem trailer")
+	}
+}

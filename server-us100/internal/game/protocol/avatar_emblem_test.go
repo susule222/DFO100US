@@ -7,6 +7,12 @@ import (
 )
 
 func TestAvatarEmblemSocketsTrailerAndSpaces(t *testing.T) {
+	if EmblemColorRed != 0x0001 || EmblemColorYellow != 0x0002 || EmblemColorGreen != 0x0004 ||
+		EmblemColorBlue != 0x0008 || EmblemColorPlatinum != 0x0010 || EmblemColorMulti != 0xffef {
+		t.Fatalf("unexpected emblem color bitmasks: R=0x%x Y=0x%x G=0x%x B=0x%x P=0x%x M=0x%x",
+			EmblemColorRed, EmblemColorYellow, EmblemColorGreen, EmblemColorBlue, EmblemColorPlatinum, EmblemColorMulti)
+	}
+
 	var empty AvatarEmblemSockets
 	if empty.HasAny() {
 		t.Fatal("empty sockets should not report HasAny")

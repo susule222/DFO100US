@@ -18,7 +18,8 @@ func TestTownWornSlotsOnceAfterActorReady(t *testing.T) {
 	calls, events := 0, 0
 	send := func(kind byte, id uint16, p []byte) error {
 		calls++
-		if kind != 0 || id != 14 || len(p) != 3+185*2+177 || p[0] != 3 || binary.LittleEndian.Uint16(p[1:]) != 3 {
+		// Slot 8 (42215 Skin Avatar): 185B (no default sockets); slot 0 (39165 Hat): 185+30B (2x Red default sockets); slot 19 (20002 equip): 177B.
+		if kind != 0 || id != 14 || len(p) != 3+185+(185+30)+177 || p[0] != 3 || binary.LittleEndian.Uint16(p[1:]) != 3 {
 			t.Fatal("wrong worn replay")
 		}
 		restore, err := inventory.WornPayload(st)

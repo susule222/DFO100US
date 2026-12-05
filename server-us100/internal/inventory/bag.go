@@ -593,8 +593,26 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 		}
 		b.Items = keptItems
 	}
+	b.ensureAvatarSockets()
 	b.ensureCreatureIDs()
 	return b, nil
+}
+
+// ensureAvatarSockets backfills native US100 PVF default emblem sockets on any
+// bag or worn avatar that has no persisted sockets yet (preserving already
+// socketed emblems and keeping Skin Avatars / normal Weapon Avatars at 0 sockets
+// so CMD 206 Skin Avatar Socket Generator remains usable on them).
+func (b *Bag) ensureAvatarSockets() {
+	for idx := range b.Avatars {
+		if b.Avatars[idx].EmblemSockets == nil || !b.Avatars[idx].EmblemSockets.HasAny() {
+			b.Avatars[idx].EmblemSockets = DefaultAvatarEmblemSocketsPtr(b.Avatars[idx].Template)
+		}
+	}
+	for idx := range b.WornAvatars {
+		if b.WornAvatars[idx].EmblemSockets == nil || !b.WornAvatars[idx].EmblemSockets.HasAny() {
+			b.WornAvatars[idx].EmblemSockets = DefaultAvatarEmblemSocketsPtr(b.WornAvatars[idx].Template)
+		}
+	}
 }
 
 func isWornCreatureLikeSlot(slot uint16) bool {
@@ -1189,7 +1207,12 @@ func (b Bag) AddAvatars(ids []uint32) (Bag, []uint16, error) {
 		if id == 0 {
 			return b, nil, fmt.Errorf("invalid avatar template 0")
 		}
-		b.Avatars = append(b.Avatars, BagEquipment{Slot: slots[i], Template: id, Durability: 0})
+		b.Avatars = append(b.Avatars, BagEquipment{
+			Slot:          slots[i],
+			Template:      id,
+			Durability:    0,
+			EmblemSockets: DefaultAvatarEmblemSocketsPtr(id),
+		})
 	}
 	return b, slots, nil
 }

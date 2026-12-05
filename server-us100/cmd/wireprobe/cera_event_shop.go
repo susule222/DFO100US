@@ -280,7 +280,7 @@ func tryCeraEventOpen(ctx context.Context, store *storage.Store, fatigue *charac
 			return nil, nil, e
 		}
 		if out.SyncAvatar {
-			if _, e = protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows()); e != nil {
+			if _, e = protocol.US224AvatarRestoreWithEmblems(inventory.AvatarBagCapacity, bag.AvatarRows(), bag.AvatarEmblemMap()); e != nil {
 				return nil, nil, e
 			}
 		}

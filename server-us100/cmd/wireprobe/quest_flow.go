@@ -121,7 +121,7 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 			}
 		}
 		if syncAvatars {
-			if avInv, aerr := protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows()); aerr == nil {
+			if avInv, aerr := protocol.US224AvatarRestoreWithEmblems(inventory.AvatarBagCapacity, bag.AvatarRows(), bag.AvatarEmblemMap()); aerr == nil {
 				plan = append(plan, outboundPacket{"quest_avatars_committed", 0, 13, avInv})
 			}
 		}

@@ -18,13 +18,16 @@ const (
 	AvatarEmblemEntrySize   = 6
 	AvatarEmblemTrailerSize = AvatarEmblemSocketCount * AvatarEmblemEntrySize // 30 bytes (0x1e)
 
+	// Socket color bitmasks verified from DFO_unpacked.exe 0x1451c84da..0x1451c8d02
+	// ([A socket]=0x0001 Red, [B socket]=0x0002 Yellow, [C socket]=0x0004 Green,
+	//  [D socket]=0x0008 Blue, [S socket]=0x0010 Platinum, [M socket]=0xffef Multi).
 	EmblemColorNone     uint16 = 0x0000
-	EmblemColorRed      uint16 = 0x0001
-	EmblemColorGreen    uint16 = 0x0002
-	EmblemColorYellow   uint16 = 0x0004
-	EmblemColorBlue     uint16 = 0x0008
-	EmblemColorPlatinum uint16 = 0x0010
-	EmblemColorMulti    uint16 = 0xffef // All non-platinum colors (Skin Avatar / Aura / Weapon Clone)
+	EmblemColorRed      uint16 = 0x0001 // [A socket] Hat / Hair
+	EmblemColorYellow   uint16 = 0x0002 // [B socket] Face / Breast
+	EmblemColorGreen    uint16 = 0x0004 // [C socket] Coat / Pants
+	EmblemColorBlue     uint16 = 0x0008 // [D socket] Waist / Shoes
+	EmblemColorPlatinum uint16 = 0x0010 // [S socket] Rare Coat / Pants
+	EmblemColorMulti    uint16 = 0xffef // [M socket] Skin Avatar / Aura / Rare Weapon Clone
 
 	// CmdUseEmblem is CMD 201 (0xc9, ENUM_CMDPACKET_USE_EMBLEM).
 	// Verified at DFO_unpacked.exe 0x144aefcf0..0x144af0093 (sender) and 0x1434cb170 (ACK).

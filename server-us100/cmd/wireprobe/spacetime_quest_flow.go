@@ -389,7 +389,7 @@ func (w *worldSession) openSpacetimeAura(ctx context.Context, p []byte, now time
 		if err != nil {
 			return nil, err
 		}
-		avatarUpdate, err = protocol.US224AvatarRestore(inventory.AvatarBagCapacity, b.AvatarRows())
+		avatarUpdate, err = protocol.US224AvatarRestoreWithEmblems(inventory.AvatarBagCapacity, b.AvatarRows(), b.AvatarEmblemMap())
 		if err != nil {
 			return nil, err
 		}

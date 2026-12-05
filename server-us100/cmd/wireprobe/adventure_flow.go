@@ -1508,7 +1508,7 @@ func (w *worldSession) deliverAdventureShopItem(ctx context.Context, template, a
 		}
 		restoredSpace := false
 		if inventory.IsAvatarTemplate(template) {
-			if avInv, err := protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows()); err == nil {
+			if avInv, err := protocol.US224AvatarRestoreWithEmblems(inventory.AvatarBagCapacity, bag.AvatarRows(), bag.AvatarEmblemMap()); err == nil {
 				out = append(out, outboundPacket{"adventure_shop_avatars", 0, 13, avInv})
 				restoredSpace = true
 			}

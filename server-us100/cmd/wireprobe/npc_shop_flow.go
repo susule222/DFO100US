@@ -808,7 +808,17 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 				out = append(out, outboundPacket{Name: "npc_shop_creature_info_sync", Kind: 0, ID: protocol.NotiCreatureInfo, Payload: ciPayload})
 			}
 		}
-		if upd, err := protocol.US224InventorySpaceUpdate(boughtSpace, spaceRows); err == nil {
+		var emblems map[uint16]protocol.AvatarEmblemSockets
+		if boughtSpace == 1 || boughtSpace == 3 {
+			if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
+				if boughtSpace == 1 {
+					emblems = afterBag.AvatarEmblemMap()
+				} else {
+					emblems = afterBag.WornAvatarEmblemMap()
+				}
+			}
+		}
+		if upd, err := protocol.US224InventorySpaceUpdateWithEmblems(boughtSpace, spaceRows, emblems); err == nil {
 			out = append(out, outboundPacket{Name: "npc_shop_space_sync", Kind: 0, ID: 14, Payload: upd})
 		}
 	}
@@ -1582,7 +1592,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 			}
 			wornRows = appendEmptiedSlots(wornRows, emptiedBySpace[3])
 			if len(wornRows) > 0 {
-				if upd, uerr := protocol.US224WornUpdate(wornRows); uerr == nil {
+				if upd, uerr := protocol.US224WornUpdateWithEmblems(wornRows, b.WornAvatarEmblemMap()); uerr == nil {
 					out = append(out, outboundPacket{Name: "npc_shop_sell_worn_sync", Kind: 0, ID: 14, Payload: upd})
 				}
 			}
@@ -1882,7 +1892,17 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 				out = append(out, outboundPacket{Name: "npc_shop_buyback_creature_info_sync", Kind: 0, ID: protocol.NotiCreatureInfo, Payload: ciPayload})
 			}
 		}
-		if upd, uerr := protocol.US224InventorySpaceUpdate(entry.Space, spaceRows); uerr == nil {
+		var emblems map[uint16]protocol.AvatarEmblemSockets
+		if entry.Space == 1 || entry.Space == 3 {
+			if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
+				if entry.Space == 1 {
+					emblems = afterBag.AvatarEmblemMap()
+				} else {
+					emblems = afterBag.WornAvatarEmblemMap()
+				}
+			}
+		}
+		if upd, uerr := protocol.US224InventorySpaceUpdateWithEmblems(entry.Space, spaceRows, emblems); uerr == nil {
 			out = append(out, outboundPacket{Name: "npc_shop_buyback_space_sync", Kind: 0, ID: 14, Payload: upd})
 		}
 	}

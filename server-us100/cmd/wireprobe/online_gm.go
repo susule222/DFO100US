@@ -172,7 +172,7 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			sort.Slice(wornRows, func(i, j int) bool {
 				return binary.LittleEndian.Uint16(wornRows[i][:]) < binary.LittleEndian.Uint16(wornRows[j][:])
 			})
-			if wp, werr := protocol.US224WornUpdate(wornRows); werr == nil {
+			if wp, werr := protocol.US224WornUpdateWithEmblems(wornRows, bag.WornAvatarEmblemMap()); werr == nil {
 				if err = send(0, 14, wp); err != nil {
 					return err
 				}
@@ -201,7 +201,7 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			}
 		}
 		if len(avatarRows) > 0 {
-			ap, aerr := protocol.US224AvatarUpdate(avatarRows)
+			ap, aerr := protocol.US224AvatarUpdateWithEmblems(avatarRows, bag.AvatarEmblemMap())
 			if aerr != nil {
 				return aerr
 			}
