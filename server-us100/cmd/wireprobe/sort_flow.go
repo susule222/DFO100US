@@ -220,7 +220,7 @@ func sortInventoryWithVaults(
 	if req.Space == 0 {
 		invRestore, err = space0RestorePayload(store, account, bag)
 	} else if req.Space == 1 {
-		invRestore, err = protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows())
+		invRestore, err = protocol.US224AvatarRestoreWithEmblems(inventory.AvatarBagCapacity, bag.AvatarRows(), bag.AvatarEmblemMap())
 	} else if req.Space == protocol.CreatureSpace {
 		invRestore, err = protocol.US224CreatureRestore(bag.CreatureRows())
 	} else if req.Space == protocol.InsigniaSpace {

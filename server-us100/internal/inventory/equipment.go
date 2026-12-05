@@ -204,8 +204,9 @@ type BagEquipment struct {
 	Upgrade       byte            `json:"upgrade,omitempty"`
 	AmplifyType   byte            `json:"amplify_type,omitempty"`
 	AmplifyValue  uint16          `json:"amplify_value,omitempty"`
-	RuneSockets   [3]byte         `json:"rune_sockets,omitempty"`
-	MagicSeal     *MagicSealState `json:"magic_seal,omitempty"`
+	RuneSockets   [3]byte                       `json:"rune_sockets,omitempty"`
+	EmblemSockets *protocol.AvatarEmblemSockets `json:"emblem_sockets,omitempty"`
+	MagicSeal     *MagicSealState               `json:"magic_seal,omitempty"`
 	SortLocked    bool            `json:"sort_locked,omitempty"`
 	ItemLock      byte            `json:"item_lock,omitempty"`
 	UnlockAt      int64           `json:"unlock_at,omitempty"`
@@ -241,6 +242,14 @@ func (c *EquipmentCatalog) IsTalisman(id uint32) bool {
 		}
 	}
 	return IsTalismanTemplate(id)
+}
+
+// AvatarEmblems returns the avatar's 5-slot emblem socket array (or zero when unset).
+func (i BagEquipment) AvatarEmblems() protocol.AvatarEmblemSockets {
+	if i.EmblemSockets == nil {
+		return protocol.AvatarEmblemSockets{}
+	}
+	return *i.EmblemSockets
 }
 
 // EffectiveUpgrade returns the displayed reinforcement/amplification level.

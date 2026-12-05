@@ -31,6 +31,7 @@ type ActorWornUS224 struct {
 	AmplifyType    byte
 	AmplifyValue   uint16
 	RuneSockets    [3]byte
+	EmblemSockets  AvatarEmblemSockets
 	MagicSeal      *ActorMagicSeal
 	SortLocked     bool
 }
@@ -72,7 +73,8 @@ func appendActorWornUS224(p []byte, worn []ActorWornUS224) ([]byte, error) {
 		if w.Avatar {
 			// 0x1434eb03d / 0x1434eb060 -> 0x143ad3a70 ([item+0x828] <= 0xb:
 			// slots 0..11 including [aurora avatar]=9 and [weapon avatar]=10).
-			p = add32(add32(p, 0), 0)
+			p = append(p, w.EmblemSockets.EncodeTrailer()...)
+			p = add32(p, 0)
 		}
 		if w.Slot == 26 {
 			// 0x1434eb0b1: cmp dword ptr [rax+0x828], 0x1a ([creature]):

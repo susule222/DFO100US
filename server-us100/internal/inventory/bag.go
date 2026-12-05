@@ -1089,6 +1089,36 @@ func (b Bag) AvatarRows() [][protocol.CurrentItemRecordSize]byte {
 	return rows
 }
 
+// AvatarEmblemMap returns per-slot emblem sockets for avatars in Space 1.
+func (b Bag) AvatarEmblemMap() map[uint16]protocol.AvatarEmblemSockets {
+	var m map[uint16]protocol.AvatarEmblemSockets
+	for _, a := range b.Avatars {
+		if em := a.AvatarEmblems(); em.HasAny() {
+			if m == nil {
+				m = map[uint16]protocol.AvatarEmblemSockets{}
+			}
+			m[a.Slot] = em
+		}
+	}
+	return m
+}
+
+// WornAvatarEmblemMap returns per-slot emblem sockets for worn avatars in Space 3 (slots 0..11).
+func (b Bag) WornAvatarEmblemMap() map[uint16]protocol.AvatarEmblemSockets {
+	var m map[uint16]protocol.AvatarEmblemSockets
+	for _, a := range b.WornAvatars {
+		if a.Slot <= 11 {
+			if em := a.AvatarEmblems(); em.HasAny() {
+				if m == nil {
+					m = map[uint16]protocol.AvatarEmblemSockets{}
+				}
+				m[a.Slot] = em
+			}
+		}
+	}
+	return m
+}
+
 // HasAvatarTemplate reports whether the character currently holds at least one
 // copy of avatar template id in their Avatar Inventory (space 1).
 func (b Bag) HasAvatarTemplate(id uint32) bool {

@@ -108,6 +108,7 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 			Durability:    item.Durability,
 			Upgrade:       item.EffectiveUpgrade(),
 			Avatar:        true,
+			EmblemSockets: item.AvatarEmblems(),
 			SortLocked:    item.SortLocked,
 		})
 	}

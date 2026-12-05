@@ -201,7 +201,13 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 			rows = append(rows, row)
 		}
 		if len(rows) > 0 {
-			body, e := protocol.US224InventorySpaceUpdate(space, rows)
+			var emblems map[uint16]protocol.AvatarEmblemSockets
+			if space == 1 {
+				emblems = b.AvatarEmblemMap()
+			} else if space == 3 {
+				emblems = b.WornAvatarEmblemMap()
+			}
+			body, e := protocol.US224InventorySpaceUpdateWithEmblems(space, rows, emblems)
 			if e != nil {
 				return nil, e
 			}

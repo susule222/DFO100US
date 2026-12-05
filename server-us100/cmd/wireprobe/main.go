@@ -2973,6 +2973,48 @@ func main() {
 				}
 				continue
 			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdAddAvatarSocket {
+				if !verified {
+					event(map[string]any{"kind": "add_avatar_socket_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleAddAvatarSocket(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "add_avatar_socket_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdAddAvatarSocket, protocol.AddAvatarSocketRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdUseEmblem {
+				if !verified {
+					event(map[string]any{"kind": "use_emblem_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleUseEmblem(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "use_emblem_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdUseEmblem, protocol.UseEmblemRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
 			if worldState != nil && bootstrapped && frame.ID == protocol.CmdUseStackableAction && lootService != nil {
 				if !verified {
 					event(map[string]any{"kind": "item_action_rejected", "reason": "checksum failed"})
