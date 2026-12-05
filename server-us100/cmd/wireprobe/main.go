@@ -594,7 +594,7 @@ func main() {
 			}
 		}
 		var e error
-		wisdom, e = loadWisdomPreviewWithClientDir(*wisdomProfile, *legacyClientDir)
+		wisdom, e = loadWisdomPreviewWithOptions(*wisdomProfile, *legacyClientDir, *legacyLiveEnable)
 		if e != nil {
 			log.Fatalf("Wisdom isolated profile: %v", e)
 		}
@@ -1077,7 +1077,11 @@ func main() {
 		if e != nil {
 			log.Fatal(e)
 		}
-		vaultService = &inventory.VaultService{Store: characters.Store, Rules: rules}
+		var vaultLootCat *catalog.LootCatalog
+		if lootService != nil {
+			vaultLootCat = &lootService.Catalog
+		}
+		vaultService = &inventory.VaultService{Store: characters.Store, Rules: rules, Catalog: vaultLootCat}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		e = characters.Store.MigrateVault(ctx)
 		cancel()
@@ -1696,7 +1700,8 @@ func main() {
 			sortItems := frame.Type == 1 && frame.ID == 20
 			deleteItems := frame.Type == 1 && frame.ID == protocol.CmdDeleteItem
 			expandInven := frame.Type == 1 && frame.ID == protocol.CmdExpandInventory
-			shouldRetain := openChild || openPackage || shopBuy || adventureCmd || auctionCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || retainRequestBody(frame.ID, bodySamples)
+			useLevelUpTicket := frame.Type == 1 && frame.ID == protocol.CmdUseLevelUpTicket
+			shouldRetain := openChild || openPackage || shopBuy || adventureCmd || auctionCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || useLevelUpTicket || retainRequestBody(frame.ID, bodySamples)
 			wantPluginDecrypt := pluginHost != nil && pluginHost.HasClientPacketHooks()
 			if len(frame.Raw) >= wire.ClientHeaderSize && (shouldRetain || wantPluginDecrypt) {
 				if shouldRetain {
@@ -1712,7 +1717,7 @@ func main() {
 					if shouldRetain {
 						entry["plain_hex"] = hex.EncodeToString(p)
 						entry["checksum_ok"] = verified
-						if !openChild && !openPackage && !shopBuy && !adventureCmd && !auctionCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !observedGameRequest(frame.ID) {
+						if !openChild && !openPackage && !shopBuy && !adventureCmd && !auctionCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !useLevelUpTicket && !observedGameRequest(frame.ID) {
 							entry["unimplemented_sample"] = true
 						}
 					}
@@ -1793,6 +1798,26 @@ func main() {
 				plan, err := worldState.expandInventory(plaintext, frame.Raw)
 				if err != nil {
 					event(map[string]any{"kind": "expand_inventory_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if useLevelUpTicket {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				plan, err := worldState.useLevelUpTicket(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "levelup_ticket_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdUseLevelUpTicket, protocol.LevelUpTicketRefused(3)) != nil {
+						return
+					}
 					continue
 				}
 				for _, p := range plan {
@@ -3937,6 +3962,12 @@ func main() {
 					}
 				}
 				if lootService != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					role = lootService.ConsolidateMaterialStacksOnEntry(ctx, role)
+					cancel()
+					if worldState != nil {
+						worldState.role = role
+					}
 					plan.Inventory, e = lootService.BootstrapWithAccountMaterials(role, entryAccountMats)
 					if e != nil {
 						// Same policy as quest/world migration gaps: a bag saved
@@ -3963,6 +3994,9 @@ func main() {
 							if q, offer, err := worldState.readSpacetimeQuestParts(ctx, role, time.Now()); err == nil {
 								ids, spacetimeOffer = appendSpacetimeDone(ids, q), offer
 							}
+						}
+						if qe == nil && worldState != nil {
+							ids = worldState.appendPixelIntroQuestDone(ids, time.Now())
 						}
 						if qe == nil {
 							plan.CompletedQuests, qe = protocol.CompletedQuests(ids)

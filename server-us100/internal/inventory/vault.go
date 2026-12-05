@@ -99,20 +99,23 @@ func NextAccountVaultSlots(cur, target uint16) (uint16, error) {
 }
 
 type VaultItem struct {
-	Slot         uint16          `json:"slot"`
-	Template     uint32          `json:"template"`
-	Amount       uint32          `json:"amount,omitempty"`
-	IsEquipment  bool            `json:"is_equipment,omitempty"`
-	Durability   uint16          `json:"durability,omitempty"`
-	Upgrade      byte            `json:"upgrade,omitempty"`
-	AmplifyType  byte            `json:"amplify_type,omitempty"`
-	AmplifyValue uint16          `json:"amplify_value,omitempty"`
-	RuneSockets  [3]byte         `json:"rune_sockets,omitempty"`
-	MagicSeal    *MagicSealState `json:"magic_seal,omitempty"`
-	RentalUntil  int64           `json:"neo_rental_until,omitempty"`
-	SortLocked   bool            `json:"sort_locked,omitempty"`
-	ItemLock     byte            `json:"item_lock,omitempty"`
-	UnlockAt     int64           `json:"unlock_at,omitempty"`
+	Slot           uint16                             `json:"slot"`
+	Template       uint32                             `json:"template"`
+	Amount         uint32                             `json:"amount,omitempty"`
+	IsEquipment    bool                               `json:"is_equipment,omitempty"`
+	Durability     uint16                             `json:"durability,omitempty"`
+	Upgrade        byte                               `json:"upgrade,omitempty"`
+	EnchantCard    uint32                             `json:"enchant_card,omitempty"`
+	EnchantUpgrade byte                               `json:"enchant_upgrade,omitempty"`
+	AmplifyType    byte                               `json:"amplify_type,omitempty"`
+	AmplifyValue   uint16                             `json:"amplify_value,omitempty"`
+	RuneSockets    [3]byte                            `json:"rune_sockets,omitempty"`
+	FlagGems       [protocol.FlagGemSocketCount]uint32 `json:"flag_gems,omitempty"`
+	MagicSeal      *MagicSealState                    `json:"magic_seal,omitempty"`
+	RentalUntil    int64                              `json:"neo_rental_until,omitempty"`
+	SortLocked     bool                               `json:"sort_locked,omitempty"`
+	ItemLock       byte                               `json:"item_lock,omitempty"`
+	UnlockAt       int64                              `json:"unlock_at,omitempty"`
 }
 
 func (v VaultItem) isEquip() bool {
@@ -121,36 +124,42 @@ func (v VaultItem) isEquip() bool {
 
 func (v VaultItem) toBagEquipment(slot uint16) BagEquipment {
 	return BagEquipment{
-		RentalUntil:  v.RentalUntil,
-		Slot:         slot,
-		Template:     v.Template,
-		Durability:   v.Durability,
-		Upgrade:      v.Upgrade,
-		AmplifyType:  v.AmplifyType,
-		AmplifyValue: v.AmplifyValue,
-		RuneSockets:  v.RuneSockets,
-		MagicSeal:    v.MagicSeal.Clone(),
-		SortLocked:   v.SortLocked,
-		ItemLock:     v.ItemLock,
-		UnlockAt:     v.UnlockAt,
+		RentalUntil:    v.RentalUntil,
+		Slot:           slot,
+		Template:       v.Template,
+		Durability:     v.Durability,
+		Upgrade:        v.Upgrade,
+		EnchantCard:    v.EnchantCard,
+		EnchantUpgrade: v.EnchantUpgrade,
+		AmplifyType:    v.AmplifyType,
+		AmplifyValue:   v.AmplifyValue,
+		RuneSockets:    v.RuneSockets,
+		FlagGems:       v.FlagGems,
+		MagicSeal:      v.MagicSeal.Clone(),
+		SortLocked:     v.SortLocked,
+		ItemLock:       v.ItemLock,
+		UnlockAt:       v.UnlockAt,
 	}
 }
 
 func vaultItemFromEquipment(slot uint16, eq BagEquipment) VaultItem {
 	return VaultItem{
-		Slot:         slot,
-		Template:     eq.Template,
-		IsEquipment:  true,
-		Durability:   eq.Durability,
-		Upgrade:      eq.Upgrade,
-		AmplifyType:  eq.AmplifyType,
-		AmplifyValue: eq.AmplifyValue,
-		RuneSockets:  eq.RuneSockets,
-		MagicSeal:    eq.MagicSeal.Clone(),
-		RentalUntil:  eq.RentalUntil,
-		SortLocked:   eq.SortLocked,
-		ItemLock:     eq.ItemLock,
-		UnlockAt:     eq.UnlockAt,
+		Slot:           slot,
+		Template:       eq.Template,
+		IsEquipment:    true,
+		Durability:     eq.Durability,
+		Upgrade:        eq.Upgrade,
+		EnchantCard:    eq.EnchantCard,
+		EnchantUpgrade: eq.EnchantUpgrade,
+		AmplifyType:    eq.AmplifyType,
+		AmplifyValue:   eq.AmplifyValue,
+		RuneSockets:    eq.RuneSockets,
+		FlagGems:       eq.FlagGems,
+		MagicSeal:      eq.MagicSeal.Clone(),
+		RentalUntil:    eq.RentalUntil,
+		SortLocked:     eq.SortLocked,
+		ItemLock:       eq.ItemLock,
+		UnlockAt:       eq.UnlockAt,
 	}
 }
 
@@ -232,8 +241,9 @@ func VaultRows(items []VaultItem) [][protocol.CurrentItemRecordSize]byte {
 }
 
 type VaultService struct {
-	Store *storage.Store
-	Rules VaultRules
+	Store   *storage.Store
+	Rules   VaultRules
+	Catalog *catalog.LootCatalog
 }
 
 func (s *VaultService) Bootstrap(ctx context.Context, role storage.Character) ([]byte, error) {
@@ -614,6 +624,23 @@ func (s *VaultService) MoveItem(
 				} else if !toItem.isEquip() && toItem.Template == fromItem.Template {
 					// Merge same stackable template up to stack limit.
 					effLimit := stackLimit
+					hasCatalogLimit := false
+					if s.Catalog != nil {
+						if item, ok := s.Catalog.Items[fromItem.Template]; ok && item.Kind == "stackable" {
+							if item.StackLimit > 0 {
+								effLimit = item.StackLimit
+								hasCatalogLimit = true
+							} else if IsMaterialCategory(item.StackableType) {
+								effLimit = rules.DefaultStackLimitForCategory(item.StackableType)
+								hasCatalogLimit = true
+							}
+						}
+					}
+					if !hasCatalogLimit && ((toList == 0 && rules.IsMaterialSlot(toSlot)) || (fromList == 0 && rules.IsMaterialSlot(fromSlot))) {
+						if DefaultMaterialStackLimit > effLimit {
+							effLimit = DefaultMaterialStackLimit
+						}
+					}
 					if toItem.Amount > effLimit {
 						effLimit = toItem.Amount
 					}

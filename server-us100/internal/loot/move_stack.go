@@ -13,20 +13,22 @@ type MoveStackReceipt struct {
 	From     uint16 `json:"from"`
 	To       uint16 `json:"to"`
 	Template uint32 `json:"template"`
+	Count    uint32 `json:"count,omitempty"`
 	Source   string `json:"source"`
 }
 
-// MoveStack settles one stack moving between bag slots - the client's way of
-// filling the quick-use belt. Live capture 20260912T004320 shows CMD19 with
-// both list fields 0, moving the 6003 stack out of slot 65 into slot 3; the
-// equipment path refused it ("slot outside equipment bag") and the client
-// then showed its generic "target inventory is full" notice, which is why the
-// belt looked broken rather than unimplemented.
-//
-// Like every other bag write it goes through the character event log, so a
-// drag the client retries moves the stack once.
+// MoveStack settles one stack moving/merging between bag slots.
 func (s *Service) MoveStack(ctx context.Context, role storage.Character, rules inventory.BagRules,
 	r protocol.ItemMoveRequest) (storage.Character, MoveStackReceipt, bool, error) {
+	key := fmt.Sprintf("movestack:%d:%d:%d", r.SourceSlot, r.DestinationSlot, r.DestinationItem)
+	return s.MoveStackKeyed(ctx, role, rules, key, r)
+}
+
+// MoveStackKeyed settles one stack move/merge/split with a caller-supplied
+// per-frame idempotency key (so repeat drags between the same pair of slots in
+// a session are not silently dropped as duplicates).
+func (s *Service) MoveStackKeyed(ctx context.Context, role storage.Character, rules inventory.BagRules,
+	key string, r protocol.ItemMoveRequest) (storage.Character, MoveStackReceipt, bool, error) {
 	var out MoveStackReceipt
 	fail := func(e error) (storage.Character, MoveStackReceipt, bool, error) {
 		return role, out, false, e
@@ -37,19 +39,30 @@ func (s *Service) MoveStack(ctx context.Context, role storage.Character, rules i
 	if r.SourceList != 0 || r.DestinationList != 0 {
 		return fail(fmt.Errorf("stack moves stay inside the ordinary bag"))
 	}
-	key := fmt.Sprintf("movestack:%d:%d:%d", r.SourceSlot, r.DestinationSlot, r.DestinationItem)
+	if key == "" {
+		key = fmt.Sprintf("movestack:%d:%d:%d", r.SourceSlot, r.DestinationSlot, r.DestinationItem)
+	}
+	model := s.Rules.Model
+	if model == "" {
+		model = "US224-stack-move-v1"
+	}
 	saved, applied, e := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID,
-		s.Catalog.Source.Checksum, key, s.Rules.Model,
+		s.Catalog.Source.Checksum, key, model,
 		func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 			b, e := inventory.ReadBag(current.State)
 			if e != nil {
 				return nil, nil, e
 			}
 			// The client names the item it is dragging in the destination
-			// fields and leaves the source ones clear, so the destination
-			// slot is where the stack currently is.
+			// fields and leaves the source ones clear (or names the slot it is
+			// dropping onto), so DestinationSlot is where the dragged stack sits.
 			from, to, template := r.DestinationSlot, r.SourceSlot, r.DestinationItem
-			b, e = b.MoveStackable(rules, from, to, template)
+			var stackLimit uint32
+			if item, ok := s.Catalog.Items[template]; ok && item.Kind == "stackable" && item.StackLimit > 0 {
+				stackLimit = item.StackLimit
+			}
+			var moved uint32
+			b, moved, e = b.MoveStackableWithLimit(rules, from, to, template, r.Count, stackLimit)
 			if e != nil {
 				return nil, nil, e
 			}
@@ -57,7 +70,7 @@ func (s *Service) MoveStack(ctx context.Context, role storage.Character, rules i
 			if e != nil {
 				return nil, nil, e
 			}
-			out = MoveStackReceipt{from, to, template, s.Catalog.Source.Checksum}
+			out = MoveStackReceipt{From: from, To: to, Template: template, Count: moved, Source: s.Catalog.Source.Checksum}
 			receipt, e := json.Marshal(out)
 			return updated, receipt, e
 		})

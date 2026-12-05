@@ -11,6 +11,14 @@ import (
 	"dfolan/internal/storage"
 )
 
+// campfireEmberTemplate is the Event 157 EventObject monster from
+// event/eventobject.evt ([object index] 500000292 -> Live/Event/Univ/2023/
+// 0117_Campfire/Monster/turkey.mob). On spawn, Action/Proc.act creates
+// passive object 500000829; standing within 100px for 1s grants the player
+// flame-aura buff 500000831 (which blasts nearby enemies for -60% HP every
+// 450ms) and destroys the ember fixture.
+const campfireEmberTemplate uint32 = 500000292
+
 func (w *worldSession) halloweenDailySeason(now time.Time) (season, day string, ok bool) {
 	if w == nil || w.halloween == nil || !w.halloween.dailyCandidate || w.level < 17 {
 		return "", "", false
@@ -40,7 +48,7 @@ func (w *worldSession) addHalloweenWisp(s *dungeon.Session, now time.Time) {
 	// Match the project's conservative "Optimal Level" fallback. A missing
 	// exact source rule is not an excuse to use every available dungeon.
 	if isHalloweenForest(d.ID) || d.Tutorial || d.NoFatigue || d.IsLostLand() || d.DungeonType != "" ||
-		s.Maze.Quest != 0 || d.BasisLevel == 0 || lvl < d.MinimumLevel || lvl > d.BasisLevel+5 {
+		d.BasisLevel == 0 || lvl < d.MinimumLevel || lvl > d.BasisLevel+5 {
 		return
 	}
 	status, err := w.characters.Store.HalloweenDailyProgress(w.account, season, day)
@@ -80,9 +88,118 @@ func halloweenWispInRoom(s *dungeon.Session, entity uint16) string {
 	return ""
 }
 
+func campfireEmberInRoom(s *dungeon.Session, entity uint16) bool {
+	if s == nil || !s.Loaded {
+		return false
+	}
+	for _, m := range s.Monsters {
+		if m.Entity == entity && m.CampfireEmber && m.Template == campfireEmberTemplate {
+			return true
+		}
+	}
+	return false
+}
+
+// addCampfireEmber spawns one Event 157 EventObject ("余火", monster 500000292)
+// in the first eligible room of a normal fatigue-consuming dungeon run (up to
+// CampfireDailyGoal = 5 encounters/day), credits the account's daily counter,
+// and returns the updated NOTI 1334 packet so the HUD flame orb counts down
+// from 5/5 to 0/5 (0x141C02990 -> 0x141C055A0) and activates the appear glow.
+func (w *worldSession) addCampfireEmber(s *dungeon.Session, now time.Time) []outboundPacket {
+	if s == nil || s.CampfireSpawned || s.Room.Boss || len(s.Room.LayeredMaps) != 0 || s.EnemyAICount != 0 ||
+		len(s.Monsters) >= 255 || s.NextEntity == 0 || s.NextEntity >= 65534 {
+		return nil
+	}
+	season, day, ok := w.halloweenDailySeason(now)
+	if !ok {
+		return nil
+	}
+	d := s.Definition
+	if isHalloweenForest(d.ID) || isSpacetimeRoute(d.ID) || d.Tutorial || d.NoFatigue || d.IsLostLand() || d.DungeonType != "" {
+		return nil
+	}
+	status, err := w.characters.Store.HalloweenDailyProgress(w.account, season, day)
+	if err != nil || status.Embers >= storage.CampfireDailyGoal {
+		return nil
+	}
+	for _, m := range s.Monsters {
+		if m.CampfireEmber || m.Template == campfireEmberTemplate {
+			return nil
+		}
+	}
+	anchor := -1
+	for i, m := range s.Monsters {
+		if !m.NonCombat && m.Rank == 0 && m.Team == 100 && m.SourceIndex < uint32(len(s.Monsters)) {
+			anchor = i
+			break
+		}
+	}
+	if anchor < 0 {
+		for i, m := range s.Monsters {
+			if m.SourceIndex < uint32(len(s.Monsters)) {
+				anchor = i
+				break
+			}
+		}
+	}
+	if anchor < 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, applied, err := w.characters.Store.CreditCampfireEmber(ctx, w.account, w.role.ID, w.role.ConfigVersion, season, day, s.RunID)
+	if err != nil || !applied {
+		return nil
+	}
+	ember := protocol.DungeonMonster{
+		Entity:        s.NextEntity,
+		SourceIndex:   s.Monsters[anchor].SourceIndex,
+		Level:         w.level,
+		Template:      campfireEmberTemplate,
+		Rank:          0,
+		Team:          0, // friendly fixture; Action/Proc.act switches to team 20 on frame 0
+		NonCombat:     true,
+		CampfireEmber: true,
+	}
+	s.NextEntity++
+	s.Monsters = append(append([]protocol.DungeonMonster(nil), s.Monsters...), ember)
+	s.CampfireSpawned = true
+	if s.Visited != nil {
+		s.Visited[s.Room.Map] = s.Monsters
+	}
+	pkt := halloweenDailyPacketWithAppear(st, true)
+	w.halloweenLastProgress = season + "/" + day + "/" + string(pkt.Payload)
+	return []outboundPacket{pkt}
+}
+
+func (w *worldSession) finishCampfireEmberDeath(entity uint16) ([]outboundPacket, error) {
+	s := w.activeDungeon
+	out := []outboundPacket{{"monster_death_ack", 1, 39, []byte{1}}}
+	if w.deathSent == nil || !w.deathSent[entity] {
+		out = append(out, outboundPacket{"monster_death_confirmed", 0, 38, protocol.MonsterDeathConfirmed(entity)})
+	}
+	if s.Completed() && !w.completionSent {
+		completed, err := w.completeDungeon()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, completed...)
+	}
+	return out, nil
+}
+
 func halloweenDailyPacket(st storage.HalloweenDailyState) outboundPacket {
+	return halloweenDailyPacketWithAppear(st, false)
+}
+
+func halloweenDailyPacketWithAppear(st storage.HalloweenDailyState, appear bool) outboundPacket {
+	primary := byte(min(st.Embers, storage.CampfireDailyGoal))
+	secondary := byte(0)
+	if appear {
+		secondary = 1
+	}
 	return outboundPacket{"halloween_daily_progress", 0, protocol.NotiNPCReturnItemStatus,
-		protocol.NPCReturnItemStatus(0, 0, st.Wisps, st.Claimed)}
+		protocol.NPCReturnItemStatus(primary, secondary, st.Wisps, st.Claimed)}
 }
 
 func (w *worldSession) halloweenDailySync(now time.Time) []outboundPacket {

@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -147,5 +148,27 @@ func TestUS224InventoryExpansionProtocol(t *testing.T) {
 	}
 	if _, err := DecodeExpandInventory([]byte{70, 0, 1, 0, 0, 0, 0, 0}); err == nil {
 		t.Fatal("accepted nonzero CMD 422 padding")
+	}
+}
+
+func TestLevelUpTicketProtocol(t *testing.T) {
+	// Live US100 capture: CMD 410 slot=74 (0x004a), container=0, 16-byte padded.
+	req, err := DecodeLevelUpTicket([]byte{0x4a, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	if err != nil || req.Slot != 74 || req.Container != 0 {
+		t.Fatalf("DecodeLevelUpTicket failed: req=%+v err=%v", req, err)
+	}
+	if _, err := DecodeLevelUpTicket([]byte{0x4a, 0x00, 0x00, 1, 0, 0, 0, 0}); err == nil {
+		t.Fatal("accepted nonzero CMD 410 padding")
+	}
+	ack := LevelUpTicketSuccess(74, 0, 123456, 150, 2)
+	if len(ack) != 16 || ack[0] != 1 || binary.LittleEndian.Uint16(ack[1:3]) != 74 || ack[3] != 0 ||
+		binary.LittleEndian.Uint64(ack[4:12]) != 123456 ||
+		binary.LittleEndian.Uint16(ack[12:14]) != 150 ||
+		binary.LittleEndian.Uint16(ack[14:16]) != 2 {
+		t.Fatalf("unexpected ACK 410 success payload: %x", ack)
+	}
+	ref := LevelUpTicketRefused(3)
+	if !bytes.Equal(ref, []byte{0, 3, 0}) {
+		t.Fatalf("unexpected ACK 410 refusal payload: %x", ref)
 	}
 }

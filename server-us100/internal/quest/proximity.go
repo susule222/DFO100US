@@ -2,9 +2,21 @@ package quest
 
 import (
 	"context"
+	"dfolan/internal/catalog"
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
+	"strings"
 )
+
+// isPvPArenaQuest reports whether a quest belongs to the PvP Arena (Town 10 /
+// Fair_PVP) script tree. Solo US100 has no PvP Arena channel or PvE portal to
+// Town 10, so Arena-only objectives and child dependencies (such as Q355
+// "Learn Skills from Albert" -> Q2674 pvp_tookuk_05) cannot be reached via
+// normal PvE gameplay and are satisfied directly by the ledger.
+func isPvPArenaQuest(d catalog.QuestDefinition) bool {
+	norm := strings.ToLower(strings.ReplaceAll(d.Script.Path, "\\", "/"))
+	return strings.HasPrefix(norm, "n_quest/pvp/")
+}
 
 // NPCLocator reports where a source NPC stands in the character's current
 // area. The world service owns that geometry; this package only compares.
@@ -96,7 +108,7 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 		satisfied := false
 		switch en.Model {
 		case SingleMeetNPC:
-			satisfied = nearNPC(en.NPC, at, locate)
+			satisfied = nearNPC(en.NPC, at, locate) || isPvPArenaQuest(s.Catalog.Quests[uint32(q.ID)])
 		case SingleReachRange:
 			if inTown {
 				if en.Range.NPC != 0 {
@@ -122,9 +134,13 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 		case ClearNamedQuest:
 			satisfied = true
 			for _, ref := range s.Catalog.Quests[uint32(q.ID)].ObjectiveCells {
+				childID := uint32(ref.Value)
 				done := false
+				if child, ok := s.Catalog.Quests[childID]; ok && isPvPArenaQuest(child) {
+					done = true
+				}
 				for _, prior := range states {
-					if uint32(prior.ID) == uint32(ref.Value) && prior.Status == "completed" && prior.ConfigVersion == x.Source {
+					if uint32(prior.ID) == childID && prior.Status == "completed" && prior.ConfigVersion == x.Source {
 						done = true
 						break
 					}

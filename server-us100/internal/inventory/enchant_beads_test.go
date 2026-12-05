@@ -77,3 +77,49 @@ func TestEquipmentRowEncodesEnchantAndFlagGems(t *testing.T) {
 		t.Fatalf("row[+0x60] gem3 = %d, want 4210", got)
 	}
 }
+
+func TestVaultItemPreservesEnchantAndFlagGems(t *testing.T) {
+	orig := BagEquipment{
+		Slot:           14,
+		Template:       100331339,
+		Durability:     35,
+		Upgrade:        12,
+		EnchantCard:    10327792,
+		EnchantUpgrade: 2,
+		AmplifyType:    1,
+		AmplifyValue:   45,
+		FlagGems:       [protocol.FlagGemSocketCount]uint32{90000, 90010, 0, 94209},
+	}
+	stored := vaultItemFromEquipment(3, orig)
+	raw, err := MarshalVaultItems([]VaultItem{stored})
+	if err != nil {
+		t.Fatalf("MarshalVaultItems failed: %v", err)
+	}
+	parsed, err := ParseVaultItems(raw)
+	if err != nil || len(parsed) != 1 {
+		t.Fatalf("ParseVaultItems failed: len=%d err=%v", len(parsed), err)
+	}
+
+	vaultRow := VaultItemRow(parsed[0])
+	if got := binary.LittleEndian.Uint32(vaultRow[protocol.EnchantCardRowOffset:]); got != orig.EnchantCard {
+		t.Fatalf("vault row EnchantCard = %d, want %d", got, orig.EnchantCard)
+	}
+	if got := vaultRow[protocol.EnchantUpgradeRowOffset]; got != orig.EnchantUpgrade {
+		t.Fatalf("vault row EnchantUpgrade = %d, want %d", got, orig.EnchantUpgrade)
+	}
+	if got := binary.LittleEndian.Uint16(vaultRow[protocol.FlagGemsRowOffset:]); got != 1 {
+		t.Fatalf("vault row gem0 = %d, want 1", got)
+	}
+	if got := binary.LittleEndian.Uint16(vaultRow[protocol.FlagGemsRowOffset+6:]); got != 4210 {
+		t.Fatalf("vault row gem3 = %d, want 4210", got)
+	}
+
+	restored := parsed[0].toBagEquipment(19)
+	if restored.EnchantCard != orig.EnchantCard || restored.EnchantUpgrade != orig.EnchantUpgrade {
+		t.Fatalf("restored enchant = (%d, %d), want (%d, %d)",
+			restored.EnchantCard, restored.EnchantUpgrade, orig.EnchantCard, orig.EnchantUpgrade)
+	}
+	if restored.FlagGems != orig.FlagGems {
+		t.Fatalf("restored FlagGems = %v, want %v", restored.FlagGems, orig.FlagGems)
+	}
+}

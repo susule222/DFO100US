@@ -679,9 +679,19 @@ func advanceAradAdventureTimers(st *persistedAdventureClub, now time.Time) bool 
 	for t := 0; t < 2; t++ {
 		for s := 0; s < protocol.AradAdventureSlotsPerTab; s++ {
 			slot := &st.AradTabs[t].Slots[s]
-			if slot.State == 1 && slot.EndTime > 0 && nowUnix >= slot.EndTime {
-				slot.State = 2 // completed & claimable
-				changed = true
+			if slot.State == 1 && slot.EndTime > 0 {
+				if nowUnix >= slot.EndTime {
+					slot.State = 2 // completed & claimable
+					slot.RewardCnt = 0
+					slot.Extra = slot.EndTime
+					changed = true
+				} else if slot.Extra == 0 || slot.RewardCnt != 0 {
+					// Repair legacy running slots saved before 0x140fa3920 timer alignment
+					// (previously RewardCnt=duration and Extra=0 yielded a huge negative remain -> 00:00:00).
+					slot.RewardCnt = 0
+					slot.Extra = slot.EndTime
+					changed = true
+				}
 			}
 		}
 	}
@@ -2051,9 +2061,11 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			st.AradSubjugWeeklyUsed[capKey]++
 		}
 		nowUnix := uint32(now.Unix())
+		endUnix := nowUnix + aradAdventureSlotDurationS
 		matched.StartTime = nowUnix
-		matched.EndTime = nowUnix + aradAdventureSlotDurationS
-		matched.RewardCnt = aradAdventureSlotDurationS
+		matched.EndTime = endUnix
+		matched.RewardCnt = 0
+		matched.Extra = endUnix
 		matched.PartyPower = 15000
 		matched.State = 1
 		matched.Parties = parties
@@ -2146,6 +2158,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 						slot.StartTime = 0
 						slot.EndTime = 0
 						slot.RewardCnt = 0
+						slot.Extra = 0
 						slot.PartyPower = 0
 						slot.Parties = [protocol.AradAdventurePartyBlobSize]byte{}
 					}
@@ -2174,6 +2187,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 						slot.StartTime = 0
 						slot.EndTime = 0
 						slot.RewardCnt = 0
+						slot.Extra = 0
 						slot.PartyPower = 0
 						slot.Parties = [protocol.AradAdventurePartyBlobSize]byte{}
 						slot.ClearCount++

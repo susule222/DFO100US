@@ -114,6 +114,50 @@ func InventoryExpandNoti(expandedSlots uint16) []byte {
 	return add16(add16(nil, 12), expandedSlots)
 }
 
+// CmdUseLevelUpTicket is CMD 410 (0x019a), sent by DFO_unpacked.exe (0x1448b7f40)
+// when right-clicking a [level up ticket] stackable in the bag:
+//   u16 slot, u8 container (0 = ordinary inventory).
+const CmdUseLevelUpTicket uint16 = 410
+
+type LevelUpTicketRequest struct {
+	Slot      uint16
+	Container byte
+}
+
+// DecodeLevelUpTicket decodes CMD 410 (u16 slot, u8 container + zero padding).
+func DecodeLevelUpTicket(p []byte) (LevelUpTicketRequest, error) {
+	if len(p) != 3 && len(p) != 8 && len(p) != 16 {
+		return LevelUpTicketRequest{}, fmt.Errorf("level-up ticket requires 3, 8, or 16 bytes, got %d", len(p))
+	}
+	for _, b := range p[3:] {
+		if b != 0 {
+			return LevelUpTicketRequest{}, fmt.Errorf("unexpected level-up ticket padding")
+		}
+	}
+	return LevelUpTicketRequest{
+		Slot:      binary.LittleEndian.Uint16(p[:2]),
+		Container: p[2],
+	}, nil
+}
+
+// LevelUpTicketSuccess encodes ACK 410 (0x019a), verified at DFO_unpacked.exe 0x1434bc5f0:
+//   u8 result=1, u16 slot, u8 container, u64 expGain, u16 spGain, u16 tpGain.
+func LevelUpTicketSuccess(slot uint16, container byte, expGain uint64, spGain, tpGain uint16) []byte {
+	out := make([]byte, 16)
+	out[0] = 1
+	binary.LittleEndian.PutUint16(out[1:3], slot)
+	out[3] = container
+	binary.LittleEndian.PutUint64(out[4:12], expGain)
+	binary.LittleEndian.PutUint16(out[12:14], spGain)
+	binary.LittleEndian.PutUint16(out[14:16], tpGain)
+	return out
+}
+
+// LevelUpTicketRefused encodes ACK 410 failure (result=0, u16 errorCode), verified at 0x1434bc9d0.
+func LevelUpTicketRefused(code uint16) []byte {
+	return add16([]byte{0}, code)
+}
+
 // us224AvatarList encodes US224 space 1 (Avatar Inventory) rows.
 // Native readers NOTI13 (0x1434fc9c5/0x1434fc9e7) and NOTI14 (0x1435109e5/0x143510a08)
 // both call 0x143a4cd70 and 0x143a4cdb0 -> 0x144e6eda0 after every 0xb1-byte row:

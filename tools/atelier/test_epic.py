@@ -173,6 +173,48 @@ class EpicChecks(unittest.TestCase):
             w.srv_restart_btn.click()
             self.assertIs(start.call_args.args[1],core.restart_server)
 
+    def test_window_size_never_changes_when_server_or_game_starts(self):
+        from PySide6.QtCore import QRect, QSize
+        w=self.w
+        w.resize(1180,760)
+        w.show()
+        self.app.processEvents()
+        before=w.size()
+        # Simulate starting the new US100 v2.24 server with long status/network-stack strings
+        long_state={
+            'address':'0.0.0.0:58231','pid':28412,'account':'probe_long_account_name',
+            'dynamic_keys':True,'channel_refresh_address':'0.0.0.0:7001',
+            'channels':[{'id':i} for i in range(8)],'nudp_address':'0.0.0.0:58232',
+            'webauth_address':'0.0.0.0:58233','server_plugins':['a.dll','b.dll'],
+            'launcher_gm':True,'online_item_grants':True,'character_gm':True,'avatar_gm':True,
+        }
+        with patch.object(core,'gateway',return_value=long_state):
+            w.refresh_status()
+            w.finished(True,'客户端已启动（账号：probe_long_account_name）[动态密钥 · 频道 0.0.0.0:7001 (8线) · NUDP · WebAuth]，请在游戏窗口选择频道并进入游戏。')
+            self.app.processEvents()
+        self.assertEqual(w.size(),before,'Window size must not grow when gateway/game starts')
+        self.assertEqual(before,QSize(1180,760),'Window must honor requested 1180x760 size without hidden-page inflation')
+        self.assertLessEqual(w.minimumSizeHint().width(),before.width())
+        # Switching across every page must never expand the window
+        for idx in range(w.stack.count()):
+            w.switch_page(idx)
+            self.app.processEvents()
+            self.assertEqual(w.size(),before,f'Page {idx} must not change window size')
+        w.switch_page(0)
+        # Simulate DFO.exe temporarily shrinking desktop resolution (even if resizeEvent arrives first)
+        w._preferred_size=QSize(1180,760)
+        w._display_clamped=False
+        small_screen=type('_S',(),{'availableGeometry':lambda _self:QRect(0,0,800,600)})()
+        big_screen=type('_S',(),{'availableGeometry':lambda _self:QRect(0,0,1920,1040)})()
+        with patch.object(w,'screen',return_value=small_screen):
+            w.resize(800,600)
+            self.app.processEvents()
+        self.assertEqual(w._preferred_size,QSize(1180,760),'Fullscreen clamp must not overwrite preferred size')
+        with patch.object(w,'screen',return_value=big_screen):
+            w._on_screen_geometry_changed()
+            self.app.processEvents()
+        self.assertEqual(w.size(),QSize(1180,760),'Window must restore preferred size after fullscreen game resolution change')
+
     def test_character_page_all_modules(self):
         w=self.w
         snap={

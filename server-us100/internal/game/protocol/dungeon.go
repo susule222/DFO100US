@@ -290,6 +290,7 @@ type DungeonMonster struct {
 	NonCombat           bool     // Source team0/dummy; still spawned for native cinematic scripts.
 	SourceTail          [2]int32 // Map row fields6/7, retained separately from spawn count.
 	HalloweenWispSeason string   `json:"-"` // Local spawn provenance; not written to NOTI 29.
+	CampfireEmber       bool     `json:"-"` // Local Event 157 EventObject (500000292) marker; not written to NOTI 29.
 }
 type StartMapState struct {
 	Position  [2]byte

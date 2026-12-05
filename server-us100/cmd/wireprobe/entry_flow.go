@@ -107,8 +107,14 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"guide_flags_initialized", 0, protocol.NotiGuideFlags, p.GuideFlags},
 		// Sync server clock (CMD 1959) before NOTI 108 so EventCalendar renders
 		// today's real date and active event date ranges instead of 1970-01-01.
+		// Send NOTI 108 twice on entry: DFO.exe EventListManager::BuildActiveList
+		// (0x14383d230) copies eventlistwindow.evt entries in Loop 1 BEFORE Loop 2
+		// (0x14383d4d3) sets ShowOnCalendar (+0xe8) = 1 on the source templates;
+		// the renderer (0x1438c6f07) skips +0xe8==0 rows, so a single NOTI 108 hides
+		// all 14 localized eventlistwindow.evt activities from EventCalendar.
 		{"server_time_synced", 1, 1959, p.TimeSync},
 		{"active_events_initialized", 0, 108, p.Events},
+		{"active_events_calendar_refresh", 0, 108, p.Events},
 		{"danji_status_initialized", 0, 2279, p.DanjiStatus},
 		{"user_area_sent", 0, 23, p.UserArea},
 		{"town_entry_probe_sent", 0, 24, p.Area},

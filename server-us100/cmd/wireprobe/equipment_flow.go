@@ -71,17 +71,18 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 		}
 		return plan, nil
 	}
-	// CMD19 carries every bag move, not only equipment. A stack going onto
-	// the quick-use belt belongs to the stackable path; anything it does not
-	// recognise falls through to the equipment move unchanged.
-	if plan, handled, e := w.moveStack(service.BagRules, r); handled {
-		return plan, e
-	}
+	// CMD19 carries every bag move, not only equipment. A stack moving,
+	// splitting, or merging inside Space 0 belongs to the stackable path;
+	// anything it does not recognise falls through to the equipment move unchanged.
 	if !s.initialized {
 		if _, e = rand.Read(s.nonce[:]); e != nil {
 			return nil, e
 		}
 		s.initialized = true
+	}
+	stackKey := fmt.Sprintf("movestack:%x:%x", s.nonce, sha256.Sum256(raw))
+	if plan, handled, e := w.moveStack(service.BagRules, stackKey, r); handled {
+		return plan, e
 	}
 	hash := sha256.Sum256(raw)
 	key := fmt.Sprintf("equipment:%x:%x", s.nonce, hash)

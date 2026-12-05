@@ -1332,3 +1332,83 @@ func TestAradAdventureOpenRegionProgression(t *testing.T) {
 		})
 	}
 }
+
+func TestAradSubjugationRemainTimeEncodingAndLegacyRepair(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	ctx := context.Background()
+
+	now := time.Unix(1796389816, 0).UTC()
+	nowUnix := uint32(now.Unix())
+	wantEnd := nowUnix + aradAdventureSlotDurationS
+
+	// 1. Dispatch subjugation slot 30001 and verify NOTI 1969 wire fields match client 0x140fa3920.
+	dispatchReq := make([]byte, protocol.AradAdventureSubjugDispatchSize)
+	binary.LittleEndian.PutUint32(dispatchReq[0:4], 1)
+	binary.LittleEndian.PutUint32(dispatchReq[4:8], 30001)
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchReq, now)
+	if err != nil || len(plan) < 3 || plan[0].ID != protocol.NotiAradAdventureBoard {
+		t.Fatalf("dispatch failed: err=%v plan=%+v", err, plan)
+	}
+	board := plan[0].Payload
+	slotBase := 4 + 0x08
+	gotStart := binary.LittleEndian.Uint32(board[slotBase+0x0c : slotBase+0x10])
+	gotEnd := binary.LittleEndian.Uint32(board[slotBase+0x10 : slotBase+0x14])
+	gotReduce := binary.LittleEndian.Uint32(board[slotBase+0x14 : slotBase+0x18])
+	gotExtra := binary.LittleEndian.Uint32(board[slotBase+0x18 : slotBase+0x1c])
+	if gotStart != nowUnix || gotEnd != wantEnd || gotReduce != 0 || gotExtra != wantEnd {
+		t.Fatalf("NOTI 1969 timer fields = (start=%d end=%d reduce=%d extra=%d), want (%d %d 0 %d)",
+			gotStart, gotEnd, gotReduce, gotExtra, nowUnix, wantEnd, wantEnd)
+	}
+	slot := protocol.AradAdventureSlotState{
+		StartTime: gotStart,
+		EndTime:   gotEnd,
+		RewardCnt: gotReduce,
+		Extra:     gotExtra,
+	}
+	if rem := protocol.AradAdventureClientRemainSeconds(slot, nowUnix); rem != int32(2*aradAdventureSlotDurationS) {
+		t.Fatalf("client remain at dispatch = %d, want %d", rem, 2*aradAdventureSlotDurationS)
+	}
+	if rem := protocol.AradAdventureClientRemainSeconds(slot, nowUnix+25); rem != int32(2*(aradAdventureSlotDurationS-25)) {
+		t.Fatalf("client remain at +25s = %d, want %d", rem, 2*(aradAdventureSlotDurationS-25))
+	}
+	if rem := protocol.AradAdventureClientRemainSeconds(slot, wantEnd); rem != 0 {
+		t.Fatalf("client remain at endUnix = %d, want 0", rem)
+	}
+
+	// 2. Stop subjugation clears all timer fields including Extra.
+	stopReq := make([]byte, 8)
+	binary.LittleEndian.PutUint32(stopReq[0:4], 1)
+	binary.LittleEndian.PutUint32(stopReq[4:8], 30001)
+	if _, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugStop, stopReq, now.Add(5*time.Second)); err != nil {
+		t.Fatalf("stop failed: %v", err)
+	}
+	st, _, err := loadAdventureClub(ctx, store, acctID, now.Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("load after stop: %v", err)
+	}
+	s0 := st.AradTabs[0].Slots[0]
+	if s0.State != 0 || s0.StartTime != 0 || s0.EndTime != 0 || s0.RewardCnt != 0 || s0.Extra != 0 {
+		t.Fatalf("stop did not clear slot timer fields: %+v", s0)
+	}
+
+	// 3. Legacy running slot (RewardCnt=60, Extra=0) is auto-repaired on load before EndTime.
+	st.AradTabs[0].Slots[0].State = 1
+	st.AradTabs[0].Slots[0].StartTime = nowUnix
+	st.AradTabs[0].Slots[0].EndTime = wantEnd
+	st.AradTabs[0].Slots[0].RewardCnt = aradAdventureSlotDurationS
+	st.AradTabs[0].Slots[0].Extra = 0
+	if err := saveAdventureClub(store, acctID, st); err != nil {
+		t.Fatalf("save legacy slot: %v", err)
+	}
+	repaired, _, err := loadAdventureClub(ctx, store, acctID, now.Add(15*time.Second))
+	if err != nil {
+		t.Fatalf("load legacy slot: %v", err)
+	}
+	rs := repaired.AradTabs[0].Slots[0]
+	if rs.State != 1 || rs.RewardCnt != 0 || rs.Extra != wantEnd {
+		t.Fatalf("legacy running slot not repaired: %+v", rs)
+	}
+	if rem := protocol.AradAdventureClientRemainSeconds(rs, nowUnix+15); rem != int32(2*(aradAdventureSlotDurationS-15)) {
+		t.Fatalf("repaired slot client remain at +15s = %d, want %d", rem, 2*(aradAdventureSlotDurationS-15))
+	}
+}

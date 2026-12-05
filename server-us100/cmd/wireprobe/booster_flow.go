@@ -144,7 +144,7 @@ func stackableSlotType(src catalog.LootCatalog, tpl uint32) string {
 		return inventory.EmblemBagCategory
 	}
 	switch tpl {
-	case 10327281, 10327282, 10327283, 10327286, 590006231, 590006232,
+	case 10307438, 50052385, 10327281, 10327282, 10327283, 10327286, 590006231, 590006232,
 		catalog.SpacetimeTicketBound, catalog.SpacetimeTicketAccount:
 		return "[material]"
 	case 590006264:
@@ -154,20 +154,26 @@ func stackableSlotType(src catalog.LootCatalog, tpl uint32) string {
 }
 
 func localCatalogEntry(src catalog.LootCatalog, tpl, qty uint32) catalog.LootItem {
+	st := stackableSlotType(src, tpl)
 	limit := uint32(1000)
+	if inventory.IsMaterialCategory(st) {
+		limit = inventory.DefaultMaterialStackLimit
+	}
 	if qty > limit {
 		limit = qty
 	}
 	if existing, ok := src.Items[tpl]; ok && existing.Kind == "stackable" {
-		if existing.StackLimit < limit {
+		if existing.StackLimit == 0 {
 			existing.StackLimit = limit
+		} else if existing.StackLimit < qty {
+			existing.StackLimit = qty
 		}
 		return existing
 	}
 	return catalog.LootItem{
 		ID:            tpl,
 		Kind:          "stackable",
-		StackableType: stackableSlotType(src, tpl),
+		StackableType: st,
 		StackLimit:    limit,
 	}
 }
@@ -185,6 +191,9 @@ func localCatalogEntryWithHint(src catalog.LootCatalog, r inventory.BagRules, tp
 		st = "[throw]"
 	}
 	item.StackableType = st
+	if inventory.IsMaterialCategory(st) && item.StackLimit < inventory.DefaultMaterialStackLimit {
+		item.StackLimit = inventory.DefaultMaterialStackLimit
+	}
 	return item
 }
 

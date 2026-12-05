@@ -291,18 +291,25 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 		))
 	}
 	if start, end, ok := pol.SummerAttendance.ActiveWindow(now); ok {
+		// Event 612 is not in event/eventlistwindow.evt, so NOTI 108 owns its
+		// calendar title and link ("summer attendance window" from
+		// ui/event/informationbuttoninfo.evn) so clicking the calendar bar opens
+		// the localized Summer Attendance UI instead of an empty EventDesignWindow.
 		entry := makeEntry(protocol.EventIDSummerAttendance, 3, "Summer Attendance", "Daily Playtime",
 			"Summer Attendance", "Play for 30 minutes to claim a daily gift.",
 			"Eligible dungeon clears add 1 minute.", "Up to 4 days per week; milestones at 4/8/12/16 days.")
 		entry.StartTime, entry.EndTime = int32(start.Unix()), int32(end.Unix())
+		entry.Link = "summer attendance window"
 		entries = append(entries, entry)
 	}
 	if len(checkedLegacy) >= 1 && checkedLegacy[0] {
 		if start, end, ok := pol.HalloweenForest.ActiveWindow(now); ok {
 			// Event 157 owns the native quest state, not a second calendar
 			// listing. 651 is the visible event and enables the source NPC.
+			// Leave NOTI 108 Title empty so main.xui/cal.xui preserve native
+			// UTF-16LE TitleString (<20::us100_hw651_title> = "鬼怪抓捕行动").
 			entries = append(entries, protocol.ActiveEventEntry{EventID: uint16(protocol.EventNPCReturnItem)})
-			entry := makeEntry(protocol.HalloweenForestEventID, 4, "Goblin Hunt", "Halloween",
+			entry := makeEntry(protocol.HalloweenForestEventID, 4, "", "Halloween",
 				"Defeat 20 Wisps in optimal-level dungeons.", "Visit Sau in Seria's Room to enter the forest.")
 			entry.StartTime, entry.EndTime = int32(start.Unix()), int32(end.Unix())
 			entry.Link = "Live/Event/Kor/2022/1027_Halloween/cal.xui"

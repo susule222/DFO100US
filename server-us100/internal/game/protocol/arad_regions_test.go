@@ -79,7 +79,8 @@ func TestAradAdventureBoardAndSpecialShopBinaryLayouts(t *testing.T) {
 		AreaID:     30001,
 		StartTime:  1000,
 		EndTime:    1060,
-		RewardCnt:  60,
+		RewardCnt:  0,
+		Extra:      1060,
 		PartyPower: 15000,
 		ClearCount: 3,
 		Traits:     [5]uint32{1, 15, 20, 0, 0},
@@ -108,6 +109,21 @@ func TestAradAdventureBoardAndSpecialShopBinaryLayouts(t *testing.T) {
 	}
 	if got := binary.LittleEndian.Uint32(board[slotBase+0x10 : slotBase+0x14]); got != 1060 {
 		t.Fatalf("slot+0x10 EndTime=%d want 1060", got)
+	}
+	if got := binary.LittleEndian.Uint32(board[slotBase+0x14 : slotBase+0x18]); got != 0 {
+		t.Fatalf("slot+0x14 RewardCnt=%d want 0", got)
+	}
+	if got := binary.LittleEndian.Uint32(board[slotBase+0x18 : slotBase+0x1c]); got != 1060 {
+		t.Fatalf("slot+0x18 Extra=%d want 1060", got)
+	}
+	if rem := AradAdventureClientRemainSeconds(tabs[0].Slots[0], 1000); rem != 120 {
+		t.Fatalf("client remain at t=1000: got %d want 120", rem)
+	}
+	if rem := AradAdventureClientRemainSeconds(tabs[0].Slots[0], 1030); rem != 60 {
+		t.Fatalf("client remain at t=1030: got %d want 60", rem)
+	}
+	if rem := AradAdventureClientRemainSeconds(tabs[0].Slots[0], 1060); rem != 0 {
+		t.Fatalf("client remain at t=1060: got %d want 0", rem)
 	}
 	if got := binary.LittleEndian.Uint32(board[slotBase+0x28 : slotBase+0x2c]); got != 3 {
 		t.Fatalf("slot+0x28 ClearCount=%d want 3", got)

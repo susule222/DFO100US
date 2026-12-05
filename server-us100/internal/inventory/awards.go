@@ -114,7 +114,7 @@ func (a *Awarder) GrantMaterial(raw json.RawMessage, id, amount uint32) (json.Ra
 	if e != nil {
 		return nil, r, e
 	}
-	limit := uint32(1000)
+	limit := DefaultMaterialStackLimit
 	if amount > limit {
 		limit = amount
 	}

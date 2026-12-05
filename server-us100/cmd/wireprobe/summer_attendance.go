@@ -109,7 +109,7 @@ func legacyOptimalClear(run *dungeon.Session, level byte) bool {
 		return false
 	}
 	d := run.Definition
-	return level >= 17 && !d.Tutorial && !d.NoFatigue && !d.IsLostLand() && run.Maze.Quest == 0 &&
+	return level >= 17 && !d.Tutorial && !d.NoFatigue && !d.IsLostLand() &&
 		uint32(level) >= d.MinimumLevel && d.BasisLevel != 0 && uint32(level) <= d.BasisLevel+5
 }
 

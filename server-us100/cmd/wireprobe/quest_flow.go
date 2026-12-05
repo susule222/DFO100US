@@ -266,6 +266,10 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		if err != nil || !ready {
 			return nil, err
 		}
+	case quest.ClearNamedQuest:
+		if _, err := w.quests.RefreshLedger(ctx, w.role); err != nil {
+			return nil, err
+		}
 	case "look-cinematic-client-gated-v1", "question-client-gated-v1", "use-item-client-gated-v1", "play-only-client-gated-v1", "client-gated-v1":
 		// Already ready at Progress=0 (including in-dungeon [look cinematic]
 		// scenario quests); fall through to emit NOTI 291 confirmation.

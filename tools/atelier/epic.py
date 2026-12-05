@@ -5,13 +5,14 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 
 from PIL import Image
-from PySide6.QtCore import QObject, QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPalette
 from PySide6.QtWidgets import (QApplication,QComboBox,QDialog,QFileDialog,QFormLayout,QFrame,
     QHBoxLayout,QLabel,QLineEdit,QListWidget,QListWidgetItem,QMessageBox,QPushButton,
-    QScrollArea,QSpinBox,QTabWidget,QVBoxLayout,QWidget)
+    QScrollArea,QSizePolicy,QSpinBox,QTabWidget,QVBoxLayout,QWidget)
 
 import core
 from activity_page import ActivityCenterPage
@@ -87,6 +88,42 @@ def panel(title):
     return p,layout
 
 
+class ElidedLabel(QLabel):
+    """Single-line QLabel that never forces its parent window to grow horizontally."""
+
+    def __init__(self, text='', parent=None):
+        super().__init__(parent)
+        self._full_text = ''
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+        self.setText(text)
+
+    def text(self):
+        return self._full_text
+
+    def setText(self, text):
+        self._full_text = str(text or '')
+        self.setToolTip(self._full_text)
+        self._update_elided()
+
+    def _update_elided(self):
+        avail = max(40, self.width() - 4)
+        elided = self.fontMetrics().elidedText(self._full_text, Qt.ElideRight, avail)
+        super().setText(elided)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        return QSize(0, hint.height())
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        return QSize(min(hint.width(), 240), hint.height())
+
+
 class WorkerSignals(QObject):
     done=Signal(bool,str)
 
@@ -151,6 +188,142 @@ class EpicWindow(LauncherMainWindow):
         self._apply_lv100_artwork()
         _enable_dark_titlebar(self)
         self._refresh_resource_ui()
+        # Keep status bar and dynamic labels from ever forcing QMainWindow wider.
+        sb = self.statusBar()
+        sb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        sb.setMinimumWidth(0)
+        self._preferred_size = None
+        self._screen_baseline = None
+        self._display_clamped = False
+        self._restoring_geometry = False
+        self._user_resizing = False
+        self._display_guard_until = 0.0
+        self._hook_screen_geometry_guard()
+
+    def _hook_screen_geometry_guard(self):
+        """Restore the launcher's normal size if DFO.exe temporarily changes desktop resolution or DPI."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        self._screen_baseline = screen.availableGeometry().size()
+        try:
+            screen.geometryChanged.connect(self._on_screen_geometry_changed)
+            screen.availableGeometryChanged.connect(self._on_screen_geometry_changed)
+            if hasattr(screen, 'logicalDotsPerInchChanged'):
+                screen.logicalDotsPerInchChanged.connect(self._on_screen_geometry_changed)
+        except Exception:
+            pass
+
+    def _on_screen_geometry_changed(self, *_):
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None or self._preferred_size is None:
+            return
+        avail = screen.availableGeometry().size()
+        if self._screen_baseline is None:
+            self._screen_baseline = avail
+            return
+        # If DFO.exe switched the desktop to a smaller fullscreen resolution, mark as clamped.
+        if avail.width() < self._preferred_size.width() or avail.height() < self._preferred_size.height():
+            self._display_clamped = True
+            return
+        # Desktop resolution returned to normal -> restore the user's preferred launcher size.
+        if self._display_clamped and not self.isMaximized() and not self.isMinimized():
+            self._display_clamped = False
+            self._restore_preferred_size(avail)
+            QTimer.singleShot(250, self._restore_preferred_size)
+        elif not self.isMaximized() and not self.isMinimized() and self.size() != self._preferred_size:
+            self._restore_preferred_size(avail)
+            QTimer.singleShot(250, self._restore_preferred_size)
+
+    def _restore_preferred_size(self, avail=None):
+        if self._preferred_size is None or self.isMaximized() or self.isMinimized():
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        avail_rect = screen.availableGeometry() if screen else None
+        if avail is None:
+            avail = avail_rect.size() if avail_rect is not None else self._preferred_size
+        target_w = min(self._preferred_size.width(), max(640, avail.width() - 16))
+        target_h = min(self._preferred_size.height(), max(480, avail.height() - 32))
+        need_resize = (self.width() != target_w or self.height() != target_h)
+        self._restoring_geometry = True
+        try:
+            if need_resize:
+                self.resize(target_w, target_h)
+            if avail_rect is not None and self.isVisible():
+                g = self.frameGeometry()
+                nx = max(avail_rect.left(), min(g.left(), avail_rect.right() - max(100, g.width())))
+                ny = max(avail_rect.top(), min(g.top(), avail_rect.bottom() - max(100, g.height())))
+                if nx != g.left() or ny != g.top():
+                    self.move(nx, ny)
+        finally:
+            self._restoring_geometry = False
+
+    def nativeEvent(self, eventType, message):
+        if sys.platform == 'win32' and eventType in (b'windows_generic_MSG', 'windows_generic_MSG'):
+            try:
+                import ctypes
+                from ctypes import wintypes
+                msg = wintypes.MSG.from_address(int(message))
+                wm = msg.message
+                if wm == 0x0231:  # WM_ENTERSIZEMOVE
+                    self._user_resizing = True
+                elif wm == 0x0232:  # WM_EXITSIZEMOVE
+                    self._user_resizing = False
+                    if (
+                        self.isVisible()
+                        and not self.isMaximized()
+                        and not self.isMinimized()
+                        and not self._display_clamped
+                        and time.monotonic() >= self._display_guard_until
+                    ):
+                        self._preferred_size = QSize(self.size())
+                elif wm in (0x007E, 0x02E0):  # WM_DISPLAYCHANGE, WM_DPICHANGED
+                    self._display_guard_until = time.monotonic() + 2.5
+                    self._display_clamped = True
+                    QTimer.singleShot(0, self._on_screen_geometry_changed)
+                    QTimer.singleShot(300, self._on_screen_geometry_changed)
+                    QTimer.singleShot(900, self._on_screen_geometry_changed)
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            if self._display_clamped or time.monotonic() < self._display_guard_until:
+                QTimer.singleShot(50, self._on_screen_geometry_changed)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._preferred_size is None and not self.isMaximized():
+            self._preferred_size = QSize(self.size())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._restoring_geometry or self.isMaximized() or self.isMinimized():
+            return
+        # Only record user-driven resizes when the desktop wasn't temporarily shrunk or shifted by DFO.exe.
+        screen = self.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry().size() if screen else None
+        if avail is not None and self._preferred_size is not None:
+            if avail.width() < self._preferred_size.width() or avail.height() < self._preferred_size.height():
+                self._display_clamped = True
+                return
+        if self._preferred_size is not None and time.monotonic() < self._display_guard_until:
+            self._display_clamped = True
+            QTimer.singleShot(150, self._on_screen_geometry_changed)
+            return
+        if (
+            self._preferred_size is not None
+            and QApplication.platformName() == 'windows'
+            and not self._user_resizing
+            and not self.isActiveWindow()
+        ):
+            self._display_clamped = True
+            QTimer.singleShot(200, self._on_screen_geometry_changed)
+            return
+        if self.isVisible():
+            self._preferred_size = QSize(self.size())
 
     def _on_wallpaper_changed(self,*_):
         key=self.wallpaper_combo.currentData() or 'wisdom'
@@ -363,20 +536,23 @@ class EpicWindow(LauncherMainWindow):
             else:
                 gm_txt='旧版不支持'
             stack_line=f'\n网络栈：{summary["stack_summary"]}' if summary.get('stack_summary') else ''
-            self.gateway_label.setText('网关在线  /  '+state['address']+stack_line+'\nGM 发放：'+gm_txt)
+            full_gw='网关在线  /  '+state['address']+stack_line+'\nGM 发放：'+gm_txt
+            self.gateway_label.setText('网关在线  /  '+state['address']+'\nGM：'+gm_txt)
+            self.gateway_label.setToolTip(full_gw)
         else:
             self.gateway_label.setText('网关离线\n可一键启动或仅启动网关')
+            self.gateway_label.setToolTip('')
         if hasattr(self,'home_srv_badge'):
             if state:
                 pid=state.get('pid','-')
-                acct_tag=f'  ·  账号 {state["account"]}' if state.get('account') else ''
-                stack_tag=f'  ·  {summary["stack_summary"]}' if summary.get('stack_summary') else ''
+                acct_tag=f' · 账号 {state["account"]}' if state.get('account') else ''
+                stack_tag=f' · {summary["stack_summary"]}' if summary.get('stack_summary') else ''
                 self.home_srv_badge.setText('● 运行中')
                 self.home_srv_badge.setStyleSheet(
                     'color:#4ade80;font-size:12px;font-weight:bold;background:rgba(34,197,94,0.16);'
                     'border:1px solid rgba(74,222,128,0.45);border-radius:8px;padding:3px 10px;'
                 )
-                self.home_srv_detail.setText(f'网关地址 {state["address"]}{acct_tag}  ·  PID {pid}{stack_tag}  ·  GM：{gm_txt}')
+                self.home_srv_detail.setText(f'网关 {state["address"]}{acct_tag} · PID {pid}{stack_tag} · GM：{gm_txt}')
                 self.srv_start_btn.setEnabled(False)
                 self.srv_restart_btn.setEnabled(True)
                 self.srv_stop_btn.setEnabled(True)
@@ -391,6 +567,8 @@ class EpicWindow(LauncherMainWindow):
                 self.srv_restart_btn.setEnabled(False)
                 self.srv_stop_btn.setEnabled(False)
         self.refresh_delivery(state)
+        if getattr(self, '_display_clamped', False):
+            self._on_screen_geometry_changed()
 
     def _on_start_server_clicked(self):
         self.start_work('正在启动本地 100 级服务端网关…', lambda: core.login(True))
@@ -610,7 +788,7 @@ class EpicWindow(LauncherMainWindow):
         sl.addWidget(s_title)
         self.home_srv_badge=QLabel('● 检测中')
         sl.addWidget(self.home_srv_badge)
-        self.home_srv_detail=QLabel('正在检测本地网关状态…')
+        self.home_srv_detail=ElidedLabel('正在检测本地网关状态…')
         self.home_srv_detail.setStyleSheet('font-size:12px;color:#d6cbb7;border:none;background:transparent;')
         sl.addWidget(self.home_srv_detail,1)
 
@@ -657,7 +835,7 @@ class EpicWindow(LauncherMainWindow):
         pvf_row=QHBoxLayout();pvf_row.setSpacing(8)
         lp=QLabel('PVF 脚本源:');lp.setStyleSheet('color:#d4c6a8;border:none;background:transparent;')
         pvf_row.addWidget(lp)
-        self.pvf_status_lbl=QLabel('检测中…');self.pvf_status_lbl.setWordWrap(True)
+        self.pvf_status_lbl=ElidedLabel('检测中…')
         pvf_row.addWidget(self.pvf_status_lbl,1)
         pvf_row.addWidget(btn('自动最新',self._use_auto_pvf))
         pvf_row.addWidget(btn('选择 PVF…',self._choose_pvf))
@@ -669,7 +847,7 @@ class EpicWindow(LauncherMainWindow):
         npk_row=QHBoxLayout();npk_row.setSpacing(8)
         ln=QLabel('NPK 资源包:');ln.setStyleSheet('color:#d4c6a8;border:none;background:transparent;')
         npk_row.addWidget(ln)
-        self.npk_status_lbl=QLabel('检测中…');self.npk_status_lbl.setWordWrap(True)
+        self.npk_status_lbl=ElidedLabel('检测中…')
         self.npk_status_lbl.setStyleSheet('color:#82cabc;font-size:12px;border:none;background:transparent;')
         npk_row.addWidget(self.npk_status_lbl,1)
         npk_row.addWidget(btn('自动客户端',self._use_auto_npk))
@@ -899,6 +1077,6 @@ def main():
     try:
         win=EpicWindow()
         size=app.primaryScreen().availableGeometry()
-        win.resize(min(1180,size.width()-24),min(760,size.height()-48))
+        win.resize(min(1340,size.width()-24),min(780,size.height()-48))
         win.show();app.exec()
     finally:lock.close()

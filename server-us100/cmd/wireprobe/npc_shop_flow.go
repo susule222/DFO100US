@@ -434,7 +434,11 @@ func shopCatalogLootEntry(base catalog.LootCatalog, rules inventory.BagRules, id
 	st := resolveType(entry.StackType)
 	sl := entry.StackLimit
 	if sl == 0 {
-		sl = 1000
+		if inventory.IsMaterialCategory(st) {
+			sl = inventory.DefaultMaterialStackLimit
+		} else {
+			sl = 1000
+		}
 		if entry.StackType == "[booster]" || entry.StackType == "[booster selection]" {
 			sl = 100
 		}

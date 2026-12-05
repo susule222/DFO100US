@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -144,7 +145,14 @@ func TestWisdomNativeProtectedIntAndRoomReader(t *testing.T) {
 func TestWisdomNativeArcadeEndToEndProgressionAndSettlement(t *testing.T) {
 	profilePath := filepath.Join("..", "..", "..", "runtime", "legacy-events-batch-20261130",
 		"combined-preview-r76-verified", "wisdom-combined-profile.json")
-	rt, err := loadWisdomPreviewWithClientDir(profilePath, `D:\DNF\client\100US\DFO`)
+	clientDir := `D:\DNF\client\100US\DFO`
+	if _, err := os.Stat(profilePath); err != nil {
+		t.Skipf("paired Wisdom preview profile not present: %v", err)
+	}
+	if _, err := os.Stat(clientDir); err != nil {
+		t.Skipf("live client directory not present: %v", err)
+	}
+	rt, err := loadWisdomPreviewWithOptions(profilePath, clientDir, true)
 	if err != nil {
 		t.Fatalf("loadWisdomPreview failed: %v", err)
 	}

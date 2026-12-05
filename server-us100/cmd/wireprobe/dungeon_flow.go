@@ -607,7 +607,8 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	if ev := w.eventPolicy(); ev.HellParty.Enabled {
 		s.AssignRandomHell(seed, ev.HellParty.TriggerChance, ev.HellParty.MinDungeonLevel)
 	}
-	w.addHalloweenWisp(s, time.Now())
+	w.addHalloweenWisp(s, now)
+	campfirePackets := w.addCampfireEmber(s, now)
 	w.dungeonStatusSynced = false
 	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: s.Monsters})
 	if e != nil {
@@ -649,6 +650,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss, HasRandomHell: s.HasHellRoom, RandomHell: s.HellRoom})},
 		{"dungeon_start_map_sent", 0, 29, start},
 	}...)
+	plan = append(plan, campfirePackets...)
 	return s, plan, nil
 }
 
@@ -740,7 +742,11 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	w.stopWisdomNativeArcadeTap()
 	w.wisdomEntryPermit, w.wisdomEntryRun = wisdomEntryPermit{}, ""
 	w.wisdomTerminalPickup, w.wisdomTerminalArcade = nil, nil
-	return []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}, {"dungeon_return_users", 0, 24, area}}, nil
+	plan := []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}, {"dungeon_return_users", 0, 24, area}}
+	if w.activeDungeon != nil && w.activeDungeon.CampfireSpawned {
+		plan = append(plan, w.halloweenDailySync(time.Now())...)
+	}
+	return plan, nil
 }
 
 func (w *worldSession) returnFromDungeonSelection(p []byte) ([]outboundPacket, error) {
@@ -837,6 +843,9 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return w.finishHalloweenWispDeath(ctx, spawnSeason, uint16(r.Entity), now)
+	}
+	if campfireEmberInRoom(w.activeDungeon, uint16(r.Entity)) {
+		return w.finishCampfireEmberDeath(uint16(r.Entity))
 	}
 	// A monster the boss took with it is confirmed dead so the room can
 	// clear, but it was not killed by this character: it pays no drops and
@@ -1054,8 +1063,11 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	if wisdomMove && (next.RunID != w.wisdomEntryRun || next.Room.Map != catalog.WisdomDungeonBoss || !next.Room.Boss) {
 		return nil, nil, fmt.Errorf("paid Wisdom route did not reach the pinned terminal map")
 	}
+	var campfirePackets []outboundPacket
 	if _, seen := w.activeDungeon.Visited[next.Room.Map]; !seen {
-		w.addHalloweenWisp(next, time.Now())
+		now := time.Now()
+		w.addHalloweenWisp(next, now)
+		campfirePackets = w.addCampfireEmber(next, now)
 	}
 	var seed uint32
 	if e = binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
@@ -1078,7 +1090,9 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	if e != nil {
 		return nil, nil, e
 	}
-	return next, []outboundPacket{{"dungeon_move_ack", 1, 45, []byte{1}}, {"dungeon_next_map_sent", 0, 29, body}}, nil
+	plan := []outboundPacket{{"dungeon_move_ack", 1, 45, []byte{1}}, {"dungeon_next_map_sent", 0, 29, body}}
+	plan = append(plan, campfirePackets...)
+	return next, plan, nil
 }
 
 func (w *worldSession) toggleFatigueExpress(ctx context.Context, p []byte, now time.Time) ([]outboundPacket, bool, error) {

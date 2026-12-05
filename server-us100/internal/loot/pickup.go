@@ -2,6 +2,7 @@ package loot
 
 import (
 	"context"
+	"crypto/sha256"
 	"dfolan/internal/catalog"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
@@ -50,6 +51,45 @@ func (s *Service) BootstrapWithAccountMaterials(role storage.Character, accountM
 	}
 	rows := inventory.MergeAccountCubeSoulRows(b.Rows(), accountMaterials)
 	return protocol.US224InventoryRestoreWithExpansion(b.ExpandedSlots, rows)
+}
+
+// ConsolidateMaterialStacksOnEntry merges any legacy split same-template stacks
+// in the [material] / [material expert job] tabs (e.g. Abyss Fragment 10307438
+// split by the former 1000-cap) and persists the consolidated bag once.
+func (s *Service) ConsolidateMaterialStacksOnEntry(ctx context.Context, role storage.Character) storage.Character {
+	if s == nil || s.Store == nil || role.ID == 0 || role.ConfigVersion != s.Catalog.Source.Checksum {
+		return role
+	}
+	b, err := inventory.ReadBag(role.State)
+	if err != nil || !b.ConsolidateMaterialStacks(s.BagRules, s.Catalog) {
+		return role
+	}
+	sum := sha256.Sum256(role.State)
+	key := fmt.Sprintf("consolidate-materials:%x", sum[:8])
+	model := s.Rules.Model
+	if model == "" {
+		model = "US224-material-consolidate-v1"
+	}
+	saved, _, err := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID,
+		s.Catalog.Source.Checksum, key, model,
+		func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+			curBag, e := inventory.ReadBag(current.State)
+			if e != nil {
+				return nil, nil, e
+			}
+			curBag.ConsolidateMaterialStacks(s.BagRules, s.Catalog)
+			updated, e := inventory.SaveBag(current.State, curBag)
+			if e != nil {
+				return nil, nil, e
+			}
+			receipt, e := json.Marshal(map[string]any{"consolidated": true})
+			return updated, receipt, e
+		})
+	if err != nil {
+		return role
+	}
+	saved.WireID = role.WireID
+	return saved
 }
 
 // ResolvePickup verifies the same owned scene object and request geometry

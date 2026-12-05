@@ -28,6 +28,118 @@ type BagRules struct {
 	QuickSlots [2]uint16 `json:"quick_slots,omitempty"`
 }
 
+// DefaultMaterialStackLimit is the US100 stack limit for [material] and
+// [material expert job] items that omit an explicit [stack limit] tag in PVF
+// (such as Abyss Fragment 10307438 and 50052385). The US100 client UI renders
+// uint32 stack counts across 3 digit-width tiers (<10k, 10k..99999, 100k+ at
+// 0x143255b72..0x143255cda).
+const DefaultMaterialStackLimit uint32 = 999999
+
+func IsMaterialCategory(cat string) bool {
+	return cat == "[material]" || cat == "[material expert job]"
+}
+
+// DefaultStackLimitForCategory returns the fallback stack limit when an item
+// has no explicit PVF [stack limit] (StackLimit == 0).
+func (r BagRules) DefaultStackLimitForCategory(cat string) uint32 {
+	if IsMaterialCategory(cat) {
+		if r.MissingStackLimit > DefaultMaterialStackLimit {
+			return r.MissingStackLimit
+		}
+		return DefaultMaterialStackLimit
+	}
+	return r.MissingStackLimit
+}
+
+// IsMaterialSlot reports whether slot falls inside the [material] or
+// [material expert job] tab ranges configured in rules.
+func (r BagRules) IsMaterialSlot(slot uint16) bool {
+	for _, cat := range []string{"[material]", "[material expert job]"} {
+		if rng, ok := r.Slots[cat]; ok && rng[0] != 0 && slot >= rng[0] && slot <= rng[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// ConsolidateMaterialStacks merges duplicate same-template stacks inside the
+// [material] and [material expert job] tabs up to each template's effective
+// stack limit, preserving the primary slot and any sort/safety locks.
+func (b *Bag) ConsolidateMaterialStacks(r BagRules, c catalog.LootCatalog) bool {
+	if b == nil || len(b.Items) < 2 {
+		return false
+	}
+	changed := false
+	for _, cat := range []string{"[material]", "[material expert job]"} {
+		rng, ok := r.Slots[cat]
+		if !ok || rng[0] == 0 || rng[1] < rng[0] {
+			continue
+		}
+		var indices []int
+		for i, it := range b.Items {
+			if it.Slot >= rng[0] && it.Slot <= rng[1] && it.Amount > 0 {
+				indices = append(indices, i)
+			}
+		}
+		if len(indices) < 2 {
+			continue
+		}
+		// Order by slot ascending, preferring sort-locked stacks as primary
+		// anchors when a locked and unlocked stack share a template.
+		sort.Slice(indices, func(a, cIdx int) bool {
+			ia, ib := b.Items[indices[a]], b.Items[indices[cIdx]]
+			if ia.SortLocked != ib.SortLocked {
+				return ia.SortLocked
+			}
+			return ia.Slot < ib.Slot
+		})
+		for pos := 0; pos < len(indices); pos++ {
+			dstIdx := indices[pos]
+			if b.Items[dstIdx].Amount == 0 {
+				continue
+			}
+			tpl := b.Items[dstIdx].Template
+			limit := r.DefaultStackLimitForCategory(cat)
+			if item, ok := c.Items[tpl]; ok && item.Kind == "stackable" && item.StackLimit > 0 {
+				limit = item.StackLimit
+			}
+			for next := pos + 1; next < len(indices); next++ {
+				srcIdx := indices[next]
+				if b.Items[srcIdx].Amount == 0 || b.Items[srcIdx].Template != tpl {
+					continue
+				}
+				if b.Items[dstIdx].Amount >= limit {
+					break
+				}
+				space := limit - b.Items[dstIdx].Amount
+				take := b.Items[srcIdx].Amount
+				if take > space {
+					take = space
+				}
+				b.Items[dstIdx].Amount += take
+				b.Items[dstIdx].SortLocked = b.Items[dstIdx].SortLocked || b.Items[srcIdx].SortLocked
+				if b.Items[dstIdx].ItemLock == 0 && b.Items[srcIdx].ItemLock != 0 {
+					b.Items[dstIdx].ItemLock = b.Items[srcIdx].ItemLock
+					b.Items[dstIdx].UnlockAt = b.Items[srcIdx].UnlockAt
+				}
+				b.Items[srcIdx].Amount -= take
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return false
+	}
+	kept := b.Items[:0]
+	for _, it := range b.Items {
+		if it.Amount > 0 {
+			kept = append(kept, it)
+		}
+	}
+	b.Items = kept
+	return true
+}
+
 // Quick reports whether a slot is part of the quick-use belt.
 func (r BagRules) Quick(slot uint16) bool {
 	return r.QuickSlots != [2]uint16{} && slot >= r.QuickSlots[0] && slot <= r.QuickSlots[1]
@@ -1268,7 +1380,7 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 	}
 	limit := item.StackLimit
 	if limit == 0 {
-		limit = r.MissingStackLimit
+		limit = r.DefaultStackLimitForCategory(category)
 	}
 	if amount > limit {
 		return b, 0, fmt.Errorf("award exceeds stack limit")
@@ -1283,6 +1395,57 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 			b.Items[i].Amount += amount
 			return b, row.Slot, nil
 		}
+	}
+	// If existing partial stacks hold part of the award and a free slot can
+	// take the remainder, top up existing stacks up to limit before allocating
+	// a new slot (all-or-nothing: check capacity before mutating).
+	var partialIdx []int
+	var partialCap uint64
+	for i, row := range b.Items {
+		if row.Template == id && row.Slot >= slots[0] && row.Slot <= slots[1] && row.Amount < limit {
+			partialIdx = append(partialIdx, i)
+			partialCap += uint64(limit - row.Amount)
+		}
+	}
+	if len(partialIdx) > 0 {
+		var freeSlots []uint16
+		for n := uint32(slots[0]); n <= uint32(slots[1]); n++ {
+			slot := uint16(n)
+			if !occupied[slot] {
+				freeSlots = append(freeSlots, slot)
+			}
+		}
+		if partialCap+uint64(len(freeSlots))*uint64(limit) < uint64(amount) {
+			return b, 0, fmt.Errorf("bag category is full")
+		}
+		rem := amount
+		var lastSlot uint16
+		for _, i := range partialIdx {
+			if rem == 0 {
+				break
+			}
+			space := limit - b.Items[i].Amount
+			take := rem
+			if take > space {
+				take = space
+			}
+			b.Items[i].Amount += take
+			rem -= take
+			lastSlot = b.Items[i].Slot
+		}
+		for _, slot := range freeSlots {
+			if rem == 0 {
+				break
+			}
+			take := rem
+			if take > limit {
+				take = limit
+			}
+			b.Items = append(b.Items, BagItem{Slot: slot, Template: id, Amount: take})
+			rem -= take
+			lastSlot = slot
+		}
+		return b, lastSlot, nil
 	}
 	for n := uint32(slots[0]); n <= uint32(slots[1]); n++ {
 		slot := uint16(n)

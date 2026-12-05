@@ -33,6 +33,7 @@ type Session struct {
 	DynamicEntities  map[uint16]bool
 	DynamicBosses    map[uint16]bool
 	NextPassiveSeq   uint16
+	CampfireSpawned  bool
 	completionTarget uint16
 	completed        bool
 }
