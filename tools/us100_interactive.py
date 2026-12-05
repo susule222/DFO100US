@@ -11,6 +11,7 @@
 再留下占着 7001 的孤儿服务端；客户端**不进** Job，退出时照旧保留。
 """
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
@@ -350,6 +351,15 @@ def main():
             '-tutorial-routes', str(TUTORIAL / 'routes.json'),
             '-tutorial-dungeons', str(TUTORIAL / 'dungeons.json'),
             '-solo-party-bootstrap']
+    if os.environ.get('TOWN_AUCTION', '1') != '0':
+        try:
+            if ipaddress.ip_address(LISTEN_HOST).is_loopback:
+                cmd.append('-town-auction-pilot')
+                log('town material auction enabled (loopback)')
+            else:
+                log('town material auction skipped: non-loopback listen host %s' % LISTEN_HOST)
+        except ValueError:
+            log('town material auction skipped: invalid listen host %s' % LISTEN_HOST)
     legacy_batch = ROOT / 'runtime' / 'legacy-events-batch-20261130'
     legacy_profile = legacy_batch / 'combined-preview-r76-verified' / 'wisdom-combined-profile.json'
     legacy_schedule = legacy_batch / 'combined-preview-r76-verified' / 'batch-schedule.json'

@@ -17,6 +17,7 @@ const (
 type PassMailboxListEntry struct {
 	ID               uint64
 	Template, Amount uint32
+	Gold             uint32
 	Label, Body      string
 }
 
@@ -51,15 +52,26 @@ func WisdomPreviewMailboxFullList(rows []PassMailboxListEntry) ([]byte, error) {
 	return previewMailboxFullList(rows, 213, 63*1024)
 }
 
+// UnifiedLiveMailboxFullList encodes a combined live inbox snapshot (up to the
+// u8 count ceiling 255) merging legacy event rewards with town auction deliveries.
+func UnifiedLiveMailboxFullList(rows []PassMailboxListEntry) ([]byte, error) {
+	return previewMailboxFullList(rows, 255, 63*1024)
+}
+
 func previewMailboxFullList(rows []PassMailboxListEntry, maxRows, maxBytes int) ([]byte, error) {
 	const mailItemSize = 0xb1
+	if maxRows > 255 {
+		maxRows = 255
+	}
 	if len(rows) > maxRows {
 		return nil, fmt.Errorf("too many pass mailbox entries")
 	}
 	seen := make(map[uint64]bool, len(rows))
 	p := []byte{byte(len(rows)), 0}
 	for _, x := range rows {
-		if x.ID == 0 || x.ID == ^uint64(0) || seen[x.ID] || x.Template == 0 || x.Template == ^uint32(0) || x.Amount == 0 ||
+		validItem := x.Template != 0 && x.Template != ^uint32(0) && x.Amount != 0 && x.Gold == 0
+		validGold := x.Template == 0 && x.Amount == 0 && x.Gold != 0
+		if x.ID == 0 || x.ID == ^uint64(0) || seen[x.ID] || (!validItem && !validGold) ||
 			!mailPreviewASCII(x.Label, 30) || !mailPreviewASCII(x.Body, 513) {
 			return nil, fmt.Errorf("invalid ordinary pass mailbox row")
 		}
@@ -68,7 +80,7 @@ func previewMailboxFullList(rows []PassMailboxListEntry, maxRows, maxBytes int) 
 		// ordinary construction flag, amount, 11 reserved bytes.
 		p = binary.LittleEndian.AppendUint64(p, x.ID)
 		p = append(add32(p, uint32(len(x.Label))), x.Label...)
-		p = add32(p, 0)
+		p = add32(p, x.Gold)
 		p = add32(p, x.Template)
 		p = append(p, 0)
 		p = add32(p, x.Amount)

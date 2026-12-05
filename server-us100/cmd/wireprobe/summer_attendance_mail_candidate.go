@@ -148,16 +148,43 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 			}
 			items = append(items, item)
 		}
-		var list []byte
-		if scope.Wisdom == nil && scope.Pixel == nil {
-			list, err = protocol.PassMailboxFullList(items)
-		} else {
-			list, err = protocol.WisdomPreviewMailboxFullList(items)
-			if err != nil && len(items) > 172 {
-				// Keep the full list on a single native update. Do not drop
-				// rows or send a second snapshot that clears the first.
-				for i := range items {
-					items[i].Body = "Reward."
+		var auctionDeliveries []storage.TownAuctionDelivery
+		if w.townAuctionEnabled {
+			auctionDeliveries, err = store.TownAuctionDeliveries(ctx, w.account, w.role.ID)
+			if err != nil {
+				return nil, err
+			}
+			for _, d := range auctionDeliveries {
+				bodyText := "Your auction material is attached."
+				if d.Gold != 0 {
+					bodyText = "Your auction proceeds are attached."
+				}
+				items = append(items, protocol.PassMailboxListEntry{
+					ID:       d.ID,
+					Template: d.Template,
+					Amount:   d.Count,
+					Gold:     d.Gold,
+					Label:    "Auction",
+					Body:     bodyText,
+				})
+			}
+		}
+		encodeList := func(entries []protocol.PassMailboxListEntry) ([]byte, error) {
+			if len(auctionDeliveries) > 0 {
+				return protocol.UnifiedLiveMailboxFullList(entries)
+			}
+			if scope.Wisdom != nil || scope.Pixel != nil {
+				return protocol.WisdomPreviewMailboxFullList(entries)
+			}
+			return protocol.PassMailboxFullList(entries)
+		}
+		list, err := encodeList(items)
+		if err != nil && len(items) > 172 && (scope.Wisdom != nil || scope.Pixel != nil || len(auctionDeliveries) > 0) {
+			// Keep the full list on a single native update. Do not drop
+			// rows or send a second snapshot that clears the first.
+			for i := range items {
+				items[i].Body = "Reward."
+				if i < len(mail) {
 					switch mail[i].Event {
 					case 516:
 						items[i].Label = "Arad Pass"
@@ -165,8 +192,8 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 						items[i].Label = "Blitz Pass"
 					}
 				}
-				list, err = protocol.WisdomPreviewMailboxFullList(items)
 			}
+			list, err = encodeList(items)
 		}
 		if err != nil {
 			return nil, err
@@ -182,36 +209,90 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 		if err != nil {
 			return nil, err
 		}
+		var legacyIDs, auctionIDs []uint64
+		if !w.townAuctionEnabled {
+			legacyIDs = ids
+		} else {
+			deliveries, derr := store.TownAuctionDeliveries(ctx, w.account, w.role.ID)
+			if derr != nil {
+				return nil, derr
+			}
+			auctionSet := make(map[uint64]bool, len(deliveries))
+			for _, d := range deliveries {
+				auctionSet[d.ID] = true
+			}
+			legacyMail, lerr := store.ListLegacyPreviewMailbox(ctx, scope, now)
+			if lerr != nil {
+				return nil, lerr
+			}
+			legacySet := make(map[uint64]bool, len(legacyMail))
+			for _, m := range legacyMail {
+				legacySet[m.ID] = true
+			}
+			for _, id := range ids {
+				if auctionSet[id] || (!legacySet[id] && isTownAuctionSequentialID(id)) {
+					auctionIDs = append(auctionIDs, id)
+				} else {
+					legacyIDs = append(legacyIDs, id)
+				}
+			}
+		}
 		var inv []byte
 		var wallet *outboundPacket
-		passBag := inventory.LegacyPassBag{Rules: w.loot.BagRules}
-		saved, _, err := store.CollectLegacyPreviewMailboxWithWallet(ctx, scope, now, ids,
-			func(role storage.Character, template uint32) (json.RawMessage, error) {
-				state, _, err := w.prepareSummerReward(role, template)
-				return state, err
-			}, passBag.Grant, w.grantPreviewSourceAttachment, func(role storage.Character, stones *uint32) error {
-				bag, err := inventory.ReadBag(role.State)
-				if err != nil {
-					return err
-				}
-				inv, err = protocol.US224InventoryUpdate(bag.Rows())
-				if err != nil {
-					return err
-				}
-				if stones != nil {
-					pkt, err := wisdomWalletPacket(*stones)
+		saved := w.role
+		if len(legacyIDs) > 0 {
+			passBag := inventory.LegacyPassBag{Rules: w.loot.BagRules}
+			saved, _, err = store.CollectLegacyPreviewMailboxWithWallet(ctx, scope, now, legacyIDs,
+				func(role storage.Character, template uint32) (json.RawMessage, error) {
+					state, _, err := w.prepareSummerReward(role, template)
+					return state, err
+				}, passBag.Grant, w.grantPreviewSourceAttachment, func(role storage.Character, stones *uint32) error {
+					bag, err := inventory.ReadBag(role.State)
 					if err != nil {
 						return err
 					}
-					wallet = &pkt
-				}
-				return nil
-			})
-		if err != nil {
-			return nil, err
+					inv, err = protocol.US224InventoryUpdate(bag.Rows())
+					if err != nil {
+						return err
+					}
+					if stones != nil {
+						pkt, err := wisdomWalletPacket(*stones)
+						if err != nil {
+							return err
+						}
+						wallet = &pkt
+					}
+					return nil
+				})
+			if err != nil {
+				return nil, err
+			}
+			saved.WireID = w.role.WireID
+			w.role = saved
 		}
-		saved.WireID = w.role.WireID
-		w.role = saved
+		if len(auctionIDs) > 0 {
+			if w.activeDungeon != nil || w.selectingDungeon || w.inTutorial {
+				return nil, fmt.Errorf("town auction mailbox delivery unavailable outside town")
+			}
+			auctionInv, _, aerr := w.buildTownAuctionInventory()
+			if aerr != nil {
+				return nil, aerr
+			}
+			saved, err = store.CollectTownAuctionDelivery(ctx, w.account, w.role.ID, auctionIDs, auctionInv)
+			if err != nil {
+				return nil, err
+			}
+			saved.WireID = w.role.WireID
+			w.role = saved
+			bag, berr := inventory.ReadBag(saved.State)
+			if berr != nil {
+				return nil, berr
+			}
+			inv, err = protocol.US224InventoryUpdate(bag.Rows())
+			if err != nil {
+				return nil, err
+			}
+		}
 		out := []outboundPacket{{"legacy_preview_mailbox_inventory", 0, 14, inv}}
 		if wallet != nil {
 			out = append(out, *wallet)

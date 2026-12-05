@@ -720,7 +720,7 @@ func AvatarPayload(state json.RawMessage) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
-	return protocol.US224AvatarRestoreWithEmblems(AvatarBagCapacity, b.AvatarRows(), b.AvatarEmblemMap())
+	return protocol.US224AvatarRestoreWithEmblems(b.AvatarCapacity(), b.AvatarRows(), b.AvatarEmblemMap())
 }
 
 // TalismanPayload encodes NOTI13 space 0x2b (Talisman & Rune Inventory / 护石栏)

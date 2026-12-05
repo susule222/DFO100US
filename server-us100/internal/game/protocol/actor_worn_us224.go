@@ -19,22 +19,24 @@ type ActorMagicSeal struct {
 }
 
 type ActorWornUS224 struct {
-	Slot           uint16
-	Template       uint32
-	CloneTemplate  uint32 // avatar slots 0..11: secondary appearance template (0x1434eafcb -> SetCloneAvatar 0x14400a340)
-	Durability     uint16
-	Upgrade        byte
-	Avatar         bool
-	CreatureID     uint32 // slot 26 ([creature], type 0x1a at 0x1434eb0b1 -> 0x14391da90)
-	EnchantCard    uint32
-	EnchantUpgrade byte
-	AmplifyType    byte
-	AmplifyValue   uint16
-	RuneSockets    [3]byte
-	FlagGems       [FlagGemSocketCount]uint32 // slot 31 ([flag] Insignia): 4 Guild Gem template IDs
-	EmblemSockets  AvatarEmblemSockets
-	MagicSeal      *ActorMagicSeal
-	SortLocked     bool
+	Slot                    uint16
+	Template                uint32
+	CloneTemplate           uint32 // avatar slots 0..11: secondary appearance template (0x1434eafcb -> SetCloneAvatar 0x14400a340)
+	Durability              uint16
+	Upgrade                 byte
+	Avatar                  bool
+	CreatureID              uint32 // slot 26 ([creature], type 0x1a at 0x1434eb0b1 -> 0x14391da90)
+	EnchantCard             uint32
+	EnchantUpgrade          byte
+	RandomTitleEnchantIndex uint16
+	RandomTitleEnchantSub   uint16
+	AmplifyType             byte
+	AmplifyValue            uint16
+	RuneSockets             [3]byte
+	FlagGems                [FlagGemSocketCount]uint32 // slot 31 ([flag] Insignia): 4 Guild Gem template IDs
+	EmblemSockets           AvatarEmblemSockets
+	MagicSeal               *ActorMagicSeal
+	SortLocked              bool
 }
 
 func appendActorWornUS224(p []byte, worn []ActorWornUS224) ([]byte, error) {
@@ -106,7 +108,13 @@ func appendActorWornUS224(p []byte, worn []ActorWornUS224) ([]byte, error) {
 		p = append(p, 0, 0, 0, 0, sortLock)
 		// 2.24 reads ten length-prefixed optional payloads, interspersed
 		// with three byte flags and one scalar. Zero lengths, not raw structs.
-		p = add32(p, 0) // payload #1 ([rbp-0x48] -> 0xb1[+0x56])
+		if w.RandomTitleEnchantIndex != 0 && w.RandomTitleEnchantSub != 0 {
+			// payload #1 (0x1434eb380 -> [rbp-0x48] -> 0xb1[+0x56]):
+			// 4 bytes = u16LE(randomTitleEnchantIndex) + u16LE(subIndex).
+			p = add16(add16(add32(p, 4), w.RandomTitleEnchantIndex), w.RandomTitleEnchantSub)
+		} else {
+			p = add32(p, 0) // payload #1 ([rbp-0x48] -> 0xb1[+0x56])
+		}
 		if rawGems, hasGems := EncodeFlagGems(w.FlagGems); hasGems {
 			// payload #2 (0x1434eb39a -> [rbp+0xf0] -> [rbp+0x8a] = 0xb1[+0x5a]):
 			// 8 bytes = 4 * u16LE(gemTemplate - 89999) for Guild Insignia ([flag]).

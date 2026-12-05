@@ -1412,3 +1412,107 @@ func TestAradSubjugationRemainTimeEncodingAndLegacyRepair(t *testing.T) {
 		t.Fatalf("repaired slot client remain at +15s = %d, want %d", rem, 2*(aradAdventureSlotDurationS-15))
 	}
 }
+
+func TestAradSubjugationRewardIconsWireEncodingAndClaim(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	ctx := context.Background()
+
+	now := time.Unix(1796443200, 0).UTC()
+	doneAt := now.Add(time.Duration(aradAdventureSlotDurationS+5) * time.Second)
+
+	// 1. Dispatch Oculus 30001 and let timer complete -> NOTI 1969 must encode exact PVF rewards
+	// at slot+0xa8..0xc7 (read by client 0x140c5750d / 0x140c57624 for popupresult.xui).
+	dispatchReq := make([]byte, protocol.AradAdventureSubjugDispatchSize)
+	binary.LittleEndian.PutUint32(dispatchReq[0:4], 1)
+	binary.LittleEndian.PutUint32(dispatchReq[4:8], 30001)
+	if _, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchReq, now); err != nil {
+		t.Fatalf("dispatch 30001: %v", err)
+	}
+
+	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, doneAt)
+	var board []byte
+	for _, p := range entryPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiAradAdventureBoard {
+			board = p.Payload
+			break
+		}
+	}
+	if len(board) != 4+protocol.AradAdventureBoardSize {
+		t.Fatalf("missing NOTI 1969 board after completion: len=%d", len(board))
+	}
+	slotBase := 4 + 0x08
+	if state := binary.LittleEndian.Uint32(board[slotBase+0x44 : slotBase+0x48]); state != 2 {
+		t.Fatalf("slot 30001 state=%d, want 2", state)
+	}
+	specID := binary.LittleEndian.Uint32(board[slotBase+0xa8 : slotBase+0xac])
+	specCnt := binary.LittleEndian.Uint32(board[slotBase+0xac : slotBase+0xb0])
+	base0ID := binary.LittleEndian.Uint32(board[slotBase+0xb0 : slotBase+0xb4])
+	base1ID := binary.LittleEndian.Uint32(board[slotBase+0xb4 : slotBase+0xb8])
+	base2ID := binary.LittleEndian.Uint32(board[slotBase+0xb8 : slotBase+0xbc])
+	base0Cnt := binary.LittleEndian.Uint32(board[slotBase+0xbc : slotBase+0xc0])
+	base1Cnt := binary.LittleEndian.Uint32(board[slotBase+0xc0 : slotBase+0xc4])
+	base2Cnt := binary.LittleEndian.Uint32(board[slotBase+0xc4 : slotBase+0xc8])
+	if base0ID != 10318825 || base0Cnt != 1 || base1ID != 10316361 || base1Cnt != 3 || base2ID != 0 || base2Cnt != 0 || specID != 10318826 || specCnt != 1 {
+		t.Fatalf("unexpected NOTI 1969 slot 30001 rewards: base=(%d x%d, %d x%d, %d x%d) special=(%d x%d)",
+			base0ID, base0Cnt, base1ID, base1Cnt, base2ID, base2Cnt, specID, specCnt)
+	}
+
+	// 2. Claiming 30001 delivers all 3 PVF rewards (10318825 x1, 10318826 x1 in Space 0 + 10316361 x3 in Space 0x2a)
+	// and clears slot+0xa8..0xc7 in the refreshed NOTI 1969.
+	claimReq := make([]byte, 8)
+	binary.LittleEndian.PutUint32(claimReq[0:4], 1)
+	binary.LittleEndian.PutUint32(claimReq[4:8], 30001)
+	claimPlan, _, err := ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureSubjugClaim, []byte("subjug-claim-30001"), claimReq, doneAt)
+	if err != nil {
+		t.Fatalf("claim 30001: %v", err)
+	}
+	bagAfter, err := inventory.ReadBag(ws.role.State)
+	if err != nil {
+		t.Fatalf("read bag after claim: %v", err)
+	}
+	if got := bagTemplateTotal(bagAfter, 10318825); got != 1 {
+		t.Fatalf("expected 10318825 x1 in bag, got %d", got)
+	}
+	if got := bagTemplateTotal(bagAfter, 10318826); got != 1 {
+		t.Fatalf("expected 10318826 x1 in bag, got %d", got)
+	}
+	if got := bagAfter.Space2A[10316361]; got != 3 {
+		t.Fatalf("expected Adventure Gem 10316361 x3 in Space2A, got %d", got)
+	}
+	var afterBoard []byte
+	for _, p := range claimPlan {
+		if p.Kind == 0 && p.ID == protocol.NotiAradAdventureBoard {
+			afterBoard = p.Payload
+			break
+		}
+	}
+	if len(afterBoard) != 4+protocol.AradAdventureBoardSize {
+		t.Fatalf("missing NOTI 1969 on claim")
+	}
+	for off := 0xa8; off < 0xc8; off += 4 {
+		if v := binary.LittleEndian.Uint32(afterBoard[slotBase+off : slotBase+off+4]); v != 0 {
+			t.Fatalf("expected cleared reward field at slot+0x%x after claim, got %d", off, v)
+		}
+	}
+
+	// 3. Legacy completed State=2 slot persisted with zeroed reward fields (e.g. Exile 30008) is auto-repaired on load.
+	st, _, err := loadAdventureClub(ctx, store, acctID, doneAt)
+	if err != nil {
+		t.Fatalf("load club: %v", err)
+	}
+	st.AradTabs[1].Slots[0].State = 2
+	clearAradSubjugSlotRewards(&st.AradTabs[1].Slots[0])
+	if err := saveAdventureClub(store, acctID, st); err != nil {
+		t.Fatalf("save legacy completed exile slot: %v", err)
+	}
+	repaired, _, err := loadAdventureClub(ctx, store, acctID, doneAt)
+	if err != nil {
+		t.Fatalf("reload legacy completed exile slot: %v", err)
+	}
+	ex := repaired.AradTabs[1].Slots[0]
+	if ex.BaseRewardIDs[0] != 10321117 || ex.BaseRewardCounts[0] != 1 ||
+		ex.BaseRewardIDs[1] != 10316361 || ex.BaseRewardCounts[1] != 3 ||
+		ex.SpecialRewardID != 10321121 || ex.SpecialRewardCount != 1 {
+		t.Fatalf("legacy completed Exile 30008 rewards not auto-repaired: %+v", ex)
+	}
+}

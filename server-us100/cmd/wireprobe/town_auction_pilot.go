@@ -29,63 +29,21 @@ func townAuctionMailboxCommand(id uint16) bool {
 	return id == protocol.CmdAuctionMailboxOpen || id == protocol.CmdAuctionMailboxCollect
 }
 
-func townAuctionCode(err error) uint16 {
-	switch {
-	case errors.Is(err, storage.ErrAuctionFunds):
-		return 0x90
-	case errors.Is(err, storage.ErrAuctionItem):
-		return 0x91
-	case errors.Is(err, storage.ErrAuctionOffer):
-		return 0x96
-	case errors.Is(err, storage.ErrAuctionPrice):
-		return 0x98
-	case errors.Is(err, storage.ErrAuctionFull):
-		return 0x9e
-	default:
-		return protocol.AuctionBadRequest
-	}
+func isTownAuctionSequentialID(id uint64) bool {
+	const base = uint64(1) << 62
+	return id > base && id-base < (uint64(1)<<32)
 }
 
-func townAuctionAck(id uint16, payload []byte) outboundPacket {
-	return outboundPacket{Name: "auction_ack", Kind: 1, ID: id, Payload: payload}
-}
-
-func townAuctionReject(id uint16, code uint16) []outboundPacket {
-	// The dedicated native mailbox ACK reads a status byte on failure;
-	// auction commands use their separate two-byte DSTR failure family.
-	if townAuctionMailboxCommand(id) {
-		return []outboundPacket{townAuctionAck(id, []byte{0, 0})}
-	}
-	return []outboundPacket{townAuctionAck(id, protocol.AuctionFailure(code))}
-}
-
-func townAuctionUnlocked(row inventory.BagItem) bool {
-	return !row.SortLocked && row.ItemLock == 0 && row.UnlockAt == 0
-}
-
-// The caller has already verified the session and selected character. Keep
-// transactional decisions on the persisted bag, not the world-session copy.
-func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw []byte) ([]outboundPacket, string) {
-	if id == protocol.CmdRaidAuctionBid || id == protocol.CmdAuctionPriceInfo || id == protocol.CmdAuctionBidList {
-		p, result := auctionCommandPlan(id, body)
-		return []outboundPacket{p}, result
-	}
-	if w == nil || w.characters == nil || w.characters.Store == nil || w.loot == nil ||
-		w.activeDungeon != nil || w.selectingDungeon || w.inTutorial {
-		return townAuctionReject(id, protocol.AuctionClosed), "town_market_unavailable"
+func (w *worldSession) buildTownAuctionInventory() (storage.TownAuctionInventory, *[]byte, error) {
+	if w == nil || w.loot == nil {
+		return storage.TownAuctionInventory{}, nil, storage.ErrAuctionItem
 	}
 	rules := w.loot.BagRules
 	slots := rules.Slots["[material]"]
+	matLimit := rules.DefaultStackLimitForCategory("[material]")
 	if rules.Source != townAuctionCatalog || w.loot.Catalog.Source.Checksum != rules.Source ||
-		w.role.ConfigVersion != rules.Source || slots[0] == 0 || slots[1] < slots[0] || rules.MissingStackLimit == 0 {
-		return townAuctionReject(id, protocol.AuctionClosed), "town_market_unsupported_inventory"
-	}
-	store := w.characters.Store
-	bad := func() ([]outboundPacket, string) {
-		return townAuctionReject(id, protocol.AuctionBadRequest), "invalid_body"
-	}
-	refused := func(err error) ([]outboundPacket, string) {
-		return townAuctionReject(id, townAuctionCode(err)), err.Error()
+		w.role.ConfigVersion != rules.Source || slots[0] == 0 || slots[1] < slots[0] || matLimit == 0 {
+		return storage.TownAuctionInventory{}, nil, storage.ErrAuctionItem
 	}
 	var changes [][protocol.CurrentItemRecordSize]byte
 	save := func(role storage.Character, b inventory.Bag) (json.RawMessage, error) {
@@ -100,7 +58,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 	var inventoryPacket []byte
 	inv := storage.TownAuctionInventory{
 		Take: func(role storage.Character, slot uint16, item, count uint32) (json.RawMessage, error) {
-			if !townAuctionMaterial(item) || slot < slots[0] || slot > slots[1] || count > rules.MissingStackLimit {
+			if !townAuctionMaterial(item) || slot < slots[0] || slot > slots[1] || count > matLimit {
 				return nil, storage.ErrAuctionItem
 			}
 			b, err := read(role)
@@ -152,7 +110,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 			return save(role, b)
 		}
 		if (mail.Kind != "purchase" && mail.Kind != "return") || mail.Gold != 0 ||
-			!townAuctionMaterial(mail.Template) || mail.Count == 0 || mail.Count > rules.MissingStackLimit {
+			!townAuctionMaterial(mail.Template) || mail.Count == 0 || mail.Count > matLimit {
 			return nil, storage.ErrAuctionItem
 		}
 		// Unlike the general award path, never merge delivered items into
@@ -164,7 +122,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		for i, row := range b.Items {
 			occupied[row.Slot] = true
 			if row.Template == mail.Template && row.Slot >= slots[0] && row.Slot <= slots[1] &&
-				townAuctionUnlocked(row) && uint64(row.Amount)+uint64(mail.Count) <= uint64(rules.MissingStackLimit) {
+				townAuctionUnlocked(row) && uint64(row.Amount)+uint64(mail.Count) <= uint64(matLimit) {
 				b.Items[i].Amount += mail.Count
 				changes = append(changes, protocol.OrdinaryItem(row.Slot, row.Template, b.Items[i].Amount))
 				return save(role, b)
@@ -204,14 +162,73 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		inventoryPacket, err = protocol.US224InventoryUpdate(rows)
 		return err
 	}
+	return inv, &inventoryPacket, nil
+}
+
+func townAuctionCode(err error) uint16 {
+	switch {
+	case errors.Is(err, storage.ErrAuctionFunds):
+		return 0x90
+	case errors.Is(err, storage.ErrAuctionItem):
+		return 0x91
+	case errors.Is(err, storage.ErrAuctionOffer):
+		return 0x96
+	case errors.Is(err, storage.ErrAuctionPrice):
+		return 0x98
+	case errors.Is(err, storage.ErrAuctionFull):
+		return 0x9e
+	default:
+		return protocol.AuctionBadRequest
+	}
+}
+
+func townAuctionAck(id uint16, payload []byte) outboundPacket {
+	return outboundPacket{Name: "auction_ack", Kind: 1, ID: id, Payload: payload}
+}
+
+func townAuctionReject(id uint16, code uint16) []outboundPacket {
+	// The dedicated native mailbox ACK reads a status byte on failure;
+	// auction commands use their separate two-byte DSTR failure family.
+	if townAuctionMailboxCommand(id) {
+		return []outboundPacket{townAuctionAck(id, []byte{0, 0})}
+	}
+	return []outboundPacket{townAuctionAck(id, protocol.AuctionFailure(code))}
+}
+
+func townAuctionUnlocked(row inventory.BagItem) bool {
+	return !row.SortLocked && row.ItemLock == 0 && row.UnlockAt == 0
+}
+
+// The caller has already verified the session and selected character. Keep
+// transactional decisions on the persisted bag, not the world-session copy.
+func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw []byte) ([]outboundPacket, string) {
+	if id == protocol.CmdRaidAuctionBid || id == protocol.CmdAuctionPriceInfo || id == protocol.CmdAuctionBidList {
+		p, result := auctionCommandPlan(id, body)
+		return []outboundPacket{p}, result
+	}
+	if w == nil || w.characters == nil || w.characters.Store == nil || w.loot == nil ||
+		w.activeDungeon != nil || w.selectingDungeon || w.inTutorial {
+		return townAuctionReject(id, protocol.AuctionClosed), "town_market_unavailable"
+	}
+	inv, inventoryPacketPtr, err := w.buildTownAuctionInventory()
+	if err != nil {
+		return townAuctionReject(id, protocol.AuctionClosed), "town_market_unsupported_inventory"
+	}
+	store := w.characters.Store
+	bad := func() ([]outboundPacket, string) {
+		return townAuctionReject(id, protocol.AuctionBadRequest), "invalid_body"
+	}
+	refused := func(err error) ([]outboundPacket, string) {
+		return townAuctionReject(id, townAuctionCode(err)), err.Error()
+	}
 	finish := func(saved storage.Character, reply []byte, label string) ([]outboundPacket, string) {
 		saved.WireID = w.role.WireID
 		w.role = saved
 		// Purchase ACK precedes NOTI14: the client first estimates its
 		// gold on ACK, then receives the persisted authoritative amount.
 		out := []outboundPacket{townAuctionAck(id, reply)}
-		if len(inventoryPacket) != 0 {
-			update := outboundPacket{Name: "auction_inventory", Kind: 0, ID: 14, Payload: inventoryPacket}
+		if len(*inventoryPacketPtr) != 0 {
+			update := outboundPacket{Name: "auction_inventory", Kind: 0, ID: 14, Payload: *inventoryPacketPtr}
 			if id == protocol.CmdAuctionMailboxCollect {
 				return []outboundPacket{update, out[0]}, label
 			}

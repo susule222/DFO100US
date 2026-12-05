@@ -1097,7 +1097,7 @@ func finalizeBoosterPackets(
 		}
 	}
 	if syncAvatars {
-		avInv, aerr := protocol.US224AvatarRestoreWithEmblems(inventory.AvatarBagCapacity, bag.AvatarRows(), bag.AvatarEmblemMap())
+		avInv, aerr := protocol.US224AvatarRestoreWithEmblems(bag.AvatarCapacity(), bag.AvatarRows(), bag.AvatarEmblemMap())
 		if aerr != nil {
 			return saved, nil, box, 0, 0, applied, aerr
 		}

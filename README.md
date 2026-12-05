@@ -32,9 +32,9 @@
 - [x] **全量中文本地化与 Mod 工坊**：活动 UI、世界地图/小地图/副本选择界面 NPK 原地无红叉中文化；登录器 Mod 工坊支持事务化 PVF 合并回滚、目录一致性校验与游戏字体重应用/恢复。
 
 ### 4. 待完善事项
-- [ ] 更多高阶团本/副本房间机制与怪物细节补全（参考 [next39-dungeon-packets.md](server-us100/docs/protocol/next39-dungeon-packets.md)）
-- [ ] 历史活动独立预览试点与城镇材料拍卖行试点向常规玩法的整合打磨
-- [ ] 替换 `configs/us100/rules.*.json` 中仍沿用 90 级参考数值的部分门禁参数
+- [ ] 高阶团本（超时空漩涡/普雷/希洛克/奥兹玛）运行时阶段状态机、团本实时竞拍与特殊房间（如 `BOSS_TOWER`）机制补全（参考 [next39-dungeon-packets.md](server-us100/docs/protocol/next39-dungeon-packets.md)；常规/Layered 叠加地图与 AI 角色 Boss 房已修复）
+- [ ] 拍卖行价格历史、竞价与非白名单装备上架完善（固定价城镇材料拍卖行与历史活动统一邮箱已接入常规回环启动）
+- [ ] 替换 `configs/us100/rules.cards.json`、`rules.drop.json`、`rules.experience.json` 中仍沿用 90 级参考公式的经验/掉落/翻牌参数（`rules.bag.json`、`rules.wear.json` 与 `vault.generated.json` 已切换为 US100 客户端/PVF 原生验证配置）
 
 ---
 

@@ -16,22 +16,24 @@ import (
 )
 
 type useEnchantBeadReceipt struct {
-	BeadSlot       uint16 `json:"bead_slot"`
-	BeadTemplate   uint32 `json:"bead_template"`
-	TargetSpace    byte   `json:"target_space"`
-	TargetSlot     uint16 `json:"target_slot"`
-	TargetTemplate uint32 `json:"target_template"`
-	EnchantCard    uint32 `json:"enchant_card"`
+	BeadSlot                uint16 `json:"bead_slot"`
+	BeadTemplate            uint32 `json:"bead_template"`
+	TargetSpace             byte   `json:"target_space"`
+	TargetSlot              uint16 `json:"target_slot"`
+	TargetTemplate          uint32 `json:"target_template"`
+	EnchantCard             uint32 `json:"enchant_card,omitempty"`
+	RandomTitleEnchantIndex uint16 `json:"random_title_enchant_index,omitempty"`
+	RandomTitleEnchantSub   uint16 `json:"random_title_enchant_sub,omitempty"`
 }
 
 // handleUseEnchantBead answers US v2.24 CMD 272 (0x110, Equipment / Creature Bead Enchanting).
 // Verified against DFO_unpacked.exe:
 //   - Sender (0x144000dec..0x144000e63):
-//       u8 beadSpace (0), u16 beadSlot, u8 targetSpace (0=Bag, 3=Worn, 7=Creature),
-//       u16 targetSlot, u32 selectedCardID.
+//     u8 beadSpace (0), u16 beadSlot, u8 targetSpace (0=Bag, 3=Worn, 7=Creature),
+//     u16 targetSlot, u32 selectedCardID.
 //   - ACK 272 (0x1434a7dd0..0x1434a7eff):
-//       success: u8 1, u8 targetSpace, u16 targetSlot (triggers UI event 0x718)
-//       failure: u8 0, u16 errCode (0x11 item error, 0x13 invalid target, 0x17 cannot enchant).
+//     success: u8 1, u8 targetSpace, u16 targetSlot (triggers UI event 0x718)
+//     failure: u8 0, u16 errCode (0x11 item error, 0x13 invalid target, 0x17 cannot enchant).
 func (w *worldSession) handleUseEnchantBead(p, rawFrame []byte) ([]outboundPacket, uint16, error) {
 	req, err := protocol.DecodeUseEnchantBead(p)
 	if err != nil {
@@ -79,9 +81,14 @@ func (w *worldSession) handleUseEnchantBead(p, rawFrame []byte) ([]outboundPacke
 				return nil, nil, emblemFlowRefusal{code: 0x11, reason: fmt.Sprintf("enchant bead missing at slot %d", req.BeadSlot)}
 			}
 			beadTpl := bag.Items[beadIdx].Template
-			cardID, ok := inventory.ResolveBeadEnchantCard(beadTpl, req.SelectedCardID, seed)
-			if !ok || cardID == 0 {
-				return nil, nil, emblemFlowRefusal{code: 0x11, reason: fmt.Sprintf("item %d at slot %d is not a valid enchant bead", beadTpl, req.BeadSlot)}
+			isRandomTitle := inventory.IsRandomTitleBeadTemplate(beadTpl)
+			var cardID uint32
+			if !isRandomTitle {
+				var ok bool
+				cardID, ok = inventory.ResolveBeadEnchantCard(beadTpl, req.SelectedCardID, seed)
+				if !ok || cardID == 0 {
+					return nil, nil, emblemFlowRefusal{code: 0x11, reason: fmt.Sprintf("item %d at slot %d is not a valid enchant bead", beadTpl, req.BeadSlot)}
+				}
 			}
 
 			// Locate the target equipment / title / creature.
@@ -112,9 +119,23 @@ func (w *worldSession) handleUseEnchantBead(p, rawFrame []byte) ([]outboundPacke
 				return nil, nil, emblemFlowRefusal{code: 0x17, reason: fmt.Sprintf("worn slot %d cannot be enchanted", targetItem.Slot)}
 			}
 
-			// Apply enchant card and consume 1 bead.
-			targetItem.EnchantCard = cardID
-			targetItem.EnchantUpgrade = 0
+			var rteIdx, rteSub uint16
+			if isRandomTitle {
+				var rteErr uint16
+				rteIdx, rteSub, rteErr, _ = inventory.ResolveRandomTitleEnchant(beadTpl, targetItem.Template, seed)
+				if rteErr != 0 || rteIdx == 0 || rteSub == 0 {
+					if rteErr == 0 {
+						rteErr = 0x17
+					}
+					return nil, nil, emblemFlowRefusal{code: rteErr, reason: fmt.Sprintf("random title bead %d cannot enchant item %d", beadTpl, targetItem.Template)}
+				}
+				targetItem.RandomTitleEnchantIndex = rteIdx
+				targetItem.RandomTitleEnchantSub = rteSub
+			} else {
+				// Apply enchant card and consume 1 bead.
+				targetItem.EnchantCard = cardID
+				targetItem.EnchantUpgrade = 0
+			}
 
 			bag.Items = append([]inventory.BagItem(nil), bag.Items...)
 			if bag.Items[beadIdx].Amount > 1 {
@@ -128,12 +149,14 @@ func (w *worldSession) handleUseEnchantBead(p, rawFrame []byte) ([]outboundPacke
 				return nil, nil, serr
 			}
 			rec = useEnchantBeadReceipt{
-				BeadSlot:       req.BeadSlot,
-				BeadTemplate:   beadTpl,
-				TargetSpace:    req.TargetSpace,
-				TargetSlot:     req.TargetSlot,
-				TargetTemplate: targetItem.Template,
-				EnchantCard:    cardID,
+				BeadSlot:                req.BeadSlot,
+				BeadTemplate:            beadTpl,
+				TargetSpace:             req.TargetSpace,
+				TargetSlot:              req.TargetSlot,
+				TargetTemplate:          targetItem.Template,
+				EnchantCard:             cardID,
+				RandomTitleEnchantIndex: rteIdx,
+				RandomTitleEnchantSub:   rteSub,
 			}
 			receiptJSON, merr := json.Marshal(rec)
 			if merr != nil {
@@ -234,10 +257,10 @@ type mountFlagGemReceipt struct {
 // handleMountFlagGem answers US v2.24 CMD 823 (0x337, Guild Insignia 4-Gem Socketing).
 // Verified against DFO_unpacked.exe:
 //   - Senders (0x14223e0a4 & 0x14223f658):
-//       u32 insigniaTemplate, u16 gemSlot (Space 0x25: 56..111), u32 gemTemplate, u8 socketIndex (0..3).
+//     u32 insigniaTemplate, u16 gemSlot (Space 0x25: 56..111), u32 gemTemplate, u8 socketIndex (0..3).
 //   - ACK 823 (0x1434cba50):
-//       success: u8 1 (refreshes equipment window 0x1d4 & unlocks Space 0x25)
-//       failure: u8 0, u16 errCode (0x12 invalid target, 0x8c invalid socket, 0x114 missing gem).
+//     success: u8 1 (refreshes equipment window 0x1d4 & unlocks Space 0x25)
+//     failure: u8 0, u16 errCode (0x12 invalid target, 0x8c invalid socket, 0x114 missing gem).
 func (w *worldSession) handleMountFlagGem(p, rawFrame []byte) ([]outboundPacket, uint16, error) {
 	req, err := protocol.DecodeMountFlagGem(p)
 	if err != nil {

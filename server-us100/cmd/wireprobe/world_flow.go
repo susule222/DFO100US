@@ -68,6 +68,7 @@ type worldSession struct {
 	summerSeason, summerLastStatus string
 	summerMailboxCandidate         bool // queue 612 rewards for the disposable batch inbox
 	legacyPassMailFlows            []storage.LegacyPassFlow
+	townAuctionEnabled             bool // merge town material auction deliveries into unified mailbox
 
 	halloween                 *halloweenRuntime
 	halloweenPermit           halloweenGatePermit

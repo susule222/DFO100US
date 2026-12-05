@@ -99,23 +99,26 @@ func NextAccountVaultSlots(cur, target uint16) (uint16, error) {
 }
 
 type VaultItem struct {
-	Slot           uint16                             `json:"slot"`
-	Template       uint32                             `json:"template"`
-	Amount         uint32                             `json:"amount,omitempty"`
-	IsEquipment    bool                               `json:"is_equipment,omitempty"`
-	Durability     uint16                             `json:"durability,omitempty"`
-	Upgrade        byte                               `json:"upgrade,omitempty"`
-	EnchantCard    uint32                             `json:"enchant_card,omitempty"`
-	EnchantUpgrade byte                               `json:"enchant_upgrade,omitempty"`
-	AmplifyType    byte                               `json:"amplify_type,omitempty"`
-	AmplifyValue   uint16                             `json:"amplify_value,omitempty"`
-	RuneSockets    [3]byte                            `json:"rune_sockets,omitempty"`
-	FlagGems       [protocol.FlagGemSocketCount]uint32 `json:"flag_gems,omitempty"`
-	MagicSeal      *MagicSealState                    `json:"magic_seal,omitempty"`
-	RentalUntil    int64                              `json:"neo_rental_until,omitempty"`
-	SortLocked     bool                               `json:"sort_locked,omitempty"`
-	ItemLock       byte                               `json:"item_lock,omitempty"`
-	UnlockAt       int64                              `json:"unlock_at,omitempty"`
+	Slot                    uint16                              `json:"slot"`
+	Template                uint32                              `json:"template"`
+	Amount                  uint32                              `json:"amount,omitempty"`
+	IsEquipment             bool                                `json:"is_equipment,omitempty"`
+	Durability              uint16                              `json:"durability,omitempty"`
+	Upgrade                 byte                                `json:"upgrade,omitempty"`
+	EnchantCard             uint32                              `json:"enchant_card,omitempty"`
+	EnchantUpgrade          byte                                `json:"enchant_upgrade,omitempty"`
+	RandomTitleEnchantIndex uint16                              `json:"random_title_enchant_index,omitempty"`
+	RandomTitleEnchantSub   uint16                              `json:"random_title_enchant_sub,omitempty"`
+	AmplifyType             byte                                `json:"amplify_type,omitempty"`
+	AmplifyValue            uint16                              `json:"amplify_value,omitempty"`
+	RuneSockets             [3]byte                             `json:"rune_sockets,omitempty"`
+	FlagGems                [protocol.FlagGemSocketCount]uint32 `json:"flag_gems,omitempty"`
+	EmblemSockets           *protocol.AvatarEmblemSockets       `json:"emblem_sockets,omitempty"`
+	MagicSeal               *MagicSealState                     `json:"magic_seal,omitempty"`
+	RentalUntil             int64                               `json:"neo_rental_until,omitempty"`
+	SortLocked              bool                                `json:"sort_locked,omitempty"`
+	ItemLock                byte                                `json:"item_lock,omitempty"`
+	UnlockAt                int64                               `json:"unlock_at,omitempty"`
 }
 
 func (v VaultItem) isEquip() bool {
@@ -123,43 +126,59 @@ func (v VaultItem) isEquip() bool {
 }
 
 func (v VaultItem) toBagEquipment(slot uint16) BagEquipment {
+	var emb *protocol.AvatarEmblemSockets
+	if v.EmblemSockets != nil {
+		cp := *v.EmblemSockets
+		emb = &cp
+	}
 	return BagEquipment{
-		RentalUntil:    v.RentalUntil,
-		Slot:           slot,
-		Template:       v.Template,
-		Durability:     v.Durability,
-		Upgrade:        v.Upgrade,
-		EnchantCard:    v.EnchantCard,
-		EnchantUpgrade: v.EnchantUpgrade,
-		AmplifyType:    v.AmplifyType,
-		AmplifyValue:   v.AmplifyValue,
-		RuneSockets:    v.RuneSockets,
-		FlagGems:       v.FlagGems,
-		MagicSeal:      v.MagicSeal.Clone(),
-		SortLocked:     v.SortLocked,
-		ItemLock:       v.ItemLock,
-		UnlockAt:       v.UnlockAt,
+		RentalUntil:             v.RentalUntil,
+		Slot:                    slot,
+		Template:                v.Template,
+		Durability:              v.Durability,
+		Upgrade:                 v.Upgrade,
+		EnchantCard:             v.EnchantCard,
+		EnchantUpgrade:          v.EnchantUpgrade,
+		RandomTitleEnchantIndex: v.RandomTitleEnchantIndex,
+		RandomTitleEnchantSub:   v.RandomTitleEnchantSub,
+		AmplifyType:             v.AmplifyType,
+		AmplifyValue:            v.AmplifyValue,
+		RuneSockets:             v.RuneSockets,
+		FlagGems:                v.FlagGems,
+		EmblemSockets:           emb,
+		MagicSeal:               v.MagicSeal.Clone(),
+		SortLocked:              v.SortLocked,
+		ItemLock:                v.ItemLock,
+		UnlockAt:                v.UnlockAt,
 	}
 }
 
 func vaultItemFromEquipment(slot uint16, eq BagEquipment) VaultItem {
+	var emb *protocol.AvatarEmblemSockets
+	if eq.EmblemSockets != nil {
+		cp := *eq.EmblemSockets
+		emb = &cp
+	}
 	return VaultItem{
-		Slot:           slot,
-		Template:       eq.Template,
-		IsEquipment:    true,
-		Durability:     eq.Durability,
-		Upgrade:        eq.Upgrade,
-		EnchantCard:    eq.EnchantCard,
-		EnchantUpgrade: eq.EnchantUpgrade,
-		AmplifyType:    eq.AmplifyType,
-		AmplifyValue:   eq.AmplifyValue,
-		RuneSockets:    eq.RuneSockets,
-		FlagGems:       eq.FlagGems,
-		MagicSeal:      eq.MagicSeal.Clone(),
-		RentalUntil:    eq.RentalUntil,
-		SortLocked:     eq.SortLocked,
-		ItemLock:       eq.ItemLock,
-		UnlockAt:       eq.UnlockAt,
+		Slot:                    slot,
+		Template:                eq.Template,
+		IsEquipment:             true,
+		Durability:              eq.Durability,
+		Upgrade:                 eq.Upgrade,
+		EnchantCard:             eq.EnchantCard,
+		EnchantUpgrade:          eq.EnchantUpgrade,
+		RandomTitleEnchantIndex: eq.RandomTitleEnchantIndex,
+		RandomTitleEnchantSub:   eq.RandomTitleEnchantSub,
+		AmplifyType:             eq.AmplifyType,
+		AmplifyValue:            eq.AmplifyValue,
+		RuneSockets:             eq.RuneSockets,
+		FlagGems:                eq.FlagGems,
+		EmblemSockets:           emb,
+		MagicSeal:               eq.MagicSeal.Clone(),
+		RentalUntil:             eq.RentalUntil,
+		SortLocked:              eq.SortLocked,
+		ItemLock:                eq.ItemLock,
+		UnlockAt:                eq.UnlockAt,
 	}
 }
 
@@ -472,7 +491,7 @@ func (s *VaultService) MoveItem(
 	if !srcIsVault && !dstIsVault {
 		return role, 0, nil, nil, fmt.Errorf("move is not a vault transfer")
 	}
-	if (r.SourceList != 0 && !srcIsVault) || (r.DestinationList != 0 && !dstIsVault) {
+	if (r.SourceList != 0 && r.SourceList != 1 && !srcIsVault) || (r.DestinationList != 0 && r.DestinationList != 1 && !dstIsVault) {
 		return role, 0, nil, nil, fmt.Errorf("unsupported vault transfer spaces %d->%d", r.SourceList, r.DestinationList)
 	}
 	if r.SourceList == r.DestinationList && r.SourceSlot == r.DestinationSlot {
@@ -518,6 +537,18 @@ func (s *VaultService) MoveItem(
 				if space == 0 {
 					return findBagSpace0Item(b, slot)
 				}
+				if space == 1 {
+					if slot >= b.AvatarCapacity() {
+						return nil, fmt.Errorf("avatar slot %d out of capacity %d", slot, b.AvatarCapacity())
+					}
+					for _, av := range b.Avatars {
+						if av.Slot == slot {
+							it := vaultItemFromEquipment(slot, av)
+							return &it, nil
+						}
+					}
+					return nil, nil
+				}
 				list, capSlots, err := vaultSliceForSpace(space, curPV, curAV, &items1, &items2, &accItems)
 				if err != nil {
 					return nil, err
@@ -534,6 +565,26 @@ func (s *VaultService) MoveItem(
 						return fmt.Errorf("bag slot %d does not accept template %d", slot, item.Template)
 					}
 					setBagSpace0Item(&b, slot, item)
+					return nil
+				}
+				if space == 1 {
+					if slot >= b.AvatarCapacity() {
+						return fmt.Errorf("avatar slot %d out of capacity %d", slot, b.AvatarCapacity())
+					}
+					if item != nil && !IsAvatarTemplate(item.Template) {
+						return fmt.Errorf("avatar slot %d does not accept non-avatar template %d", slot, item.Template)
+					}
+					b.Avatars = append([]BagEquipment(nil), b.Avatars...)
+					kept := b.Avatars[:0]
+					for _, av := range b.Avatars {
+						if av.Slot != slot {
+							kept = append(kept, av)
+						}
+					}
+					if item != nil {
+						kept = append(kept, item.toBagEquipment(slot))
+					}
+					b.Avatars = kept
 					return nil
 				}
 				list, capSlots, err := vaultSliceForSpace(space, curPV, curAV, &items1, &items2, &accItems)
@@ -729,6 +780,13 @@ func (s *VaultService) MoveItem(
 		switch space {
 		case 0:
 			return space0RowAt(bagAfter, slot)
+		case 1:
+			for _, av := range bagAfter.Avatars {
+				if av.Slot == slot {
+					return EquipmentRow(av)
+				}
+			}
+			return protocol.EmptySlotItem(slot)
 		case protocol.PersonalVaultSpace:
 			return vaultRowAt(items1, slot)
 		case protocol.PersonalVault2Space:
@@ -1046,4 +1104,155 @@ func (s *VaultService) UpgradeAccount(ctx context.Context, account int64, target
 		return cur, err
 	}
 	return s.Store.SaveAccountVaultSlots(ctx, account, next)
+}
+
+// CargoTransportReceipt records the atomic outcome of a CMD 549
+// (ENUM_CMDPACKET_CARGO_TRANSPORT_ITEM) Transcendent Stone transfer into
+// the account's shared Account Vault (space 0x0c).
+type CargoTransportReceipt struct {
+	StoneSlot           uint16 `json:"stone_slot"`
+	StoneTemplate       uint32 `json:"stone_template"`
+	TargetSpace         byte   `json:"target_space"`
+	TargetSlot          uint16 `json:"target_slot"`
+	TargetTemplate      uint32 `json:"target_template"`
+	RemainingStoneCount uint16 `json:"remaining_stone_count"`
+	DestVaultSlot       uint16 `json:"dest_vault_slot"`
+}
+
+// CargoTransportError pairs a native ACK 549 error code (0x11=item error,
+// 0x13=invalid target, 0x04=account vault full/unavailable) with a message.
+type CargoTransportError struct {
+	Code uint16
+	Msg  string
+}
+
+func (e CargoTransportError) Error() string { return e.Msg }
+
+// TransportAvatarToAccountVault atomically consumes 1 Avatar Transcendent Stone
+// (590704239) from Space 0 stoneSlot and transfers the Space 1 avatar at
+// targetSlot into the first free slot of the shared Account Vault (space 0x0c).
+func (s *VaultService) TransportAvatarToAccountVault(
+	ctx context.Context,
+	role storage.Character,
+	key string,
+	stoneSlot uint16,
+	stoneTemplate uint32,
+	targetSlot uint16,
+) (storage.Character, CargoTransportReceipt, bool, error) {
+	var rec CargoTransportReceipt
+	if s == nil || s.Store == nil {
+		return role, rec, false, CargoTransportError{Code: 0x11, Msg: "vault service unavailable"}
+	}
+	saved, _, _, applied, err := s.Store.CommitVaultOp(
+		ctx,
+		role.AccountID,
+		role.ID,
+		s.Rules.InitialSlots,
+		s.Rules.SourceSHA256,
+		role.ConfigVersion,
+		key,
+		"US224-cargo-transport-avatar-v1",
+		func(cur storage.Character, curPV storage.VaultState, curAV storage.AccountVaultState) (json.RawMessage, storage.VaultState, storage.AccountVaultState, json.RawMessage, error) {
+			b, err := ReadBag(cur.State)
+			if err != nil {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x11, Msg: err.Error()}
+			}
+			if curAV.Slots == 0 {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x04, Msg: "account vault is not unlocked"}
+			}
+			accItems, err := ParseVaultItems(curAV.Items)
+			if err != nil {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x11, Msg: err.Error()}
+			}
+			// Locate stone in Space 0.
+			stoneIdx := -1
+			for i := range b.Items {
+				if b.Items[i].Slot == stoneSlot && b.Items[i].Amount > 0 {
+					stoneIdx = i
+					break
+				}
+			}
+			if stoneIdx < 0 || b.Items[stoneIdx].Template != stoneTemplate {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x11, Msg: fmt.Sprintf("transport stone %d missing at slot %d", stoneTemplate, stoneSlot)}
+			}
+			// Locate avatar in Space 1.
+			avIdx := -1
+			for i := range b.Avatars {
+				if b.Avatars[i].Slot == targetSlot {
+					avIdx = i
+					break
+				}
+			}
+			if avIdx < 0 {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x13, Msg: fmt.Sprintf("avatar missing at slot %d", targetSlot)}
+			}
+			av := b.Avatars[avIdx]
+			if av.ItemLock != 0 {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x13, Msg: "locked avatar cannot be transcended"}
+			}
+			// Find lowest free slot in Account Vault.
+			used := make(map[uint16]bool, len(accItems))
+			for _, it := range accItems {
+				used[it.Slot] = true
+			}
+			destSlot := uint16(0xffff)
+			for slot := uint16(0); slot < curAV.Slots; slot++ {
+				if !used[slot] {
+					destSlot = slot
+					break
+				}
+			}
+			if destSlot == 0xffff {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x04, Msg: "account vault is full"}
+			}
+			// Move avatar into Account Vault and consume 1 stone.
+			accItems = append(accItems, vaultItemFromEquipment(destSlot, av))
+			b.Avatars = append([]BagEquipment(nil), b.Avatars...)
+			b.Avatars = append(b.Avatars[:avIdx], b.Avatars[avIdx+1:]...)
+
+			b.Items = append([]BagItem(nil), b.Items...)
+			var rem uint16
+			if b.Items[stoneIdx].Amount > 1 {
+				b.Items[stoneIdx].Amount--
+				if b.Items[stoneIdx].Amount > math.MaxUint16 {
+					rem = math.MaxUint16
+				} else {
+					rem = uint16(b.Items[stoneIdx].Amount)
+				}
+			} else {
+				b.Items = append(b.Items[:stoneIdx], b.Items[stoneIdx+1:]...)
+				rem = 0
+			}
+
+			nextState, err := SaveBag(cur.State, b)
+			if err != nil {
+				return nil, curPV, curAV, nil, err
+			}
+			curAV.Items, err = MarshalVaultItems(accItems)
+			if err != nil {
+				return nil, curPV, curAV, nil, err
+			}
+			rec = CargoTransportReceipt{
+				StoneSlot:           stoneSlot,
+				StoneTemplate:       stoneTemplate,
+				TargetSpace:         1,
+				TargetSlot:          targetSlot,
+				TargetTemplate:      av.Template,
+				RemainingStoneCount: rem,
+				DestVaultSlot:       destSlot,
+			}
+			raw, err := json.Marshal(rec)
+			return nextState, curPV, curAV, raw, err
+		},
+	)
+	if err != nil {
+		return role, rec, false, err
+	}
+	if !applied {
+		if prior, rerr := s.Store.CharacterEventReceipt(ctx, role.AccountID, role.ID, key); rerr == nil && len(prior) > 0 {
+			_ = json.Unmarshal(prior, &rec)
+		}
+	}
+	saved.WireID = role.WireID
+	return saved, rec, applied, nil
 }

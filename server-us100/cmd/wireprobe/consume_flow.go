@@ -111,6 +111,8 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 	var remaining uint32
 	var expandedSlots uint16
 	var didExpand bool
+	var expandedAvatarSlots uint16
+	var didExpandAvatar bool
 	saved, applied, e := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, "us100-consume-507-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		b, err := inventory.ReadBag(current.State)
 		if err != nil {
@@ -143,6 +145,14 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 			expandedSlots = nextSlots
 			didExpand = true
 		}
+		if avStep, ok := avatarInventoryExpandStep(usedTemplate); ok {
+			nextAvExpanded, expErr := b.ExpandAvatarInventory(avStep)
+			if expErr != nil {
+				return nil, nil, expErr
+			}
+			expandedAvatarSlots = nextAvExpanded
+			didExpandAvatar = true
+		}
 		if b.Items[idx].Amount > 1 {
 			b.Items[idx].Amount--
 			remaining = b.Items[idx].Amount
@@ -154,7 +164,7 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 		if err != nil {
 			return nil, nil, err
 		}
-		receipt, err := json.Marshal(map[string]any{"slot": r.Slot, "template": usedTemplate, "action": r.ActionType, "remaining": remaining, "expanded_slots": expandedSlots})
+		receipt, err := json.Marshal(map[string]any{"slot": r.Slot, "template": usedTemplate, "action": r.ActionType, "remaining": remaining, "expanded_slots": expandedSlots, "expanded_avatar_slots": expandedAvatarSlots})
 		return updated, receipt, err
 	})
 	if e != nil {
@@ -196,6 +206,16 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 		}
 		if slots > 0 {
 			plan = append(plan, outboundPacket{"inventory_expanded", 0, 66, protocol.InventoryExpandNoti(slots)})
+		}
+	}
+	if didExpandAvatar || (b.ExpandedAvatarSlots > 0 && usedTemplate == ceraAvatarExpandTicketTemplate) {
+		avNoti := expandedAvatarSlots
+		if avNoti == 0 {
+			avNoti = b.AvatarNotiExpandedSlots()
+		}
+		plan = append(plan, outboundPacket{"avatar_inventory_expanded", 0, 66, protocol.AvatarInventoryExpandNoti(avNoti)})
+		if avInv, aerr := protocol.US224AvatarRestoreWithEmblems(b.AvatarCapacity(), b.AvatarRows(), b.AvatarEmblemMap()); aerr == nil {
+			plan = append(plan, outboundPacket{"avatar_inventory_restored", 0, 13, avInv})
 		}
 	}
 	if kind, days, ok := directContractItem(usedTemplate); ok {

@@ -49,18 +49,34 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 			{"vault_move_committed", 1, 19, protocol.ItemMoveSuccess(r, movedCount)},
 		}
 		if len(srcRows) > 0 {
-			body, err := protocol.US224InventorySpaceUpdate(r.SourceList, srcRows)
-			if err != nil {
-				return nil, err
+			if r.SourceList == 1 {
+				if bagAfter, berr := inventory.ReadBag(saved.State); berr == nil {
+					if avInv, aerr := protocol.US224AvatarRestoreWithEmblems(bagAfter.AvatarCapacity(), bagAfter.AvatarRows(), bagAfter.AvatarEmblemMap()); aerr == nil {
+						plan = append(plan, outboundPacket{"vault_src_avatars_restored", 0, 13, avInv})
+					}
+				}
+			} else {
+				body, err := protocol.US224InventorySpaceUpdate(r.SourceList, srcRows)
+				if err != nil {
+					return nil, err
+				}
+				plan = append(plan, outboundPacket{"vault_src_slots_updated", 0, 14, body})
 			}
-			plan = append(plan, outboundPacket{"vault_src_slots_updated", 0, 14, body})
 		}
 		if r.DestinationList != r.SourceList && len(dstRows) > 0 {
-			body, err := protocol.US224InventorySpaceUpdate(r.DestinationList, dstRows)
-			if err != nil {
-				return nil, err
+			if r.DestinationList == 1 {
+				if bagAfter, berr := inventory.ReadBag(saved.State); berr == nil {
+					if avInv, aerr := protocol.US224AvatarRestoreWithEmblems(bagAfter.AvatarCapacity(), bagAfter.AvatarRows(), bagAfter.AvatarEmblemMap()); aerr == nil {
+						plan = append(plan, outboundPacket{"vault_dst_avatars_restored", 0, 13, avInv})
+					}
+				}
+			} else {
+				body, err := protocol.US224InventorySpaceUpdate(r.DestinationList, dstRows)
+				if err != nil {
+					return nil, err
+				}
+				plan = append(plan, outboundPacket{"vault_dst_slots_updated", 0, 14, body})
 			}
-			plan = append(plan, outboundPacket{"vault_dst_slots_updated", 0, 14, body})
 		}
 		if (r.SourceList == 0 || r.DestinationList == 0) && (isAccountEventSpace2AItem(r.SourceItem) || isAccountEventSpace2AItem(r.DestinationItem)) {
 			if bagAfter, berr := inventory.ReadBag(saved.State); berr == nil {

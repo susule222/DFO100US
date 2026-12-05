@@ -544,7 +544,7 @@ func (w *worldSession) grantActivityReward(ctx context.Context, eventKey, model 
 					}
 				}
 				if inventory.IsAvatarTemplate(template) {
-					if avInv, aerr := protocol.US224AvatarRestoreWithEmblems(inventory.AvatarBagCapacity, bag.AvatarRows(), bag.AvatarEmblemMap()); aerr == nil {
+					if avInv, aerr := protocol.US224AvatarRestoreWithEmblems(bag.AvatarCapacity(), bag.AvatarRows(), bag.AvatarEmblemMap()); aerr == nil {
 						out = append(out, outboundPacket{"activity_reward_avatars", 0, 13, avInv})
 					}
 				}

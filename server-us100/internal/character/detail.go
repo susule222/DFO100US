@@ -139,20 +139,22 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 			}
 		}
 		worn = append(worn, protocol.ActorWornUS224{
-			Slot:           item.Slot,
-			Template:       item.Template,
-			Durability:     item.Durability,
-			Upgrade:        item.EffectiveUpgrade(),
-			Avatar:         false,
-			CreatureID:     item.CreatureID,
-			EnchantCard:    item.EnchantCard,
-			EnchantUpgrade: item.EnchantUpgrade,
-			AmplifyType:    item.AmplifyType,
-			AmplifyValue:   item.AmplifyValue,
-			RuneSockets:    item.RuneSockets,
-			FlagGems:       item.FlagGems,
-			MagicSeal:      magicSeal,
-			SortLocked:     item.SortLocked,
+			Slot:                    item.Slot,
+			Template:                item.Template,
+			Durability:              item.Durability,
+			Upgrade:                 item.EffectiveUpgrade(),
+			Avatar:                  false,
+			CreatureID:              item.CreatureID,
+			EnchantCard:             item.EnchantCard,
+			EnchantUpgrade:          item.EnchantUpgrade,
+			RandomTitleEnchantIndex: item.RandomTitleEnchantIndex,
+			RandomTitleEnchantSub:   item.RandomTitleEnchantSub,
+			AmplifyType:             item.AmplifyType,
+			AmplifyValue:            item.AmplifyValue,
+			RuneSockets:             item.RuneSockets,
+			FlagGems:                item.FlagGems,
+			MagicSeal:               magicSeal,
+			SortLocked:              item.SortLocked,
 		})
 	}
 	sort.Slice(worn, func(i, j int) bool { return worn[i].Slot < worn[j].Slot })

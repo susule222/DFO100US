@@ -584,8 +584,12 @@ type AradAdventureSlotState struct {
 	PartyPower  uint32                         // slot+0x20 (= tab+0x28): power score for grade calc
 	ClearCount  uint32                         // slot+0x28 (= tab+0x30): clears (unlocks boss prerequisite)
 	Traits      [5]uint32                      // slot+0x30..0x43 (= tab+0x38..0x4b): 3 named / 5 boss traits
-	State       uint32                         // slot+0x44 (= tab+0x4c): 0=idle, 1=running, 2=completed/claimable
-	Parties     [AradAdventurePartyBlobSize]byte // slot+0x48..0xa7 (= tab+0x50..0xaf): 2x4x12B party slots
+	State              uint32                           // slot+0x44 (= tab+0x4c): 0=idle, 1=running, 2=completed/claimable
+	Parties            [AradAdventurePartyBlobSize]byte // slot+0x48..0xa7 (= tab+0x50..0xaf): 2x4x12B party slots
+	SpecialRewardID    uint32                           // slot+0xa8 (= tab+0xb0): special bonus item template (0x140c57624, SPECIAL frame)
+	SpecialRewardCount uint32                           // slot+0xac (= tab+0xb4): special bonus item count (0x140c5762f)
+	BaseRewardIDs      [3]uint32                        // slot+0xb0..0xbb (= tab+0xb8..0xc3): up to 3 guaranteed reward item templates (0x140c57560)
+	BaseRewardCounts   [3]uint32                        // slot+0xbc..0xc7 (= tab+0xc4..0xcf): corresponding guaranteed reward counts (0x140c57567)
 }
 
 // AradAdventureClientRemainSeconds mirrors the client's 0x140fa3920 remaining-time
@@ -636,6 +640,12 @@ func EncodeAradAdventureBoard(activeTabID uint32, tabs [2]AradAdventureTabState)
 			}
 			binary.LittleEndian.PutUint32(p[slotBase+0x44:slotBase+0x48], st.State)
 			copy(p[slotBase+0x48:slotBase+0xa8], st.Parties[:])
+			binary.LittleEndian.PutUint32(p[slotBase+0xa8:slotBase+0xac], st.SpecialRewardID)
+			binary.LittleEndian.PutUint32(p[slotBase+0xac:slotBase+0xb0], st.SpecialRewardCount)
+			for i := 0; i < 3; i++ {
+				binary.LittleEndian.PutUint32(p[slotBase+0xb0+i*4:slotBase+0xb4+i*4], st.BaseRewardIDs[i])
+				binary.LittleEndian.PutUint32(p[slotBase+0xbc+i*4:slotBase+0xc0+i*4], st.BaseRewardCounts[i])
+			}
 		}
 	}
 	return p

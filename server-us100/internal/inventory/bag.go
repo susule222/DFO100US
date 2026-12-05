@@ -154,7 +154,7 @@ func LoadBagRules(p string) (BagRules, error) {
 	if e = json.Unmarshal(b, &r); e != nil {
 		return r, e
 	}
-	if r.Model != "reference90-bag-v1" || len(r.Source) != 64 || r.MissingStackLimit == 0 {
+	if (r.Model != "us100-bag-v1" && r.Model != "reference90-bag-v1") || len(r.Source) != 64 || r.MissingStackLimit == 0 {
 		return r, fmt.Errorf("invalid bag policy")
 	}
 	seen := map[uint16]bool{}
@@ -198,7 +198,11 @@ func LoadBagRules(p string) (BagRules, error) {
 	return r, nil
 }
 
-const AvatarBagCapacity uint16 = 280
+const (
+	AvatarBagBaseCapacity uint16 = 120 // Native client base capacity (0x78 at DFO_unpacked.exe 0x14398b0b4)
+	AvatarBagCapacity     uint16 = 280 // Default server avatar capacity (120 + 160)
+	MaxAvatarBagCapacity  uint16 = 560 // Maximum expanded avatar capacity (120 + 440)
+)
 
 // Talisman & Rune Inventory (space 0x2b) slot layout verified from DFO_unpacked.exe:
 //
@@ -247,23 +251,24 @@ type BagItem struct {
 	UnlockAt   int64 `json:"unlock_at,omitempty"`
 }
 type Bag struct {
-	Version           string         `json:"version"`
-	Gold              uint32            `json:"gold"`
-	Coins             uint32            `json:"coins,omitempty"`
-	Space2A           map[uint32]uint32 `json:"space2a,omitempty"`
-	ExpandedSlots     uint16            `json:"expanded_slots,omitempty"`
-	Items             []BagItem      `json:"items"`
-	Equipment         []BagEquipment `json:"equipment,omitempty"`
-	Worn              []BagEquipment `json:"worn,omitempty"`
-	Avatars           []BagEquipment `json:"avatars,omitempty"`
-	WornAvatars       []BagEquipment `json:"worn_avatars,omitempty"`
-	Creatures         []BagEquipment `json:"creatures,omitempty"`
-	CreatureArtifacts []BagEquipment `json:"creature_artifacts,omitempty"`
-	CreatureItems     []BagItem      `json:"creature_items,omitempty"`
-	Insignias         []BagEquipment `json:"insignias,omitempty"`
-	Gems              []BagItem      `json:"gems,omitempty"`
-	Talismans         []BagEquipment `json:"talismans,omitempty"`
-	Runes             []BagItem      `json:"runes,omitempty"`
+	Version             string            `json:"version"`
+	Gold                uint32            `json:"gold"`
+	Coins               uint32            `json:"coins,omitempty"`
+	Space2A             map[uint32]uint32 `json:"space2a,omitempty"`
+	ExpandedSlots       uint16            `json:"expanded_slots,omitempty"`
+	ExpandedAvatarSlots uint16            `json:"expanded_avatar_slots,omitempty"`
+	Items               []BagItem         `json:"items"`
+	Equipment           []BagEquipment    `json:"equipment,omitempty"`
+	Worn                []BagEquipment    `json:"worn,omitempty"`
+	Avatars             []BagEquipment    `json:"avatars,omitempty"`
+	WornAvatars         []BagEquipment    `json:"worn_avatars,omitempty"`
+	Creatures           []BagEquipment    `json:"creatures,omitempty"`
+	CreatureArtifacts   []BagEquipment    `json:"creature_artifacts,omitempty"`
+	CreatureItems       []BagItem         `json:"creature_items,omitempty"`
+	Insignias           []BagEquipment    `json:"insignias,omitempty"`
+	Gems                []BagItem         `json:"gems,omitempty"`
+	Talismans           []BagEquipment    `json:"talismans,omitempty"`
+	Runes               []BagItem         `json:"runes,omitempty"`
 }
 
 // ExpandInventory upgrades the character's ordinary inventory expansion slots
@@ -291,6 +296,46 @@ func (b *Bag) ExpandInventory(target uint16) (uint16, error) {
 	return b.ExpandedSlots, nil
 }
 
+// AvatarCapacity returns the character's effective Avatar Inventory (space 1)
+// slot capacity, starting at AvatarBagCapacity (280) and growing by
+// ExpandedAvatarSlots up to MaxAvatarBagCapacity (560).
+func (b Bag) AvatarCapacity() uint16 {
+	capSlots := AvatarBagCapacity + b.ExpandedAvatarSlots
+	if capSlots > MaxAvatarBagCapacity {
+		return MaxAvatarBagCapacity
+	}
+	return capSlots
+}
+
+// AvatarNotiExpandedSlots returns the expanded-slot count above the client's
+// 120-slot base for NOTI 66 subType 15 (0x14398b0b4: capacity = 120 + arg).
+func (b Bag) AvatarNotiExpandedSlots() uint16 {
+	capSlots := b.AvatarCapacity()
+	if capSlots <= AvatarBagBaseCapacity {
+		return 0
+	}
+	return capSlots - AvatarBagBaseCapacity
+}
+
+// ExpandAvatarInventory expands the character's Avatar Inventory (space 1) by
+// step slots (default 8 = 1 full row matching DFO_unpacked.exe 0x14398b0b7)
+// up to MaxAvatarBagCapacity, returning the NOTI 66 subType 15 value.
+func (b *Bag) ExpandAvatarInventory(step uint16) (uint16, error) {
+	if step == 0 {
+		step = 8
+	}
+	maxExtra := MaxAvatarBagCapacity - AvatarBagCapacity
+	if b.ExpandedAvatarSlots >= maxExtra {
+		return b.AvatarNotiExpandedSlots(), fmt.Errorf("avatar inventory is already at maximum capacity")
+	}
+	next := b.ExpandedAvatarSlots + step
+	if next > maxExtra {
+		next = maxExtra
+	}
+	b.ExpandedAvatarSlots = next
+	return b.AvatarNotiExpandedSlots(), nil
+}
+
 func ReadBag(state json.RawMessage) (Bag, error) {
 	var fields map[string]json.RawMessage
 	var b Bag
@@ -312,6 +357,9 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 	}
 	if b.ExpandedSlots > MaxExpandedInventorySlots || b.ExpandedSlots%8 != 0 {
 		return b, fmt.Errorf("invalid saved inventory expansion %d", b.ExpandedSlots)
+	}
+	if b.ExpandedAvatarSlots > MaxAvatarBagCapacity-AvatarBagCapacity {
+		return b, fmt.Errorf("invalid saved avatar inventory expansion %d", b.ExpandedAvatarSlots)
 	}
 	now := time.Now().Unix()
 	b.Equipment = activeLoans(b.Equipment, now)
@@ -350,8 +398,9 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 		seen[i.Slot] = true
 	}
 	seenAvatar := map[uint16]bool{}
+	avatarCap := b.AvatarCapacity()
 	for idx, i := range b.Avatars {
-		if i.Slot >= AvatarBagCapacity || i.Template == 0 || seenAvatar[i.Slot] {
+		if i.Slot >= avatarCap || i.Template == 0 || seenAvatar[i.Slot] {
 			return b, fmt.Errorf("invalid saved avatar item")
 		}
 		if i.CloneTemplate != 0 {
@@ -465,7 +514,7 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 				}
 			}
 		}
-		placeEquip(migAv, &b.Avatars, seenAvatar, 0, AvatarBagCapacity-1, false)
+		placeEquip(migAv, &b.Avatars, seenAvatar, 0, avatarCap-1, false)
 		placeEquip(migTal, &b.Talismans, seen, 0, TalismanSlotCount-1, true)
 		placeEquip(migCre, &b.Creatures, seenCreature, CreatureSlotStart, CreatureSlotEnd, false)
 		placeEquip(migArt, &b.CreatureArtifacts, seenCreature, ArtifactSlotStart, ArtifactSlotEnd, false)
@@ -623,7 +672,7 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 				}
 			}
 		}
-		placeItemAsEquip(migAv, &b.Avatars, seenAvatar, 0, AvatarBagCapacity-1)
+		placeItemAsEquip(migAv, &b.Avatars, seenAvatar, 0, avatarCap-1)
 		if len(migTal) > 0 {
 			before := len(b.Talismans)
 			placeItemAsEquip(migTal, &b.Talismans, seen, 0, TalismanSlotCount-1)
@@ -1372,7 +1421,8 @@ func (b Bag) AddAvatars(ids []uint32) (Bag, []uint16, error) {
 		occupied[a.Slot] = true
 	}
 	slots := make([]uint16, 0, len(ids))
-	for n := uint16(0); n < AvatarBagCapacity && len(slots) < len(ids); n++ {
+	avatarCap := b.AvatarCapacity()
+	for n := uint16(0); n < avatarCap && len(slots) < len(ids); n++ {
 		if !occupied[n] {
 			slots = append(slots, n)
 		}
