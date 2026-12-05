@@ -2866,6 +2866,26 @@ func main() {
 				}
 				continue
 			}
+			if frame.Type == 1 && frame.ID == protocol.CmdGuideFlagUpdate {
+				if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
+					event(map[string]any{"kind": "guide_flag_rejected", "reason": "invalid checksum or no selected character"})
+					continue
+				}
+				upd, decErr := protocol.DecodeGuideFlagUpdate(plaintext)
+				if decErr != nil {
+					event(map[string]any{"kind": "guide_flag_rejected", "reason": decErr.Error()})
+					continue
+				}
+				if recErr := recordGuideFlag(characters.Store, selectedCharacterID, upd); recErr != nil {
+					event(map[string]any{"kind": "guide_flag_save_error", "character_id": selectedCharacterID, "error": recErr.Error()})
+					continue
+				}
+				if e = sendPayload(1, protocol.CmdGuideFlagUpdate, protocol.GuideFlagUpdateAck()); e != nil {
+					return
+				}
+				event(map[string]any{"kind": "guide_flag_saved", "character_id": selectedCharacterID, "flag_kind": upd.Kind, "index": upd.Index})
+				continue
+			}
 			if characterPreference {
 				if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
 					event(map[string]any{"kind": "character_options_rejected", "reason": "not verified and selected"})
@@ -3919,6 +3939,11 @@ func main() {
 					event(map[string]any{"kind": "story_digest_level_read_error", "error": digestErr.Error()})
 				} else {
 					plan.StoryDigestLevel = digestBody
+				}
+				if guideBody, guideErr := guideFlagsOnEntry(characters.Store, role.ID); guideErr != nil {
+					event(map[string]any{"kind": "guide_flags_read_error", "character_id": role.ID, "error": guideErr.Error()})
+				} else {
+					plan.GuideFlags = guideBody
 				}
 				nowEntry := time.Now()
 				plan.TimeSync = protocol.UserInfoTimeSyncUS100(uint32(nowEntry.Unix()))

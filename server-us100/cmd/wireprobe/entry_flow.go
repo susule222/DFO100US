@@ -36,6 +36,7 @@ type entryPayloads struct {
 	CharacterOptions                                                          []byte
 	SeenCinematics                                                            []byte
 	StoryDigestLevel                                                          []byte
+	GuideFlags                                                                []byte
 	AccountOptions                                                            []byte
 	TimeSync                                                                  []byte
 	Events                                                                    []byte
@@ -101,6 +102,9 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"seen_cinematics_initialized", 0, 1352, p.SeenCinematics},
 		// Restore StoryDigest seen level (NOTI 1370) before NOTI 124 so StoryDigest/MoviePlayer does not replay on every client launch.
 		{"story_digest_level_initialized", 0, protocol.NotiStoryDigestLevel, p.StoryDigestLevel},
+		// Restore seen guide and in-dungeon skill tutorial banner bitmasks (NOTI 1362)
+		// before NOTI 124 so already-viewed banners do not reappear on every dungeon entry.
+		{"guide_flags_initialized", 0, protocol.NotiGuideFlags, p.GuideFlags},
 		// Sync server clock (CMD 1959) before NOTI 108 so EventCalendar renders
 		// today's real date and active event date ranges instead of 1970-01-01.
 		{"server_time_synced", 1, 1959, p.TimeSync},
