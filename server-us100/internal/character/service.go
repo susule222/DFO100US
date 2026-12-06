@@ -40,7 +40,9 @@ type State struct {
 	SourceSHA256   string                 `json:"source_sha256"`
 	// Create equipment cells are intentionally unresolved until the native
 	// grow-type/slot selection semantics are verified. Never substitute IDs.
-	EquipmentPending bool `json:"equipment_pending"`
+	EquipmentPending bool    `json:"equipment_pending"`
+	ExpBuffBonus     float64 `json:"exp_buff_bonus,omitempty"`
+	ExpBuffUntil     int64   `json:"exp_buff_until,omitempty"`
 }
 type Service struct {
 	Store     *storage.Store

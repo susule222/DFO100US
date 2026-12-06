@@ -52,7 +52,14 @@ func creatureInfoEntry(item BagEquipment) protocol.CreatureInfoEntry {
 		exp = capEXP
 	}
 	level := sort.Search(int(capLevel), func(i int) bool { return creatureLevelEXP[i] > exp })
-	return protocol.CreatureInfoEntry{InstanceID: item.CreatureID, Stamina: 100, Level: byte(level), Exp: exp}
+	return protocol.CreatureInfoEntry{
+		InstanceID:  item.CreatureID,
+		Stamina:     100,
+		Level:       byte(level),
+		Exp:         exp,
+		Name:        item.CreatureName,
+		NameChanged: item.CreatureName != "",
+	}
 }
 
 // GrowEquippedCreature awards 1 EXP per actual fatigue point charged, only

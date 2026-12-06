@@ -201,6 +201,7 @@ type BagEquipment struct {
 	Durability              uint16                              `json:"durability"`
 	CreatureID              uint32                              `json:"creature_id,omitempty"`
 	CreatureEXP             uint32                              `json:"creature_exp,omitempty"`
+	CreatureName            string                              `json:"creature_name,omitempty"`
 	Upgrade                 byte                                `json:"upgrade,omitempty"`
 	EnchantCard             uint32                              `json:"enchant_card,omitempty"`
 	EnchantUpgrade          byte                                `json:"enchant_upgrade,omitempty"`

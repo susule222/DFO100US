@@ -1,0 +1,419 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"dfolan/internal/catalog"
+	"dfolan/internal/catalog/pvf"
+	"dfolan/internal/character"
+	"dfolan/internal/db100"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
+	"dfolan/internal/loot"
+	"dfolan/internal/storage"
+)
+
+func newMileageToolTestSession(t *testing.T, bag inventory.Bag) (*worldSession, *storage.Store) {
+	t.Helper()
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "mileage_tools.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	bag.Version = "ordinary-bag-v1"
+	err = store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put("characters", "48", map[string]any{
+			"id": 48, "account_id": 42, "wire_id": 10, "name": "MileageHero", "profession": 2,
+			"config_version": checksum,
+			"state": map[string]any{
+				"level":      100,
+				"attributes": map[string]any{"[hp max]": 1000, "[mp max]": 1000},
+				"inventory":  bag,
+			},
+		})
+	})
+	if err != nil {
+		t.Fatalf("seed character: %v", err)
+	}
+	roles, err := store.Characters(ctx, 42)
+	if err != nil || len(roles) != 1 {
+		t.Fatalf("store.Characters: roles=%d err=%v", len(roles), err)
+	}
+	role := roles[0]
+	role.WireID = 10
+
+	rules, err := inventory.LoadBagRules("../../configs/us100/rules.bag.json")
+	if err != nil {
+		t.Fatalf("LoadBagRules: %v", err)
+	}
+	lootSvc := &loot.Service{
+		Store: store,
+		Catalog: catalog.LootCatalog{
+			Source: pvf.ArchiveSnapshot{Checksum: checksum},
+			Items: map[uint32]catalog.LootItem{
+				50020670: {ID: 50020670, Kind: "stackable", StackableType: "[waste]", StackLimit: 1000},
+			},
+		},
+		Rules:    loot.Rules{Model: "us100-loot-v1"},
+		BagRules: rules,
+	}
+	ws := &worldSession{
+		account:    42,
+		characters: &character.Service{Store: store},
+		loot:       lootSvc,
+		role:       role,
+	}
+	return ws, store
+}
+
+func TestMileageShopAllCatalogPurchasesAndDeliverySpaces(t *testing.T) {
+	const sum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	rules, err := inventory.LoadBagRules("../../configs/us100/rules.bag.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := premiumDelivery(catalog.LootCatalog{Source: pvf.ArchiveSnapshot{Checksum: sum}}, rules)
+
+	expectedItemProducts := []uint32{
+		3600038, 3600033, 3600034, 3600035, 3600036, 3600037,
+		3600023, 3600026, 3600027, 3600028, 3600029, 3600030,
+		3600031, 3600032, 3000700, 3000699,
+	}
+	for _, pid := range expectedItemProducts {
+		l, ok := mileageShopListings[pid]
+		if !ok || l.Mileage <= 0 {
+			t.Fatalf("missing mileage item listing %d", pid)
+		}
+		b := make([]byte, 24)
+		b[0] = 1
+		b[2] = 1
+		b[4] = 255
+		b[5] = 255
+		binary.LittleEndian.PutUint32(b[6:], pid)
+		mode, lines, err := premiumOrderWithMode(b)
+		if err != nil || mode != 1 || len(lines) != 1 || lines[0] != l {
+			t.Fatalf("premiumOrderWithMode(%d): mode=%d lines=%v err=%v", pid, mode, lines, err)
+		}
+		st, err := inventory.SaveBag(json.RawMessage("{}"), inventory.Bag{Version: "ordinary-bag-v1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextState, _, err := apply(storage.Character{State: st, ConfigVersion: sum}, lines)
+		if err != nil {
+			t.Fatalf("delivery(%d): %v", pid, err)
+		}
+		bag, err := inventory.ReadBag(nextState)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Template == 25 {
+			if len(bag.CreatureItems) != 1 || bag.CreatureItems[0].Template != 25 {
+				t.Fatalf("product %d (Rename Card 25) should deliver to Space 7 CreatureItems, got %+v", pid, bag.CreatureItems)
+			}
+		} else {
+			if len(bag.Items) != 1 || bag.Items[0].Template != l.Template {
+				t.Fatalf("product %d should deliver to Space 0 Items, got %+v", pid, bag.Items)
+			}
+		}
+	}
+
+	// Sample [avatar] listing (3610000) delivers to Space 1.
+	b := make([]byte, 24)
+	b[0] = 1
+	b[2] = 1
+	b[4] = 255
+	b[5] = 0
+	binary.LittleEndian.PutUint32(b[6:], 3610000)
+	b[10] = 3
+	mode, lines, err := premiumOrderWithMode(b)
+	if err != nil || mode != 1 || len(lines) != 1 || lines[0].Kind != "avatar" {
+		t.Fatalf("avatar order failed: mode=%d lines=%v err=%v", mode, lines, err)
+	}
+	st, _ := inventory.SaveBag(json.RawMessage("{}"), inventory.Bag{Version: "ordinary-bag-v1"})
+	nextState, _, err := apply(storage.Character{State: st, ConfigVersion: sum}, lines)
+	if err != nil {
+		t.Fatalf("avatar delivery: %v", err)
+	}
+	bag, _ := inventory.ReadBag(nextState)
+	if len(bag.Avatars) != 1 || bag.Avatars[0].Template != lines[0].Template {
+		t.Fatalf("expected Space 1 avatar delivery, got %+v", bag.Avatars)
+	}
+}
+
+func TestMileageShopBoostersPresentAndPurifyWorks(t *testing.T) {
+	boosters, err := catalog.LoadBoosters("../../configs/us100/boosters.generated.json.gz")
+	if err != nil {
+		t.Fatalf("LoadBoosters: %v", err)
+	}
+	boxTemplates := []uint32{
+		590704678, 590704679, 590704680,
+		590704706, 590704707,
+		10326026, 10326027,
+		10316413, 10316414,
+	}
+	for _, tpl := range boxTemplates {
+		if _, ok := boosters.Boxes[tpl]; !ok {
+			t.Fatalf("mileage box %d missing from boosters.generated.json.gz", tpl)
+		}
+	}
+
+	// Verify 10307645 ([M] Pure Golden Extinguisher, [equipment purify]) works via CMD 204.
+	ws, store := newMileageToolTestSession(t, inventory.Bag{
+		Items:     []inventory.BagItem{{Slot: 70, Template: 10307645, Amount: 1}},
+		Equipment: []inventory.BagEquipment{{Slot: 12, Template: 100150662, Durability: 30}},
+	})
+	req204 := make([]byte, 12)
+	binary.LittleEndian.PutUint16(req204[0:], 12)
+	binary.LittleEndian.PutUint32(req204[2:], 100150662)
+	binary.LittleEndian.PutUint16(req204[6:], 70)
+	binary.LittleEndian.PutUint32(req204[8:], 10307645)
+	saved, plan, err := handlePurifyItem(context.Background(), store, nil, nil, ws.account, ws.role, append([]byte{0x01, 0xcc, 0x00, 0x01}, req204...), req204, func(int) int { return 2 })
+	if err != nil {
+		t.Fatalf("handlePurifyItem(10307645): %v", err)
+	}
+	if len(plan) < 2 {
+		t.Fatalf("expected ACK + NOTI 14, got %d", len(plan))
+	}
+	bag, _ := inventory.ReadBag(saved.State)
+	if len(bag.Items) != 0 || len(bag.Equipment) != 1 || bag.Equipment[0].AmplifyType != 3 || bag.Equipment[0].AmplifyValue == 0 {
+		t.Fatalf("unexpected purify result: items=%+v eq=%+v", bag.Items, bag.Equipment)
+	}
+}
+
+func TestAuraAvatarEmblemMoveHandler(t *testing.T) {
+	srcSockets := &protocol.AvatarEmblemSockets{
+		{Color: protocol.EmblemColorMulti, Emblem: 2500001},
+		{Color: protocol.EmblemColorMulti, Emblem: 2500002},
+	}
+	ws, _ := newMileageToolTestSession(t, inventory.Bag{
+		Items: []inventory.BagItem{{Slot: 70, Template: 590704704, Amount: 1}},
+		Avatars: []inventory.BagEquipment{
+			{Slot: 2, Template: 501550001, EmblemSockets: srcSockets},
+			{Slot: 5, Template: 501550002},
+		},
+	})
+	req := make([]byte, 24)
+	binary.LittleEndian.PutUint32(req[0:], 70)
+	binary.LittleEndian.PutUint32(req[4:], 590704704)
+	binary.LittleEndian.PutUint32(req[8:], 2)
+	binary.LittleEndian.PutUint32(req[12:], 501550001)
+	binary.LittleEndian.PutUint32(req[16:], 5)
+	binary.LittleEndian.PutUint32(req[20:], 501550002)
+
+	plan, code, err := ws.handleAuraAvatarEmblemMove(req, append([]byte{0x01, 0x6f, 0x06, 0x01}, req...))
+	if err != nil || code != 0 || len(plan) != 3 {
+		t.Fatalf("handleAuraAvatarEmblemMove failed: code=0x%x err=%v plan=%d", code, err, len(plan))
+	}
+	bag, _ := inventory.ReadBag(ws.role.State)
+	if len(bag.Items) != 0 {
+		t.Fatalf("expected ticket consumed, got %+v", bag.Items)
+	}
+	var srcAfter, dstAfter inventory.BagEquipment
+	for _, a := range bag.Avatars {
+		if a.Slot == 2 {
+			srcAfter = a
+		}
+		if a.Slot == 5 {
+			dstAfter = a
+		}
+	}
+	if srcAfter.AvatarEmblems()[0].Emblem != 0 || srcAfter.AvatarEmblems()[1].Emblem != 0 {
+		t.Fatalf("expected source emblems cleared, got %+v", srcAfter.EmblemSockets)
+	}
+	if srcAfter.AvatarEmblems()[0].Color != protocol.EmblemColorMulti {
+		t.Fatalf("expected source socket color preserved, got %+v", srcAfter.EmblemSockets)
+	}
+	if dstAfter.AvatarEmblems()[0].Emblem != 2500001 || dstAfter.AvatarEmblems()[1].Emblem != 2500002 {
+		t.Fatalf("expected emblems moved to dst avatar, got %+v", dstAfter.EmblemSockets)
+	}
+	if !bytes.Equal(plan[1].Payload, []byte{1}) {
+		t.Fatalf("expected ACK 1647 payload 01, got %x", plan[1].Payload)
+	}
+}
+
+func TestEquipmentTextureChangePortableAndNPC(t *testing.T) {
+	// Portable ticket mode (10334101) on worn slot 12 (Space 3), preserving upgrade & amplify & enchant.
+	ws, _ := newMileageToolTestSession(t, inventory.Bag{
+		Items: []inventory.BagItem{{Slot: 71, Template: 10334101, Amount: 1}},
+		Worn: []inventory.BagEquipment{
+			{Slot: 12, Template: 100150662, Durability: 30, Upgrade: 11, AmplifyType: 1, AmplifyValue: 88, EnchantCard: 999},
+		},
+	})
+	req := make([]byte, 24)
+	binary.LittleEndian.PutUint16(req[0:], 12)
+	req[2] = 3 // Space 3 worn
+	req[3] = 4 // Plate (100150662 -> 100190396)
+	binary.LittleEndian.PutUint32(req[4:], 71)
+
+	plan, code, err := ws.handleEquipmentTextureChange(nil, req, append([]byte{0x01, 0x02, 0x06, 0x01}, req...))
+	if err != nil || code != 0 {
+		t.Fatalf("portable texture change failed: code=0x%x err=%v", code, err)
+	}
+	bag, _ := inventory.ReadBag(ws.role.State)
+	if len(bag.Items) != 0 {
+		t.Fatalf("expected 10334101 consumed, got %+v", bag.Items)
+	}
+	if bag.Worn[0].Template != 100190396 || bag.Worn[0].Upgrade != 11 || bag.Worn[0].AmplifyType != 1 || bag.Worn[0].EnchantCard != 999 {
+		t.Fatalf("unexpected converted worn item: %+v", bag.Worn[0])
+	}
+	if len(plan) != 4 {
+		t.Fatalf("expected NOTI14(space0), NOTI14(space3), statusRecalc, ACK1538; got %d packets", len(plan))
+	}
+
+	// NPC mode (ticketSlot = 0xffffffff) on bag equipment (Space 0): 100190396 (Plate) -> 100150662 (Cloth).
+	wsNPC, _ := newMileageToolTestSession(t, inventory.Bag{
+		Gold: 600000,
+		Items: []inventory.BagItem{
+			{Slot: 200, Template: 3137, Amount: 100},
+			{Slot: 201, Template: 10327281, Amount: 300},
+		},
+		Equipment: []inventory.BagEquipment{{Slot: 15, Template: 100190396, Durability: 30}},
+	})
+	npcReq := make([]byte, 24)
+	binary.LittleEndian.PutUint16(npcReq[0:], 15)
+	npcReq[2] = 0 // Space 0 bag
+	npcReq[3] = 0 // Cloth (100150662)
+	binary.LittleEndian.PutUint32(npcReq[4:], 0xffffffff)
+	binary.LittleEndian.PutUint32(npcReq[16:], 10327281)
+
+	planNPC, codeNPC, errNPC := wsNPC.handleEquipmentTextureChange(nil, npcReq, append([]byte{0x01, 0x02, 0x06, 0x02}, npcReq...))
+	if errNPC != nil || codeNPC != 0 || len(planNPC) != 2 {
+		t.Fatalf("NPC texture change failed: code=0x%x err=%v plan=%d", codeNPC, errNPC, len(planNPC))
+	}
+	bagNPC, _ := inventory.ReadBag(wsNPC.role.State)
+	if bagNPC.Gold != 100000 || bagNPC.Equipment[0].Template != 100150662 {
+		t.Fatalf("unexpected NPC conversion result: gold=%d eq=%+v", bagNPC.Gold, bagNPC.Equipment[0])
+	}
+	if len(bagNPC.Items) != 2 || bagNPC.Items[0].Amount != 20 || bagNPC.Items[1].Amount != 50 {
+		t.Fatalf("unexpected remaining NPC materials: %+v", bagNPC.Items)
+	}
+}
+
+func TestAvatarOptionChangeHandler(t *testing.T) {
+	ws, _ := newMileageToolTestSession(t, inventory.Bag{
+		Items: []inventory.BagItem{{Slot: 72, Template: 10307650, Amount: 1}},
+		Avatars: []inventory.BagEquipment{
+			{Slot: 3, Template: 501550001, Durability: 2},
+		},
+	})
+	req := make([]byte, 16)
+	binary.LittleEndian.PutUint16(req[0:], 3)
+	binary.LittleEndian.PutUint32(req[2:], 501550001)
+	binary.LittleEndian.PutUint16(req[6:], 72)
+	binary.LittleEndian.PutUint32(req[8:], 10307650)
+	req[12] = 7
+
+	plan, code, err := ws.handleAvatarOptionChange(req, append([]byte{0x01, 0xc3, 0x01, 0x01}, req...))
+	if err != nil || code != 0 || len(plan) != 3 {
+		t.Fatalf("handleAvatarOptionChange failed: code=0x%x err=%v plan=%d", code, err, len(plan))
+	}
+	bag, _ := inventory.ReadBag(ws.role.State)
+	if len(bag.Items) != 0 || bag.Avatars[0].Durability != 7 {
+		t.Fatalf("unexpected avatar option change state: items=%+v av=%+v", bag.Items, bag.Avatars)
+	}
+	if !bytes.Equal(plan[1].Payload, []byte{1, 3, 0, 7}) {
+		t.Fatalf("expected ACK 451 01030007, got %x", plan[1].Payload)
+	}
+}
+
+func TestCreatureRenameCardAndVaultRoundTrip(t *testing.T) {
+	ws, _ := newMileageToolTestSession(t, inventory.Bag{
+		Worn: []inventory.BagEquipment{
+			{Slot: inventory.WornCreatureSlot, Template: 63001, CreatureID: 7},
+		},
+		CreatureItems: []inventory.BagItem{
+			{Slot: inventory.CreatureItemSlotStart, Template: 25, Amount: 2},
+		},
+	})
+	var req []byte
+	req = binary.LittleEndian.AppendUint16(req, inventory.CreatureItemSlotStart)
+	req = append(req, 7)
+	req = binary.LittleEndian.AppendUint32(req, 6)
+	req = append(req, []byte("Mochi!")...)
+
+	plan, code, err := ws.handleRenameCreature(req, append([]byte{0x01, 0x64, 0x00, 0x01}, req...))
+	if err != nil || code != 0 || len(plan) != 4 {
+		t.Fatalf("handleRenameCreature failed: code=0x%x err=%v plan=%d", code, err, len(plan))
+	}
+	bag, _ := inventory.ReadBag(ws.role.State)
+	if bag.Worn[0].CreatureName != "Mochi!" || len(bag.CreatureItems) != 1 || bag.CreatureItems[0].Amount != 1 {
+		t.Fatalf("unexpected rename state: worn=%+v items=%+v", bag.Worn, bag.CreatureItems)
+	}
+	// Verify NOTI 101 + NOTI 105 carry "Mochi!".
+	if plan[1].ID != protocol.NotiRenameCreature || !bytes.Contains(plan[1].Payload, []byte("Mochi!")) {
+		t.Fatalf("unexpected NOTI 101 payload: %+v", plan[1])
+	}
+	if plan[2].ID != protocol.NotiCreatureInfo || !bytes.Contains(plan[2].Payload, []byte("Mochi!")) {
+		t.Fatalf("unexpected NOTI 105 payload: %+v", plan[2])
+	}
+	// Verify CreatureInfoEntries and Vault round-trip preserve CreatureName.
+	vaulted := inventory.BagEquipment{Slot: 0, Template: 63001, CreatureID: 7, CreatureName: "Mochi!"}
+	if entries := (inventory.Bag{Creatures: []inventory.BagEquipment{vaulted}}).CreatureInfoEntries(); len(entries) != 1 || entries[0].Name != "Mochi!" || !entries[0].NameChanged {
+		t.Fatalf("unexpected CreatureInfoEntries: %+v", entries)
+	}
+}
+
+func TestEchoMegaphoneCheckAndSend(t *testing.T) {
+	wsEmpty, _ := newMileageToolTestSession(t, inventory.Bag{})
+	failPlan, err := wsEmpty.handleServerMessageCheck([]byte{1})
+	if err != nil || len(failPlan) != 1 || !bytes.Equal(failPlan[0].Payload, []byte{0, 4, 0, 1}) {
+		t.Fatalf("expected failure ACK 219 when no megaphone, got %+v err=%v", failPlan, err)
+	}
+
+	ws, _ := newMileageToolTestSession(t, inventory.Bag{
+		Items: []inventory.BagItem{{Slot: 73, Template: 10000844, Amount: 1}},
+	})
+	okPlan, err := ws.handleServerMessageCheck([]byte{1})
+	if err != nil || len(okPlan) != 1 || !bytes.Equal(okPlan[0].Payload, []byte{1, 1}) {
+		t.Fatalf("expected ACK 219 success, got %+v err=%v", okPlan, err)
+	}
+
+	var req218 []byte
+	req218 = append(req218, 1)
+	req218 = binary.LittleEndian.AppendUint32(req218, 9)
+	req218 = append(req218, []byte("Raid Now!")...)
+	req218 = binary.LittleEndian.AppendUint32(req218, 0)
+
+	sendPlan, code, err := ws.handleServerMessageSend(req218, append([]byte{0x01, 0xda, 0x00, 0x01}, req218...))
+	if err != nil || code != 0 || len(sendPlan) != 3 {
+		t.Fatalf("handleServerMessageSend failed: code=0x%x err=%v plan=%d", code, err, len(sendPlan))
+	}
+	bag, _ := inventory.ReadBag(ws.role.State)
+	if len(bag.Items) != 0 {
+		t.Fatalf("expected megaphone consumed, got %+v", bag.Items)
+	}
+	if sendPlan[2].ID != protocol.NotiServerMessageInfo || !bytes.Contains(sendPlan[2].Payload, []byte("Raid Now!")) || !bytes.Contains(sendPlan[2].Payload, []byte("MileageHero")) {
+		t.Fatalf("unexpected NOTI 192 payload: %x", sendPlan[2].Payload)
+	}
+}
+
+func TestGrowthPotion3xExpBuffUseStackable(t *testing.T) {
+	ws, _ := newMileageToolTestSession(t, inventory.Bag{
+		Items: []inventory.BagItem{{Slot: 65, Template: 50020670, Amount: 1}},
+	})
+	req44 := make([]byte, 16)
+	binary.LittleEndian.PutUint16(req44[0:], 65)
+	binary.LittleEndian.PutUint32(req44[7:], 50020670)
+
+	plan, err := ws.useStackable(req44, append([]byte{0x01, 0x2c, 0x00, 0x01}, req44...))
+	if err != nil || len(plan) < 2 {
+		t.Fatalf("useStackable(50020670) failed: err=%v plan=%d", err, len(plan))
+	}
+	var st character.State
+	if err := json.Unmarshal(ws.role.State, &st); err != nil {
+		t.Fatalf("unmarshal state: %v", err)
+	}
+	nowUnix := time.Now().Unix()
+	if st.ExpBuffBonus != 2.0 || st.ExpBuffUntil < nowUnix+1700 || st.ExpBuffUntil > nowUnix+1900 {
+		t.Fatalf("unexpected EXP buff persisted on character: bonus=%v until=%d now=%d", st.ExpBuffBonus, st.ExpBuffUntil, nowUnix)
+	}
+}

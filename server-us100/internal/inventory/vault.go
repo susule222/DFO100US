@@ -116,6 +116,7 @@ type VaultItem struct {
 	EmblemSockets           *protocol.AvatarEmblemSockets       `json:"emblem_sockets,omitempty"`
 	MagicSeal               *MagicSealState                     `json:"magic_seal,omitempty"`
 	RentalUntil             int64                               `json:"neo_rental_until,omitempty"`
+	CreatureName            string                              `json:"creature_name,omitempty"`
 	SortLocked              bool                                `json:"sort_locked,omitempty"`
 	ItemLock                byte                                `json:"item_lock,omitempty"`
 	UnlockAt                int64                               `json:"unlock_at,omitempty"`
@@ -133,6 +134,7 @@ func (v VaultItem) toBagEquipment(slot uint16) BagEquipment {
 	}
 	return BagEquipment{
 		RentalUntil:             v.RentalUntil,
+		CreatureName:            v.CreatureName,
 		Slot:                    slot,
 		Template:                v.Template,
 		Durability:              v.Durability,
@@ -176,6 +178,7 @@ func vaultItemFromEquipment(slot uint16, eq BagEquipment) VaultItem {
 		EmblemSockets:           emb,
 		MagicSeal:               eq.MagicSeal.Clone(),
 		RentalUntil:             eq.RentalUntil,
+		CreatureName:            eq.CreatureName,
 		SortLocked:              eq.SortLocked,
 		ItemLock:                eq.ItemLock,
 		UnlockAt:                eq.UnlockAt,

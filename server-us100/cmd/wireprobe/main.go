@@ -2337,6 +2337,108 @@ func main() {
 				event(map[string]any{"kind": "account_vault_upgraded", "id": frame.ID, "character_id": selectedCharacterID, "slots": av.Slots})
 				continue
 			}
+			if frame.Type == 1 && frame.ID == protocol.CmdAuraAvatarEmblemMove && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, errCode, err := worldState.handleAuraAvatarEmblemMove(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "aura_emblem_move_refused", "character_id": selectedCharacterID, "code": errCode, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdAuraAvatarEmblemMove, protocol.Refusal(errCode)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdEquipmentTextureChange && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, errCode, err := worldState.handleEquipmentTextureChange(wearService, plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "equipment_texture_change_refused", "character_id": selectedCharacterID, "code": errCode, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdEquipmentTextureChange, protocol.Refusal(errCode)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdAvatarOptionChange && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, errCode, err := worldState.handleAvatarOptionChange(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "avatar_option_change_refused", "character_id": selectedCharacterID, "code": errCode, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdAvatarOptionChange, protocol.Refusal(errCode)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdRenameCreature && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, errCode, err := worldState.handleRenameCreature(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "rename_creature_refused", "character_id": selectedCharacterID, "code": errCode, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdRenameCreature, protocol.Refusal(errCode)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdServerMessageCheck && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, err := worldState.handleServerMessageCheck(plaintext)
+				if err != nil {
+					event(map[string]any{"kind": "server_message_check_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdServerMessageCheck, protocol.ServerMessageCheckFailure(4, 0)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdServerMessageSend && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, errCode, err := worldState.handleServerMessageSend(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "server_message_send_refused", "character_id": selectedCharacterID, "code": errCode, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdServerMessageSend, protocol.Refusal(errCode)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
 			if frame.Type != 1 {
 				event(map[string]any{"kind": "unsupported_client_type", "type": frame.Type})
 				continue

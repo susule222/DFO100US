@@ -80,7 +80,32 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 			plan = append(plan, vpkts...)
 		}
 	}
+	if bonus, dur, ok := growthPotionEffect(r.Template); ok && applied && w.characters != nil && w.characters.Store != nil {
+		until := time.Now().Add(dur).Unix()
+		buffKey := fmt.Sprintf("expbuff44/%d/%x", w.role.ID, sha256.Sum256(rawFrame))
+		if buffed, _, berr := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, buffKey, "us100-exp-buff-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+			nextState, aerr := character.ApplyExpBuff(current.State, bonus, until)
+			if aerr != nil {
+				return nil, nil, aerr
+			}
+			receipt, _ := json.Marshal(map[string]any{"template": r.Template, "bonus": bonus, "until": until})
+			return nextState, receipt, nil
+		}); berr == nil {
+			buffed.WireID = w.role.WireID
+			w.role = buffed
+		}
+	}
 	return plan, nil
+}
+
+// growthPotionEffect maps US100 Growth Potion templates to their PVF
+// [exp bonus rate] (additive rate, e.g. 2.0 = +200% = 3x EXP) and duration.
+func growthPotionEffect(tpl uint32) (float64, time.Duration, bool) {
+	switch tpl {
+	case 50020670: // 3倍成长秘药[30分钟] (growth_potion.stk: [exp bonus rate] 2, [stat change duration] 1800000)
+		return 2.0, 30 * time.Minute, true
+	}
+	return 0, 0, false
 }
 
 // useStackableAction answers CMD 507 (0x1fb) for [action type] consumables such as

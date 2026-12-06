@@ -38,7 +38,49 @@ func (s *ProgressionService) expMultiplier(ctx context.Context, role storage.Cha
 	if allowExpress && express {
 		mult *= 2.0
 	}
+	var buff struct {
+		ExpBuffBonus float64 `json:"exp_buff_bonus"`
+		ExpBuffUntil int64   `json:"exp_buff_until"`
+	}
+	if len(role.State) > 0 && json.Unmarshal(role.State, &buff) == nil {
+		if buff.ExpBuffUntil > now.Unix() && buff.ExpBuffBonus > 0 {
+			bonus := buff.ExpBuffBonus
+			if bonus > 10.0 {
+				bonus = 10.0
+			}
+			mult *= 1.0 + bonus
+		}
+	}
 	return mult
+}
+
+// ApplyExpBuff merges a temporary EXP bonus rate (e.g. 2.0 for +200% / 3x EXP)
+// and Unix expiration timestamp into a character state JSON blob.
+func ApplyExpBuff(state json.RawMessage, bonus float64, until int64) (json.RawMessage, error) {
+	if bonus < 0 {
+		bonus = 0
+	}
+	if bonus > 10.0 {
+		bonus = 10.0
+	}
+	var fields map[string]json.RawMessage
+	if e := json.Unmarshal(state, &fields); e != nil {
+		return nil, e
+	}
+	if fields == nil {
+		return nil, fmt.Errorf("character state is not an object")
+	}
+	rawBonus, e := json.Marshal(bonus)
+	if e != nil {
+		return nil, e
+	}
+	rawUntil, e := json.Marshal(until)
+	if e != nil {
+		return nil, e
+	}
+	fields["exp_buff_bonus"] = rawBonus
+	fields["exp_buff_until"] = rawUntil
+	return json.Marshal(fields)
 }
 
 func (s *ProgressionService) Monster(ctx context.Context, role storage.Character, run *dungeon.Session, entity uint16) (storage.Character, bool, error) {
