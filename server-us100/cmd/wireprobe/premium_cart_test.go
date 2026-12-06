@@ -179,3 +179,147 @@ func TestCeraShopInventoryExpansionStages(t *testing.T) {
 		t.Fatal("expected purchase past max stage to fail")
 	}
 }
+
+func TestCeraShopProtectionTicketsAndNoti53Permission(t *testing.T) {
+	const sum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	rules, err := inventory.LoadBagRules("../../configs/us100/rules.bag.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := premiumDelivery(catalog.LootCatalog{Source: pvf.ArchiveSnapshot{Checksum: sum}}, rules)
+
+	fp := fundsPayload(59560)
+	if len(fp) != 9 || fp[0] != 1 || binary.LittleEndian.Uint32(fp[1:5]) != 59560 || binary.LittleEndian.Uint32(fp[5:9]) != 1 {
+		t.Fatalf("NOTI 53 must keep ceraShopAllowed=1 to avoid Web Store lockout (DSTR 91302), got %x", fp)
+	}
+
+	// Reinforcement Protection Ticket (3001195, 990 CERA) and Amplifying Protection Ticket (3001196, 1290 CERA),
+	// including with coupon flag byte p[3] == 1.
+	for _, tc := range []struct {
+		product  uint32
+		template uint32
+		cera     int64
+		coupon   byte
+	}{
+		{3001195, 50022396, 990, 0},
+		{3001196, 50022395, 1290, 1},
+	} {
+		b := make([]byte, 24)
+		b[0] = 0
+		b[2] = 1
+		b[3] = tc.coupon
+		b[4] = 255
+		b[5] = 0
+		binary.LittleEndian.PutUint32(b[6:], tc.product)
+		mode, lines, err := premiumOrderWithMode(b)
+		if err != nil || mode != 0 || len(lines) != 1 || lines[0].Product != tc.product || lines[0].Template != tc.template || lines[0].Cera != tc.cera {
+			t.Fatalf("protection ticket %d refused: mode=%d lines=%+v err=%v", tc.product, mode, lines, err)
+		}
+		st, err := inventory.SaveBag(json.RawMessage("{}"), inventory.Bag{Version: "ordinary-bag-v1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextState, _, err := apply(storage.Character{State: st, ConfigVersion: sum}, lines)
+		if err != nil {
+			t.Fatalf("protection ticket %d delivery failed: %v", tc.product, err)
+		}
+		bag, err := inventory.ReadBag(nextState)
+		if err != nil || len(bag.Items) != 1 || bag.Items[0].Template != tc.template || bag.Items[0].Amount != 1 {
+			t.Fatalf("protection ticket %d bag mismatch: %+v err=%v", tc.product, bag.Items, err)
+		}
+	}
+}
+
+func TestMileageShopOrdersDeliveryAndBalances(t *testing.T) {
+	const sum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	if len(mileageShopListings) != 216 {
+		t.Fatalf("expected 216 mileageShopListings, got %d", len(mileageShopListings))
+	}
+	for pid, l := range mileageShopListings {
+		if l.Mileage <= 0 || l.Cera != 0 || l.Gold != 0 {
+			t.Fatalf("invalid mileage listing %d: %+v", pid, l)
+		}
+		if _, dup := ceraShopListings[pid]; dup {
+			t.Fatalf("product %d collides between CERA shop and Mileage shop", pid)
+		}
+	}
+
+	rules, err := inventory.LoadBagRules("../../configs/us100/rules.bag.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := premiumDelivery(catalog.LootCatalog{Source: pvf.ArchiveSnapshot{Checksum: sum}}, rules)
+
+	// Exact live-captured Mileage Shop CMD 64 hex for 3600033 ([M] Faithful Material Pouch, 10 Mileage).
+	raw, err := hex.DecodeString("01000100ff00a1ee36000000000000000000000000000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode, lines, err := premiumOrderWithMode(raw)
+	if err != nil || mode != 1 || len(lines) != 1 || lines[0].Product != 3600033 || lines[0].Template != 590704678 || lines[0].Mileage != 10 {
+		t.Fatalf("live mileage buy 3600033 failed: mode=%d lines=%+v err=%v", mode, lines, err)
+	}
+	ackOK := cartAckMode(3600033, 0, 0, 1, mode)
+	if ackOK[0] != 1 || ackOK[1] != 1 {
+		t.Fatalf("expected ACK 64 mode=1 success, got %x", ackOK)
+	}
+	ackFail := cartAckMode(3600033, 11, 0, 1, mode)
+	if ackFail[0] != 0 || ackFail[3] != 1 {
+		t.Fatalf("expected ACK 64 mode=1 failure, got %x", ackFail)
+	}
+
+	// Mode mismatch must be refused.
+	badMode := append([]byte(nil), raw...)
+	badMode[0] = 0
+	if _, _, err := premiumOrderWithMode(badMode); err == nil {
+		t.Fatal("expected buying mileage item in CERA mode 0 to fail")
+	}
+	ceraInMileageMode := make([]byte, 24)
+	ceraInMileageMode[0] = 1
+	ceraInMileageMode[2] = 1
+	ceraInMileageMode[4] = 255
+	ceraInMileageMode[5] = 0
+	binary.LittleEndian.PutUint32(ceraInMileageMode[6:], 3001195)
+	if _, _, err := premiumOrderWithMode(ceraInMileageMode); err == nil {
+		t.Fatal("expected buying CERA item in Mileage mode 1 to fail")
+	}
+
+	// Creature Rename Card (3600029, template 25, 80 Mileage) -> Space 7 CreatureItems,
+	// and Mileage Avatar (3610000, template 501550001, 15 Mileage) -> Avatars with option bytes.
+	cart := make([]byte, 48)
+	cart[0] = 1
+	cart[2] = 3
+	cart[4], cart[5] = 255, 0
+	binary.LittleEndian.PutUint32(cart[6:], 3600033)
+	cart[18], cart[19] = 255, 1
+	binary.LittleEndian.PutUint32(cart[20:], 3600029)
+	cart[32], cart[33] = 255, 2
+	binary.LittleEndian.PutUint32(cart[34:], 3610000)
+	cart[38] = 2
+
+	mode, cartLines, err := premiumOrderWithMode(cart)
+	if err != nil || mode != 1 || len(cartLines) != 3 {
+		t.Fatalf("mileage cart order failed: mode=%d lines=%+v err=%v", mode, cartLines, err)
+	}
+	st, err := inventory.SaveBag(json.RawMessage("{}"), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextState, _, err := apply(storage.Character{State: st, ConfigVersion: sum}, cartLines)
+	if err != nil {
+		t.Fatalf("mileage cart delivery failed: %v", err)
+	}
+	bag, err := inventory.ReadBag(nextState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bag.Items) != 1 || bag.Items[0].Template != 590704678 {
+		t.Fatalf("expected 590704678 in bag.Items, got %+v", bag.Items)
+	}
+	if len(bag.CreatureItems) != 1 || bag.CreatureItems[0].Template != 25 {
+		t.Fatalf("expected template 25 in bag.CreatureItems, got %+v", bag.CreatureItems)
+	}
+	if len(bag.Avatars) != 1 || bag.Avatars[0].Template != 501550001 {
+		t.Fatalf("expected 501550001 in bag.Avatars, got %+v", bag.Avatars)
+	}
+}

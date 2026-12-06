@@ -344,15 +344,17 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 }
 
 // fundsPayload encodes NOTI 53 (0x35, 0x14351ac00): u8 silentFlag(1),
-// u32 cera (-> g_cera 0x14a210e38), u32 shopMode(0). Note that the 2nd u32 is
-// a 0/1 shop mode enum (values >1 are ignored by the client), NOT Mileage.
+// u32 cera (-> g_cera 0x14a210e38), u32 ceraShopAllowed(1). The 2nd u32 sets
+// CeraShop+0x2d1cc via 0x142a3d5b0 (values >1 are ignored by the client);
+// sending 0 locks in-game CERA Shop purchases with DSTR 91302 ("Web Store"),
+// whereas 1 matches CeraShop's constructor default (0x142a40a1d).
 // Mileage balances use NOTI 413 (silent restore) and NOTI 524 (live rebate/earn).
 func fundsPayload(cera uint64) []byte {
 	if cera > math.MaxInt32 {
 		cera = math.MaxInt32
 	}
 	p := binary.LittleEndian.AppendUint32([]byte{1}, uint32(cera))
-	return binary.LittleEndian.AppendUint32(p, 0)
+	return binary.LittleEndian.AppendUint32(p, 1)
 }
 
 func clampU32(v uint64) uint32 {

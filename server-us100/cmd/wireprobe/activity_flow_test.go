@@ -164,7 +164,7 @@ func TestHellPartyNoti28AndActivityClearFlow(t *testing.T) {
 		t.Fatalf("daily contents mileage = %d, want 2, err=%v", dailyEarned, err)
 	}
 	fp := fundsPayload(1234)
-	if len(fp) != 9 || fp[0] != 1 || binary.LittleEndian.Uint32(fp[1:5]) != 1234 || binary.LittleEndian.Uint32(fp[5:9]) != 0 {
+	if len(fp) != 9 || fp[0] != 1 || binary.LittleEndian.Uint32(fp[1:5]) != 1234 || binary.LittleEndian.Uint32(fp[5:9]) != 1 {
 		t.Fatalf("unexpected NOTI 53 fundsPayload: %x", fp)
 	}
 }

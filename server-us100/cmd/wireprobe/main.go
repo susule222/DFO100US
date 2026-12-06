@@ -2519,10 +2519,10 @@ func main() {
 					product = binary.LittleEndian.Uint32(plaintext[6:])
 				}
 				isNeo := neoShopOrder(plaintext)
-				lines, parseErr := premiumOrder(plaintext)
+				checkoutMode, lines, parseErr := premiumOrderWithMode(plaintext)
 				if (!isNeo && parseErr != nil) || lootService == nil {
-					event(map[string]any{"kind": "shop_buy_refused", "product": product, "reason": fmt.Sprint(parseErr)})
-					if sendPayload(1, 64, neoShopAck(product, 20)) != nil {
+					event(map[string]any{"kind": "shop_buy_refused", "product": product, "mode": checkoutMode, "reason": fmt.Sprint(parseErr)})
+					if sendPayload(1, 64, cartAckMode(product, 20, 0, 1, checkoutMode)) != nil {
 						return
 					}
 					continue
@@ -2543,14 +2543,18 @@ func main() {
 				}
 				if e != nil {
 					reason := uint16(20)
-					if e.Error() == "insufficient CERA" || e.Error() == "insufficient gold" {
+					switch e.Error() {
+					case "insufficient CERA", "insufficient gold", "insufficient mileage":
 						reason = 11
-					} else if e.Error() == "bag category is full" || e.Error() == "avatar bag is full" {
+					case "bag category is full", "avatar bag is full",
+						"creature bag is full", "creature artifact bag is full", "creature consumable bag is full",
+						"insignia bag is full", "flag gem bag is full",
+						"talisman bag is full", "rune bag is full":
 						reason = 4
 					}
-					event(map[string]any{"kind": "shop_buy_refused", "product": product, "reason": e.Error(), "character_id": selectedCharacterID, "lines": len(lines)})
+					event(map[string]any{"kind": "shop_buy_refused", "product": product, "mode": checkoutMode, "reason": e.Error(), "character_id": selectedCharacterID, "lines": len(lines)})
 					for i, l := range lines {
-						if sendPayload(1, 64, cartAck(l.Product, reason, i, len(lines))) != nil {
+						if sendPayload(1, 64, cartAckMode(l.Product, reason, i, len(lines), checkoutMode)) != nil {
 							return
 						}
 					}
@@ -2569,6 +2573,7 @@ func main() {
 					return
 				}
 				var mileageAdded int64
+				var mileageSpent int64
 				var mileageTotal uint64
 				if applied {
 					var ceraSpent int64
@@ -2577,6 +2582,7 @@ func main() {
 					} else {
 						for _, l := range lines {
 							ceraSpent += l.Cera
+							mileageSpent += l.Mileage
 						}
 					}
 					if ceraSpent > 0 {
@@ -2598,7 +2604,7 @@ func main() {
 				worldState.role = latest
 				worldState.lastSyncedCera = bal
 				worldState.lastSyncedMileage = mileage
-				event(map[string]any{"kind": "shop_buy_committed", "product": product, "character_id": selectedCharacterID, "delivery": delivery, "applied": applied, "lines": len(lines), "mileage_rebate": mileageAdded, "mileage_total": mileage})
+				event(map[string]any{"kind": "shop_buy_committed", "product": product, "mode": checkoutMode, "character_id": selectedCharacterID, "delivery": delivery, "applied": applied, "lines": len(lines), "mileage_rebate": mileageAdded, "mileage_spent": mileageSpent, "mileage_total": mileage})
 				if sendPayload(0, 14, inv) != nil || sendPayload(0, 53, funds) != nil {
 					return
 				}
@@ -2606,6 +2612,11 @@ func main() {
 					prevMileage := mileageTotal - uint64(mileageAdded)
 					daily := worldState.dailyMileage(context.Background(), time.Now())
 					if sendPayload(0, protocol.NotiMileageUpdate, protocol.MileageUpdate(protocol.MileageReasonShop, clampU32(prevMileage), clampU32(mileageTotal), daily)) != nil {
+						return
+					}
+				} else if mileageSpent > 0 {
+					daily := worldState.dailyMileage(context.Background(), time.Now())
+					if sendPayload(0, protocol.NotiMileageRestore, protocol.MileageRestore(clampU32(mileage), daily)) != nil {
 						return
 					}
 				}
@@ -2720,7 +2731,7 @@ func main() {
 					}
 				}
 				for i, l := range lines {
-					if sendPayload(1, 64, cartAck(l.Product, 0, i, len(lines))) != nil {
+					if sendPayload(1, 64, cartAckMode(l.Product, 0, i, len(lines), checkoutMode)) != nil {
 						return
 					}
 				}
