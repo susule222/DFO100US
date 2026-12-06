@@ -83,7 +83,7 @@ func TestLotusNativeNormalCandidate(t *testing.T) {
 			loot: &loot.Service{Store: store, Catalog: lootSource, BagRules: inventory.BagRules{
 				Source: runtime.source, MissingStackLimit: 1000,
 				Slots:       map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}, "[material expert job]": {233, 288}},
-				SlotAliases: map[string]string{"[booster]": "[throw]", "[expert town potion]": "[material expert job]"},
+				SlotAliases: map[string]string{"[booster]": "[throw]", "[expert town potion]": "[throw]"},
 			}},
 		}
 	}

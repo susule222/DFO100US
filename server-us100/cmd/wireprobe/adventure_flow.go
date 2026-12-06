@@ -710,10 +710,18 @@ func aradSubjugCapInfo(dungeonID uint32) (capKey uint32, maxCap uint32, isBoss b
 }
 
 func activeConquerTab(st persistedAdventureClub) uint32 {
-	if st.AradActiveConquerTab == 2 {
-		return 2
+	for t := 0; t < 2; t++ {
+		tabID := st.AradTabs[t].TabID
+		if tabID != 1 && tabID != 2 {
+			tabID = uint32(t + 1)
+		}
+		for s := 0; s < protocol.AradAdventureSlotsPerTab; s++ {
+			if state := st.AradTabs[t].Slots[s].State; state == 1 || state == 2 {
+				return tabID
+			}
+		}
 	}
-	return 1
+	return 0
 }
 
 func defaultAradAdventureTabs() [2]protocol.AradAdventureTabState {
@@ -740,13 +748,13 @@ func ensureAradAdventureTabs(st *persistedAdventureClub) bool {
 		return false
 	}
 	changed := false
-	if st.AradActiveConquerTab != 1 && st.AradActiveConquerTab != 2 {
-		st.AradActiveConquerTab = 1
-		changed = true
-	}
 	if st.AradTabs[0].TabID == 0 || st.AradTabs[1].TabID == 0 || st.AradTabs[0].Slots[0].AreaID < 30001 {
 		st.AradTabs = defaultAradAdventureTabs()
-		return true
+		changed = true
+	}
+	if desired := activeConquerTab(*st); st.AradActiveConquerTab != desired {
+		st.AradActiveConquerTab = desired
+		changed = true
 	}
 	return changed
 }
@@ -1294,6 +1302,7 @@ func loadAdventureClub(ctx context.Context, store *storage.Store, account int64,
 				}
 			}
 		}
+		st.AradActiveConquerTab = activeConquerTab(st)
 		dirty = true
 	}
 	if dirty {
@@ -2184,6 +2193,10 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			return []outboundPacket{{Name: "arad_subjug_dispatch_refused", Kind: 1, ID: protocol.CmdAradAdventureSubjugDispatch, Payload: adventureRefusal(3)}},
 				map[string]any{"reason": "invalid subjugation dispatch payload", "err": derr, "conquer_id": conquerID}, nil
 		}
+		if cur := activeConquerTab(st); cur != 0 && cur != conquerID {
+			return []outboundPacket{{Name: "arad_subjug_dispatch_refused", Kind: 1, ID: protocol.CmdAradAdventureSubjugDispatch, Payload: adventureRefusal(3)}},
+				map[string]any{"reason": "another subjugation region is active", "active_tab": cur, "conquer_id": conquerID}, nil
+		}
 		tabIdx := int(conquerID - 1)
 		var matched *protocol.AradAdventureSlotState
 		for i := 0; i < protocol.AradAdventureSlotsPerTab; i++ {
@@ -2313,6 +2326,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 					}
 				}
 			}
+			st.AradActiveConquerTab = activeConquerTab(st)
 			_ = saveAdventureClub(store, w.account, st)
 		}
 		return []outboundPacket{
@@ -2348,9 +2362,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 				}
 			}
 		}
-		if tabID == 1 || tabID == 2 {
-			st.AradActiveConquerTab = tabID
-		}
+		st.AradActiveConquerTab = activeConquerTab(st)
 		var (
 			oldCoins, newCoins uint32
 			bagPackets         []outboundPacket

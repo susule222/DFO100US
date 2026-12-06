@@ -205,8 +205,7 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 		if err != nil {
 			return nil, err
 		}
-		ack, err := protocol.MailboxAttachmentsCollected(ids)
-		if err != nil {
+		if _, err := protocol.MailboxAttachmentsCollected(ids); err != nil {
 			return nil, err
 		}
 		var legacyIDs, auctionIDs []uint64
@@ -237,6 +236,7 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 				}
 			}
 		}
+		var committed []uint64
 		var inv []byte
 		var wallet *outboundPacket
 		saved := w.role
@@ -269,22 +269,38 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 			}
 			saved.WireID = w.role.WireID
 			w.role = saved
+			committed = append(committed, legacyIDs...)
 		}
 		if len(auctionIDs) > 0 {
 			if w.activeDungeon != nil || w.selectingDungeon || w.inTutorial {
-				return nil, fmt.Errorf("town auction mailbox delivery unavailable outside town")
+				if len(committed) == 0 {
+					return nil, fmt.Errorf("town auction mailbox delivery unavailable outside town")
+				}
+			} else if auctionInv, _, aerr := w.buildTownAuctionInventory(); aerr != nil {
+				if len(committed) == 0 {
+					return nil, aerr
+				}
+			} else if nextSaved, cerr := store.CollectTownAuctionDelivery(ctx, w.account, w.role.ID, auctionIDs, auctionInv); cerr != nil {
+				if len(committed) == 0 {
+					return nil, cerr
+				}
+			} else {
+				saved = nextSaved
+				saved.WireID = w.role.WireID
+				w.role = saved
+				bag, berr := inventory.ReadBag(saved.State)
+				if berr != nil {
+					return nil, berr
+				}
+				inv, err = protocol.US224InventoryUpdate(bag.Rows())
+				if err != nil {
+					return nil, err
+				}
+				committed = append(committed, auctionIDs...)
 			}
-			auctionInv, _, aerr := w.buildTownAuctionInventory()
-			if aerr != nil {
-				return nil, aerr
-			}
-			saved, err = store.CollectTownAuctionDelivery(ctx, w.account, w.role.ID, auctionIDs, auctionInv)
-			if err != nil {
-				return nil, err
-			}
-			saved.WireID = w.role.WireID
-			w.role = saved
-			bag, berr := inventory.ReadBag(saved.State)
+		}
+		if len(committed) > 0 && len(inv) == 0 {
+			bag, berr := inventory.ReadBag(w.role.State)
 			if berr != nil {
 				return nil, berr
 			}
@@ -292,6 +308,10 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 			if err != nil {
 				return nil, err
 			}
+		}
+		ack, err := protocol.MailboxAttachmentsCollected(committed)
+		if err != nil {
+			return nil, err
 		}
 		out := []outboundPacket{{"legacy_preview_mailbox_inventory", 0, 14, inv}}
 		if wallet != nil {

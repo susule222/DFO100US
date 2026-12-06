@@ -159,3 +159,105 @@ func TestMoveStackableMergesSameMaterialTemplate(t *testing.T) {
 		t.Fatalf("expected single merged stack 1160 at slot 155, got %+v", merged.Items)
 	}
 }
+
+func TestExpertTownPotionRoutedAndRelocatedToConsumables(t *testing.T) {
+	rules, err := LoadBagRules("../../configs/us100/rules.bag.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rules.SlotAliases["[expert town potion]"]; got != "[throw]" {
+		t.Fatalf("slot_aliases[[expert town potion]]=%q, want [throw]", got)
+	}
+	const (
+		fatiguePotionTpl uint32 = 50060819
+		profMatTpl       uint32 = 2610042
+	)
+	cat := catalog.LootCatalog{
+		Source: pvf.ArchiveSnapshot{Checksum: rules.Source},
+		Items: map[uint32]catalog.LootItem{
+			fatiguePotionTpl: {ID: fatiguePotionTpl, Kind: "stackable", StackableType: "[expert town potion]", StackLimit: 1000},
+			profMatTpl:       {ID: profMatTpl, Kind: "stackable", StackableType: "[material expert job]", StackLimit: 0},
+		},
+	}
+
+	// 1. Fresh Add puts [expert town potion] in Consumables (65..120) and [material expert job] in Profession (233..288).
+	b := Bag{Version: "ordinary-bag-v1"}
+	b, slot, err := b.Add(cat, rules, fatiguePotionTpl, 1)
+	if err != nil || slot < 65 || slot > 120 {
+		t.Fatalf("Add(50060819) slot=%d err=%v, want 65..120", slot, err)
+	}
+	b, matSlot, err := b.Add(cat, rules, profMatTpl, 3)
+	if err != nil || matSlot < 233 || matSlot > 288 {
+		t.Fatalf("Add(2610042) slot=%d err=%v, want 233..288", matSlot, err)
+	}
+
+	// 2. RelocateMisplacedExpertPotions moves a single misplaced [expert town potion] from 235 to 65
+	// preserving SortLocked/ItemLock/UnlockAt, while leaving genuine [material expert job] items untouched.
+	legacy := Bag{
+		Version: "ordinary-bag-v1",
+		Items: []BagItem{
+			{Slot: 233, Template: profMatTpl, Amount: 5},
+			{Slot: 235, Template: fatiguePotionTpl, Amount: 2, SortLocked: true, ItemLock: 1, UnlockAt: 1796500000},
+		},
+	}
+	if !legacy.RelocateMisplacedExpertPotions(rules, cat) {
+		t.Fatal("expected single misplaced [expert town potion] to relocate")
+	}
+	if legacy.RelocateMisplacedExpertPotions(rules, cat) {
+		t.Fatal("second relocation call should be a no-op")
+	}
+	byTpl := map[uint32]BagItem{}
+	for _, it := range legacy.Items {
+		byTpl[it.Template] = it
+	}
+	if got := byTpl[profMatTpl]; got.Slot != 233 || got.Amount != 5 {
+		t.Fatalf("profession material disturbed: %+v", got)
+	}
+	if got := byTpl[fatiguePotionTpl]; got.Slot != 65 || got.Amount != 2 || !got.SortLocked || got.ItemLock != 1 || got.UnlockAt != 1796500000 {
+		t.Fatalf("relocated fatigue potion=%+v, want slot 65 with preserved lock state", got)
+	}
+
+	// 3. RelocateMisplacedExpertPotions merges into an existing consumable stack up to StackLimit.
+	mergeBag := Bag{
+		Version: "ordinary-bag-v1",
+		Items: []BagItem{
+			{Slot: 70, Template: fatiguePotionTpl, Amount: 995},
+			{Slot: 235, Template: fatiguePotionTpl, Amount: 8, SortLocked: true},
+		},
+	}
+	if !mergeBag.RelocateMisplacedExpertPotions(rules, cat) {
+		t.Fatal("expected partial merge + move")
+	}
+	if len(mergeBag.Items) != 2 {
+		t.Fatalf("expected 2 stacks (1000 + 3), got %+v", mergeBag.Items)
+	}
+	var sum uint32
+	for _, it := range mergeBag.Items {
+		if it.Slot < 65 || it.Slot > 120 {
+			t.Fatalf("expected both stacks in 65..120, got %+v", it)
+		}
+		sum += it.Amount
+	}
+	if sum != 1003 {
+		t.Fatalf("sum=%d, want 1003", sum)
+	}
+
+	// 4. Full consumable tab leaves misplaced potion untouched without data loss.
+	fullBag := Bag{Version: "ordinary-bag-v1"}
+	for slot := uint16(65); slot <= 120; slot++ {
+		fullBag.Items = append(fullBag.Items, BagItem{Slot: slot, Template: 6003, Amount: 1})
+	}
+	fullBag.Items = append(fullBag.Items, BagItem{Slot: 235, Template: fatiguePotionTpl, Amount: 1})
+	if fullBag.RelocateMisplacedExpertPotions(rules, cat) {
+		t.Fatal("full consumable tab should leave misplaced item untouched")
+	}
+	found := false
+	for _, it := range fullBag.Items {
+		if it.Template == fatiguePotionTpl && it.Slot == 235 && it.Amount == 1 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("misplaced item lost when consumable tab full: %+v", fullBag.Items)
+	}
+}

@@ -67,7 +67,7 @@ func (a *Awarder) Grant(raw json.RawMessage, id, amount uint32) (json.RawMessage
 			rem -= take
 		}
 	case IsAvatarTemplate(id):
-		if amount == 0 || amount > uint32(AvatarBagCapacity) {
+		if amount == 0 || amount > uint32(MaxAvatarBagCapacity) {
 			return nil, r, fmt.Errorf("invalid avatar award")
 		}
 		b, r.Slots, e = b.AddAvatars(repeatTemplate(id, amount))

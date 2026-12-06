@@ -25,7 +25,7 @@ func (s *Service) deliverActivityItem(bag inventory.Bag, tpl, qty uint32) (inven
 	}
 	switch {
 	case inventory.IsAvatarTemplate(tpl):
-		if qty > uint32(inventory.AvatarBagCapacity) {
+		if qty > uint32(inventory.MaxAvatarBagCapacity) {
 			return bag, fmt.Errorf("invalid avatar award quantity %d", qty)
 		}
 		ids := make([]uint32, qty)

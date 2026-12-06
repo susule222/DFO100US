@@ -32,7 +32,7 @@
     "[dye]": "[throw]",
     "[enchant waste]": "[throw]",
     "[etc]": "[throw]",
-    "[expert town potion]": "[material expert job]",
+    "[expert town potion]": "[throw]",
     "[getitem use action]": "[throw]",
     "[global effect]": "[throw]",
     "[grouped random box]": "[throw]",

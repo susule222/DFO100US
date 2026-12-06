@@ -60,6 +60,10 @@ func isEchoMegaphoneTemplate(tpl uint32) bool {
 }
 
 func buildInventoryUpdateWithEmptied(bag inventory.Bag, emptied []uint16) ([]byte, error) {
+	return buildInventoryUpdateWithEmptiedAndAccount(bag, emptied, nil)
+}
+
+func buildInventoryUpdateWithEmptiedAndAccount(bag inventory.Bag, emptied []uint16, touchedAcct map[uint16]uint32) ([]byte, error) {
 	rows := bag.Rows()
 	if len(emptied) > 0 {
 		seen := make(map[uint16]bool, len(rows))
@@ -75,6 +79,9 @@ func buildInventoryUpdateWithEmptied(bag inventory.Bag, emptied []uint16) ([]byt
 		sort.Slice(rows, func(i, j int) bool {
 			return binary.LittleEndian.Uint16(rows[i][:]) < binary.LittleEndian.Uint16(rows[j][:])
 		})
+	}
+	if len(touchedAcct) > 0 {
+		rows = mergeAccountSlotSyncRows(rows, touchedAcct)
 	}
 	return protocol.US224InventoryUpdate(rows)
 }
@@ -315,13 +322,18 @@ func (w *worldSession) handleEquipmentTextureChange(wear *inventory.WearService,
 	defer cancel()
 
 	var emptied []uint16
+	touchedAcct := map[uint16]uint32{}
 	var updatedEquip inventory.BagEquipment
 	var bagAfter inventory.Bag
 
-	saved, applied, err := store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, "us100-equip-texture-change-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+	saved, finalMats, applied, err := store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, "us100-equip-texture-change-v1", func(current storage.Character, acctMats map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+		emptied = nil
+		touchedAcct = map[uint16]uint32{}
+		matDeltas := map[uint32]int64{}
+
 		bag, berr := inventory.ReadBag(current.State)
 		if berr != nil {
-			return nil, nil, berr
+			return nil, nil, nil, berr
 		}
 		var targetList []inventory.BagEquipment
 		if req.TargetSpace == 0 {
@@ -331,26 +343,34 @@ func (w *worldSession) handleEquipmentTextureChange(wear *inventory.WearService,
 		}
 		eqIdx := findEquipmentIndex(targetList, req.TargetSlot, 0)
 		if eqIdx < 0 {
-			return nil, nil, fmt.Errorf("equipment not found at space %d slot %d", req.TargetSpace, req.TargetSlot)
+			return nil, nil, nil, fmt.Errorf("equipment not found at space %d slot %d", req.TargetSpace, req.TargetSlot)
 		}
 		eq := targetList[eqIdx]
+		if eq.ItemLock != 0 {
+			return nil, nil, nil, fmt.Errorf("locked equipment cannot change texture")
+		}
 		group, ok := equipmentTextureGroups[eq.Template]
 		if !ok {
-			return nil, nil, fmt.Errorf("equipment %d does not support texture conversion", eq.Template)
+			return nil, nil, nil, fmt.Errorf("equipment %d does not support texture conversion", eq.Template)
 		}
 		newTpl := group[req.TargetTexture]
 		if newTpl == 0 || newTpl == eq.Template {
-			return nil, nil, fmt.Errorf("invalid target texture %d for equipment %d", req.TargetTexture, eq.Template)
+			return nil, nil, nil, fmt.Errorf("invalid target texture %d for equipment %d", req.TargetTexture, eq.Template)
 		}
 
 		if req.TicketSlot != 0xffffffff {
 			if req.TicketSlot > 0xffff {
-				return nil, nil, fmt.Errorf("invalid ticket slot %d", req.TicketSlot)
+				return nil, nil, nil, fmt.Errorf("invalid ticket slot %d", req.TicketSlot)
 			}
 			tSlot := uint16(req.TicketSlot)
+			for _, it := range bag.Items {
+				if it.Slot == tSlot && it.Amount > 0 && it.ItemLock != 0 {
+					return nil, nil, nil, fmt.Errorf("locked ticket cannot be consumed")
+				}
+			}
 			itemsAfter, _, rem, cerr := consumeBagItemOne(bag.Items, tSlot, 0)
 			if cerr != nil {
-				return nil, nil, cerr
+				return nil, nil, nil, cerr
 			}
 			bag.Items = itemsAfter
 			if rem == 0 {
@@ -360,24 +380,35 @@ func (w *worldSession) handleEquipmentTextureChange(wear *inventory.WearService,
 			// NPC retexturization cost from etc/equipmenttexturechange.etc.
 			const npcGoldCost uint32 = 500000
 			if bag.Gold < npcGoldCost {
-				return nil, nil, fmt.Errorf("insufficient gold for texture change")
+				return nil, nil, nil, fmt.Errorf("insufficient gold for texture change")
 			}
 			scrapByTexture := [5]uint32{3137, 3141, 3146, 3160, 3150}
 			itemsAfter, e1, cerr := consumeBagTemplateCount(bag.Items, scrapByTexture[req.TargetTexture], 80)
 			if cerr != nil {
-				return nil, nil, cerr
+				return nil, nil, nil, cerr
 			}
 			emptied = append(emptied, e1...)
 
-			var secTpl, secQty uint32 = 10099775, 1
+			secTpl, secQty := inventory.LegendarySoulID, uint32(1)
 			if req.Mat2 == 10327281 {
 				secTpl, secQty = 10327281, 250
 			}
-			itemsAfter, e2, cerr := consumeBagTemplateCount(itemsAfter, secTpl, secQty)
-			if cerr != nil {
-				return nil, nil, cerr
+			if inventory.IsAccountCubeOrSoul(secTpl) {
+				if acctMats[secTpl] < secQty {
+					return nil, nil, nil, fmt.Errorf("insufficient material %d: have %d, need %d", secTpl, acctMats[secTpl], secQty)
+				}
+				matDeltas[secTpl] = -int64(secQty)
+				if slot, ok := inventory.AccountCubeSoulSlot(secTpl); ok {
+					touchedAcct[slot] = acctMats[secTpl] - secQty
+				}
+			} else {
+				var e2 []uint16
+				itemsAfter, e2, cerr = consumeBagTemplateCount(itemsAfter, secTpl, secQty)
+				if cerr != nil {
+					return nil, nil, nil, cerr
+				}
+				emptied = append(emptied, e2...)
 			}
-			emptied = append(emptied, e2...)
 			bag.Items = itemsAfter
 			bag.Gold -= npcGoldCost
 		}
@@ -395,7 +426,7 @@ func (w *worldSession) handleEquipmentTextureChange(wear *inventory.WearService,
 
 		rawState, serr := inventory.SaveBag(current.State, bag)
 		if serr != nil {
-			return nil, nil, serr
+			return nil, nil, nil, serr
 		}
 		receipt, merr := json.Marshal(map[string]any{
 			"space":        req.TargetSpace,
@@ -405,7 +436,7 @@ func (w *worldSession) handleEquipmentTextureChange(wear *inventory.WearService,
 			"texture":      req.TargetTexture,
 			"ticket_slot":  req.TicketSlot,
 		})
-		return rawState, receipt, merr
+		return rawState, receipt, matDeltas, merr
 	})
 	if err != nil {
 		return nil, 0x04, err
@@ -428,9 +459,14 @@ func (w *worldSession) handleEquipmentTextureChange(wear *inventory.WearService,
 		if idx := findEquipmentIndex(list, req.TargetSlot, 0); idx >= 0 {
 			updatedEquip = list[idx]
 		}
+		if req.TicketSlot == 0xffffffff && req.Mat2 != 10327281 {
+			if slot, ok := inventory.AccountCubeSoulSlot(inventory.LegendarySoulID); ok {
+				touchedAcct[slot] = finalMats[inventory.LegendarySoulID]
+			}
+		}
 	}
 
-	invUpd, ierr := buildInventoryUpdateWithEmptied(bagAfter, emptied)
+	invUpd, ierr := buildInventoryUpdateWithEmptiedAndAccount(bagAfter, emptied, touchedAcct)
 	if ierr != nil {
 		return nil, 0x04, ierr
 	}

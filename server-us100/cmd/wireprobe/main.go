@@ -451,10 +451,10 @@ func main() {
 	if *townAuctionPilot {
 		host, _, splitErr := net.SplitHostPort(*gameListen)
 		ip := net.ParseIP(host)
-		if !*dynamicKeys || *characterStorage == "" || splitErr != nil || ip == nil || !ip.IsLoopback() {
-			log.Fatal("-town-auction-pilot requires dynamic keys, persisted character storage and a loopback -game-listen")
+		if !*dynamicKeys || *characterStorage == "" || splitErr != nil || ip == nil || !(ip.IsLoopback() || ip.IsUnspecified()) {
+			log.Fatal("-town-auction-pilot requires dynamic keys, persisted character storage and a loopback or wildcard -game-listen")
 		}
-		if *wisdomProfile != "" || *legacyPassMailBundle != "" {
+		if !*legacyLiveEnable && (*wisdomProfile != "" || *legacyPassMailBundle != "") {
 			log.Fatal("-town-auction-pilot cannot be combined with isolated legacy preview mailbox flags")
 		}
 	}

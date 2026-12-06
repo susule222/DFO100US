@@ -353,11 +353,12 @@ def main():
             '-solo-party-bootstrap']
     if os.environ.get('TOWN_AUCTION', '1') != '0':
         try:
-            if ipaddress.ip_address(LISTEN_HOST).is_loopback:
+            addr = ipaddress.ip_address(LISTEN_HOST)
+            if addr.is_loopback or addr.is_unspecified:
                 cmd.append('-town-auction-pilot')
-                log('town material auction enabled (loopback)')
+                log('town material auction enabled (%s)' % LISTEN_HOST)
             else:
-                log('town material auction skipped: non-loopback listen host %s' % LISTEN_HOST)
+                log('town material auction skipped: listen host %s is neither loopback nor wildcard' % LISTEN_HOST)
         except ValueError:
             log('town material auction skipped: invalid listen host %s' % LISTEN_HOST)
     legacy_batch = ROOT / 'runtime' / 'legacy-events-batch-20261130'

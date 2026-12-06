@@ -140,6 +140,114 @@ func (b *Bag) ConsolidateMaterialStacks(r BagRules, c catalog.LootCatalog) bool 
 	return true
 }
 
+// RelocateMisplacedExpertPotions moves or merges any [expert town potion]
+// stackables that were previously persisted inside [material expert job] slots
+// (233..288) into Consumable ([throw]) slots (65..120), preserving locks.
+func (b *Bag) RelocateMisplacedExpertPotions(r BagRules, c catalog.LootCatalog) bool {
+	if b == nil || len(b.Items) == 0 {
+		return false
+	}
+	if r.SlotAliases["[expert town potion]"] != "[throw]" {
+		return false
+	}
+	profRng, okProf := r.Slots["[material expert job]"]
+	consRng, okCons := r.Slots["[throw]"]
+	if !okProf || !okCons || profRng[0] == 0 || profRng[1] < profRng[0] || consRng[0] == 0 || consRng[1] < consRng[0] {
+		return false
+	}
+	var srcIndices []int
+	for i, it := range b.Items {
+		if it.Amount == 0 || it.Slot < profRng[0] || it.Slot > profRng[1] {
+			continue
+		}
+		item, ok := c.Items[it.Template]
+		if ok && item.Kind == "stackable" && item.StackableType == "[expert town potion]" {
+			srcIndices = append(srcIndices, i)
+		}
+	}
+	if len(srcIndices) == 0 {
+		return false
+	}
+	sort.Slice(srcIndices, func(a, cIdx int) bool {
+		return b.Items[srcIndices[a]].Slot < b.Items[srcIndices[cIdx]].Slot
+	})
+	occupied := make(map[uint16]bool, len(b.Equipment)+len(b.Items))
+	for _, eq := range b.Equipment {
+		occupied[eq.Slot] = true
+	}
+	for _, it := range b.Items {
+		if it.Amount > 0 {
+			occupied[it.Slot] = true
+		}
+	}
+	changed := false
+	for _, srcIdx := range srcIndices {
+		if b.Items[srcIdx].Amount == 0 {
+			continue
+		}
+		tpl := b.Items[srcIdx].Template
+		limit := c.Items[tpl].StackLimit
+		if limit == 0 {
+			limit = r.DefaultStackLimitForCategory("[throw]")
+		}
+		var dstIndices []int
+		for i, it := range b.Items {
+			if it.Amount > 0 && it.Template == tpl && it.Slot >= consRng[0] && it.Slot <= consRng[1] {
+				dstIndices = append(dstIndices, i)
+			}
+		}
+		sort.Slice(dstIndices, func(a, cIdx int) bool {
+			return b.Items[dstIndices[a]].Slot < b.Items[dstIndices[cIdx]].Slot
+		})
+		for _, dstIdx := range dstIndices {
+			if b.Items[srcIdx].Amount == 0 {
+				break
+			}
+			if b.Items[dstIdx].Amount >= limit {
+				continue
+			}
+			space := limit - b.Items[dstIdx].Amount
+			take := b.Items[srcIdx].Amount
+			if take > space {
+				take = space
+			}
+			b.Items[dstIdx].Amount += take
+			b.Items[dstIdx].SortLocked = b.Items[dstIdx].SortLocked || b.Items[srcIdx].SortLocked
+			if b.Items[dstIdx].ItemLock == 0 && b.Items[srcIdx].ItemLock != 0 {
+				b.Items[dstIdx].ItemLock = b.Items[srcIdx].ItemLock
+				b.Items[dstIdx].UnlockAt = b.Items[srcIdx].UnlockAt
+			}
+			b.Items[srcIdx].Amount -= take
+			changed = true
+		}
+		if b.Items[srcIdx].Amount == 0 {
+			delete(occupied, b.Items[srcIdx].Slot)
+			continue
+		}
+		for n := uint32(consRng[0]); n <= uint32(consRng[1]); n++ {
+			slot := uint16(n)
+			if !occupied[slot] {
+				delete(occupied, b.Items[srcIdx].Slot)
+				b.Items[srcIdx].Slot = slot
+				occupied[slot] = true
+				changed = true
+				break
+			}
+		}
+	}
+	if !changed {
+		return false
+	}
+	kept := b.Items[:0]
+	for _, it := range b.Items {
+		if it.Amount > 0 {
+			kept = append(kept, it)
+		}
+	}
+	b.Items = kept
+	return true
+}
+
 // Quick reports whether a slot is part of the quick-use belt.
 func (r BagRules) Quick(slot uint16) bool {
 	return r.QuickSlots != [2]uint16{} && slot >= r.QuickSlots[0] && slot <= r.QuickSlots[1]

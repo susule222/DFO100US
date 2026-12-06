@@ -472,7 +472,7 @@ func (s *WearService) moveOrdinary(role storage.Character, r protocol.ItemMoveRe
 		replaceTalisman(r.DestinationList, r.DestinationSlot, a)
 		return SaveBag(role.State, b)
 	}
-	// Avatar move path: list 1 (Avatar Bag 0..279) <-> list 3 (Worn Avatars 0..11)
+	// Avatar move path: list 1 (Avatar Bag 0..AvatarCapacity()-1) <-> list 3 (Worn Avatars 0..11)
 	if r.SourceList == 1 || r.DestinationList == 1 {
 		if r.SourceList == 0 || r.DestinationList == 0 {
 			return nil, fmt.Errorf("cannot move avatar into ordinary bag")
@@ -480,7 +480,7 @@ func (s *WearService) moveOrdinary(role storage.Character, r protocol.ItemMoveRe
 		findAvatar := func(list byte, slot uint16) (*BagEquipment, error) {
 			rows := b.WornAvatars
 			if list == 1 {
-				if slot >= AvatarBagCapacity {
+				if slot >= b.AvatarCapacity() {
 					return nil, fmt.Errorf("slot outside avatar bag")
 				}
 				rows = b.Avatars

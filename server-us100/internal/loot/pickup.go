@@ -55,13 +55,20 @@ func (s *Service) BootstrapWithAccountMaterials(role storage.Character, accountM
 
 // ConsolidateMaterialStacksOnEntry merges any legacy split same-template stacks
 // in the [material] / [material expert job] tabs (e.g. Abyss Fragment 10307438
-// split by the former 1000-cap) and persists the consolidated bag once.
+// split by the former 1000-cap), relocates any misplaced [expert town potion]
+// stackables from [material expert job] into Consumables ([throw]), and
+// persists the normalized bag once.
 func (s *Service) ConsolidateMaterialStacksOnEntry(ctx context.Context, role storage.Character) storage.Character {
 	if s == nil || s.Store == nil || role.ID == 0 || role.ConfigVersion != s.Catalog.Source.Checksum {
 		return role
 	}
 	b, err := inventory.ReadBag(role.State)
-	if err != nil || !b.ConsolidateMaterialStacks(s.BagRules, s.Catalog) {
+	if err != nil {
+		return role
+	}
+	relocated := b.RelocateMisplacedExpertPotions(s.BagRules, s.Catalog)
+	consolidated := b.ConsolidateMaterialStacks(s.BagRules, s.Catalog)
+	if !relocated && !consolidated {
 		return role
 	}
 	sum := sha256.Sum256(role.State)
@@ -77,6 +84,7 @@ func (s *Service) ConsolidateMaterialStacksOnEntry(ctx context.Context, role sto
 			if e != nil {
 				return nil, nil, e
 			}
+			curBag.RelocateMisplacedExpertPotions(s.BagRules, s.Catalog)
 			curBag.ConsolidateMaterialStacks(s.BagRules, s.Catalog)
 			updated, e := inventory.SaveBag(current.State, curBag)
 			if e != nil {

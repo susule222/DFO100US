@@ -154,4 +154,13 @@ func TestAradAdventureBoardAndSpecialShopBinaryLayouts(t *testing.T) {
 	if len(ack1795) != 5 || ack1795[0] != 1 || binary.LittleEndian.Uint32(ack1795[1:5]) != 2 {
 		t.Fatalf("unexpected ACK 1795: %x", ack1795)
 	}
+
+	boardUnlocked := EncodeAradAdventureBoard(0, tabs)
+	if active := binary.LittleEndian.Uint32(boardUnlocked[0:4]); active != 0 {
+		t.Fatalf("NOTI 1969 activeTab=%d want 0 (unlocked)", active)
+	}
+	boardExile := EncodeAradAdventureBoard(2, tabs)
+	if active := binary.LittleEndian.Uint32(boardExile[0:4]); active != 2 {
+		t.Fatalf("NOTI 1969 activeTab=%d want 2 (Exile)", active)
+	}
 }

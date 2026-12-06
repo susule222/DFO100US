@@ -605,11 +605,9 @@ type AradAdventureTabState struct {
 }
 
 // EncodeAradAdventureBoard encodes NOTI 1969 (0x7b1, 0x140f9faf0):
-//   u32 activeTabID (stored at [mgr+0x30f4]) + 2 * 0xfa8-byte tab structs (= 8020 bytes total).
+//
+//	u32 activeTabID (stored at [mgr+0x30f4]: 0=unlocked/selectable, 1=Oculus, 2=MtRangeOfExile) + 2 * 0xfa8-byte tab structs (= 8020 bytes total).
 func EncodeAradAdventureBoard(activeTabID uint32, tabs [2]AradAdventureTabState) []byte {
-	if activeTabID == 0 {
-		activeTabID = 1
-	}
 	p := make([]byte, 4+AradAdventureBoardSize)
 	binary.LittleEndian.PutUint32(p[0:4], activeTabID)
 	for t := 0; t < 2; t++ {

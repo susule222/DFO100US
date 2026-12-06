@@ -417,3 +417,117 @@ func TestGrowthPotion3xExpBuffUseStackable(t *testing.T) {
 		t.Fatalf("unexpected EXP buff persisted on character: bonus=%v until=%d now=%d", st.ExpBuffBonus, st.ExpBuffUntil, nowUnix)
 	}
 }
+
+func TestEquipmentTextureChangeNPCLegendarySoulAccountMaterial(t *testing.T) {
+	ctx := context.Background()
+	makeNPCReq := func(mat2 uint32) []byte {
+		req := make([]byte, 24)
+		binary.LittleEndian.PutUint16(req[0:], 15)
+		req[2] = 0 // Space 0 bag
+		req[3] = 0 // Cloth (100150662)
+		binary.LittleEndian.PutUint32(req[4:], 0xffffffff)
+		binary.LittleEndian.PutUint32(req[16:], mat2)
+		return req
+	}
+
+	t.Run("success deducts account LegendarySoul and syncs slot 373", func(t *testing.T) {
+		ws, store := newMileageToolTestSession(t, inventory.Bag{
+			Gold: 600000,
+			Items: []inventory.BagItem{
+				{Slot: 200, Template: 3137, Amount: 100},
+			},
+			Equipment: []inventory.BagEquipment{{Slot: 15, Template: 100190396, Durability: 30}},
+		})
+		// Seed 2 Legendary Souls in account_materials (0 in bag.Items).
+		if _, _, _, err := store.CommitCharacterEventWithMaterialDeltas(ctx, ws.account, ws.role.ID, ws.role.ConfigVersion, "seed-souls", "test-seed", func(cur storage.Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+			return cur.State, json.RawMessage(`{}`), map[uint32]int64{inventory.LegendarySoulID: 2}, nil
+		}); err != nil {
+			t.Fatalf("seed LegendarySoulID: %v", err)
+		}
+
+		npcReq := makeNPCReq(0)
+		plan, code, err := ws.handleEquipmentTextureChange(nil, npcReq, append([]byte{0x01, 0x02, 0x06, 0x10}, npcReq...))
+		if err != nil || code != 0 || len(plan) != 2 {
+			t.Fatalf("NPC LegendarySoul texture change failed: code=0x%x err=%v plan=%d", code, err, len(plan))
+		}
+		bag, _ := inventory.ReadBag(ws.role.State)
+		if bag.Gold != 100000 || len(bag.Equipment) != 1 || bag.Equipment[0].Template != 100150662 {
+			t.Fatalf("unexpected result bag: gold=%d eq=%+v", bag.Gold, bag.Equipment)
+		}
+		if len(bag.Items) != 1 || bag.Items[0].Template != 3137 || bag.Items[0].Amount != 20 {
+			t.Fatalf("unexpected remaining cloth scraps: %+v", bag.Items)
+		}
+		mats, merr := store.AccountMaterials(ws.account)
+		if merr != nil || mats[inventory.LegendarySoulID] != 1 {
+			t.Fatalf("AccountMaterials[10099775] = %d (err=%v), want 1", mats[inventory.LegendarySoulID], merr)
+		}
+
+		// Verify Space 0 NOTI 14 payload contains fixed slot 373 with template 10099775, amount 1.
+		soulSlot, ok := inventory.AccountCubeSoulSlot(inventory.LegendarySoulID)
+		if !ok || soulSlot != 373 {
+			t.Fatalf("AccountCubeSoulSlot(10099775) = (%d, %v), want (373, true)", soulSlot, ok)
+		}
+		invPayload := plan[0].Payload
+		if len(invPayload) < 3 || invPayload[0] != 0 {
+			t.Fatalf("unexpected NOTI 14 header: %x", invPayload[:min(len(invPayload), 8)])
+		}
+		const us224RowSize = 0xb1
+		count := int(binary.LittleEndian.Uint16(invPayload[1:3]))
+		foundSlot := false
+		for i := 0; i < count; i++ {
+			off := 3 + i*us224RowSize
+			slot := binary.LittleEndian.Uint16(invPayload[off:])
+			if slot == soulSlot {
+				tpl := binary.LittleEndian.Uint32(invPayload[off+2:])
+				amt := binary.LittleEndian.Uint32(invPayload[off+6:])
+				if tpl != inventory.LegendarySoulID || amt != 1 {
+					t.Fatalf("slot %d row got tpl=%d amt=%d, want tpl=%d amt=1", soulSlot, tpl, amt, inventory.LegendarySoulID)
+				}
+				foundSlot = true
+				break
+			}
+		}
+		if !foundSlot {
+			t.Fatalf("NOTI 14 payload missing fixed slot %d for LegendarySoulID", soulSlot)
+		}
+	})
+
+	t.Run("insufficient LegendarySoul refuses cleanly without mutating bag", func(t *testing.T) {
+		ws, _ := newMileageToolTestSession(t, inventory.Bag{
+			Gold: 600000,
+			Items: []inventory.BagItem{
+				{Slot: 200, Template: 3137, Amount: 100},
+			},
+			Equipment: []inventory.BagEquipment{{Slot: 15, Template: 100190396, Durability: 30}},
+		})
+		npcReq := makeNPCReq(0)
+		_, code, err := ws.handleEquipmentTextureChange(nil, npcReq, append([]byte{0x01, 0x02, 0x06, 0x11}, npcReq...))
+		if err == nil || code == 0 {
+			t.Fatalf("expected error with 0 LegendarySoul, got code=%d err=%v", code, err)
+		}
+		bag, _ := inventory.ReadBag(ws.role.State)
+		if bag.Gold != 600000 || bag.Items[0].Amount != 100 || bag.Equipment[0].Template != 100190396 {
+			t.Fatalf("refusal mutated bag state: gold=%d items=%+v eq=%+v", bag.Gold, bag.Items, bag.Equipment)
+		}
+	})
+
+	t.Run("locked equipment refuses cleanly without mutating bag", func(t *testing.T) {
+		ws, _ := newMileageToolTestSession(t, inventory.Bag{
+			Items:     []inventory.BagItem{{Slot: 71, Template: 10334101, Amount: 1}},
+			Equipment: []inventory.BagEquipment{{Slot: 15, Template: 100190396, Durability: 30, ItemLock: 1}},
+		})
+		req := make([]byte, 24)
+		binary.LittleEndian.PutUint16(req[0:], 15)
+		req[2] = 0
+		req[3] = 0
+		binary.LittleEndian.PutUint32(req[4:], 71)
+		_, code, err := ws.handleEquipmentTextureChange(nil, req, append([]byte{0x01, 0x02, 0x06, 0x12}, req...))
+		if err == nil || code == 0 {
+			t.Fatalf("expected error on locked equipment, got code=%d err=%v", code, err)
+		}
+		bag, _ := inventory.ReadBag(ws.role.State)
+		if len(bag.Items) != 1 || bag.Equipment[0].Template != 100190396 {
+			t.Fatalf("locked equipment check mutated bag: items=%+v eq=%+v", bag.Items, bag.Equipment)
+		}
+	})
+}
