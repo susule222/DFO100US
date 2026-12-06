@@ -47,6 +47,8 @@ type Session struct {
 	deaths             map[uint16][]protocol.SceneDrop
 	Objects            map[uint32]Drop
 	Skipped            map[uint16][]string
+	extraStackables    map[uint32]catalog.LootItem
+	picked             map[uint32]bool
 }
 
 // PlaceScriptedTerminalDrop publishes a single pre-recorded reward through
@@ -100,7 +102,111 @@ func (s *Session) usesSceneRewardCatalog() bool {
 }
 
 func NewSession(c catalog.LootCatalog, t Tables, r Rules, equipment *inventory.EquipmentCatalog, run string, account, character int64, actor uint16) *Session {
-	return &Session{Catalog: c, Tables: t, Rules: r, Equipment: equipment, Run: run, Account: account, Character: character, Actor: actor, next: 1, seeds: map[uint32]uint32{}, deaths: map[uint16][]protocol.SceneDrop{}, Objects: map[uint32]Drop{}, Skipped: map[uint16][]string{}}
+	return &Session{
+		Catalog:         c,
+		Tables:          t,
+		Rules:           r,
+		Equipment:       equipment,
+		Run:             run,
+		Account:         account,
+		Character:       character,
+		Actor:           actor,
+		next:            1,
+		seeds:           map[uint32]uint32{},
+		deaths:          map[uint16][]protocol.SceneDrop{},
+		Objects:         map[uint32]Drop{},
+		Skipped:         map[uint16][]string{},
+		extraStackables: map[uint32]catalog.LootItem{},
+		picked:          map[uint32]bool{},
+	}
+}
+
+func (s *Session) registerQuestStackableLocked(id uint32) {
+	if id == 0 || s.Catalog.Items[id].Kind == "stackable" {
+		return
+	}
+	if s.extraStackables == nil {
+		s.extraStackables = map[uint32]catalog.LootItem{}
+	}
+	if _, ok := s.extraStackables[id]; !ok {
+		s.extraStackables[id] = catalog.LootItem{
+			ID:            id,
+			Kind:          "stackable",
+			StackableType: "[quest]",
+			StackLimit:    1000,
+		}
+	}
+}
+
+// RegisterQuestStackable ensures template id can drop and be picked up as a
+// [quest] stackable item even when absent from monster drop tables.
+func (s *Session) RegisterQuestStackable(id uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.registerQuestStackableLocked(id)
+}
+
+// MarkPicked records that scene object has been picked up so it is excluded
+// from PendingItemCounts for subsequent quest drop cap checks.
+func (s *Session) MarkPicked(object uint32) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.picked == nil {
+		s.picked = map[uint32]bool{}
+	}
+	s.picked[object] = true
+}
+
+// PendingItemCounts returns the total unpicked ground drop quantities per
+// template currently sitting in mapID of this session.
+func (s *Session) PendingItemCounts(mapID uint32) map[uint32]uint32 {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out map[uint32]uint32
+	for obj, drop := range s.Objects {
+		if drop.Map != mapID || s.picked[obj] || drop.Award.Template == 0 || drop.Award.Amount == 0 {
+			continue
+		}
+		if out == nil {
+			out = map[uint32]uint32{}
+		}
+		out[drop.Award.Template] += drop.Award.Amount
+	}
+	return out
+}
+
+// PickupCatalog returns the catalog to resolve stackable pickup slots against,
+// merging any session-registered [quest] drop templates into base.
+func (s *Session) PickupCatalog(base catalog.LootCatalog) catalog.LootCatalog {
+	if s == nil {
+		return base
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cat := base
+	if s.fixedBoss != nil || s.terminalDrop {
+		cat = s.Catalog
+	}
+	if len(s.extraStackables) == 0 {
+		return cat
+	}
+	merged := make(map[uint32]catalog.LootItem, len(cat.Items)+len(s.extraStackables))
+	for k, v := range cat.Items {
+		merged[k] = v
+	}
+	for k, v := range s.extraStackables {
+		if merged[k].Kind != "stackable" {
+			merged[k] = v
+		}
+	}
+	cat.Items = merged
+	return cat
 }
 
 type fixedBossAwards struct {
@@ -130,6 +236,10 @@ func (s *Session) ConfigureFixedBossAwards(dungeon, monster uint32, rows []Award
 }
 
 func (s *Session) Death(d *dungeon.Session, entity uint16) ([]protocol.SceneDrop, error) {
+	return s.DeathWithExtra(d, entity, nil)
+}
+
+func (s *Session) DeathWithExtra(d *dungeon.Session, entity uint16, extra []Award) ([]protocol.SceneDrop, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if d == nil || d.RunID != s.Run || !d.Loaded || !d.Dead[entity] {
@@ -194,6 +304,13 @@ func (s *Session) Death(d *dungeon.Session, entity uint16) ([]protocol.SceneDrop
 		s.applyHellPartyDrop(d, monster, &result)
 		s.Abyss.bonus(d.Room.Map, &result)
 	}
+	for _, a := range extra {
+		if a.Template == 0 || a.Amount == 0 {
+			continue
+		}
+		s.registerQuestStackableLocked(a.Template)
+		result.Awards = append(result.Awards, a)
+	}
 	if d.NextEntity == 0 || uint64(d.NextEntity)+uint64(len(result.Awards)) >= 65535 || uint64(s.next)+uint64(len(result.Awards)) >= 65535 {
 		return nil, fmt.Errorf("drop identity exhausted")
 	}
@@ -229,10 +346,11 @@ func (s *Session) Death(d *dungeon.Session, entity uint16) ([]protocol.SceneDrop
 }
 
 // stackable reports whether this identity belongs to the ordinary stackable
-// pool. The two source lists have independent identity spaces, so a stackable
-// always wins and gear is only assumed for identities it does not claim.
+// pool or session-registered quest drops. The two source lists have independent
+// identity spaces, so a stackable always wins and gear is only assumed for
+// identities it does not claim.
 func (s *Session) stackable(id uint32) bool {
-	return id == 0 || s.Catalog.Items[id].Kind == "stackable"
+	return id == 0 || s.Catalog.Items[id].Kind == "stackable" || s.extraStackables[id].Kind == "stackable"
 }
 
 // applyHellPartyDrop bursts Hell Party epic/mythic drops when the last combat

@@ -122,10 +122,7 @@ func (s *Service) Pickup(ctx context.Context, role storage.Character, session *S
 	if e != nil {
 		return fail(e)
 	}
-	pickupCatalog := s.Catalog
-	if session.usesSceneRewardCatalog() {
-		pickupCatalog = session.Catalog
-	}
+	pickupCatalog := session.PickupCatalog(s.Catalog)
 	key := fmt.Sprintf("pickup:%s:%d", drop.Run, drop.Object)
 	var saved storage.Character
 	var applied bool
@@ -186,6 +183,63 @@ func (s *Service) Pickup(ctx context.Context, role storage.Character, session *S
 	if result.Source != s.Catalog.Source.Checksum || result.Run != drop.Run || result.Object != drop.Object || result.Award != drop.Award {
 		return fail(fmt.Errorf("pickup receipt conflict"))
 	}
+	session.MarkPicked(drop.Object)
 	saved.WireID = role.WireID
 	return saved, result, applied, nil
+}
+
+// AwardQuestItems idempotently grants PVF quest stackable drops directly into
+// the character's bag [quest] tab (e.g. destructible passive object drops).
+func (s *Service) AwardQuestItems(ctx context.Context, role storage.Character, key string, awards []Award) (storage.Character, bool, error) {
+	if s == nil || len(awards) == 0 {
+		return role, false, nil
+	}
+	cat := s.Catalog
+	var cloned map[uint32]catalog.LootItem
+	for _, a := range awards {
+		if a.Template == 0 || a.Amount == 0 || cat.Items[a.Template].Kind == "stackable" {
+			continue
+		}
+		if cloned == nil {
+			cloned = make(map[uint32]catalog.LootItem, len(cat.Items)+len(awards))
+			for k, v := range cat.Items {
+				cloned[k] = v
+			}
+		}
+		cloned[a.Template] = catalog.LootItem{
+			ID:            a.Template,
+			Kind:          "stackable",
+			StackableType: "[quest]",
+			StackLimit:    1000,
+		}
+	}
+	if cloned != nil {
+		cat.Items = cloned
+	}
+	saved, applied, err := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, s.Catalog.Source.Checksum, key, s.Rules.Model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, a := range awards {
+			if a.Template == 0 || a.Amount == 0 {
+				continue
+			}
+			b, _, err = b.Add(cat, s.BagRules, a.Template, a.Amount)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		updated, err := inventory.SaveBag(current.State, b)
+		if err != nil {
+			return nil, nil, err
+		}
+		receipt, err := json.Marshal(awards)
+		return updated, receipt, err
+	})
+	if err != nil {
+		return role, false, err
+	}
+	saved.WireID = role.WireID
+	return saved, applied, nil
 }

@@ -70,6 +70,20 @@ func unverifiedSection(d catalog.QuestDefinition) string {
 	return ""
 }
 
+// QuestDropRule describes one [monster reward item] or [enemy reward item]
+// PVF quest item drop tuple evaluated on a matching kill or passive object break.
+type QuestDropRule struct {
+	QuestID       uint16
+	Monster       uint32
+	EnemyType     int32 // 0 for [monster reward item], 1..3 for [enemy reward item]
+	Dungeon       uint32
+	MinDifficulty int32
+	Item          uint32
+	Amount        uint32
+	RatePercent   uint32
+	Cap           uint32
+}
+
 // Index precomputes those properties once per catalog load. The hot paths —
 // the available list, a run's map-clear settlement and the world proximity
 // check — otherwise re-walk all 2844 quests and re-scan each quest's own
@@ -86,6 +100,8 @@ type Index struct {
 	ByAnyMonster      []uint16
 	ByEnemyDungeon    map[uint32][]uint16
 	ByEnemyMonster    map[uint32][]uint16
+	ByMonsterDrop     map[uint32][]QuestDropRule
+	ByPassiveDrop     map[uint32][]QuestDropRule
 	Positional        []uint32
 }
 
@@ -195,6 +211,8 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 		ByWildcardDungeon: make(map[uint32][]uint16),
 		ByEnemyDungeon:    make(map[uint32][]uint16),
 		ByEnemyMonster:    make(map[uint32][]uint16),
+		ByMonsterDrop:     make(map[uint32][]QuestDropRule),
+		ByPassiveDrop:     make(map[uint32][]QuestDropRule),
 	}
 	for id, d := range c.Quests {
 		initial, model, err := InitialProgress(d)
@@ -364,6 +382,9 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 			e.NPC = e.Seek.NPC
 			x.Positional = append(x.Positional, id)
 		}
+		if e.Implemented && e.Unverified == "" && id > 0 && id < 40000 {
+			addQuestDropRules(x, uint16(id), d.Script.Cells)
+		}
 		x.Entries[id] = e
 		x.Ordered = append(x.Ordered, id)
 	}
@@ -374,7 +395,76 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 	for m := range x.ByClearMap {
 		sort.Slice(x.ByClearMap[m], func(i, j int) bool { return x.ByClearMap[m][i] < x.ByClearMap[m][j] })
 	}
+	sortQuestDropRules(x.ByMonsterDrop)
+	sortQuestDropRules(x.ByPassiveDrop)
 	return x
+}
+
+func sortQuestDropRules(m map[uint32][]QuestDropRule) {
+	for k := range m {
+		s := m[k]
+		sort.Slice(s, func(i, j int) bool {
+			if s[i].QuestID != s[j].QuestID {
+				return s[i].QuestID < s[j].QuestID
+			}
+			if s[i].Item != s[j].Item {
+				return s[i].Item < s[j].Item
+			}
+			return s[i].Dungeon < s[j].Dungeon
+		})
+	}
+}
+
+func addQuestDropRules(x *Index, qid uint16, scriptCells []pvf.Token) {
+	if mri := cells(scriptCells, "[monster reward item]"); len(mri) >= 7 {
+		for i := 0; i+6 < len(mri); i += 7 {
+			mob, dun, diff, item, amt, rate, capVal := mri[i], mri[i+1], mri[i+2], mri[i+3], mri[i+4], mri[i+5], mri[i+6]
+			if mob.Type != 0 || mob.Value <= 0 || dun.Type != 0 || dun.Value <= 0 || diff.Type != 0 ||
+				item.Type != 0 || item.Value <= 0 || amt.Type != 0 || amt.Value <= 0 ||
+				rate.Type != 0 || rate.Value <= 0 || capVal.Type != 0 || capVal.Value <= 0 {
+				continue
+			}
+			m := uint32(mob.Value)
+			x.ByMonsterDrop[m] = append(x.ByMonsterDrop[m], QuestDropRule{
+				QuestID:       qid,
+				Monster:       m,
+				EnemyType:     0,
+				Dungeon:       uint32(dun.Value),
+				MinDifficulty: diff.Value,
+				Item:          uint32(item.Value),
+				Amount:        uint32(amt.Value),
+				RatePercent:   uint32(rate.Value),
+				Cap:           uint32(capVal.Value),
+			})
+		}
+	}
+	if eri := cells(scriptCells, "[enemy reward item]"); len(eri) >= 8 {
+		for i := 0; i+7 < len(eri); i += 8 {
+			mob, etype, dun, diff, item, amt, rate, capVal := eri[i], eri[i+1], eri[i+2], eri[i+3], eri[i+4], eri[i+5], eri[i+6], eri[i+7]
+			if mob.Type != 0 || mob.Value <= 0 || etype.Type != 0 || dun.Type != 0 || dun.Value <= 0 || diff.Type != 0 ||
+				item.Type != 0 || item.Value <= 0 || amt.Type != 0 || amt.Value <= 0 ||
+				rate.Type != 0 || rate.Value <= 0 || capVal.Type != 0 || capVal.Value <= 0 {
+				continue
+			}
+			m := uint32(mob.Value)
+			rule := QuestDropRule{
+				QuestID:       qid,
+				Monster:       m,
+				EnemyType:     etype.Value,
+				Dungeon:       uint32(dun.Value),
+				MinDifficulty: diff.Value,
+				Item:          uint32(item.Value),
+				Amount:        uint32(amt.Value),
+				RatePercent:   uint32(rate.Value),
+				Cap:           uint32(capVal.Value),
+			}
+			if etype.Value == 3 {
+				x.ByPassiveDrop[m] = append(x.ByPassiveDrop[m], rule)
+			} else {
+				x.ByMonsterDrop[m] = append(x.ByMonsterDrop[m], rule)
+			}
+		}
+	}
 }
 
 // Index returns the service's lazily built quest index.

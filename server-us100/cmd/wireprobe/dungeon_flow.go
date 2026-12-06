@@ -7,6 +7,7 @@ import (
 	"dfolan/internal/character"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
 	"dfolan/internal/storage"
 	"encoding/binary"
@@ -813,6 +814,47 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 					}
 					plan = append(plan, outboundPacket{"hunt_quest_triggers", 0, 291, payload})
 				}
+				if w.loot != nil {
+					passiveDrops, err := w.quests.QuestDropsForPassiveObject(ctx, w.role, w.activeDungeon, r.Entity, uint32(seq))
+					if err != nil {
+						cancel()
+						return nil, err
+					}
+					if len(passiveDrops) > 0 {
+						awards := make([]loot.Award, 0, len(passiveDrops))
+						for _, d := range passiveDrops {
+							awards = append(awards, loot.Award{Template: d.Template, Amount: d.Amount})
+						}
+						dropKey := fmt.Sprintf("passive-quest-drop:%s:%d:%d:%d", w.activeDungeon.RunID, w.activeDungeon.Room.Map, r.Entity, seq)
+						saved, applied, err := w.loot.AwardQuestItems(ctx, w.role, dropKey, awards)
+						if err != nil {
+							cancel()
+							return nil, err
+						}
+						if applied {
+							saved.WireID = w.role.WireID
+							w.role = saved
+							if b, err := inventory.ReadBag(saved.State); err == nil {
+								rows := b.Rows()
+								if w.loot.Store != nil && w.account != 0 {
+									if mats, merr := w.loot.Store.AccountMaterials(w.account); merr == nil {
+										rows = inventory.MergeAccountCubeSoulRows(rows, mats)
+									}
+								}
+								if update, err := protocol.US224InventoryUpdate(rows); err == nil {
+									plan = append(plan, outboundPacket{"passive_quest_drop_inventory", 0, 14, update})
+								}
+							}
+							if settled, err := w.quests.RefreshLedger(ctx, saved); err == nil && len(settled) > 0 {
+								if active, err := w.quests.Active(ctx, saved); err == nil {
+									if payload, err := w.mergedQuestTriggers(active); err == nil {
+										plan = append(plan, outboundPacket{"pickup_quest_triggers", 0, 291, payload})
+									}
+								}
+							}
+						}
+					}
+				}
 				cancel()
 			}
 			if !w.nativeLegacyDungeonRun() && (credited || (w.quests != nil && w.quests.HasPassiveObjectTarget(w.activeDungeon, r.Entity))) && w.activeDungeon.CompletePassiveBossRoom() {
@@ -920,7 +962,19 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 					}
 				}
 			}
-			rows, err := w.drops.Death(w.activeDungeon, uint16(r.Entity))
+			var extraQuestDrops []loot.Award
+			if w.quests != nil && !w.nativeLegacyDungeonRun() {
+				qctx, qcancel := context.WithTimeout(context.Background(), 5*time.Second)
+				questDrops, qdErr := w.quests.QuestDropsForKill(qctx, w.role, w.activeDungeon, uint16(r.Entity), w.drops.PendingItemCounts(w.activeDungeon.Room.Map))
+				qcancel()
+				if qdErr != nil {
+					return nil, qdErr
+				}
+				for _, d := range questDrops {
+					extraQuestDrops = append(extraQuestDrops, loot.Award{Template: d.Template, Amount: d.Amount})
+				}
+			}
+			rows, err := w.drops.DeathWithExtra(w.activeDungeon, uint16(r.Entity), extraQuestDrops)
 			if err != nil {
 				return nil, err
 			}
