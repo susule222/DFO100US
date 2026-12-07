@@ -892,6 +892,29 @@ func maxBagGoldForLevel(level byte) uint32 {
 	}
 }
 
+func fallbackEquipBasePrice(repairPrice uint32, minLevel, rarity int32) uint32 {
+	if repairPrice > 0 {
+		p := (uint64(repairPrice) * 5) / 4
+		if p > 0xffffffff {
+			return 0xffffffff
+		}
+		return uint32(p)
+	}
+	rarityMult := [8]uint32{400, 600, 800, 1200, 1500, 900, 1300, 2000}
+	lv := minLevel
+	if lv <= 0 {
+		lv = 1
+	}
+	if lv > 200 {
+		lv = 200
+	}
+	r := rarity
+	if r < 0 || r >= int32(len(rarityMult)) {
+		r = 0
+	}
+	return uint32(lv) * rarityMult[r]
+}
+
 // calcUS100SellPrice reproduces DFO_unpacked.exe 0x1451d89b0 using the live
 // US100 sell rate table (0x14ab85850 slot 0 = 200) and float scale (0x1464bfc24 = 0.001f):
 //   - Stackables & zero-durability items (maxDur == 0): int((200 * 0.001f) * basePrice)
@@ -1129,7 +1152,13 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 					return 0, fmt.Errorf("equipment %d is unsellable by rule", eq.Template)
 				}
 				meta, _ := cat.sellMeta(eq.Template)
-				return calcUS100SellPrice(meta.Price, uint32(eq.Durability), meta.MaxDurability), nil
+				basePrice := meta.Price
+				if basePrice == 0 && w.loot != nil && w.loot.Equipment != nil {
+					if minLevel, rarity, ok := w.loot.Equipment.Meta(eq.Template); ok {
+						basePrice = fallbackEquipBasePrice(0, minLevel, rarity)
+					}
+				}
+				return calcUS100SellPrice(basePrice, uint32(eq.Durability), meta.MaxDurability), nil
 			}
 
 			checkStackSell := func(tmpl, have, wantAmt uint32) (uint32, error) {

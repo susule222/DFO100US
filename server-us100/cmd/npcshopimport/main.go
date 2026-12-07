@@ -269,6 +269,29 @@ func lookupLinearBasePrice(rules map[string][]linearValueRule, part string, rari
 	return 0, false
 }
 
+func fallbackEquipBasePrice(repairPrice uint32, minLevel, rarity int32) uint32 {
+	if repairPrice > 0 {
+		p := (uint64(repairPrice) * 5) / 4
+		if p > 0xffffffff {
+			return 0xffffffff
+		}
+		return uint32(p)
+	}
+	rarityMult := [8]uint32{400, 600, 800, 1200, 1500, 900, 1300, 2000}
+	lv := minLevel
+	if lv <= 0 {
+		lv = 1
+	}
+	if lv > 200 {
+		lv = 200
+	}
+	r := rarity
+	if r < 0 || r >= int32(len(rarityMult)) {
+		r = 0
+	}
+	return uint32(lv) * rarityMult[r]
+}
+
 func isUnsellableEquipType(eqType string) bool {
 	switch strings.ToLower(strings.TrimSpace(eqType)) {
 	case "[hat avatar]", "[hair avatar]", "[face avatar]", "[breast avatar]",
@@ -290,12 +313,14 @@ func parseSellMeta(a *pvf.Archive, path, kind string, formula map[string][]linea
 		hasPrice      bool
 		basePrice     int64
 		addPrice      int64
+		repairPrice   uint32
 		durability    uint32
 		attachType    string
 		stackType     string
 		equipType     string
 		itemGroupName string
 		grade         int32
+		minLevel      int32
 		rarity        int32
 		explicitNo    bool
 	)
@@ -316,6 +341,10 @@ func parseSellMeta(a *pvf.Archive, path, kind string, formula map[string][]linea
 		case "[add price]":
 			if i+1 < len(toks) && toks[i+1].Type == 0 {
 				addPrice += int64(toks[i+1].Value)
+			}
+		case "[repair price]":
+			if i+1 < len(toks) && toks[i+1].Type == 0 && toks[i+1].Value > 0 && !(i+2 < len(toks) && toks[i+2].Type == 0) {
+				repairPrice = uint32(toks[i+1].Value)
 			}
 		case "[durability]":
 			if i+1 < len(toks) && toks[i+1].Type == 0 && toks[i+1].Value > 0 {
@@ -340,6 +369,10 @@ func parseSellMeta(a *pvf.Archive, path, kind string, formula map[string][]linea
 		case "[grade]":
 			if i+1 < len(toks) && toks[i+1].Type == 0 {
 				grade = toks[i+1].Value
+			}
+		case "[minimum level]":
+			if i+1 < len(toks) && toks[i+1].Type == 0 {
+				minLevel = toks[i+1].Value
 			}
 		case "[rarity]":
 			if i+1 < len(toks) && toks[i+1].Type == 0 {
@@ -374,6 +407,9 @@ func parseSellMeta(a *pvf.Archive, path, kind string, formula map[string][]linea
 	}
 	if kind == "e" && isUnsellableEquipType(equipType) {
 		unsellable = true
+	}
+	if kind == "e" && !unsellable && netPrice == 0 {
+		netPrice = int64(fallbackEquipBasePrice(repairPrice, minLevel, rarity))
 	}
 	e := sellItemEntry{
 		Price:         uint32(netPrice),
