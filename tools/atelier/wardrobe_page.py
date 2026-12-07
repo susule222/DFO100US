@@ -56,7 +56,7 @@ STAGE_THEMES = [
 ]
 
 
-def _make_backdrop(w, h, theme):
+def _make_backdrop(w, h, theme, pedestal=None):
     if theme == 'light':
         return Image.new('RGBA', (w, h), (218, 222, 230, 255))
     if theme == 'checker':
@@ -68,18 +68,19 @@ def _make_backdrop(w, h, theme):
                 if ((x // step) + (y // step)) % 2 == 0:
                     draw.rectangle((x, y, x + step - 1, y + step - 1), fill=(48, 48, 60, 255))
         return bg
+    px, py = pedestal if pedestal is not None else (w // 2, int(h * 0.78))
+    cx = max(64, min(w - 64, int(px)))
+    cy = max(int(h * 0.45), min(h - 22, int(py)))
     if theme == 'warm':
         bg = Image.new('RGBA', (w, h), (28, 22, 20, 255))
         draw = ImageDraw.Draw(bg)
-        cx, cy = w // 2, int(h * 0.62)
         for r, alpha in [(140, 22), (105, 34), (72, 48)]:
-            draw.ellipse((cx - r, cy - r // 2, cx + r, cy + r // 2), fill=(195, 145, 70, alpha))
-        draw.ellipse((cx - 88, cy + 48, cx + 88, cy + 78), outline=(212, 175, 55, 130), width=1)
+            draw.ellipse((cx - r, cy - r // 2 - 20, cx + r, cy + r // 2 - 20), fill=(195, 145, 70, alpha))
+        draw.ellipse((cx - 88, cy - 16, cx + 88, cy + 16), outline=(212, 175, 55, 130), width=1)
         return bg
     # Default dark stage with subtle golden pedestal ring
     bg = Image.new('RGBA', (w, h), (21, 19, 30, 255))
     draw = ImageDraw.Draw(bg)
-    cx, cy = w // 2, int(h * 0.74)
     draw.ellipse((cx - 92, cy - 18, cx + 92, cy + 20), fill=(42, 34, 54, 150), outline=(145, 118, 68, 120), width=1)
     draw.ellipse((cx - 64, cy - 11, cx + 64, cy + 12), outline=(212, 175, 55, 80), width=1)
     return bg
@@ -1053,18 +1054,40 @@ class FittingRoom(QWidget):
             zoom = float(self.zoom_combo.currentData() or 2.0)
             target_w = max(290, self.figure.width() - 4)
             target_h = max(270, self.figure.height() - 4)
-            sw = max(1, int(im.width * zoom))
-            sh = max(1, int(im.height * zoom))
-            if sw > target_w - 12 or sh > target_h - 12:
-                fit = min((target_w - 12) / im.width, (target_h - 12) / im.height)
-                sw = max(1, int(im.width * fit))
-                sh = max(1, int(im.height * fit))
+            anchor = getattr(self.stage, 'last_anchor', None)
+            outfit_rect = getattr(self.stage, 'last_outfit_rect', None)
+            ol, ot, or_, ob = outfit_rect if outfit_rect is not None else (0, 0, im.width, im.height)
+            ow = max(1, or_ - ol)
+            oh = max(1, ob - ot)
+            eff_zoom = zoom
+            if ow * eff_zoom > target_w - 16 or oh * eff_zoom > target_h - 16:
+                eff_zoom = min((target_w - 16) / ow, (target_h - 16) / oh)
+            if (im.width * eff_zoom > target_w - 8 or im.height * eff_zoom > target_h - 8) and (
+                im.width != ow or im.height != oh
+            ):
+                fit_full = min((target_w - 8) / im.width, (target_h - 8) / im.height)
+                eff_zoom = max(min(eff_zoom, max(fit_full, 1.15)), fit_full)
+            sw = max(1, int(round(im.width * eff_zoom)))
+            sh = max(1, int(round(im.height * eff_zoom)))
             scaled = im.resize((sw, sh), Image.Resampling.NEAREST)
+            ocx = ((ol + or_) / 2.0) * eff_zoom
+            ocy = ((ot + ob) / 2.0) * eff_zoom
+            ox = int(round(target_w / 2.0 - ocx))
+            oy = int(round(target_h / 2.0 - ocy))
+            pedestal = (
+                (int(round(ox + anchor[0] * eff_zoom)), int(round(oy + anchor[1] * eff_zoom)) - 4)
+                if anchor is not None
+                else None
+            )
             theme = self.bg_combo.currentData() or 'dark'
-            canvas = _make_backdrop(target_w, target_h, theme)
-            ox = (target_w - sw) // 2
-            oy = (target_h - sh) // 2
-            canvas.alpha_composite(scaled, (ox, oy))
+            canvas = _make_backdrop(target_w, target_h, theme, pedestal=pedestal)
+            cx0 = max(0, -ox)
+            cy0 = max(0, -oy)
+            cx1 = min(sw, target_w - ox)
+            cy1 = min(sh, target_h - oy)
+            if cx1 > cx0 and cy1 > cy0:
+                patch = scaled if (cx0 == 0 and cy0 == 0 and cx1 == sw and cy1 == sh) else scaled.crop((cx0, cy0, cx1, cy1))
+                canvas.alpha_composite(patch, (ox + cx0, oy + cy0))
             self.figure.setPixmap(pix(canvas))
 
             if not from_anim:

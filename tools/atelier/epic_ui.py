@@ -739,8 +739,8 @@ class LauncherMainWindow(QMainWindow):
         # 第 2 行：确认密码（创建账号时使用）+ 创建账号 / 登录账号 / 退出登录 按钮
         auth_row = QHBoxLayout()
         auth_row.setSpacing(8)
-        lbl_pwd2 = QLabel("确认密码:")
-        lbl_pwd2.setStyleSheet("color:#d6c7a8;border:none;background:transparent;")
+        self.pwd_confirm_lbl = QLabel("确认密码:")
+        self.pwd_confirm_lbl.setStyleSheet("color:#d6c7a8;border:none;background:transparent;")
         self.pwd_confirm_input = QLineEdit()
         self.pwd_confirm_input.setPlaceholderText("创建账号时再次输入密码")
         self.pwd_confirm_input.setEchoMode(QLineEdit.Password)
@@ -772,12 +772,16 @@ class LauncherMainWindow(QMainWindow):
             "QPushButton:disabled{background:rgba(28,22,34,0.45);color:#756b7d;border-color:rgba(160,145,170,0.22);}"
         )
 
-        auth_row.addWidget(lbl_pwd2)
+        auth_row.addWidget(self.pwd_confirm_lbl)
         auth_row.addWidget(self.pwd_confirm_input, 2)
         auth_row.addWidget(self.create_acc_btn)
         auth_row.addWidget(self.login_acc_btn)
         auth_row.addWidget(self.logout_acc_btn)
         auth_row.addWidget(self.delete_db_btn)
+        self.auth_row_spacer = QWidget()
+        self.auth_row_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.auth_row_spacer.setVisible(False)
+        auth_row.addWidget(self.auth_row_spacer, 1)
         c_lay.addLayout(auth_row)
 
         # 第 3 行：数据库与账号状态提示

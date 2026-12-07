@@ -600,6 +600,14 @@ class EpicWindow(LauncherMainWindow):
             except Exception as exc:self.signals.done.emit(False,str(exc))
         threading.Thread(target=run,daemon=True).start()
 
+    def _set_confirm_password_visible(self, visible: bool):
+        if hasattr(self,'pwd_confirm_lbl'):
+            self.pwd_confirm_lbl.setVisible(visible)
+        if hasattr(self,'pwd_confirm_input'):
+            self.pwd_confirm_input.setVisible(visible)
+        if hasattr(self,'auth_row_spacer'):
+            self.auth_row_spacer.setVisible(not visible)
+
     def _refresh_account_ui(self):
         if not hasattr(self,'acc_status_lbl'):
             return
@@ -624,6 +632,7 @@ class EpicWindow(LauncherMainWindow):
         self.logout_acc_btn.setEnabled(bool(active))
         if hasattr(self,'delete_db_btn'):
             self.delete_db_btn.setEnabled(bool(db_ok))
+        self._set_confirm_password_visible(not bool(active))
         if active:
             role_cnt=len(core.roles(active))
             self.acc_status_lbl.setText(
@@ -661,6 +670,12 @@ class EpicWindow(LauncherMainWindow):
             self.pwd_input.setFocus()
 
     def _on_create_account_clicked(self):
+        if hasattr(self,'pwd_confirm_input') and self.pwd_confirm_input.isHidden():
+            self._set_confirm_password_visible(True)
+            self.pwd_confirm_input.clear()
+            self.pwd_confirm_input.setFocus()
+            self.statusBar().showMessage('请输入新账号、密码与确认密码后再次点击「创建账号」')
+            return
         username=self.acc_input.text().strip()
         pwd=self.pwd_input.text()
         pwd2=self.pwd_confirm_input.text()
