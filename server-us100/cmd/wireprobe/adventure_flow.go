@@ -2898,6 +2898,10 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		return plan, map[string]any{"coins": st.AdventureCoins}, nil
 
 	case protocol.CmdAradAdventureTutorial:
+		if _, err := protocol.DecodeNewCharacterPassUIAction(plaintext); err == nil {
+			plan, err := w.handleEv802Cmd1832(ctx, plaintext, now)
+			return plan, map[string]any{"event": protocol.EventIDNewCharacterPass}, err
+		}
 		st.AradTutorialDone = true
 		_ = saveAdventureClub(store, w.account, st)
 		return []outboundPacket{

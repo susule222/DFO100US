@@ -111,6 +111,9 @@ type persistedEventUIState struct {
 	Ev4189DrawnMask  uint64 `json:"ev4189_drawn_mask,omitempty"`  // bit i (0..49) = slot i drawn
 	Ev4189TotalDraws uint32 `json:"ev4189_total_draws,omitempty"` // monotonic draw counter for idempotent keys
 	Ev4189ResetCount uint32 `json:"ev4189_reset_count,omitempty"` // monotonic reset counter
+
+	// Extended US100 list/event.lst events (511/514/516/518/519/599/615/620/802/852/878)
+	Ext extendedEventState `json:"ext,omitempty"`
 }
 
 type ev4189PoolEntry struct {
@@ -419,6 +422,12 @@ func (w *worldSession) advanceOnlineEventTime(st *persistedEventUIState, now tim
 			crossedMilestone = true
 		}
 	}
+	if extCh, extCr := advanceExtendedOnlineTime(&st.Ext, d); extCh {
+		changed = true
+		if extCr {
+			crossedMilestone = true
+		}
+	}
 	return changed, crossedMilestone
 }
 
@@ -549,6 +558,8 @@ func (w *worldSession) loadEventUIState(now time.Time) persistedEventUIState {
 		st.Ev392Progress = 0
 		st.Ev392DailyClaimed = false
 	}
+
+	w.initExtendedEventState(&st, day, week)
 
 	// Advance real online elapsed time since the previous tick.
 	w.advanceOnlineEventTime(&st, now)
@@ -755,6 +766,7 @@ func (w *worldSession) interactiveEventInitPackets(pol events.Policy, now time.T
 	out = append(out, w.syncSpacetimeStatus(pol, now, true)...)
 	out = append(out, w.halloweenInventorySync(now)...)
 	out = append(out, w.halloweenDailySync(now)...)
+	out = append(out, w.extendedEventInitPackets(pol, st, now)...)
 	return out
 }
 
@@ -803,6 +815,9 @@ func (w *worldSession) onInteractiveEventTick(pol events.Policy, now time.Time) 
 			"event_619_dailycheck_status", 0, protocol.NotiEv619DailyCheck,
 			protocol.Ev619DailyCheckStatus(st.Ev619OnlineSec, st.Ev619PickedMask, claimedToday, st.Ev619TotalDays, st.Ev619BonusMask),
 		})
+	}
+	if pol.Extra.ExtendedEventsEnabled {
+		out = append(out, ev599StatusPacket(st.Ext))
 	}
 	return out
 }
@@ -949,6 +964,10 @@ func (w *worldSession) onInteractiveEventClear(now time.Time) []outboundPacket {
 			}
 		}
 	}
+	if pol.Extra.ExtendedEventsEnabled {
+		out = append(out, w.advanceExtendedEventClear(&st)...)
+		changed = true
+	}
 	if changed {
 		_ = w.saveEventUIState(st)
 	}
@@ -1065,6 +1084,10 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 			return req.Args[i]
 		}
 		return 0
+	}
+
+	if extOut, handled, extErr := w.handleExtendedEventCommand(ctx, cmdID, req, plaintext, now, &st, grantItem); handled {
+		return extOut, extErr
 	}
 
 	switch req.EventID {

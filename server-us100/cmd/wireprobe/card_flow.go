@@ -9,6 +9,7 @@ import (
 	"dfolan/internal/storage"
 	"encoding/binary"
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -61,39 +62,160 @@ func (w *worldSession) cardStage(id uint16, p []byte) ([]outboundPacket, error) 
 	}
 	return []outboundPacket{{"card_layout_ack", 1, 70, protocol.CardLayout()}}, nil
 }
-func (w *worldSession) cardGrantPackets(ctx context.Context, role storage.Character, items []loot.CardItem, ack outboundPacket) ([]outboundPacket, error) {
-	var acctMats map[uint32]uint32
-	if w.loot != nil && w.loot.Store != nil && role.AccountID != 0 {
-		if mats, err := w.loot.Store.AccountMaterials(role.AccountID); err == nil {
-			acctMats = mats
+func cardItemRow(it inventory.BagItem) [protocol.CurrentItemRecordSize]byte {
+	row := protocol.OrdinaryItem(it.Slot, it.Template, it.Amount)
+	if it.SortLocked {
+		row[protocol.ItemSortLockOffset] = 1
+	}
+	return row
+}
+
+func cardSpace0UpdateRows(prev, next inventory.Bag, items []loot.CardItem, applied bool, acctMats map[uint32]uint32) [][protocol.CurrentItemRecordSize]byte {
+	bySlot := make(map[uint16][protocol.CurrentItemRecordSize]byte, 4+len(items))
+	addRow := func(row [protocol.CurrentItemRecordSize]byte) {
+		slot := uint16(row[0]) | uint16(row[1])<<8
+		bySlot[slot] = row
+	}
+
+	if next.Gold != prev.Gold {
+		addRow(protocol.OrdinaryItem(inventory.GoldSlot, inventory.GoldTemplate, next.Gold))
+	}
+
+	if applied {
+		prevEquip := make(map[uint16]uint32, len(prev.Equipment))
+		for _, eq := range prev.Equipment {
+			prevEquip[eq.Slot] = eq.Template
+		}
+		for _, eq := range next.Equipment {
+			if tpl, ok := prevEquip[eq.Slot]; !ok || tpl != eq.Template {
+				addRow(inventory.EquipmentRow(eq))
+			}
+		}
+
+		prevItems := make(map[uint16]inventory.BagItem, len(prev.Items))
+		for _, it := range prev.Items {
+			prevItems[it.Slot] = it
+		}
+		for _, it := range next.Items {
+			if pIt, ok := prevItems[it.Slot]; !ok || pIt.Template != it.Template || pIt.Amount != it.Amount {
+				addRow(cardItemRow(it))
+			}
+		}
+	} else {
+		wanted := make(map[uint32]bool, len(items))
+		for _, it := range items {
+			if it.Template != 0 {
+				wanted[it.Template] = true
+			}
+		}
+		addRow(protocol.OrdinaryItem(inventory.GoldSlot, inventory.GoldTemplate, next.Gold))
+		for _, eq := range next.Equipment {
+			if wanted[eq.Template] {
+				addRow(inventory.EquipmentRow(eq))
+			}
+		}
+		for _, it := range next.Items {
+			if wanted[it.Template] {
+				addRow(cardItemRow(it))
+			}
 		}
 	}
-	bagPayload, e := w.loot.BootstrapWithAccountMaterials(role, acctMats)
+
+	if len(acctMats) > 0 {
+		for _, it := range items {
+			if inventory.IsAccountCubeOrSoul(it.Template) {
+				if slot, ok := inventory.AccountCubeSoulSlot(it.Template); ok {
+					if amt := acctMats[it.Template]; amt > 0 {
+						addRow(protocol.OrdinaryItem(slot, it.Template, amt))
+					}
+				}
+			}
+		}
+	}
+
+	if len(bySlot) == 0 {
+		addRow(protocol.OrdinaryItem(inventory.GoldSlot, inventory.GoldTemplate, next.Gold))
+	}
+
+	rows := make([][protocol.CurrentItemRecordSize]byte, 0, len(bySlot))
+	for _, row := range bySlot {
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		return (uint16(rows[i][0]) | uint16(rows[i][1])<<8) < (uint16(rows[j][0]) | uint16(rows[j][1])<<8)
+	})
+	return rows
+}
+
+func cardTalismanUpdateRows(prev, next inventory.Bag, items []loot.CardItem, applied bool) [][protocol.CurrentItemRecordSize]byte {
+	nextRows := next.TalismanRows()
+	if len(nextRows) == 0 {
+		return nil
+	}
+	if !applied {
+		wanted := make(map[uint32]bool, len(items))
+		for _, it := range items {
+			if it.Template != 0 && (inventory.IsTalismanTemplate(it.Template) || inventory.IsRuneTemplate(it.Template)) {
+				wanted[it.Template] = true
+			}
+		}
+		var out [][protocol.CurrentItemRecordSize]byte
+		for _, row := range nextRows {
+			tpl := binary.LittleEndian.Uint32(row[2:])
+			if wanted[tpl] {
+				out = append(out, row)
+			}
+		}
+		return out
+	}
+	prevRows := make(map[uint16][protocol.CurrentItemRecordSize]byte, len(prev.TalismanRows()))
+	for _, row := range prev.TalismanRows() {
+		slot := binary.LittleEndian.Uint16(row[:2])
+		prevRows[slot] = row
+	}
+	var out [][protocol.CurrentItemRecordSize]byte
+	for _, row := range nextRows {
+		slot := binary.LittleEndian.Uint16(row[:2])
+		if prevRow, ok := prevRows[slot]; !ok || prevRow != row {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func (w *worldSession) cardGrantPackets(ctx context.Context, prevBag inventory.Bag, role storage.Character, items []loot.CardItem, applied bool, ack outboundPacket) ([]outboundPacket, error) {
+	nextBag, e := inventory.ReadBag(role.State)
 	if e != nil {
 		return nil, e
 	}
-	out := []outboundPacket{{"card_inventory_committed", 0, 13, bagPayload}}
-	if bag, err := inventory.ReadBag(role.State); err == nil {
-		hasTalisman := false
+	var acctMats map[uint32]uint32
+	if w.loot != nil && w.loot.Store != nil && role.AccountID != 0 {
 		for _, it := range items {
-			if inventory.IsTalismanTemplate(it.Template) || inventory.IsRuneTemplate(it.Template) {
-				hasTalisman = true
+			if inventory.IsAccountCubeOrSoul(it.Template) {
+				if mats, err := w.loot.Store.AccountMaterials(role.AccountID); err == nil {
+					acctMats = mats
+				}
 				break
 			}
 		}
-		if hasTalisman {
-			if talInv, terr := protocol.US224TalismanRestore(bag.TalismanRows()); terr == nil {
-				out = append(out, outboundPacket{"card_talismans_committed", 0, 13, talInv})
-			}
+	}
+	rows := cardSpace0UpdateRows(prevBag, nextBag, items, applied, acctMats)
+	bagPayload, e := protocol.US224InventoryUpdate(rows)
+	if e != nil {
+		return nil, e
+	}
+	out := []outboundPacket{{"card_inventory_updated", 0, 14, bagPayload}}
+	hasTalisman := false
+	for _, it := range items {
+		if inventory.IsTalismanTemplate(it.Template) || inventory.IsRuneTemplate(it.Template) {
+			hasTalisman = true
+			break
 		}
-		now := time.Now().Unix()
-		locks := bag.LockedItemEntries(now)
-		if w.vaults != nil {
-			locks = append(locks, w.vaults.LockedItemEntries(ctx, role, now)...)
-		}
-		if len(locks) > 0 {
-			if lockBody, lockErr := protocol.ItemLockListNoti(locks); lockErr == nil {
-				out = append(out, outboundPacket{"card_item_locks_restored", 0, protocol.NotiItemLockList, lockBody})
+	}
+	if hasTalisman {
+		if talRows := cardTalismanUpdateRows(prevBag, nextBag, items, applied); len(talRows) > 0 {
+			if talUpd, terr := protocol.US224TalismanUpdate(talRows); terr == nil {
+				out = append(out, outboundPacket{"card_talismans_updated", 0, 14, talUpd})
 			}
 		}
 	}
@@ -104,7 +226,8 @@ func (w *worldSession) cardGrantPackets(ctx context.Context, role storage.Charac
 func (w *worldSession) grantFreeCard(index byte) ([]outboundPacket, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	role, receipt, _, e := w.loot.PickCard(ctx, w.role, w.activeDungeon, *w.cardPlan, index)
+	prevBag, _ := inventory.ReadBag(w.role.State)
+	role, receipt, applied, e := w.loot.PickCard(ctx, w.role, w.activeDungeon, *w.cardPlan, index)
 	if e != nil {
 		return nil, e
 	}
@@ -113,19 +236,20 @@ func (w *worldSession) grantFreeCard(index byte) ([]outboundPacket, error) {
 	granted := make([]loot.CardItem, 0, len(w.cardPlan.Items)+len(w.cardPlan.NeoItems))
 	granted = append(granted, w.cardPlan.Items...)
 	granted = append(granted, w.cardPlan.NeoItems...)
-	return w.cardGrantPackets(ctx, role, granted, outboundPacket{"card_selection_ack", 1, 71, w.cardSnapshot()})
+	return w.cardGrantPackets(ctx, prevBag, role, granted, applied, outboundPacket{"card_selection_ack", 1, 71, w.cardSnapshot()})
 }
 
 func (w *worldSession) grantPaidCard(index byte) ([]outboundPacket, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	role, receipt, _, e := w.loot.PickPaidCard(ctx, w.role, w.activeDungeon, *w.cardPlan, index)
+	prevBag, _ := inventory.ReadBag(w.role.State)
+	role, receipt, applied, e := w.loot.PickPaidCard(ctx, w.role, w.activeDungeon, *w.cardPlan, index)
 	if e != nil {
 		return nil, e
 	}
 	w.role = role
 	w.paidCardReceipt = &receipt
-	return w.cardGrantPackets(ctx, role, w.cardPlan.PaidItems, outboundPacket{"card_selection_ack", 1, 71, w.cardSnapshot()})
+	return w.cardGrantPackets(ctx, prevBag, role, w.cardPlan.PaidItems, applied, outboundPacket{"card_selection_ack", 1, 71, w.cardSnapshot()})
 }
 func (w *worldSession) cardPick(p []byte) ([]outboundPacket, error) {
 	if e := w.cardsReady(); e != nil {

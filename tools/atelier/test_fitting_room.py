@@ -173,8 +173,10 @@ class FittingChecks(unittest.TestCase):
         w=self.w;w.switch_page(3);v=w.fitting
         v.job.setCurrentIndex(v.job.findData('[swordman]'));v.reset()
 
-        # 1. Verify '暗影御龙猎刃 套装' has no opaque dark glow orbs from f-layers
-        sd_rows,_,_=v.source.costume_cards('[swordman]','set','','暗影御龙猎刃',0,page_size=5)
+        # 1. Verify '暗影御龙猎刃' (stackable id=921 稀有礼包 [鬼剑士] or composed set) has no opaque dark glow orbs from f-layers
+        sd_rows,_,_=v.source.costume_cards('[swordman]','set','','921',0,page_size=5)
+        if not sd_rows:
+            sd_rows,_,_=v.source.costume_cards('[swordman]','set','','流光御龙猎刃',0,page_size=5)
         self.assertTrue(sd_rows)
         sd_pack=v.source.visual(sd_rows[0]['g'],sd_rows[0]['id'])
         sd_chosen={}
@@ -226,6 +228,25 @@ class FittingChecks(unittest.TestCase):
         v.choice=dim_chosen
         v.render()
         self.assertTrue(v.figure.pixmap() and not v.figure.pixmap().isNull())
+
+    def test_composed_and_rare_sets_have_complete_8_slots(self):
+        expected_body={'cap','hair','face','neck','coat','belt','pants','shoes'}
+        src=self.w.source
+        for kw in (
+            '混沌鬼影噬魂 套装',
+            '光明鬼影噬魂 套装',
+            '深渊骑士 套装',
+            '暗黑骑士戾芒 套装',
+            '流光御龙猎刃 套装',
+            '白银至尊魅影 套装',
+            '重返校园 套装 [A型]',
+            '稀有礼包 [鬼剑士]',
+        ):
+            rows,_,_=src.costume_cards('[swordman]','set','',kw,0,page_size=5)
+            self.assertTrue(rows,f'Missing set {kw}')
+            pack=src.visual(rows[0]['g'],rows[0]['id'])
+            slots={src.visual('equipment',pid)['slot'] for pid in json.loads(pack['visual'])}
+            self.assertTrue(expected_body<=slots,f'{kw} missing slots: {sorted(expected_body-slots)}')
 
 
 if __name__=='__main__':unittest.main()

@@ -71,11 +71,12 @@ type ContractEffectsPolicy struct {
 
 // ExtraActivitiesPolicy holds launcher-managed operational activity toggles.
 type ExtraActivitiesPolicy struct {
-	DailyCheckinEnabled bool `json:"daily_checkin_enabled"`
-	SeriaWelcomeEnabled bool `json:"seria_welcome_enabled"`
-	ReturneeCareEnabled bool `json:"returnee_care_enabled"`
-	OTPSecurityEnabled  bool `json:"otp_security_enabled"`
-	PCBangBonusEnabled  bool `json:"pcbang_bonus_enabled"`
+	DailyCheckinEnabled   bool `json:"daily_checkin_enabled"`
+	SeriaWelcomeEnabled   bool `json:"seria_welcome_enabled"`
+	ReturneeCareEnabled   bool `json:"returnee_care_enabled"`
+	OTPSecurityEnabled    bool `json:"otp_security_enabled"`
+	PCBangBonusEnabled    bool `json:"pcbang_bonus_enabled"`
+	ExtendedEventsEnabled bool `json:"extended_events_enabled"`
 }
 
 // Policy is the unified hot-reloaded server activity policy saved by the
@@ -169,11 +170,12 @@ func DefaultActive() Policy {
 			UnstableRiftBonus: true,
 		},
 		Extra: ExtraActivitiesPolicy{
-			DailyCheckinEnabled: true,
-			SeriaWelcomeEnabled: true,
-			ReturneeCareEnabled: true,
-			OTPSecurityEnabled:  true,
-			PCBangBonusEnabled:  false,
+			DailyCheckinEnabled:   true,
+			SeriaWelcomeEnabled:   true,
+			ReturneeCareEnabled:   true,
+			OTPSecurityEnabled:    true,
+			PCBangBonusEnabled:    false,
+			ExtendedEventsEnabled: true,
 		},
 	}
 }

@@ -1299,20 +1299,40 @@ func TestClearCardFlipPreservesSafetyLocksNoti251(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx13, idx251, idxAck := -1, -1, -1
+	idx14, idxAck := -1, -1
 	for i, p := range out {
-		if p.Kind == 0 && p.ID == 13 && idx13 < 0 {
-			idx13 = i
+		if p.Kind == 0 && p.ID == 13 {
+			t.Fatalf("unexpected NOTI 13 in card flip output; want delta NOTI 14: %+v", out)
 		}
-		if p.Kind == 0 && p.ID == protocol.NotiItemLockList {
-			idx251 = i
+		if p.Kind == 0 && p.ID == 14 && idx14 < 0 {
+			idx14 = i
 		}
 		if p.Kind == 1 && p.ID == 71 {
 			idxAck = i
 		}
 	}
-	if idx13 < 0 || idx251 <= idx13 || idxAck < 0 {
-		t.Fatalf("expected NOTI 13 followed by NOTI 251 before ACK 71, got %+v", out)
+	if idx14 < 0 || idxAck <= idx14 {
+		t.Fatalf("expected NOTI 14 before ACK 71, got %+v", out)
+	}
+	got := CompatDecodeSpace0Rows(t, out[idx14].Payload, false)
+	if _, touched := got[15]; touched {
+		t.Fatalf("NOTI 14 delta should not touch existing locked slot 15: %+v", got)
+	}
+	if len(plan.Items) > 0 && got[9][0] != plan.Items[0].Template {
+		t.Fatalf("expected free card equipment %d in slot 9 of NOTI 14 delta, got %+v", plan.Items[0].Template, got)
+	}
+	bagAfter, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundLock15 bool
+	for _, eq := range bagAfter.Equipment {
+		if eq.Slot == 15 {
+			foundLock15 = eq.ItemLock == 1
+		}
+	}
+	if !foundLock15 {
+		t.Fatalf("expected slot 15 safety lock preserved in bag, got %+v", bagAfter.Equipment)
 	}
 }
 
@@ -1526,15 +1546,30 @@ func TestClearCardFlipPreservesAccountCubeSoulSlots363To374(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out) == 0 || out[0].Kind != 0 || out[0].ID != 13 {
-		t.Fatalf("expected NOTI 13 first packet, got %+v", out)
+	if len(out) < 2 || out[0].Kind != 0 || out[0].ID != 14 {
+		t.Fatalf("expected NOTI 14 first packet, got %+v", out)
 	}
-	got := CompatDecodeSpace0Rows(t, out[0].Payload, true)
-	if got[367] != [2]uint32{inventory.ClearCubeFragmentID, 555} {
-		t.Fatalf("card flip NOTI 13 slot 367=%v, want [3037 555]", got[367])
+	for _, p := range out {
+		if p.Kind == 0 && p.ID == 13 {
+			t.Fatalf("unexpected NOTI 13 in card flip output; want delta NOTI 14: %+v", out)
+		}
 	}
-	if got[374] != [2]uint32{inventory.EpicSoulID, 12} {
-		t.Fatalf("card flip NOTI 13 slot 374=%v, want [10158124 12]", got[374])
+	got := CompatDecodeSpace0Rows(t, out[0].Payload, false)
+	if _, touched367 := got[367]; touched367 {
+		t.Fatalf("NOTI 14 delta should not emit untouched slot 367: %+v", got)
+	}
+	if _, touched374 := got[374]; touched374 {
+		t.Fatalf("NOTI 14 delta should not emit untouched slot 374: %+v", got)
+	}
+	if len(plan.Items) > 0 && got[9][0] != plan.Items[0].Template {
+		t.Fatalf("card flip NOTI 14 slot 9=%v, want tpl=%d", got[9], plan.Items[0].Template)
+	}
+	mats, err := store.AccountMaterials(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mats[inventory.ClearCubeFragmentID] != 555 || mats[inventory.EpicSoulID] != 12 {
+		t.Fatalf("account materials changed unexpectedly: %+v", mats)
 	}
 }
 

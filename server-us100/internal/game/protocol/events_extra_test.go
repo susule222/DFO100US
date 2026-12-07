@@ -1,0 +1,95 @@
+package protocol
+
+import (
+	"encoding/binary"
+	"testing"
+)
+
+func TestExtendedEventNotiLayouts(t *testing.T) {
+	p511 := Ev511MusicFestivalStatus(2, 75, 100, 1, 351, 2, 11, 22)
+	if len(p511) != 20 {
+		t.Fatalf("NOTI 2132 len=%d, want 20", len(p511))
+	}
+	if binary.LittleEndian.Uint16(p511[0:2]) != 2 ||
+		binary.LittleEndian.Uint16(p511[2:4]) != 75 ||
+		binary.LittleEndian.Uint32(p511[4:8]) != 100 ||
+		p511[8] != 1 ||
+		binary.LittleEndian.Uint16(p511[9:11]) != 351 ||
+		p511[11] != 2 ||
+		binary.LittleEndian.Uint32(p511[12:16]) != 11 ||
+		binary.LittleEndian.Uint32(p511[16:20]) != 22 {
+		t.Fatalf("unexpected NOTI 2132 bytes: %x", p511)
+	}
+
+	s511 := Ev511MusicFestivalSchedule(1, 30, 60)
+	if len(s511) != 9 || s511[0] != 1 || binary.LittleEndian.Uint32(s511[1:5]) != 30 || binary.LittleEndian.Uint32(s511[5:9]) != 60 {
+		t.Fatalf("unexpected NOTI 2133 bytes: %x", s511)
+	}
+
+	last := [8]byte{0, 2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	p514 := Ev514ValentineStatus(4, 18, 1, 2, last, 0x05)
+	if len(p514) != 38 {
+		t.Fatalf("NOTI 2168 len=%d, want 38", len(p514))
+	}
+	if binary.LittleEndian.Uint16(p514[0:2]) != 4 ||
+		binary.LittleEndian.Uint16(p514[2:4]) != 18 ||
+		p514[4] != 1 || p514[5] != 2 || p514[7] != 2 || p514[14] != 0x05 {
+		t.Fatalf("unexpected NOTI 2168 bytes: %x", p514)
+	}
+
+	cmd := make([]byte, 18)
+	binary.LittleEndian.PutUint32(cmd[13:17], 1)
+	cmd[17] = 3
+	act, arg, err := DecodeEv514ValentineCommand(cmd)
+	if err != nil || act != 1 || arg != 3 {
+		t.Fatalf("DecodeEv514ValentineCommand=(%d,%d,%v), want (1,3,nil)", act, arg, err)
+	}
+	if _, _, err := DecodeEv514ValentineCommand(cmd[:17]); err == nil {
+		t.Fatalf("expected error for short CMD 1964 payload")
+	}
+
+	var p518In [32]uint32
+	p518In[0] = 1
+	p518In[31] = 2
+	p518 := Ev518HimanStellaStatus(p518In)
+	if len(p518) != 128 || binary.LittleEndian.Uint32(p518[0:4]) != 1 || binary.LittleEndian.Uint32(p518[124:128]) != 2 {
+		t.Fatalf("unexpected NOTI 2213 len/bytes: %d", len(p518))
+	}
+
+	var prog519, made519 [9]uint32
+	prog519[3] = 150
+	made519[3] = 1
+	p519 := Ev519PresentMintaiStatus(prog519, made519)
+	if len(p519) != 72 || binary.LittleEndian.Uint32(p519[12:16]) != 150 || binary.LittleEndian.Uint32(p519[48:52]) != 1 {
+		t.Fatalf("unexpected NOTI 2224 len/bytes: %d", len(p519))
+	}
+
+	p599 := Ev599AttendanceWarStatus(1800, 3600, true, false, -1)
+	if len(p599) != 14 ||
+		binary.LittleEndian.Uint32(p599[0:4]) != 1800 ||
+		binary.LittleEndian.Uint32(p599[4:8]) != 3600 ||
+		p599[8] != 1 || p599[9] != 0 ||
+		int32(binary.LittleEndian.Uint32(p599[10:14])) != -1 {
+		t.Fatalf("unexpected NOTI 2169 bytes: %x", p599)
+	}
+
+	p615 := Ev615JarShopStatus(7, [3]uint32{2, 3, 2}, true, 0x03)
+	if len(p615) != 28 ||
+		binary.LittleEndian.Uint32(p615[0:4]) != 7 ||
+		binary.LittleEndian.Uint32(p615[8:12]) != 3 ||
+		p615[16] != 1 || p615[17] != 0x03 {
+		t.Fatalf("unexpected NOTI 2151 bytes: %x", p615)
+	}
+
+	var prog878 [20]uint32
+	var claimed878 [20]bool
+	prog878[16] = 5
+	claimed878[16] = true
+	p878 := Ev878Birthday17thStatus(1, prog878, claimed878)
+	if len(p878) != 164 ||
+		binary.LittleEndian.Uint32(p878[0:4]) != 1 ||
+		binary.LittleEndian.Uint32(p878[4+16*8:8+16*8]) != 5 ||
+		p878[8+16*8] != 1 {
+		t.Fatalf("unexpected NOTI 2270 len/bytes: %d", len(p878))
+	}
+}

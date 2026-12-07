@@ -236,8 +236,10 @@ func TestActiveEventsCalendarHUDAndLiveActivation(t *testing.T) {
 		cnt := int(binary.LittleEndian.Uint16(evBytes[0:2]))
 		off := 2
 		var saw115, saw388, saw131, saw4189 bool
+		seen := make(map[uint16]bool)
 		for i := 0; i < cnt; i++ {
 			evID := binary.LittleEndian.Uint16(evBytes[off : off+2])
+			seen[evID] = true
 			off += 2
 			hasDetail := evBytes[off]
 			off++
@@ -251,6 +253,12 @@ func TestActiveEventsCalendarHUDAndLiveActivation(t *testing.T) {
 					saw131 = true
 				case protocol.EventIDCapsuleDraw:
 					saw4189 = true
+				case protocol.EventIDThreeBuff,
+					protocol.EventIDEpicDropBuff,
+					protocol.EventIDPcRoomContractPremium,
+					protocol.EventIDNewbieMinInfo,
+					protocol.EventIDNewbieParty,
+					protocol.EventIDNewbieChat:
 				default:
 					t.Fatalf("unexpected non-detail entry %d eventID=%d", i, evID)
 				}

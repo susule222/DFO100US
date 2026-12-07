@@ -381,6 +381,9 @@ func (s *Service) grantCardItems(bag inventory.Bag, items []CardItem, skipWhenFu
 		var err error
 		if it.Equipment || (s.Equipment != nil && s.Catalog.Items[it.Template].Kind != "stackable") {
 			bag, _, err = bag.AddEquipment(s.Equipment, s.BagRules.EquipmentSlots, it.Template, it.Amount)
+			if err != nil && it.Equipment && !strings.Contains(err.Error(), "is full") {
+				bag, _, err = bag.AddRawEquipment(s.BagRules.EquipmentSlots, it.Template, inventory.OrdinaryEquipmentDurability(it.Template), it.Amount)
+			}
 		} else {
 			bag, _, err = bag.Add(s.Catalog, s.BagRules, it.Template, it.Amount)
 		}

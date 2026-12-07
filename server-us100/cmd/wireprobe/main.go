@@ -2013,6 +2013,25 @@ func main() {
 				}
 				continue
 			}
+			if frame.Type == 1 && frame.ID == protocol.CmdEv514Valentine {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleEv514ValentineCommand(ctx, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "event_514_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
 			if frame.Type == 1 && (frame.ID == protocol.CmdEventAction || frame.ID == protocol.CmdEventQuery) {
 				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
 					continue
@@ -3520,7 +3539,17 @@ func main() {
 					if len(plaintext) != 0 {
 						e = fmt.Errorf("unexpected give-up body")
 					} else {
-						plan, e = worldState.leaveDungeon()
+						var cardPlan []outboundPacket
+						if worldState.cardsReady() == nil && worldState.cardReceipt == nil {
+							cardPlan, e = worldState.grantFreeCard(0)
+						}
+						if e == nil {
+							var leavePlan []outboundPacket
+							leavePlan, e = worldState.leaveDungeon()
+							if e == nil {
+								plan = append(cardPlan, leavePlan...)
+							}
+						}
 					}
 				}
 				if *legacyBatchNativeTrace && frame.Type == wire.PacketKindCmd && selectedCharacterID == worldState.role.ID &&
@@ -3654,7 +3683,13 @@ func main() {
 					}
 				}
 				if frame.ID == 42 {
+					worldState.stopWisdomNativeArcadeTap()
 					worldState.activeDungeon = nil
+					worldState.drops = nil
+					worldState.deathSent = nil
+					worldState.completionSent = false
+					worldState.resultSent = false
+					worldState.resetCards()
 				}
 				if frame.ID == 42 || frame.ID == 132 {
 					worldState.selectingDungeon = false
