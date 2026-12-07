@@ -66,6 +66,9 @@ type extendedEventState struct {
 	Ev516XP            uint32    `json:"ev516_xp,omitempty"`
 	Ev516RoyalSelector uint32    `json:"ev516_royal_selector,omitempty"`
 	Ev516RoyalSelected bool      `json:"ev516_royal_selected,omitempty"`
+	Ev516DailyDay      string    `json:"ev516_daily_day,omitempty"`
+	Ev516DailyClaimed  bool      `json:"ev516_daily_claimed,omitempty"`
+	Ev516RentalClaimed bool      `json:"ev516_rental_claimed,omitempty"`
 	Ev516FreeMask      uint64    `json:"ev516_free_mask,omitempty"`
 	Ev516PlusMask      uint64    `json:"ev516_plus_mask,omitempty"`
 	Ev516RoyalMask     uint64    `json:"ev516_royal_mask,omitempty"`
@@ -292,101 +295,92 @@ var (
 func extendedActiveEventEntries(
 	makeEntry func(id uint16, color byte, title, subtitle string, detailLines ...string) protocol.ActiveEventEntry,
 ) []protocol.ActiveEventEntry {
+	// Keep NOTI 108 Title empty and all fallback strings ASCII-only because
+	// US100 DFO.exe decodes NOTI 108 strings with CP437 (0x144e6eec0). Native
+	// UTF-16LE Chinese titles, HUD tooltips, and calendar details live in
+	// Script.pvf (informationbuttoninfo.evn, eventlistwindow.evt, XUI TitleString).
 	birthday := makeEntry(
 		protocol.EventIDDnf17thBirthday, 4,
-		"17周年特别任务", "周年任务",
-		"17周年庆特别任务",
-		"完成登录、无色消耗、击杀与通关任务领取礼盒奖励。",
-		"奖励可在活动界面直接领取。",
-		"状态：服务器已开启",
+		"", "Anniversary",
+		"17th Birthday Special Mission",
+		"Complete missions to claim celebration gifts.",
+		"Status: Active on server",
 	)
 	birthday.Link = "Live/Event/Kor/2022/0804_ThingSSpecialMission/main.xui"
 
 	return []protocol.ActiveEventEntry{
 		makeEntry(uint16(protocol.EventIDAradPass), 3,
-			"", "赛季通行证",
-			"阿拉德通行证新赛季",
-			"完成任务提升等级，最高可升至 Lv.50。",
-			"免费、进阶与皇家通行证奖励均已解锁。",
-			"状态：服务器已开启",
+			"", "Arad Pass",
+			"Arad Pass Season 11",
+			"Complete missions to reach Lv.50.",
+			"Status: Active on server",
 		),
 		makeEntry(uint16(protocol.EventIDNewCharacterPass), 3,
-			"", "合金战士通行证",
-			"合金战士专属通行证",
-			"完成每日/每周/赛季任务，最高可升至 Lv.40。",
-			"免费与豪华轨道奖励均可直接领取。",
-			"状态：服务器已开启",
+			"", "Blitz Pass",
+			"Blitz Pass",
+			"Complete pass missions to reach Lv.40.",
+			"Status: Active on server",
 		),
 		makeEntry(protocol.EventIDMusicFestival, 4,
-			"赫顿玛尔音乐节", "周年庆典",
-			"希曼·斯特拉音乐节",
-			"选择节日增益并在地下城积累庆典热力值。",
-			"热力值达到 25 / 50 / 75 / 100 可领取阶段奖励。",
-			"状态：服务器已开启",
+			"", "Music Festival",
+			"Hendon Myre Music Festival",
+			"Select daily buffs and build festival gauge.",
+			"Status: Active on server",
 		),
 		makeEntry(protocol.EventIDValentineWhiteDay, 4,
-			"甜蜜惊喜糖果机", "节日抽奖",
-			"情人节&白色情人节甜蜜糖果机",
-			"每日首次登录及通关推荐地下城可获得抽奖次数（每日最多5次）。",
-			"每次抽奖获赠1积分，消耗6积分可兑换限定表情礼盒。",
-			"状态：服务器已开启",
+			"", "Sweet Machine",
+			"Sweet Surprise Candy Machine",
+			"Draw daily gifts and spend points for rewards.",
+			"Status: Active on server",
 		),
 		makeEntry(protocol.EventIDHimanStellaNewSong, 3,
-			"新绿之路", "成长路线图",
-			"希曼·斯特拉的新歌：新绿之路",
-			"通关推荐地下城收集自然音符，解锁路线图节点奖励。",
-			"沿线可依次兑换装扮、徽章与实用成长道具。",
-			"状态：服务器已开启",
+			"", "Growth Roadmap",
+			"Himan Stella's New Song",
+			"Collect Natural Notes in dungeons for roadmap rewards.",
+			"Status: Active on server",
 		),
 		makeEntry(protocol.EventIDPresentForMintai, 4,
-			"", "制作礼物",
-			"给敏泰的礼物",
-			"收集温暖心灵交给敏泰，完成8件部件各45/90/150进度。",
-			"完成全部8件礼物后可无限制作捕梦网。",
-			"状态：服务器已开启",
+			"", "Craft Gift",
+			"Present for Mintai",
+			"Gather Warm Hearts to craft gifts for Mintai.",
+			"Status: Active on server",
 		),
 		makeEntry(protocol.EventIDAttendanceWar, 3,
-			"考勤大作战", "每日在线",
-			"每日在线考勤奖励",
-			"每日在线满 30 分钟可领每日礼包，满 60 分钟可领周内特典礼包。",
-			"达成时长后在活动窗口点击领取按钮即可获得。",
-			"状态：服务器已开启",
+			"", "Daily Playtime",
+			"Attendance War",
+			"Play 30m/60m daily to claim support chests.",
+			"Status: Active on server",
 		),
 		makeEntry(protocol.EventIDJarShop, 4,
-			"丹锦的特别袖珍罐商店", "袖珍罐活动",
-			"丹锦的特别袖珍罐商店",
-			"每日可免费开启1次阿琳的袖珍罐，使用硬币开启限量罐子。",
-			"累计开启5 / 15 / 30 / 45 / 60次可领取额外阶段奖励。",
-			"状态：服务器已开启",
+			"", "Jar Shop",
+			"Danjin's Wandering Jar Shop",
+			"Open free daily & coin jars for milestone gifts.",
+			"Status: Active on server",
 		),
 		makeEntry(protocol.EventIDWeeklyTimeAttendance, 3,
-			"", "每周在线",
-			"达尔维的秘密衣橱",
-			"每周累计在线满 2 小时即可领取当周秘密衣橱礼盒。",
-			"每周重置在线计时，共可领取 5 个阶段奖励。",
-			"状态：服务器已开启",
+			"", "Weekly Playtime",
+			"Dalbi's Secret Closet",
+			"Accumulate 2h weekly playtime for avatar rewards.",
+			"Status: Active on server",
 		),
 		makeEntry(protocol.EventIDJobSupport, 2,
-			"转职成长支援", "成长支援",
-			"全职业成长支援路线图",
-			"提升等级与完成支援任务积累点数，解锁28个路线图节点。",
-			"助力新老角色快速成型。",
-			"状态：服务器已开启",
+			"", "Job Support",
+			"Job Support Roadmap",
+			"Earn points to unlock 28 roadmap rewards.",
+			"Status: Active on server",
 		),
 		birthday,
 		makeEntry(protocol.EventIDDailyGift, 2,
-			"合金战士起航准备", "每日补给",
-			"合金战士起航每日补给",
-			"在活动界面点击领取按钮即可获取每日启动补给。",
-			"奖励：AT-SO Walker 神秘礼盒 x5。",
-			"状态：服务器已开启",
+			"", "Daily Supply",
+			"Assault Ready Daily Gift",
+			"Talk to AT-SO Walker in Seria's Room for daily gifts.",
+			"Status: Active on server",
 		),
 		makeEntry(protocol.EventIDNewFriendHighFive, 2,
-			"新手狂欢：好友击掌", "欢迎庆典",
-			"新手与回归冒险家击掌庆典",
-			"老玩家与新手冒险家互加好友并共同游戏可获丰厚好礼。",
-			"服务器全角色生效中。",
-			"状态：服务器已开启",
+			"", "Welcome Event",
+			"Newbie High-Five Festival",
+			"Team up and clear dungeons for celebration rewards.",
+			"Status: Active on server",
 		),
 		// Passive / companion list/event.lst activations without calendar clutter
 		{EventID: protocol.EventIDThreeBuff, HasDetail: false},
@@ -402,6 +396,10 @@ func (w *worldSession) initExtendedEventState(st *persistedEventUIState, day, we
 	if st.Ext.Ev320LastDay != day {
 		st.Ext.Ev320LastDay = day
 		st.Ext.Ev320Claimed = false
+	}
+	if st.Ext.Ev516DailyDay != day {
+		st.Ext.Ev516DailyDay = day
+		st.Ext.Ev516DailyClaimed = false
 	}
 	if st.Ext.Ev514LastDay != day {
 		st.Ext.Ev514LastDay = day
@@ -530,6 +528,10 @@ func ev516StatusPacket(ext extendedEventState) outboundPacket {
 		if (ext.Ev516RoyalMask & (uint64(1) << slot)) != 0 {
 			_ = s.SetRewardClaimed(protocol.LegacyPassRewardSlot{Track: 2, Slot: slot}, true)
 		}
+	}
+	if ext.Ev516DailyClaimed {
+		s.Trailer[0] = 1   // track=3 slot=1 (0xac0): hide DailyReward_Activate & show check_00
+		s.Trailer[302] = 1 // 0xbee: disable royalDailyRewardBtn as already claimed today
 	}
 	raw := s.Encode()
 	return outboundPacket{"event_516_arad_pass_status", 0, protocol.NotiAradPassMain, raw[:]}
@@ -1049,7 +1051,7 @@ func (w *worldSession) handleExtendedEventCommand(
 			}
 			if !eligible {
 				return []outboundPacket{
-					{"event_518_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					{"event_518_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					outboundPacket{"event_518_himan_stella_status", 0, protocol.NotiEv518HimanStella, protocol.Ev518HimanStellaStatus(st.Ext.Ev518Purchased)},
 				}, true, nil
 			}
@@ -1060,7 +1062,7 @@ func (w *worldSession) handleExtendedEventCommand(
 			}
 			if !paid {
 				return []outboundPacket{
-					{"event_518_no_coin", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					{"event_518_no_coin", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					outboundPacket{"event_518_himan_stella_status", 0, protocol.NotiEv518HimanStella, protocol.Ev518HimanStellaStatus(st.Ext.Ev518Purchased)},
 				}, true, nil
 			}
@@ -1106,12 +1108,7 @@ func (w *worldSession) handleExtendedEventCommand(
 				if count == 0 {
 					count = remaining
 					if b, err := inventory.ReadBag(w.role.State); err == nil {
-						var owned uint32
-						for _, it := range b.Items {
-							if it.Template == ev519MaterialItem {
-								owned += it.Amount
-							}
-						}
+						owned := bagTemplateTotal(b, ev519MaterialItem)
 						if owned > 0 && owned < count {
 							count = owned
 						}
@@ -1127,7 +1124,7 @@ func (w *worldSession) handleExtendedEventCommand(
 				}
 				if !paid {
 					return []outboundPacket{
-						{"event_519_no_mat", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+						{"event_519_no_mat", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 						outboundPacket{"event_519_present_mintai_status", 0, protocol.NotiEv519PresentMintai, protocol.Ev519PresentMintaiStatus(st.Ext.Ev519Progress, st.Ext.Ev519Made)},
 					}, true, nil
 				}
@@ -1219,7 +1216,7 @@ func (w *worldSession) handleExtendedEventCommand(
 			jarIdx := arg(1)
 			if jarIdx > 3 {
 				return []outboundPacket{
-					{"event_615_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					{"event_615_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					ev615StatusPacket(st.Ext),
 				}, true, nil
 			}
@@ -1227,7 +1224,7 @@ func (w *worldSession) handleExtendedEventCommand(
 			pickedIdx, picked, ok := pickEv615Entry(ev615JarPools[jarIdx], st.Ext.Ev615JarDrawnMask[jarIdx], limited)
 			if !ok {
 				return []outboundPacket{
-					{"event_615_sold_out", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					{"event_615_sold_out", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					ev615StatusPacket(st.Ext),
 				}, true, nil
 			}
@@ -1241,7 +1238,7 @@ func (w *worldSession) handleExtendedEventCommand(
 				}
 				if !paid {
 					return []outboundPacket{
-						{"event_615_no_coin", 1, cmdID, protocol.EventActionRefused(0x12, req.EventID)},
+						{"event_615_no_coin", 1, cmdID, protocol.EventCommandRefused(cmdID, 0x12, req.EventID)},
 						ev615StatusPacket(st.Ext),
 					}, true, nil
 				}
@@ -1303,7 +1300,7 @@ func (w *worldSession) handleExtendedEventCommand(
 
 		default:
 			return []outboundPacket{
-				{"event_615_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+				{"event_615_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 				ev615StatusPacket(st.Ext),
 			}, true, nil
 		}
@@ -1350,6 +1347,35 @@ func (w *worldSession) handleExtendedEventCommand(
 				{"event_516_royal_select_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{1, sel})},
 				ev516AuxPacket(st.Ext),
 			}, true, nil
+		}
+		isDailyClaim := cmdID == protocol.CmdEventAction && arg(0) == 3
+		dailyIdx := arg(1)
+		dailyAct := arg(0)
+		if act, err := protocol.DecodeAradPassUIAction(cmdID, plaintext); err == nil {
+			if (cmdID == protocol.CmdEventAction && act.Action == 3) ||
+				(cmdID == protocol.CmdEventQuery && (act.Action == 5 || act.Action == 6)) {
+				isDailyClaim = true
+				dailyAct = act.Action
+				dailyIdx = act.Index
+			}
+		}
+		if isDailyClaim {
+			if !st.Ext.Ev516DailyClaimed {
+				pkts, gerr := grantItem(fmt.Sprintf("ev516_daily:%s", day), "us100-ev516-daily-v1", eventRewardItem{10338250, 1})
+				if gerr != nil {
+					return nil, true, gerr
+				}
+				out = append(out, pkts...)
+				st.Ext.Ev516DailyDay = day
+				st.Ext.Ev516DailyClaimed = true
+				_ = w.saveEventUIState(*st)
+			}
+			out = append(out,
+				outboundPacket{"event_516_daily_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{dailyAct, dailyIdx})},
+				ev516StatusPacket(st.Ext),
+				ev516AuxPacket(st.Ext),
+			)
+			return out, true, nil
 		}
 		if intent, err := protocol.DecodeAradPassClaimIntent(cmdID, plaintext); err == nil {
 			lv := ev516Level(st.Ext.Ev516XP)

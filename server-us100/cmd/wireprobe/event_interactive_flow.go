@@ -1101,7 +1101,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 		slot := arg(0)
 		reward, ok := ev520Rewards[slot]
 		if !ok {
-			return []outboundPacket{{"event_520_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
+			return []outboundPacket{{"event_520_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
 		}
 		requiredSec := ev520Target5M
 		if slot == 1 {
@@ -1110,7 +1110,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 		if st.Ev520AccumSec < requiredSec {
 			_ = w.saveEventUIState(st)
 			return []outboundPacket{
-				{"event_520_not_ready", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+				{"event_520_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 				{"event_520_status", 0, protocol.NotiEv520ReverseHotTime, protocol.Ev520ReverseHotTimeStatus(st.Ev520AccumSec, st.Ev520Claimed1, st.Ev520Claimed2, 100)},
 			}, nil
 		}
@@ -1144,12 +1144,12 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 		node := arg(1)
 		if !w.eventPolicy().Extra.SeriaWelcomeEnabled || cmdID != protocol.CmdEventAction ||
 			(len(plaintext) != 12 && (len(plaintext) != 16 || arg(2) != 0)) || stage > 3 || node > 4 {
-			return []outboundPacket{{"event_512_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
+			return []outboundPacket{{"event_512_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
 		}
 		if st.Ev512Pickaxes == 0 || !ev512CanMineNode(st.Ev512Stages, stage, node) {
 			_ = w.saveEventUIState(st)
 			return []outboundPacket{
-				{"event_512_not_ready", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+				{"event_512_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 				{"event_512_mining_status", 0, protocol.NotiEv512DungeonMining, protocol.Ev512DungeonMiningStatus(st.Ev512Pickaxes, st.Ev512Stages)},
 			}, nil
 		}
@@ -1270,7 +1270,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 					claimedToday = 1
 				}
 				return []outboundPacket{
-					{"event_619_not_ready", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					{"event_619_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					{"event_619_dailycheck_status", 0, protocol.NotiEv619DailyCheck, protocol.Ev619DailyCheckStatus(st.Ev619OnlineSec, st.Ev619PickedMask, claimedToday, st.Ev619TotalDays, st.Ev619BonusMask)},
 				}, nil
 			}
@@ -1308,7 +1308,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 					claimedToday = 1
 				}
 				return []outboundPacket{
-					{"event_619_bonus_not_ready", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					{"event_619_bonus_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					{"event_619_dailycheck_status", 0, protocol.NotiEv619DailyCheck, protocol.Ev619DailyCheckStatus(st.Ev619OnlineSec, st.Ev619PickedMask, claimedToday, st.Ev619TotalDays, st.Ev619BonusMask)},
 				}, nil
 			}
@@ -1339,7 +1339,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 			if idx < 0 || idx >= len(ev614MissionRewards) || st.Ev614Claimed[idx] != 0 || st.Ev614Progress[idx] < ev614MissionTargets[idx] {
 				_ = w.saveEventUIState(st)
 				return []outboundPacket{
-					{"event_614_not_ready", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					{"event_614_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					{"event_614_melody_status", 0, protocol.NotiEv614Melody, protocol.Ev614MelodyStatus(st.Ev614Progress, st.Ev614Claimed, st.Ev614TotalCleared, st.Ev614LineMask)},
 				}, nil
 			}
@@ -1357,7 +1357,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 			if idx < 0 || idx >= len(ev614LineRewards) || st.Ev614TotalCleared < ev614LineTargets[idx] || (st.Ev614LineMask&(1<<uint(idx))) != 0 {
 				_ = w.saveEventUIState(st)
 				return []outboundPacket{
-					{"event_614_line_not_ready", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					{"event_614_line_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					{"event_614_melody_status", 0, protocol.NotiEv614Melody, protocol.Ev614MelodyStatus(st.Ev614Progress, st.Ev614Claimed, st.Ev614TotalCleared, st.Ev614LineMask)},
 				}, nil
 			}
@@ -1393,7 +1393,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 				if st.Ev602Energy < 100 || st.Ev602SearchesUsed >= 3 || st.Ev602PendingIdx >= 0 {
 					_ = w.saveEventUIState(st)
 					return []outboundPacket{
-						{"event_602_search_not_ready", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+						{"event_602_search_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 						{"event_602_cubelab_status", 0, protocol.NotiEv602RiaCubeLab, ev602Packet(st)},
 					}, nil
 				}
@@ -1433,7 +1433,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 				if st.Ev602Transferred || st.Ev602SavedIdx < 0 || st.Ev602SavedItem == 0 {
 					_ = w.saveEventUIState(st)
 					return []outboundPacket{
-						{"event_602_transfer_not_ready", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+						{"event_602_transfer_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 						{"event_602_cubelab_status", 0, protocol.NotiEv602RiaCubeLab, ev602Packet(st)},
 					}, nil
 				}
@@ -1452,7 +1452,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 				if mIdx >= 4 || st.Ev602Contributions < mIdx+1 || (st.Ev602MilestoneMask&(1<<mIdx)) != 0 {
 					_ = w.saveEventUIState(st)
 					return []outboundPacket{
-						{"event_602_milestone_not_ready", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+						{"event_602_milestone_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 						{"event_602_cubelab_status", 0, protocol.NotiEv602RiaCubeLab, ev602Packet(st)},
 					}, nil
 				}
@@ -1474,7 +1474,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 	case uint32(eventIDMileageBonus): // 367: Time Attendance (1 claim per calendar day, rotating 7-day rewards)
 		var ackParams [10]uint32
 		if st.Ev367LastClaimDay == day {
-			return []outboundPacket{{"event_367_already_claimed", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
+			return []outboundPacket{{"event_367_already_claimed", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
 		}
 		rewards := ev367DailySchedule[int(st.Ev367ClaimCount)%len(ev367DailySchedule)]
 		for i, r := range rewards {
@@ -1500,7 +1500,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 			sub := arg(0)
 			slot := arg(2)
 			if slot > 2 {
-				return []outboundPacket{{"event_500_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
+				return []outboundPacket{{"event_500_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
 			}
 			switch sub {
 			case 2:
@@ -1508,13 +1508,13 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 				sl := st.Ev500Slots[slot]
 				if sl.Unlocked == 0 || sl.Extracted != 0 || sl.Upgrade < 1 {
 					return []outboundPacket{
-						{"event_500_extract_refused", 1, cmdID, protocol.EventActionRefused(0x64, req.EventID)},
+						{"event_500_extract_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 0x64, req.EventID)},
 						ev500StatusPacket(st),
 					}, nil
 				}
 				pair, ok := ev500ChangeRewards[sl.Upgrade]
 				if !ok || pair[0] == 0 {
-					return []outboundPacket{{"event_500_extract_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
+					return []outboundPacket{{"event_500_extract_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
 				}
 				if err := grantItem(fmt.Sprintf("ev500_extract:%d:reinforce", slot), "us100-ev500-extract-v1", eventRewardItem{Template: pair[0], Count: 1}); err != nil {
 					return nil, err
@@ -1541,7 +1541,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 				sl := st.Ev500Slots[slot]
 				if sl.Unlocked == 0 || sl.Upgrade < 1 {
 					return []outboundPacket{
-						{"event_500_sync_refused", 1, cmdID, protocol.EventActionRefused(0x64, req.EventID)},
+						{"event_500_sync_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 0x64, req.EventID)},
 						ev500StatusPacket(st),
 					}, nil
 				}
@@ -1557,7 +1557,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 						return nil, cerr
 					}
 					if !paid {
-						return []outboundPacket{{"event_500_no_material", 1, cmdID, protocol.EventActionRefused(0x12, req.EventID)}}, nil
+						return []outboundPacket{{"event_500_no_material", 1, cmdID, protocol.EventCommandRefused(cmdID, 0x12, req.EventID)}}, nil
 					}
 					out = append(out, matPkts...)
 				}
@@ -1581,16 +1581,16 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 			default:
 				// CMD 681 (0x140d1e0d0): args = [0, 0, slotIdx(0..2)] -> reinforce Soul Stone
 				if st.Ev500Slots[slot].Extracted != 0 {
-					return []outboundPacket{{"event_500_already_extracted", 1, cmdID, protocol.EventActionRefused(0x64, req.EventID)}}, nil
+					return []outboundPacket{{"event_500_already_extracted", 1, cmdID, protocol.EventCommandRefused(cmdID, 0x64, req.EventID)}}, nil
 				}
 				curLv := st.Ev500Slots[slot].Upgrade
 				if curLv >= 15 {
-					return []outboundPacket{{"event_500_max_level", 1, cmdID, protocol.EventActionRefused(0x64, req.EventID)}}, nil
+					return []outboundPacket{{"event_500_max_level", 1, cmdID, protocol.EventCommandRefused(cmdID, 0x64, req.EventID)}}, nil
 				}
 				nextLv := curLv + 1
 				step, ok := ev500UpgradeSteps[nextLv]
 				if !ok {
-					return []outboundPacket{{"event_500_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
+					return []outboundPacket{{"event_500_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
 				}
 				rate, cost := step[0], step[1]
 				key := fmt.Sprintf("ev500_forge:%d:%d", slot, st.Ev500AccumCount+1)
@@ -1599,7 +1599,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 					return nil, cerr
 				}
 				if !paid {
-					return []outboundPacket{{"event_500_no_material", 1, cmdID, protocol.EventActionRefused(0x12, req.EventID)}}, nil
+					return []outboundPacket{{"event_500_no_material", 1, cmdID, protocol.EventCommandRefused(cmdID, 0x12, req.EventID)}}, nil
 				}
 				out = append(out, matPkts...)
 
@@ -1663,13 +1663,13 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 			//   args = [1, 1..4] -> select or re-select today's daily mission
 			//   args = [1, 0]    -> reset an uncompleted daily mission ("未完成的任务可以重新选择并继续进行")
 			if action != 1 || targetIdx > 4 {
-				return []outboundPacket{{"event_392_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
+				return []outboundPacket{{"event_392_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
 			}
 			completedCur := st.Ev392SelectedMission >= 1 && st.Ev392SelectedMission <= 4 &&
 				st.Ev392Progress >= ev392DailyTargets[st.Ev392SelectedMission-1]
 			if st.Ev392DailyClaimed || (completedCur && st.Ev392SelectedMission != byte(targetIdx)) {
 				return []outboundPacket{
-					{"event_392_already_selected", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					{"event_392_already_selected", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					ev392StatusPacket(st),
 				}, nil
 			}
@@ -1692,12 +1692,12 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 		switch action {
 		case 1:
 			if targetIdx < 1 || targetIdx > 4 {
-				return []outboundPacket{{"event_392_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
+				return []outboundPacket{{"event_392_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
 			}
 			mIdx := targetIdx - 1
 			if st.Ev392SelectedMission != byte(targetIdx) || st.Ev392DailyClaimed || st.Ev392Progress < ev392DailyTargets[mIdx] {
 				return []outboundPacket{
-					{"event_392_daily_not_ready", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					{"event_392_daily_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					ev392StatusPacket(st),
 				}, nil
 			}
@@ -1721,13 +1721,13 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 
 		case 2, 4:
 			if targetIdx >= 4 {
-				return []outboundPacket{{"event_392_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
+				return []outboundPacket{{"event_392_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
 			}
 			claimed := st.Ev392StepClaimed[targetIdx]
 			need := (claimed + 1) * ev392StepReqPerClaim[targetIdx]
 			if claimed >= ev392StepMaxClaims || st.Ev392StepCompleted[targetIdx] < need {
 				return []outboundPacket{
-					{"event_392_step_not_ready", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					{"event_392_step_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					ev392StatusPacket(st),
 				}, nil
 			}
@@ -1747,7 +1747,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 			return out, nil
 
 		default:
-			return []outboundPacket{{"event_392_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)}}, nil
+			return []outboundPacket{{"event_392_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
 		}
 
 	case uint32(protocol.EventIDCapsuleDraw): // 4189: Neo Capsule Machine (CMD 681 @ 0x1401f4a70)
@@ -1918,41 +1918,65 @@ func (w *worldSession) consumeBagMaterial(ctx context.Context, key, model string
 		return nil, true, nil
 	}
 	var consumed bool
+	var ordinaryChanged bool
 	var emptied []uint16
 	saved, _, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		b, err := inventory.ReadBag(current.State)
 		if err != nil {
 			return nil, nil, err
 		}
-		var total uint32
+		total := uint64(0)
+		if b.Space2A != nil {
+			total += uint64(b.Space2A[template])
+		}
 		for _, it := range b.Items {
 			if it.Template == template {
-				total += it.Amount
+				total += uint64(it.Amount)
 			}
 		}
-		if total < need {
+		if total < uint64(need) {
 			// Return an error so CommitCharacterEvent rolls back cleanly without
 			// burning the idempotency key in character_events (critical when
 			// trying primary then fallback coin templates or retrying after earning coins).
 			return nil, nil, errInsufficientEventMaterial
 		}
 		rem := need
-		kept := b.Items[:0]
-		for _, it := range b.Items {
-			if it.Template == template && rem > 0 {
-				if it.Amount > rem {
-					it.Amount -= rem
-					rem = 0
-					kept = append(kept, it)
-				} else {
-					rem -= it.Amount
-					emptied = append(emptied, it.Slot)
+		if b.Space2A != nil && b.Space2A[template] > 0 {
+			nextMap := make(map[uint32]uint32, len(b.Space2A))
+			for k, v := range b.Space2A {
+				if k != 0 && v > 0 {
+					nextMap[k] = v
 				}
-				continue
 			}
-			kept = append(kept, it)
+			cur := nextMap[template]
+			if cur > rem {
+				nextMap[template] = cur - rem
+				rem = 0
+			} else {
+				rem -= cur
+				delete(nextMap, template)
+			}
+			b.Space2A = nextMap
 		}
-		b.Items = kept
+		if rem > 0 {
+			kept := b.Items[:0]
+			for _, it := range b.Items {
+				if it.Template == template && rem > 0 {
+					ordinaryChanged = true
+					if it.Amount > rem {
+						it.Amount -= rem
+						rem = 0
+						kept = append(kept, it)
+					} else {
+						rem -= it.Amount
+						emptied = append(emptied, it.Slot)
+					}
+					continue
+				}
+				kept = append(kept, it)
+			}
+			b.Items = kept
+		}
 		updated, err := inventory.SaveBag(current.State, b)
 		if err != nil {
 			return nil, nil, err
@@ -1976,16 +2000,27 @@ func (w *worldSession) consumeBagMaterial(ctx context.Context, key, model string
 	if err != nil {
 		return nil, true, err
 	}
-	rows := b.Rows()
-	for _, s := range emptied {
-		rows = append(rows, protocol.EmptySlotItem(s))
+	var out []outboundPacket
+	if isAccountEventSpace2AItem(template) {
+		djUpd, djErr := danjiSpaceUpdatePayloadFor(b, template)
+		if djErr != nil {
+			return nil, true, djErr
+		}
+		out = append(out, outboundPacket{"event_space2a_material_consumed", 0, 14, djUpd})
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		return binary.LittleEndian.Uint16(rows[i][:]) < binary.LittleEndian.Uint16(rows[j][:])
-	})
-	update, err := protocol.US224InventoryUpdate(rows)
-	if err != nil {
-		return nil, true, err
+	if !isAccountEventSpace2AItem(template) || ordinaryChanged {
+		rows := b.Rows()
+		for _, s := range emptied {
+			rows = append(rows, protocol.EmptySlotItem(s))
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return binary.LittleEndian.Uint16(rows[i][:]) < binary.LittleEndian.Uint16(rows[j][:])
+		})
+		update, err := protocol.US224InventoryUpdate(rows)
+		if err != nil {
+			return nil, true, err
+		}
+		out = append(out, outboundPacket{"event_material_consumed", 0, 14, update})
 	}
-	return []outboundPacket{{"event_material_consumed", 0, 14, update}}, true, nil
+	return out, true, nil
 }

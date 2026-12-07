@@ -360,6 +360,9 @@ UI_STRING_PATCHES: dict[str, str] = {
     'present_for_mintai_dialog_1_b': '敏泰是我们部落才华横溢的萨满，希望你能帮帮我们。',
     'present_for_mintai_dialog_3_a': '你不会忽视我的请求吧？我也想送一份礼物给敏泰。',
     '2202_ValentineDayEvent_00': '甜蜜惊喜',
+    'arad_pass_season7_pass_charac_1': '限时称号/装扮/宠物与成长史诗全套！\\n账号内其他角色也可领取增益装备\\n（专属租用装备最多可重复获得1次）',
+    'arad_pass_season7_pass_charac_3': '更多指定地下城额外材料奖励！\\n免费入场与城镇移速 +40%！\\n解锁皇家通行证专属赛季任务！',
+    'arad_pass_season7_pass_charac_4': '皇家通行证每日好礼',
 }
 
 DNF_STRING_PATCHES: dict[str, str] = {

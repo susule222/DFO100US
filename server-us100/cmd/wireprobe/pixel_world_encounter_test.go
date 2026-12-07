@@ -72,7 +72,7 @@ func testPixelWorldSettlement(t *testing.T, root string, credit bool) {
 		t.Helper()
 		rev := f.store.Database().Revision()
 		p, err := ws.handleEventCommand(ctx, cmd, raw, now)
-		if err != nil || len(p) != 1 || p[0].ID != cmd || !bytes.Equal(p[0].Payload, protocol.EventActionRefused(2, 617)) ||
+		if err != nil || len(p) != 1 || p[0].ID != cmd || !bytes.Equal(p[0].Payload, protocol.EventCommandRefused(cmd, 2, 617)) ||
 			f.store.Database().Revision() != rev {
 			t.Fatalf("expected non-mutating 617 refusal: %v", err)
 		}

@@ -254,7 +254,7 @@ func (w *worldSession) finishHalloweenWispDeath(ctx context.Context, spawnSeason
 
 func (w *worldSession) claimHalloweenDaily(ctx context.Context, cmd uint16, plain []byte, now time.Time) ([]outboundPacket, error) {
 	refuse := func(code uint16) []outboundPacket {
-		return []outboundPacket{{"halloween_daily_claim_refused", 1, cmd, protocol.EventActionRefused(code, protocol.EventNPCReturnItem)}}
+		return []outboundPacket{{"halloween_daily_claim_refused", 1, cmd, protocol.EventCommandRefused(cmd, code, protocol.EventNPCReturnItem)}}
 	}
 	season, day, ok := w.halloweenDailySeason(now)
 	if !ok || w.activeDungeon != nil || cmd != protocol.CmdEventAction || (len(plain) != 4 && len(plain) != 8) {

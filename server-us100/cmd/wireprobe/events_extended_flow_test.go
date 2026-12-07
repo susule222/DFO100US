@@ -117,17 +117,29 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 				continue
 			}
 			off += 2
-			_, off = rd(off) // title
-			_, off = rd(off) // subtitle
-			_, off = rd(off) // desc
-			off += 8         // timestamps
-			link, next := rd(off)
-			off = next
+			var title, subtitle, desc, notice, link string
+			title, off = rd(off)
+			subtitle, off = rd(off)
+			desc, off = rd(off)
+			off += 8 // timestamps
+			link, off = rd(off)
 			if id == protocol.EventIDDnf17thBirthday && link != "Live/Event/Kor/2022/0804_ThingSSpecialMission/main.xui" {
 				t.Fatalf("event 878 link=%q", link)
 			}
-			_, off = rd(off) // notice
-			off++            // showOnCalendar
+			notice, off = rd(off)
+			off++ // showOnCalendar
+			if wantIDs[id] {
+				if title != "" {
+					t.Fatalf("event %d NOTI 108 Title=%q, want empty so PVF TitleString is preserved", id, title)
+				}
+				for field, val := range map[string]string{"title": title, "subtitle": subtitle, "desc": desc, "notice": notice} {
+					for i := 0; i < len(val); i++ {
+						if val[i] >= 0x80 {
+							t.Fatalf("event %d NOTI 108 %s contains non-ASCII byte %#x (%q) which garbles under CP437", id, field, val[i], val)
+						}
+					}
+				}
+			}
 		}
 		for id := range wantIDs {
 			if !found[id] {
@@ -202,11 +214,47 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		t.Fatalf("511 claim failed: %v", err)
 	}
 	assertHasNoti14("511 claim", pkts511)
+	// Verify Space 0x2a restore contains Event 518/615/519 currencies at slots 8..10 before consumption.
+	if djRestore, djErr := danjiSpaceRestorePayload(w.role.State); djErr != nil {
+		t.Fatalf("danjiSpaceRestorePayload failed: %v", djErr)
+	} else {
+		rows2A := map[uint16]struct {
+			tpl uint32
+			amt uint32
+		}{}
+		const rowSize = 0xb1
+		if len(djRestore) >= 3 && djRestore[0] == 0x2a {
+			cnt := int(binary.LittleEndian.Uint16(djRestore[1:3]))
+			for i := 0; i < cnt && 3+(i+1)*rowSize <= len(djRestore); i++ {
+				row := djRestore[3+i*rowSize : 3+(i+1)*rowSize]
+				s := binary.LittleEndian.Uint16(row[0:2])
+				rows2A[s] = struct {
+					tpl uint32
+					amt uint32
+				}{
+					tpl: binary.LittleEndian.Uint32(row[2:6]),
+					amt: binary.LittleEndian.Uint32(row[6:10]),
+				}
+			}
+		}
+		if rows2A[8].tpl != ev518CoinItem || rows2A[8].amt == 0 || rows2A[10].tpl != ev519MaterialItem || rows2A[10].amt == 0 {
+			t.Fatalf("expected Space 0x2a slot 8 (%d) and slot 10 (%d) populated, got %+v", ev518CoinItem, ev519MaterialItem, rows2A)
+		}
+	}
 	pkts518, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(518, 0, 0), tCmd)
 	if err != nil {
 		t.Fatalf("518 purchase failed: %v", err)
 	}
 	assertHasNoti14("518 purchase", pkts518)
+	var saw518Space2A bool
+	for _, p := range pkts518 {
+		if p.Kind == 0 && p.ID == 14 && len(p.Payload) > 0 && p.Payload[0] == 0x2a {
+			saw518Space2A = true
+		}
+	}
+	if !saw518Space2A {
+		t.Fatalf("518 purchase did not emit Space 0x2a NOTI 14 update: %+v", pkts518)
+	}
 	pkts519, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(519, 0, 0), tCmd)
 	if err != nil {
 		t.Fatalf("519 gift failed: %v", err)
@@ -225,7 +273,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	assertHasNoti14("615 free jar", pkts615Free)
 	var freeAckOK, freeNotiOK bool
 	for _, p := range pkts615Free {
-		if p.Kind == 1 && p.ID == protocol.CmdEventAction && len(p.Payload) >= 21 && p.Payload[0] == 1 {
+		if p.Kind == 1 && p.ID == protocol.CmdEventAction && len(p.Payload) == 45 && p.Payload[0] == 1 {
 			sub := binary.LittleEndian.Uint32(p.Payload[5:9])
 			jarIdx := binary.LittleEndian.Uint32(p.Payload[9:13])
 			tpl := binary.LittleEndian.Uint32(p.Payload[13:17])
@@ -260,6 +308,36 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		t.Fatalf("516 free claim failed: %v", err)
 	}
 	assertHasNoti14("516 free claim", pkts516)
+	// Test Event 516 daily PassCharTab reward (CMD 680 [516, 3] and CMD 681 [516, 5])
+	cmd516Daily := make([]byte, 8)
+	binary.LittleEndian.PutUint32(cmd516Daily[0:4], 516)
+	binary.LittleEndian.PutUint32(cmd516Daily[4:8], 3)
+	pkts516Daily, err := w.handleEventCommand(ctx, protocol.CmdEventAction, cmd516Daily, tCmd)
+	if err != nil {
+		t.Fatalf("516 daily claim failed: %v", err)
+	}
+	assertHasNoti14("516 daily claim", pkts516Daily)
+	var saw516DailyFlags bool
+	for _, p := range pkts516Daily {
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
+			if p.Payload[448] == 1 && p.Payload[750] == 1 {
+				saw516DailyFlags = true
+			}
+		}
+	}
+	if !saw516DailyFlags {
+		t.Fatalf("expected NOTI 2216 Trailer[0]=1 and Trailer[302]=1 after daily claim, got %+v", pkts516Daily)
+	}
+	// Duplicate claim via CMD 681 [516, 5] on same day must be idempotent (no second NOTI 14)
+	pkts516DailyDup, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 5)[:8], tCmd)
+	if err != nil {
+		t.Fatalf("516 daily dup failed: %v", err)
+	}
+	for _, p := range pkts516DailyDup {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("516 duplicate daily claim unexpectedly emitted NOTI 14: %+v", pkts516DailyDup)
+		}
+	}
 	pkts802, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(802, 0, 0), tCmd)
 	if err != nil {
 		t.Fatalf("802 free claim failed: %v", err)
@@ -389,12 +467,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	if bagAfter615, berr := inventory.ReadBag(w.role.State); berr != nil {
 		t.Fatal(berr)
 	} else {
-		var leftCoin uint32
-		for _, it := range bagAfter615.Items {
-			if it.Template == ev615CoinItem {
-				leftCoin += it.Amount
-			}
-		}
+		leftCoin := bagTemplateTotal(bagAfter615, ev615CoinItem)
 		if leftCoin != 0 {
 			t.Fatalf("expected all 18 Event 615 coins consumed across 5 paid draws, still has %d", leftCoin)
 		}
@@ -553,5 +626,14 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	}
 	if len(bag.Items) < 10 {
 		t.Fatalf("expected >=10 distinct reward items granted across extended events, got %d (%+v)", len(bag.Items), bag.Items)
+	}
+
+	// Regression: CMD 681 [617, 14, 5] refusal must return 47-byte ACK 681 (1 + 2 + 4 + 40),
+	// otherwise DFO.exe ACK 681 handler (0x14348b350) overflows, sends CMD 217, and blocks all future SendPacket calls.
+	pkts617Refuse, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(617, 14, 5), later)
+	if err != nil || len(pkts617Refuse) != 1 || pkts617Refuse[0].ID != protocol.CmdEventQuery ||
+		len(pkts617Refuse[0].Payload) != 47 || pkts617Refuse[0].Payload[0] != 0 ||
+		binary.LittleEndian.Uint32(pkts617Refuse[0].Payload[3:7]) != 617 {
+		t.Fatalf("expected 47-byte ACK 681 refusal for CMD 681 [617,14,5], got %+v err=%v", pkts617Refuse, err)
 	}
 }

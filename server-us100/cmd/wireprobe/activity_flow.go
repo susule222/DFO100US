@@ -548,7 +548,7 @@ func (w *worldSession) grantActivityReward(ctx context.Context, eventKey, model 
 			}
 			if template > 0 && amount > 0 {
 				if isAccountEventSpace2AItem(template) {
-					if djUpd, djErr := danjiSpaceUpdatePayload(bag); djErr == nil {
+					if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, template); djErr == nil {
 						out = append(out, outboundPacket{"activity_reward_space2a", 0, 14, djUpd})
 					}
 				}

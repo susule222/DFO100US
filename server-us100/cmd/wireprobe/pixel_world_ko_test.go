@@ -64,7 +64,7 @@ func TestPixelWorldPlayerKOIsWitnessedAndCannotPayAKill(t *testing.T) {
 			t.Fatalf("expected acknowledgement without a persisted reward or replay receipt: %v", err)
 		}
 		out, err = live.handleEventCommand(ctx, protocol.CmdEventQuery, nativeEventQueryPlain(t, makeEventCMD(617, 4, 9)), at)
-		if err != nil || len(out) != 1 || !bytes.Equal(out[0].Payload, protocol.EventActionRefused(2, 617)) ||
+		if err != nil || len(out) != 1 || !bytes.Equal(out[0].Payload, protocol.EventQueryRefused(2, 617)) ||
 			f.store.Database().Revision() != rev {
 			t.Fatal("the self witness cannot claim an enemy kill")
 		}
@@ -89,7 +89,7 @@ func TestPixelWorldPlayerKOIsWitnessedAndCannotPayAKill(t *testing.T) {
 		t.Helper()
 		rev := f.store.Database().Revision()
 		out, err := ws.handleEventCommand(ctx, protocol.CmdEventQuery, nativeEventQueryPlain(t, request), when)
-		if err != nil || len(out) != 1 || !bytes.Equal(out[0].Payload, protocol.EventActionRefused(2, 617)) ||
+		if err != nil || len(out) != 1 || !bytes.Equal(out[0].Payload, protocol.EventQueryRefused(2, 617)) ||
 			f.store.Database().Revision() != rev {
 			t.Fatalf("unwitnessed report advanced 617: %v", err)
 		}

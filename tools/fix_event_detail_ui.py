@@ -51,7 +51,20 @@ XUI_ENTRY = 'ui/event/eventlistpopupwindow/eventdesignwindow.xui'
 INFO_BTN_ENTRY = 'ui/event/informationbuttoninfo.evn'
 UI_STR_ENTRY = 'string/ui.uv.str'
 PCBANG_XUI_ENTRY = 'ui/event/pcbang/pcbangbenefitlist.xui'
-TARGET_ENTRIES = (EVT_ENTRY, STR_ENTRY, XUI_ENTRY, INFO_BTN_ENTRY, UI_STR_ENTRY, PCBANG_XUI_ENTRY)
+ASSAULT_CAL_XUI_ENTRY = 'live/event/kor/2021/1223_assaultready/ui/cal.xui'
+BIRTHDAY_MAIN_XUI_ENTRY = 'live/event/kor/2022/0804_thingsspecialmission/main.xui'
+ARADPASS_XUI_ENTRY = 'live/event/kor/2022/1103_newaradpass/aradpass.xui'
+TARGET_ENTRIES = (
+    EVT_ENTRY,
+    STR_ENTRY,
+    XUI_ENTRY,
+    INFO_BTN_ENTRY,
+    UI_STR_ENTRY,
+    PCBANG_XUI_ENTRY,
+    ASSAULT_CAL_XUI_ENTRY,
+    BIRTHDAY_MAIN_XUI_ENTRY,
+    ARADPASS_XUI_ENTRY,
+)
 
 # HUD button popup overrides in ui/event/informationbuttoninfo.evn:
 # Event 306 (btn=110, 网吧特权活动) originally links 'free cash pcroom', which was
@@ -265,6 +278,175 @@ US100_EVENT_DETAILS: dict[int, dict] = {
             ('特权二：地下城战斗与通关经验额外 +20%', 'COLOR_WHITE'),
             ('可与双倍经验、燃烧疲劳、黑钻特权完美叠加', 'COLOR_BEIGE'),
             ('自定义调节：可在启动器一键开关实时生效', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    320: {
+        'color_type': 2,
+        'title': '合金战士起航准备',
+        'subtitle': '每日补给',
+        'lines': [
+            ('【活动简介】合金战士起航每日启动补给', 'COLOR_YELLOW01'),
+            ('每日登录前往赛丽亚旅馆 AT-SO Walker', 'COLOR_WHITE'),
+            ('与机器对话即可免费领取每日惊喜礼盒', 'COLOR_WHITE'),
+            ('每日奖励：AT-SO Walker 神秘礼盒 x5', 'COLOR_BEIGE'),
+            ('重置时间：每日 06:00 重置领取次数', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    413: {
+        'color_type': 2,
+        'title': '新手狂欢：好友击掌',
+        'subtitle': '欢迎庆典',
+        'lines': [
+            ('【活动简介】新手与回归冒险家击掌庆典', 'COLOR_YELLOW01'),
+            ('与伙伴互加好友并组队通关指定地下城', 'COLOR_WHITE'),
+            ('可获【温暖问候】与【萌芽新绿】兑换好礼', 'COLOR_WHITE'),
+            ('完成周常挑战还可额外领取金绿柱石等材料', 'COLOR_BEIGE'),
+            ('参与方式：点击活动图标查看组队与好友详情', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    511: {
+        'color_type': 4,
+        'title': '赫顿玛尔音乐节',
+        'subtitle': '周年庆典',
+        'lines': [
+            ('【活动简介】希曼·斯特拉赫顿玛尔音乐节', 'COLOR_YELLOW01'),
+            ('每日可在活动窗口选择1种实用地下城增益', 'COLOR_WHITE'),
+            ('通关推荐地下城积累热力值提升庆典进度', 'COLOR_WHITE'),
+            ('进度达到 25/50/75/100 可领取阶段庆典好礼', 'COLOR_BEIGE'),
+            ('参与方式：点击活动图标打开音乐节主界面', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    514: {
+        'color_type': 4,
+        'title': '甜蜜惊喜糖果机',
+        'subtitle': '节日抽奖',
+        'lines': [
+            ('【活动简介】甜蜜惊喜糖果机每日抽奖活动', 'COLOR_YELLOW01'),
+            ('每日登录及通关地下城获抽奖次数(日限5次)', 'COLOR_WHITE'),
+            ('每次抽奖可获得糖果机奖励并累积1点积分', 'COLOR_WHITE'),
+            ('消耗6积分可在右侧兑换限定甜蜜表情礼盒', 'COLOR_BEIGE'),
+            ('参与方式：点击活动图标打开糖果机界面', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    516: {
+        'color_type': 3,
+        'title': '阿拉德通行证赛季 11',
+        'subtitle': '赛季通行证',
+        'lines': [
+            ('【活动简介】阿拉德通行证第11赛季全面开启', 'COLOR_YELLOW01'),
+            ('完成赛季任务积累经验值，最高升至 Lv.50', 'COLOR_WHITE'),
+            ('已直接激活免费、进阶与皇家全轨道特权', 'COLOR_WHITE'),
+            ('指定皇家角色每日还可额外领取专属材料礼盒', 'COLOR_BEIGE'),
+            ('参与方式：点击活动图标打开通行证界面领奖', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    518: {
+        'color_type': 3,
+        'title': '新绿之路',
+        'subtitle': '成长路线图',
+        'lines': [
+            ('【活动简介】希曼·斯特拉的新歌：新绿之路', 'COLOR_YELLOW01'),
+            ('登录及通关推荐地下城即可获得【自然音符】', 'COLOR_WHITE'),
+            ('消耗自然音符解锁路线图节点兑换成长好礼', 'COLOR_WHITE'),
+            ('内含装扮礼盒、徽章、武器礼盒等实用奖励', 'COLOR_BEIGE'),
+            ('参与方式：点击活动图标打开新绿之路路线图', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    519: {
+        'color_type': 4,
+        'title': '给敏泰的礼物',
+        'subtitle': '制作礼物',
+        'lines': [
+            ('【活动简介】收集温暖心灵为敏泰亲手制作礼物', 'COLOR_YELLOW01'),
+            ('登录及通关推荐地下城可获取【温暖心灵】', 'COLOR_WHITE'),
+            ('向8个部位依次投入材料达45/90/150领取奖励', 'COLOR_WHITE'),
+            ('全部8件礼物制作完成后可无限制作捕梦网', 'COLOR_BEIGE'),
+            ('参与方式：点击活动图标打开活动界面投入材料', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    599: {
+        'color_type': 3,
+        'title': '考勤大作战',
+        'subtitle': '每日在线',
+        'lines': [
+            ('【活动简介】圣职者教团每日在线考勤大作战', 'COLOR_YELLOW01'),
+            ('每日累计在线满 30 分钟可领每日支援礼包', 'COLOR_WHITE'),
+            ('每日累计在线满 60 分钟可领周内特典礼盒', 'COLOR_WHITE'),
+            ('达成在线计时后点击界面【领取】按钮即可', 'COLOR_BEIGE'),
+            ('重置时间：每日 06:00 重置在线考勤进度', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    615: {
+        'color_type': 4,
+        'title': '丹锦的特别袖珍罐商店',
+        'subtitle': '袖珍罐活动',
+        'lines': [
+            ('【活动简介】丹锦的特别袖珍罐商店限时开张', 'COLOR_YELLOW01'),
+            ('每日可免费开启1次阿琳的袖珍罐抽取奖励', 'COLOR_WHITE'),
+            ('使用【丹锦硬币】还可开启限量珍稀袖珍罐', 'COLOR_WHITE'),
+            ('累计开启 5/15/30/45/60 次解锁阶段保底礼盒', 'COLOR_BEIGE'),
+            ('参与方式：点击活动图标打开袖珍罐商店抽罐', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    620: {
+        'color_type': 3,
+        'title': '达尔维的秘密衣橱',
+        'subtitle': '每周在线',
+        'lines': [
+            ('【活动简介】每周累计在线领取哥特萝莉装扮', 'COLOR_YELLOW01'),
+            ('每周累计游玩满 2 小时即可领取当周秘密衣橱礼盒', 'COLOR_WHITE'),
+            ('共设有 5 周累计阶段奖励，轻松集齐整套装扮', 'COLOR_WHITE'),
+            ('支持在活动窗口内自由预览全职业装扮外观', 'COLOR_BEIGE'),
+            ('重置时间：每周自动重置本周在线计时进度', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    802: {
+        'color_type': 3,
+        'title': '合金战士通行证',
+        'subtitle': '角色通行证',
+        'lines': [
+            ('【活动简介】合金战士专属成长赛季通行证', 'COLOR_YELLOW01'),
+            ('完成每日/每周/赛季任务积累经验值升至 Lv.40', 'COLOR_WHITE'),
+            ('免费与豪华通行证全轨道成长好礼均可直接领取', 'COLOR_WHITE'),
+            ('助您轻松打造全套装备并快速达成满级毕业', 'COLOR_BEIGE'),
+            ('参与方式：点击活动图标打开合金战士通行证', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    852: {
+        'color_type': 2,
+        'title': '转职成长支援',
+        'subtitle': '成长支援',
+        'lines': [
+            ('【活动简介】全职业转职与角色成长支援路线图', 'COLOR_YELLOW01'),
+            ('提升等级与完成成长任务解锁路线图 28 个节点', 'COLOR_WHITE'),
+            ('节点奖励包含光阴之石、徽章、调整箱与毕业礼盒', 'COLOR_WHITE'),
+            ('达成对应前置节点后可直接点击领取专属奖励', 'COLOR_BEIGE'),
+            ('参与方式：点击活动图标打开成长支援路线图', 'COLOR_BLUE_SKY'),
+            ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
+        ],
+    },
+    878: {
+        'color_type': 4,
+        'title': '17周年特别任务',
+        'subtitle': '周年任务',
+        'lines': [
+            ('【活动简介】DNF 17周年庆典特别纪念任务', 'COLOR_YELLOW01'),
+            ('包含每日签到、消耗无色、击杀领主等 17 项任务', 'COLOR_WHITE'),
+            ('完成对应任务目标即可在活动窗口一键领奖', 'COLOR_WHITE'),
+            ('可领取庆典纪念称号、药剂与实用成长礼盒', 'COLOR_BEIGE'),
+            ('参与方式：点击活动图标打开 17周年任务面板', 'COLOR_BLUE_SKY'),
             ('生效状态：当前已开启', 'COLOR_GREEN_LIGHT'),
         ],
     },
@@ -665,6 +847,41 @@ def patch_eventdesignwindow_xui_bytes(raw: bytes) -> tuple[bytes, dict]:
     return patched.encode('utf-16-le'), stats
 
 
+def patch_extended_xui_text(entry: str, text: str) -> tuple[str, bool]:
+    """Add native UTF-16LE TitleString on extended popups and hide missing DailyReward_Activate frame."""
+    orig = text
+    if entry == ASSAULT_CAL_XUI_ENTRY:
+        key_attr = 'TitleString="STR:&lt;20::us100_act_tooltip_320&gt;"'
+        if 'TitleString=' not in text:
+            text = re.sub(
+                r'(<POPUPWINDOW\b[^>]*?)(TitleStrStartPos="NUM:\d+")',
+                rf'\1\2 {key_attr}',
+                text,
+                count=1,
+            )
+    elif entry == BIRTHDAY_MAIN_XUI_ENTRY:
+        key_attr = 'TitleString="STR:&lt;20::us100_act_tooltip_878&gt;"'
+        if 'TitleString=' not in text:
+            text = re.sub(
+                r'(<POPUPWINDOW\b[^>]*?)(TitleStrStartPos="NUM:\d+")',
+                rf'\1\2 {key_attr}',
+                text,
+                count=1,
+            )
+    elif entry == ARADPASS_XUI_ENTRY:
+        def _zero_scale(m: re.Match) -> str:
+            tag = m.group(0)
+            if 'ID="STR:royalDailyNotiAni"' not in tag:
+                return tag
+            tag = re.sub(r'AnimationXScaleStr="NUM:[^"]*"', 'AnimationXScaleStr="NUM:0"', tag)
+            tag = re.sub(r'AnimationYScaleStr="NUM:[^"]*"', 'AnimationYScaleStr="NUM:0"', tag)
+            return tag
+
+        text = re.sub(r'<CNUIControlAnimationForRDAR\b[^>]+/>', _zero_scale, text)
+    ET.fromstring(text.rstrip('\x00').lstrip('\ufeff'))
+    return text, (text != orig)
+
+
 def _extract_entries(inner_pvf: Path, out_dir: Path) -> dict[str, Path]:
     go_bin = core.pre.GO_BIN
     env = dict(os.environ)
@@ -706,6 +923,9 @@ def _extract_entries(inner_pvf: Path, out_dir: Path) -> dict[str, Path]:
         'info_btn_tokens': info_btn_tokens,
         'ui_str_bin': ui_str_bin,
         'pcbang_xui_bin': pcbang_xui_bin,
+        'assault_cal_xui_bin': out_dir / f'06-{Path(ASSAULT_CAL_XUI_ENTRY).name}.bin',
+        'birthday_main_xui_bin': out_dir / f'07-{Path(BIRTHDAY_MAIN_XUI_ENTRY).name}.bin',
+        'aradpass_xui_bin': out_dir / f'08-{Path(ARADPASS_XUI_ENTRY).name}.bin',
     }
 
 
@@ -784,6 +1004,18 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
         orig_ui_str_raw = extracted['ui_str_bin'].read_bytes()
         orig_ui_str_kv = _parse_str_table_utf16(orig_ui_str_raw)
         orig_pcbang_xui_raw = extracted['pcbang_xui_bin'].read_bytes()
+        ext_xui_bins = {
+            ASSAULT_CAL_XUI_ENTRY: extracted['assault_cal_xui_bin'].read_bytes(),
+            BIRTHDAY_MAIN_XUI_ENTRY: extracted['birthday_main_xui_bin'].read_bytes(),
+            ARADPASS_XUI_ENTRY: extracted['aradpass_xui_bin'].read_bytes(),
+        }
+        ext_xui_patched: dict[str, tuple[str, bool]] = {}
+        for xentry, xraw in ext_xui_bins.items():
+            xtext = xraw.decode('utf-16-le')
+            ptext, pchanged = patch_extended_xui_text(xentry, xtext)
+            if not xraw.endswith(b'\x00\x00') or '\x00' in xraw[:-2].decode('utf-16-le'):
+                pchanged = True
+            ext_xui_patched[xentry] = (ptext, pchanged)
 
         patched_evt_tokens, evt_stats = patch_eventlistwindow_tokens(orig_evt_tokens)
         patched_xui_bytes, xui_stats = patch_eventdesignwindow_xui_bytes(orig_xui_raw)
@@ -818,6 +1050,7 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
             and not xui_needs_update
             and not info_btn_stats['changed']
             and not pcbang_xui_needs_update
+            and not any(ch for _, ch in ext_xui_patched.values())
             and inner_override is None
         ):
             return {'status': 'already_fixed', 'sha256': before_sha, 'evt_stats': evt_stats, 'xui_stats': xui_stats, 'info_btn_stats': info_btn_stats}
@@ -852,6 +1085,13 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
             pcbang_xui_src = tmp / 'pcbangbenefitlist.xui'
             pcbang_xui_src.write_text(wanted_pcbang_xui, encoding='utf-8')
             layers.append({'path': PCBANG_XUI_ENTRY, 'source': str(pcbang_xui_src), 'mod_id': 'event-detail-ui-fix', 'priority': 5})
+        prio = 6
+        for xentry, (ptext, pchanged) in ext_xui_patched.items():
+            if pchanged or inner_override is not None:
+                xp = tmp / f'{prio:02d}-{Path(xentry).name}'
+                xp.write_text(ptext.rstrip('\x00'), encoding='utf-8')
+                layers.append({'path': xentry, 'source': str(xp), 'mod_id': 'event-detail-ui-fix', 'priority': prio})
+            prio += 1
         plan_file = tmp / 'plan.json'
         plan_file.write_text(json.dumps({'layers': layers}, ensure_ascii=False), encoding='utf-8')
         merged_inner = tmp / 'merged.inner.pvf'
@@ -921,6 +1161,18 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
         ET.fromstring(v_pcbang_xui_text)
         if 'us100_pcbang_ui_perk1' not in v_pcbang_xui_text:
             raise RuntimeError(f'合并后 {PCBANG_XUI_ENTRY} 缺少网吧特权中文控件')
+
+        for xentry, xkey in (
+            (ASSAULT_CAL_XUI_ENTRY, 'assault_cal_xui_bin'),
+            (BIRTHDAY_MAIN_XUI_ENTRY, 'birthday_main_xui_bin'),
+            (ARADPASS_XUI_ENTRY, 'aradpass_xui_bin'),
+        ):
+            vx_raw = verified[xkey].read_bytes()
+            if not vx_raw.endswith(b'\x00\x00') or '\x00' in vx_raw[:-2].decode('utf-16-le'):
+                raise RuntimeError(f'合并后 {xentry} UTF-16LE NUL 终止符异常')
+            _, still_needs = patch_extended_xui_text(xentry, vx_raw.decode('utf-16-le'))
+            if still_needs:
+                raise RuntimeError(f'合并后 {xentry} 回读校验未生效')
 
         stats = {
             'preserved_entries': evt_stats['preserved_entries'],

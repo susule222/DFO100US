@@ -62,4 +62,27 @@ func TestEventProtocolWireLayouts(t *testing.T) {
 	if n := Ev392OneDayPlanStatus(1, 2, 3, false, []Ev392OneDayPlanStep{{Completed: 1, Claimed: 0}, {Completed: 4, Claimed: 1}, {Completed: 0, Claimed: 0}, {Completed: 0, Claimed: 0}}); len(n) != 14 || n[0] != 1 || n[1] != 2 || n[2] != 3 || n[3] != 0 || n[4] != 0 || n[5] != 4 || n[8] != 4 || n[9] != 1 {
 		t.Fatalf("unexpected NOTI 1789: len=%d hex=%x", len(n), n)
 	}
+
+	// 5. Event refusal wire lengths: ACK 680 = 7 bytes; ACK 681 = 47 bytes (reads 10*u32 even on failure)
+	ref680 := EventActionRefused(2, 617)
+	if len(ref680) != 7 || ref680[0] != 0 || binary.LittleEndian.Uint16(ref680[1:3]) != 2 || binary.LittleEndian.Uint32(ref680[3:7]) != 617 {
+		t.Fatalf("unexpected ACK 680 refusal: len=%d hex=%x", len(ref680), ref680)
+	}
+	ref681 := EventQueryRefused(2, 617, 0x11, 0x22)
+	if len(ref681) != 47 || ref681[0] != 0 || binary.LittleEndian.Uint16(ref681[1:3]) != 2 || binary.LittleEndian.Uint32(ref681[3:7]) != 617 ||
+		binary.LittleEndian.Uint32(ref681[7:11]) != 0x11 || binary.LittleEndian.Uint32(ref681[11:15]) != 0x22 || binary.LittleEndian.Uint32(ref681[43:47]) != 0 {
+		t.Fatalf("unexpected ACK 681 refusal: len=%d hex=%x", len(ref681), ref681)
+	}
+	ref681Zero := EventQueryRefused(2, 617)
+	if len(ref681Zero) != 47 {
+		t.Fatalf("EventQueryRefused default len=%d, want 47", len(ref681Zero))
+	}
+	for i := 7; i < 47; i++ {
+		if ref681Zero[i] != 0 {
+			t.Fatalf("EventQueryRefused non-zero trailing byte at %d: %x", i, ref681Zero[7:])
+		}
+	}
+	if len(EventCommandRefused(CmdEventAction, 2, 617)) != 7 || len(EventCommandRefused(CmdEventQuery, 2, 617)) != 47 {
+		t.Fatalf("EventCommandRefused did not dispatch by cmd length")
+	}
 }

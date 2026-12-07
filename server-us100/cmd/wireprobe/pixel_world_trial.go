@@ -175,7 +175,7 @@ func (w *worldSession) pixelTrialInitPackets(now time.Time) []outboundPacket {
 }
 
 func (w *worldSession) handlePixelOpenTrial(ctx context.Context, cmd uint16, p []byte, now time.Time) ([]outboundPacket, error) {
-	refuse := []outboundPacket{{"event_617_trial_refused", 1, cmd, protocol.EventActionRefused(2, protocol.EventIDPixelWarrior)}}
+	refuse := []outboundPacket{{"event_617_trial_refused", 1, cmd, protocol.EventCommandRefused(cmd, 2, protocol.EventIDPixelWarrior)}}
 	who, ok := w.pixelTrialScope(now)
 	a, err := protocol.DecodePixelUIAction(p)
 	if !ok || w.pixelOpenView.who != who || !w.pixelOpenView.coldTrial || err != nil || cmd != protocol.CmdEventQuery {

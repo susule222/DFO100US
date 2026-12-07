@@ -28,10 +28,10 @@ SAMPLE_XUI = (
 
 
 class FixEventDetailUITest(unittest.TestCase):
-    def test_all_13_events_parse_cleanly_in_parse_markup_simulator(self):
+    def test_all_events_parse_cleanly_in_parse_markup_simulator(self):
         kv = fed.build_event_str_map()
-        self.assertEqual(len(fed.US100_EVENT_DETAILS), 13)
-        self.assertEqual(len(kv), 39)
+        self.assertEqual(len(fed.US100_EVENT_DETAILS), 26)
+        self.assertEqual(len(kv), 78)
         for ev_id, spec in fed.US100_EVENT_DETAILS.items():
             detail = kv[f'us100_ev_detail_{ev_id}']
             controls, remaining = fed.simulate_parse_markup(detail)
@@ -66,7 +66,7 @@ class FixEventDetailUITest(unittest.TestCase):
         patched, stats = fed.patch_eventlistwindow_tokens(orig)
         self.assertTrue(stats['changed'])
         self.assertEqual(stats['preserved_entries'], 1)
-        self.assertEqual(len(stats['upserted_events']), 13)
+        self.assertEqual(len(stats['upserted_events']), 26)
         script = fed.render_evt_script(patched)
         self.assertIn('[popupwindow design]', script)
         self.assertIn('<23::us100_ev_detail_520>', script)
@@ -107,6 +107,19 @@ class FixEventDetailUITest(unittest.TestCase):
         self.assertIn('us100_act_tooltip_306', xui)
         for key in fed.PCBANG_UI_STRINGS:
             self.assertIn(f'&lt;20::{key}&gt;', xui)
+
+    def test_patch_extended_xui_text_adds_titles_and_hides_missing_ani(self):
+        cal = '<ROOT><POPUPWINDOW TitleStrStartPos="NUM:0" UserImagePackName="STR:x" /></ROOT>'
+        p_cal, ch_cal = fed.patch_extended_xui_text(fed.ASSAULT_CAL_XUI_ENTRY, cal)
+        self.assertTrue(ch_cal)
+        self.assertIn('TitleString="STR:&lt;20::us100_act_tooltip_320&gt;"', p_cal)
+        _, ch_cal2 = fed.patch_extended_xui_text(fed.ASSAULT_CAL_XUI_ENTRY, p_cal)
+        self.assertFalse(ch_cal2)
+
+        ap = '<ROOT><CNUIControlAnimationForRDAR ID="STR:royalDailyNotiAni" AnimationXScaleStr="NUM:1" AnimationYScaleStr="NUM:1" /></ROOT>'
+        p_ap, ch_ap = fed.patch_extended_xui_text(fed.ARADPASS_XUI_ENTRY, ap)
+        self.assertTrue(ch_ap)
+        self.assertIn('AnimationXScaleStr="NUM:0" AnimationYScaleStr="NUM:0"', p_ap)
 
 
 if __name__ == '__main__':

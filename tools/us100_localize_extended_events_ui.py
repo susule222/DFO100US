@@ -30,7 +30,8 @@ import struct
 import sys
 from typing import Callable
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
+import numpy as np
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -333,6 +334,210 @@ def make_bottom_label_patcher(
 
 
 # ---------------------------------------------------------------------------
+# Beautification & alignment helpers (texture-preserving, low-entropy fills)
+# ---------------------------------------------------------------------------
+
+def _feathered_banner_fill(
+    im: Image.Image,
+    box: tuple[int, int, int, int],
+    *,
+    pad_x: int = 16,
+    feather_x: int = 12,
+    feather_y: int = 3,
+) -> None:
+    """Inpaint a banner region horizontally from outer margin strips with smooth feathering."""
+    arr = np.asarray(im, dtype=np.float32).copy()
+    h, w = arr.shape[:2]
+    x0, y0, x1, y1 = max(0, box[0]), max(0, box[1]), min(w, box[2]), min(h, box[3])
+    if x1 <= x0 or y1 <= y0:
+        return
+    lx0, lx1 = max(0, x0 - pad_x), max(0, x0 - 2)
+    rx0, rx1 = min(w, x1 + 2), min(w, x1 + pad_x)
+    bg_rows = np.zeros((y1 - y0, 4), dtype=np.float32)
+    for idx, y in enumerate(range(y0, y1)):
+        samples = []
+        if lx1 > lx0:
+            samples.append(arr[y, lx0:lx1])
+        if rx1 > rx0:
+            samples.append(arr[y, rx0:rx1])
+        if samples:
+            cat = np.concatenate(samples, axis=0)
+            bg_rows[idx] = np.median(cat, axis=0)
+        else:
+            bg_rows[idx] = arr[y, x0]
+    # Gentle vertical smoothing so scanlines stay clean without sharp steps
+    if y1 - y0 >= 5:
+        sm = bg_rows.copy()
+        sm[1:-1] = 0.25 * bg_rows[:-2] + 0.5 * bg_rows[1:-1] + 0.25 * bg_rows[2:]
+        sm[2:-2] = 0.25 * sm[1:-3] + 0.5 * sm[2:-2] + 0.25 * sm[3:-1]
+        bg_rows = sm
+    bw = x1 - x0
+    bh = y1 - y0
+    wx = np.ones(bw, dtype=np.float32)
+    fx = min(feather_x, bw // 4)
+    if fx > 0:
+        ramp = np.linspace(0.15, 1.0, fx, dtype=np.float32)
+        wx[:fx] = ramp
+        wx[-fx:] = ramp[::-1]
+    wy = np.ones(bh, dtype=np.float32)
+    fy = min(feather_y, bh // 4)
+    if fy > 0:
+        rampy = np.linspace(0.25, 1.0, fy, dtype=np.float32)
+        wy[:fy] = rampy
+        wy[-fy:] = rampy[::-1]
+    alpha = (wy[:, None] * wx[None, :])[:, :, None]
+    patch = bg_rows[:, None, :]
+    arr[y0:y1, x0:x1, :3] = arr[y0:y1, x0:x1, :3] * (1.0 - alpha) + patch[:, :, :3] * alpha
+    arr[y0:y1, x0:x1, 3] = np.maximum(arr[y0:y1, x0:x1, 3], patch[:, :, 3])
+    im.paste(Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGBA"))
+
+
+def _chamfer_interior_fill(
+    im: Image.Image,
+    box: tuple[int, int, int, int],
+    color: tuple[int, int, int, int],
+    chamfer: int = 8,
+) -> None:
+    """Fill inside an octagonal chamfered frame without overwriting its glowing border."""
+    x0, y0, x1, y1 = box
+    d = ImageDraw.Draw(im)
+    pts = [
+        (x0 + chamfer, y0),
+        (x1 - chamfer, y0),
+        (x1, y0 + chamfer),
+        (x1, y1 - chamfer),
+        (x1 - chamfer, y1),
+        (x0 + chamfer, y1),
+        (x0, y1 - chamfer),
+        (x0, y0 + chamfer),
+    ]
+    d.polygon(pts, fill=color)
+
+
+def _scanline_fill(
+    im: Image.Image,
+    box: tuple[int, int, int, int],
+    sample_xs: slice,
+    *,
+    feather_x: int = 10,
+) -> None:
+    """Preserve horizontal scanline texture sampled from `sample_xs` across `box`."""
+    arr = np.asarray(im, dtype=np.float32).copy()
+    x0, y0, x1, y1 = box
+    bw = x1 - x0
+    wx = np.ones(bw, dtype=np.float32)
+    fx = min(feather_x, bw // 5)
+    if fx > 0:
+        ramp = np.linspace(0.2, 1.0, fx, dtype=np.float32)
+        wx[:fx] = ramp
+        wx[-fx:] = ramp[::-1]
+    for y in range(y0, y1):
+        col = np.median(arr[y, sample_xs], axis=0)
+        arr[y, x0:x1, :3] = arr[y, x0:x1, :3] * (1.0 - wx[:, None]) + col[:3] * wx[:, None]
+        arr[y, x0:x1, 3] = 255.0
+    im.paste(Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGBA"))
+
+
+def make_bubble_patcher(
+    region: tuple[int, int, int, int],
+    text: str,
+    *,
+    fill: tuple[int, int, int, int] = (230, 238, 224, 255),
+    bg_color: tuple[int, int, int, int] = (14, 14, 14, 255),
+    max_size: int = 10,
+) -> Callable[[Image.Image], Image.Image]:
+    """Erase original monochrome text inside a rounded dark speech bubble strictly inside its 1px border."""
+    def _interior_mask(im: Image.Image) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+        arr = np.asarray(im.convert("RGBA"))
+        h, w = arr.shape[:2]
+        x0, y0, x1, y1 = max(0, region[0]), max(0, region[1]), min(w, region[2]), min(h, region[3])
+        r = arr[:, :, 0].astype(np.int16)
+        g = arr[:, :, 1].astype(np.int16)
+        b = arr[:, :, 2].astype(np.int16)
+        a = arr[:, :, 3]
+        mono = (a == 255) & (np.maximum(np.maximum(r, g), b) < 185) & (
+            (np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)) < 24
+        )
+        scoped = np.zeros_like(mono)
+        scoped[y0:y1, x0:x1] = mono[y0:y1, x0:x1]
+        # Erode 2px inside opaque dark interior so 1px rounded border & tail remain untouched
+        eroded = scoped.copy()
+        for _ in range(2):
+            p = eroded
+            eroded = (
+                p
+                & np.roll(p, 1, axis=0)
+                & np.roll(p, -1, axis=0)
+                & np.roll(p, 1, axis=1)
+                & np.roll(p, -1, axis=1)
+            )
+            eroded[0, :] = False
+            eroded[-1, :] = False
+            eroded[:, 0] = False
+            eroded[:, -1] = False
+        ys, xs = np.where(eroded)
+        if len(xs) == 0:
+            return eroded, (x0 + 2, y0 + 2, max(x0 + 6, x1 - 2), max(y0 + 6, y1 - 2))
+        return eroded, (int(xs.min()) + 2, int(ys.min()) + 2, int(xs.max()) - 1, int(ys.max()) - 1)
+
+    def _fn(im: Image.Image) -> Image.Image:
+        out = im.copy().convert("RGBA")
+        mask, safe_box = _interior_mask(out)
+        arr = np.asarray(out).copy()
+        arr[mask] = bg_color
+        out = Image.fromarray(arr, "RGBA")
+        txt_layer = Image.new("RGBA", out.size, (0, 0, 0, 0))
+        eui.draw_fitted_text(
+            txt_layer,
+            safe_box,
+            text,
+            fill=fill,
+            max_size=max_size,
+            min_size=9,
+            align="center",
+            bold=False,
+            auto_wrap=False,
+            line_spacing=2,
+        )
+        t_arr = np.asarray(txt_layer).copy()
+        t_arr[~mask, 3] = 0
+        out.alpha_composite(Image.fromarray(t_arr, "RGBA"))
+        return out
+
+    def _compact(im: Image.Image) -> list[Image.Image]:
+        cands: list[Image.Image] = []
+        mask, safe_box = _interior_mask(im)
+        for sz in (10, 9):
+            out = im.copy().convert("RGBA")
+            arr = np.asarray(out).copy()
+            arr[mask] = bg_color
+            out = Image.fromarray(arr, "RGBA")
+            tmask = Image.new("1", out.size, 0)
+            d = ImageDraw.Draw(tmask)
+            font = eui.load_compact_font(sz)
+            lines = text.split("\n")
+            x0, y0, x1, y1 = safe_box
+            metrics = []
+            for ln in lines:
+                bb = d.textbbox((0, 0), ln, font=font)
+                metrics.append((ln, bb[2] - bb[0], bb[3] - bb[1], bb[0], bb[1]))
+            total_h = sum(m[2] for m in metrics) + 2 * max(0, len(lines) - 1)
+            cy = y0 + max(0, (y1 - y0 - total_h) // 2)
+            for ln, lw, lh, bx, by in metrics:
+                tx = x0 + (x1 - x0 - lw) // 2 - bx
+                d.text((tx, cy - by), ln, font=font, fill=1)
+                cy += lh + 2
+            m_arr = np.asarray(tmask) & mask
+            o_arr = np.asarray(out).copy()
+            o_arr[m_arr] = fill
+            cands.append(Image.fromarray(o_arr, "RGBA"))
+        return cands
+
+    _fn.compact_fallback = _compact  # type: ignore[attr-defined]
+    return _fn
+
+
+# ---------------------------------------------------------------------------
 # Event 519: Present for Mintai
 # ---------------------------------------------------------------------------
 
@@ -477,18 +682,74 @@ def _build_514_valentine() -> dict[str, dict[int, Callable[[Image.Image], Image.
 # ---------------------------------------------------------------------------
 
 def _build_320_assault() -> dict[str, dict[int, Callable[[Image.Image], Image.Image]]]:
+    def _patch_f0(im: Image.Image) -> Image.Image:
+        out = im.copy().convert("RGBA")
+        # 1. Title canopy (preserve cyber grid edges smoothly)
+        _feathered_banner_fill(out, (8, 4, 274, 48), pad_x=10, feather_x=14, feather_y=4)
+        eui.draw_fitted_text(
+            out, (10, 6, 272, 46), "合金战士起航准备",
+            fill=(248, 254, 255, 255), stroke_fill=(26, 20, 68, 255), stroke_width=2,
+            max_size=24, min_size=14, align="center", bold=True,
+        )
+        # 2. Sub-date strip
+        _feathered_banner_fill(out, (16, 49, 266, 74), pad_x=10, feather_x=14, feather_y=2)
+        eui.draw_fitted_text(
+            out, (20, 50, 262, 73), "长期开放",
+            fill=(178, 232, 240, 255), stroke_fill=(10, 24, 34, 255), stroke_width=1,
+            max_size=12, min_size=9, align="center", bold=True,
+        )
+        # 3. Chamfered cyber speech box (preserve cyan octagonal border & bottom arrow)
+        _chamfer_interior_fill(out, (82, 97, 200, 134), (24, 65, 74, 255), chamfer=8)
+        eui.draw_fitted_text(
+            out, (84, 98, 198, 132), "合金战士准备就绪\nStand by",
+            fill=(212, 244, 248, 255), max_size=12, min_size=9, align="center", bold=True, line_spacing=2,
+        )
+        # 4. Bottom terminal (preserve horizontal scanlines & green hacker code above/below)
+        _scanline_fill(out, (64, 254, 266, 311), slice(266, 274), feather_x=10)
+        eui.draw_fitted_text(
+            out, (70, 255, 264, 309), "赛丽亚旅馆出现的神秘机械！\n每日 06:00 前往 AT-SO Walker\n即可领取特别启动补给！",
+            fill=(198, 248, 238, 255), max_size=12, min_size=9, align="left", bold=True, line_spacing=3,
+        )
+        return out
+
+    def _make_assault_btn(fill: tuple[int, int, int, int], arrow_fill: tuple[int, int, int, int], stroke_fill: tuple[int, int, int, int]) -> Callable[[Image.Image], Image.Image]:
+        def _btn(im: Image.Image) -> Image.Image:
+            out = im.copy().convert("RGBA")
+            box = (8, 4, out.width - 8, out.height - 4)
+            eui.fill_sampled_bg(out, box, mode="solid")
+            # Center text slightly left of drawn vector chevron arrow
+            tbox = (10, 4, out.width - 24, out.height - 4)
+            eui.draw_fitted_text(
+                out, tbox, "前往 AT-SO Walker",
+                fill=fill, stroke_fill=stroke_fill, stroke_width=1,
+                max_size=13, min_size=10, align="center", bold=True,
+            )
+            ax = out.width - 26
+            ay = out.height // 2
+            pts = [(ax, ay - 5), (ax + 4, ay - 5), (ax + 8, ay), (ax + 4, ay + 5), (ax, ay + 5)]
+            ImageDraw.Draw(out).polygon(pts, fill=arrow_fill, outline=stroke_fill)
+            return out
+
+        def _compact(im: Image.Image) -> list[Image.Image]:
+            cands: list[Image.Image] = []
+            for sz in (11, 10):
+                out = eui.draw_compact_button(
+                    im, "前往 AT-SO Walker", fill, bg_mode="solid", keep=(8, 4, 22, 4), size=sz
+                )
+                ax = out.width - 25
+                ay = out.height // 2
+                pts = [(ax, ay - 5), (ax + 4, ay - 5), (ax + 8, ay), (ax + 4, ay + 5), (ax, ay + 5)]
+                ImageDraw.Draw(out).polygon(pts, fill=arrow_fill)
+                cands.append(out)
+            return cands
+
+        _btn.compact_fallback = _compact  # type: ignore[attr-defined]
+        return _btn
+
     cal = {
-        0: make_rects_patcher([
-            ((10, 6, 272, 48), "合金战士起航准备", {"bg_mode": "edge_h", "fill": (255, 255, 255, 255), "stroke_fill": (34, 18, 62, 255), "stroke_width": 2, "max_size": 25}),
-            ((22, 52, 260, 72), "长期开放", {"bg_mode": "row_lr", "fill": (184, 224, 242, 255), "max_size": 13}),
-            ((82, 95, 200, 135), "合金战士准备就绪\nStand by", {"bg_mode": "solid", "fill": (208, 240, 246, 255), "max_size": 12, "line_spacing": 2}),
-            ((68, 252, 268, 308), "赛丽亚旅馆出现的神秘机械！\n每日 06:00 前往 AT-SO Walker\n即可领取特别启动补给！", {"bg_mode": "solid", "fill": (196, 246, 238, 255), "max_size": 12, "align": "left", "line_spacing": 3}),
-        ]),
-        **fn_group(
-            [1, 2, 3],
-            make_clear_btn("前往 AT-SO Walker ▶", (255, 255, 255, 255), keep=(8, 4, 8, 4), max_size=13, stroke_fill=(90, 20, 48, 255)),
-        ),
-        4: make_clear_btn("前往 AT-SO Walker ▶", (220, 220, 220, 255), keep=(8, 4, 8, 4), max_size=13, stroke_fill=(65, 65, 65, 255)),
+        0: _patch_f0,
+        **fn_group([1, 2, 3], _make_assault_btn((246, 254, 254, 255), (168, 248, 246, 255), (72, 18, 42, 255))),
+        4: _make_assault_btn((214, 214, 214, 255), (190, 190, 190, 255), (65, 65, 65, 255)),
     }
     return {"sprite/live/event/kor/2021/1223_assaultready/1223_assaultready_calendar.img": cal}
 
@@ -498,32 +759,62 @@ def _build_320_assault() -> dict[str, dict[int, Callable[[Image.Image], Image.Im
 # ---------------------------------------------------------------------------
 
 def _build_518_himan() -> dict[str, dict[int, Callable[[Image.Image], Image.Image]]]:
+    def _patch_roadmap_f0(im: Image.Image) -> Image.Image:
+        out = im.copy().convert("RGBA")
+        # Blend title & date strictly left of Himan Stella's hair (x < 284)
+        _feathered_banner_fill(out, (62, 4, 282, 46), pad_x=24, feather_x=18, feather_y=4)
+        eui.draw_fitted_text(
+            out, (66, 5, 278, 44), "新绿之路",
+            fill=(230, 255, 194, 255), stroke_fill=(24, 62, 22, 255), stroke_width=2,
+            max_size=28, min_size=16, align="center", bold=True,
+        )
+        _feathered_banner_fill(out, (54, 48, 294, 71), pad_x=18, feather_x=14, feather_y=2)
+        eui.draw_fitted_text(
+            out, (58, 49, 286, 70), "长期开放",
+            fill=(226, 250, 198, 255), stroke_fill=(20, 42, 20, 255), stroke_width=1,
+            max_size=11, min_size=9, align="center", bold=True,
+        )
+        # Centered label inside the dark ornamental vine pill (146..242, 85..104)
+        eui.patch_rect(
+            out, (150, 86, 240, 103), "持有自然音符",
+            bg_mode="solid", bg_color=(18, 31, 25, 255), fill=(236, 250, 216, 255),
+            max_size=12, min_size=9, align="center", bold=True,
+        )
+        return out
+
+    def _patch_cal_f0(im: Image.Image) -> Image.Image:
+        out = im.copy().convert("RGBA")
+        _feathered_banner_fill(out, (28, 3, 234, 46), pad_x=18, feather_x=16, feather_y=4)
+        eui.draw_fitted_text(
+            out, (30, 4, 232, 45), "新绿之路",
+            fill=(232, 255, 198, 255), stroke_fill=(26, 66, 22, 255), stroke_width=2,
+            max_size=24, min_size=14, align="center", bold=True,
+        )
+        for box, text, kw in [
+            ((10, 50, 250, 76), "长期开放", {"bg_mode": "solid", "bg_color": (46, 86, 28, 255), "fill": (222, 248, 196, 255), "max_size": 11}),
+            ((12, 80, 250, 148), "冒险家！要一起走上新绿之路吗！？\n在推荐地下城击败最终领主怪物\n即可获得【自然音符】！", {"bg_mode": "solid", "bg_color": (216, 222, 198, 255), "fill": (52, 72, 34, 255), "max_size": 11, "auto_wrap": True}),
+            ((46, 158, 214, 184), "希曼·斯特拉商店主要奖励", {"bg_mode": "solid", "bg_color": (24, 44, 34, 255), "fill": (204, 246, 134, 255), "max_size": 11}),
+            ((22, 184, 238, 226), "获得的自然音符可在路线图中\n兑换各种丰厚成长奖励！", {"bg_mode": "solid", "bg_color": (24, 44, 34, 255), "fill": (226, 234, 218, 255), "max_size": 11}),
+        ]:
+            eui.patch_rect(out, box, text, **kw)
+        return out
+
     roadmap: dict[int, Callable[[Image.Image], Image.Image]] = {
-        0: make_rects_patcher([
-            ((60, 4, 308, 48), "新绿之路", {"bg_mode": "edge_h", "fill": (232, 255, 198, 255), "stroke_fill": (28, 72, 24, 255), "stroke_width": 2, "max_size": 28}),
-            ((52, 52, 310, 72), "长期开放", {"bg_mode": "row_lr", "fill": (222, 248, 196, 255), "max_size": 11}),
-            ((150, 82, 240, 106), "持有自然音符", {"bg_mode": "solid", "bg_color": (16, 28, 18, 255), "fill": (236, 250, 216, 255), "max_size": 12}),
-        ]),
+        0: _patch_roadmap_f0,
         **fn_group(
             [20, 21, 22],
             make_clear_btn("领取", (255, 255, 255, 255), keep=(3, 3, 3, 3), max_size=12, stroke_fill=(56, 86, 12, 255)),
         ),
         23: make_clear_btn("领取", (215, 215, 215, 255), keep=(3, 3, 3, 3), max_size=12, stroke_fill=(70, 70, 70, 255)),
         31: make_clear_btn("可重复兑换!", (194, 255, 120, 255), keep=(2, 2, 2, 5), max_size=10, stroke_fill=(20, 48, 10, 255)),
-        32: make_rects_patcher([((46, 6, 120, 76), "听说世界树正\n逐渐重获生机！", {"bg_mode": "solid", "fill": (228, 236, 220, 255), "max_size": 10, "auto_wrap": True})]),
-        33: make_rects_patcher([((4, 6, 118, 50), "和精灵一起\n走新绿之路！", {"bg_mode": "solid", "fill": (228, 236, 220, 255), "max_size": 10, "auto_wrap": True})]),
-        34: make_rects_patcher([((6, 6, 121, 46), "世界树正在\n重获生机！", {"bg_mode": "solid", "fill": (228, 236, 220, 255), "max_size": 10, "auto_wrap": True})]),
-        35: make_rects_patcher([((14, 6, 102, 46), "走这边？\n还是这边！？", {"bg_mode": "solid", "fill": (228, 236, 220, 255), "max_size": 10, "auto_wrap": True})]),
-        36: make_rects_patcher([((6, 6, 144, 58), "新绿之路真美！\n下次还一起走！", {"bg_mode": "solid", "fill": (228, 236, 220, 255), "max_size": 10, "auto_wrap": True})]),
+        32: make_bubble_patcher((46, 0, 125, 67), "听说世界树正\n逐渐重获生机！", fill=(230, 238, 222, 255)),
+        33: make_bubble_patcher((0, 0, 123, 41), "和精灵一起\n走新绿之路！", fill=(230, 238, 222, 255)),
+        34: make_bubble_patcher((0, 0, 127, 42), "世界树正在\n重获生机！", fill=(230, 238, 222, 255)),
+        35: make_bubble_patcher((0, 0, 107, 42), "走这边？\n还是这边！？", fill=(230, 238, 222, 255)),
+        36: make_bubble_patcher((0, 0, 134, 56), "新绿之路真美！\n下次还一起走！", fill=(230, 238, 222, 255)),
     }
     cal: dict[int, Callable[[Image.Image], Image.Image]] = {
-        0: make_rects_patcher([
-            ((24, 4, 236, 48), "新绿之路", {"bg_mode": "edge_h", "fill": (232, 255, 198, 255), "stroke_fill": (28, 72, 24, 255), "stroke_width": 2, "max_size": 24}),
-            ((12, 53, 248, 74), "长期开放", {"bg_mode": "solid", "bg_color": (46, 86, 28, 255), "fill": (222, 248, 196, 255), "max_size": 11}),
-            ((12, 78, 250, 150), "冒险家！要一起走上新绿之路吗！？\n在推荐地下城击败最终领主怪物\n即可获得【自然音符】！", {"bg_mode": "solid", "bg_color": (216, 222, 198, 255), "fill": (52, 72, 34, 255), "max_size": 11, "auto_wrap": True}),
-            ((44, 159, 216, 182), "希曼·斯特拉商店主要奖励", {"bg_mode": "solid", "bg_color": (24, 44, 34, 255), "fill": (204, 246, 134, 255), "max_size": 12}),
-            ((24, 186, 236, 220), "获得的自然音符可在路线图中\n兑换各种丰厚成长奖励！", {"bg_mode": "solid", "bg_color": (24, 44, 34, 255), "fill": (226, 234, 218, 255), "max_size": 11}),
-        ]),
+        0: _patch_cal_f0,
         **fn_group(
             [1, 2, 3],
             make_clear_btn("查看新绿之路", (255, 255, 255, 255), keep=(5, 4, 5, 4), max_size=13, stroke_fill=(56, 86, 12, 255)),
@@ -873,6 +1164,36 @@ def _build_802_blitz() -> dict[str, dict[int, Callable[[Image.Image], Image.Imag
 # ---------------------------------------------------------------------------
 
 def _build_516_aradpass() -> dict[str, dict[int, Callable[[Image.Image], Image.Image]]]:
+    def _patch_aradpass_f28(im: Image.Image) -> Image.Image:
+        out = im.copy().convert("RGBA")
+        arr = np.asarray(out).copy()
+        dark_bg = (13, 13, 13, 255)
+        gold_ln = (88, 73, 54, 255)
+        gap_ln = (17, 17, 18, 255)
+        # 1. Row 1: erase 4 unused black squares (150..298, 60..99) + vertical divider at 356..361 + English 'Royal Pass Character' (363..565, 3..25)
+        arr[60:100, 150:299] = dark_bg
+        arr[6:104, 356:362] = dark_bg
+        arr[6:26, 363:565] = dark_bg
+        # 2. Row 2: copy 4 mini NPC + witch sprites from (193..357, 110..207) -> right side (398..562, 110..207), clear original region
+        sprite_crop = arr[110:207, 193:357].copy()
+        arr[108:208, 192:362] = dark_bg
+        arr[110:207, 398:562] = sprite_crop
+        # Smooth horizontal divider continuity across x=356..362 at y=104..107 and y=208..211
+        for y, c in ((104, gold_ln), (105, gap_ln), (106, gap_ln), (107, gold_ln), (208, gold_ln), (209, gap_ln), (210, gap_ln), (211, gold_ln)):
+            arr[y, 354:364] = c
+        out = Image.fromarray(arr, "RGBA")
+        # Crisp right-side section label in Row 1 clear of PassReward0..3 (482..541) and RetakeReward (459..559, 80..104)
+        eui.draw_fitted_text(
+            out, (404, 24, 476, 42), "皇家奖励",
+            fill=(241, 218, 97, 255), max_size=12, min_size=10, align="right", bold=True,
+        )
+        return out
+
+    def _aradpass_f28_compact(im: Image.Image) -> list[Image.Image]:
+        return [_patch_aradpass_f28(im)]
+
+    _patch_aradpass_f28.compact_fallback = _aradpass_f28_compact  # type: ignore[attr-defined]
+
     ap: dict[int, Callable[[Image.Image], Image.Image]] = {
         14: make_bottom_label_patcher("皇家", box=(6, 1, 60, 16), fill=(246, 224, 134, 255), stroke_fill=(36, 26, 6, 255), bg_mode="clear", max_size=11),
         15: make_bottom_label_patcher("皇家", box=(6, 1, 60, 16), fill=(255, 236, 144, 255), stroke_fill=(36, 26, 6, 255), bg_mode="clear", max_size=11),
@@ -881,9 +1202,7 @@ def _build_516_aradpass() -> dict[str, dict[int, Callable[[Image.Image], Image.I
             ((4, 34, 38, 128), "免费\n奖励", {"bg_mode": "solid", "fill": (212, 208, 198, 255), "max_size": 11}),
             ((4, 182, 38, 254), "进阶", {"bg_mode": "solid", "fill": (182, 232, 246, 255), "max_size": 11}),
         ]),
-        28: make_rects_patcher([
-            ((98, 4, 208, 22), "皇家通行证角色", {"bg_mode": "solid", "fill": (236, 196, 122, 255), "max_size": 12}),
-        ]),
+        28: _patch_aradpass_f28,
         36: make_rects_patcher([
             ((64, 10, 462, 48), "阿拉德皇家通行证角色", {"bg_mode": "edge_h", "fill": (255, 218, 124, 255), "stroke_fill": (40, 22, 8, 255), "stroke_width": 2, "max_size": 23}),
             ((186, 56, 338, 76), "长期开放", {"bg_mode": "edge_h", "fill": (198, 224, 255, 255), "max_size": 11}),

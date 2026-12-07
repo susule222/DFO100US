@@ -51,6 +51,7 @@ HIMAN_NPC_ID = 100000827
 HIMAN_TARGET_EVENT_ID = 614
 LIA_LAB_NPC_ID = 500000169
 SOUL_ANVIL_NPC_ID = 100000592
+ATSO_WALKER_NPC_ID = 100001505
 
 # Non-overlapping, walkable positions inside map/common/(r)gate_seria.map:
 #   Seria (2) at (555,146), Storage (22) at (367,200), PostBox (32) at (866,190),
@@ -59,6 +60,7 @@ SERIA_EVENT_NPCS: tuple[tuple[int, str, int, int, int], ...] = (
     (HIMAN_NPC_ID, '[left]', 715, 225, 0),
     (LIA_LAB_NPC_ID, '[right]', 250, 265, 0),
     (SOUL_ANVIL_NPC_ID, '[left]', 805, 290, 0),
+    (ATSO_WALKER_NPC_ID, '[right]', 165, 290, 0),
 )
 
 NPC_STRING_PATCHES: dict[str, str] = {

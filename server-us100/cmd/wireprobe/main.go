@@ -2082,7 +2082,7 @@ func main() {
 				}
 				if err != nil {
 					event(map[string]any{"kind": "event_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
-					if sendPayload(1, frame.ID, protocol.EventActionRefused(2, 0)) != nil {
+					if sendPayload(1, frame.ID, protocol.EventCommandRefused(frame.ID, 2, 0)) != nil {
 						return
 					}
 					continue
@@ -2822,7 +2822,7 @@ func main() {
 				}
 				for _, l := range lines {
 					if isAccountEventSpace2AItem(l.Template) {
-						if djInv, djErr := danjiSpaceUpdatePayload(bag); djErr == nil {
+						if djInv, djErr := danjiSpaceUpdatePayloadFor(bag, l.Template); djErr == nil {
 							if sendPayload(0, 14, djInv) != nil {
 								return
 							}

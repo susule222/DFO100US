@@ -162,7 +162,7 @@ func (w *worldSession) prepareSummerReward(role storage.Character, template uint
 }
 
 func (w *worldSession) handleSummerAttendance(ctx context.Context, cmd uint16, req protocol.EventCommand, payloadSize int, now time.Time) ([]outboundPacket, error) {
-	refused := outboundPacket{"event_612_summer_attendance_refused", 1, cmd, protocol.EventActionRefused(2, req.EventID)}
+	refused := outboundPacket{"event_612_summer_attendance_refused", 1, cmd, protocol.EventCommandRefused(cmd, 2, req.EventID)}
 	if cmd != protocol.CmdEventAction || payloadSize != 4+len(req.Args)*4 || len(req.Args) == 0 {
 		return []outboundPacket{refused}, nil
 	}

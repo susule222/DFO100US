@@ -7,18 +7,21 @@ import "math"
 // Pot 590004385 and Event 4189 Capsule Coin 590005793).
 const AradAdventureSpace2ASlotStart uint16 = 2
 
-// AradAdventureSpace2ATemplates lists all US100 PVF aradadventure/aradadvinfo.evt
-// [pick item] / [adventure ruby] templates carrying [stack in account inventory] 1.
+// AradAdventureSpace2ATemplates lists all US100 PVF [stack in account inventory] 1
+// templates (Arad Adventure gems/tickets + Extended Events 518/615/519 currencies).
 // Verified from DFO_unpacked.exe (0x140fa4450, 0x140fa48a6, 0x143196400): these
-// items live exclusively in Space 0x2a (0x149788e68, slots 2..7), never in Space 0
+// items live exclusively in Space 0x2a (0x149788e68, slots 2..10), never in Space 0
 // ordinary bag tabs (Materials 121..176 or Consumables 65..120).
 var AradAdventureSpace2ATemplates = []uint32{
-	10316361, // Adventure Gem / Ruby (冒险宝石, Special Shop 3 / Subjugation)
-	10316410, // Adventure Gem / Ruby (alt/event)
-	10316385, // Mercenary Summon Ticket (tutorial / limit dungeon)
-	10316892, // Mercenary Summon Ticket
-	50051939, // Mercenary Summon Ticket
-	50080946, // Mercenary Summon Ticket
+	10316361, // slot 2: Adventure Gem / Ruby (冒险宝石, Special Shop 3 / Subjugation)
+	10316410, // slot 3: Adventure Gem / Ruby (alt/event)
+	10316385, // slot 4: Mercenary Summon Ticket (tutorial / limit dungeon)
+	10316892, // slot 5: Mercenary Summon Ticket
+	50051939, // slot 6: Mercenary Summon Ticket
+	50080946, // slot 7: Mercenary Summon Ticket
+	10335315, // slot 8: Event 518 Natural Note / 自然音符 ([stack in account inventory] 1)
+	50061226, // slot 9: Event 615 Danjin Coin / 丹锦硬币 ([stack in account inventory] 1)
+	50009379, // slot 10: Event 519 Warm Heart / 温暖心灵 ([stack in account inventory] 1)
 }
 
 // AradAdventureSpace2ASlot returns the fixed Space 0x2a slot (2..7) for an Arad

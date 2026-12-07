@@ -306,7 +306,7 @@ func TestWisdomEarnedEconomyFundsOriginalEntry(t *testing.T) {
 		t.Fatal("simulator open state pushed into the paid dungeon")
 	}
 	if p, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(4165, 0), now); err != nil ||
-		len(p) != 1 || !bytes.Equal(p[0].Payload, protocol.EventActionRefused(2, protocol.EventIDWisdomSimulator)) ||
+		len(p) != 1 || !bytes.Equal(p[0].Payload, protocol.EventQueryRefused(2, protocol.EventIDWisdomSimulator)) ||
 		f.store.Database().Revision() != rev {
 		t.Fatal("paid world dungeon accepted a simulator start or changed its ledger")
 	}

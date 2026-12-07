@@ -193,3 +193,34 @@ func TestVaultWithdrawLegacyAdventureGemCreditsSpace2A(t *testing.T) {
 		t.Fatalf("expected Space 0 dstRow to clear slot 156, got %d rows", len(dstRows))
 	}
 }
+
+func TestExtendedEventCurrenciesMigrateToSpace2ASlots8To10(t *testing.T) {
+	legacy := json.RawMessage(`{
+		"inventory": {
+			"version": "ordinary-bag-v1",
+			"items": [
+				{"slot": 125, "Template": 50009379, "Amount": 45},
+				{"slot": 126, "Template": 10335315, "Amount": 100},
+				{"slot": 127, "Template": 50061226, "Amount": 10},
+				{"slot": 154, "Template": 490021192, "Amount": 5}
+			]
+		}
+	}`)
+	migrated, err := ReadBag(legacy)
+	if err != nil {
+		t.Fatalf("ReadBag legacy failed: %v", err)
+	}
+	want := map[uint32]uint32{
+		10335315: 100, // slot 8
+		50061226: 10,  // slot 9
+		50009379: 45,  // slot 10
+	}
+	for tpl, amt := range want {
+		if migrated.Space2A[tpl] != amt {
+			t.Fatalf("Space2A[%d]=%d, want %d", tpl, migrated.Space2A[tpl], amt)
+		}
+	}
+	if len(migrated.Items) != 1 || migrated.Items[0].Template != 490021192 {
+		t.Fatalf("expected only ordinary item 490021192 left in Space 0 Items, got %+v", migrated.Items)
+	}
+}

@@ -74,7 +74,7 @@ func TestLotusInfiniteWorldLabThroughActiveDispatcher(t *testing.T) {
 	}
 	refused := func(p []outboundPacket) {
 		t.Helper()
-		if len(p) != 1 || p[0].ID != protocol.CmdEventQuery || !bytes.Equal(p[0].Payload, protocol.EventActionRefused(2, protocol.EventIDLotus)) {
+		if len(p) != 1 || p[0].ID != protocol.CmdEventQuery || !bytes.Equal(p[0].Payload, protocol.EventQueryRefused(2, protocol.EventIDLotus)) {
 			t.Fatalf("expected explicit refusal: %+v", p)
 		}
 	}
