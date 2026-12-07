@@ -377,7 +377,7 @@ func extendedActiveEventEntries(
 		makeEntry(protocol.EventIDDailyGift, 2,
 			"合金战士起航准备", "每日补给",
 			"合金战士起航每日补给",
-			"在活动界面点击领取按钮或登录即可获取每日启动补给。",
+			"在活动界面点击领取按钮即可获取每日启动补给。",
 			"奖励：AT-SO Walker 神秘礼盒 x5。",
 			"状态：服务器已开启",
 		),

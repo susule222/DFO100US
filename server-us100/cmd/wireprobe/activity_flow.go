@@ -622,7 +622,6 @@ func (w *worldSession) onActivityLogin(ctx context.Context) []outboundPacket {
 		{ev.Extra.SeriaWelcomeEnabled, "auto_seria_welcome", "us100-auto-seria-welcome-v1", 300000, 2660671, 30, 20},
 		{ev.Extra.ReturneeCareEnabled, fmt.Sprintf("auto_returnee_care:%s", week), "us100-auto-returnee-care-v1", 500000, 10327282, 50, 30},
 		{ev.Extra.OTPSecurityEnabled, fmt.Sprintf("auto_otp_security:%s", day), "us100-auto-otp-security-v1", 50000, 15, 10, 5},
-		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev320_daily_gift:%s", day), "us100-ev320-daily-gift-v1", 0, 590004319, 5, 0},
 		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev519_daily_mat:%s", day), "us100-ev519-daily-mat-v1", 0, ev519MaterialItem, 45, 0},
 		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev518_daily_coin:%s", day), "us100-ev518-daily-coin-v1", 0, ev518CoinItem, 100, 0},
 		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev615_daily_coin:%s", day), "us100-ev615-daily-coin-v1", 0, ev615CoinItem, 10, 0},

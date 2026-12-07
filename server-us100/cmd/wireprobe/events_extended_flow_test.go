@@ -386,6 +386,19 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		t.Fatalf("615 milestone claim failed: %v", err)
 	}
 	assertHasNoti14("615 milestone claim", pkts615MS)
+	if bagAfter615, berr := inventory.ReadBag(w.role.State); berr != nil {
+		t.Fatal(berr)
+	} else {
+		var leftCoin uint32
+		for _, it := range bagAfter615.Items {
+			if it.Template == ev615CoinItem {
+				leftCoin += it.Amount
+			}
+		}
+		if leftCoin != 0 {
+			t.Fatalf("expected all 18 Event 615 coins consumed across 5 paid draws, still has %d", leftCoin)
+		}
+	}
 	var msAckOK, msNotiOK bool
 	for _, p := range pkts615MS {
 		if p.Kind == 1 && p.ID == protocol.CmdEventAction && len(p.Payload) >= 17 && p.Payload[0] == 1 {
@@ -450,7 +463,33 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		t.Fatalf("expected NOTI 2168 p[22]==1 set after claiming cumulative emoticon")
 	}
 
-	// 8. Verify CMD 1970 (Event 599 dedicated claim) and CMD 1405 (Event 320 daily gift) on a fresh day.
+	// 8. Verify CMD 1970 (Event 599 dedicated claim), CMD 1405 (Event 320 daily gift without login duplicate), and request_scope retention.
+	for _, cmd := range []uint16{protocol.CmdEv320DailyGift, protocol.CmdEv514Valentine, protocol.CmdEv599AttendanceWar} {
+		if !observedGameRequest(cmd) {
+			t.Fatalf("observedGameRequest(%d) = false, want true", cmd)
+		}
+	}
+	countBagItem := func(tpl uint32) uint32 {
+		t.Helper()
+		curBag, berr := inventory.ReadBag(w.role.State)
+		if berr != nil {
+			t.Fatal(berr)
+		}
+		var n uint32
+		for _, it := range curBag.Items {
+			if it.Template == tpl {
+				n += it.Amount
+			}
+		}
+		return n
+	}
+	if got := countBagItem(ev320GiftItem); got != 0 {
+		t.Fatalf("expected 0x ev320GiftItem before Event 320 claim, got %d", got)
+	}
+	_ = w.onActivityLogin(ctx)
+	if got := countBagItem(ev320GiftItem); got != 0 {
+		t.Fatalf("onActivityLogin unexpectedly auto-granted Event 320 gift %d (count=%d)", ev320GiftItem, got)
+	}
 	dayNext := last514Day.AddDate(0, 0, 1)
 	_ = w.interactiveEventInitPackets(pol, dayNext)
 	w.eventLastTickAt = dayNext
@@ -476,25 +515,41 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	if !saw320Noti {
 		t.Fatalf("expected NOTI 1340 claimed=1 from CMD 1405, got %+v", pkts320)
 	}
+	if got := countBagItem(ev320GiftItem); got != 5 {
+		t.Fatalf("expected exactly 5x ev320GiftItem after CMD 1405 claim, got %d", got)
+	}
+	pkts320Dup, err := w.handleEv320DailyGiftCommand(ctx, dayNext.Add(65*time.Minute))
+	if err != nil {
+		t.Fatalf("CMD 1405 duplicate failed: %v", err)
+	}
+	var saw320DupNoti1340 bool
+	for _, p := range pkts320Dup {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("CMD 1405 duplicate on same day unexpectedly emitted NOTI 14: %+v", pkts320Dup)
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv320DailyGift && len(p.Payload) == 1 && p.Payload[0] == 1 {
+			saw320DupNoti1340 = true
+		}
+	}
+	if !saw320DupNoti1340 {
+		t.Fatalf("expected NOTI 1340 claimed=1 on duplicate CMD 1405, got %+v", pkts320Dup)
+	}
+	if got := countBagItem(ev320GiftItem); got != 5 {
+		t.Fatalf("expected ev320GiftItem total unchanged at 5 after duplicate CMD 1405, got %d", got)
+	}
 
 	bag, err := inventory.ReadBag(w.role.State)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var count620, countCoin uint32
+	var count620 uint32
 	for _, it := range bag.Items {
 		if it.Template == ev620WeeklyRewards[0] {
 			count620 += it.Amount
 		}
-		if it.Template == ev615CoinItem {
-			countCoin += it.Amount
-		}
 	}
 	if count620 != 1 {
 		t.Fatalf("expected exactly 1x Event 620 reward %d in bag, got %d", ev620WeeklyRewards[0], count620)
-	}
-	if countCoin != 0 {
-		t.Fatalf("expected Event 615 coin %d consumed, still has %d", ev615CoinItem, countCoin)
 	}
 	if len(bag.Items) < 10 {
 		t.Fatalf("expected >=10 distinct reward items granted across extended events, got %d (%+v)", len(bag.Items), bag.Items)
