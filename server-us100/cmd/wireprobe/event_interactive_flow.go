@@ -1086,7 +1086,13 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 		return 0
 	}
 
-	if extOut, handled, extErr := w.handleExtendedEventCommand(ctx, cmdID, req, plaintext, now, &st, grantItem); handled {
+	grantExtItem := func(eventKey, model string, item eventRewardItem) ([]outboundPacket, error) {
+		if item.Template == 0 || item.Count == 0 {
+			return nil, nil
+		}
+		return w.grantActivityReward(ctx, eventKey, model, 0, item.Template, item.Count, 0, day, 0)
+	}
+	if extOut, handled, extErr := w.handleExtendedEventCommand(ctx, cmdID, req, plaintext, now, &st, grantExtItem); handled {
 		return extOut, extErr
 	}
 

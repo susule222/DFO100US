@@ -76,9 +76,10 @@ type extendedEventState struct {
 	Ev802WeekKey      string     `json:"ev802_week_key,omitempty"`
 
 	// Event 620: Dalbi Weekly Attendance
-	Ev620WeekKey      string `json:"ev620_week_key,omitempty"`
-	Ev620OnlineSec    uint32 `json:"ev620_online_sec,omitempty"`
-	Ev620ClaimedWeeks byte   `json:"ev620_claimed_weeks,omitempty"`
+	Ev620WeekKey        string `json:"ev620_week_key,omitempty"`
+	Ev620OnlineSec      uint32 `json:"ev620_online_sec,omitempty"`
+	Ev620ClaimedWeeks   byte   `json:"ev620_claimed_weeks,omitempty"`
+	Ev620ClaimedWeekKey string `json:"ev620_claimed_week_key,omitempty"`
 }
 
 const (
@@ -744,7 +745,7 @@ func (w *worldSession) handleExtendedEventCommand(
 	plaintext []byte,
 	now time.Time,
 	st *persistedEventUIState,
-	grantItem func(eventKey, model string, item eventRewardItem) error,
+	grantItem func(eventKey, model string, item eventRewardItem) ([]outboundPacket, error),
 ) ([]outboundPacket, bool, error) {
 	arg := func(i int) uint32 {
 		if i >= 0 && i < len(req.Args) {
@@ -765,9 +766,11 @@ func (w *worldSession) handleExtendedEventCommand(
 		case 1: // Claim milestone reward (25/50/75/100 -> 50061818 x4)
 			for i, thresh := range []int16{25, 50, 75, 100} {
 				if st.Ext.Ev511Score >= thresh && (st.Ext.Ev511RewardMask&(1<<i)) == 0 {
-					if err := grantItem(fmt.Sprintf("ev511_reward:%d", i), "us100-ev511-reward-v1", eventRewardItem{50061818, 4}); err != nil {
+					pkts, err := grantItem(fmt.Sprintf("ev511_reward:%d", i), "us100-ev511-reward-v1", eventRewardItem{50061818, 4})
+					if err != nil {
 						return nil, true, err
 					}
+					out = append(out, pkts...)
 					st.Ext.Ev511RewardMask |= 1 << i
 				}
 			}
@@ -781,9 +784,11 @@ func (w *worldSession) handleExtendedEventCommand(
 		nodeIdx := arg(0)
 		if nodeIdx < 32 {
 			reward := ev518NodeRewards[nodeIdx]
-			if err := grantItem(fmt.Sprintf("ev518_node:%d:%d", nodeIdx, st.Ext.Ev518Purchased[nodeIdx]+1), "us100-ev518-roadmap-v1", reward); err != nil {
+			pkts, err := grantItem(fmt.Sprintf("ev518_node:%d:%d", nodeIdx, st.Ext.Ev518Purchased[nodeIdx]+1), "us100-ev518-roadmap-v1", reward)
+			if err != nil {
 				return nil, true, err
 			}
+			out = append(out, pkts...)
 			st.Ext.Ev518Purchased[nodeIdx]++
 			_ = w.saveEventUIState(*st)
 		}
@@ -797,9 +802,11 @@ func (w *worldSession) handleExtendedEventCommand(
 		slotIdx := arg(0)
 		if slotIdx < 9 && st.Ext.Ev519Made[slotIdx] == 0 {
 			reward := ev519GoodsRewards[slotIdx]
-			if err := grantItem(fmt.Sprintf("ev519_gift:%d", slotIdx), "us100-ev519-mintai-v1", reward); err != nil {
+			pkts, err := grantItem(fmt.Sprintf("ev519_gift:%d", slotIdx), "us100-ev519-mintai-v1", reward)
+			if err != nil {
 				return nil, true, err
 			}
+			out = append(out, pkts...)
 			st.Ext.Ev519Made[slotIdx] = 1
 			if slotIdx < 8 {
 				st.Ext.Ev519Progress[slotIdx] = 150
@@ -818,17 +825,21 @@ func (w *worldSession) handleExtendedEventCommand(
 		kind := arg(1)
 		if kind == 1 || st.Ext.Ev599OnlineSec >= ev599DailyTargetSec {
 			if !st.Ext.Ev599ClaimedDaily && st.Ext.Ev599OnlineSec >= ev599DailyTargetSec {
-				if err := grantItem(fmt.Sprintf("ev599_daily:%s", day), "us100-ev599-daily-v1", ev599DailyReward); err != nil {
+				pkts, err := grantItem(fmt.Sprintf("ev599_daily:%s", day), "us100-ev599-daily-v1", ev599DailyReward)
+				if err != nil {
 					return nil, true, err
 				}
+				out = append(out, pkts...)
 				st.Ext.Ev599ClaimedDaily = true
 			}
 		}
 		if (kind == 2 || kind == 0) && !st.Ext.Ev599ClaimedWeekday && st.Ext.Ev599OnlineSec >= ev599WeekdayTargetSec {
 			wd := int(now.Weekday())
-			if err := grantItem(fmt.Sprintf("ev599_weekday:%s", day), "us100-ev599-weekday-v1", eventRewardItem{ev599WeekdayRewards[wd], 1}); err != nil {
+			pkts, err := grantItem(fmt.Sprintf("ev599_weekday:%s", day), "us100-ev599-weekday-v1", eventRewardItem{ev599WeekdayRewards[wd], 1})
+			if err != nil {
 				return nil, true, err
 			}
+			out = append(out, pkts...)
 			st.Ext.Ev599ClaimedWeekday = true
 		}
 		_ = w.saveEventUIState(*st)
@@ -836,6 +847,31 @@ func (w *worldSession) handleExtendedEventCommand(
 			outboundPacket{"event_599_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{arg(0), kind})},
 			ev599StatusPacket(st.Ext),
 		)
+		return out, true, nil
+
+	case uint32(protocol.EventIDWeeklyTimeAttendance): // 620
+		week := st.Ext.Ev620WeekKey
+		if st.Ext.Ev620OnlineSec >= ev620WeeklyTargetSec &&
+			st.Ext.Ev620ClaimedWeekKey != week &&
+			int(st.Ext.Ev620ClaimedWeeks) < len(ev620WeeklyRewards) {
+			stage := int(st.Ext.Ev620ClaimedWeeks)
+			pkts, err := grantItem(
+				fmt.Sprintf("ev620_week:%s:%d", week, stage),
+				"us100-ev620-weekly-v1",
+				eventRewardItem{Template: ev620WeeklyRewards[stage], Count: 1},
+			)
+			if err != nil {
+				return nil, true, err
+			}
+			out = append(out, pkts...)
+			st.Ext.Ev620ClaimedWeeks++
+			st.Ext.Ev620ClaimedWeekKey = week
+			_ = w.saveEventUIState(*st)
+		}
+		out = append(out, outboundPacket{
+			"event_620_ack", 1, cmdID,
+			protocol.EventActionSuccess(req.EventID, [10]uint32{uint32(st.Ext.Ev620ClaimedWeeks), arg(1)}),
+		})
 		return out, true, nil
 
 	case uint32(protocol.EventIDJarShop): // 615
@@ -871,14 +907,18 @@ func (w *worldSession) handleExtendedEventCommand(
 		if jarIdx >= 2 && jarIdx <= 4 {
 			st.Ext.Ev615JarCounts[jarIdx-2]++
 		}
-		if err := grantItem(fmt.Sprintf("ev615_draw:%d", st.Ext.Ev615TotalDraws), "us100-ev615-jar-v1", picked); err != nil {
+		pkts, err := grantItem(fmt.Sprintf("ev615_draw:%d", st.Ext.Ev615TotalDraws), "us100-ev615-jar-v1", picked)
+		if err != nil {
 			return nil, true, err
 		}
+		out = append(out, pkts...)
 		for i, reqCnt := range ev615MilestoneCounts {
 			if st.Ext.Ev615TotalDraws >= reqCnt && (st.Ext.Ev615MilestoneMask&(1<<i)) == 0 {
-				if err := grantItem(fmt.Sprintf("ev615_ms:%d", i), "us100-ev615-ms-v1", eventRewardItem{ev615MilestoneRewards[i], 1}); err != nil {
+				msPkts, err := grantItem(fmt.Sprintf("ev615_ms:%d", i), "us100-ev615-ms-v1", eventRewardItem{ev615MilestoneRewards[i], 1})
+				if err != nil {
 					return nil, true, err
 				}
+				out = append(out, msPkts...)
 				st.Ext.Ev615MilestoneMask |= 1 << i
 			}
 		}
@@ -892,9 +932,11 @@ func (w *worldSession) handleExtendedEventCommand(
 	case uint32(protocol.EventIDDnf17thBirthday): // 878
 		idx := arg(0)
 		if idx < 17 && !st.Ext.Ev878Claimed[idx] {
-			if err := grantItem(fmt.Sprintf("ev878_mission:%d", idx), "us100-ev878-birthday-v1", ev878Rewards[idx]); err != nil {
+			pkts, err := grantItem(fmt.Sprintf("ev878_mission:%d", idx), "us100-ev878-birthday-v1", ev878Rewards[idx])
+			if err != nil {
 				return nil, true, err
 			}
+			out = append(out, pkts...)
 			st.Ext.Ev878Claimed[idx] = true
 			if st.Ext.Ev878Progress[idx] < ev878MissionGoals[idx] {
 				st.Ext.Ev878Progress[idx] = ev878MissionGoals[idx]
@@ -910,9 +952,11 @@ func (w *worldSession) handleExtendedEventCommand(
 	case uint32(protocol.EventIDJobSupport): // 852
 		idx := arg(0)
 		if int(idx) < len(ev852NodeRewards) && st.Ext.Ev852Purchased[idx] == 0 {
-			if err := grantItem(fmt.Sprintf("ev852_node:%d", idx), "us100-ev852-support-v1", ev852NodeRewards[idx]); err != nil {
+			pkts, err := grantItem(fmt.Sprintf("ev852_node:%d", idx), "us100-ev852-support-v1", ev852NodeRewards[idx])
+			if err != nil {
 				return nil, true, err
 			}
+			out = append(out, pkts...)
 			st.Ext.Ev852Purchased[idx] = 1
 			_ = w.saveEventUIState(*st)
 		}
@@ -936,9 +980,11 @@ func (w *worldSession) handleExtendedEventCommand(
 					for slot := uint32(1); slot <= 25; slot++ {
 						reqLv := (slot-1)*2 + 1
 						if (targetLv == 0 || reqLv == targetLv) && uint32(lv) >= reqLv && (st.Ext.Ev516FreeMask&(uint64(1)<<slot)) == 0 {
-							if err := grantItem(fmt.Sprintf("ev516_claim:0:%d", slot), "us100-ev516-reward-v1", ev516FreeRewards[slot-1]); err != nil {
+							pkts, err := grantItem(fmt.Sprintf("ev516_claim:0:%d", slot), "us100-ev516-reward-v1", ev516FreeRewards[slot-1])
+							if err != nil {
 								return err
 							}
+							out = append(out, pkts...)
 							st.Ext.Ev516FreeMask |= uint64(1) << slot
 						}
 					}
@@ -946,9 +992,11 @@ func (w *worldSession) handleExtendedEventCommand(
 					for slot := uint32(1); slot <= 25; slot++ {
 						reqLv := slot * 2
 						if (targetLv == 0 || reqLv == targetLv) && uint32(lv) >= reqLv && (st.Ext.Ev516PlusMask&(uint64(1)<<slot)) == 0 {
-							if err := grantItem(fmt.Sprintf("ev516_claim:1:%d", slot), "us100-ev516-reward-v1", ev516PlusRewards[slot-1]); err != nil {
+							pkts, err := grantItem(fmt.Sprintf("ev516_claim:1:%d", slot), "us100-ev516-reward-v1", ev516PlusRewards[slot-1])
+							if err != nil {
 								return err
 							}
+							out = append(out, pkts...)
 							st.Ext.Ev516PlusMask |= uint64(1) << slot
 						}
 					}
@@ -956,9 +1004,11 @@ func (w *worldSession) handleExtendedEventCommand(
 					for slot := uint32(1); slot <= 5; slot++ {
 						reqLv := slot * 10
 						if uint32(lv) >= reqLv && (st.Ext.Ev516RoyalMask&(uint64(1)<<slot)) == 0 {
-							if err := grantItem(fmt.Sprintf("ev516_claim:2:%d", slot), "us100-ev516-reward-v1", ev516RoyalRewards[slot-1]); err != nil {
+							pkts, err := grantItem(fmt.Sprintf("ev516_claim:2:%d", slot), "us100-ev516-reward-v1", ev516RoyalRewards[slot-1])
+							if err != nil {
 								return err
 							}
+							out = append(out, pkts...)
 							st.Ext.Ev516RoyalMask |= uint64(1) << slot
 						}
 					}
@@ -1023,14 +1073,18 @@ func (w *worldSession) handleExtendedEventCommand(
 			for slot := uint32(1); slot <= 40; slot++ {
 				if (level == 0 || slot == level) && uint32(lv) >= slot {
 					if track == 0 && (st.Ext.Ev802FreeMask&(uint64(1)<<slot)) == 0 {
-						if err := grantItem(fmt.Sprintf("ev802_claim:0:%d", slot), "us100-ev802-reward-v1", eventRewardItem{ev802FreeRewards[slot-1], 1}); err != nil {
+						pkts, err := grantItem(fmt.Sprintf("ev802_claim:0:%d", slot), "us100-ev802-reward-v1", eventRewardItem{ev802FreeRewards[slot-1], 1})
+						if err != nil {
 							return nil, true, err
 						}
+						out = append(out, pkts...)
 						st.Ext.Ev802FreeMask |= uint64(1) << slot
 					} else if track == 1 && (st.Ext.Ev802PaidMask&(uint64(1)<<slot)) == 0 {
-						if err := grantItem(fmt.Sprintf("ev802_claim:1:%d", slot), "us100-ev802-reward-v1", eventRewardItem{ev802PaidRewards[slot-1], 1}); err != nil {
+						pkts, err := grantItem(fmt.Sprintf("ev802_claim:1:%d", slot), "us100-ev802-reward-v1", eventRewardItem{ev802PaidRewards[slot-1], 1})
+						if err != nil {
 							return nil, true, err
 						}
+						out = append(out, pkts...)
 						st.Ext.Ev802PaidMask |= uint64(1) << slot
 					}
 				}
