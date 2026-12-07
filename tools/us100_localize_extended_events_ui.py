@@ -44,96 +44,14 @@ DEFAULT_BACKUP_DIR = ROOT / "runtime" / "ext-event-ui-backup"
 DEFAULT_PREVIEW_DIR = ROOT / "runtime" / "ext-event-ui-preview"
 
 
-def split_img_lenient(data: bytes) -> list[atlas.Frame | int]:
-    """Parse Neople v2 IMG frames, tolerating benign trailing padding bytes."""
-    if data[:16] != b"Neople Img File\0" or len(data) < 32:
-        raise ValueError("not a Neople image")
-    table, _, version, count = struct.unpack_from("<4I", data, 16)
-    if version != 2 or count > 4096 or table > 36 * count or 32 + table > len(data):
-        raise ValueError(f"unsupported v2 image header: ver={version} cnt={count}")
-    pos, pixels = 32, 32 + table
-    frames: list[atlas.Frame | int] = []
-    for i in range(count):
-        kind, comp = struct.unpack_from("<II", data, pos)
-        if kind == 17:
-            frames.append(comp)
-            pos += 8
-            continue
-        if kind not in (14, 15, 16) or pos + 36 > 32 + table:
-            raise ValueError(f"frame {i} format: {kind}")
-        size, = struct.unpack_from("<I", data, pos + 16)
-        if size > len(data) - pixels:
-            raise ValueError(f"frame {i} payload truncated")
-        frames.append(atlas.Frame(data[pos : pos + 36], data[pixels : pixels + size]))
-        pos += 36
-        pixels += size
-    if pos != 32 + table or pixels > len(data):
-        raise ValueError("corrupted image layout")
-    return frames
-
-
 def patch_npk_in_place_ext(
     src_path: Path,
     img_specs: dict[str, dict[int, Callable[[Image.Image], Image.Image]]],
+    *,
+    stats: dict[str, int] | None = None,
 ) -> tuple[bytes, list[tuple[str, int, Image.Image]]]:
-    """In-place NPK frame patcher supporting both exact and trailing-padded v2 IMGs."""
-    orig_bytes = src_path.read_bytes()
-    buf = bytearray(orig_bytes)
-    rows = atlas.index(src_path)
-    spans: list[tuple[int, int]] = []
-    preview_items: list[tuple[str, int, Image.Image]] = []
-    seen_member_offsets: set[int] = set()
-
-    for img_name, frame_patchers in img_specs.items():
-        key = img_name.casefold()
-        if key not in rows:
-            raise KeyError(f"{img_name} not found in {src_path.name}")
-        member_off, member_len = rows[key]
-        if member_off in seen_member_offsets:
-            continue
-        seen_member_offsets.add(member_off)
-
-        raw_img = orig_bytes[member_off : member_off + member_len]
-        table_len, = struct.unpack_from("<I", raw_img, 16)
-        frames = split_img_lenient(raw_img)
-        cursor = member_off + 32 + table_len
-        for idx, frame in enumerate(frames):
-            if not isinstance(frame, atlas.Frame):
-                continue
-            start = cursor
-            end = start + len(frame.raw)
-            cursor = end
-            if idx not in frame_patchers:
-                continue
-            if orig_bytes[start:end] != frame.raw:
-                raise AssertionError(f"byte offset mismatch for {img_name} #{idx}")
-            fn = frame_patchers[idx]
-            orig_im = frame.image().convert("RGBA")
-            updated_im = fn(orig_im.copy())
-            compact_fn = getattr(fn, "compact_fallback", None)
-            compact_cands = compact_fn(orig_im.copy()) if compact_fn else None
-            fitted_blob, decoded_im = eui.fit_frame_in_place(frame, updated_im, compact_cands)
-            buf[start:end] = fitted_blob
-            spans.append((start, end))
-            preview_items.append((img_name, idx, decoded_im))
-        if cursor > member_off + member_len:
-            raise AssertionError(f"IMG overflow for {img_name}")
-
-    if len(buf) != len(orig_bytes):
-        raise AssertionError("NPK total length changed")
-    pos = 0
-    for left, right in sorted(spans):
-        if left < pos:
-            raise AssertionError("overlapping frame spans")
-        if buf[pos:left] != orig_bytes[pos:left]:
-            raise AssertionError(f"unexpected byte mutation outside spans at {pos}..{left}")
-        pos = right
-    if buf[pos:] != orig_bytes[pos:]:
-        raise AssertionError(f"unexpected trailing byte mutation at {pos}..")
-    result = bytes(buf)
-    if not eui.verify_npk_header_sha256(result):
-        raise AssertionError(f"NPK header SHA-256 verification failed for {src_path.name}")
-    return result, preview_items
+    """In-place NPK frame patcher supporting IMG-level lossless slack pooling and trailing-padded v2 IMGs."""
+    return eui.patch_npk_in_place(src_path, img_specs, lenient=True, stats=stats)
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +187,7 @@ def make_clear_btn(
     text: str,
     fill: tuple[int, int, int, int],
     *,
-    bg_mode: str = "solid",
+    bg_mode: str = "edge_v",
     keep: tuple[int, int, int, int] = (3, 3, 3, 3),
     max_size: int = 13,
     stroke_fill: tuple[int, int, int, int] | None = None,
@@ -556,12 +474,32 @@ def _build_519_mintai() -> dict[str, dict[int, Callable[[Image.Image], Image.Ima
         (14, 23, "腰部"),
         (15, 24, "捕梦网"),
     ]
+    def _patch_519_main_f0(im: Image.Image) -> Image.Image:
+        out = im.copy().convert("RGBA")
+        # Cream parchment top banner (y=6..47), uniform cream (231, 218, 202) at y=47..49
+        eui.inpaint_box(out, (70, 6, 344, 47), pad=1, feather=1)
+        eui.draw_fitted_text(
+            out, (70, 6, 344, 45), "给敏泰的礼物",
+            gradient_fill=((255, 248, 224, 255), (255, 206, 152, 255)),
+            stroke_fill=(172, 62, 40, 255), stroke_width=2,
+            soft_shadow=(0, 2, 2, (110, 38, 24, 150)),
+            max_size=26, min_size=16, bold=True,
+        )
+        # White notched ribbon runs strictly y=50..63 (solid (248, 244, 240))
+        eui.fill_sampled_bg(out, (122, 50, 272, 63), mode="solid", color=(248, 244, 240, 255))
+        eui.draw_fitted_text(
+            out, (122, 50, 272, 63), "长期开放",
+            fill=(118, 36, 26, 255), max_size=11, min_size=9, bold=True,
+        )
+        eui.inpaint_box(out, (24, 64, 382, 95), pad=2, feather=2)
+        eui.draw_fitted_text(
+            out, (24, 64, 382, 95), "暴风雪山的居民正在为敏泰准备圣诞礼物！\n快去帮帮他们一起制作吧！",
+            fill=(74, 92, 98, 255), max_size=11, min_size=9, line_spacing=1, bold=True,
+        )
+        return out
+
     main: dict[int, Callable[[Image.Image], Image.Image]] = {
-        0: make_rects_patcher([
-            ((78, 6, 336, 46), "给敏泰的礼物", {"bg_mode": "edge_h", "fill": (255, 242, 196, 255), "stroke_fill": (182, 74, 48, 255), "stroke_width": 2, "max_size": 26}),
-            ((118, 44, 276, 62), "长期开放", {"bg_mode": "solid", "bg_color": (255, 255, 255, 255), "fill": (118, 36, 26, 255), "max_size": 12}),
-            ((24, 62, 382, 93), "暴风雪山的居民正在为敏泰准备圣诞礼物！\n快去帮帮他们一起制作吧！", {"bg_mode": "solid", "bg_color": (236, 226, 217, 255), "fill": (74, 92, 98, 255), "max_size": 11, "line_spacing": 1}),
-        ]),
+        0: _patch_519_main_f0,
         26: make_label_patcher("制作完成", (110, 246, 86, 255), stroke_fill=(24, 54, 16, 255), max_size=12),
         27: make_label_patcher("制作完成", (110, 246, 86, 255), stroke_fill=(24, 54, 16, 255), max_size=12),
         47: make_label_patcher("制作礼物", (255, 248, 232, 255), stroke_fill=(68, 46, 28, 255), max_size=12),
@@ -590,10 +528,15 @@ def _build_519_mintai() -> dict[str, dict[int, Callable[[Image.Image], Image.Ima
 
     cal: dict[int, Callable[[Image.Image], Image.Image]] = {
         0: make_rects_patcher([
-            ((12, 6, 256, 42), "给敏泰的礼物", {"bg_mode": "edge_h", "fill": (255, 242, 196, 255), "stroke_fill": (182, 74, 48, 255), "stroke_width": 2, "max_size": 22}),
-            ((58, 44, 206, 64), "长期开放", {"bg_mode": "solid", "bg_color": (255, 255, 255, 255), "fill": (118, 36, 26, 255), "max_size": 11}),
-            ((14, 92, 174, 198), "大家正准备送给敏泰一套新衣！\n你能来搭把手吗？\n在推荐地下城击败怪物收集材料\n一起制作温暖礼物吧！", {"bg_mode": "solid", "bg_color": (244, 240, 232, 255), "fill": (74, 52, 34, 255), "max_size": 11, "auto_wrap": True}),
-            ((52, 224, 214, 244), "主要奖励", {"bg_mode": "solid", "bg_color": (122, 42, 38, 255), "fill": (255, 224, 164, 255), "max_size": 12}),
+            ((12, 6, 256, 44), "给敏泰的礼物", {
+                "bg_mode": "inpaint",
+                "gradient_fill": ((255, 248, 224, 255), (255, 206, 152, 255)),
+                "stroke_fill": (172, 62, 40, 255), "stroke_width": 2,
+                "soft_shadow": (0, 2, 2, (110, 38, 24, 150)), "max_size": 22,
+            }),
+            ((62, 50, 200, 64), "长期开放", {"bg_mode": "solid", "bg_color": (248, 244, 240, 255), "fill": (118, 36, 26, 255), "max_size": 11}),
+            ((14, 92, 178, 198), "大家正准备送给敏泰一套新衣！\n你能来搭把手吗？\n在推荐地下城击败怪物收集材料\n一起制作温暖礼物吧！", {"bg_mode": "inpaint", "fill": (74, 52, 34, 255), "max_size": 11, "auto_wrap": True}),
+            ((52, 220, 214, 248), "主要奖励", {"bg_mode": "inpaint_text", "thresh": 22, "dilate": 2, "fill": (255, 226, 168, 255), "soft_shadow": (0, 1, 1, (64, 18, 16, 160)), "max_size": 12}),
         ]),
         **fn_group(
             [1, 2, 3],
@@ -612,19 +555,69 @@ def _build_519_mintai() -> dict[str, dict[int, Callable[[Image.Image], Image.Ima
 # ---------------------------------------------------------------------------
 
 def _build_514_valentine() -> dict[str, dict[int, Callable[[Image.Image], Image.Image]]]:
+    def _sweet_mask(roi: np.ndarray) -> np.ndarray:
+        r = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        b = roi[:, :, 2].astype(np.int16)
+        # Target bright pastel pink/cream letters ("A SWEET SURPRISE") while leaving chocolate canopy untouched
+        return (r > 192) & ((g > 150) | (b > 170)) & ((r + g + b) > 500)
+
+    def _pill_light_mask(roi: np.ndarray) -> np.ndarray:
+        return (roi[:, :, 0].astype(np.int16) + roi[:, :, 1].astype(np.int16) + roi[:, :, 2].astype(np.int16)) > 360
+
+    def _patch_514_main_f0(im: Image.Image) -> Image.Image:
+        out = im.copy().convert("RGBA")
+        eui.inpaint_text_mask(out, (62, 4, 488, 54), mask_fn=_sweet_mask, dilate=4)
+        eui.draw_fitted_text(
+            out, (62, 4, 488, 52), "甜蜜惊喜糖果机",
+            gradient_fill=((255, 240, 226, 255), (255, 194, 214, 255)),
+            stroke_fill=(76, 30, 18, 255), stroke_width=2,
+            soft_shadow=(0, 2, 2, (46, 16, 8, 170)), max_size=28, min_size=18,
+        )
+        eui.inpaint_text_mask(out, (194, 57, 350, 77), mask_fn=_pill_light_mask, dilate=2)
+        eui.draw_fitted_text(out, (192, 57, 352, 77), "长期开放", fill=(255, 226, 200, 255), max_size=12)
+        eui.inpaint_box(out, (262, 166, 476, 215), pad=2, feather=2)
+        eui.draw_fitted_text(out, (264, 168, 474, 189), "今日剩余可获取礼物次数", fill=(236, 196, 152, 255), max_size=11, align="left")
+        eui.draw_fitted_text(out, (264, 191, 474, 214), "距离下次获得还需通关", fill=(236, 196, 152, 255), max_size=11, align="left")
+        for box, text, kw in [
+            ((272, 96, 524, 120), "巧克力礼盒一览", {"bg_mode": "inpaint", "fill": (255, 210, 142, 255), "max_size": 15}),
+            ((268, 215, 528, 234), "每日最多可获取 5 次礼物", {"bg_mode": "inpaint", "fill": (200, 166, 134, 255), "max_size": 11}),
+            ((272, 252, 524, 276), "限定表情一览", {"bg_mode": "inpaint", "fill": (255, 210, 142, 255), "max_size": 15}),
+            ((268, 278, 418, 297), "当前礼物点数", {"bg_mode": "inpaint", "fill": (255, 204, 134, 255), "max_size": 12, "align": "right"}),
+            ((268, 298, 528, 320), "每领取 1 次礼物可获得 1 点礼物点数", {"bg_mode": "inpaint", "fill": (200, 166, 134, 255), "max_size": 11}),
+            ((6, 437, 144, 458), "可抽取礼物次数", {"bg_mode": "inpaint", "fill": (255, 208, 148, 255), "max_size": 12, "align": "right"}),
+        ]:
+            eui.patch_rect(out, box, text, **kw)
+        return out
+
+    def _patch_514_cal_f0(im: Image.Image) -> Image.Image:
+        out = im.copy().convert("RGBA")
+        # 514_cal width is 314px ("A SWEET SURPRISE" extends x=5..311)
+        eui.inpaint_text_mask(out, (2, 2, 314, 52), mask_fn=_sweet_mask, dilate=4)
+        eui.draw_fitted_text(
+            out, (8, 4, 306, 46), "甜蜜惊喜糖果机",
+            gradient_fill=((255, 240, 226, 255), (255, 194, 214, 255)),
+            stroke_fill=(76, 30, 18, 255), stroke_width=2,
+            soft_shadow=(0, 2, 2, (46, 16, 8, 170)), max_size=24, min_size=15,
+        )
+        eui.inpaint_text_mask(out, (94, 51, 220, 70), mask_fn=_pill_light_mask, dilate=2)
+        eui.draw_fitted_text(out, (92, 51, 222, 70), "长期开放", fill=(255, 214, 188, 255), max_size=11)
+        eui.inpaint_box(out, (18, 86, 296, 110), pad=2, feather=2)
+        eui.draw_fitted_text(
+            out, (18, 86, 296, 110), "快来品尝甜蜜好礼吧！",
+            fill=(255, 248, 232, 255), stroke_fill=(152, 24, 68, 220), stroke_width=1,
+            soft_shadow=(0, 1, 1, (90, 12, 36, 140)), max_size=14,
+        )
+        for box, text, kw in [
+            ((12, 123, 134, 144), "1. 8种巧克力", {"bg_mode": "inpaint", "fill": (255, 236, 204, 255), "max_size": 11}),
+            ((138, 123, 286, 144), "2. 8种表情礼盒", {"bg_mode": "inpaint", "fill": (255, 236, 204, 255), "max_size": 11}),
+            ((14, 236, 294, 300), "通关推荐地下城即可赢取礼物！\n还有情人节限定表情礼盒等你兑换！", {"bg_mode": "inpaint", "fill": (255, 224, 206, 255), "max_size": 11}),
+        ]:
+            eui.patch_rect(out, box, text, **kw)
+        return out
+
     main_patch: dict[int, Callable[[Image.Image], Image.Image]] = {
-        0: make_rects_patcher([
-            ((62, 6, 488, 52), "甜蜜惊喜糖果机", {"bg_mode": "edge_h", "fill": (255, 232, 212, 255), "stroke_fill": (82, 34, 24, 255), "stroke_width": 2, "max_size": 28}),
-            ((192, 57, 352, 77), "长期开放", {"bg_mode": "solid", "fill": (255, 226, 200, 255), "max_size": 12}),
-            ((272, 96, 524, 120), "巧克力礼盒一览", {"bg_mode": "solid", "fill": (255, 210, 142, 255), "max_size": 15}),
-            ((264, 169, 474, 190), "今日剩余可获取礼物次数", {"bg_mode": "solid", "fill": (236, 196, 152, 255), "max_size": 11, "align": "left"}),
-            ((264, 191, 474, 214), "距离下次获得还需通关", {"bg_mode": "solid", "fill": (236, 196, 152, 255), "max_size": 11, "align": "left"}),
-            ((268, 215, 528, 234), "每日最多可获取 5 次礼物", {"bg_mode": "solid", "fill": (200, 166, 134, 255), "max_size": 11}),
-            ((272, 252, 524, 276), "限定表情一览", {"bg_mode": "solid", "fill": (255, 210, 142, 255), "max_size": 15}),
-            ((268, 279, 415, 297), "当前礼物点数", {"bg_mode": "solid", "fill": (255, 204, 134, 255), "max_size": 12, "align": "right"}),
-            ((268, 299, 528, 315), "每领取 1 次礼物可获得 1 点礼物点数", {"bg_mode": "solid", "fill": (200, 166, 134, 255), "max_size": 11}),
-            ((6, 437, 144, 458), "可抽取礼物次数", {"bg_mode": "row_lr", "fill": (255, 208, 148, 255), "max_size": 12, "align": "right"}),
-        ]),
+        0: _patch_514_main_f0,
         **fn_group(
             [4, 5, 6],
             make_clear_btn("抽取 1 次", (255, 255, 255, 255), keep=(5, 4, 5, 4), max_size=13, stroke_fill=(136, 38, 48, 255)),
@@ -655,14 +648,7 @@ def _build_514_valentine() -> dict[str, dict[int, Callable[[Image.Image], Image.
         36: make_bottom_label_patcher("6 积分", box=(2, 57, 64, 78), fill=(255, 240, 210, 255), stroke_fill=(64, 34, 16, 255), max_size=11),
     }
     cal_patch: dict[int, Callable[[Image.Image], Image.Image]] = {
-        0: make_rects_patcher([
-            ((8, 4, 288, 42), "甜蜜惊喜糖果机", {"bg_mode": "edge_h", "fill": (255, 232, 212, 255), "stroke_fill": (82, 34, 24, 255), "stroke_width": 2, "max_size": 23}),
-            ((92, 51, 222, 70), "长期开放", {"bg_mode": "solid", "fill": (255, 214, 188, 255), "max_size": 11}),
-            ((20, 88, 278, 116), "快来品尝甜蜜好礼吧！", {"bg_mode": "solid", "bg_color": (232, 46, 108, 255), "fill": (255, 246, 230, 255), "max_size": 13}),
-            ((12, 123, 134, 144), "1. 8种巧克力", {"bg_mode": "solid", "fill": (255, 236, 204, 255), "max_size": 11}),
-            ((138, 123, 286, 144), "2. 8种表情礼盒", {"bg_mode": "solid", "fill": (255, 236, 204, 255), "max_size": 11}),
-            ((14, 236, 294, 300), "通关推荐地下城即可赢取礼物！\n还有情人节限定表情礼盒等你兑换！", {"bg_mode": "edge_v", "fill": (255, 224, 206, 255), "max_size": 11}),
-        ]),
+        0: _patch_514_cal_f0,
         **fn_group(
             [1, 2, 3],
             make_clear_btn("前往领取礼物", (255, 255, 255, 255), keep=(5, 4, 5, 4), max_size=13, stroke_fill=(136, 38, 48, 255)),
@@ -684,15 +670,17 @@ def _build_514_valentine() -> dict[str, dict[int, Callable[[Image.Image], Image.
 def _build_320_assault() -> dict[str, dict[int, Callable[[Image.Image], Image.Image]]]:
     def _patch_f0(im: Image.Image) -> Image.Image:
         out = im.copy().convert("RGBA")
-        # 1. Title canopy (preserve cyber grid edges smoothly)
-        _feathered_banner_fill(out, (8, 4, 274, 48), pad_x=10, feather_x=14, feather_y=4)
+        # 1. Title canopy (selective harmonic inpainting preserves glowing cyber grid & border cleanly)
+        eui.inpaint_box(out, (8, 4, 274, 48), pad=3, feather=3, border_median=5)
         eui.draw_fitted_text(
             out, (10, 6, 272, 46), "合金战士起航准备",
-            fill=(248, 254, 255, 255), stroke_fill=(26, 20, 68, 255), stroke_width=2,
+            gradient_fill=((255, 255, 255, 255), (166, 244, 255, 255)),
+            stroke_fill=(22, 18, 64, 255), stroke_width=2,
+            soft_shadow=(0, 2, 2, (16, 128, 168, 150)),
             max_size=24, min_size=14, align="center", bold=True,
         )
         # 2. Sub-date strip
-        _feathered_banner_fill(out, (16, 49, 266, 74), pad_x=10, feather_x=14, feather_y=2)
+        eui.inpaint_text_mask(out, (16, 49, 266, 74), thresh=26, dilate=2)
         eui.draw_fitted_text(
             out, (20, 50, 262, 73), "长期开放",
             fill=(178, 232, 240, 255), stroke_fill=(10, 24, 34, 255), stroke_width=1,
@@ -761,40 +749,44 @@ def _build_320_assault() -> dict[str, dict[int, Callable[[Image.Image], Image.Im
 def _build_518_himan() -> dict[str, dict[int, Callable[[Image.Image], Image.Image]]]:
     def _patch_roadmap_f0(im: Image.Image) -> Image.Image:
         out = im.copy().convert("RGBA")
-        # Blend title & date strictly left of Himan Stella's hair (x < 284)
-        _feathered_banner_fill(out, (62, 4, 282, 46), pad_x=24, feather_x=18, feather_y=4)
+        # Blend title & date strictly left of Himan Stella's hair (x < 284) preserving forest light rays
+        eui.inpaint_box(out, (62, 4, 282, 46), pad=3, feather=4, border_median=5)
         eui.draw_fitted_text(
-            out, (66, 5, 278, 44), "新绿之路",
-            fill=(230, 255, 194, 255), stroke_fill=(24, 62, 22, 255), stroke_width=2,
+            out, (66, 5, 278, 44), "新绿之路", font_style="serif",
+            gradient_fill=((244, 255, 210, 255), (168, 244, 134, 255)),
+            stroke_fill=(20, 56, 18, 255), stroke_width=2,
+            soft_shadow=(0, 2, 2, (16, 48, 12, 160)),
             max_size=28, min_size=16, align="center", bold=True,
         )
-        _feathered_banner_fill(out, (54, 48, 294, 71), pad_x=18, feather_x=14, feather_y=2)
+        eui.inpaint_text_mask(out, (54, 48, 294, 71), thresh=24, dilate=2)
         eui.draw_fitted_text(
             out, (58, 49, 286, 70), "长期开放",
             fill=(226, 250, 198, 255), stroke_fill=(20, 42, 20, 255), stroke_width=1,
             max_size=11, min_size=9, align="center", bold=True,
         )
-        # Centered label inside the dark ornamental vine pill (146..242, 85..104)
         eui.patch_rect(
             out, (150, 86, 240, 103), "持有自然音符",
-            bg_mode="solid", bg_color=(18, 31, 25, 255), fill=(236, 250, 216, 255),
+            bg_mode="inpaint", fill=(236, 250, 216, 255),
             max_size=12, min_size=9, align="center", bold=True,
         )
         return out
 
     def _patch_cal_f0(im: Image.Image) -> Image.Image:
         out = im.copy().convert("RGBA")
-        _feathered_banner_fill(out, (28, 3, 234, 46), pad_x=18, feather_x=16, feather_y=4)
+        eui.inpaint_box(out, (28, 3, 234, 52), pad=2, feather=4, border_median=5)
         eui.draw_fitted_text(
-            out, (30, 4, 232, 45), "新绿之路",
-            fill=(232, 255, 198, 255), stroke_fill=(26, 66, 22, 255), stroke_width=2,
+            out, (30, 4, 232, 48), "新绿之路", font_style="serif",
+            gradient_fill=((244, 255, 210, 255), (168, 244, 134, 255)),
+            stroke_fill=(22, 60, 18, 255), stroke_width=2,
+            soft_shadow=(0, 2, 2, (16, 48, 12, 160)),
             max_size=24, min_size=14, align="center", bold=True,
         )
         for box, text, kw in [
-            ((10, 50, 250, 76), "长期开放", {"bg_mode": "solid", "bg_color": (46, 86, 28, 255), "fill": (222, 248, 196, 255), "max_size": 11}),
-            ((12, 80, 250, 148), "冒险家！要一起走上新绿之路吗！？\n在推荐地下城击败最终领主怪物\n即可获得【自然音符】！", {"bg_mode": "solid", "bg_color": (216, 222, 198, 255), "fill": (52, 72, 34, 255), "max_size": 11, "auto_wrap": True}),
-            ((46, 158, 214, 184), "希曼·斯特拉商店主要奖励", {"bg_mode": "solid", "bg_color": (24, 44, 34, 255), "fill": (204, 246, 134, 255), "max_size": 11}),
-            ((22, 184, 238, 226), "获得的自然音符可在路线图中\n兑换各种丰厚成长奖励！", {"bg_mode": "solid", "bg_color": (24, 44, 34, 255), "fill": (226, 234, 218, 255), "max_size": 11}),
+            # Dark olive date bar runs cleanly y=60..79 with exact color (47, 99, 33)
+            ((10, 60, 250, 79), "长期开放", {"bg_mode": "solid", "bg_color": (47, 99, 33, 255), "fill": (222, 248, 196, 255), "max_size": 11}),
+            ((12, 83, 250, 148), "冒险家！要一起走上新绿之路吗！？\n在推荐地下城击败最终领主怪物\n即可获得【自然音符】！", {"bg_mode": "inpaint", "fill": (52, 72, 34, 255), "max_size": 11, "auto_wrap": True}),
+            ((52, 158, 218, 184), "希曼·斯特拉商店主要奖励", {"bg_mode": "inpaint_text", "thresh": 22, "fill": (204, 246, 134, 255), "max_size": 11}),
+            ((38, 184, 240, 228), "获得的自然音符可在路线图中\n兑换各种丰厚成长奖励！", {"bg_mode": "inpaint_text", "thresh": 22, "dilate": 2, "fill": (226, 234, 218, 255), "max_size": 11}),
         ]:
             eui.patch_rect(out, box, text, **kw)
         return out
@@ -838,8 +830,13 @@ def _build_413_newbie() -> dict[str, dict[int, Callable[[Image.Image], Image.Ima
     grn_em = (68, 152, 54, 255)
     main: dict[int, Callable[[Image.Image], Image.Image]] = {
         0: make_rects_patcher([
-            ((18, 4, 368, 34), "新手狂欢：好友击掌！", {"bg_mode": "edge_h", "fill": (255, 240, 154, 255), "stroke_fill": (28, 52, 98, 255), "stroke_width": 2, "max_size": 20}),
-            ((154, 36, 232, 53), "第 5 季", {"bg_mode": "solid", "fill": (255, 255, 255, 255), "max_size": 11}),
+            ((18, 4, 368, 34), "新手狂欢：好友击掌！", {
+                "bg_mode": "inpaint_text", "thresh": 28, "dilate": 2,
+                "gradient_fill": ((255, 246, 174, 255), (255, 212, 92, 255)),
+                "stroke_fill": (24, 46, 94, 255), "stroke_width": 2,
+                "soft_shadow": (0, 1, 2, (16, 32, 72, 150)), "max_size": 20,
+            }),
+            ((154, 36, 232, 53), "第 5 季", {"bg_mode": "inpaint_text", "thresh": 24, "fill": (255, 255, 255, 255), "max_size": 11}),
         ]),
         1: make_rects_patcher([
             ((86, 4, 288, 22), "活动参与奖励", {"bg_mode": "edge_h", "fill": hdr_w, "max_size": 12}),
@@ -913,16 +910,44 @@ def _build_413_newbie() -> dict[str, dict[int, Callable[[Image.Image], Image.Ima
         ),
         15: make_bottom_label_patcher("已完成", box=(186, 4, 266, 32), fill=(255, 255, 255, 255), stroke_fill=(24, 48, 96, 255), max_size=13),
     }
+    def _newbie_title_mask(roi: np.ndarray) -> np.ndarray:
+        r = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        b = roi[:, :, 2].astype(np.int16)
+        return ((r > 165) & (g > 145)) | ((b > 195) & (g > 140))
+
+    def _patch_413_cal_f0(im: Image.Image) -> Image.Image:
+        out = im.copy().convert("RGBA")
+        eui.patch_rect(out, (112, 6, 180, 20), "第 5 季", bg_mode="inpaint_text", thresh=24, fill=hdr_w, max_size=10)
+        eui.patch_rect(
+            out, (36, 16, 256, 69), "新手狂欢：好友击掌！",
+            bg_mode="inpaint_text", mask_fn=_newbie_title_mask, dilate=3,
+            gradient_fill=((255, 248, 176, 255), (170, 224, 255, 255)),
+            stroke_fill=(24, 46, 94, 255), stroke_width=2,
+            soft_shadow=(0, 2, 2, (16, 32, 72, 150)), max_size=21,
+        )
+        eui.patch_rect(out, (74, 74, 218, 92), "长期开放", bg_mode="inpaint_text", thresh=20, dilate=2, fill=hdr_w, max_size=11)
+        eui.patch_rect(out, (14, 100, 198, 120), "好友结伴活动", bg_mode="inpaint", fill=(24, 54, 82, 255), max_size=12, align="left")
+        # Clear Card 1 white body plus narrow white sliver overlapping "wbie" beside portrait
+        eui.fill_sampled_bg(out, (16, 124, 195, 222), mode="solid", color=(255, 255, 255, 255))
+        eui.inpaint_text_mask(out, (194, 180, 212, 214), thresh=26, dilate=2)
+        eui.draw_fitted_text(
+            out, (16, 124, 196, 222),
+            "快与新手冒险家互加好友！\n每次成为好友均可获\n【活动金绿柱石】奖励，\n新手好友完成周常还将额外获赠！",
+            fill=dark_b, max_size=10, align="left", auto_wrap=True,
+        )
+        eui.patch_rect(out, (14, 233, 210, 253), "新手组队活动", bg_mode="inpaint", fill=(20, 66, 44, 255), max_size=12, align="left")
+        # Clean faint 'participating' text tucked below right-side sprout icon without touching icon
+        eui.fill_sampled_bg(out, (226, 316, 246, 342), mode="solid", color=(255, 255, 255, 255))
+        eui.patch_rect(
+            out, (12, 257, 232, 358),
+            "通关指定地下城，老手可获【温暖问候】、\n新手可获【萌芽新绿】！\n参与升级活动也能共同赢取丰厚奖励！",
+            bg_mode="solid", bg_color=(255, 255, 255, 255), fill=dark_b, max_size=10, align="left", auto_wrap=True,
+        )
+        return out
+
     cal: dict[int, Callable[[Image.Image], Image.Image]] = {
-        0: make_rects_patcher([
-            ((112, 6, 180, 20), "第 5 季", {"bg_mode": "solid", "fill": hdr_w, "max_size": 10}),
-            ((30, 20, 260, 62), "新手狂欢：好友击掌！", {"bg_mode": "edge_h", "fill": (255, 240, 154, 255), "stroke_fill": (28, 52, 98, 255), "stroke_width": 2, "max_size": 21}),
-            ((80, 66, 210, 82), "长期开放", {"bg_mode": "solid", "fill": hdr_w, "max_size": 11}),
-            ((14, 92, 166, 112), "好友结伴活动", {"bg_mode": "edge_h", "fill": (24, 54, 82, 255), "max_size": 12, "align": "left"}),
-            ((12, 118, 198, 232), "快与新手冒险家互加好友！\n每次成为好友均可获\n【活动金绿柱石】奖励，\n新手好友完成周常还将额外获赠！", {"bg_mode": "solid", "fill": dark_b, "max_size": 10, "align": "left", "auto_wrap": True}),
-            ((14, 248, 166, 268), "新手组队活动", {"bg_mode": "edge_h", "fill": (20, 66, 44, 255), "max_size": 12, "align": "left"}),
-            ((12, 274, 212, 358), "通关指定地下城，老手可获【温暖问候】、\n新手可获【萌芽新绿】！\n参与升级活动也能共同赢取丰厚奖励！", {"bg_mode": "solid", "fill": dark_b, "max_size": 10, "align": "left", "auto_wrap": True}),
-        ]),
+        0: _patch_413_cal_f0,
     }
     return {
         "sprite/live/event/univ/2022/1108_newbie/1108_newbie_evenui.img": main,
@@ -976,16 +1001,129 @@ def _build_617_bits() -> dict[str, dict[int, Callable[[Image.Image], Image.Image
 # ---------------------------------------------------------------------------
 
 def _build_620_dalbi() -> dict[str, dict[int, Callable[[Image.Image], Image.Image]]]:
+    def _dalbi_purple_title_mask(roi: np.ndarray) -> np.ndarray:
+        r = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        b = roi[:, :, 2].astype(np.int16)
+        is_white_script = (r > 205) & (g > 190) & (b > 205)
+        return (r < 165) & (g < 120) & (b < 195) & (~is_white_script)
+
+    def _dalbi_bright_text_mask(roi: np.ndarray) -> np.ndarray:
+        r = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        b = roi[:, :, 2].astype(np.int16)
+        return (r + g + b) > 350
+
+    def _patch_620_event_f0(im: Image.Image) -> Image.Image:
+        out = im.copy().convert("RGBA")
+        # 1. Title: clean (70, 4, 211, 76) keeping Dalbi's hair/eyepatch (x >= 212) untouched,
+        # plus clear only bottom serif tip at (210, 56, 218, 76) using pink sample so no eyepatch bleeds in
+        eui.inpaint_text_mask(out, (70, 4, 211, 76), mask_fn=_dalbi_purple_title_mask, dilate=3)
+        arr_t = np.asarray(out).copy()
+        tip_roi = arr_t[36:76, 210:224]
+        tr = tip_roi[:, :, 0].astype(np.int16)
+        tg = tip_roi[:, :, 1].astype(np.int16)
+        tb = tip_roi[:, :, 2].astype(np.int16)
+        indigo_m = (tb > tr + 18) & (tr < 120) & (tg < 80)
+        if indigo_m.any():
+            dil_m = np.asarray(
+                Image.fromarray((indigo_m.astype(np.uint8) * 255), "L").filter(ImageFilter.MaxFilter(3))
+            ) > 128
+            pink_bg = np.median(arr_t[42:76, 198:208].reshape(-1, 4), axis=0).astype(np.uint8)
+            tip_roi[dil_m] = pink_bg
+            out = Image.fromarray(arr_t, "RGBA")
+        eui.draw_fitted_text(
+            out, (70, 3, 214, 74), "达尔维的\n秘密衣橱",
+            font_style="serif",
+            gradient_fill=((76, 22, 134, 255), (36, 10, 78, 255)),
+            stroke_fill=(255, 238, 252, 255), stroke_width=2,
+            soft_shadow=(0, 2, 2, (150, 42, 118, 135)),
+            max_size=26, min_size=18, line_spacing=2, bold=True,
+        )
+        # 2. Dark-rose pill runs strictly y=83..99 with solid interior (156, 65, 106)
+        eui.fill_sampled_bg(out, (60, 84, 236, 98), mode="solid", color=(156, 65, 106, 255))
+        eui.draw_fitted_text(
+            out, (58, 83, 238, 99), "长期开放",
+            fill=(255, 246, 252, 255),
+            soft_shadow=(0, 1, 1, (70, 18, 48, 160)),
+            max_size=11, min_size=9, bold=True,
+        )
+        # 3. Subtitle: preserve pink gradient glow & Dalbi shoulder/ribbon cleanly (y=101..142)
+        eui.inpaint_text_mask(out, (74, 100, 222, 120), thresh=22, dilate=2)
+        eui.inpaint_text_mask(out, (16, 118, 286, 142), thresh=22, dilate=2)
+        eui.draw_fitted_text(
+            out, (18, 100, 282, 142), "每周累计游玩DNF满 2 小时，\n即可领取达尔维珍藏的哥特萝莉装扮！",
+            fill=(255, 252, 255, 255), stroke_fill=(74, 20, 96, 235), stroke_width=1,
+            soft_shadow=(0, 1, 1, (54, 12, 72, 145)),
+            max_size=11, min_size=9, line_spacing=2, bold=True,
+        )
+        # 4. Middle section headers over faded gothic dress watermark (ZERO barcode streaks!)
+        eui.inpaint_text_mask(out, (94, 151, 206, 174), thresh=22, dilate=2)
+        eui.draw_fitted_text(
+            out, (80, 151, 220, 174), "本周累计在线时间",
+            fill=(242, 226, 255, 255),
+            soft_shadow=(0, 1, 2, (48, 22, 92, 165)),
+            max_size=13, min_size=10, bold=True,
+        )
+        eui.inpaint_text_mask(out, (74, 206, 224, 230), thresh=22, dilate=2)
+        eui.draw_rich_line(
+            out, (68, 205, 230, 230),
+            [("达尔维准备的", (255, 248, 255, 255)), ("礼物", (255, 224, 96, 255))],
+            size=14, soft_shadow=(0, 1, 2, (44, 18, 86, 175)),
+        )
+        eui.inpaint_text_mask(out, (54, 344, 244, 370), thresh=22, dilate=2)
+        eui.draw_fitted_text(
+            out, (50, 344, 248, 370), "可预览全职业装扮外观！",
+            fill=(240, 226, 255, 255),
+            soft_shadow=(0, 1, 2, (20, 14, 64, 185)),
+            max_size=12, min_size=10, bold=True,
+        )
+        # 5. Dark charcoal notice bar at bottom
+        eui.patch_rect(
+            out, (4, 408, 294, 444), "• 获得的装扮均为无法交易、合成、分解、染色状态。",
+            bg_mode="inpaint", fill=(212, 212, 220, 255), max_size=11, auto_wrap=True,
+        )
+        return out
+
+    def _patch_620_cal_f0(im: Image.Image) -> Image.Image:
+        out = im.copy().convert("RGBA")
+        # Title sits right of Dalbi (x >= 62) and left of "Secret" script (x <= 214)
+        eui.inpaint_text_mask(out, (62, 4, 214, 82), mask_fn=_dalbi_purple_title_mask, dilate=3)
+        eui.draw_fitted_text(
+            out, (62, 3, 214, 77), "达尔维的\n秘密衣橱",
+            font_style="serif",
+            gradient_fill=((76, 22, 134, 255), (36, 10, 78, 255)),
+            stroke_fill=(255, 238, 252, 255), stroke_width=2,
+            soft_shadow=(0, 2, 2, (150, 42, 118, 135)),
+            max_size=24, min_size=16, line_spacing=2, bold=True,
+        )
+        eui.fill_sampled_bg(out, (36, 84, 238, 98), mode="solid", color=(156, 65, 106, 255))
+        eui.draw_fitted_text(
+            out, (36, 83, 238, 99), "长期开放",
+            fill=(255, 246, 252, 255),
+            soft_shadow=(0, 1, 1, (70, 18, 48, 160)),
+            max_size=10, min_size=9, bold=True,
+        )
+        # Subtitle sits strictly below the pink-purple horizon (y=114..162)
+        eui.inpaint_text_mask(out, (8, 114, 270, 162), thresh=22, dilate=2)
+        eui.draw_fitted_text(
+            out, (10, 114, 268, 160), "每周累计游玩DNF满 2 小时，\n即可获取达尔维珍藏的哥特萝莉装扮！",
+            fill=(255, 252, 255, 255), stroke_fill=(74, 20, 96, 235), stroke_width=1,
+            soft_shadow=(0, 1, 1, (54, 12, 72, 145)),
+            max_size=11, min_size=9, line_spacing=2, bold=True,
+        )
+        eui.inpaint_text_mask(out, (12, 172, 206, 312), thresh=20, dilate=2)
+        eui.draw_fitted_text(
+            out, (12, 172, 206, 312),
+            "希尔斯将达尔维珍藏的装扮礼盒\n精心改制并作为礼物送给冒险家！\n\n每周只需游玩 2 小时（共 5 周），\n即可集齐无期限哥特萝莉装扮\n及灿烂的徽章自选礼盒！",
+            fill=(244, 232, 255, 255),
+            soft_shadow=(0, 1, 1, (38, 16, 78, 145)),
+            max_size=11, min_size=9, align="left", auto_wrap=True,
+        )
+        return out
+
     evt: dict[int, Callable[[Image.Image], Image.Image]] = {
-        0: make_rects_patcher([
-            ((66, 2, 226, 70), "达尔维的\n秘密衣橱", {"bg_mode": "edge_h", "fill": (48, 14, 92, 255), "stroke_fill": (255, 228, 246, 255), "stroke_width": 2, "max_size": 25, "line_spacing": 2}),
-            ((52, 72, 242, 97), "长期开放", {"bg_mode": "solid", "bg_color": (152, 60, 108, 255), "fill": (255, 242, 250, 255), "max_size": 11}),
-            ((10, 96, 290, 140), "每周累计游玩DNF满 2 小时，\n即可领取达尔维珍藏的哥特萝莉装扮！", {"bg_mode": "row_lr", "fill": (255, 252, 255, 255), "stroke_fill": (74, 20, 96, 255), "stroke_width": 1, "max_size": 11}),
-            ((78, 150, 220, 174), "本周累计在线时间", {"bg_mode": "row_lr", "fill": (255, 232, 250, 255), "max_size": 13}),
-            ((70, 204, 228, 229), "达尔维准备的礼物", {"bg_mode": "row_lr", "fill": (255, 236, 174, 255), "max_size": 14}),
-            ((48, 344, 244, 368), "可预览全职业装扮外观！", {"bg_mode": "row_lr", "fill": (244, 224, 255, 255), "max_size": 12}),
-            ((4, 406, 292, 444), "• 获得的装扮均为无法交易、合成、分解、染色状态。", {"bg_mode": "solid", "bg_color": (28, 28, 30, 255), "fill": (212, 212, 220, 255), "max_size": 11, "auto_wrap": True}),
-        ]),
+        0: _patch_620_event_f0,
         3: make_rects_patcher([
             ((24, 8, 274, 52), "本周参与已完成！\n每周四 06:00 后可再次参与。", {"bg_mode": "solid", "fill": (255, 238, 186, 255), "max_size": 13, "line_spacing": 3}),
         ]),
@@ -1018,12 +1156,7 @@ def _build_620_dalbi() -> dict[str, dict[int, Callable[[Image.Image], Image.Imag
         ]),
     }
     cal: dict[int, Callable[[Image.Image], Image.Image]] = {
-        0: make_rects_patcher([
-            ((60, 4, 212, 72), "达尔维的\n秘密衣橱", {"bg_mode": "edge_h", "fill": (48, 14, 92, 255), "stroke_fill": (255, 228, 246, 255), "stroke_width": 2, "max_size": 24, "line_spacing": 2}),
-            ((44, 76, 226, 98), "长期开放", {"bg_mode": "solid", "bg_color": (152, 60, 108, 255), "fill": (255, 242, 250, 255), "max_size": 10}),
-            ((8, 114, 266, 156), "每周累计游玩DNF满 2 小时，\n即可获取达尔维珍藏的哥特萝莉装扮！", {"bg_mode": "row_lr", "fill": (255, 252, 255, 255), "stroke_fill": (74, 20, 96, 255), "stroke_width": 1, "max_size": 11}),
-            ((12, 174, 206, 294), "希尔斯将达尔维珍藏的装扮礼盒\n精心改制并作为礼物送给冒险家！\n\n每周只需游玩 2 小时（共 5 周），\n即可集齐无期限哥特萝莉装扮\n及灿烂的徽章自选礼盒！", {"bg_mode": "edge_h", "fill": (244, 232, 255, 255), "max_size": 11, "align": "left", "auto_wrap": True}),
-        ]),
+        0: _patch_620_cal_f0,
     }
     return {
         "sprite/live/event/kor/2021/1216_dalbi/1216_weeklyattendance_eventui.img": evt,
@@ -1036,23 +1169,39 @@ def _build_620_dalbi() -> dict[str, dict[int, Callable[[Image.Image], Image.Imag
 # ---------------------------------------------------------------------------
 
 def _build_511_specs(prefix: str, *, music_variant: bool = False) -> dict[str, dict[int, Callable[[Image.Image], Image.Image]]]:
+    def _music_title_mask(roi: np.ndarray) -> np.ndarray:
+        r = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        b = roi[:, :, 2].astype(np.int16)
+        return ((r > 115) | (g > 155)) & (roi[:, :, 3] >= 128)
+
     if music_variant:
         evt0_rects = [
-            ((154, 4, 512, 34), "~ 赫顿玛尔音乐节 ~", {"bg_mode": "row_lr", "fill": (255, 246, 174, 255), "stroke_fill": (24, 46, 118, 255), "stroke_width": 2, "max_size": 21}),
-            ((208, 36, 452, 54), "长期开放", {"bg_mode": "solid", "bg_color": (12, 62, 146, 255), "fill": (240, 248, 255, 255), "max_size": 11}),
-            ((54, 274, 474, 310), "通过希曼·斯特拉活动任务获取【音乐节宣传单】。\n持有宣传单与阿拉德NPC对话可提升庆典进度！", {"bg_mode": "solid", "bg_color": (10, 32, 76, 255), "fill": (242, 248, 255, 255), "max_size": 12}),
-            ((24, 342, 108, 364), "增益列表", {"bg_mode": "solid", "bg_color": (176, 206, 238, 255), "fill": (22, 46, 88, 255), "max_size": 11}),
-            ((112, 344, 155, 362), "当前等级", {"bg_mode": "solid", "bg_color": (218, 234, 248, 255), "fill": (22, 46, 88, 255), "max_size": 10}),
-            ((194, 342, 624, 364), "每日可选择1种增益。宣传进度达 75% 时将提升增益等级！", {"bg_mode": "solid", "bg_color": (176, 206, 238, 255), "fill": (34, 56, 98, 255), "max_size": 11, "align": "left"}),
+            ((154, 3, 514, 32), "赫顿玛尔音乐节", {
+                "bg_mode": "inpaint_text", "mask_fn": _music_title_mask, "dilate": 3,
+                "gradient_fill": ((255, 248, 178, 255), (255, 202, 108, 255)),
+                "stroke_fill": (24, 46, 118, 255), "stroke_width": 2,
+                "soft_shadow": (0, 1, 2, (12, 28, 86, 160)), "max_size": 21,
+            }),
+            ((208, 36, 452, 54), "长期开放", {"bg_mode": "inpaint_text", "thresh": 24, "fill": (240, 248, 255, 255), "max_size": 11}),
+            ((54, 274, 474, 310), "通过希曼·斯特拉活动任务获取【音乐节宣传单】。\n持有宣传单与阿拉德NPC对话可提升庆典进度！", {"bg_mode": "inpaint", "fill": (242, 248, 255, 255), "max_size": 12}),
+            ((20, 346, 65, 363), "增益列表", {"bg_mode": "inpaint", "fill": (22, 46, 88, 255), "max_size": 11}),
+            ((66, 347, 156, 362), "当前等级", {"bg_mode": "solid", "bg_color": (224, 238, 250, 255), "fill": (22, 46, 88, 255), "max_size": 10}),
+            ((160, 346, 626, 363), "每日可选择1种增益。宣传进度达 75% 时将提升增益等级！", {"bg_mode": "inpaint", "fill": (34, 56, 98, 255), "max_size": 11, "align": "left"}),
         ]
     else:
         evt0_rects = [
-            ((148, 2, 516, 30), "~ 赫顿玛尔音乐节 ~", {"bg_mode": "row_lr", "fill": (255, 246, 174, 255), "stroke_fill": (24, 46, 118, 255), "stroke_width": 2, "max_size": 21}),
-            ((258, 31, 404, 50), "长期开放", {"bg_mode": "solid", "bg_color": (12, 62, 146, 255), "fill": (240, 248, 255, 255), "max_size": 11}),
-            ((20, 268, 504, 304), "通过希曼·斯特拉活动任务获取【音乐节宣传单】。\n持有宣传单与阿拉德NPC对话可提升庆典进度！", {"bg_mode": "solid", "bg_color": (10, 32, 76, 255), "fill": (242, 248, 255, 255), "max_size": 12}),
-            ((18, 334, 65, 354), "增益列表", {"bg_mode": "solid", "bg_color": (176, 206, 238, 255), "fill": (22, 46, 88, 255), "max_size": 11}),
-            ((68, 336, 127, 351), "当前等级", {"bg_mode": "solid", "bg_color": (218, 234, 248, 255), "fill": (22, 46, 88, 255), "max_size": 10}),
-            ((160, 334, 626, 354), "每日可选择1种增益。宣传进度达 75% 时将提升增益等级！", {"bg_mode": "solid", "bg_color": (176, 206, 238, 255), "fill": (34, 56, 98, 255), "max_size": 11, "align": "left"}),
+            ((154, 3, 510, 32), "赫顿玛尔音乐节", {
+                "bg_mode": "inpaint_text", "mask_fn": _music_title_mask, "dilate": 3,
+                "gradient_fill": ((255, 248, 178, 255), (255, 202, 108, 255)),
+                "stroke_fill": (24, 46, 118, 255), "stroke_width": 2,
+                "soft_shadow": (0, 1, 2, (12, 28, 86, 160)), "max_size": 21,
+            }),
+            ((258, 31, 404, 50), "长期开放", {"bg_mode": "inpaint_text", "thresh": 24, "fill": (240, 248, 255, 255), "max_size": 11}),
+            ((20, 268, 504, 304), "通过希曼·斯特拉活动任务获取【音乐节宣传单】。\n持有宣传单与阿拉德NPC对话可提升庆典进度！", {"bg_mode": "inpaint", "fill": (242, 248, 255, 255), "max_size": 12}),
+            ((18, 338, 65, 356), "增益列表", {"bg_mode": "inpaint", "fill": (22, 46, 88, 255), "max_size": 11}),
+            ((67, 339, 128, 355), "当前等级", {"bg_mode": "solid", "bg_color": (224, 238, 250, 255), "fill": (22, 46, 88, 255), "max_size": 10}),
+            ((158, 338, 626, 356), "每日可选择1种增益。宣传进度达 75% 时将提升增益等级！", {"bg_mode": "inpaint", "fill": (34, 56, 98, 255), "max_size": 11, "align": "left"}),
         ]
     evt: dict[int, Callable[[Image.Image], Image.Image]] = {
         0: make_rects_patcher(evt0_rects),
@@ -1076,12 +1225,17 @@ def _build_511_specs(prefix: str, *, music_variant: bool = False) -> dict[str, d
     }
     cal: dict[int, Callable[[Image.Image], Image.Image]] = {
         0: make_rects_patcher([
-            ((6, 2, 274, 32), "~ 赫顿玛尔音乐节 ~", {"bg_mode": "row_lr", "fill": (255, 246, 174, 255), "stroke_fill": (24, 46, 118, 255), "stroke_width": 2, "max_size": 21}),
-            ((40, 34, 248, 57), "长期开放", {"bg_mode": "solid", "bg_color": (16, 56, 128, 255), "fill": (242, 248, 255, 255), "max_size": 11}),
-            ((6, 58, 282, 100), "完成赛丽亚旅馆希曼·斯特拉的每日任务\n即可获得【音乐节宣传单】！", {"bg_mode": "row_lr", "fill": (242, 248, 255, 255), "max_size": 11}),
-            ((102, 108, 264, 146), "持宣传单与阿拉德NPC对话吧！", {"bg_mode": "solid", "bg_color": (236, 240, 248, 255), "fill": (24, 48, 86, 255), "max_size": 11, "auto_wrap": True}),
-            ((106, 184, 264, 226), "每达指定宣传进度即可领奖！", {"bg_mode": "solid", "bg_color": (236, 240, 248, 255), "fill": (24, 48, 86, 255), "max_size": 11, "auto_wrap": True}),
-            ((10, 240, 278, 282), "活动期间可自由选择实用冒险增益！\n推进庆典筹备进度还能解锁更高阶增益效果！", {"bg_mode": "solid", "bg_color": (132, 174, 224, 255), "fill": (22, 46, 86, 255), "max_size": 11, "auto_wrap": True}),
+            ((6, 2, 274, 32), "~ 赫顿玛尔音乐节 ~", {
+                "bg_mode": "inpaint_text", "thresh": 26, "dilate": 2,
+                "gradient_fill": ((255, 248, 178, 255), (255, 202, 108, 255)),
+                "stroke_fill": (24, 46, 118, 255), "stroke_width": 2,
+                "soft_shadow": (0, 1, 2, (12, 28, 86, 160)), "max_size": 21,
+            }),
+            ((40, 34, 248, 57), "长期开放", {"bg_mode": "inpaint_text", "thresh": 24, "fill": (242, 248, 255, 255), "max_size": 11}),
+            ((6, 58, 282, 100), "完成赛丽亚旅馆希曼·斯特拉的每日任务\n即可获得【音乐节宣传单】！", {"bg_mode": "inpaint", "fill": (242, 248, 255, 255), "max_size": 11}),
+            ((102, 108, 264, 146), "持宣传单与阿拉德NPC对话吧！", {"bg_mode": "inpaint", "fill": (24, 48, 86, 255), "max_size": 11, "auto_wrap": True}),
+            ((106, 184, 264, 226), "每达指定宣传进度即可领奖！", {"bg_mode": "inpaint", "fill": (24, 48, 86, 255), "max_size": 11, "auto_wrap": True}),
+            ((10, 240, 278, 282), "活动期间可自由选择实用冒险增益！\n推进庆典筹备进度还能解锁更高阶增益效果！", {"bg_mode": "inpaint", "fill": (22, 46, 86, 255), "max_size": 11, "auto_wrap": True}),
         ]),
     }
     return {
@@ -1095,15 +1249,28 @@ def _build_511_specs(prefix: str, *, music_variant: bool = False) -> dict[str, d
 # ---------------------------------------------------------------------------
 
 def _build_599_attendance() -> dict[str, dict[int, Callable[[Image.Image], Image.Image]]]:
+    def _attend_title_mask(roi: np.ndarray) -> np.ndarray:
+        r = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        b = roi[:, :, 2].astype(np.int16)
+        # Metallic silver/ice-blue Korean title letters (neutral/cool hue, excluding warm priest faces)
+        return (b >= r - 20) & ((r + g + b) > 380)
+
     main: dict[int, Callable[[Image.Image], Image.Image]] = {
         0: make_rects_patcher([
-            ((40, 2, 268, 68), "倒计时：\n考勤大作战", {"bg_mode": "edge_h", "fill": (255, 246, 200, 255), "stroke_fill": (52, 18, 18, 255), "stroke_width": 2, "max_size": 22, "line_spacing": 2}),
-            ((36, 70, 268, 94), "长期开放", {"bg_mode": "row_lr", "fill": (255, 244, 226, 255), "max_size": 12}),
-            ((92, 106, 212, 128), "第 8 季", {"bg_mode": "solid", "bg_color": (32, 20, 14, 255), "fill": (222, 208, 198, 255), "max_size": 12}),
-            ((88, 156, 214, 180), "每日在线考勤", {"bg_mode": "solid", "bg_color": (36, 18, 18, 255), "fill": (255, 218, 114, 255), "max_size": 15}),
-            ((10, 180, 304, 246), "抉择时刻即将到来。\n请每日领取圣职者教团提供的物资支援吧！\n每日累计在线满 30分钟 可领每日礼包，\n累计在线满 60分钟 可领周内特典奖励！", {"bg_mode": "solid", "bg_color": (56, 22, 24, 255), "fill": (244, 224, 210, 255), "max_size": 11, "line_spacing": 2}),
-            ((74, 330, 228, 356), "教团支援品信息", {"bg_mode": "solid", "bg_color": (34, 14, 14, 255), "fill": (255, 218, 114, 255), "max_size": 15}),
-            ((8, 356, 304, 398), "教团准备了丰厚的支援补给。\n点击【目录】按钮即可查看各礼盒详情。", {"bg_mode": "solid", "bg_color": (34, 14, 14, 255), "fill": (244, 224, 210, 255), "max_size": 11, "line_spacing": 2}),
+            ((54, 2, 270, 70), "倒计时：\n考勤大作战", {
+                "bg_mode": "inpaint_text", "mask_fn": _attend_title_mask, "dilate": 2,
+                "font_style": "serif",
+                "gradient_fill": ((255, 250, 234, 255), (236, 198, 118, 255)),
+                "stroke_fill": (52, 16, 16, 255), "stroke_width": 2,
+                "soft_shadow": (0, 2, 2, (36, 8, 8, 180)), "max_size": 22, "line_spacing": 2,
+            }),
+            ((40, 72, 264, 94), "长期开放", {"bg_mode": "inpaint_text", "thresh": 24, "fill": (255, 244, 226, 255), "shadow": (1, 1, (28, 10, 10, 180)), "max_size": 12}),
+            ((96, 106, 210, 128), "第 8 季", {"bg_mode": "edge_v", "fill": (222, 208, 198, 255), "max_size": 12}),
+            ((94, 155, 224, 181), "每日在线考勤", {"bg_mode": "inpaint_text", "thresh": 24, "fill": (255, 218, 114, 255), "shadow": (1, 1, (26, 8, 8, 180)), "max_size": 15}),
+            ((12, 182, 304, 246), "抉择时刻即将到来。\n请每日领取圣职者教团提供的物资支援吧！\n每日累计在线满 30分钟 可领每日礼包，\n累计在线满 60分钟 可领周内特典奖励！", {"bg_mode": "inpaint_text", "thresh": 24, "dilate": 2, "fill": (244, 224, 210, 255), "max_size": 11, "line_spacing": 2}),
+            ((94, 330, 222, 356), "教团支援品信息", {"bg_mode": "inpaint_text", "thresh": 24, "fill": (255, 218, 114, 255), "shadow": (1, 1, (26, 8, 8, 180)), "max_size": 15}),
+            ((6, 352, 314, 412), "教团准备了丰厚的支援补给。\n点击【目录】按钮即可查看各礼盒详情。", {"bg_mode": "edge_v", "fill": (244, 224, 210, 255), "max_size": 11, "line_spacing": 2}),
         ]),
         6: make_label_patcher("在线 30 分钟\n每日特别奖励", (255, 222, 134, 255), stroke_fill=(38, 20, 10, 255), max_size=11),
         7: make_label_patcher("在线 60 分钟\n周内特典奖励", (164, 242, 132, 255), stroke_fill=(20, 42, 14, 255), max_size=11),
@@ -1147,10 +1314,15 @@ def _build_802_blitz() -> dict[str, dict[int, Callable[[Image.Image], Image.Imag
         (51, "已成功指定通行证角色！\n解锁通行证即可获得额外豪华奖励！"),
     ):
         p2[idx] = make_rects_patcher([
-            ((86, 8, 438, 48), "合金战士通行证角色", {"bg_mode": "edge_h", "fill": (255, 214, 118, 255), "stroke_fill": (40, 22, 8, 255), "stroke_width": 2, "max_size": 24}),
-            ((190, 48, 335, 65), "长期开放", {"bg_mode": "edge_h", "fill": (198, 224, 255, 255), "max_size": 11}),
-            ((40, 194, 485, 246), body_txt, {"bg_mode": "solid", "fill": (255, 196, 108, 255), "max_size": 13, "line_spacing": 3}),
-            ((26, 248, 498, 266), "合金战士通行证角色专属福利已激活，快去冒险升级吧！", {"bg_mode": "solid", "fill": (198, 214, 238, 255), "max_size": 11}),
+            ((86, 8, 438, 48), "合金战士通行证角色", {
+                "bg_mode": "inpaint",
+                "gradient_fill": ((255, 232, 156, 255), (246, 188, 76, 255)),
+                "stroke_fill": (40, 22, 8, 255), "stroke_width": 2,
+                "soft_shadow": (0, 2, 2, (24, 12, 4, 160)), "max_size": 24,
+            }),
+            ((190, 48, 335, 65), "长期开放", {"bg_mode": "inpaint", "fill": (198, 224, 255, 255), "max_size": 11}),
+            ((40, 194, 485, 246), body_txt, {"bg_mode": "inpaint", "fill": (255, 196, 108, 255), "max_size": 13, "line_spacing": 3}),
+            ((26, 248, 498, 266), "合金战士通行证角色专属福利已激活，快去冒险升级吧！", {"bg_mode": "inpaint", "fill": (198, 214, 238, 255), "max_size": 11}),
         ])
     for idx in (30, 44, 49):
         p2[idx] = make_label_patcher("合金通行证\n限定装扮", (255, 206, 98, 255), stroke_fill=(32, 18, 6, 255), max_size=12)
@@ -1204,9 +1376,14 @@ def _build_516_aradpass() -> dict[str, dict[int, Callable[[Image.Image], Image.I
         ]),
         28: _patch_aradpass_f28,
         36: make_rects_patcher([
-            ((64, 10, 462, 48), "阿拉德皇家通行证角色", {"bg_mode": "edge_h", "fill": (255, 218, 124, 255), "stroke_fill": (40, 22, 8, 255), "stroke_width": 2, "max_size": 23}),
-            ((186, 56, 338, 76), "长期开放", {"bg_mode": "edge_h", "fill": (198, 224, 255, 255), "max_size": 11}),
-            ((68, 78, 458, 104), "皇家通行证专属奖励已解锁！", {"bg_mode": "edge_h", "fill": (255, 224, 134, 255), "max_size": 14}),
+            ((64, 10, 462, 48), "阿拉德皇家通行证角色", {
+                "bg_mode": "inpaint_text", "thresh": 22, "dilate": 2,
+                "gradient_fill": ((255, 236, 162, 255), (246, 194, 82, 255)),
+                "stroke_fill": (40, 22, 8, 255), "stroke_width": 2,
+                "soft_shadow": (0, 2, 2, (24, 12, 4, 160)), "max_size": 23,
+            }),
+            ((186, 56, 338, 76), "长期开放", {"bg_mode": "inpaint_text", "thresh": 22, "fill": (198, 224, 255, 255), "max_size": 11}),
+            ((68, 78, 458, 104), "皇家通行证专属奖励已解锁！", {"bg_mode": "inpaint_text", "thresh": 22, "fill": (255, 224, 134, 255), "soft_shadow": (0, 1, 1, (16, 18, 24, 180)), "max_size": 14}),
             ((86, 154, 438, 178), "点击右下角领取按钮即可领取专属奖励。", {"bg_mode": "solid", "bg_color": (16, 16, 16, 255), "fill": (255, 198, 98, 255), "max_size": 12}),
             ((80, 186, 444, 220), "皇家通行证角色专属特权！千万别忘记领取奖励！", {"bg_mode": "solid", "bg_color": (20, 26, 32, 255), "fill": (196, 212, 232, 255), "max_size": 11}),
         ]),
@@ -1275,15 +1452,13 @@ def run_build(
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     results = []
+    stats: dict[str, int] = {}
     for npk_name, img_specs in plan.items():
         live_npk = client_packs / npk_name
         if not live_npk.is_file():
             raise FileNotFoundError(f"缺少客户端 NPK：{live_npk}")
-        src_npk = live_npk
-        if install and (backup_dir / npk_name).is_file():
-            # Always patch deterministically from backed-up pristine NPK when available
-            src_npk = backup_dir / npk_name
-        elif install:
+        src_npk = (backup_dir / npk_name) if (backup_dir / npk_name).is_file() else live_npk
+        if install and not (backup_dir / npk_name).is_file():
             orig_bytes = live_npk.read_bytes()
             (backup_dir / npk_name).write_bytes(orig_bytes)
             manifest[npk_name] = {
@@ -1292,7 +1467,7 @@ def run_build(
                 "size": len(orig_bytes),
             }
 
-        patched_bytes, preview_items = patch_npk_in_place_ext(src_npk, img_specs)
+        patched_bytes, preview_items = patch_npk_in_place_ext(src_npk, img_specs, stats=stats)
         if not eui.verify_npk_header_sha256(patched_bytes):
             raise AssertionError(f"header SHA-256 verification failed: {npk_name}")
 
@@ -1319,7 +1494,7 @@ def run_build(
     if install:
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    return {"status": "installed" if install else "preview_only", "packs": results}
+    return {"status": "installed" if install else "preview_only", "quant_stats": stats, "packs": results}
 
 
 def rollback_all(backup_dir: Path = DEFAULT_BACKUP_DIR) -> dict:

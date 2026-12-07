@@ -103,7 +103,7 @@ type CartDeliver func(Character, []CartLine) (json.RawMessage, json.RawMessage, 
 // One purchase request is one commit. The role callback must deduct any gold
 // from the same bag it fills. Never call the single-item cashier in a loop.
 func (s *Store) CompletePremiumCart(ctx context.Context, account, role int64, key string, lines []CartLine, deliver CartDeliver) (out CartReceipt, applied bool, err error) {
-	if account <= 0 || role <= 0 || len(lines) == 0 || len(lines) > 10 || len(key) == 0 || len(key) > 132 || deliver == nil {
+	if account <= 0 || role <= 0 || len(lines) == 0 || len(lines) > 33 || len(key) == 0 || len(key) > 132 || deliver == nil {
 		return out, false, fmt.Errorf("invalid cart")
 	}
 	var ceraCost, mileageCost int64

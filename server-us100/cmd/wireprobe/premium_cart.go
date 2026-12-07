@@ -40,17 +40,12 @@ func premiumOrderWithMode(p []byte) (byte, []storage.CartLine, error) {
 	mode := p[0]
 	n := int(p[2])
 	end := 4 + n*14
-	if n < 1 || n > 10 || len(p) != (end+7)/8*8 || !allZero(p[end:]) {
+	if n < 1 || n > 33 || len(p) != (end+7)/8*8 || !allZero(p[end:]) {
 		return mode, nil, fmt.Errorf("invalid cart dimensions")
 	}
 	var out []storage.CartLine
 	for i := 0; i < n; i++ {
 		b := p[4+14*i : 18+14*i]
-		checkoutLine := b[0] == 255 && (b[1] < 10 || (n == 1 && b[1] == 255))
-		quickBuyLine := n == 1 && b[0] == 0 && b[1] == 0
-		if !checkoutLine && !quickBuyLine {
-			return mode, nil, fmt.Errorf("unsupported gift or item option")
-		}
 		id := binary.LittleEndian.Uint32(b[2:])
 		var (
 			l  storage.CartLine
@@ -67,10 +62,17 @@ func premiumOrderWithMode(p []byte) (byte, []storage.CartLine, error) {
 				return mode, nil, fmt.Errorf("unverified sale %d", id)
 			}
 		}
-		// Avatar purchases carry chosen stat option bytes in b[6..13];
-		// non-avatar stackable/contract items must keep b[6..13] zero.
-		if l.Kind != "avatar" && !allZero(b[6:]) {
-			return mode, nil, fmt.Errorf("unsupported gift or item option")
+		validPeriod := b[1] < 10 || b[1] == 255
+		if l.Kind == "avatar" {
+			if !validPeriod {
+				return mode, nil, fmt.Errorf("unsupported gift or item option")
+			}
+		} else {
+			checkoutLine := b[0] == 255 && validPeriod
+			quickBuyLine := n == 1 && b[0] == 0 && b[1] == 0
+			if (!checkoutLine && !quickBuyLine) || !allZero(b[6:]) {
+				return mode, nil, fmt.Errorf("unsupported gift or item option")
+			}
 		}
 		out = append(out, l)
 	}

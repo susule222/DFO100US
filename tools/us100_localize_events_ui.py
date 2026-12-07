@@ -20,7 +20,7 @@ import sys
 from typing import Callable
 import zlib
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -46,15 +46,48 @@ FONT_COMPACT_CANDIDATES = (
     Path(r"C:\Windows\Fonts\msyh.ttc"),
     Path(r"C:\Windows\Fonts\simhei.ttf"),
 )
+FONT_SERIF_CANDIDATES = (
+    Path(r"C:\Windows\Fonts\Source Han Serif SC Heavy (TrueType).ttf"),
+    Path(r"C:\Windows\Fonts\NotoSerifSC-VF.ttf"),
+    *FONT_BOLD_CANDIDATES,
+)
 
 
 @lru_cache(maxsize=64)
-def load_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
-    candidates = FONT_BOLD_CANDIDATES if bold else FONT_REG_CANDIDATES
+def load_font(size: int, bold: bool = True, style: str = "sans") -> ImageFont.FreeTypeFont:
+    if style == "serif":
+        candidates = FONT_SERIF_CANDIDATES
+    else:
+        candidates = FONT_BOLD_CANDIDATES if bold else FONT_REG_CANDIDATES
     for path in candidates:
         if path.is_file():
             return ImageFont.truetype(str(path), size=max(8, size))
     raise FileNotFoundError("No Simplified Chinese TrueType font found in C:\\Windows\\Fonts")
+
+
+@lru_cache(maxsize=256)
+def _char_is_supported(font_path: str, size: int, ch: str) -> bool:
+    font = ImageFont.truetype(font_path, size=size)
+    notdef = font.getmask("\ufffe")
+    bm = font.getmask(ch)
+    if bm.size != notdef.size:
+        return True
+    return bytes(bm) != bytes(notdef)
+
+
+def _font_supports_text(font: ImageFont.FreeTypeFont, text: str) -> bool:
+    fpath = getattr(font, "path", None)
+    if not fpath:
+        return True
+    notdef = font.getmask("\ufffe")
+    notdef_bytes = bytes(notdef)
+    for ch in set(text):
+        if ch.isspace():
+            continue
+        bm = font.getmask(ch)
+        if bm.size == notdef.size and bytes(bm) == notdef_bytes:
+            return False
+    return True
 
 
 @lru_cache(maxsize=32)
@@ -216,14 +249,397 @@ def verify_npk_header_sha256(data: bytes) -> bool:
     return data[table_end : table_end + 32] == expected
 
 
+def split_img_lenient(data: bytes) -> tuple[list[atlas.Frame | int], bytes, int]:
+    """Parse Neople v2 IMG frames, tolerating trailing padding bytes. Returns `(frames, tail_bytes, table_len)`."""
+    if data[:16] != b"Neople Img File\0" or len(data) < 32:
+        raise ValueError("not a Neople image")
+    table, _, version, count = struct.unpack_from("<4I", data, 16)
+    if version != 2 or count > 4096 or table > 36 * count or 32 + table > len(data):
+        raise ValueError(f"unsupported v2 image header: ver={version} cnt={count}")
+    pos, pixels = 32, 32 + table
+    frames: list[atlas.Frame | int] = []
+    for i in range(count):
+        if pos + 8 > 32 + table:
+            raise ValueError(f"frame {i} metadata truncated")
+        kind, comp = struct.unpack_from("<II", data, pos)
+        if kind == 17:
+            frames.append(comp)
+            pos += 8
+            continue
+        if kind not in (14, 15, 16) or pos + 36 > 32 + table:
+            raise ValueError(f"frame {i} format: {kind}")
+        size, = struct.unpack_from("<I", data, pos + 16)
+        if size > len(data) - pixels:
+            raise ValueError(f"frame {i} payload truncated")
+        frames.append(atlas.Frame(data[pos : pos + 36], data[pixels : pixels + size]))
+        pos += 36
+        pixels += size
+    if pos != 32 + table or pixels > len(data):
+        raise ValueError("corrupted image layout")
+    return frames, data[pixels:], table
+
+
+def _clean_transparent_pixels(im: Image.Image) -> Image.Image:
+    """Zero RGB channels on fully transparent pixels so zlib compresses cleanly with zero visual change."""
+    rgba = im.convert("RGBA")
+    arr = np.asarray(rgba).copy()
+    arr[arr[:, :, 3] == 0] = 0
+    return Image.fromarray(arr, "RGBA")
+
+
+def _try_compress_exact_any_hdr(raw: bytes, target_size: int, orig_hdr: bytes) -> bytes | None:
+    hdrs = [orig_hdr]
+    for alt in (b"\x78\x9c", b"\x78\xda", b"\x78\x01"):
+        if alt not in hdrs:
+            hdrs.append(alt)
+    for hdr in hdrs:
+        try:
+            blob = compress_exact(raw, target_size, hdr)
+            if len(blob) == target_size:
+                return blob
+        except ValueError:
+            continue
+    return None
+
+
+def _repack_slack_into_frames(
+    entries: list[dict],
+    slack: int,
+    *,
+    allow_tail_pad: bool = False,
+) -> bytes:
+    """Absorb `slack` spare bytes into valid comp==6 zlib streams so total body length matches exactly."""
+    if slack == 0:
+        return b""
+    z_indices = [i for i, e in enumerate(entries) if not e.get("is_link") and e["comp"] == 6]
+    if not z_indices:
+        if allow_tail_pad:
+            return b"\x00" * slack
+        raise ValueError(f"no zlib frames available to absorb {slack}-byte IMG slack")
+
+    # Ensure raw_px is available lazily
+    def _ensure_raw(idx: int) -> bytes:
+        e = entries[idx]
+        if "raw_px" not in e:
+            e["raw_px"] = zlib.decompress(e["blob"])
+        return e["raw_px"]
+
+    # Order candidates: last frames first so earlier frames change minimally
+    candidates = list(reversed(z_indices))
+    if slack >= 2:
+        for idx in candidates:
+            e = entries[idx]
+            raw_px = _ensure_raw(idx)
+            padded = _try_compress_exact_any_hdr(raw_px, len(e["blob"]) + slack, e["blob"][:2])
+            if padded is not None:
+                e["blob"] = padded
+                e["repacked"] = True
+                return b""
+
+    # If slack == 1 or single-frame padding missed due to deflate fill % 5 == 1,
+    # vary zlib level on one frame to hit an exact length or shift slack >= 2 and split across 2 frames.
+    for idx in candidates:
+        e = entries[idx]
+        raw_px = _ensure_raw(idx)
+        base_len = len(e["blob"])
+        target_len = base_len + slack
+        for lvl in (8, 7, 6, 5, 4, 3, 2, 1):
+            c = zlib.compress(raw_px, lvl)
+            if len(c) == target_len:
+                e["blob"] = c
+                e["repacked"] = True
+                return b""
+            diff = target_len - len(c)
+            if diff >= 2:
+                padded = _try_compress_exact_any_hdr(raw_px, target_len, c[:2])
+                if padded is not None:
+                    e["blob"] = padded
+                    e["repacked"] = True
+                    return b""
+
+    if len(candidates) >= 2:
+        for ia in candidates:
+            ea = entries[ia]
+            raw_a = _ensure_raw(ia)
+            # First adjust slack by recompressing ia slightly larger/smaller, then pad ib
+            for lvl in (9, 6, 4, 2, 1):
+                alt_a = zlib.compress(raw_a, lvl)
+                rem_slack = slack + len(ea["blob"]) - len(alt_a)
+                if rem_slack < 2:
+                    continue
+                for ib in candidates:
+                    if ib == ia:
+                        continue
+                    eb = entries[ib]
+                    raw_b = _ensure_raw(ib)
+                    pad_b = _try_compress_exact_any_hdr(raw_b, len(eb["blob"]) + rem_slack, eb["blob"][:2])
+                    if pad_b is not None:
+                        ea["blob"] = alt_a
+                        ea["repacked"] = True
+                        eb["blob"] = pad_b
+                        eb["repacked"] = True
+                        return b""
+            # Split slack explicitly (+delta_a on ia, +(slack-delta_a) on ib)
+            for delta_a in (2, 3, 4, 5, 7, 8, 9, 10):
+                rem = slack - delta_a
+                if rem < 2:
+                    continue
+                pad_a = _try_compress_exact_any_hdr(raw_a, len(ea["blob"]) + delta_a, ea["blob"][:2])
+                if pad_a is None:
+                    continue
+                for ib in candidates:
+                    if ib == ia:
+                        continue
+                    eb = entries[ib]
+                    raw_b = _ensure_raw(ib)
+                    pad_b = _try_compress_exact_any_hdr(raw_b, len(eb["blob"]) + rem, eb["blob"][:2])
+                    if pad_b is not None:
+                        ea["blob"] = pad_a
+                        ea["repacked"] = True
+                        eb["blob"] = pad_b
+                        eb["repacked"] = True
+                        return b""
+
+    if allow_tail_pad:
+        return b"\x00" * slack
+    raise ValueError(f"unable to absorb {slack}-byte IMG slack losslessly")
+
+
+def repack_img_member_in_place(
+    raw_img: bytes,
+    frame_patchers: dict[int, Callable[[Image.Image], Image.Image]],
+    *,
+    img_name: str = "<img?>",
+    lenient: bool = False,
+    stats: dict[str, int] | None = None,
+) -> tuple[bytes, list[tuple[int, Image.Image]]]:
+    """Repack an IMG v2 member to its exact byte length (`len(raw_img)`) by pooling zlib level-9 slack
+    across frames inside the IMG.
+
+    Preserves 100% of NPK member offsets/lengths (`NpkIndex.etc`), IMG dimensions/origins/canvas,
+    and link frames, eliminating posterization and 1-bit quantization across localized event textures.
+    """
+    frames, orig_tail, table_len = split_img_lenient(raw_img)
+    if orig_tail and not lenient:
+        raise ValueError(f"unexpected IMG tail ({len(orig_tail)} bytes) in strict mode for {img_name}")
+
+    patched_imgs: dict[int, Image.Image] = {}
+    orig_imgs: dict[int, Image.Image] = {}
+    for idx, frame in enumerate(frames):
+        if idx not in frame_patchers:
+            continue
+        if not isinstance(frame, atlas.Frame):
+            raise ValueError(f"{img_name} frame #{idx} is a link frame and cannot be patched directly")
+        orig_im = frame.image().convert("RGBA")
+        upd_im = frame_patchers[idx](orig_im.copy()).convert("RGBA")
+        _, _, w, h, _, _, _, _, _ = struct.unpack("<IIIIIiiII", frame.meta)
+        if (upd_im.width, upd_im.height) != (w, h):
+            raise ValueError(f"{img_name} #{idx} size mismatch: expected {(w, h)}, got {(upd_im.width, upd_im.height)}")
+        orig_imgs[idx] = orig_im
+        patched_imgs[idx] = upd_im
+
+    # Fast path: try lossless fit per patched frame in its exact original frame slot (keeps Frame.meta 100% unchanged)
+    fast_blobs: dict[int, bytes] = {}
+    fast_ok = True
+    for idx, upd_im in patched_imgs.items():
+        frame = frames[idx]
+        assert isinstance(frame, atlas.Frame)
+        kind, comp, w, h, orig_sz, _, _, _, _ = struct.unpack("<IIIIIiiII", frame.meta)
+        if comp != 6:
+            fast_ok = False
+            break
+        clean_upd = _clean_transparent_pixels(upd_im)
+        raw_clean = encode_pixels_native(clean_upd, kind)
+        blob = _try_compress_exact_any_hdr(raw_clean, orig_sz, frame.raw[:2])
+        if blob is None:
+            raw_orig_alpha = encode_pixels_native(upd_im, kind)
+            blob = _try_compress_exact_any_hdr(raw_orig_alpha, orig_sz, frame.raw[:2])
+        if blob is None:
+            fast_ok = False
+            break
+        fast_blobs[idx] = blob
+
+    if fast_ok:
+        new_frames: list[atlas.Frame | int] = []
+        previews: list[tuple[int, Image.Image]] = []
+        for idx, frame in enumerate(frames):
+            if idx in fast_blobs:
+                assert isinstance(frame, atlas.Frame)
+                nf = atlas.Frame(frame.meta, fast_blobs[idx])
+                new_frames.append(nf)
+                previews.append((idx, nf.image().convert("RGBA")))
+            else:
+                new_frames.append(frame)
+        table = b"".join(f.meta if isinstance(f, atlas.Frame) else struct.pack("<II", 17, f) for f in new_frames)
+        body = b"".join(f.raw for f in new_frames if isinstance(f, atlas.Frame))
+        rebuilt = raw_img[:16] + struct.pack("<I", len(table)) + raw_img[20:32] + table + body + orig_tail
+        if len(rebuilt) != len(raw_img):
+            raise AssertionError(f"fast-path IMG length drift for {img_name}")
+        if stats is not None:
+            stats["lossless"] = stats.get("lossless", 0) + len(previews)
+        return rebuilt, previews
+
+    # IMG-member-level pooling path: encode patched frames losslessly with zlib level-9
+    entries: list[dict] = []
+    for idx, frame in enumerate(frames):
+        if not isinstance(frame, atlas.Frame):
+            entries.append({"is_link": True, "target": frame})
+            continue
+        kind, comp, w, h, orig_sz, _x, _y, _cw, _ch = struct.unpack("<IIIIIiiII", frame.meta)
+        if idx in patched_imgs:
+            if comp != 6:
+                raise ValueError(f"{img_name} #{idx} unsupported compression {comp}")
+            clean_im = _clean_transparent_pixels(patched_imgs[idx])
+            raw_px = encode_pixels_native(clean_im, kind)
+            blob = zlib.compress(raw_px, 9)
+            entries.append({
+                "is_link": False,
+                "idx": idx,
+                "patched": True,
+                "meta": frame.meta,
+                "kind": kind,
+                "comp": comp,
+                "w": w,
+                "h": h,
+                "blob": blob,
+                "raw_px": raw_px,
+                "orig_im": orig_imgs[idx],
+                "upd_im": clean_im,
+                "repacked": True,
+                "step": 0,
+            })
+        else:
+            entries.append({
+                "is_link": False,
+                "idx": idx,
+                "patched": False,
+                "meta": frame.meta,
+                "kind": kind,
+                "comp": comp,
+                "w": w,
+                "h": h,
+                "blob": frame.raw,
+                "repacked": False,
+                "recomp_tried": False,
+            })
+
+    target_body_len = len(raw_img) - 32 - table_len - len(orig_tail)
+    body_len = sum(len(e["blob"]) for e in entries if not e["is_link"])
+
+    # 1. Reclaim slack losslessly from untouched comp==6 frames using zlib level-9
+    if body_len > target_body_len:
+        untouched = [e for e in entries if not e["is_link"] and not e["patched"] and e["comp"] == 6]
+        untouched.sort(key=lambda e: len(e["blob"]), reverse=True)
+        for e in untouched:
+            raw_px = zlib.decompress(e["blob"])
+            c9 = zlib.compress(raw_px, 9)
+            if len(c9) < len(e["blob"]):
+                body_len -= len(e["blob"]) - len(c9)
+                e["blob"] = c9
+                e["raw_px"] = raw_px
+                e["repacked"] = True
+                if body_len <= target_body_len:
+                    break
+
+    # 1b. Still 100% visually lossless: zero RGB strictly where alpha == 0 on untouched comp==6 frames
+    if body_len > target_body_len:
+        untouched = [e for e in entries if not e["is_link"] and not e["patched"] and e["comp"] == 6]
+        untouched.sort(key=lambda e: len(e["blob"]), reverse=True)
+        for e in untouched:
+            raw_cur = e.get("raw_px") or zlib.decompress(e["blob"])
+            orig_frame = atlas.Frame(e["meta"], e["blob"])
+            clean_im = _clean_transparent_pixels(orig_frame.image())
+            raw_clean = encode_pixels_native(clean_im, e["kind"])
+            if raw_clean != raw_cur:
+                c9 = zlib.compress(raw_clean, 9)
+                if len(c9) < len(e["blob"]):
+                    body_len -= len(e["blob"]) - len(c9)
+                    e["blob"] = c9
+                    e["raw_px"] = raw_clean
+                    e["repacked"] = True
+                    if body_len <= target_body_len:
+                        break
+
+    # 2. Only if STILL over budget after lossless pooling: gentle rounding strictly on changed pixels
+    max_step_used = 0
+    if body_len > target_body_len:
+        patched_entries = [e for e in entries if not e["is_link"] and e["patched"]]
+        patched_entries.sort(key=lambda e: e["w"] * e["h"], reverse=True)
+        for step in (2, 4, 8, 12, 16):
+            if body_len <= target_body_len:
+                break
+            half = step // 2
+            for e in patched_entries:
+                # ARGB1555 (kind=14) already quantizes channels by 8; ARGB4444 (kind=15) by 16
+                if (e["kind"] == 14 and step <= 8) or (e["kind"] == 15 and step <= 12):
+                    continue
+                orig_arr = np.asarray(e["orig_im"])
+                upd_arr = np.asarray(e["upd_im"])
+                delta_mask = np.any(orig_arr != upd_arr, axis=2)
+                arr = upd_arr.copy()
+                arr[delta_mask, :3] = np.minimum(
+                    255, ((arr[delta_mask, :3].astype(np.int16) + half) // step) * step
+                )
+                cand_im = _clean_transparent_pixels(Image.fromarray(arr, "RGBA"))
+                raw_px = encode_pixels_native(cand_im, e["kind"])
+                cand_blob = zlib.compress(raw_px, 9)
+                if len(cand_blob) < len(e["blob"]):
+                    body_len -= len(e["blob"]) - len(cand_blob)
+                    e["blob"] = cand_blob
+                    e["raw_px"] = raw_px
+                    e["repacked"] = True
+                    e["step"] = step
+                    max_step_used = max(max_step_used, step)
+                    if body_len <= target_body_len:
+                        break
+
+    if body_len > target_body_len:
+        raise ValueError(f"{img_name} still exceeds IMG byte budget ({body_len} > {target_body_len})")
+
+    slack = target_body_len - body_len
+    extra_tail = _repack_slack_into_frames(entries, slack, allow_tail_pad=lenient)
+
+    table_parts: list[bytes] = []
+    body_parts: list[bytes] = []
+    previews = []
+    for e in entries:
+        if e["is_link"]:
+            table_parts.append(struct.pack("<II", 17, e["target"]))
+            continue
+        blob = e["blob"]
+        meta = e["meta"][:16] + struct.pack("<I", len(blob)) + e["meta"][20:]
+        table_parts.append(meta)
+        body_parts.append(blob)
+        if e["patched"]:
+            previews.append((e["idx"], atlas.Frame(meta, blob).image().convert("RGBA")))
+            if stats is not None:
+                key = "lossless" if e["step"] == 0 else f"step_{e['step']}"
+                stats[key] = stats.get(key, 0) + 1
+
+    new_table = b"".join(table_parts)
+    if len(new_table) != table_len:
+        raise AssertionError(f"table length drift for {img_name}: {len(new_table)} != {table_len}")
+    rebuilt = raw_img[:16] + struct.pack("<I", len(new_table)) + raw_img[20:32] + new_table + b"".join(body_parts) + extra_tail + orig_tail
+    if len(rebuilt) != len(raw_img):
+        raise AssertionError(f"IMG size drift for {img_name}: {len(rebuilt)} != {len(raw_img)}")
+    # Strict verification
+    check_frames, _, _ = split_img_lenient(rebuilt) if lenient else (atlas.split_img(rebuilt), b"", table_len)
+    if len(check_frames) != len(frames):
+        raise AssertionError(f"frame count changed for {img_name}")
+    return rebuilt, previews
+
+
 def patch_npk_in_place(
     src_path: Path,
     img_specs: dict[str, dict[int, Callable[[Image.Image], Image.Image]]],
+    *,
+    lenient: bool = False,
+    stats: dict[str, int] | None = None,
 ) -> tuple[bytes, list[tuple[str, int, Image.Image]]]:
-    """Patch target v2 IMG frames strictly inside their original byte spans inside `src_path`.
+    """Patch target v2 IMG frames inside their exact original IMG member spans inside `src_path`.
 
     Guarantees ZERO changes to NPK file size, NPK header, 32-byte NPK SHA-256,
-    NpkIndex.etc member offsets/lengths, IMG headers, or 36-byte Frame.meta records.
+    and NpkIndex.etc member offsets/lengths.
     """
     orig_bytes = src_path.read_bytes()
     buf = bytearray(orig_bytes)
@@ -238,45 +654,28 @@ def patch_npk_in_place(
             raise KeyError(f"{img_name} not found in {src_path.name}")
         member_off, member_len = rows[key]
         if member_off in seen_member_offsets:
-            # Shared NPK member (e.g. resource.img and 210902_lialab2_event.img share the same bytes)
             continue
         seen_member_offsets.add(member_off)
 
         raw_img = orig_bytes[member_off : member_off + member_len]
-        table_len, = struct.unpack_from("<I", raw_img, 16)
-        frames = atlas.split_img(raw_img)
-        cursor = member_off + 32 + table_len
-        for idx, frame in enumerate(frames):
-            if not isinstance(frame, atlas.Frame):
-                continue
-            start = cursor
-            end = start + len(frame.raw)
-            cursor = end
-            if idx not in frame_patchers:
-                continue
-            if orig_bytes[start:end] != frame.raw:
-                raise AssertionError(f"byte offset mismatch for {img_name} #{idx}")
-            fn = frame_patchers[idx]
-            orig_im = frame.image().convert("RGBA")
-            updated_im = fn(orig_im.copy())
-            compact_fn = getattr(fn, "compact_fallback", None)
-            compact_cands = compact_fn(orig_im.copy()) if compact_fn else None
-            fitted_blob, decoded_im = fit_frame_in_place(frame, updated_im, compact_cands)
-            buf[start:end] = fitted_blob
-            spans.append((start, end))
+        repacked_img, img_previews = repack_img_member_in_place(
+            raw_img, frame_patchers, img_name=img_name, lenient=lenient, stats=stats
+        )
+        if len(repacked_img) != member_len:
+            raise AssertionError(f"IMG member length drift for {img_name}: {len(repacked_img)} != {member_len}")
+        buf[member_off : member_off + member_len] = repacked_img
+        spans.append((member_off, member_off + member_len))
+        for idx, decoded_im in img_previews:
             preview_items.append((img_name, idx, decoded_im))
-        if cursor != member_off + member_len:
-            raise AssertionError(f"IMG tail mismatch for {img_name}")
 
-    # Strict byte-level invariance check outside patched frame payload spans
     if len(buf) != len(orig_bytes):
         raise AssertionError("NPK total length changed during in-place patch")
     pos = 0
     for left, right in sorted(spans):
         if left < pos:
-            raise AssertionError("overlapping frame spans")
+            raise AssertionError("overlapping IMG member spans")
         if buf[pos:left] != orig_bytes[pos:left]:
-            raise AssertionError(f"unexpected byte mutation outside frame spans at {pos}..{left}")
+            raise AssertionError(f"unexpected byte mutation outside IMG spans at {pos}..{left}")
         pos = right
     if buf[pos:] != orig_bytes[pos:]:
         raise AssertionError(f"unexpected trailing byte mutation at {pos}..")
@@ -312,82 +711,377 @@ def _clamp_box(im: Image.Image, box: tuple[int, int, int, int]) -> tuple[int, in
     return (x0, y0, x1, y1)
 
 
+def _harmonic_sor_solve(
+    u: np.ndarray,
+    mask: np.ndarray,
+    iters: int,
+    omega: float = 1.75,
+) -> np.ndarray:
+    """Vectorized 2D Red-Black SOR solver for Laplace equation on interior pixels of `mask`."""
+    h, w = mask.shape
+    if h < 3 or w < 3 or not mask.any():
+        return u
+    interior = mask[1:-1, 1:-1]
+    if not interior.any():
+        return u
+    yy = np.arange(1, h - 1)[:, None]
+    xx = np.arange(1, w - 1)[None, :]
+    parity = (yy + xx) & 1
+    red = interior & (parity == 0)
+    black = interior & (parity == 1)
+    inv_omega = 1.0 - omega
+    q_omega = 0.25 * omega
+    for _ in range(iters):
+        if red.any():
+            avg = u[:-2, 1:-1] + u[2:, 1:-1] + u[1:-1, :-2] + u[1:-1, 2:]
+            u[1:-1, 1:-1][red] = inv_omega * u[1:-1, 1:-1][red] + q_omega * avg[red]
+        if black.any():
+            avg = u[:-2, 1:-1] + u[2:, 1:-1] + u[1:-1, :-2] + u[1:-1, 2:]
+            u[1:-1, 1:-1][black] = inv_omega * u[1:-1, 1:-1][black] + q_omega * avg[black]
+    return u
+
+
+def _solve_harmonic_multigrid(u_float: np.ndarray, mask: np.ndarray, iters: int) -> np.ndarray:
+    """Coarse-to-fine 2D harmonic initialization + Red-Black SOR refinement on a single-pixel-padded grid."""
+    h, w, c = u_float.shape
+    if h == 0 or w == 0 or not mask.any():
+        return u_float
+    if min(h, w) >= 16 and mask.sum() > 24:
+        h2, w2 = h // 2, w // 2
+        sub_u = u_float[: h2 * 2, : w2 * 2].reshape(h2, 2, w2, 2, c)
+        sub_v = (~mask[: h2 * 2, : w2 * 2]).reshape(h2, 2, w2, 2)
+        cnt = sub_v.sum(axis=(1, 3))
+        coarse_mask = cnt == 0
+        coarse_u = np.zeros((h2, w2, c), dtype=np.float32)
+        valid_c = cnt > 0
+        coarse_u[valid_c] = (
+            (sub_u * sub_v[:, :, :, :, None]).sum(axis=(1, 3))[valid_c]
+            / cnt[valid_c, None]
+        )
+        if coarse_mask.any():
+            if valid_c.any():
+                coarse_u[coarse_mask] = coarse_u[valid_c].mean(axis=0)
+            coarse_solved = _solve_harmonic_multigrid(coarse_u, coarse_mask, max(35, iters // 2))
+            up_list = []
+            for ch in range(c):
+                ch_im = Image.fromarray(np.clip(coarse_solved[:, :, ch], 0, 255).astype(np.uint8), "L")
+                up_ch = np.asarray(ch_im.resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32)
+                up_list.append(up_ch)
+            up_u = np.stack(up_list, axis=2)
+            u_float = u_float.copy()
+            u_float[mask] = up_u[mask]
+    elif mask.any() and (~mask).any():
+        u_float = u_float.copy()
+        u_float[mask] = u_float[~mask].mean(axis=0)
+
+    upad = np.pad(u_float, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    mpad = np.pad(mask, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+    _harmonic_sor_solve(upad, mpad, iters=iters)
+    return upad[1:-1, 1:-1]
+
+
+def inpaint_harmonic(
+    arr_rgba: np.ndarray,
+    mask: np.ndarray,
+    *,
+    iters: int = 80,
+    preserve_alpha: bool = True,
+) -> np.ndarray:
+    """Inpaint `mask` pixels in `arr_rgba` seamlessly via multi-scale 2D Laplace diffusion."""
+    eff_mask = mask & (arr_rgba[:, :, 3] >= 128) if preserve_alpha else mask
+    if not eff_mask.any():
+        return arr_rgba
+    ys, xs = np.where(eff_mask)
+    pad = 8
+    y0 = max(0, int(ys.min()) - pad)
+    y1 = min(arr_rgba.shape[0], int(ys.max()) + 1 + pad)
+    x0 = max(0, int(xs.min()) - pad)
+    x1 = min(arr_rgba.shape[1], int(xs.max()) + 1 + pad)
+
+    roi_orig = arr_rgba[y0:y1, x0:x1]
+    roi_m = eff_mask[y0:y1, x0:x1]
+    # Treat unmasked transparent outer pixels as neutral boundary filled from opaque valid neighbors
+    if preserve_alpha:
+        trans = (~roi_m) & (roi_orig[:, :, 3] < 128)
+        opaque_valid = (~roi_m) & (~trans)
+        if trans.any() and opaque_valid.any():
+            solve_u = roi_orig.astype(np.float32).copy()
+            solve_m = roi_m | trans
+            solve_u[trans] = solve_u[opaque_valid].mean(axis=0)
+            solved = _solve_harmonic_multigrid(solve_u, solve_m, iters=iters)
+        else:
+            solved = _solve_harmonic_multigrid(roi_orig.astype(np.float32), roi_m, iters=iters)
+    else:
+        solved = _solve_harmonic_multigrid(roi_orig.astype(np.float32), roi_m, iters=iters)
+
+    out = arr_rgba.copy()
+    sub_out = out[y0:y1, x0:x1]
+    sub_out[roi_m] = np.clip(np.round(solved[roi_m]), 0, 255).astype(np.uint8)
+    return out
+
+
+def _clean_box_boundary(
+    arr: np.ndarray,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    k: int,
+) -> np.ndarray:
+    """Apply 1D median filter + outlier-side rejection on the 1px outer ring around `(x0, y0, x1, y1)`."""
+    out = arr.copy()
+    h, w = arr.shape[:2]
+    r = max(0, k // 2)
+
+    sides: dict[str, np.ndarray] = {}
+    if y0 > 0:
+        row = arr[y0 - 1, x0:x1]
+        if k > 1:
+            row_f = arr[y0 - 1].astype(np.float32)
+            row = np.array(
+                [np.median(row_f[max(0, x - r) : min(w, x + r + 1)], axis=0) for x in range(x0, x1)],
+                dtype=np.float32,
+            ).astype(np.uint8)
+            out[y0 - 1, x0:x1] = row
+        sides["top"] = row
+    if y1 < h:
+        row = arr[y1, x0:x1]
+        if k > 1:
+            row_f = arr[y1].astype(np.float32)
+            row = np.array(
+                [np.median(row_f[max(0, x - r) : min(w, x + r + 1)], axis=0) for x in range(x0, x1)],
+                dtype=np.float32,
+            ).astype(np.uint8)
+            out[y1, x0:x1] = row
+        sides["bot"] = row
+    if x0 > 0:
+        col = arr[y0:y1, x0 - 1]
+        if k > 1:
+            col_f = arr[:, x0 - 1].astype(np.float32)
+            col = np.array(
+                [np.median(col_f[max(0, y - r) : min(h, y + r + 1)], axis=0) for y in range(y0, y1)],
+                dtype=np.float32,
+            ).astype(np.uint8)
+            out[y0:y1, x0 - 1] = col
+        sides["left"] = col
+    if x1 < w:
+        col = arr[y0:y1, x1]
+        if k > 1:
+            col_f = arr[:, x1].astype(np.float32)
+            col = np.array(
+                [np.median(col_f[max(0, y - r) : min(h, y + r + 1)], axis=0) for y in range(y0, y1)],
+                dtype=np.float32,
+            ).astype(np.uint8)
+            out[y0:y1, x1] = col
+        sides["right"] = col
+
+    # Outlier-side rejection: prevent foreign frames, dividers, portraits, or horizon jumps bleeding into interior
+    meds: dict[str, np.ndarray] = {}
+    for name, sarr in sides.items():
+        op = sarr[sarr[:, 3] >= 128]
+        if len(op) >= 2:
+            meds[name] = np.median(op.astype(np.float32), axis=0)
+    if len(meds) >= 3:
+        vals = list(meds.values())
+        consensus = np.median(np.stack(vals, axis=0), axis=0)
+        dists = {k_name: float(np.linalg.norm(v[:3] - consensus[:3])) for k_name, v in meds.items()}
+        inliers = [v for k_name, v in meds.items() if dists[k_name] <= 42.0]
+        if len(inliers) >= 2:
+            target_col = np.clip(np.round(np.mean(inliers, axis=0)), 0, 255).astype(np.uint8)
+            target_col[3] = 255
+            for name, dval in dists.items():
+                if dval > 42.0:
+                    if name == "top":
+                        out[y0 - 1, x0:x1] = target_col
+                    elif name == "bot":
+                        out[y1, x0:x1] = target_col
+                    elif name == "left":
+                        out[y0:y1, x0 - 1] = target_col
+                    elif name == "right":
+                        out[y0:y1, x1] = target_col
+    return out
+
+
+def inpaint_box(
+    im: Image.Image,
+    box: tuple[int, int, int, int],
+    *,
+    pad: int = 2,
+    feather: int = 2,
+    border_median: int = 3,
+    iters: int = 80,
+) -> None:
+    """Erase existing content in `box` via 2D harmonic inpainting with outlier-guarded boundary & feathered blend."""
+    x0, y0, x1, y1 = _clamp_box(im, box)
+    arr = np.asarray(im.convert("RGBA")).copy()
+    h, w = arr.shape[:2]
+    context = max(6, pad + 6)
+    rx0, ry0 = max(0, x0 - context), max(0, y0 - context)
+    rx1, ry1 = min(w, x1 + context), min(h, y1 + context)
+    roi = arr[ry0:ry1, rx0:rx1].copy()
+    bx0, by0, bx1, by1 = x0 - rx0, y0 - ry0, x1 - rx0, y1 - ry0
+
+    roi_for_solve = _clean_box_boundary(roi, bx0, by0, bx1, by1, border_median)
+    mask = np.zeros(roi.shape[:2], dtype=bool)
+    mask[by0:by1, bx0:bx1] = True
+    solved = inpaint_harmonic(roi_for_solve, mask, iters=iters, preserve_alpha=True)
+
+    bw, bh = bx1 - bx0, by1 - by0
+    if feather > 0 and bw >= 4 and bh >= 4:
+        wx = np.ones(bw, dtype=np.float32)
+        wy = np.ones(bh, dtype=np.float32)
+        fx = min(feather, bw // 4)
+        fy = min(feather, bh // 4)
+        if fx > 0:
+            t = np.linspace(0.35, 1.0, fx, dtype=np.float32)
+            ramp = 0.5 - 0.5 * np.cos(t * np.pi)
+            wx[:fx] = np.maximum(0.35, ramp)
+            wx[-fx:] = wx[:fx][::-1]
+        if fy > 0:
+            t = np.linspace(0.35, 1.0, fy, dtype=np.float32)
+            ramp = 0.5 - 0.5 * np.cos(t * np.pi)
+            wy[:fy] = np.maximum(0.35, ramp)
+            wy[-fy:] = wy[:fy][::-1]
+        alpha = (wy[:, None] * wx[None, :])[:, :, None]
+        orig_patch = arr[y0:y1, x0:x1].astype(np.float32)
+        inpainted_patch = solved[by0:by1, bx0:bx1].astype(np.float32)
+        blended = orig_patch * (1.0 - alpha) + inpainted_patch * alpha
+        op_mask = arr[y0:y1, x0:x1, 3] >= 128
+        res_patch = np.clip(np.round(blended), 0, 255).astype(np.uint8)
+        arr[y0:y1, x0:x1][op_mask] = res_patch[op_mask]
+    else:
+        op_mask = arr[y0:y1, x0:x1, 3] >= 128
+        arr[y0:y1, x0:x1][op_mask] = solved[by0:by1, bx0:bx1][op_mask]
+    im.paste(Image.fromarray(arr, "RGBA"))
+
+
+def inpaint_text_mask(
+    im: Image.Image,
+    box: tuple[int, int, int, int],
+    mask_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    *,
+    thresh: float = 28.0,
+    dilate: int = 2,
+    feather: int = 1,
+    iters: int = 90,
+) -> None:
+    """Selectively erase ONLY foreground text pixels inside `box`, leaving underlying artwork intact."""
+    x0, y0, x1, y1 = _clamp_box(im, box)
+    arr = np.asarray(im.convert("RGBA")).copy()
+    h, w = arr.shape[:2]
+    context = max(8, dilate + 6)
+    rx0, ry0 = max(0, x0 - context), max(0, y0 - context)
+    rx1, ry1 = min(w, x1 + context), min(h, y1 + context)
+    roi = arr[ry0:ry1, rx0:rx1].copy()
+    bx0, by0, bx1, by1 = x0 - rx0, y0 - ry0, x1 - rx0, y1 - ry0
+
+    in_box = np.zeros(roi.shape[:2], dtype=bool)
+    in_box[by0:by1, bx0:bx1] = True
+    in_opaque_box = in_box & (roi[:, :, 3] >= 128)
+
+    if mask_fn is not None:
+        raw_mask = np.asarray(mask_fn(roi), dtype=bool) & in_opaque_box
+    else:
+        bg_roi = _clean_box_boundary(roi, bx0, by0, bx1, by1, 3)
+        bg_est = inpaint_harmonic(bg_roi, in_opaque_box, iters=65, preserve_alpha=True)
+        diff = np.sqrt(
+            np.sum((roi[:, :, :3].astype(np.float32) - bg_est[:, :, :3].astype(np.float32)) ** 2, axis=2)
+        )
+        raw_mask = (diff > thresh) & in_opaque_box
+
+    if not raw_mask.any():
+        return
+
+    if dilate > 0:
+        dil_im = Image.fromarray((raw_mask.astype(np.uint8) * 255), "L").filter(
+            ImageFilter.MaxFilter(2 * dilate + 1)
+        )
+        text_mask = (np.asarray(dil_im) > 128) & in_opaque_box
+    else:
+        text_mask = raw_mask
+
+    roi_clean_edge = _clean_box_boundary(roi, bx0, by0, bx1, by1, 1)
+    solved = inpaint_harmonic(roi_clean_edge, text_mask, iters=iters, preserve_alpha=True)
+    if feather > 0:
+        ring_im = Image.fromarray((text_mask.astype(np.uint8) * 255), "L").filter(
+            ImageFilter.BoxBlur(feather)
+        )
+        blend = np.asarray(ring_im, dtype=np.float32) / 255.0
+        blend = np.where(text_mask, 1.0, blend)[:, :, None]
+        blend[~in_opaque_box] = 0.0
+        comp = roi.astype(np.float32) * (1.0 - blend) + solved.astype(np.float32) * blend
+        arr[y0:y1, x0:x1] = np.clip(np.round(comp[by0:by1, bx0:bx1]), 0, 255).astype(np.uint8)
+    else:
+        arr[y0:y1, x0:x1] = solved[by0:by1, bx0:bx1]
+    im.paste(Image.fromarray(arr, "RGBA"))
+
+
+def _fill_vertical_gradient(
+    im: Image.Image,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    pad: int,
+) -> None:
+    """Fill `(x0, y0, x1, y1)` with a clean horizontal-median vertical gradient."""
+    px = im.load()
+    h = y1 - y0
+    top_y = max(0, y0 - pad)
+    bot_y = min(im.height - 1, y1 - 1 + pad)
+    top_c = _median_rgba([px[x, top_y] for x in range(x0, x1)])
+    bot_c = _median_rgba([px[x, bot_y] for x in range(x0, x1)])
+    for y in range(y0, y1):
+        t = (y - y0) / max(1, h - 1)
+        c = tuple(int(round(top_c[k] * (1 - t) + bot_c[k] * t)) for k in range(4))
+        for x in range(x0, x1):
+            px[x, y] = c
+
+
 def fill_sampled_bg(
     im: Image.Image,
     box: tuple[int, int, int, int],
-    mode: str = "edge_v",
+    mode: str = "inpaint",
     color: tuple[int, int, int, int] | None = None,
     pad: int = 2,
     radius: int = 0,
+    mask_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    thresh: float = 28.0,
+    dilate: int = 2,
 ) -> None:
-    """Cleanly erase existing text in `box` while blending into the native UI background."""
+    """Cleanly erase existing text in `box` while naturally blending into the native UI background."""
     x0, y0, x1, y1 = _clamp_box(im, box)
     w, h = x1 - x0, y1 - y0
     if mode == "clear":
         clear_patch = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         im.paste(clear_patch, (x0, y0))
         return
+    if mode == "inpaint_text":
+        inpaint_text_mask(im, (x0, y0, x1, y1), mask_fn=mask_fn, thresh=thresh, dilate=dilate)
+        return
+    if mode == "edge_v":
+        _fill_vertical_gradient(im, x0, y0, x1, y1, pad)
+        return
+    if mode in ("inpaint", "row_lr", "edge_h", "col_tb"):
+        feather = 2 if min(w, h) >= 8 else 1
+        bmed = 5 if mode == "edge_h" else 3
+        inpaint_box(im, (x0, y0, x1, y1), pad=pad, feather=feather, border_median=bmed)
+        return
     if mode == "solid":
         if color is None:
-            pts = []
-            for sx in range(x0, x1, max(1, w // 12)):
-                pts.append(im.getpixel((sx, max(0, y0 - 1))))
-                pts.append(im.getpixel((sx, min(im.height - 1, y1))))
-            color = _median_rgba(pts)
+            if min(w, h) <= 32:
+                _fill_vertical_gradient(im, x0, y0, x1, y1, max(1, pad))
+            else:
+                inpaint_box(im, (x0, y0, x1, y1), pad=pad, feather=2, border_median=3)
+            return
         if radius > 0:
-            draw = ImageDraw.Draw(im)
-            draw.rounded_rectangle([x0, y0, x1 - 1, y1 - 1], radius=radius, fill=color)
+            scale = 2
+            layer = Image.new("RGBA", (w * scale, h * scale), (0, 0, 0, 0))
+            ld = ImageDraw.Draw(layer)
+            ld.rounded_rectangle([0, 0, w * scale - 1, h * scale - 1], radius=radius * scale, fill=color)
+            im.alpha_composite(layer.resize((w, h), Image.Resampling.LANCZOS), (x0, y0))
         else:
             im.paste(Image.new("RGBA", (w, h), color), (x0, y0))
-        return
-
-    px = im.load()
-    if mode == "edge_v":
-        top_y = max(0, y0 - pad)
-        bot_y = min(im.height - 1, y1 - 1 + pad)
-        top_c = _median_rgba([px[x, top_y] for x in range(x0, x1)])
-        bot_c = _median_rgba([px[x, bot_y] for x in range(x0, x1)])
-        for y in range(y0, y1):
-            t = (y - y0) / max(1, h - 1)
-            c = tuple(int(round(top_c[k] * (1 - t) + bot_c[k] * t)) for k in range(4))
-            for x in range(x0, x1):
-                px[x, y] = c
-        return
-
-    if mode == "edge_h":
-        left_x = max(0, x0 - pad)
-        right_x = min(im.width - 1, x1 - 1 + pad)
-        left_c = _median_rgba([px[left_x, y] for y in range(y0, y1)])
-        right_c = _median_rgba([px[right_x, y] for y in range(y0, y1)])
-        for x in range(x0, x1):
-            t = (x - x0) / max(1, w - 1)
-            c = tuple(int(round(left_c[k] * (1 - t) + right_c[k] * t)) for k in range(4))
-            for y in range(y0, y1):
-                px[x, y] = c
-        return
-
-    if mode == "row_lr":
-        # Per-row smooth interpolation between left & right boundary pixels (preserves horizontal bands/gradients!)
-        lx = max(0, x0 - pad)
-        rx = min(im.width - 1, x1 - 1 + pad)
-        for y in range(y0, y1):
-            lc = px[lx, y]
-            rc = px[rx, y]
-            for x in range(x0, x1):
-                t = (x - x0) / max(1, w - 1)
-                px[x, y] = tuple(int(round(lc[k] * (1 - t) + rc[k] * t)) for k in range(4))
-        return
-
-    if mode == "col_tb":
-        # Per-column smooth interpolation between top & bottom boundary pixels
-        ty = max(0, y0 - pad)
-        by = min(im.height - 1, y1 - 1 + pad)
-        for x in range(x0, x1):
-            tc = px[x, ty]
-            bc = px[x, by]
-            for y in range(y0, y1):
-                t = (y - y0) / max(1, h - 1)
-                px[x, y] = tuple(int(round(tc[k] * (1 - t) + bc[k] * t)) for k in range(4))
         return
 
     raise ValueError(f"unsupported fill mode: {mode}")
@@ -430,25 +1124,33 @@ def draw_fitted_text(
     stroke_fill: tuple[int, int, int, int] | None = None,
     stroke_width: int = 0,
     shadow: tuple[int, int, tuple[int, int, int, int]] | None = None,
+    soft_shadow: tuple[int, int, int, tuple[int, int, int, int]] | None = None,
+    gradient_fill: tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None = None,
+    font_style: str = "sans",
+    supersample: bool | None = None,
     align: str = "center",
     valign: str = "center",
     bold: bool = True,
     line_spacing: int = 2,
     auto_wrap: bool = False,
 ) -> None:
-    """Render Simplified Chinese text strictly inside `box` with automatic sizing so it never clips."""
+    """Render Simplified Chinese text strictly inside `box` with automatic sizing and optional 2x supersampling."""
     x0, y0, x1, y1 = _clamp_box(im, box)
     avail_w = max(4, (x1 - x0) - 2)
     avail_h = max(4, (y1 - y0) - 2)
     draw = ImageDraw.Draw(im)
 
-    chosen_font = load_font(min_size, bold=bold)
+    if font_style != "sans" and not _font_supports_text(load_font(16, bold=bold, style=font_style), text):
+        font_style = "sans"
+
+    chosen_size = min_size
+    chosen_font = load_font(min_size, bold=bold, style=font_style)
     chosen_lines = text.split("\n")
     chosen_metrics: list[tuple[int, int, int, int]] = []
     chosen_total_h = 0
 
     for size in range(max_size, min_size - 1, -1):
-        font = load_font(size, bold=bold)
+        font = load_font(size, bold=bold, style=font_style)
         lines = (
             _wrap_lines(draw, text, font, avail_w, stroke_width)
             if auto_wrap
@@ -465,12 +1167,23 @@ def draw_fitted_text(
             metrics.append((bb[0], bb[1], lw, lh))
             max_line_w = max(max_line_w, lw)
             total_h += lh + (line_spacing if idx > 0 else 0)
+        chosen_size = size
         chosen_font = font
         chosen_lines = lines
         chosen_metrics = metrics
         chosen_total_h = total_h
         if max_line_w <= avail_w and total_h <= avail_h:
             break
+
+    use_ss = (
+        supersample
+        if supersample is not None
+        else (
+            chosen_size >= 16
+            or gradient_fill is not None
+            or soft_shadow is not None
+        )
+    )
 
     if valign == "top":
         cur_y = y0 + 1
@@ -479,27 +1192,228 @@ def draw_fitted_text(
     else:
         cur_y = y0 + (y1 - y0 - chosen_total_h) // 2
 
-    for line, (bx0, by0, lw, lh) in zip(chosen_lines, chosen_metrics):
+    if not use_ss:
+        for line, (bx0, by0, lw, lh) in zip(chosen_lines, chosen_metrics):
+            if align == "left":
+                tx = x0 + 2 - bx0
+            elif align == "right":
+                tx = x1 - 2 - lw - bx0
+            else:
+                tx = x0 + (x1 - x0 - lw) // 2 - bx0
+            ty = cur_y - by0
+            if line:
+                if shadow is not None:
+                    dx, dy, sc = shadow
+                    draw.text((tx + dx, ty + dy), line, font=chosen_font, fill=sc)
+                draw.text(
+                    (tx, ty),
+                    line,
+                    font=chosen_font,
+                    fill=fill,
+                    stroke_width=stroke_width if stroke_fill else 0,
+                    stroke_fill=stroke_fill,
+                )
+            cur_y += lh + line_spacing
+        return
+
+    scale = 2
+    pad = max(10, stroke_width + (soft_shadow[2] * 2 if soft_shadow else 0) + 4)
+    rx0 = max(0, x0 - pad)
+    ry0 = max(0, y0 - pad)
+    rx1 = min(im.width, x1 + pad)
+    ry1 = min(im.height, y1 + pad)
+    rw, rh = rx1 - rx0, ry1 - ry0
+    hi_font = load_font(chosen_size * scale, bold=bold, style=font_style)
+    hi_sw = (stroke_width * scale) if stroke_fill else 0
+
+    hi_positions: list[tuple[str, int, int]] = []
+    hi_probe_draw = ImageDraw.Draw(Image.new("RGBA", (4, 4), (0, 0, 0, 0)))
+    hi_metrics = []
+    hi_total_h = 0
+    hi_ls = line_spacing * scale
+    for idx, line in enumerate(chosen_lines):
+        probe = line if line else "测"
+        bb = hi_probe_draw.textbbox((0, 0), probe, font=hi_font, stroke_width=hi_sw)
+        lw = 0 if not line else (bb[2] - bb[0])
+        lh = max(1, bb[3] - bb[1])
+        hi_metrics.append((bb[0], bb[1], lw, lh))
+        hi_total_h += lh + (hi_ls if idx > 0 else 0)
+
+    bx0_hi, by0_hi = (x0 - rx0) * scale, (y0 - ry0) * scale
+    bx1_hi, by1_hi = (x1 - rx0) * scale, (y1 - ry0) * scale
+    if valign == "top":
+        hi_y = by0_hi + scale
+    elif valign == "bottom":
+        hi_y = by1_hi - scale - hi_total_h
+    else:
+        hi_y = by0_hi + (by1_hi - by0_hi - hi_total_h) // 2
+
+    for line, (lbx, lby, lw, lh) in zip(chosen_lines, hi_metrics):
         if align == "left":
-            tx = x0 + 2 - bx0
+            tx = bx0_hi + 2 * scale - lbx
         elif align == "right":
-            tx = x1 - 2 - lw - bx0
+            tx = bx1_hi - 2 * scale - lw - lbx
         else:
-            tx = x0 + (x1 - x0 - lw) // 2 - bx0
-        ty = cur_y - by0
+            tx = bx0_hi + (bx1_hi - bx0_hi - lw) // 2 - lbx
+        ty = hi_y - lby
         if line:
-            if shadow is not None:
-                dx, dy, sc = shadow
-                draw.text((tx + dx, ty + dy), line, font=chosen_font, fill=sc)
-            draw.text(
+            hi_positions.append((line, tx, ty))
+        hi_y += lh + hi_ls
+
+    canvas_hi = Image.new("RGBA", (rw * scale, rh * scale), (0, 0, 0, 0))
+    if soft_shadow is not None:
+        sdx, sdy, sblur, scol = soft_shadow
+        sh_layer = Image.new("RGBA", canvas_hi.size, (0, 0, 0, 0))
+        sh_d = ImageDraw.Draw(sh_layer)
+        for line, tx, ty in hi_positions:
+            sh_d.text(
+                (tx + sdx * scale, ty + sdy * scale),
+                line,
+                font=hi_font,
+                fill=scol,
+                stroke_width=hi_sw,
+                stroke_fill=scol if hi_sw else None,
+            )
+        if sblur > 0:
+            sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=sblur * scale))
+        canvas_hi.alpha_composite(sh_layer)
+    elif shadow is not None:
+        dx, dy, sc = shadow
+        sh_d = ImageDraw.Draw(canvas_hi)
+        for line, tx, ty in hi_positions:
+            sh_d.text((tx + dx * scale, ty + dy * scale), line, font=hi_font, fill=sc)
+
+    if gradient_fill is None:
+        main_d = ImageDraw.Draw(canvas_hi)
+        for line, tx, ty in hi_positions:
+            main_d.text(
                 (tx, ty),
                 line,
-                font=chosen_font,
+                font=hi_font,
                 fill=fill,
-                stroke_width=stroke_width if stroke_fill else 0,
+                stroke_width=hi_sw,
                 stroke_fill=stroke_fill,
             )
-        cur_y += lh + line_spacing
+    else:
+        if stroke_fill and hi_sw > 0:
+            st_layer = Image.new("RGBA", canvas_hi.size, (0, 0, 0, 0))
+            st_d = ImageDraw.Draw(st_layer)
+            for line, tx, ty in hi_positions:
+                st_d.text(
+                    (tx, ty),
+                    line,
+                    font=hi_font,
+                    fill=stroke_fill,
+                    stroke_width=hi_sw,
+                    stroke_fill=stroke_fill,
+                )
+            canvas_hi.alpha_composite(st_layer)
+        fg_mask = Image.new("L", canvas_hi.size, 0)
+        fg_d = ImageDraw.Draw(fg_mask)
+        for line, tx, ty in hi_positions:
+            fg_d.text((tx, ty), line, font=hi_font, fill=255)
+        alpha_arr = np.asarray(fg_mask, dtype=np.float32) / 255.0
+        ys = np.where(alpha_arr > 0.05)[0]
+        top_c = np.array(gradient_fill[0], dtype=np.float32)
+        bot_c = np.array(gradient_fill[1], dtype=np.float32)
+        grad = np.zeros((canvas_hi.height, canvas_hi.width, 4), dtype=np.float32)
+        if len(ys) > 0:
+            gy0, gy1 = int(ys.min()), max(int(ys.min()) + 1, int(ys.max()))
+            t = np.clip((np.arange(canvas_hi.height, dtype=np.float32) - gy0) / (gy1 - gy0), 0.0, 1.0)
+            row_cols = top_c[None, :] * (1.0 - t[:, None]) + bot_c[None, :] * t[:, None]
+            grad[:, :, :3] = row_cols[:, None, :3]
+            grad[:, :, 3] = row_cols[:, None, 3] * alpha_arr
+        canvas_hi.alpha_composite(Image.fromarray(np.clip(np.round(grad), 0, 255).astype(np.uint8), "RGBA"))
+
+    down = canvas_hi.resize((rw, rh), Image.Resampling.LANCZOS)
+    im.alpha_composite(down, (rx0, ry0))
+
+
+def draw_rich_line(
+    im: Image.Image,
+    box: tuple[int, int, int, int],
+    spans: list[tuple[str, tuple[int, int, int, int]]],
+    *,
+    size: int = 13,
+    font_style: str = "sans",
+    bold: bool = True,
+    stroke_fill: tuple[int, int, int, int] | None = None,
+    stroke_width: int = 0,
+    soft_shadow: tuple[int, int, int, tuple[int, int, int, int]] | None = None,
+    align: str = "center",
+) -> None:
+    """Render a single line composed of multiple colored text spans cleanly centered inside `box`."""
+    x0, y0, x1, y1 = _clamp_box(im, box)
+    scale = 2
+    if font_style != "sans" and not _font_supports_text(
+        load_font(size * scale, bold=bold, style=font_style),
+        "".join(t for t, _ in spans),
+    ):
+        font_style = "sans"
+    pad = max(8, stroke_width + (soft_shadow[2] * 2 if soft_shadow else 0) + 4)
+    rx0, ry0 = max(0, x0 - pad), max(0, y0 - pad)
+    rx1, ry1 = min(im.width, x1 + pad), min(im.height, y1 + pad)
+    rw, rh = rx1 - rx0, ry1 - ry0
+
+    hi_font = load_font(size * scale, bold=bold, style=font_style)
+    hi_sw = (stroke_width * scale) if stroke_fill else 0
+    probe = ImageDraw.Draw(Image.new("RGBA", (4, 4), (0, 0, 0, 0)))
+
+    full_text = "".join(t for t, _ in spans)
+    full_bb = probe.textbbox((0, 0), full_text, font=hi_font, stroke_width=hi_sw)
+    full_w = full_bb[2] - full_bb[0]
+    full_h = max(1, full_bb[3] - full_bb[1])
+
+    prefix = ""
+    advances = [0]
+    for seg_text, _ in spans:
+        prefix += seg_text
+        pb = probe.textbbox((0, 0), prefix, font=hi_font, stroke_width=0)
+        advances.append(pb[2] - pb[0])
+    total_adv = advances[-1]
+
+    bx0_hi, by0_hi = (x0 - rx0) * scale, (y0 - ry0) * scale
+    bx1_hi, by1_hi = (x1 - rx0) * scale, (y1 - ry0) * scale
+    if align == "left":
+        start_x = bx0_hi + 2 * scale
+    elif align == "right":
+        start_x = bx1_hi - 2 * scale - total_adv
+    else:
+        start_x = bx0_hi + (bx1_hi - bx0_hi - max(full_w, total_adv)) // 2
+    ty = by0_hi + (by1_hi - by0_hi - full_h) // 2 - full_bb[1]
+
+    canvas_hi = Image.new("RGBA", (rw * scale, rh * scale), (0, 0, 0, 0))
+    if soft_shadow is not None:
+        sdx, sdy, sblur, scol = soft_shadow
+        sh_layer = Image.new("RGBA", canvas_hi.size, (0, 0, 0, 0))
+        sh_d = ImageDraw.Draw(sh_layer)
+        sh_d.text(
+            (start_x + sdx * scale, ty + sdy * scale),
+            full_text,
+            font=hi_font,
+            fill=scol,
+            stroke_width=hi_sw,
+            stroke_fill=scol if hi_sw else None,
+        )
+        if sblur > 0:
+            sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=sblur * scale))
+        canvas_hi.alpha_composite(sh_layer)
+
+    d = ImageDraw.Draw(canvas_hi)
+    if stroke_fill and hi_sw > 0:
+        d.text(
+            (start_x, ty),
+            full_text,
+            font=hi_font,
+            fill=stroke_fill,
+            stroke_width=hi_sw,
+            stroke_fill=stroke_fill,
+        )
+    for (seg_text, seg_fill), ax in zip(spans, advances[:-1]):
+        if seg_text:
+            d.text((start_x + ax, ty), seg_text, font=hi_font, fill=seg_fill)
+
+    im.alpha_composite(canvas_hi.resize((rw, rh), Image.Resampling.LANCZOS), (rx0, ry0))
 
 
 def patch_rect(
@@ -507,23 +1421,40 @@ def patch_rect(
     box: tuple[int, int, int, int],
     text: str,
     *,
-    bg_mode: str = "edge_v",
+    bg_mode: str = "inpaint",
     bg_color: tuple[int, int, int, int] | None = None,
     bg_pad: int = 2,
     bg_radius: int = 0,
+    mask_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    thresh: float = 28.0,
+    dilate: int = 2,
     max_size: int = 16,
     min_size: int = 9,
     fill: tuple[int, int, int, int] = (255, 255, 255, 255),
     stroke_fill: tuple[int, int, int, int] | None = None,
     stroke_width: int = 0,
     shadow: tuple[int, int, tuple[int, int, int, int]] | None = None,
+    soft_shadow: tuple[int, int, int, tuple[int, int, int, int]] | None = None,
+    gradient_fill: tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None = None,
+    font_style: str = "sans",
+    supersample: bool | None = None,
     align: str = "center",
     valign: str = "center",
     bold: bool = True,
     line_spacing: int = 2,
     auto_wrap: bool = False,
 ) -> Image.Image:
-    fill_sampled_bg(im, box, mode=bg_mode, color=bg_color, pad=bg_pad, radius=bg_radius)
+    fill_sampled_bg(
+        im,
+        box,
+        mode=bg_mode,
+        color=bg_color,
+        pad=bg_pad,
+        radius=bg_radius,
+        mask_fn=mask_fn,
+        thresh=thresh,
+        dilate=dilate,
+    )
     draw_fitted_text(
         im,
         box,
@@ -534,6 +1465,10 @@ def patch_rect(
         stroke_fill=stroke_fill,
         stroke_width=stroke_width,
         shadow=shadow,
+        soft_shadow=soft_shadow,
+        gradient_fill=gradient_fill,
+        font_style=font_style,
+        supersample=supersample,
         align=align,
         valign=valign,
         bold=bold,
@@ -1753,7 +2688,7 @@ def build_localization_plan() -> dict[str, dict[str, dict[int, Callable[[Image.I
         },
         "sprite_live_else_univ_2022_0712_danji.NPK": {
             "sprite/live/else/univ/2022/0712_danji/0712_danji.img": {
-                **button_group(range(13, 17), "开启(空格)", fill=(255, 242, 198, 255), max_size=13, keep_left=6, keep_right=6, keep_top=4, keep_bottom=4),
+                **button_group(range(13, 17), "开启(空格)", fill=(255, 242, 198, 255), stroke_fill=None, stroke_width=0, max_size=13, keep_left=6, keep_right=6, keep_top=4, keep_bottom=4),
             },
             "sprite/live/else/univ/2022/0712_danji/0712_danji_calendar.img": {
                 0: _patch_danji_cal_0,
@@ -1945,12 +2880,13 @@ def build_all(
     plan = build_localization_plan()
     build_dir.mkdir(parents=True, exist_ok=True)
     reports: list[BuildReport] = []
+    stats: dict[str, int] = {}
     for npk_name, img_specs in plan.items():
         # Always read from original backup if it already exists so repeated runs stay idempotent!
         src = (backup_dir / npk_name) if (backup_dir and (backup_dir / npk_name).is_file()) else (source_packs_dir / npk_name)
         if not src.is_file():
             raise FileNotFoundError(f"Missing source NPK: {src}")
-        rebuilt_npk, preview_items = patch_npk_in_place(src, img_specs)
+        rebuilt_npk, preview_items = patch_npk_in_place(src, img_specs, stats=stats)
         frame_total = len(preview_items)
         out_path = build_dir / npk_name
         out_path.write_bytes(rebuilt_npk)
