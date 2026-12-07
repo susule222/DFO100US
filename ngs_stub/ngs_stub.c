@@ -2279,6 +2279,108 @@ static void patch_ev500_soul_anvil_ui(void)
     }
 }
 
+static int __fastcall should_emit_level_gap_chat_notice(void)
+{
+    static ULONGLONG g_last_level_gap_chat_ms = 0;
+    ULONGLONG now = GetTickCount64();
+    int emit = 1;
+
+    EnterCriticalSection(&g_cs);
+    if (g_last_level_gap_chat_ms != 0 && (now - g_last_level_gap_chat_ms) < 60000ULL) {
+        emit = 0;
+    } else {
+        g_last_level_gap_chat_ms = now;
+    }
+    LeaveCriticalSection(&g_cs);
+    return emit;
+}
+
+static void patch_level_gap_chat_dedup(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    // 0x4BF40E5..0x4BF40F2 (13B) in CSelectDungeonSlot::vtable+0x158 (0x4BF3E10):
+    // 切换/打开地下城选择窗口时，若选定或悬停的地下城与角色等级差过大，客户端会反复向系统频道输出
+    // DSTR 100007193，导致聊天框连续刷出多条重复警告。此处对聊天框分支做 60 秒去重，保留浮动提示条。
+    static const DWORD site_rva = 0x4BF40E5;
+    static const DWORD resume_rva = 0x4BF40F2;
+    static const DWORD skip_rva = 0x4BF4130;
+    static const DWORD dstr_rva = 0x523FFA0;
+    static const BYTE expected_site[] = {
+        0xB9, 0x19, 0xFD, 0xF5, 0x05,       // mov ecx, 0x5f5fd19 (100007193)
+        0xE8, 0xB1, 0xBE, 0x64, 0x00,       // call 0x14523ffa0
+        0x48, 0x8B, 0xD8                    // mov rbx, rax
+    };
+    static const BYTE expected_skip[] = {
+        0x48, 0x8D, 0x8D, 0x00, 0x01, 0x00, 0x00  // lea rcx, [rbp + 0x100]
+    };
+
+    if (!is_rva_in_exe_image(exe, site_rva, sizeof(expected_site)) ||
+        !is_rva_in_exe_image(exe, skip_rva, sizeof(expected_skip)) ||
+        !is_rva_in_exe_image(exe, dstr_rva, 16)) {
+        return;
+    }
+
+    BYTE *site = (BYTE *)exe + site_rva;
+    BYTE *skip_target = (BYTE *)exe + skip_rva;
+    if (memcmp(site, expected_site, sizeof(expected_site)) != 0 ||
+        memcmp(skip_target, expected_skip, sizeof(expected_skip)) != 0) {
+        return;
+    }
+
+    BYTE *stub = (BYTE *)VirtualAlloc(NULL, 128, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (stub == NULL) {
+        return;
+    }
+
+    int k = 0;
+    // call should_emit_level_gap_chat_notice()
+    stub[k++] = 0x49; stub[k++] = 0xBB;
+    *(void **)(stub + k) = (void *)should_emit_level_gap_chat_notice; k += 8;
+    stub[k++] = 0x41; stub[k++] = 0xFF; stub[k++] = 0xD3;
+    // test eax, eax; jz skip_chat
+    stub[k++] = 0x85; stub[k++] = 0xC0;
+    stub[k++] = 0x74;
+    int jz_disp_pos = k++;
+
+    // emit chat notice: mov ecx, 0x5f5fd19; call dstr; mov rbx, rax; jmp resume
+    stub[k++] = 0xB9; stub[k++] = 0x19; stub[k++] = 0xFD; stub[k++] = 0xF5; stub[k++] = 0x05;
+    stub[k++] = 0x49; stub[k++] = 0xBB;
+    *(void **)(stub + k) = (void *)((BYTE *)exe + dstr_rva); k += 8;
+    stub[k++] = 0x41; stub[k++] = 0xFF; stub[k++] = 0xD3;
+    stub[k++] = 0x48; stub[k++] = 0x8B; stub[k++] = 0xD8;
+    stub[k++] = 0xFF; stub[k++] = 0x25;
+    memset(stub + k, 0, 4); k += 4;
+    *(void **)(stub + k) = (void *)((BYTE *)exe + resume_rva); k += 8;
+
+    // skip_chat:
+    stub[jz_disp_pos] = (BYTE)(k - (jz_disp_pos + 1));
+    stub[k++] = 0xFF; stub[k++] = 0x25;
+    memset(stub + k, 0, 4); k += 4;
+    *(void **)(stub + k) = (void *)skip_target; k += 8;
+
+    DWORD old = 0;
+    if (!VirtualProtect(stub, 128, PAGE_EXECUTE_READ, &old) ||
+        !VirtualProtect(site, sizeof(expected_site), PAGE_EXECUTE_READWRITE, &old)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return;
+    }
+    site[0] = 0x49; site[1] = 0xBB;
+    *(void **)(site + 2) = (void *)stub;
+    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+    VirtualProtect(site, sizeof(expected_site), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), stub, 128);
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(expected_site));
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "level-gap-chat-dedup: hooked 0x4bf40e5 at %p\n", (void *)site);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
 static void patch_game_startup_checks(int fast_channel_select, int skip_server_select, int ime_fix)
 {
     // US100 NGS 初始化成功判定：0x4EC40B7 的 je 0x4EC40E1 -> jmp，
@@ -2288,6 +2390,7 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_game_bytes(0x4EC40B7, ngs_expected, ngs_replacement, 2);
 
     patch_ev500_soul_anvil_ui();
+    patch_level_gap_chat_dedup();
 
     if (ime_fix) {
         // 美服客户端在 WM_SETFOCUS (0x38B775D) 与 WM_KEYDOWN (0x4FCB15C) 中直接调用
