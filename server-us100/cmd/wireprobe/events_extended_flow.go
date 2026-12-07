@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,10 @@ import (
 )
 
 type extendedEventState struct {
+	// Event 320: Assault Ready Daily Gift
+	Ev320LastDay string `json:"ev320_last_day,omitempty"`
+	Ev320Claimed bool   `json:"ev320_claimed,omitempty"`
+
 	// Event 511: 16th Anniversary Music Festival
 	Ev511BuffID     int16  `json:"ev511_buff_id,omitempty"`
 	Ev511Score      int16  `json:"ev511_score,omitempty"`
@@ -21,16 +26,20 @@ type extendedEventState struct {
 	// Event 514: Valentine & White Day (Sweet Machine)
 	Ev514LastDay     string `json:"ev514_last_day,omitempty"`
 	Ev514DailyDraws  uint16 `json:"ev514_daily_draws,omitempty"`
+	Ev514DailyEarned byte   `json:"ev514_daily_earned,omitempty"`
 	Ev514Points      uint16 `json:"ev514_points,omitempty"`
 	Ev514DungeonProg byte   `json:"ev514_dungeon_prog,omitempty"`
 	Ev514AccumMask   uint8  `json:"ev514_accum_mask,omitempty"`
 
 	// Event 518: Himan Stella New Song Growth Roadmap
 	Ev518Purchased [32]uint32 `json:"ev518_purchased,omitempty"`
+	Ev518DropSeq   uint32     `json:"ev518_drop_seq,omitempty"`
 
 	// Event 519: Present for Mintai
-	Ev519Progress [9]uint32 `json:"ev519_progress,omitempty"`
-	Ev519Made     [9]uint32 `json:"ev519_made,omitempty"`
+	Ev519Progress      [9]uint32 `json:"ev519_progress,omitempty"`
+	Ev519Made          [9]uint32 `json:"ev519_made,omitempty"`
+	Ev519MilestoneMask [9]uint8  `json:"ev519_milestone_mask,omitempty"`
+	Ev519MatDropSeq    uint32    `json:"ev519_mat_drop_seq,omitempty"`
 
 	// Event 599: Attendance War
 	Ev599LastDay        string `json:"ev599_last_day,omitempty"`
@@ -41,9 +50,10 @@ type extendedEventState struct {
 	// Event 615: Danjin's Wandering Jar Shop
 	Ev615LastDay       string    `json:"ev615_last_day,omitempty"`
 	Ev615TotalDraws    uint32    `json:"ev615_total_draws,omitempty"`
-	Ev615JarCounts     [3]uint32 `json:"ev615_jar_counts,omitempty"`
+	Ev615DrawSeq       uint32    `json:"ev615_draw_seq,omitempty"`
+	Ev615JarDrawnMask  [4]uint32 `json:"ev615_jar_drawn_mask,omitempty"`
 	Ev615FreeUsed      bool      `json:"ev615_free_used,omitempty"`
-	Ev615MilestoneMask uint8     `json:"ev615_milestone_mask,omitempty"`
+	Ev615MilestoneMask uint32    `json:"ev615_milestone_mask,omitempty"`
 
 	// Event 878: 17th Birthday Special Mission
 	Ev878Progress [20]uint32 `json:"ev878_progress,omitempty"`
@@ -79,13 +89,35 @@ type extendedEventState struct {
 	Ev620WeekKey        string `json:"ev620_week_key,omitempty"`
 	Ev620OnlineSec      uint32 `json:"ev620_online_sec,omitempty"`
 	Ev620ClaimedWeeks   byte   `json:"ev620_claimed_weeks,omitempty"`
+	Ev620ClaimedMask    byte   `json:"ev620_claimed_mask,omitempty"`
 	Ev620ClaimedWeekKey string `json:"ev620_claimed_week_key,omitempty"`
+}
+
+type ev615JarEntry struct {
+	Template uint32
+	Count    uint32
+	Weight   uint32
+}
+
+type ev518NodeSpec struct {
+	Limit  int
+	Price  uint32
+	Prev   []int
+	Reward eventRewardItem
+}
+
+type ev519TierReward struct {
+	Threshold uint32
+	Reward    eventRewardItem
 }
 
 const (
 	ev599DailyTargetSec   uint32 = 1800
 	ev599WeekdayTargetSec uint32 = 3600
 	ev620WeeklyTargetSec  uint32 = 7200
+	ev518CoinItem         uint32 = 10335315
+	ev519MaterialItem     uint32 = 50009379
+	ev320GiftItem         uint32 = 590004319
 )
 
 var (
@@ -93,36 +125,95 @@ var (
 	ev514LotteryPool = []uint32{50062056, 50062057, 50062058, 50062059, 50062060, 50062061, 50062062, 50062063}
 	ev514AccumRewards = []uint32{50062077, 50062078, 50062079, 50062080, 50062081, 50062082, 50062084, 50062083}
 
-	// Event 518 (HimanStellaNewSong.evt): nodes 0..31 -> reward item + count
-	ev518NodeRewards = [32]eventRewardItem{
-		{10335742, 1}, {10335301, 1}, {10335312, 1}, {10335308, 30},
-		{10335326, 1}, {10335311, 1}, {10335302, 1}, {10335303, 1},
-		{10335310, 10}, {10335320, 1}, {10335322, 1}, {10335303, 1},
-		{10335319, 3}, {10335321, 1}, {10335309, 5}, {10335307, 1},
-		{10335309, 5}, {10335303, 1}, {10335323, 1}, {10335313, 1},
-		{10335313, 1}, {10335314, 1}, {10335303, 1}, {10335304, 3},
-		{10335305, 5}, {10335306, 1}, {10335303, 1}, {10335312, 1},
-		{10335307, 1}, {10335316, 1}, {10335313, 1}, {10335318, 1},
+	// Event 518 (HimanStellaNewSong.evt): exact 32-node costs, limits, prerequisites, and rewards
+	ev518NodeSpecs = [32]ev518NodeSpec{
+		{Limit: 1, Price: 80, Prev: nil, Reward: eventRewardItem{10335742, 1}},
+		{Limit: 1, Price: 15, Prev: []int{0}, Reward: eventRewardItem{10335301, 1}},
+		{Limit: 1, Price: 100, Prev: []int{0}, Reward: eventRewardItem{10335312, 1}},
+		{Limit: 1, Price: 20, Prev: []int{0}, Reward: eventRewardItem{10335308, 30}},
+		{Limit: 1, Price: 50, Prev: []int{1}, Reward: eventRewardItem{10335326, 1}},
+		{Limit: 1, Price: 75, Prev: []int{2}, Reward: eventRewardItem{10335311, 1}},
+		{Limit: 1, Price: 250, Prev: []int{3}, Reward: eventRewardItem{10335302, 1}},
+		{Limit: 1, Price: 700, Prev: []int{4}, Reward: eventRewardItem{10335303, 1}},
+		{Limit: 1, Price: 25, Prev: []int{5}, Reward: eventRewardItem{10335310, 10}},
+		{Limit: 1, Price: 200, Prev: []int{6}, Reward: eventRewardItem{10335320, 1}},
+		{Limit: 1, Price: 500, Prev: []int{7}, Reward: eventRewardItem{10335322, 1}},
+		{Limit: 1, Price: 700, Prev: []int{8}, Reward: eventRewardItem{10335303, 1}},
+		{Limit: 1, Price: 400, Prev: []int{9}, Reward: eventRewardItem{10335319, 3}},
+		{Limit: 1, Price: 1200, Prev: []int{11}, Reward: eventRewardItem{10335321, 1}},
+		{Limit: 1, Price: 50, Prev: []int{13}, Reward: eventRewardItem{10335309, 5}},
+		{Limit: 1, Price: 250, Prev: []int{13}, Reward: eventRewardItem{10335307, 1}},
+		{Limit: 1, Price: 50, Prev: []int{13}, Reward: eventRewardItem{10335309, 5}},
+		{Limit: 1, Price: 700, Prev: []int{14}, Reward: eventRewardItem{10335303, 1}},
+		{Limit: 1, Price: 150, Prev: []int{15}, Reward: eventRewardItem{10335323, 1}},
+		{Limit: 1, Price: 400, Prev: []int{16}, Reward: eventRewardItem{10335313, 1}},
+		{Limit: 1, Price: 400, Prev: []int{17}, Reward: eventRewardItem{10335313, 1}},
+		{Limit: 1, Price: 300, Prev: []int{18}, Reward: eventRewardItem{10335314, 1}},
+		{Limit: 1, Price: 700, Prev: []int{19}, Reward: eventRewardItem{10335303, 1}},
+		{Limit: 1, Price: 1200, Prev: []int{20}, Reward: eventRewardItem{10335304, 3}},
+		{Limit: 1, Price: 800, Prev: []int{21}, Reward: eventRewardItem{10335305, 5}},
+		{Limit: 1, Price: 1000, Prev: []int{22}, Reward: eventRewardItem{10335306, 1}},
+		{Limit: 1, Price: 700, Prev: []int{24}, Reward: eventRewardItem{10335303, 1}},
+		{Limit: 1, Price: 100, Prev: []int{26}, Reward: eventRewardItem{10335312, 1}},
+		{Limit: 1, Price: 250, Prev: []int{26}, Reward: eventRewardItem{10335307, 1}},
+		{Limit: 1, Price: 700, Prev: []int{27}, Reward: eventRewardItem{10335316, 1}},
+		{Limit: 1, Price: 400, Prev: []int{28}, Reward: eventRewardItem{10335313, 1}},
+		{Limit: -1, Price: 250, Prev: []int{29, 30}, Reward: eventRewardItem{10335318, 1}},
 	}
 
-	// Event 519 (PresentForMintai.evt): goods 0..8 -> final milestone reward
-	ev519GoodsRewards = [9]eventRewardItem{
-		{50009382, 1}, {50009384, 1}, {50009385, 1}, {50009389, 1},
-		{50009388, 1}, {50009382, 1}, {50009388, 1}, {50009386, 1},
-		{50009447, 1},
+	// Event 519 (PresentForMintai.evt): per-slot 45/90/150 tier rewards & slot 8 dreamcatcher
+	ev519SlotTiers = [9][]ev519TierReward{
+		{{45, eventRewardItem{50009380, 1}}, {90, eventRewardItem{50009381, 1}}, {150, eventRewardItem{50009382, 1}}},
+		{{45, eventRewardItem{50009383, 1}}, {90, eventRewardItem{50009384, 1}}, {150, eventRewardItem{50009384, 1}}},
+		{{45, eventRewardItem{50009382, 1}}, {90, eventRewardItem{50009381, 1}}, {150, eventRewardItem{50009385, 1}}},
+		{{45, eventRewardItem{50009383, 1}}, {90, eventRewardItem{50009389, 1}}, {150, eventRewardItem{50009382, 1}}},
+		{{45, eventRewardItem{50009383, 1}}, {90, eventRewardItem{50009387, 1}}, {150, eventRewardItem{50009388, 1}}},
+		{{45, eventRewardItem{50009380, 1}}, {90, eventRewardItem{50009389, 1}}, {150, eventRewardItem{50009382, 1}}},
+		{{45, eventRewardItem{50009383, 1}}, {90, eventRewardItem{50009383, 1}}, {150, eventRewardItem{50009388, 1}}},
+		{{45, eventRewardItem{50009388, 1}}, {90, eventRewardItem{50009386, 1}}, {150, eventRewardItem{50009384, 1}}},
+		{{100, eventRewardItem{50009447, 1}}},
 	}
 
 	// Event 599 (AttendanceWarEvent.evt): weekday index 0=Sun..6=Sat -> reward template
 	ev599DailyReward     = eventRewardItem{Template: 10331880, Count: 1}
 	ev599WeekdayRewards  = [7]uint32{10331884, 10331885, 10331886, 10331887, 10331881, 10331882, 10331883}
 
-	// Event 615 (JarShopEvent.evt): coin + pools + draw count milestones (5/15/30)
-	ev615CoinItem     uint32 = 50061226
-	ev615JarPools            = [4][]eventRewardItem{
-		{{50061270, 1}, {50061234, 1}, {50061269, 1}, {50061273, 1}, {50061274, 1}, {50061252, 3}},
-		{{50061234, 1}, {50061235, 1}, {50061240, 1}, {50061236, 1}, {50061290, 1}, {50061246, 1}},
-		{{50061234, 1}, {50061237, 1}, {50061243, 1}, {50061252, 5}, {50061255, 1}, {50061253, 1}},
-		{{50061234, 1}, {50061238, 1}, {50061261, 1}, {50061263, 1}, {50061265, 1}, {50061267, 1}},
+	// Event 615 (JarShopEvent.evt): coin + weighted pools (0..3) + draw count milestones (5/15/30/45/60)
+	ev615CoinItem uint32 = 50061226
+	ev615JarCosts        = [4]uint32{5, 4, 3, 5}
+	ev615JarPools        = [4][]ev615JarEntry{
+		// Jar 0: 阿琳的袖珍罐 (unlimited, 18 items, 5 coins or 1/day free)
+		{
+			{50061270, 1, 1000}, {50061234, 1, 900}, {50061269, 1, 800}, {50061269, 2, 800},
+			{50061273, 1, 1000}, {50061274, 1, 900}, {50061252, 3, 700}, {50061275, 1, 500},
+			{50061271, 1, 800}, {50061272, 1, 800}, {50061276, 1, 600}, {50061280, 1, 600},
+			{50061277, 1, 250}, {50061278, 1, 150}, {50061259, 1, 40}, {50061279, 1, 100},
+			{50061250, 1, 30}, {50061281, 1, 30},
+		},
+		// Jar 1: 曼锦的袖珍罐 (limited, 20 items, 4 coins)
+		{
+			{50061234, 1, 750}, {50061235, 1, 750}, {50061240, 1, 750}, {50061240, 2, 750},
+			{50061236, 1, 750}, {50061237, 1, 750}, {50061241, 1, 750}, {50061242, 1, 750},
+			{50061239, 1, 750}, {50061290, 1, 550}, {50061246, 1, 240}, {50061238, 1, 750},
+			{50061247, 1, 220}, {50061248, 1, 200}, {50061249, 1, 140}, {50061291, 1, 250},
+			{50061293, 1, 350}, {50061292, 1, 450}, {50061250, 1, 70}, {50061233, 1, 30},
+		},
+		// Jar 2: 波金的袖珍罐 (limited, 20 items, 3 coins)
+		{
+			{50061234, 1, 750}, {50061235, 1, 750}, {50061240, 1, 750}, {50061240, 2, 750},
+			{50061236, 1, 750}, {50061237, 1, 750}, {50061243, 1, 750}, {50061244, 1, 750},
+			{50061252, 5, 500}, {50061252, 10, 400}, {50061238, 1, 750}, {50061239, 1, 750},
+			{50061255, 1, 350}, {50061256, 1, 150}, {50061253, 1, 400}, {50061254, 1, 300},
+			{50061257, 1, 200}, {50061258, 1, 100}, {50061259, 1, 70}, {50061233, 1, 30},
+		},
+		// Jar 3: 前辈的袖珍罐 (limited, 20 items, 5 coins)
+		{
+			{50061234, 1, 800}, {50061235, 1, 750}, {50061240, 1, 750}, {50061240, 2, 750},
+			{50061236, 1, 750}, {50061237, 1, 750}, {50061245, 1, 750}, {50061238, 1, 750},
+			{50061239, 1, 750}, {50061261, 1, 750}, {50061263, 1, 550}, {50061265, 1, 450},
+			{50061267, 1, 350}, {50061268, 1, 100}, {50061260, 1, 260}, {50061262, 1, 240},
+			{50061264, 1, 210}, {50061266, 1, 190}, {50061251, 1, 70}, {50061233, 1, 30},
+		},
 	}
 	ev615MilestoneCounts  = []uint32{5, 15, 30, 45, 60}
 	ev615MilestoneRewards = []uint32{50061230, 50061229, 50061231, 50061232, 50061233}
@@ -203,99 +294,99 @@ func extendedActiveEventEntries(
 ) []protocol.ActiveEventEntry {
 	birthday := makeEntry(
 		protocol.EventIDDnf17thBirthday, 4,
-		"17th Birthday Special Mission", "Special Mission",
-		"17th Anniversary Special Mission",
-		"Complete birthday missions to claim box rewards.",
-		"Includes login, cube, kill, and dungeon clears.",
-		"Status: Active on server",
+		"17周年特别任务", "周年任务",
+		"17周年庆特别任务",
+		"完成登录、无色消耗、击杀与通关任务领取礼盒奖励。",
+		"奖励可在活动界面直接领取。",
+		"状态：服务器已开启",
 	)
 	birthday.Link = "Live/Event/Kor/2022/0804_ThingSSpecialMission/main.xui"
 
 	return []protocol.ActiveEventEntry{
 		makeEntry(uint16(protocol.EventIDAradPass), 3,
-			"New Arad Pass", "Season Pass",
-			"New Arad Pass Season",
-			"Clear missions to level up up to Lv.50.",
-			"Unlock Free, Plus, and Royal character rewards.",
-			"Status: Active on server",
+			"", "赛季通行证",
+			"阿拉德通行证新赛季",
+			"完成任务提升等级，最高可升至 Lv.50。",
+			"免费、进阶与皇家通行证奖励均已解锁。",
+			"状态：服务器已开启",
 		),
 		makeEntry(uint16(protocol.EventIDNewCharacterPass), 3,
-			"New Character Pass", "Blitz Pass",
-			"New Character Pass",
-			"Grow up to Lv.40 by completing daily/weekly missions.",
-			"Claim Free and Pass rewards up to Lv.40.",
-			"Status: Active on server",
+			"", "合金战士通行证",
+			"合金战士专属通行证",
+			"完成每日/每周/赛季任务，最高可升至 Lv.40。",
+			"免费与豪华轨道奖励均可直接领取。",
+			"状态：服务器已开启",
 		),
 		makeEntry(protocol.EventIDMusicFestival, 4,
-			"16th Anniversary Music Festival", "Festival Event",
-			"Himan Stella Music Festival",
-			"Select festival buffs and build celebration score.",
-			"Milestone rewards at 25 / 50 / 75 / 100.",
-			"Status: Active on server",
+			"赫顿玛尔音乐节", "周年庆典",
+			"希曼·斯特拉音乐节",
+			"选择节日增益并在地下城积累庆典热力值。",
+			"热力值达到 25 / 50 / 75 / 100 可领取阶段奖励。",
+			"状态：服务器已开启",
 		),
 		makeEntry(protocol.EventIDValentineWhiteDay, 4,
-			"Valentine & White Day", "Sweet Machine",
-			"Sweet Candy Machine",
-			"Clear optimal dungeons to earn lottery draws.",
-			"Collect sweet points for cumulative emotes & gifts.",
-			"Status: Active on server",
+			"甜蜜惊喜糖果机", "节日抽奖",
+			"情人节&白色情人节甜蜜糖果机",
+			"每日首次登录及通关推荐地下城可获得抽奖次数（每日最多5次）。",
+			"每次抽奖获赠1积分，消耗6积分可兑换限定表情礼盒。",
+			"状态：服务器已开启",
 		),
 		makeEntry(protocol.EventIDHimanStellaNewSong, 3,
-			"Himan Stella's New Song", "Growth Roadmap",
-			"Himan Stella's New Song Roadmap",
-			"Collect Music Notes in dungeons to unlock roadmap nodes.",
-			"Claim cosmetics and growth supplies along the path.",
-			"Status: Active on server",
+			"新绿之路", "成长路线图",
+			"希曼·斯特拉的新歌：新绿之路",
+			"通关推荐地下城收集自然音符，解锁路线图节点奖励。",
+			"沿线可依次兑换装扮、徽章与实用成长道具。",
+			"状态：服务器已开启",
 		),
 		makeEntry(protocol.EventIDPresentForMintai, 4,
-			"Present for Mintai", "Gift Crafting",
-			"Present for Mintai",
-			"Earn Warm Hearts from dungeon clears to craft gifts.",
-			"Complete all 8 gifts to unlock Mintai's special gift.",
-			"Status: Active on server",
+			"", "制作礼物",
+			"给敏泰的礼物",
+			"收集温暖心灵交给敏泰，完成8件部件各45/90/150进度。",
+			"完成全部8件礼物后可无限制作捕梦网。",
+			"状态：服务器已开启",
 		),
 		makeEntry(protocol.EventIDAttendanceWar, 3,
-			"Attendance War", "Daily Playtime",
-			"Attendance War",
-			"Play 30m daily and 60m for weekday bonus gifts.",
-			"Click Claim in the event window once ready.",
-			"Status: Active on server",
+			"考勤大作战", "每日在线",
+			"每日在线考勤奖励",
+			"每日在线满 30 分钟可领每日礼包，满 60 分钟可领周内特典礼包。",
+			"达成时长后在活动窗口点击领取按钮即可获得。",
+			"状态：服务器已开启",
 		),
 		makeEntry(protocol.EventIDJarShop, 4,
-			"Danjin's Wandering Jar Shop", "Jar Event",
-			"Danjin's Wandering Jar Shop",
-			"1 free Unlimited Jar draw per day + coin draws.",
-			"Milestone rewards at 5 / 15 / 30 / 45 / 60 draws.",
-			"Status: Active on server",
+			"丹锦的特别袖珍罐商店", "袖珍罐活动",
+			"丹锦的特别袖珍罐商店",
+			"每日可免费开启1次阿琳的袖珍罐，使用硬币开启限量罐子。",
+			"累计开启5 / 15 / 30 / 45 / 60次可领取额外阶段奖励。",
+			"状态：服务器已开启",
 		),
 		makeEntry(protocol.EventIDWeeklyTimeAttendance, 3,
-			"Dalbi Weekly Attendance", "Weekly Playtime",
-			"Dalbi Weekly Playtime Attendance",
-			"Stay online 2 hours each week for weekly rewards.",
-			"Resets weekly with 5 total reward stages.",
-			"Status: Active on server",
+			"", "每周在线",
+			"达尔维的秘密衣橱",
+			"每周累计在线满 2 小时即可领取当周秘密衣橱礼盒。",
+			"每周重置在线计时，共可领取 5 个阶段奖励。",
+			"状态：服务器已开启",
 		),
 		makeEntry(protocol.EventIDJobSupport, 2,
-			"Job Support Roadmap", "Growth Support",
-			"Advancement Growth Support",
-			"Level up and complete roadmap missions for points.",
-			"Unlock support supplies across 28 nodes.",
-			"Status: Active on server",
+			"转职成长支援", "成长支援",
+			"全职业成长支援路线图",
+			"提升等级与完成支援任务积累点数，解锁28个路线图节点。",
+			"助力新老角色快速成型。",
+			"状态：服务器已开启",
 		),
 		birthday,
 		makeEntry(protocol.EventIDDailyGift, 2,
-			"Assault Ready Daily Gift", "Daily Supply",
-			"Assault Preparation Daily Supply",
-			"Auto-granted daily on login.",
-			"Reward: 5x Assault Supply Boxes.",
-			"Status: Active on server",
+			"合金战士起航准备", "每日补给",
+			"合金战士起航每日补给",
+			"在活动界面点击领取按钮或登录即可获取每日启动补给。",
+			"奖励：AT-SO Walker 神秘礼盒 x5。",
+			"状态：服务器已开启",
 		),
 		makeEntry(protocol.EventIDNewFriendHighFive, 2,
-			"Newbie Festival: Friend High Five", "Welcome Festival",
-			"Newbie & Returnee Festival",
-			"Special leveling guide and buddy support perks.",
-			"Active across all characters on the server.",
-			"Status: Active on server",
+			"新手狂欢：好友击掌", "欢迎庆典",
+			"新手与回归冒险家击掌庆典",
+			"老玩家与新手冒险家互加好友并共同游戏可获丰厚好礼。",
+			"服务器全角色生效中。",
+			"状态：服务器已开启",
 		),
 		// Passive / companion list/event.lst activations without calendar clutter
 		{EventID: protocol.EventIDThreeBuff, HasDetail: false},
@@ -308,9 +399,14 @@ func extendedActiveEventEntries(
 }
 
 func (w *worldSession) initExtendedEventState(st *persistedEventUIState, day, week string) {
+	if st.Ext.Ev320LastDay != day {
+		st.Ext.Ev320LastDay = day
+		st.Ext.Ev320Claimed = false
+	}
 	if st.Ext.Ev514LastDay != day {
 		st.Ext.Ev514LastDay = day
-		st.Ext.Ev514DailyDraws = 0
+		st.Ext.Ev514DailyDraws = 1
+		st.Ext.Ev514DailyEarned = 1
 		st.Ext.Ev514DungeonProg = 0
 	}
 	if st.Ext.Ev599LastDay != day {
@@ -366,11 +462,15 @@ func advanceExtendedOnlineTime(ext *extendedEventState, deltaSec uint32) (change
 		}
 	}
 	if ext.Ev620OnlineSec < ev620WeeklyTargetSec {
+		before := ext.Ev620OnlineSec
 		ext.Ev620OnlineSec += deltaSec
 		if ext.Ev620OnlineSec > ev620WeeklyTargetSec {
 			ext.Ev620OnlineSec = ev620WeeklyTargetSec
 		}
 		changed = true
+		if before < ev620WeeklyTargetSec && ext.Ev620OnlineSec >= ev620WeeklyTargetSec {
+			crossed = true
+		}
 	}
 	if ext.Ev878Progress[6] < 17 {
 		addMin := deltaSec / 60
@@ -407,7 +507,7 @@ func ev802Level(xp uint32) uint16 {
 
 func ev516StatusPacket(ext extendedEventState) outboundPacket {
 	var s protocol.AradPassStatus
-	s.Prefix[0] = 1
+	s.Prefix[0] = 2
 	_ = s.SetLevelProgress(ev516Level(ext.Ev516XP), ext.Ev516XP)
 	normalIDs := [8]byte{1, 2, 17, 18, 19, 20, 3, 4}
 	for i, id := range normalIDs {
@@ -531,10 +631,48 @@ func ev511StatusPackets(ext extendedEventState) []outboundPacket {
 	}
 }
 
-func ev514StatusPacket(ext extendedEventState, pendingSeq byte, lastRewards [8]byte) outboundPacket {
+func ev514StatusPacket(ext extendedEventState, lastRewards [8]byte) outboundPacket {
+	remainingDaily := byte(0)
+	if ext.Ev514DailyEarned < 5 {
+		remainingDaily = 5 - ext.Ev514DailyEarned
+	}
 	return outboundPacket{
 		"event_514_valentine_status", 0, protocol.NotiEv514Valentine,
-		protocol.Ev514ValentineStatus(ext.Ev514DailyDraws, ext.Ev514Points, ext.Ev514DungeonProg, pendingSeq, lastRewards, ext.Ev514AccumMask),
+		protocol.Ev514ValentineStatus(ext.Ev514DailyDraws, ext.Ev514Points, remainingDaily, ext.Ev514DungeonProg, lastRewards, ext.Ev514AccumMask),
+	}
+}
+
+func ev320StatusPacket(ext extendedEventState) outboundPacket {
+	return outboundPacket{
+		"event_320_daily_gift_status", 0, protocol.NotiEv320DailyGift,
+		protocol.Ev320DailyGiftStatus(ext.Ev320Claimed),
+	}
+}
+
+func ev620StatusPacket(ext extendedEventState) outboundPacket {
+	claimedThisWeek := byte(0)
+	if ext.Ev620ClaimedWeekKey != "" && ext.Ev620ClaimedWeekKey == ext.Ev620WeekKey {
+		claimedThisWeek = 1
+	}
+	var claimedCount byte
+	for i := byte(0); i < 5; i++ {
+		if (ext.Ev620ClaimedMask & (1 << i)) != 0 {
+			claimedCount++
+		}
+	}
+	if claimedCount == 0 && ext.Ev620ClaimedWeeks > 0 {
+		claimedCount = ext.Ev620ClaimedWeeks
+		if claimedCount > 5 {
+			claimedCount = 5
+		}
+	}
+	unlocked := claimedCount
+	if ext.Ev620OnlineSec >= ev620WeeklyTargetSec && claimedThisWeek == 0 && unlocked < 5 {
+		unlocked++
+	}
+	return outboundPacket{
+		"event_620_weekly_time_status", 0, protocol.NotiEv620WeeklyTime,
+		protocol.Ev620WeeklyTimeStatus(ext.Ev620OnlineSec, claimedThisWeek, unlocked, ext.Ev620ClaimedMask),
 	}
 }
 
@@ -543,6 +681,50 @@ func ev599StatusPacket(ext extendedEventState) outboundPacket {
 		"event_599_attendance_war_status", 0, protocol.NotiEv599AttendanceWar,
 		protocol.Ev599AttendanceWarStatus(ext.Ev599OnlineSec, ext.Ev599OnlineSec, ext.Ev599ClaimedDaily, ext.Ev599ClaimedWeekday, -1),
 	}
+}
+
+func ev615StatusPacket(ext extendedEventState) outboundPacket {
+	mask := ext.Ev615JarDrawnMask
+	mask[0] = 0 // Jar 0 (阿琳) is unlimited and must never mark items sold out.
+	return outboundPacket{
+		"event_615_jar_shop_status", 0, protocol.NotiEv615JarShop,
+		protocol.Ev615JarShopStatus(mask, ext.Ev615FreeUsed, ext.Ev615TotalDraws, ext.Ev615MilestoneMask),
+	}
+}
+
+func pickEv615Entry(pool []ev615JarEntry, drawnMask uint32, limited bool) (int, ev615JarEntry, bool) {
+	var totalWeight uint64
+	var eligible []int
+	for i, entry := range pool {
+		if limited && (drawnMask&(uint32(1)<<uint(i))) != 0 {
+			continue
+		}
+		eligible = append(eligible, i)
+		w := uint64(entry.Weight)
+		if w == 0 {
+			w = 1
+		}
+		totalWeight += w
+	}
+	if len(eligible) == 0 || totalWeight == 0 {
+		return 0, ev615JarEntry{}, false
+	}
+	var rb [8]byte
+	_, _ = rand.Read(rb[:])
+	target := binary.LittleEndian.Uint64(rb[:]) % totalWeight
+	var acc uint64
+	for _, idx := range eligible {
+		w := uint64(pool[idx].Weight)
+		if w == 0 {
+			w = 1
+		}
+		acc += w
+		if target < acc {
+			return idx, pool[idx], true
+		}
+	}
+	idx := eligible[len(eligible)-1]
+	return idx, pool[idx], true
 }
 
 func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedEventUIState, now time.Time) []outboundPacket {
@@ -556,11 +738,13 @@ func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedE
 	var out []outboundPacket
 	out = append(out, ev511StatusPackets(st.Ext)...)
 	out = append(out,
-		ev514StatusPacket(st.Ext, 0xff, noRewards),
+		ev320StatusPacket(st.Ext),
+		ev514StatusPacket(st.Ext, noRewards),
 		outboundPacket{"event_518_himan_stella_status", 0, protocol.NotiEv518HimanStella, protocol.Ev518HimanStellaStatus(st.Ext.Ev518Purchased)},
 		outboundPacket{"event_519_present_mintai_status", 0, protocol.NotiEv519PresentMintai, protocol.Ev519PresentMintaiStatus(st.Ext.Ev519Progress, st.Ext.Ev519Made)},
 		ev599StatusPacket(st.Ext),
-		outboundPacket{"event_615_jar_shop_status", 0, protocol.NotiEv615JarShop, protocol.Ev615JarShopStatus(st.Ext.Ev615TotalDraws, st.Ext.Ev615JarCounts, st.Ext.Ev615FreeUsed, st.Ext.Ev615MilestoneMask)},
+		ev615StatusPacket(st.Ext),
+		ev620StatusPacket(st.Ext),
 		outboundPacket{"event_878_17th_birthday_status", 0, protocol.NotiEv878Birthday17th, protocol.Ev878Birthday17thStatus(1, st.Ext.Ev878Progress, st.Ext.Ev878Claimed)},
 		ev516StatusPacket(st.Ext),
 		ev516AuxPacket(st.Ext),
@@ -580,35 +764,35 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState) []ou
 		st.Ext.Ev511Gauge = uint32(st.Ext.Ev511Score)
 		out = append(out, ev511StatusPackets(st.Ext)...)
 	}
-	// 514 Valentine: 2 clears -> +1 daily draw (cap 5/day)
-	if st.Ext.Ev514DailyDraws < 5 {
+	// 514 Valentine: 2 clears -> +1 daily draw (cap 5 earned/day)
+	if st.Ext.Ev514DailyEarned < 5 {
 		st.Ext.Ev514DungeonProg++
 		if st.Ext.Ev514DungeonProg >= 2 {
 			st.Ext.Ev514DungeonProg = 0
+			st.Ext.Ev514DailyEarned++
 			st.Ext.Ev514DailyDraws++
 		}
 		var noRewards [8]byte
 		for i := range noRewards {
 			noRewards[i] = 0xff
 		}
-		out = append(out, ev514StatusPacket(st.Ext, 0xff, noRewards))
+		out = append(out, ev514StatusPacket(st.Ext, noRewards))
 	}
-	// 519 Mintai: +15 progress per clear on slots 0..7
-	changed519 := false
-	for i := 0; i < 8; i++ {
-		if st.Ext.Ev519Progress[i] < 150 {
-			st.Ext.Ev519Progress[i] += 15
-			if st.Ext.Ev519Progress[i] > 150 {
-				st.Ext.Ev519Progress[i] = 150
-			}
-			changed519 = true
+	// 518 / 519: grant event coin & crafting material drops on clear
+	if w != nil && w.characters != nil && w.loot != nil && w.role.ID != 0 {
+		now := time.Now()
+		day := w.activityDay(now)
+		ctx := context.Background()
+		matSeq := st.Ext.Ev519MatDropSeq + 1
+		if pkts, err := w.grantActivityReward(ctx, fmt.Sprintf("ev519_clear_mat:%d", matSeq), "us100-ev519-mat-v1", 0, ev519MaterialItem, 15, 0, day, 0); err == nil {
+			st.Ext.Ev519MatDropSeq = matSeq
+			out = append(out, pkts...)
 		}
-	}
-	if changed519 {
-		out = append(out, outboundPacket{
-			"event_519_present_mintai_status", 0, protocol.NotiEv519PresentMintai,
-			protocol.Ev519PresentMintaiStatus(st.Ext.Ev519Progress, st.Ext.Ev519Made),
-		})
+		coinSeq := st.Ext.Ev518DropSeq + 1
+		if pkts, err := w.grantActivityReward(ctx, fmt.Sprintf("ev518_clear_coin:%d", coinSeq), "us100-ev518-coin-drop-v1", 0, ev518CoinItem, 30, 0, day, 0); err == nil {
+			st.Ext.Ev518DropSeq = coinSeq
+			out = append(out, pkts...)
+		}
 	}
 	// 878 17th Birthday: dungeon & kill missions
 	for _, slot := range []int{3, 4, 14, 16} {
@@ -664,7 +848,6 @@ func (w *worldSession) handleEv514ValentineCommand(ctx context.Context, plaintex
 	for i := range last {
 		last[i] = 0xff
 	}
-	seq := byte(0xff)
 
 	switch action {
 	case 0: // Draw 1..5 lottery rolls (0x14067c8e1, arg = roll count 1..5)
@@ -673,7 +856,7 @@ func (w *worldSession) handleEv514ValentineCommand(ctx context.Context, plaintex
 			count = 1
 		}
 		if st.Ext.Ev514DailyDraws == 0 {
-			return []outboundPacket{ev514StatusPacket(st.Ext, 0xff, last)}, nil
+			return []outboundPacket{ev514StatusPacket(st.Ext, last)}, nil
 		}
 		if count > int(st.Ext.Ev514DailyDraws) {
 			count = int(st.Ext.Ev514DailyDraws)
@@ -692,34 +875,107 @@ func (w *worldSession) handleEv514ValentineCommand(ctx context.Context, plaintex
 			}
 			out = append(out, pkts...)
 		}
-		seq = byte(count)
 		_ = w.saveEventUIState(st)
-		out = append(out, ev514StatusPacket(st.Ext, seq, last))
+		out = append(out, ev514StatusPacket(st.Ext, last))
 		return out, nil
 
-	case 1: // Claim cumulative point reward (0x14067c7d5, arg = idx 0..7, 6 pts each)
+	case 1: // Claim cumulative emoticon reward (0x14067c7d5, arg = idx 0..7, costs 6 pts each)
 		idx := int(arg)
 		if idx < 0 || idx >= len(ev514AccumRewards) {
-			return []outboundPacket{ev514StatusPacket(st.Ext, 0xff, last)}, nil
+			return []outboundPacket{ev514StatusPacket(st.Ext, last)}, nil
 		}
-		needPts := uint16((idx + 1) * 6)
-		if st.Ext.Ev514Points >= needPts && (st.Ext.Ev514AccumMask&(1<<idx)) == 0 {
+		const costPts = 6
+		if st.Ext.Ev514Points >= costPts && (st.Ext.Ev514AccumMask&(1<<idx)) == 0 {
 			key := fmt.Sprintf("ev514_accum:%d", idx)
 			pkts, gerr := w.grantActivityReward(ctx, key, "us100-ev514-accum-v1", 0, ev514AccumRewards[idx], 1, 0, day, 0)
 			if gerr != nil {
 				return nil, gerr
 			}
 			out = append(out, pkts...)
+			st.Ext.Ev514Points -= costPts
 			st.Ext.Ev514AccumMask |= 1 << idx
 			_ = w.saveEventUIState(st)
 		}
-		out = append(out, ev514StatusPacket(st.Ext, 0xff, last))
+		out = append(out, ev514StatusPacket(st.Ext, last))
 		return out, nil
 
 	default:
-		out = append(out, ev514StatusPacket(st.Ext, 0xff, last))
+		out = append(out, ev514StatusPacket(st.Ext, last))
 		return out, nil
 	}
+}
+
+func (w *worldSession) claimEv599Rewards(
+	st *persistedEventUIState,
+	wantDaily, wantWeekday bool,
+	day string,
+	now time.Time,
+	grantItem func(eventKey, model string, item eventRewardItem) ([]outboundPacket, error),
+) ([]outboundPacket, error) {
+	var out []outboundPacket
+	if wantDaily && !st.Ext.Ev599ClaimedDaily && st.Ext.Ev599OnlineSec >= ev599DailyTargetSec {
+		pkts, err := grantItem(fmt.Sprintf("ev599_daily:%s", day), "us100-ev599-daily-v1", ev599DailyReward)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pkts...)
+		st.Ext.Ev599ClaimedDaily = true
+	}
+	if wantWeekday && !st.Ext.Ev599ClaimedWeekday && st.Ext.Ev599OnlineSec >= ev599WeekdayTargetSec {
+		wd := int(now.Weekday())
+		pkts, err := grantItem(fmt.Sprintf("ev599_weekday:%s", day), "us100-ev599-weekday-v1", eventRewardItem{ev599WeekdayRewards[wd], 1})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pkts...)
+		st.Ext.Ev599ClaimedWeekday = true
+	}
+	return out, nil
+}
+
+func (w *worldSession) handleEv599AttendanceWarCommand(ctx context.Context, plaintext []byte, now time.Time) ([]outboundPacket, error) {
+	if w == nil || w.characters == nil || w.loot == nil || w.role.ID == 0 {
+		return nil, fmt.Errorf("world session not ready for event 599")
+	}
+	kind, err := protocol.DecodeEv599AttendanceWarCommand(plaintext)
+	if err != nil {
+		return nil, err
+	}
+	st := w.loadEventUIState(now)
+	day := w.activityDay(now)
+	grantItem := func(eventKey, model string, item eventRewardItem) ([]outboundPacket, error) {
+		return w.grantActivityReward(ctx, eventKey, model, 0, item.Template, item.Count, 0, day, 0)
+	}
+	out, err := w.claimEv599Rewards(&st, kind == 0, kind == 1, day, now, grantItem)
+	if err != nil {
+		return nil, err
+	}
+	_ = w.saveEventUIState(st)
+	out = append(out, ev599StatusPacket(st.Ext))
+	return out, nil
+}
+
+func (w *worldSession) handleEv320DailyGiftCommand(ctx context.Context, now time.Time) ([]outboundPacket, error) {
+	if w == nil || w.characters == nil || w.loot == nil || w.role.ID == 0 {
+		return nil, fmt.Errorf("world session not ready for event 320")
+	}
+	st := w.loadEventUIState(now)
+	day := w.activityDay(now)
+	var out []outboundPacket
+	if !st.Ext.Ev320Claimed {
+		pkts, err := w.grantActivityReward(ctx, fmt.Sprintf("ev320_ui_gift:%s", day), "us100-ev320-ui-gift-v1", 0, ev320GiftItem, 5, 0, day, 0)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pkts...)
+		st.Ext.Ev320Claimed = true
+		_ = w.saveEventUIState(st)
+	}
+	out = append(out,
+		outboundPacket{"event_320_daily_gift_ack", 1, protocol.CmdEv320DailyGift, []byte{1}},
+		ev320StatusPacket(st.Ext),
+	)
+	return out, nil
 }
 
 func (w *worldSession) handleEv802Cmd1832(ctx context.Context, body []byte, now time.Time) ([]outboundPacket, error) {
@@ -783,13 +1039,38 @@ func (w *worldSession) handleExtendedEventCommand(
 	case uint32(protocol.EventIDHimanStellaNewSong): // 518
 		nodeIdx := arg(0)
 		if nodeIdx < 32 {
-			reward := ev518NodeRewards[nodeIdx]
-			pkts, err := grantItem(fmt.Sprintf("ev518_node:%d:%d", nodeIdx, st.Ext.Ev518Purchased[nodeIdx]+1), "us100-ev518-roadmap-v1", reward)
+			spec := ev518NodeSpecs[nodeIdx]
+			eligible := spec.Limit < 0 || int(st.Ext.Ev518Purchased[nodeIdx]) < spec.Limit
+			for _, prev := range spec.Prev {
+				if st.Ext.Ev518Purchased[prev] == 0 {
+					eligible = false
+					break
+				}
+			}
+			if !eligible {
+				return []outboundPacket{
+					{"event_518_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					outboundPacket{"event_518_himan_stella_status", 0, protocol.NotiEv518HimanStella, protocol.Ev518HimanStellaStatus(st.Ext.Ev518Purchased)},
+				}, true, nil
+			}
+			nextCnt := st.Ext.Ev518Purchased[nodeIdx] + 1
+			coinPkts, paid, cerr := w.consumeBagMaterial(ctx, fmt.Sprintf("ev518_coin:%d:%d", nodeIdx, nextCnt), "us100-ev518-coin-v1", ev518CoinItem, spec.Price)
+			if cerr != nil {
+				return nil, true, cerr
+			}
+			if !paid {
+				return []outboundPacket{
+					{"event_518_no_coin", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					outboundPacket{"event_518_himan_stella_status", 0, protocol.NotiEv518HimanStella, protocol.Ev518HimanStellaStatus(st.Ext.Ev518Purchased)},
+				}, true, nil
+			}
+			out = append(out, coinPkts...)
+			pkts, err := grantItem(fmt.Sprintf("ev518_node:%d:%d", nodeIdx, nextCnt), "us100-ev518-roadmap-v1", spec.Reward)
 			if err != nil {
 				return nil, true, err
 			}
 			out = append(out, pkts...)
-			st.Ext.Ev518Purchased[nodeIdx]++
+			st.Ext.Ev518Purchased[nodeIdx] = nextCnt
 			_ = w.saveEventUIState(*st)
 		}
 		out = append(out,
@@ -800,48 +1081,99 @@ func (w *worldSession) handleExtendedEventCommand(
 
 	case uint32(protocol.EventIDPresentForMintai): // 519
 		slotIdx := arg(0)
-		if slotIdx < 9 && st.Ext.Ev519Made[slotIdx] == 0 {
-			reward := ev519GoodsRewards[slotIdx]
-			pkts, err := grantItem(fmt.Sprintf("ev519_gift:%d", slotIdx), "us100-ev519-mintai-v1", reward)
-			if err != nil {
-				return nil, true, err
-			}
-			out = append(out, pkts...)
-			st.Ext.Ev519Made[slotIdx] = 1
+		count := arg(1)
+		if slotIdx < 9 {
+			eligible := true
+			var remaining uint32
 			if slotIdx < 8 {
-				st.Ext.Ev519Progress[slotIdx] = 150
+				if st.Ext.Ev519Made[slotIdx] != 0 || st.Ext.Ev519Progress[slotIdx] >= 150 {
+					eligible = false
+				} else {
+					remaining = 150 - st.Ext.Ev519Progress[slotIdx]
+				}
 			} else {
-				st.Ext.Ev519Progress[8] = 100
+				for i := 0; i < 8; i++ {
+					if st.Ext.Ev519Made[i] == 0 {
+						eligible = false
+						break
+					}
+				}
+				if eligible {
+					remaining = 100 - (st.Ext.Ev519Progress[8] % 100)
+				}
 			}
-			_ = w.saveEventUIState(*st)
+			if eligible && remaining > 0 {
+				if count == 0 {
+					count = remaining
+					if b, err := inventory.ReadBag(w.role.State); err == nil {
+						var owned uint32
+						for _, it := range b.Items {
+							if it.Template == ev519MaterialItem {
+								owned += it.Amount
+							}
+						}
+						if owned > 0 && owned < count {
+							count = owned
+						}
+					}
+				}
+				if count > remaining {
+					count = remaining
+				}
+				matKey := fmt.Sprintf("ev519_mat:%d:%d", slotIdx, st.Ext.Ev519Progress[slotIdx]+count)
+				matPkts, paid, cerr := w.consumeBagMaterial(ctx, matKey, "us100-ev519-mat-v1", ev519MaterialItem, count)
+				if cerr != nil {
+					return nil, true, cerr
+				}
+				if !paid {
+					return []outboundPacket{
+						{"event_519_no_mat", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+						outboundPacket{"event_519_present_mintai_status", 0, protocol.NotiEv519PresentMintai, protocol.Ev519PresentMintaiStatus(st.Ext.Ev519Progress, st.Ext.Ev519Made)},
+					}, true, nil
+				}
+				out = append(out, matPkts...)
+				st.Ext.Ev519Progress[slotIdx] += count
+				if slotIdx < 8 {
+					for tIdx, tier := range ev519SlotTiers[slotIdx] {
+						if st.Ext.Ev519Progress[slotIdx] >= tier.Threshold && (st.Ext.Ev519MilestoneMask[slotIdx]&(1<<tIdx)) == 0 {
+							pkts, err := grantItem(fmt.Sprintf("ev519_gift:%d:%d:%d", slotIdx, tIdx, tier.Threshold), "us100-ev519-mintai-v1", tier.Reward)
+							if err != nil {
+								return nil, true, err
+							}
+							out = append(out, pkts...)
+							st.Ext.Ev519MilestoneMask[slotIdx] |= 1 << tIdx
+						}
+					}
+					if st.Ext.Ev519Progress[slotIdx] >= 150 {
+						st.Ext.Ev519Made[slotIdx] = 1
+					}
+				} else {
+					for st.Ext.Ev519Progress[8] >= 100 {
+						st.Ext.Ev519Progress[8] -= 100
+						st.Ext.Ev519Made[8]++
+						pkts, err := grantItem(fmt.Sprintf("ev519_dreamcatcher:%d", st.Ext.Ev519Made[8]), "us100-ev519-mintai-v1", ev519SlotTiers[8][0].Reward)
+						if err != nil {
+							return nil, true, err
+						}
+						out = append(out, pkts...)
+					}
+				}
+				_ = w.saveEventUIState(*st)
+			}
 		}
 		out = append(out,
-			outboundPacket{"event_519_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{slotIdx, arg(1)})},
+			outboundPacket{"event_519_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{slotIdx, count})},
 			outboundPacket{"event_519_present_mintai_status", 0, protocol.NotiEv519PresentMintai, protocol.Ev519PresentMintaiStatus(st.Ext.Ev519Progress, st.Ext.Ev519Made)},
 		)
 		return out, true, nil
 
 	case uint32(protocol.EventIDAttendanceWar): // 599
 		kind := arg(1)
-		if kind == 1 || st.Ext.Ev599OnlineSec >= ev599DailyTargetSec {
-			if !st.Ext.Ev599ClaimedDaily && st.Ext.Ev599OnlineSec >= ev599DailyTargetSec {
-				pkts, err := grantItem(fmt.Sprintf("ev599_daily:%s", day), "us100-ev599-daily-v1", ev599DailyReward)
-				if err != nil {
-					return nil, true, err
-				}
-				out = append(out, pkts...)
-				st.Ext.Ev599ClaimedDaily = true
-			}
+		pkts, err := w.claimEv599Rewards(st, kind == 0 || kind == 1, kind == 0 || kind == 2, day, now, grantItem)
+		if err != nil {
+			return nil, true, err
 		}
-		if (kind == 2 || kind == 0) && !st.Ext.Ev599ClaimedWeekday && st.Ext.Ev599OnlineSec >= ev599WeekdayTargetSec {
-			wd := int(now.Weekday())
-			pkts, err := grantItem(fmt.Sprintf("ev599_weekday:%s", day), "us100-ev599-weekday-v1", eventRewardItem{ev599WeekdayRewards[wd], 1})
-			if err != nil {
-				return nil, true, err
-			}
-			out = append(out, pkts...)
-			st.Ext.Ev599ClaimedWeekday = true
-		}
+		out = append(out, pkts...)
 		_ = w.saveEventUIState(*st)
 		out = append(out,
 			outboundPacket{"event_599_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{arg(0), kind})},
@@ -851,10 +1183,15 @@ func (w *worldSession) handleExtendedEventCommand(
 
 	case uint32(protocol.EventIDWeeklyTimeAttendance): // 620
 		week := st.Ext.Ev620WeekKey
+		sub := arg(0)
+		stage := int(st.Ext.Ev620ClaimedWeeks)
+		if sub == 3 {
+			stage = int(arg(1))
+		}
 		if st.Ext.Ev620OnlineSec >= ev620WeeklyTargetSec &&
 			st.Ext.Ev620ClaimedWeekKey != week &&
-			int(st.Ext.Ev620ClaimedWeeks) < len(ev620WeeklyRewards) {
-			stage := int(st.Ext.Ev620ClaimedWeeks)
+			stage >= 0 && stage < len(ev620WeeklyRewards) &&
+			(st.Ext.Ev620ClaimedMask&(1<<stage)) == 0 {
 			pkts, err := grantItem(
 				fmt.Sprintf("ev620_week:%s:%d", week, stage),
 				"us100-ev620-weekly-v1",
@@ -864,70 +1201,112 @@ func (w *worldSession) handleExtendedEventCommand(
 				return nil, true, err
 			}
 			out = append(out, pkts...)
+			st.Ext.Ev620ClaimedMask |= 1 << stage
 			st.Ext.Ev620ClaimedWeeks++
 			st.Ext.Ev620ClaimedWeekKey = week
 			_ = w.saveEventUIState(*st)
 		}
-		out = append(out, outboundPacket{
-			"event_620_ack", 1, cmdID,
-			protocol.EventActionSuccess(req.EventID, [10]uint32{uint32(st.Ext.Ev620ClaimedWeeks), arg(1)}),
-		})
+		out = append(out,
+			outboundPacket{"event_620_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{uint32(st.Ext.Ev620ClaimedWeeks), arg(1)})},
+			ev620StatusPacket(st.Ext),
+		)
 		return out, true, nil
 
 	case uint32(protocol.EventIDJarShop): // 615
-		jarIdx := arg(1)
-		if jarIdx == 0 {
-			jarIdx = 1
-		}
-		if jarIdx > 4 {
-			jarIdx = 1
-		}
-		useFree := jarIdx == 1 && !st.Ext.Ev615FreeUsed
-		if !useFree {
-			coinKey := fmt.Sprintf("ev615_coin:%d", st.Ext.Ev615TotalDraws+1)
-			matPkts, paid, cerr := w.consumeBagMaterial(ctx, coinKey, "us100-ev615-coin-v1", ev615CoinItem, 1)
-			if cerr != nil {
-				return nil, true, cerr
-			}
-			if !paid {
+		sub := arg(0)
+		switch sub {
+		case 1: // Open jar [615, 1, jarIdx], 0-based jarIdx in 0..3
+			jarIdx := arg(1)
+			if jarIdx > 3 {
 				return []outboundPacket{
-					{"event_615_no_coin", 1, cmdID, protocol.EventActionRefused(0x12, req.EventID)},
-					{"event_615_jar_shop_status", 0, protocol.NotiEv615JarShop, protocol.Ev615JarShopStatus(st.Ext.Ev615TotalDraws, st.Ext.Ev615JarCounts, st.Ext.Ev615FreeUsed, st.Ext.Ev615MilestoneMask)},
+					{"event_615_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					ev615StatusPacket(st.Ext),
 				}, true, nil
 			}
-			out = append(out, matPkts...)
-		} else {
-			st.Ext.Ev615FreeUsed = true
-		}
-		pool := ev615JarPools[jarIdx-1]
-		var rb [1]byte
-		_, _ = rand.Read(rb[:])
-		picked := pool[int(rb[0])%len(pool)]
-		st.Ext.Ev615TotalDraws++
-		if jarIdx >= 2 && jarIdx <= 4 {
-			st.Ext.Ev615JarCounts[jarIdx-2]++
-		}
-		pkts, err := grantItem(fmt.Sprintf("ev615_draw:%d", st.Ext.Ev615TotalDraws), "us100-ev615-jar-v1", picked)
-		if err != nil {
-			return nil, true, err
-		}
-		out = append(out, pkts...)
-		for i, reqCnt := range ev615MilestoneCounts {
-			if st.Ext.Ev615TotalDraws >= reqCnt && (st.Ext.Ev615MilestoneMask&(1<<i)) == 0 {
-				msPkts, err := grantItem(fmt.Sprintf("ev615_ms:%d", i), "us100-ev615-ms-v1", eventRewardItem{ev615MilestoneRewards[i], 1})
-				if err != nil {
-					return nil, true, err
-				}
-				out = append(out, msPkts...)
-				st.Ext.Ev615MilestoneMask |= 1 << i
+			limited := jarIdx >= 1
+			pickedIdx, picked, ok := pickEv615Entry(ev615JarPools[jarIdx], st.Ext.Ev615JarDrawnMask[jarIdx], limited)
+			if !ok {
+				return []outboundPacket{
+					{"event_615_sold_out", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+					ev615StatusPacket(st.Ext),
+				}, true, nil
 			}
+			useFree := jarIdx == 0 && !st.Ext.Ev615FreeUsed
+			nextSeq := st.Ext.Ev615DrawSeq + 1
+			if !useFree {
+				coinKey := fmt.Sprintf("ev615_coin:%d", nextSeq)
+				matPkts, paid, cerr := w.consumeBagMaterial(ctx, coinKey, "us100-ev615-coin-v1", ev615CoinItem, ev615JarCosts[jarIdx])
+				if cerr != nil {
+					return nil, true, cerr
+				}
+				if !paid {
+					return []outboundPacket{
+						{"event_615_no_coin", 1, cmdID, protocol.EventActionRefused(0x12, req.EventID)},
+						ev615StatusPacket(st.Ext),
+					}, true, nil
+				}
+				out = append(out, matPkts...)
+			}
+			pkts, err := grantItem(fmt.Sprintf("ev615_draw:%d", nextSeq), "us100-ev615-jar-v1", eventRewardItem{picked.Template, picked.Count})
+			if err != nil {
+				return nil, true, err
+			}
+			out = append(out, pkts...)
+			st.Ext.Ev615DrawSeq = nextSeq
+			if useFree {
+				st.Ext.Ev615FreeUsed = true
+			} else {
+				st.Ext.Ev615TotalDraws++
+			}
+			if limited {
+				st.Ext.Ev615JarDrawnMask[jarIdx] |= uint32(1) << uint(pickedIdx)
+			}
+			st.Ext.Ev615JarDrawnMask[0] = 0
+			_ = w.saveEventUIState(*st)
+			out = append(out,
+				outboundPacket{"event_615_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{1, jarIdx, picked.Template, picked.Count})},
+				ev615StatusPacket(st.Ext),
+			)
+			return out, true, nil
+
+		case 2: // Claim draw-count milestone rewards [615, 2] -> [2, count, idx0, ...]
+			var claimedIndices []uint32
+			for i, reqCnt := range ev615MilestoneCounts {
+				bit := uint32(1) << uint(i)
+				if st.Ext.Ev615TotalDraws >= reqCnt && (st.Ext.Ev615MilestoneMask&bit) == 0 {
+					msPkts, err := grantItem(fmt.Sprintf("ev615_ms:%d", i), "us100-ev615-ms-v1", eventRewardItem{ev615MilestoneRewards[i], 1})
+					if err != nil {
+						return nil, true, err
+					}
+					out = append(out, msPkts...)
+					st.Ext.Ev615MilestoneMask |= bit
+					claimedIndices = append(claimedIndices, uint32(i))
+				}
+			}
+			if len(claimedIndices) > 0 {
+				_ = w.saveEventUIState(*st)
+			}
+			var params [10]uint32
+			params[0] = 2
+			params[1] = uint32(len(claimedIndices))
+			for i, idx := range claimedIndices {
+				if 2+i >= len(params) {
+					break
+				}
+				params[2+i] = idx
+			}
+			out = append(out,
+				outboundPacket{"event_615_milestone_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, params)},
+				ev615StatusPacket(st.Ext),
+			)
+			return out, true, nil
+
+		default:
+			return []outboundPacket{
+				{"event_615_refused", 1, cmdID, protocol.EventActionRefused(2, req.EventID)},
+				ev615StatusPacket(st.Ext),
+			}, true, nil
 		}
-		_ = w.saveEventUIState(*st)
-		out = append(out,
-			outboundPacket{"event_615_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{arg(0), jarIdx, picked.Template, picked.Count})},
-			outboundPacket{"event_615_jar_shop_status", 0, protocol.NotiEv615JarShop, protocol.Ev615JarShopStatus(st.Ext.Ev615TotalDraws, st.Ext.Ev615JarCounts, st.Ext.Ev615FreeUsed, st.Ext.Ev615MilestoneMask)},
-		)
-		return out, true, nil
 
 	case uint32(protocol.EventIDDnf17thBirthday): // 878
 		idx := arg(0)

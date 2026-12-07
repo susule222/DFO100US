@@ -138,6 +138,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 
 	initPkts := w.interactiveEventInitPackets(pol, now)
 	wantNotis := map[uint16]int{
+		protocol.NotiEv320DailyGift:     1,
 		protocol.NotiEv511MusicStatus:   20,
 		protocol.NotiEv511MusicSchedule: 9,
 		protocol.NotiEv514Valentine:     38,
@@ -145,6 +146,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		protocol.NotiEv519PresentMintai: 72,
 		protocol.NotiEv599AttendanceWar: 14,
 		protocol.NotiEv615JarShop:       28,
+		protocol.NotiEv620WeeklyTime:     8,
 		protocol.NotiEv878Birthday17th:  164,
 		protocol.NotiAradPassMain:       protocol.AradPassStatusBytes,
 		protocol.NotiAradPassExtra:      protocol.AradPassAuxBytes,
@@ -154,6 +156,14 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	for _, p := range initPkts {
 		if p.Kind == 0 {
 			gotNotis[p.ID] = len(p.Payload)
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv514Valentine && len(p.Payload) == 38 {
+			if p.Payload[4] != 4 || p.Payload[5] != 0 || p.Payload[6] != 0xff {
+				t.Fatalf("unexpected initial NOTI 2168 bytes: rem=%d prog=%d last0=%#x", p.Payload[4], p.Payload[5], p.Payload[6])
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) > 0 && p.Payload[0] != 2 {
+			t.Fatalf("expected Ev516 Royal Pass Prefix[0]=2, got %d", p.Payload[0])
 		}
 	}
 	for id, wantLen := range wantNotis {
@@ -207,11 +217,34 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		t.Fatalf("599 claim failed: %v", err)
 	}
 	assertHasNoti14("599 claim", pkts599)
-	pkts615Free, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 1), tCmd)
+	// Free Jar 0 (0-based jarIdx=0) draw: emits NOTI 14, ACK 680 [1, 0, tpl, cnt], NOTI 2151 (free used=1, mask[0]=0, totalDraws=0).
+	pkts615Free, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 0), tCmd)
 	if err != nil {
 		t.Fatalf("615 free jar failed: %v", err)
 	}
 	assertHasNoti14("615 free jar", pkts615Free)
+	var freeAckOK, freeNotiOK bool
+	for _, p := range pkts615Free {
+		if p.Kind == 1 && p.ID == protocol.CmdEventAction && len(p.Payload) >= 21 && p.Payload[0] == 1 {
+			sub := binary.LittleEndian.Uint32(p.Payload[5:9])
+			jarIdx := binary.LittleEndian.Uint32(p.Payload[9:13])
+			tpl := binary.LittleEndian.Uint32(p.Payload[13:17])
+			cnt := binary.LittleEndian.Uint32(p.Payload[17:21])
+			if sub == 1 && jarIdx == 0 && tpl != 0 && cnt != 0 {
+				freeAckOK = true
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv615JarShop && len(p.Payload) == 28 {
+			if binary.LittleEndian.Uint32(p.Payload[0:4]) == 0 &&
+				p.Payload[16] == 1 &&
+				binary.LittleEndian.Uint32(p.Payload[20:24]) == 0 {
+				freeNotiOK = true
+			}
+		}
+	}
+	if !freeAckOK || !freeNotiOK {
+		t.Fatalf("615 free jar unexpected packets: ack=%v noti=%v pkts=%+v", freeAckOK, freeNotiOK, pkts615Free)
+	}
 	pkts878, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(878, 0, 1), tCmd)
 	if err != nil {
 		t.Fatalf("878 claim failed: %v", err)
@@ -233,16 +266,36 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	}
 	assertHasNoti14("802 free claim", pkts802)
 
-	// 5. Event 620 weekly playtime claim reaches target at >=2h (same day/week), emits NOTI 14 once, and ignores duplicate week claims.
+	// 5. Event 620 weekly playtime claim via CMD 680 [620, 3, 0] reaches target at >=2h, emits NOTI 14 + NOTI 2162, and ignores duplicate week claims.
 	later := now.Add(130 * time.Minute)
 	w.eventLastTickAt = now.Add(65 * time.Minute)
-	_ = w.onInteractiveEventTick(pol, later)
-	pkts620, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(uint32(protocol.EventIDWeeklyTimeAttendance), 0, 0), later)
+	tickLater := w.onInteractiveEventTick(pol, later)
+	var saw620Tick bool
+	for _, p := range tickLater {
+		if p.Kind == 0 && p.ID == protocol.NotiEv620WeeklyTime && len(p.Payload) == 8 {
+			if p.Payload[4] == 0 && p.Payload[5] == 1 {
+				saw620Tick = true
+			}
+		}
+	}
+	if !saw620Tick {
+		t.Fatalf("expected tick at 130m to push NOTI 2162 with unlockedStages=1, got %+v", tickLater)
+	}
+	pkts620, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(uint32(protocol.EventIDWeeklyTimeAttendance), 3, 0), later)
 	if err != nil {
 		t.Fatalf("620 weekly claim failed: %v", err)
 	}
 	assertHasNoti14("620 weekly claim", pkts620)
-	pkts620Dup, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(uint32(protocol.EventIDWeeklyTimeAttendance), 0, 0), later)
+	var saw620Claimed bool
+	for _, p := range pkts620 {
+		if p.Kind == 0 && p.ID == protocol.NotiEv620WeeklyTime && len(p.Payload) == 8 && p.Payload[4] == 1 && (p.Payload[6]&1) != 0 {
+			saw620Claimed = true
+		}
+	}
+	if !saw620Claimed {
+		t.Fatalf("expected NOTI 2162 with claimedThisWeek=1 and claimedMask&1!=0, got %+v", pkts620)
+	}
+	pkts620Dup, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(uint32(protocol.EventIDWeeklyTimeAttendance), 3, 0), later)
 	if err != nil {
 		t.Fatalf("620 duplicate claim failed: %v", err)
 	}
@@ -252,16 +305,31 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		}
 	}
 
-	// 6. Event 615 paid coin draw emits coin deduction NOTI 14 followed by prize grant NOTI 14 before ACK.
-	if _, err := w.grantActivityReward(ctx, "seed_ev615_coin", "us100-seed-coin-v1", 0, ev615CoinItem, 1, 0, later.Format("2006-01-02"), 0); err != nil {
-		t.Fatalf("seed 615 coin failed: %v", err)
+	// 6. Event 615 paid coin draws & milestone claim:
+	// First verify refusal when <4 coins for Jar 1 (cost 4 coins), then seed enough coins for 5 paid draws across Jars 1..3 & milestone 0 claim.
+	if _, err := w.grantActivityReward(ctx, "seed_ev615_coin_short", "us100-seed-coin-v1", 0, ev615CoinItem, 2, 0, later.Format("2006-01-02"), 0); err != nil {
+		t.Fatalf("seed 615 short coin failed: %v", err)
 	}
-	pkts615Paid, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 2), later)
+	pkts615Short, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 1), later)
 	if err != nil {
-		t.Fatalf("615 paid jar failed: %v", err)
+		t.Fatalf("615 short coin check failed: %v", err)
+	}
+	if len(pkts615Short) == 0 || pkts615Short[0].Name != "event_615_no_coin" {
+		t.Fatalf("expected event_615_no_coin with only 2 coins for Jar 1 (cost 4), got %+v", pkts615Short)
+	}
+
+	// Seed +19 more coins (total 21): Jar 1(4) + Jar 2(3)*3(9) + Jar 3(5) + leftover 3 coins? No, Jar 1(4) + Jar 2(3)*4(12) + Jar 3(5) = 21! Or let's use exact 2 + 17 = 19 coins:
+	// 1x Jar 1 (4) + 3x Jar 2 (9) + 1x Jar 3 (5) = 18; wait: let's seed 16 coins -> total 18 coins -> 0 left after 5 draws!
+	if _, err := w.grantActivityReward(ctx, "seed_ev615_coin_exact", "us100-seed-coin-v1", 0, ev615CoinItem, 16, 0, later.Format("2006-01-02"), 0); err != nil {
+		t.Fatalf("seed 615 exact coin failed: %v", err)
+	}
+	pkts615Paid, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 1), later)
+	if err != nil {
+		t.Fatalf("615 paid jar 1 failed: %v", err)
 	}
 	var noti14Indices []int
 	ackIdx := -1
+	var paidNotiOK bool
 	for i, p := range pkts615Paid {
 		if p.Kind == 0 && p.ID == 14 {
 			noti14Indices = append(noti14Indices, i)
@@ -269,9 +337,14 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		if p.Kind == 1 && p.ID == protocol.CmdEventAction && ackIdx < 0 {
 			ackIdx = i
 		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv615JarShop && len(p.Payload) == 28 {
+			if binary.LittleEndian.Uint32(p.Payload[4:8]) != 0 && binary.LittleEndian.Uint32(p.Payload[20:24]) == 1 {
+				paidNotiOK = true
+			}
+		}
 	}
-	if len(noti14Indices) < 2 || ackIdx < 0 || noti14Indices[len(noti14Indices)-1] > ackIdx {
-		t.Fatalf("expected >=2 NOTI 14 packets before event_615_ack, got noti14=%v ackIdx=%d (%+v)", noti14Indices, ackIdx, pkts615Paid)
+	if len(noti14Indices) < 2 || ackIdx < 0 || noti14Indices[len(noti14Indices)-1] > ackIdx || !paidNotiOK {
+		t.Fatalf("expected >=2 NOTI 14 packets before event_615_ack and Jar 1 mask/totalDraws=1, got noti14=%v ackIdx=%d paidNotiOK=%v (%+v)", noti14Indices, ackIdx, paidNotiOK, pkts615Paid)
 	}
 	lastNoti14 := pkts615Paid[noti14Indices[len(noti14Indices)-1]].Payload
 	jarPoolTemplates := map[uint32]bool{}
@@ -293,6 +366,47 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	}
 	if !foundJarRewardInNoti14 {
 		t.Fatalf("expected final NOTI 14 in 615 paid draw to reflect granted jar reward, got %x", lastNoti14)
+	}
+	// Do 3 draws on Jar 2 (cost 3*3=9) and 1 draw on Jar 3 (cost 5) -> 5 total paid draws, 0 coins remaining.
+	for j := 0; j < 3; j++ {
+		if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 2), later); err != nil {
+			t.Fatalf("615 paid jar 2 #%d failed: %v", j+1, err)
+		} else {
+			assertHasNoti14("615 jar 2", pkts)
+		}
+	}
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 3), later); err != nil {
+		t.Fatalf("615 paid jar 3 failed: %v", err)
+	} else {
+		assertHasNoti14("615 jar 3", pkts)
+	}
+	// Claim Event 615 milestone 0 (5 draws -> 50061230)
+	pkts615MS, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 2), later)
+	if err != nil {
+		t.Fatalf("615 milestone claim failed: %v", err)
+	}
+	assertHasNoti14("615 milestone claim", pkts615MS)
+	var msAckOK, msNotiOK bool
+	for _, p := range pkts615MS {
+		if p.Kind == 1 && p.ID == protocol.CmdEventAction && len(p.Payload) >= 17 && p.Payload[0] == 1 {
+			sub := binary.LittleEndian.Uint32(p.Payload[5:9])
+			cnt := binary.LittleEndian.Uint32(p.Payload[9:13])
+			idx0 := binary.LittleEndian.Uint32(p.Payload[13:17])
+			if sub == 2 && cnt == 1 && idx0 == 0 {
+				msAckOK = true
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv615JarShop && len(p.Payload) == 28 {
+			if binary.LittleEndian.Uint32(p.Payload[20:24]) == 5 &&
+				binary.LittleEndian.Uint32(p.Payload[24:28]) == 1 &&
+				binary.LittleEndian.Uint32(p.Payload[8:12]) != 0 &&
+				binary.LittleEndian.Uint32(p.Payload[12:16]) != 0 {
+				msNotiOK = true
+			}
+		}
+	}
+	if !msAckOK || !msNotiOK {
+		t.Fatalf("615 milestone claim unexpected packets: ack=%v noti=%v pkts=%+v", msAckOK, msNotiOK, pkts615MS)
 	}
 
 	// 7. Event 514 lottery draws across day+0..day+2 accumulate >= 6 points and unlock cumulative reward.
@@ -325,12 +439,42 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	}
 	var gotAccumBit bool
 	for _, p := range claimPkts514 {
-		if p.Kind == 0 && p.ID == protocol.NotiEv514Valentine && len(p.Payload) == 38 && (p.Payload[14]&1) != 0 {
+		if p.Kind == 0 && p.ID == protocol.NotiEv514Valentine && len(p.Payload) == 38 && p.Payload[22] == 1 {
+			if pts := binary.LittleEndian.Uint16(p.Payload[2:4]); pts != 1 {
+				t.Fatalf("expected Ev514 points deducted by 6 to 1, got %d", pts)
+			}
 			gotAccumBit = true
 		}
 	}
 	if !gotAccumBit {
-		t.Fatalf("expected NOTI 2168 accumClaimMask bit 0 set after claiming cumulative reward")
+		t.Fatalf("expected NOTI 2168 p[22]==1 set after claiming cumulative emoticon")
+	}
+
+	// 8. Verify CMD 1970 (Event 599 dedicated claim) and CMD 1405 (Event 320 daily gift) on a fresh day.
+	dayNext := last514Day.AddDate(0, 0, 1)
+	_ = w.interactiveEventInitPackets(pol, dayNext)
+	w.eventLastTickAt = dayNext
+	_ = w.onInteractiveEventTick(pol, dayNext.Add(65*time.Minute))
+	cmd1970 := make([]byte, 17)
+	binary.LittleEndian.PutUint32(cmd1970[13:17], 1) // weekday 60m
+	pkts599Cmd, err := w.handleEv599AttendanceWarCommand(ctx, cmd1970, dayNext.Add(65*time.Minute))
+	if err != nil {
+		t.Fatalf("CMD 1970 failed: %v", err)
+	}
+	assertHasNoti14("CMD 1970 weekday", pkts599Cmd)
+	pkts320, err := w.handleEv320DailyGiftCommand(ctx, dayNext.Add(65*time.Minute))
+	if err != nil {
+		t.Fatalf("CMD 1405 failed: %v", err)
+	}
+	assertHasNoti14("CMD 1405 daily gift", pkts320)
+	var saw320Noti bool
+	for _, p := range pkts320 {
+		if p.Kind == 0 && p.ID == protocol.NotiEv320DailyGift && len(p.Payload) == 1 && p.Payload[0] == 1 {
+			saw320Noti = true
+		}
+	}
+	if !saw320Noti {
+		t.Fatalf("expected NOTI 1340 claimed=1 from CMD 1405, got %+v", pkts320)
 	}
 
 	bag, err := inventory.ReadBag(w.role.State)

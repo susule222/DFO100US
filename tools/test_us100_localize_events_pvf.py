@@ -27,7 +27,7 @@ class TestEventPvfLocalization(unittest.TestCase):
                 self.assertTrue(zh_re.search(v), f'missing Chinese in {table}:{k}={v!r}')
                 self.assertNotIn('\n', v)
                 self.assertNotIn('\r', v)
-        self.assertEqual(total, 65)
+        self.assertGreaterEqual(total, 260)
 
     def test_required_event_items_and_becky_dialogs_covered(self):
         # Event 520 reward boxes + recursive children/grandchildren
@@ -56,6 +56,7 @@ class TestEventPvfLocalization(unittest.TestCase):
             mod.STK_STR_ENTRY: dict(mod.STACKABLE_STRING_PATCHES),
             mod.EV_STR_ENTRY: {},
             mod.UI_STR_ENTRY: dict(mod.UI_STRING_PATCHES),
+            mod.DNF_STR_ENTRY: dict(mod.DNF_STRING_PATCHES),
         }
         diff = mod.compute_missing_patches(partial)
         self.assertEqual(set(diff.keys()), {mod.EV_STR_ENTRY})

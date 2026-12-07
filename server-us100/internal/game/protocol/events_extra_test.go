@@ -33,8 +33,22 @@ func TestExtendedEventNotiLayouts(t *testing.T) {
 	}
 	if binary.LittleEndian.Uint16(p514[0:2]) != 4 ||
 		binary.LittleEndian.Uint16(p514[2:4]) != 18 ||
-		p514[4] != 1 || p514[5] != 2 || p514[7] != 2 || p514[14] != 0x05 {
+		p514[4] != 1 || p514[5] != 2 || p514[7] != 2 ||
+		p514[14] != 0xff || p514[22] != 1 || p514[23] != 0 || p514[24] != 1 {
 		t.Fatalf("unexpected NOTI 2168 bytes: %x", p514)
+	}
+
+	p620 := Ev620WeeklyTimeStatus(7200, 0, 1, 0x03)
+	if len(p620) != 8 || binary.LittleEndian.Uint32(p620[0:4]) != 7200 || p620[4] != 0 || p620[5] != 1 || p620[6] != 0x03 {
+		t.Fatalf("unexpected NOTI 2162 bytes: %x", p620)
+	}
+	if b := Ev320DailyGiftStatus(true); len(b) != 1 || b[0] != 1 {
+		t.Fatalf("unexpected NOTI 1340 claimed bytes: %x", b)
+	}
+	cmd599 := make([]byte, 17)
+	binary.LittleEndian.PutUint32(cmd599[13:17], 1)
+	if kind599, err := DecodeEv599AttendanceWarCommand(cmd599); err != nil || kind599 != 1 {
+		t.Fatalf("DecodeEv599AttendanceWarCommand=(%d,%v), want (1,nil)", kind599, err)
 	}
 
 	cmd := make([]byte, 18)
@@ -73,11 +87,16 @@ func TestExtendedEventNotiLayouts(t *testing.T) {
 		t.Fatalf("unexpected NOTI 2169 bytes: %x", p599)
 	}
 
-	p615 := Ev615JarShopStatus(7, [3]uint32{2, 3, 2}, true, 0x03)
+	p615 := Ev615JarShopStatus([4]uint32{0, 0x05, 0x0a, 0x10}, true, 7, 0x03)
 	if len(p615) != 28 ||
-		binary.LittleEndian.Uint32(p615[0:4]) != 7 ||
-		binary.LittleEndian.Uint32(p615[8:12]) != 3 ||
-		p615[16] != 1 || p615[17] != 0x03 {
+		binary.LittleEndian.Uint32(p615[0:4]) != 0 ||
+		binary.LittleEndian.Uint32(p615[4:8]) != 0x05 ||
+		binary.LittleEndian.Uint32(p615[8:12]) != 0x0a ||
+		binary.LittleEndian.Uint32(p615[12:16]) != 0x10 ||
+		p615[16] != 1 ||
+		p615[17] != 0 || p615[18] != 0 || p615[19] != 0 ||
+		binary.LittleEndian.Uint32(p615[20:24]) != 7 ||
+		binary.LittleEndian.Uint32(p615[24:28]) != 0x03 {
 		t.Fatalf("unexpected NOTI 2151 bytes: %x", p615)
 	}
 

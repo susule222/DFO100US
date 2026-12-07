@@ -26,11 +26,15 @@ const (
 	EventIDJobSupport            uint16 = 852
 	EventIDDnf17thBirthday       uint16 = 878
 
-	CmdEv514Valentine uint16 = 1964 // 0x7ac
+	CmdEv320DailyGift   uint16 = 1405 // 0x57d
+	CmdEv514Valentine   uint16 = 1964 // 0x7ac
+	CmdEv599AttendanceWar uint16 = 1970 // 0x7b2
 
+	NotiEv320DailyGift     uint16 = 1340 // 0x53c
 	NotiEv511MusicStatus   uint16 = 2132
 	NotiEv511MusicSchedule uint16 = 2133
 	NotiEv615JarShop       uint16 = 2151
+	NotiEv620WeeklyTime    uint16 = 2162 // 0x872
 	NotiEv514Valentine     uint16 = 2168
 	NotiEv599AttendanceWar uint16 = 2169
 	NotiEv518HimanStella   uint16 = 2213
@@ -61,18 +65,53 @@ func Ev511MusicFestivalSchedule(musicState byte, arg1, arg2 uint32) []byte {
 	return p
 }
 
-// Ev514ValentineStatus encodes NOTI 2168 (38 bytes, 0x14048c820).
-// Sequence count uses 0xff when no pending draw slots are active; unused
-// lastRewards entries are filled with 0xff so the UI hides empty icons.
-func Ev514ValentineStatus(dailyDraws, points uint16, dungeonProgress, seqCount byte, lastRewards [8]byte, accumClaimMask uint8) []byte {
+// Ev514ValentineStatus encodes NOTI 2168 (38 bytes, 0x14048c820 / 0x14067d170).
+// p[4] holds remainingDaily (0 shows "All gifts received for today!"), p[5]
+// holds dungeonProgress, p[6:22] holds drawn reward indices (0xff = unused),
+// and p[22:30] marks claimed emoticons (1 byte per slot) expanded from accumClaimMask.
+func Ev514ValentineStatus(dailyDraws, points uint16, remainingDaily, dungeonProgress byte, lastRewards [8]byte, accumClaimMask uint8) []byte {
 	p := make([]byte, 38)
 	binary.LittleEndian.PutUint16(p[0:2], dailyDraws)
 	binary.LittleEndian.PutUint16(p[2:4], points)
-	p[4] = dungeonProgress
-	p[5] = seqCount
+	p[4] = remainingDaily
+	p[5] = dungeonProgress
+	for i := 6; i < 22; i++ {
+		p[i] = 0xff
+	}
 	copy(p[6:14], lastRewards[:])
-	p[14] = accumClaimMask
+	for i := 0; i < 8; i++ {
+		if (accumClaimMask & (1 << i)) != 0 {
+			p[22+i] = 1
+		}
+	}
 	return p
+}
+
+// DecodeEv599AttendanceWarCommand decodes CMD 1970 (0x7b2, 17B+ body).
+// Wire layout from 0x140422800 / 0x140422870: u32 kind at [13:17] (0=daily 30m, 1=weekday 60m).
+func DecodeEv599AttendanceWarCommand(p []byte) (kind uint32, err error) {
+	if len(p) < 17 {
+		return 0, fmt.Errorf("CMD 1970 payload too short: %d", len(p))
+	}
+	return binary.LittleEndian.Uint32(p[13:17]), nil
+}
+
+// Ev620WeeklyTimeStatus encodes NOTI 2162 (8 bytes, 0x14048cdd0).
+func Ev620WeeklyTimeStatus(onlineSec uint32, claimedThisWeek, unlockedStages, claimedMask byte) []byte {
+	p := make([]byte, 8)
+	binary.LittleEndian.PutUint32(p[0:4], onlineSec)
+	p[4] = claimedThisWeek
+	p[5] = unlockedStages
+	p[6] = claimedMask
+	return p
+}
+
+// Ev320DailyGiftStatus encodes NOTI 1340 (1 byte, 0x1406c5ce3).
+func Ev320DailyGiftStatus(claimed bool) []byte {
+	if claimed {
+		return []byte{1}
+	}
+	return []byte{0}
 }
 
 // DecodeEv514ValentineCommand decodes CMD 1964 (0x7ac, 18B+ body).
@@ -120,16 +159,22 @@ func Ev599AttendanceWarStatus(dailyProgress, onlineSec uint32, claimedDaily, cla
 }
 
 // Ev615JarShopStatus encodes NOTI 2151 (28 bytes, 0x1404dd050).
-func Ev615JarShopStatus(totalDraws uint32, jarCounts [3]uint32, dailyFreeUsed bool, milestoneMask uint8) []byte {
+// Layout copied into Event615 +0xf8..+0x114:
+//   [0:16]  [4]uint32 jarDrawnMask (Jar 0 unlimited stays 0; Jars 1..3 bitmask of drawn item indices)
+//   [16]    uint8     dailyFreeUsed (0=free draw available, 1=used)
+//   [17:20]           3 zero pad bytes
+//   [20:24] uint32    totalDraws (paid draw count for 5/15/30/45/60 milestones)
+//   [24:28] uint32    milestoneMask (bit 0..4 = milestone claimed)
+func Ev615JarShopStatus(jarDrawnMask [4]uint32, dailyFreeUsed bool, totalDraws, milestoneMask uint32) []byte {
 	p := make([]byte, 28)
-	binary.LittleEndian.PutUint32(p[0:4], totalDraws)
-	for i := 0; i < 3; i++ {
-		binary.LittleEndian.PutUint32(p[4+i*4:8+i*4], jarCounts[i])
+	for i := 0; i < 4; i++ {
+		binary.LittleEndian.PutUint32(p[i*4:i*4+4], jarDrawnMask[i])
 	}
 	if dailyFreeUsed {
 		p[16] = 1
 	}
-	p[17] = milestoneMask
+	binary.LittleEndian.PutUint32(p[20:24], totalDraws)
+	binary.LittleEndian.PutUint32(p[24:28], milestoneMask)
 	return p
 }
 

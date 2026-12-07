@@ -292,6 +292,10 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 	}
 	if pol.Extra.ExtendedEventsEnabled {
 		entries = append(entries, extendedActiveEventEntries(makeEntry)...)
+		params = append(params, protocol.EventInitParam{
+			EventID: uint16(protocol.EventIDNewCharacterPass),
+			Params:  [12]uint32{uint32(startTS), uint32(endTS)},
+		})
 	}
 	if start, end, ok := pol.SummerAttendance.ActiveWindow(now); ok {
 		// Event 612 is not in event/eventlistwindow.evt, so NOTI 108 owns its
@@ -619,6 +623,9 @@ func (w *worldSession) onActivityLogin(ctx context.Context) []outboundPacket {
 		{ev.Extra.ReturneeCareEnabled, fmt.Sprintf("auto_returnee_care:%s", week), "us100-auto-returnee-care-v1", 500000, 10327282, 50, 30},
 		{ev.Extra.OTPSecurityEnabled, fmt.Sprintf("auto_otp_security:%s", day), "us100-auto-otp-security-v1", 50000, 15, 10, 5},
 		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev320_daily_gift:%s", day), "us100-ev320-daily-gift-v1", 0, 590004319, 5, 0},
+		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev519_daily_mat:%s", day), "us100-ev519-daily-mat-v1", 0, ev519MaterialItem, 45, 0},
+		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev518_daily_coin:%s", day), "us100-ev518-daily-coin-v1", 0, ev518CoinItem, 100, 0},
+		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev615_daily_coin:%s", day), "us100-ev615-daily-coin-v1", 0, ev615CoinItem, 10, 0},
 	}
 	for _, g := range grants {
 		if !g.enabled {
@@ -768,6 +775,23 @@ func (w *worldSession) onActivityClear(ctx context.Context) []outboundPacket {
 			0,
 			ev500MaterialItem,
 			stoneCount,
+			0,
+			day,
+			0,
+		); rerr == nil {
+			out = append(out, pkts...)
+		}
+	}
+
+	// 3c. Event 615 (Danjin's Wandering Jar Shop): grant Danjin Coins (50061226) on dungeon clear.
+	if ev.Extra.ExtendedEventsEnabled {
+		if pkts, rerr := w.grantActivityReward(
+			ctx,
+			fmt.Sprintf("ev615_clear:%s", w.activeDungeon.RunID),
+			"us100-ev615-clear-v1",
+			0,
+			ev615CoinItem,
+			3,
 			0,
 			day,
 			0,
