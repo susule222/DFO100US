@@ -235,3 +235,87 @@ func TestTalismanEquipUnequipRuneMoveAndSort(t *testing.T) {
 		t.Fatalf("expected NOTI 13 space 0x2b restore after sort, got %+v", sortPlan)
 	}
 }
+
+func TestOpenRuneRandomBox10321127ViaCmd27(t *testing.T) {
+	// Put 10321127 x2 at slot 82 (live captured CMD 27 slot 0x52) + 10317420 x1 (Capella talisman box) at slot 83.
+	s, svc, role := setupBoosterTestStore(t, []inventory.BagItem{
+		{Slot: 82, Template: 10321127, Amount: 2},
+		{Slot: 83, Template: 10317420, Amount: 1},
+	})
+	if svc.Boosters == nil || svc.Boosters.RuneSystem == nil {
+		t.Fatalf("expected RuneSystem loaded from boosters catalog")
+	}
+	spec, ok := svc.Boosters.RuneRandomBoxes[10321127]
+	if !ok || spec.Category != 0 || spec.RuleIndex != 8 {
+		t.Fatalf("unexpected 10321127 spec: %+v ok=%v", spec, ok)
+	}
+
+	cmd27 := func(slot uint16) []byte {
+		p := make([]byte, 8)
+		binary.LittleEndian.PutUint16(p[0:2], slot)
+		return p
+	}
+	zeroRand := func(uint32) uint32 { return 0 }
+
+	// 1. Open 1st 10321127 from slot 82 -> grants 1 Rune into Space 0x2b slot 80, emits 180B ACK 27 + Space 0 & 0x2b NOTI 13.
+	role1, plan1, box1, award1, dest1, applied1, err := openRuneRandomBox(
+		context.Background(), s, svc, 42, role, []byte("cmd27-10321127-1"), cmd27(82), zeroRand,
+	)
+	if err != nil || !applied1 || box1 != 10321127 {
+		t.Fatalf("openRuneRandomBox 1st failed: err=%v applied=%v box=%d", err, applied1, box1)
+	}
+	if !inventory.IsRuneTemplate(award1) || dest1 != inventory.RuneSlotStart {
+		t.Fatalf("expected rune template in slot %d, got tpl=%d slot=%d", inventory.RuneSlotStart, award1, dest1)
+	}
+	if len(plan1) != 3 || plan1[0].Kind != 1 || plan1[0].ID != 27 || len(plan1[0].Payload) != 3+protocol.CurrentItemRecordSize {
+		t.Fatalf("unexpected plan1[0]: %+v", plan1)
+	}
+	ack1 := plan1[0].Payload
+	if ack1[0] != 1 || binary.LittleEndian.Uint16(ack1[1:3]) != 82 ||
+		binary.LittleEndian.Uint16(ack1[3:5]) != inventory.RuneSlotStart ||
+		binary.LittleEndian.Uint32(ack1[5:9]) != award1 ||
+		binary.LittleEndian.Uint32(ack1[9:13]) != 1 {
+		t.Fatalf("unexpected ACK 27 payload header: %x", ack1[:16])
+	}
+	if plan1[1].ID != 13 || plan1[1].Payload[0] != 0 || plan1[2].ID != 13 || plan1[2].Payload[0] != protocol.TalismanSpace {
+		t.Fatalf("expected Space 0 and Space 0x2b NOTI 13 restores, got %+v", plan1[1:])
+	}
+	bag1, err := inventory.ReadBag(role1.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bag1.Items) != 2 || bag1.Items[0].Template != 10321127 || bag1.Items[0].Amount != 1 {
+		t.Fatalf("expected 10321127 decremented to 1 in slot 82, got %+v", bag1.Items)
+	}
+
+	// 2. Open 2nd 10321127 from slot 82 -> removes slot 82 and grants 2nd Rune into slot 81.
+	role2, _, _, award2, dest2, applied2, err := openRuneRandomBox(
+		context.Background(), s, svc, 42, role1, []byte("cmd27-10321127-2"), cmd27(82), zeroRand,
+	)
+	if err != nil || !applied2 || !inventory.IsRuneTemplate(award2) || dest2 != inventory.RuneSlotStart+1 {
+		t.Fatalf("openRuneRandomBox 2nd failed: err=%v applied=%v tpl=%d slot=%d", err, applied2, award2, dest2)
+	}
+	bag2, _ := inventory.ReadBag(role2.State)
+	if len(bag2.Items) != 1 || bag2.Items[0].Slot != 83 {
+		t.Fatalf("expected slot 82 removed and slot 83 preserved, got %+v", bag2.Items)
+	}
+
+	// 3. Open Capella Talisman box 10317420 (category=2) from slot 83 -> lands in Space 0x2b slot 0.
+	role3, plan3, box3, award3, dest3, applied3, err := openRuneRandomBox(
+		context.Background(), s, svc, 42, role2, []byte("cmd27-10317420"), cmd27(83), zeroRand,
+	)
+	if err != nil || !applied3 || box3 != 10317420 {
+		t.Fatalf("openRuneRandomBox 10317420 failed: err=%v applied=%v box=%d", err, applied3, box3)
+	}
+	if !inventory.IsTalismanTemplate(award3) || dest3 != 0 {
+		t.Fatalf("expected talisman template in slot 0, got tpl=%d slot=%d", award3, dest3)
+	}
+	if len(plan3[0].Payload) != 3+protocol.CurrentItemRecordSize {
+		t.Fatalf("unexpected talisman ACK 27 len=%d", len(plan3[0].Payload))
+	}
+	bag3, _ := inventory.ReadBag(role3.State)
+	if len(bag3.Items) != 0 || len(bag3.Talismans) != 1 || bag3.Talismans[0].Template != award3 ||
+		bag3.Talismans[0].RuneSockets != inventory.DefaultTalismanRuneSockets || len(bag3.Runes) != 2 {
+		t.Fatalf("unexpected final bag state: items=%+v talismans=%+v runes=%+v", bag3.Items, bag3.Talismans, bag3.Runes)
+	}
+}

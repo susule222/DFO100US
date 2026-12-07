@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"dfolan/internal/catalog/pvf"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -51,14 +52,52 @@ func (s SkinStorageItem) SkinIndices() []uint32 {
 	return nil
 }
 
+// RuneRandomBoxSpec maps a stackable item with [action type] `[rune random box]`
+// <category> <ruleIndex> to its entry in etc/runesystem.etc.
+type RuneRandomBoxSpec struct {
+	Category  uint8  `json:"c"`
+	RuleIndex uint32 `json:"r"`
+}
+
+// RuneGradeWeight represents one grade tier weight inside a [random choose info] rule.
+type RuneGradeWeight struct {
+	Grade  uint8  `json:"g"`
+	Weight uint32 `json:"w"`
+}
+
+// RuneChooseRule represents one [random choose info] rule in etc/runesystem.etc.
+// Category 0 = Rune, Category 1 = Lv95 Talisman, Category 2 = Lv100 Capella's Stigma Talisman.
+type RuneChooseRule struct {
+	Category   uint8             `json:"c"`
+	RuleIndex  uint32            `json:"r"`
+	OwnJobRate uint32            `json:"o"` // probability out of 10000 to pick from character's own job/grow pool
+	Grades     []RuneGradeWeight `json:"g"`
+}
+
+// RuneJobPool holds all rune or talisman template IDs for one (job, grow, category, grade) bucket.
+type RuneJobPool struct {
+	Job  string   `json:"j"`
+	Grow uint8    `json:"g"`
+	IDs  []uint32 `json:"i"`
+}
+
+// RuneSystemCatalog holds all PVF rune/talisman random-box rules and per-job reward pools
+// parsed from etc/runesystem.etc, etc/runebook.etc, and etc/itemdictionary/(r)talismandictionary.etc.
+type RuneSystemCatalog struct {
+	Rules []RuneChooseRule         `json:"rules"`
+	Pools map[string][]RuneJobPool `json:"pools"` // key: "<category>:<grade>"
+}
+
 // BoosterCatalog holds all openable box definitions extracted from a US100 PVF.
 type BoosterCatalog struct {
-	Source       pvf.ArchiveSnapshot        `json:"source"`
-	Boxes        map[uint32]BoosterBox      `json:"boxes"`
-	SkinItems    map[uint32]SkinStorageItem `json:"skin_items,omitempty"`
-	CreatureEggs map[uint32]uint32          `json:"creature_eggs,omitempty"`
-	TypeCounts   map[string]int             `json:"type_counts,omitempty"`
-	BoxTagStats  map[string]int             `json:"box_tag_stats,omitempty"`
+	Source          pvf.ArchiveSnapshot        `json:"source"`
+	Boxes           map[uint32]BoosterBox      `json:"boxes"`
+	SkinItems       map[uint32]SkinStorageItem `json:"skin_items,omitempty"`
+	CreatureEggs    map[uint32]uint32          `json:"creature_eggs,omitempty"`
+	RuneRandomBoxes map[uint32]RuneRandomBoxSpec `json:"rune_random_boxes,omitempty"`
+	RuneSystem      *RuneSystemCatalog         `json:"rune_system,omitempty"`
+	TypeCounts      map[string]int             `json:"type_counts,omitempty"`
+	BoxTagStats     map[string]int             `json:"box_tag_stats,omitempty"`
 }
 
 func LoadBoosters(filePath string) (*BoosterCatalog, error) {
@@ -89,6 +128,9 @@ func LoadBoosters(filePath string) (*BoosterCatalog, error) {
 	if c.CreatureEggs == nil {
 		c.CreatureEggs = map[uint32]uint32{}
 	}
+	if c.RuneRandomBoxes == nil {
+		c.RuneRandomBoxes = map[uint32]RuneRandomBoxSpec{}
+	}
 	return &c, nil
 }
 
@@ -117,12 +159,16 @@ func SaveBoosters(filePath string, c *BoosterCatalog) error {
 // classifying every awarded template as avatar / equipment / stackable / creature.
 func ImportBoosters(a *pvf.Archive) (*BoosterCatalog, error) {
 	cat := &BoosterCatalog{
-		Source:       a.Snapshot(),
-		Boxes:        map[uint32]BoosterBox{},
-		SkinItems:    map[uint32]SkinStorageItem{},
-		CreatureEggs: map[uint32]uint32{},
-		TypeCounts:   map[string]int{},
-		BoxTagStats:  map[string]int{},
+		Source:          a.Snapshot(),
+		Boxes:           map[uint32]BoosterBox{},
+		SkinItems:       map[uint32]SkinStorageItem{},
+		CreatureEggs:    map[uint32]uint32{},
+		RuneRandomBoxes: map[uint32]RuneRandomBoxSpec{},
+		TypeCounts:      map[string]int{},
+		BoxTagStats:     map[string]int{},
+	}
+	if rs, err := importRuneSystemCatalog(a); err == nil && rs != nil {
+		cat.RuneSystem = rs
 	}
 
 	skinCatByID := map[uint32]byte{}
@@ -308,6 +354,15 @@ func ImportBoosters(a *pvf.Archive) (*BoosterCatalog, error) {
 							}
 							cat.SkinItems[id] = item
 						}
+					}
+					break
+				}
+				if actCells[i].Type == 6 && strings.EqualFold(actCells[i].Text, "[rune random box]") &&
+					i+2 < len(actCells) && actCells[i+1].Type == 0 && actCells[i+2].Type == 0 &&
+					actCells[i+1].Value >= 0 && actCells[i+1].Value <= 255 && actCells[i+2].Value >= 0 {
+					cat.RuneRandomBoxes[id] = RuneRandomBoxSpec{
+						Category:  uint8(actCells[i+1].Value),
+						RuleIndex: uint32(actCells[i+2].Value),
 					}
 					break
 				}
@@ -673,4 +728,197 @@ func parsePackageData(cells []pvf.Token, eqPaths, stkPaths map[uint32]string, cl
 		}
 	}
 	return BoosterBox{Mode: "pkg", Groups: groups}
+}
+
+type talismanDictMeta struct {
+	rarity int32
+	level  int32
+}
+
+func importRuneSystemCatalog(a *pvf.Archive) (*RuneSystemCatalog, error) {
+	rsScript, err := ResolveScript(a, "etc/runesystem.etc")
+	if err != nil {
+		return nil, err
+	}
+	rbScript, err := ResolveScript(a, "etc/runebook.etc")
+	if err != nil {
+		return nil, err
+	}
+
+	// 1. Parse [random choose info] from etc/runesystem.etc.
+	type ruleKey struct {
+		cat uint8
+		idx uint32
+	}
+	ruleMap := map[ruleKey]RuneChooseRule{}
+	var ruleOrder []ruleKey
+	for _, blk := range extractSubBlocks(rsScript.Cells, "[random choose info]") {
+		nums := intValues(blk)
+		if len(nums) < 5 || nums[0] < 0 || nums[1] < 0 || nums[2] < 0 {
+			continue
+		}
+		var grades []RuneGradeWeight
+		for i := 3; i+1 < len(nums); i += 2 {
+			if nums[i] < 0 || nums[i+1] <= 0 {
+				continue
+			}
+			grades = append(grades, RuneGradeWeight{
+				Grade:  uint8(nums[i]),
+				Weight: uint32(nums[i+1]),
+			})
+		}
+		if len(grades) == 0 {
+			continue
+		}
+		k := ruleKey{cat: uint8(nums[0]), idx: uint32(nums[1])}
+		if _, seen := ruleMap[k]; !seen {
+			ruleOrder = append(ruleOrder, k)
+		}
+		ruleMap[k] = RuneChooseRule{
+			Category:   k.cat,
+			RuleIndex:  k.idx,
+			OwnJobRate: uint32(nums[2]),
+			Grades:     grades,
+		}
+	}
+	rules := make([]RuneChooseRule, 0, len(ruleOrder))
+	for _, k := range ruleOrder {
+		rules = append(rules, ruleMap[k])
+	}
+
+	// 2. Parse talisman level/rarity metadata from etc/itemdictionary/(r)talismandictionary.etc.
+	talMeta := map[uint32]talismanDictMeta{}
+	if dictScript, derr := ResolveScript(a, "etc/itemdictionary/(r)talismandictionary.etc"); derr == nil {
+		var nums []int32
+		for _, cell := range dictScript.Cells {
+			if cell.Type == 0 {
+				nums = append(nums, cell.Value)
+				continue
+			}
+			if len(nums) >= 3 && nums[0] > 0 {
+				talMeta[uint32(nums[0])] = talismanDictMeta{
+					rarity: nums[1],
+					level:  nums[2],
+				}
+			}
+			nums = nums[:0]
+		}
+	}
+
+	// 3. Parse [rune skill info] and [talisman skill info] from etc/runebook.etc into "<cat>:<grade>" pools.
+	type poolKey struct {
+		bucket string
+		job    string
+		grow   uint8
+	}
+	grouped := map[poolKey][]uint32{}
+	addPoolID := func(bucket, job string, grow uint8, id uint32) {
+		if id == 0 || job == "" {
+			return
+		}
+		k := poolKey{bucket: bucket, job: job, grow: grow}
+		grouped[k] = append(grouped[k], id)
+	}
+
+	for _, blk := range extractSubBlocks(rbScript.Cells, "[rune skill info]") {
+		if len(blk) < 23 || blk[0].Text == "" {
+			continue
+		}
+		job := blk[0].Text
+		nums := intValues(blk[1:])
+		if len(nums) < 22 || nums[0] < 0 {
+			continue
+		}
+		grow := uint8(nums[0])
+		ids := nums[2:]
+		if len(ids) != 20 {
+			continue
+		}
+		for grade := 0; grade < 4; grade++ {
+			bucket := fmt.Sprintf("0:%d", grade)
+			for _, id := range ids[grade*5 : (grade+1)*5] {
+				if id > 0 {
+					addPoolID(bucket, job, grow, uint32(id))
+				}
+			}
+		}
+	}
+
+	for _, blk := range extractSubBlocks(rbScript.Cells, "[talisman skill info]") {
+		if len(blk) < 5 || blk[0].Text == "" {
+			continue
+		}
+		job := blk[0].Text
+		nums := intValues(blk[1:])
+		if len(nums) < 4 || nums[0] < 0 {
+			continue
+		}
+		grow := uint8(nums[0])
+		ids := nums[2:]
+		for idx, rawID := range ids {
+			if rawID <= 0 {
+				continue
+			}
+			tid := uint32(rawID)
+			var cat, grade uint8
+			if meta, ok := talMeta[tid]; ok {
+				if meta.level <= 95 {
+					cat = 1
+				} else {
+					cat = 2
+				}
+				if meta.rarity <= 2 {
+					grade = 2
+				} else {
+					grade = 3
+				}
+			} else if len(ids) == 4 {
+				switch idx {
+				case 0:
+					cat, grade = 1, 3
+				case 1:
+					cat, grade = 1, 2
+				case 2:
+					cat, grade = 2, 2
+				default:
+					cat, grade = 2, 3
+				}
+			} else if len(ids) == 2 {
+				if idx == 0 {
+					cat, grade = 2, 2
+				} else {
+					cat, grade = 2, 3
+				}
+			} else {
+				continue
+			}
+			addPoolID(fmt.Sprintf("%d:%d", cat, grade), job, grow, tid)
+		}
+	}
+
+	pools := map[string][]RuneJobPool{}
+	for k, ids := range grouped {
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		dedup := ids[:0]
+		for _, id := range ids {
+			if len(dedup) == 0 || dedup[len(dedup)-1] != id {
+				dedup = append(dedup, id)
+			}
+		}
+		pools[k.bucket] = append(pools[k.bucket], RuneJobPool{
+			Job:  k.job,
+			Grow: k.grow,
+			IDs:  dedup,
+		})
+	}
+	for b := range pools {
+		sort.Slice(pools[b], func(i, j int) bool {
+			if pools[b][i].Job != pools[b][j].Job {
+				return pools[b][i].Job < pools[b][j].Job
+			}
+			return pools[b][i].Grow < pools[b][j].Grow
+		})
+	}
+
+	return &RuneSystemCatalog{Rules: rules, Pools: pools}, nil
 }

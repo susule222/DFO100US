@@ -1692,6 +1692,7 @@ func main() {
 			characterPreference := frame.Type == 1 && frame.ID == 439
 			targetPreference := frame.Type == 1 && frame.ID == 2065
 			openChild := frame.Type == 1 && frame.ID == 160
+			openRuneBox := frame.Type == 1 && frame.ID == 27
 			openPackage := frame.Type == 1 && frame.ID == 510
 			shopBuy := frame.Type == 1 && frame.ID == 64
 			adventureCmd := frame.Type == 1 && isAdventureCommand(frame.ID)
@@ -1702,7 +1703,7 @@ func main() {
 			deleteItems := frame.Type == 1 && frame.ID == protocol.CmdDeleteItem
 			expandInven := frame.Type == 1 && frame.ID == protocol.CmdExpandInventory
 			useLevelUpTicket := frame.Type == 1 && frame.ID == protocol.CmdUseLevelUpTicket
-			shouldRetain := openChild || openPackage || shopBuy || adventureCmd || auctionCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || useLevelUpTicket || retainRequestBody(frame.ID, bodySamples)
+			shouldRetain := openChild || openRuneBox || openPackage || shopBuy || adventureCmd || auctionCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || useLevelUpTicket || retainRequestBody(frame.ID, bodySamples)
 			wantPluginDecrypt := pluginHost != nil && pluginHost.HasClientPacketHooks()
 			if len(frame.Raw) >= wire.ClientHeaderSize && (shouldRetain || wantPluginDecrypt) {
 				if shouldRetain {
@@ -1718,7 +1719,7 @@ func main() {
 					if shouldRetain {
 						entry["plain_hex"] = hex.EncodeToString(p)
 						entry["checksum_ok"] = verified
-						if !openChild && !openPackage && !shopBuy && !adventureCmd && !auctionCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !useLevelUpTicket && !observedGameRequest(frame.ID) {
+						if !openChild && !openRuneBox && !openPackage && !shopBuy && !adventureCmd && !auctionCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !useLevelUpTicket && !observedGameRequest(frame.ID) {
 							entry["unimplemented_sample"] = true
 						}
 					}
@@ -2443,6 +2444,46 @@ func main() {
 				event(map[string]any{"kind": "unsupported_client_type", "type": frame.Type})
 				continue
 			}
+			if openRuneBox {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				var slot uint16
+				if len(plaintext) >= 2 {
+					slot = binary.LittleEndian.Uint16(plaintext)
+				}
+				saved, plan, box, award, destSlot, applied, err := openRuneRandomBox(
+					context.Background(),
+					characters.Store,
+					lootService,
+					developmentAccount,
+					worldState.role,
+					frame.Raw,
+					plaintext,
+					nil,
+				)
+				if err != nil {
+					event(map[string]any{"kind": "rune_box_refused", "slot": slot, "reason": err.Error()})
+					code := uint16(4)
+					if err.Error() == "rune bag is full" || err.Error() == "talisman bag is full" {
+						code = 22
+					}
+					if sendPayload(1, 27, protocol.Refusal(code)) != nil {
+						return
+					}
+					continue
+				}
+				saved.WireID = worldState.role.WireID
+				worldState.role = saved
+				for _, pkt := range plan {
+					if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
+						return
+					}
+				}
+				event(map[string]any{"kind": "rune_box_settled", "box": box, "award": award, "slot": slot, "dest_slot": destSlot, "applied": applied})
+				continue
+			}
+
 			if openChild {
 				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
 					continue
