@@ -9,6 +9,7 @@ import (
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
+	"dfolan/internal/quest"
 	"dfolan/internal/storage"
 	"encoding/binary"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -761,6 +763,66 @@ func (w *worldSession) returnFromDungeonSelection(p []byte) ([]outboundPacket, e
 	plan[0] = outboundPacket{"dungeon_selection_return", 0, 132, protocol.DungeonSelectionReturn()}
 	return plan, nil
 }
+func isSoftQuestDropError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "bag category is full") ||
+		strings.Contains(msg, "exceeds stack limit") ||
+		strings.Contains(msg, "overflow")
+}
+
+func (w *worldSession) grantDirectQuestDrops(ctx context.Context, dropKey string, drops []quest.QuestDropAward, invPacketName string) ([]outboundPacket, error) {
+	if w == nil || w.loot == nil || len(drops) == 0 {
+		return nil, nil
+	}
+	awards := make([]loot.Award, 0, len(drops))
+	for _, d := range drops {
+		if d.Template == 0 || d.Amount == 0 {
+			continue
+		}
+		awards = append(awards, loot.Award{Template: d.Template, Amount: d.Amount})
+	}
+	if len(awards) == 0 {
+		return nil, nil
+	}
+	saved, applied, err := w.loot.AwardQuestItems(ctx, w.role, dropKey, awards)
+	if err != nil {
+		if isSoftQuestDropError(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !applied {
+		return nil, nil
+	}
+	saved.WireID = w.role.WireID
+	w.role = saved
+	var plan []outboundPacket
+	if b, err := inventory.ReadBag(saved.State); err == nil {
+		rows := b.Rows()
+		if w.loot.Store != nil && w.account != 0 {
+			if mats, merr := w.loot.Store.AccountMaterials(w.account); merr == nil {
+				rows = inventory.MergeAccountCubeSoulRows(rows, mats)
+			}
+		}
+		if update, err := protocol.US224InventoryUpdate(rows); err == nil {
+			plan = append(plan, outboundPacket{invPacketName, 0, 14, update})
+		}
+	}
+	if w.quests != nil {
+		if settled, err := w.quests.RefreshLedger(ctx, saved); err == nil && len(settled) > 0 {
+			if active, err := w.quests.Active(ctx, saved); err == nil {
+				if payload, err := w.mergedQuestTriggers(active); err == nil {
+					plan = append(plan, outboundPacket{"pickup_quest_triggers", 0, 291, payload})
+				}
+			}
+		}
+	}
+	return plan, nil
+}
+
 func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 	return w.monsterDeathAt(p, time.Now())
 }
@@ -821,38 +883,13 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 						return nil, err
 					}
 					if len(passiveDrops) > 0 {
-						awards := make([]loot.Award, 0, len(passiveDrops))
-						for _, d := range passiveDrops {
-							awards = append(awards, loot.Award{Template: d.Template, Amount: d.Amount})
-						}
 						dropKey := fmt.Sprintf("passive-quest-drop:%s:%d:%d:%d", w.activeDungeon.RunID, w.activeDungeon.Room.Map, r.Entity, seq)
-						saved, applied, err := w.loot.AwardQuestItems(ctx, w.role, dropKey, awards)
+						qpkts, err := w.grantDirectQuestDrops(ctx, dropKey, passiveDrops, "passive_quest_drop_inventory")
 						if err != nil {
 							cancel()
 							return nil, err
 						}
-						if applied {
-							saved.WireID = w.role.WireID
-							w.role = saved
-							if b, err := inventory.ReadBag(saved.State); err == nil {
-								rows := b.Rows()
-								if w.loot.Store != nil && w.account != 0 {
-									if mats, merr := w.loot.Store.AccountMaterials(w.account); merr == nil {
-										rows = inventory.MergeAccountCubeSoulRows(rows, mats)
-									}
-								}
-								if update, err := protocol.US224InventoryUpdate(rows); err == nil {
-									plan = append(plan, outboundPacket{"passive_quest_drop_inventory", 0, 14, update})
-								}
-							}
-							if settled, err := w.quests.RefreshLedger(ctx, saved); err == nil && len(settled) > 0 {
-								if active, err := w.quests.Active(ctx, saved); err == nil {
-									if payload, err := w.mergedQuestTriggers(active); err == nil {
-										plan = append(plan, outboundPacket{"pickup_quest_triggers", 0, 291, payload})
-									}
-								}
-							}
-						}
+						plan = append(plan, qpkts...)
 					}
 				}
 				cancel()
@@ -962,19 +999,7 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 					}
 				}
 			}
-			var extraQuestDrops []loot.Award
-			if w.quests != nil && !w.nativeLegacyDungeonRun() {
-				qctx, qcancel := context.WithTimeout(context.Background(), 5*time.Second)
-				questDrops, qdErr := w.quests.QuestDropsForKill(qctx, w.role, w.activeDungeon, uint16(r.Entity), w.drops.PendingItemCounts(w.activeDungeon.Room.Map))
-				qcancel()
-				if qdErr != nil {
-					return nil, qdErr
-				}
-				for _, d := range questDrops {
-					extraQuestDrops = append(extraQuestDrops, loot.Award{Template: d.Template, Amount: d.Amount})
-				}
-			}
-			rows, err := w.drops.DeathWithExtra(w.activeDungeon, uint16(r.Entity), extraQuestDrops)
+			rows, err := w.drops.Death(w.activeDungeon, uint16(r.Entity))
 			if err != nil {
 				return nil, err
 			}
@@ -984,6 +1009,25 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			}
 		}
 		plan = append(plan, outboundPacket{"monster_death_confirmed", 0, 38, body})
+		if w.loot != nil && w.quests != nil && !unowned && hasSourceMonster && !w.nativeSpacetimeRun() && !w.nativeLegacyDungeonRun() {
+			qctx, qcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			questDrops, qdErr := w.quests.QuestDropsForKill(qctx, w.role, w.activeDungeon, uint16(r.Entity), nil)
+			if qdErr != nil {
+				qcancel()
+				return nil, qdErr
+			}
+			if len(questDrops) > 0 {
+				dropKey := fmt.Sprintf("monster-quest-drop:%s:%d:%d", w.activeDungeon.RunID, w.activeDungeon.Room.Map, r.Entity)
+				qpkts, qErr := w.grantDirectQuestDrops(qctx, dropKey, questDrops, "monster_quest_drop_inventory")
+				qcancel()
+				if qErr != nil {
+					return nil, qErr
+				}
+				plan = append(plan, qpkts...)
+			} else {
+				qcancel()
+			}
+		}
 	}
 	if w.progression != nil && !unowned && hasSourceMonster && !w.nativeLegacyDungeonRun() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
