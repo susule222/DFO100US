@@ -19,29 +19,42 @@ func main() {
 	refresh := flag.String("refresh", "", "existing dungeon catalog to refresh missing maps and validated routes")
 	dest := flag.String("output", "configs/dungeons.generated.json", "output catalog")
 	flag.Parse()
-	a, e := pvf.LoadArchive(pvf.Options{Path: *source, MaxBytes: 1024 * 1024 * 1024})
-	if e != nil {
-		log.Fatal(e)
+	var (
+		a        *pvf.Archive
+		mapPaths map[uint32]string
+	)
+	if *source != "" {
+		loaded, e := pvf.LoadArchive(pvf.Options{Path: *source, MaxBytes: 1024 * 1024 * 1024})
+		if e != nil {
+			log.Fatal(e)
+		}
+		a = loaded
+	} else if *refresh == "" {
+		log.Fatal("-source or -refresh is required")
+	} else if *ids != "" {
+		log.Fatal("-ids requires -source")
 	}
 	if *refresh != "" {
 		c, e := catalog.LoadDungeons(*refresh)
 		if e != nil {
 			log.Fatal(e)
 		}
-		if a.Snapshot().Checksum != c.Source.Checksum {
-			log.Fatalf("source checksum mismatch: archive=%s catalog=%s", a.Snapshot().Checksum, c.Source.Checksum)
-		}
-		idx, e := catalog.ReadScript(a, "list/map.lst")
-		if e != nil {
-			log.Fatal(e)
-		}
-		rows, e := catalog.ParseIndex(idx.Cells)
-		if e != nil {
-			log.Fatal(e)
-		}
-		mapPaths := map[uint32]string{}
-		for _, r := range rows {
-			mapPaths[r.ID] = r.Path
+		if a != nil {
+			if a.Snapshot().Checksum != c.Source.Checksum {
+				log.Fatalf("source checksum mismatch: archive=%s catalog=%s", a.Snapshot().Checksum, c.Source.Checksum)
+			}
+			idx, e := catalog.ReadScript(a, "list/map.lst")
+			if e != nil {
+				log.Fatal(e)
+			}
+			rows, e := catalog.ParseIndex(idx.Cells)
+			if e != nil {
+				log.Fatal(e)
+			}
+			mapPaths = map[uint32]string{}
+			for _, r := range rows {
+				mapPaths[r.ID] = r.Path
+			}
 		}
 		// Re-parse every dungeon from its stored script without LoadDungeons'
 		// Expanded filter so newly supported layered/multi-candidate routes can
@@ -59,24 +72,26 @@ func main() {
 			if err != nil {
 				log.Fatalf("reparse dungeon %d: %v", id, err)
 			}
-			for _, m := range parsed.Mazes {
-				if len(m.Pending) > 0 {
-					continue
-				}
-				for _, r := range m.Rooms {
-					if _, ok := c.Maps[r.Map]; ok {
+			if a != nil {
+				for _, m := range parsed.Mazes {
+					if len(m.Pending) > 0 {
 						continue
 					}
-					p := mapPaths[r.Map]
-					if p == "" {
-						continue
+					for _, r := range m.Rooms {
+						if _, ok := c.Maps[r.Map]; ok {
+							continue
+						}
+						p := mapPaths[r.Map]
+						if p == "" {
+							continue
+						}
+						rec, err := catalog.ResolveScript(a, p)
+						if err != nil {
+							continue
+						}
+						c.Maps[r.Map] = rec
+						addedMaps++
 					}
-					rec, err := catalog.ResolveScript(a, p)
-					if err != nil {
-						continue
-					}
-					c.Maps[r.Map] = rec
-					addedMaps++
 				}
 			}
 			c.Dungeons[id] = parsed
@@ -92,6 +107,8 @@ func main() {
 						if !oldSet[m.Index] {
 							addedRoutes++
 						}
+					} else if oldSet[m.Index] {
+						log.Fatalf("previously validated route %d/%d regressed: %v", id, m.Index, err)
 					}
 				}
 				if len(valid) > 0 {

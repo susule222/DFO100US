@@ -118,6 +118,17 @@ func verifyLiveScriptPVF(path string) error {
 	return nil
 }
 
+func verifyLiveDstrDat(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 64*1024 || info.Size() > 64*1024*1024 {
+		return fmt.Errorf("invalid live dstr.dat size %d: %s", info.Size(), path)
+	}
+	return nil
+}
+
 func verifyLegacyReceiptScriptPVF(receiptPath, wantSHA string, liveMode bool) error {
 	f, err := openLegacyClientAsset(receiptPath, "Script.pvf")
 	if err != nil {
@@ -256,6 +267,11 @@ func loadWisdomPreviewWithOptions(profile, clientDir string, liveMode bool) (*wi
 		}
 		if liveMode && rel == "Script.pvf" {
 			if cerr := verifyLiveScriptPVF(assetPath); cerr == nil {
+				return nil
+			}
+		}
+		if liveMode && rel == "dstr.dat" {
+			if cerr := verifyLiveDstrDat(assetPath); cerr == nil {
 				return nil
 			}
 		}

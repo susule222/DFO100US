@@ -93,6 +93,33 @@ func TestVerifyLiveScriptPVF(t *testing.T) {
 	}
 }
 
+func TestVerifyLiveDstrDat(t *testing.T) {
+	dir := t.TempDir()
+	small := filepath.Join(dir, "small.dat")
+	if err := os.WriteFile(small, []byte("tiny"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyLiveDstrDat(small); err == nil {
+		t.Fatal("expected small file to fail verifyLiveDstrDat")
+	}
+	if err := verifyLiveDstrDat(filepath.Join(dir, "missing.dat")); err == nil {
+		t.Fatal("expected missing file to fail verifyLiveDstrDat")
+	}
+	valid := filepath.Join(dir, "valid.dat")
+	if err := os.WriteFile(valid, make([]byte, 64*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyLiveDstrDat(valid); err != nil {
+		t.Fatalf("expected 64 KiB file to pass verifyLiveDstrDat: %v", err)
+	}
+	live := `D:\DNF\client\100US\DFO\dstr.dat`
+	if _, err := os.Stat(live); err == nil {
+		if err := verifyLiveDstrDat(live); err != nil {
+			t.Fatalf("live dstr.dat rejected: %v", err)
+		}
+	}
+}
+
 func TestLegacyReceiptsAcceptPatchedLiveScriptPVF(t *testing.T) {
 	receiptPath := filepath.Join("..", "..", "..", "runtime", "legacy-events-batch-20261130",
 		"combined-client-zh-cn-r68", "receipt.json")
