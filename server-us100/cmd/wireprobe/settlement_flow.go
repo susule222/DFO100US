@@ -105,10 +105,6 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		}
 		if len(w.cardPlan.PaidItems) > 0 {
 			rewards.GoldCardCost = w.cardPlan.GoldCardCost
-			rewards.GoldCards[0] = []protocol.CardReward{{Template: 0, Amount: 0}}
-			for _, it := range w.cardPlan.PaidItems {
-				rewards.GoldCards[0] = append(rewards.GoldCards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
-			}
 		}
 		if w.cardPlan.NeoBonusGold > 0 || w.cardPlan.VIPBonusGold > 0 || len(w.cardPlan.NeoItems) > 0 {
 			neoGold := uint64(w.cardPlan.NeoBonusGold) + uint64(w.cardPlan.VIPBonusGold)

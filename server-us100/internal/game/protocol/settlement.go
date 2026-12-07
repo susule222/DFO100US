@@ -109,10 +109,12 @@ type MonsterKillExp struct {
 
 // ClearRewardUS224State encodes US100 v2.24 NOTI35 (handler 0x1434d3cc0):
 // 131B EXP prefix (bytes 111..126 = 4*u32 RankExperience, 127..130 = u32
-// MonsterKillExp count), count*8B MonsterKillExp entries, Group 0 (8B rows),
-// u32 gold card cost, Group 1 (8B rows), Group 2 Neo/PC-Bang extra card
-// (8B rows + u8 style when non-empty), 26B result flags/monster EXP, 8B card
-// mode flags, and Groups 5..9 (8B rows). Empty-group total is 233B.
+// MonsterKillExp count), count*8B MonsterKillExp entries, Group 0 / side=0
+// (free card, 8B rows), u32 gold card cost ([obj+0xf50]), Group 1 / side=1
+// (GoldCards wire group = PC-Bang bonus card, 8B rows; paid gold card rewards
+// are instead delivered in ACK 71 side=3), Group 2 / side=2 (Neo/VIP extra
+// card, 8B rows + u8 style when non-empty), 26B result flags/monster EXP, 8B
+// card mode flags, and Groups 5..9 (8B rows). Empty-group total is 233B.
 type ClearRewardUS224State struct {
 	BaseExperience    uint32
 	ScoreExperience   uint32

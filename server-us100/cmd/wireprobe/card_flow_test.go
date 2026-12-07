@@ -207,18 +207,27 @@ func TestWorldSessionCardFlowDropsAndGrantsEquipmentItems(t *testing.T) {
 		t.Fatalf("gold after paid pick=%d, want %d", bagFinal.Gold, 5000-plan.GoldCardCost)
 	}
 
-	// Verify NOTI 35 encoding carries both Groups[0] and Groups[1] items.
+	// Verify NOTI 35 carries Group 0 free card and GoldCardCost while leaving
+	// Group 1 (native side=1 PC-Bang group) empty so it does not collide with
+	// Neo card side=2; paid gold card rewards are delivered in ACK 71 (side=3).
 	rewards := protocol.ClearRewardUS224State{
 		BaseExperience: 100,
 		GoldCardCost:   plan.GoldCardCost,
 	}
 	rewards.Cards[0] = []protocol.CardReward{{Template: 0, Amount: plan.Gold}, {Template: plan.Items[0].Template, Amount: 1}}
-	rewards.GoldCards[0] = []protocol.CardReward{{Template: 0, Amount: 0}, {Template: plan.PaidItems[0].Template, Amount: 1}}
 	noti35, err := protocol.ClearRewardUS224(rewards)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if noti35[131] != 2 || binary.LittleEndian.Uint32(noti35[140:]) != plan.Items[0].Template {
 		t.Fatalf("NOTI 35 free item encoding mismatch: %x", noti35[131:148])
+	}
+	if got := binary.LittleEndian.Uint32(noti35[155:]); got != plan.GoldCardCost {
+		t.Fatalf("NOTI 35 gold card cost=%d, want %d", got, plan.GoldCardCost)
+	}
+	for slot := 0; slot < 8; slot++ {
+		if noti35[159+slot] != 0 {
+			t.Fatalf("expected empty NOTI 35 Group 1 slot %d, got %d", slot, noti35[159+slot])
+		}
 	}
 }

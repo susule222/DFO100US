@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 type EquipmentDefinition struct {
@@ -75,6 +76,18 @@ func (c *EquipmentCatalog) Durability(id uint32) (uint16, bool) {
 	return 0, false
 }
 
+// isNonDropRewardPath reports whether an equipment path belongs to jumping,
+// PvP, dummy, temporary, or trial sets that should not drop as dungeon card/monster loot.
+func isNonDropRewardPath(path string) bool {
+	lower := strings.ToLower(path)
+	for _, kw := range []string{"jumping", "pvp", "dummy", "temp", "trial"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 	b, e := os.ReadFile(path)
 	if e != nil {
@@ -103,7 +116,7 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 		"[ring]": true, "[support]": true, "[magic stone]": true, "[earring]": true,
 	}
 	for _, r := range c.Rows {
-		if rd, err := c.Reward(r.ID); err == nil {
+		if rd, err := c.Reward(r.ID); err == nil && !isNonDropRewardPath(r.Path) {
 			kindTok := ""
 			if k := r.Fields["[equipment type]"]; len(k) > 0 {
 				kindTok = k[0].Text
