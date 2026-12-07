@@ -189,9 +189,15 @@ func TestWorldSessionCardFlowDropsAndGrantsEquipmentItems(t *testing.T) {
 	if len(outPaid) != 2 || outPaid[0].ID != 13 || outPaid[1].ID != 71 {
 		t.Fatalf("unexpected paid card packets: %+v", outPaid)
 	}
-	// CMD 71 snapshot preserves both free slot 1 (owner=0) and paid slot 2 (owner=0).
-	if outPaid[1].Payload[5] != 0 || outPaid[1].Payload[10] != 0 {
-		t.Fatalf("expected both free slot 1 and paid slot 2 owned in snapshot: %x", outPaid[1].Payload)
+	// CMD 71 snapshot preserves free slot 1 (owner=0), paid slot 2 (owner=0),
+	// and encodes paidRewardCount=2 [(0,0), (PaidItems[0].Template, 1)] inline on slot 2.
+	ack71 := outPaid[1].Payload
+	if len(ack71) != 49 || ack71[5] != 0 || ack71[10] != 0 || ack71[11] != 2 ||
+		binary.LittleEndian.Uint32(ack71[12:]) != 0 ||
+		binary.LittleEndian.Uint32(ack71[16:]) != 0 ||
+		binary.LittleEndian.Uint32(ack71[20:]) != plan.PaidItems[0].Template ||
+		binary.LittleEndian.Uint32(ack71[24:]) != plan.PaidItems[0].Amount {
+		t.Fatalf("expected paid reward inline in ACK 71 slot 2 (tpl=%d), got %x", plan.PaidItems[0].Template, ack71)
 	}
 	bagFinal, _ := inventory.ReadBag(w.role.State)
 	if len(bagFinal.Equipment) != 2 || bagFinal.Equipment[1].Template != plan.PaidItems[0].Template {

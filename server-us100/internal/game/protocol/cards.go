@@ -46,10 +46,22 @@ func CardSelectedWithExtra(index int, neoExtra bool) ([]byte, error) {
 // CardSelectedFull encodes the 8-card CMD 71 snapshot with participant 0's free
 // card index, optional paid gold card index, and Neo/PC-Bang extra reveal flag.
 func CardSelectedFull(freeIndex, paidIndex int, neoExtra bool) ([]byte, error) {
+	return CardSelectedWithPaidRewards(freeIndex, paidIndex, neoExtra, nil)
+}
+
+// CardSelectedWithPaidRewards encodes the 8-card CMD 71 snapshot and appends
+// the paid gold card reward tuples (u32 template, u32 amount) for the selected
+// paid card slot so DFO_unpacked.exe (0x143481670..0x1434817e0) populates
+// vec[paidOwner][side=3] and renders the bottom-row gold card icon and tooltip.
+func CardSelectedWithPaidRewards(freeIndex, paidIndex int, neoExtra bool, paidRewards []CardReward) ([]byte, error) {
 	if freeIndex < -1 || freeIndex > 3 || paidIndex < -1 || paidIndex > 3 {
 		return nil, fmt.Errorf("invalid selected card")
 	}
-	p := []byte{1}
+	if len(paidRewards) > 255 {
+		return nil, fmt.Errorf("too many paid card rewards")
+	}
+	p := make([]byte, 0, 33+len(paidRewards)*8)
+	p = append(p, 1)
 	for i := 0; i < 8; i++ {
 		freeOwner := byte(255)
 		if i == freeIndex {
@@ -63,7 +75,17 @@ func CardSelectedFull(freeIndex, paidIndex int, neoExtra bool) ([]byte, error) {
 		if neoExtra && freeIndex >= 0 && i == 0 {
 			extra = 1
 		}
-		p = append(p, freeOwner, paidOwner, 0, extra)
+		var paidCount byte
+		if i == paidIndex && len(paidRewards) > 0 {
+			paidCount = byte(len(paidRewards))
+		}
+		p = append(p, freeOwner, paidOwner, paidCount)
+		if paidCount > 0 {
+			for _, rw := range paidRewards {
+				p = add32(add32(p, rw.Template), rw.Amount)
+			}
+		}
+		p = append(p, extra)
 	}
 	return p, nil
 }

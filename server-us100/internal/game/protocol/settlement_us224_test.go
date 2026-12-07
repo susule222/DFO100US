@@ -173,6 +173,27 @@ func TestUS224ClearRewardWithItemCardsAndPaidSelection(t *testing.T) {
 	if snap[4] != 1 {
 		t.Fatalf("neo extra flag=%d, want 1", snap[4])
 	}
+
+	// Verify CardSelectedWithPaidRewards embeds paid item tuples at slot 3 per ACK 71 (0x143481670).
+	snapPaid, err := CardSelectedWithPaidRewards(1, 3, true, []CardReward{{Template: 0, Amount: 0}, {Template: 104010674, Amount: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 33 base bytes + 2 * 8 reward bytes = 49 bytes.
+	if len(snapPaid) != 49 {
+		t.Fatalf("expected 49B CMD 71 snapshot with 2 paid rewards, got %d", len(snapPaid))
+	}
+	// Slot 3 begins at offset 1 + 3*4 = 13: freeOwner=255, paidOwner=0, count=2, (0,0), (104010674,1), extra=0.
+	if snapPaid[13] != 255 || snapPaid[14] != 0 || snapPaid[15] != 2 ||
+		binary.LittleEndian.Uint32(snapPaid[16:]) != 0 || binary.LittleEndian.Uint32(snapPaid[20:]) != 0 ||
+		binary.LittleEndian.Uint32(snapPaid[24:]) != 104010674 || binary.LittleEndian.Uint32(snapPaid[28:]) != 1 ||
+		snapPaid[32] != 0 {
+		t.Fatalf("slot 3 paid rewards layout mismatch: %x", snapPaid[13:33])
+	}
+	// Trailing slots 4..7 remain [255, 255, 0, 0] at offset 33..48.
+	if !bytes.Equal(snapPaid[33:], []byte{255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0}) {
+		t.Fatalf("slots 4..7 layout shifted: %x", snapPaid[33:])
+	}
 }
 
 func TestUS224ClearRewardRankAndMonsterKillExp(t *testing.T) {

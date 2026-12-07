@@ -31,11 +31,19 @@ func (w *worldSession) cardSnapshot() []byte {
 		freeIndex = int(w.cardReceipt.Index)
 	}
 	paidIndex := -1
+	var paidRewards []protocol.CardReward
 	if w.paidCardReceipt != nil {
 		paidIndex = int(w.paidCardReceipt.Index)
+		if w.cardPlan != nil && len(w.cardPlan.PaidItems) > 0 {
+			paidRewards = make([]protocol.CardReward, 0, 1+len(w.cardPlan.PaidItems))
+			paidRewards = append(paidRewards, protocol.CardReward{Template: 0, Amount: 0})
+			for _, it := range w.cardPlan.PaidItems {
+				paidRewards = append(paidRewards, protocol.CardReward{Template: it.Template, Amount: it.Amount})
+			}
+		}
 	}
 	neoExtra := w.cardPlan != nil && (w.cardPlan.NeoBonusGold > 0 || w.cardPlan.VIPBonusGold > 0 || len(w.cardPlan.NeoItems) > 0)
-	p, _ := protocol.CardSelectedFull(freeIndex, paidIndex, neoExtra)
+	p, _ := protocol.CardSelectedWithPaidRewards(freeIndex, paidIndex, neoExtra, paidRewards)
 	return p
 }
 func (w *worldSession) cardStage(id uint16, p []byte) ([]outboundPacket, error) {
