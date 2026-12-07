@@ -33,6 +33,7 @@ type worldSession struct {
 	characters                *character.Service
 	vaults                    *inventory.VaultService
 	quests                    *quest.Service
+	titleBook                 *catalog.TitleBookCatalog
 	progression               *character.ProgressionService
 	loot                      *loot.Service
 	drops                     *loot.Session

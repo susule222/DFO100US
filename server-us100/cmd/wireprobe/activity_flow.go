@@ -625,6 +625,7 @@ func (w *worldSession) onActivityLogin(ctx context.Context) []outboundPacket {
 		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev519_daily_mat:%s", day), "us100-ev519-daily-mat-v1", 0, ev519MaterialItem, 45, 0},
 		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev518_daily_coin:%s", day), "us100-ev518-daily-coin-v1", 0, ev518CoinItem, 100, 0},
 		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev615_daily_coin:%s", day), "us100-ev615-daily-coin-v1", 0, ev615CoinItem, 10, 0},
+		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev511_daily_flyer:%s", day), "us100-ev511-daily-flyer-v1", 0, ev511FlyerItem, 4, 0},
 	}
 	for _, g := range grants {
 		if !g.enabled {

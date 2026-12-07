@@ -30,6 +30,8 @@ const (
 	CmdEv514Valentine   uint16 = 1964 // 0x7ac
 	CmdEv599AttendanceWar uint16 = 1970 // 0x7b2
 
+	NotiVariousBuffAdd     uint16 = 473 // 0x1d9 (0x14300f9d0)
+	NotiVariousBuffRemove  uint16 = 474 // 0x1da (0x1430102e0)
 	NotiEv320DailyGift     uint16 = 1340 // 0x53c
 	NotiEv511MusicStatus   uint16 = 2132
 	NotiEv511MusicSchedule uint16 = 2133
@@ -42,17 +44,65 @@ const (
 	NotiEv878Birthday17th  uint16 = 2270
 )
 
+// VariousBuffEntry describes one entry in NOTI 473 (0x1d9, 0x14300f9d0).
+type VariousBuffEntry struct {
+	BuffIndex uint32
+	Param0    uint32
+	Param1    uint32
+	Overlap   uint32
+}
+
+// VariousBuffAdd encodes NOTI 473 (0x1d9, 1 + 16*N bytes, 0x14300f9d0).
+func VariousBuffAdd(entries []VariousBuffEntry) []byte {
+	if len(entries) > 255 {
+		entries = entries[:255]
+	}
+	p := make([]byte, 1+len(entries)*16)
+	p[0] = byte(len(entries))
+	for i, e := range entries {
+		off := 1 + i*16
+		binary.LittleEndian.PutUint32(p[off:off+4], e.BuffIndex)
+		binary.LittleEndian.PutUint32(p[off+4:off+8], e.Param0)
+		binary.LittleEndian.PutUint32(p[off+8:off+12], e.Param1)
+		binary.LittleEndian.PutUint32(p[off+12:off+16], e.Overlap)
+	}
+	return p
+}
+
+// VariousBuffRemove encodes NOTI 474 (0x1da, 1 + 4*N bytes, 0x1430102e0).
+func VariousBuffRemove(buffIndices []uint32) []byte {
+	if len(buffIndices) > 255 {
+		buffIndices = buffIndices[:255]
+	}
+	p := make([]byte, 1+len(buffIndices)*4)
+	p[0] = byte(len(buffIndices))
+	for i, idx := range buffIndices {
+		off := 1 + i*4
+		binary.LittleEndian.PutUint32(p[off:off+4], idx)
+	}
+	return p
+}
+
 // Ev511MusicFestivalStatus encodes NOTI 2132 (20 bytes, 0x1405393b0).
-func Ev511MusicFestivalStatus(step, score int16, totalGauge uint32, gaugeReady byte, curBuff int16, musicState byte, arg1, arg2 uint32) []byte {
+// Field layout mapped to Event511 (+0x1a0..+0x1b4 & music schedule):
+//   [0:2]   int16  step (preparation progress 0..20; >=15 unlocks Lv2 buffs)
+//   [2:4]   int16  selectedBuff (active daily buff slot 0 or 1..14)
+//   [4:8]   uint32 usedBuffMask (weekly bitmask of selected buff slots, bit slot)
+//   [8]     uint8  encoreRight (1 = Encore weekly reset enabled)
+//   [9:11]  int16  buffUseCount (dungeon runs used on cooldown buff, 0..30)
+//   [11]    uint8  musicState (1 = active)
+//   [12:16] uint32 serverTime
+//   [16:20] uint32 curTime
+func Ev511MusicFestivalStatus(step, selectedBuff int16, usedBuffMask uint32, encoreRight byte, buffUseCount int16, musicState byte, serverTime, curTime uint32) []byte {
 	p := make([]byte, 20)
 	binary.LittleEndian.PutUint16(p[0:2], uint16(step))
-	binary.LittleEndian.PutUint16(p[2:4], uint16(score))
-	binary.LittleEndian.PutUint32(p[4:8], totalGauge)
-	p[8] = gaugeReady
-	binary.LittleEndian.PutUint16(p[9:11], uint16(curBuff))
+	binary.LittleEndian.PutUint16(p[2:4], uint16(selectedBuff))
+	binary.LittleEndian.PutUint32(p[4:8], usedBuffMask)
+	p[8] = encoreRight
+	binary.LittleEndian.PutUint16(p[9:11], uint16(buffUseCount))
 	p[11] = musicState
-	binary.LittleEndian.PutUint32(p[12:16], arg1)
-	binary.LittleEndian.PutUint32(p[16:20], arg2)
+	binary.LittleEndian.PutUint32(p[12:16], serverTime)
+	binary.LittleEndian.PutUint32(p[16:20], curTime)
 	return p
 }
 

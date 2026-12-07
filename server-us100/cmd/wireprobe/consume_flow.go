@@ -604,6 +604,7 @@ func (w *worldSession) useLevelUpTicket(p, rawFrame []byte) ([]outboundPacket, e
 	}
 	if w.level > prevLevel || rec.NewLevel > rec.OldLevel {
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	}
 	return plan, nil
 }

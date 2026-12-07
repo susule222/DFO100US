@@ -30,6 +30,8 @@ type entryPayloads struct {
 	Talismans                                                                 []byte
 	AvailableQuests                                                           []byte
 	Worn                                                                      []byte
+	TitleBookSpaces                                                           [protocol.TitleBookTabCount][]byte
+	TitleBookQuests                                                           []byte
 	ItemLocks                                                                 []byte
 	AccountMaterials                                                          []byte
 	GeneralOptions                                                            []byte
@@ -91,6 +93,11 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"insignia_inventory_restored", 0, 13, p.Insignias},
 		{"talisman_inventory_restored", 0, 13, p.Talismans},
 		{"worn_equipment_restored", 0, 13, p.Worn},
+		{"titlebook_tab0_restored", 0, 13, p.TitleBookSpaces[0]},
+		{"titlebook_tab1_restored", 0, 13, p.TitleBookSpaces[1]},
+		{"titlebook_tab2_restored", 0, 13, p.TitleBookSpaces[2]},
+		{"titlebook_tab3_restored", 0, 13, p.TitleBookSpaces[3]},
+		{"titlebook_tab4_restored", 0, 13, p.TitleBookSpaces[4]},
 		{"item_locks_restored", 0, 251, p.ItemLocks},
 		{"account_materials_restored", 0, 1140, p.AccountMaterials},
 		// Restore the saved scale before the first town scene, not after world entry.
@@ -120,6 +127,7 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"town_entry_probe_sent", 0, 24, p.Area},
 		{"fatigue_sent", 0, 36, p.Fatigue},
 		{"fatigue_express_initialized", 0, protocol.NotiFatigueExpress, p.FatigueExpress},
+		{"titlebook_quests_restored", 0, protocol.NotiTitleBookQuests, p.TitleBookQuests},
 		{"enter_gameworld_complete_sent", 0, 124, p.Complete},
 		{"entry_experience_restored", 0, 37, p.Experience},
 		{"completed_quests_restored", 0, 342, p.CompletedQuests},

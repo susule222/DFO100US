@@ -18,10 +18,17 @@ type extendedEventState struct {
 	Ev320Claimed bool   `json:"ev320_claimed,omitempty"`
 
 	// Event 511: 16th Anniversary Music Festival
-	Ev511BuffID     int16  `json:"ev511_buff_id,omitempty"`
-	Ev511Score      int16  `json:"ev511_score,omitempty"`
-	Ev511Gauge      uint32 `json:"ev511_gauge,omitempty"`
-	Ev511RewardMask uint32 `json:"ev511_reward_mask,omitempty"`
+	Ev511LastDay      string `json:"ev511_last_day,omitempty"`
+	Ev511WeekKey      string `json:"ev511_week_key,omitempty"`
+	Ev511Progress     int16  `json:"ev511_progress,omitempty"`
+	Ev511BuffID       int16  `json:"ev511_buff_id,omitempty"`
+	Ev511UsedBuffMask uint32 `json:"ev511_used_buff_mask,omitempty"`
+	Ev511EncoreUsed   bool   `json:"ev511_encore_used,omitempty"`
+	Ev511BuffUseCount int16  `json:"ev511_buff_use_count,omitempty"`
+	Ev511FlyerDropSeq uint32 `json:"ev511_flyer_drop_seq,omitempty"`
+	Ev511Score        int16  `json:"ev511_score,omitempty"` // legacy migration only
+	Ev511Gauge        uint32 `json:"ev511_gauge,omitempty"` // legacy migration only
+	Ev511RewardMask   uint32 `json:"ev511_reward_mask,omitempty"`
 
 	// Event 514: Valentine & White Day (Sweet Machine)
 	Ev514LastDay     string `json:"ev514_last_day,omitempty"`
@@ -118,10 +125,44 @@ const (
 	ev599DailyTargetSec   uint32 = 1800
 	ev599WeekdayTargetSec uint32 = 3600
 	ev620WeeklyTargetSec  uint32 = 7200
+	ev511FlyerItem        uint32 = 50061837
+	ev511TicketItem       uint32 = 50061818
+	ev511EncoreFlyerCost  uint32 = 4
+	ev511MaxProgress      int16  = 20
+	ev511Tier2Threshold   int16  = 15
+	ev511CooldownMaxUses  int16  = 30
 	ev518CoinItem         uint32 = 10335315
 	ev519MaterialItem     uint32 = 50009379
 	ev320GiftItem         uint32 = 590004319
 )
+
+// ev511VariousBuffBySlot maps Event 511 UI buff slots 1..14 to etc/variousbufflist.etc IDs (351..364).
+var ev511VariousBuffBySlot = [15]uint32{
+	0,
+	351, 353, 355, 357, 359, 361, 363, // Lv1 (slots 1..7)
+	352, 354, 356, 358, 360, 362, 364, // Lv2 (slots 8..14)
+}
+
+func ev511VariousBuffID(slot int16) uint32 {
+	if slot < 1 || int(slot) >= len(ev511VariousBuffBySlot) {
+		return 0
+	}
+	return ev511VariousBuffBySlot[slot]
+}
+
+func ev511NormalizeBuffSlot(raw int16) int16 {
+	if raw >= 1 && raw <= 14 {
+		return raw
+	}
+	if raw >= 351 && raw <= 364 {
+		for slot := int16(1); slot <= 14; slot++ {
+			if ev511VariousBuffBySlot[slot] == uint32(raw) {
+				return slot
+			}
+		}
+	}
+	return 0
+}
 
 var (
 	// Event 514 (ValentineAndWhiteDay.evt): 8 lottery rewards & 8 cumulative rewards (6 pts each)
@@ -393,6 +434,32 @@ func extendedActiveEventEntries(
 }
 
 func (w *worldSession) initExtendedEventState(st *persistedEventUIState, day, week string) {
+	if st.Ext.Ev511Progress == 0 && st.Ext.Ev511Score > 0 {
+		p := st.Ext.Ev511Score / 5
+		if p < 1 {
+			p = 1
+		}
+		if p > ev511MaxProgress {
+			p = ev511MaxProgress
+		}
+		st.Ext.Ev511Progress = p
+		st.Ext.Ev511Score = 0
+		st.Ext.Ev511Gauge = 0
+	}
+	st.Ext.Ev511BuffID = ev511NormalizeBuffSlot(st.Ext.Ev511BuffID)
+	if st.Ext.Ev511LastDay != day {
+		st.Ext.Ev511LastDay = day
+		st.Ext.Ev511BuffID = 0
+		st.Ext.Ev511BuffUseCount = 0
+	}
+	if st.Ext.Ev511WeekKey != week {
+		st.Ext.Ev511WeekKey = week
+		st.Ext.Ev511UsedBuffMask = 0
+		st.Ext.Ev511EncoreUsed = false
+	}
+	if st.Ext.Ev511BuffID > 0 {
+		st.Ext.Ev511UsedBuffMask |= uint32(1) << uint(st.Ext.Ev511BuffID)
+	}
 	if st.Ext.Ev320LastDay != day {
 		st.Ext.Ev320LastDay = day
 		st.Ext.Ev320Claimed = false
@@ -611,26 +678,42 @@ func ev802StatusPacket(ext extendedEventState) outboundPacket {
 }
 
 func ev511StatusPackets(ext extendedEventState) []outboundPacket {
-	step := int16(0)
-	if ext.Ev511Score >= 100 {
-		step = 2
-	} else if ext.Ev511Score >= 70 {
-		step = 1
-	}
-	ready := byte(0)
-	if ext.Ev511Score >= 25 {
-		ready = 1
+	encoreRight := byte(0)
+	if ext.Ev511Progress >= ev511Tier2Threshold && !ext.Ev511EncoreUsed {
+		encoreRight = 1
 	}
 	return []outboundPacket{
 		{
 			"event_511_music_status", 0, protocol.NotiEv511MusicStatus,
-			protocol.Ev511MusicFestivalStatus(step, ext.Ev511Score, ext.Ev511Gauge, ready, ext.Ev511BuffID, 1, 0, 0),
+			protocol.Ev511MusicFestivalStatus(ext.Ev511Progress, ext.Ev511BuffID, ext.Ev511UsedBuffMask, encoreRight, ext.Ev511BuffUseCount, 1, 0, 0),
 		},
 		{
 			"event_511_music_schedule", 0, protocol.NotiEv511MusicSchedule,
 			protocol.Ev511MusicFestivalSchedule(1, 0, 0),
 		},
 	}
+}
+
+func ev511VariousBuffAddPacket(buffSlot int16) (outboundPacket, bool) {
+	idx := ev511VariousBuffID(buffSlot)
+	if idx == 0 {
+		return outboundPacket{}, false
+	}
+	return outboundPacket{
+		"event_511_various_buff_add", 0, protocol.NotiVariousBuffAdd,
+		protocol.VariousBuffAdd([]protocol.VariousBuffEntry{{BuffIndex: idx}}),
+	}, true
+}
+
+func ev511VariousBuffRemovePacket(buffSlot int16) (outboundPacket, bool) {
+	idx := ev511VariousBuffID(buffSlot)
+	if idx == 0 {
+		return outboundPacket{}, false
+	}
+	return outboundPacket{
+		"event_511_various_buff_remove", 0, protocol.NotiVariousBuffRemove,
+		protocol.VariousBuffRemove([]uint32{idx}),
+	}, true
 }
 
 func ev514StatusPacket(ext extendedEventState, lastRewards [8]byte) outboundPacket {
@@ -739,6 +822,11 @@ func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedE
 	}
 	var out []outboundPacket
 	out = append(out, ev511StatusPackets(st.Ext)...)
+	if st.Ext.Ev511BuffID > 0 && ((st.Ext.Ev511BuffID != 1 && st.Ext.Ev511BuffID != 8) || st.Ext.Ev511BuffUseCount < ev511CooldownMaxUses) {
+		if vbPkt, ok := ev511VariousBuffAddPacket(st.Ext.Ev511BuffID); ok {
+			out = append(out, vbPkt)
+		}
+	}
 	out = append(out,
 		ev320StatusPacket(st.Ext),
 		ev514StatusPacket(st.Ext, noRewards),
@@ -757,14 +845,41 @@ func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedE
 
 func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState) []outboundPacket {
 	var out []outboundPacket
-	// 511 Music Festival score/gauge
-	if st.Ext.Ev511Score < 100 {
-		st.Ext.Ev511Score += 10
-		if st.Ext.Ev511Score > 100 {
-			st.Ext.Ev511Score = 100
+	// 511 Music Festival: preparation progress (+1 per clear up to 20), milestone rewards, flyers & cooldown run counter
+	emit511Status := false
+	if st.Ext.Ev511Progress < ev511MaxProgress {
+		st.Ext.Ev511Progress++
+		emit511Status = true
+	}
+	if (st.Ext.Ev511BuffID == 1 || st.Ext.Ev511BuffID == 8) && st.Ext.Ev511BuffUseCount < ev511CooldownMaxUses {
+		st.Ext.Ev511BuffUseCount++
+		emit511Status = true
+		if st.Ext.Ev511BuffUseCount >= ev511CooldownMaxUses {
+			if remPkt, ok := ev511VariousBuffRemovePacket(st.Ext.Ev511BuffID); ok {
+				out = append(out, remPkt)
+			}
 		}
-		st.Ext.Ev511Gauge = uint32(st.Ext.Ev511Score)
+	}
+	if emit511Status {
 		out = append(out, ev511StatusPackets(st.Ext)...)
+	}
+	if w != nil && w.characters != nil && w.loot != nil && w.role.ID != 0 {
+		now := time.Now()
+		day := w.activityDay(now)
+		ctx := context.Background()
+		for i, thresh := range []int16{5, 10, 15} {
+			if st.Ext.Ev511Progress >= thresh && (st.Ext.Ev511RewardMask&(1<<i)) == 0 {
+				if pkts, err := w.grantActivityReward(ctx, fmt.Sprintf("ev511_reward:%d", i), "us100-ev511-reward-v1", 0, ev511TicketItem, 4, 0, day, 0); err == nil {
+					out = append(out, pkts...)
+					st.Ext.Ev511RewardMask |= 1 << i
+				}
+			}
+		}
+		flyerSeq := st.Ext.Ev511FlyerDropSeq + 1
+		if pkts, err := w.grantActivityReward(ctx, fmt.Sprintf("ev511_clear_flyer:%d", flyerSeq), "us100-ev511-flyer-v1", 0, ev511FlyerItem, 1, 0, day, 0); err == nil {
+			st.Ext.Ev511FlyerDropSeq = flyerSeq
+			out = append(out, pkts...)
+		}
 	}
 	// 514 Valentine: 2 clears -> +1 daily draw (cap 5 earned/day)
 	if st.Ext.Ev514DailyEarned < 5 {
@@ -1018,25 +1133,65 @@ func (w *worldSession) handleExtendedEventCommand(
 	case uint32(protocol.EventIDMusicFestival): // 511
 		sub := arg(0)
 		switch sub {
-		case 0: // Select festival buff [511, 0, buffID]
-			st.Ext.Ev511BuffID = int16(arg(1))
+		case 0: // Select festival buff [511, 0, buffSlot]
+			slot := ev511NormalizeBuffSlot(int16(arg(1)))
+			minSlot, maxSlot := int16(1), int16(7)
+			if st.Ext.Ev511Progress >= ev511Tier2Threshold {
+				minSlot, maxSlot = 8, 14
+			}
+			inTier := slot >= minSlot && slot <= maxSlot
+			alreadyUsedWeekly := slot > 0 && (st.Ext.Ev511UsedBuffMask&(uint32(1)<<uint(slot))) != 0
+			if !inTier || st.Ext.Ev511BuffID != 0 || alreadyUsedWeekly {
+				out = append(out, outboundPacket{"event_511_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)})
+				out = append(out, ev511StatusPackets(st.Ext)...)
+				return out, true, nil
+			}
+			st.Ext.Ev511BuffID = slot
+			st.Ext.Ev511UsedBuffMask |= uint32(1) << uint(slot)
+			st.Ext.Ev511BuffUseCount = 0
 			_ = w.saveEventUIState(*st)
-		case 1: // Claim milestone reward (25/50/75/100 -> 50061818 x4)
-			for i, thresh := range []int16{25, 50, 75, 100} {
-				if st.Ext.Ev511Score >= thresh && (st.Ext.Ev511RewardMask&(1<<i)) == 0 {
-					pkts, err := grantItem(fmt.Sprintf("ev511_reward:%d", i), "us100-ev511-reward-v1", eventRewardItem{50061818, 4})
-					if err != nil {
-						return nil, true, err
-					}
-					out = append(out, pkts...)
-					st.Ext.Ev511RewardMask |= 1 << i
+			out = append(out, outboundPacket{"event_511_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{sub, uint32(slot)})})
+			out = append(out, ev511StatusPackets(st.Ext)...)
+			if vbPkt, ok := ev511VariousBuffAddPacket(slot); ok {
+				out = append(out, vbPkt)
+			}
+			return out, true, nil
+
+		case 1: // Encore weekly buff reset [511, 1] (costs 4x 50061837 flyer at >=75% progress)
+			if st.Ext.Ev511Progress < ev511Tier2Threshold || st.Ext.Ev511EncoreUsed || st.Ext.Ev511UsedBuffMask == 0 {
+				out = append(out, outboundPacket{"event_511_encore_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)})
+				out = append(out, ev511StatusPackets(st.Ext)...)
+				return out, true, nil
+			}
+			flyerPkts, paid, cerr := w.consumeBagMaterial(ctx, fmt.Sprintf("ev511_encore:%s", st.Ext.Ev511WeekKey), "us100-ev511-encore-v1", ev511FlyerItem, ev511EncoreFlyerCost)
+			if cerr != nil {
+				return nil, true, cerr
+			}
+			if !paid {
+				out = append(out, outboundPacket{"event_511_no_flyer", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)})
+				out = append(out, ev511StatusPackets(st.Ext)...)
+				return out, true, nil
+			}
+			out = append(out, flyerPkts...)
+			if prevBuff := st.Ext.Ev511BuffID; prevBuff > 0 {
+				if remPkt, ok := ev511VariousBuffRemovePacket(prevBuff); ok {
+					out = append(out, remPkt)
 				}
 			}
+			st.Ext.Ev511BuffID = 0
+			st.Ext.Ev511UsedBuffMask = 0
+			st.Ext.Ev511BuffUseCount = 0
+			st.Ext.Ev511EncoreUsed = true
 			_ = w.saveEventUIState(*st)
+			out = append(out, outboundPacket{"event_511_encore_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{1, 0})})
+			out = append(out, ev511StatusPackets(st.Ext)...)
+			return out, true, nil
+
+		default:
+			out = append(out, outboundPacket{"event_511_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)})
+			out = append(out, ev511StatusPackets(st.Ext)...)
+			return out, true, nil
 		}
-		out = append(out, outboundPacket{"event_511_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{sub, arg(1)})})
-		out = append(out, ev511StatusPackets(st.Ext)...)
-		return out, true, nil
 
 	case uint32(protocol.EventIDHimanStellaNewSong): // 518
 		nodeIdx := arg(0)

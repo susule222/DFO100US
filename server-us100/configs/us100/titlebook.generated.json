@@ -1,0 +1,5552 @@
+{
+  "source": "etc/titlebook.etc",
+  "quest_source": {
+    "format": "dfo_20260901_inner",
+    "path": "D:\\DNF project\\service\\美服100服务端\\runtime\\pvf_source\\Script.inner.pvf",
+    "size": 390977429,
+    "checksum": "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69",
+    "loaded_at": "2026-09-17T10:55:39.0061495Z",
+    "file_count": 3235751,
+    "group_count": 40031,
+    "cached_chunks": 0,
+    "cached_texts": 0
+  },
+  "tabs": [
+    {
+      "tab": 0,
+      "name": "general",
+      "max_slots": 200,
+      "entries": [
+        {
+          "slot": 0,
+          "flag": 0,
+          "quest_id": 6501,
+          "items": [
+            26596
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4303
+          ],
+          "reward_item": 26596
+        },
+        {
+          "slot": 1,
+          "flag": 0,
+          "quest_id": 6502,
+          "items": [
+            26597
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            3
+          ],
+          "reward_item": 26597
+        },
+        {
+          "slot": 2,
+          "flag": 0,
+          "quest_id": 6503,
+          "items": [
+            26598
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            1028
+          ],
+          "reward_item": 26598
+        },
+        {
+          "slot": 3,
+          "flag": 0,
+          "quest_id": 6504,
+          "items": [
+            26599
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4
+          ],
+          "reward_item": 26599
+        },
+        {
+          "slot": 4,
+          "flag": 0,
+          "quest_id": 6505,
+          "items": [
+            26600
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            5
+          ],
+          "reward_item": 26600
+        },
+        {
+          "slot": 5,
+          "flag": 0,
+          "quest_id": 6506,
+          "items": [
+            26601
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            6
+          ],
+          "reward_item": 26601
+        },
+        {
+          "slot": 10,
+          "flag": 0,
+          "quest_id": 6507,
+          "items": [
+            26602
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            59
+          ],
+          "reward_item": 26602
+        },
+        {
+          "slot": 11,
+          "flag": 0,
+          "quest_id": 6508,
+          "items": [
+            26603
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            2
+          ],
+          "reward_item": 26603
+        },
+        {
+          "slot": 12,
+          "flag": 0,
+          "quest_id": 6509,
+          "items": [
+            26604
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4423
+          ],
+          "reward_item": 26604
+        },
+        {
+          "slot": 13,
+          "flag": 0,
+          "quest_id": 6510,
+          "items": [
+            26605
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            60
+          ],
+          "reward_item": 26605
+        },
+        {
+          "slot": 14,
+          "flag": 0,
+          "quest_id": 6512,
+          "items": [
+            26607
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            1
+          ],
+          "reward_item": 26607
+        },
+        {
+          "slot": 15,
+          "flag": 0,
+          "quest_id": 6513,
+          "items": [
+            26608
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            446
+          ],
+          "reward_item": 26608
+        },
+        {
+          "slot": 20,
+          "flag": 0,
+          "quest_id": 6515,
+          "items": [
+            26610
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10
+          ],
+          "reward_item": 26610
+        },
+        {
+          "slot": 21,
+          "flag": 0,
+          "quest_id": 6516,
+          "items": [
+            26611
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11
+          ],
+          "reward_item": 26611
+        },
+        {
+          "slot": 22,
+          "flag": 0,
+          "quest_id": 6517,
+          "items": [
+            26612
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            12
+          ],
+          "reward_item": 26612
+        },
+        {
+          "slot": 23,
+          "flag": 0,
+          "quest_id": 6518,
+          "items": [
+            26613
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            13
+          ],
+          "reward_item": 26613
+        },
+        {
+          "slot": 24,
+          "flag": 0,
+          "quest_id": 6519,
+          "items": [
+            26614
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            14
+          ],
+          "reward_item": 26614
+        },
+        {
+          "slot": 25,
+          "flag": 0,
+          "quest_id": 6520,
+          "items": [
+            26615
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            15
+          ],
+          "reward_item": 26615
+        },
+        {
+          "slot": 30,
+          "flag": 0,
+          "quest_id": 6521,
+          "items": [
+            26616
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            21
+          ],
+          "reward_item": 26616
+        },
+        {
+          "slot": 31,
+          "flag": 0,
+          "quest_id": 6698,
+          "items": [
+            100331284
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10001
+          ],
+          "reward_item": 100331284
+        },
+        {
+          "slot": 32,
+          "flag": 0,
+          "quest_id": 6522,
+          "items": [
+            26617
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            24
+          ],
+          "reward_item": 26617
+        },
+        {
+          "slot": 33,
+          "flag": 0,
+          "quest_id": 6523,
+          "items": [
+            26618
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4572
+          ],
+          "reward_item": 26618
+        },
+        {
+          "slot": 34,
+          "flag": 0,
+          "quest_id": 6524,
+          "items": [
+            26620
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            25
+          ],
+          "reward_item": 26620
+        },
+        {
+          "slot": 40,
+          "flag": 0,
+          "quest_id": 6525,
+          "items": [
+            26621
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            26
+          ],
+          "reward_item": 26621
+        },
+        {
+          "slot": 41,
+          "flag": 0,
+          "quest_id": 6526,
+          "items": [
+            26622
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            58
+          ],
+          "reward_item": 26622
+        },
+        {
+          "slot": 42,
+          "flag": 0,
+          "quest_id": 6527,
+          "items": [
+            26623
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            93
+          ],
+          "reward_item": 26623
+        },
+        {
+          "slot": 43,
+          "flag": 0,
+          "quest_id": 6528,
+          "items": [
+            26624
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            5850
+          ],
+          "reward_item": 26624
+        },
+        {
+          "slot": 44,
+          "flag": 0,
+          "quest_id": 6529,
+          "items": [
+            26625
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            5851
+          ],
+          "reward_item": 26625
+        },
+        {
+          "slot": 45,
+          "flag": 0,
+          "quest_id": 6530,
+          "items": [
+            26626
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            5852
+          ],
+          "reward_item": 26626
+        },
+        {
+          "slot": 46,
+          "flag": 0,
+          "quest_id": 6538,
+          "items": [
+            26627
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            5853
+          ],
+          "reward_item": 26627
+        },
+        {
+          "slot": 47,
+          "flag": 0,
+          "quest_id": 6531,
+          "items": [
+            26628
+          ],
+          "kind": "[level up]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10000,
+          "objective_ints": [
+            200
+          ],
+          "reward_item": 26628
+        },
+        {
+          "slot": 50,
+          "flag": 0,
+          "quest_id": 6652,
+          "items": [
+            26810
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4392
+          ],
+          "reward_item": 26810
+        },
+        {
+          "slot": 51,
+          "flag": 0,
+          "quest_id": 6653,
+          "items": [
+            26811
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4393
+          ],
+          "reward_item": 26811
+        },
+        {
+          "slot": 52,
+          "flag": 0,
+          "quest_id": 6654,
+          "items": [
+            26812
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4394
+          ],
+          "reward_item": 26812
+        },
+        {
+          "slot": 53,
+          "flag": 0,
+          "quest_id": 6655,
+          "items": [
+            26813
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4395
+          ],
+          "reward_item": 26813
+        },
+        {
+          "slot": 54,
+          "flag": 0,
+          "quest_id": 6656,
+          "items": [
+            26814
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4396
+          ],
+          "reward_item": 26814
+        },
+        {
+          "slot": 55,
+          "flag": 0,
+          "quest_id": 6657,
+          "items": [
+            26815
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4397
+          ],
+          "reward_item": 26815
+        },
+        {
+          "slot": 60,
+          "flag": 0,
+          "quest_id": 6658,
+          "items": [
+            26825
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4541
+          ],
+          "reward_item": 26825
+        },
+        {
+          "slot": 61,
+          "flag": 0,
+          "quest_id": 6659,
+          "items": [
+            26826
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4550
+          ],
+          "reward_item": 26826
+        },
+        {
+          "slot": 62,
+          "flag": 0,
+          "quest_id": 6660,
+          "items": [
+            26827
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4551
+          ],
+          "reward_item": 26827
+        },
+        {
+          "slot": 63,
+          "flag": 0,
+          "quest_id": 6661,
+          "items": [
+            26828
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4552
+          ],
+          "reward_item": 26828
+        },
+        {
+          "slot": 64,
+          "flag": 0,
+          "quest_id": 6662,
+          "items": [
+            26829
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            4553
+          ],
+          "reward_item": 26829
+        },
+        {
+          "slot": 65,
+          "flag": 0,
+          "quest_id": 6697,
+          "items": [
+            100331240
+          ],
+          "kind": "[level up]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10000,
+          "objective_ints": [
+            200
+          ],
+          "reward_item": 100331240
+        },
+        {
+          "slot": 70,
+          "flag": 0,
+          "quest_id": 6735,
+          "items": [
+            100331403
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 85,
+          "objective_ints": [
+            3058
+          ],
+          "reward_item": 100331403
+        },
+        {
+          "slot": 71,
+          "flag": 0,
+          "quest_id": 6736,
+          "items": [
+            100331404
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 85,
+          "objective_ints": [
+            3059
+          ],
+          "reward_item": 100331404
+        },
+        {
+          "slot": 72,
+          "flag": 0,
+          "quest_id": 6737,
+          "items": [
+            100331405
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 85,
+          "objective_ints": [
+            3060
+          ],
+          "reward_item": 100331405
+        },
+        {
+          "slot": 73,
+          "flag": 0,
+          "quest_id": 6738,
+          "items": [
+            100331406
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 85,
+          "objective_ints": [
+            3061
+          ],
+          "reward_item": 100331406
+        },
+        {
+          "slot": 74,
+          "flag": 0,
+          "quest_id": 6739,
+          "items": [
+            100331407
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 85,
+          "objective_ints": [
+            3062
+          ],
+          "reward_item": 100331407
+        },
+        {
+          "slot": 75,
+          "flag": 0,
+          "quest_id": 6740,
+          "items": [
+            100331408
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 85,
+          "objective_ints": [
+            3063
+          ],
+          "reward_item": 100331408
+        },
+        {
+          "slot": 80,
+          "flag": 0,
+          "quest_id": 6771,
+          "items": [
+            100331556
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 86,
+          "objective_ints": [
+            2882
+          ],
+          "reward_item": 100331556
+        },
+        {
+          "slot": 81,
+          "flag": 0,
+          "quest_id": 6772,
+          "items": [
+            100331557
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 86,
+          "objective_ints": [
+            2883
+          ],
+          "reward_item": 100331557
+        },
+        {
+          "slot": 82,
+          "flag": 0,
+          "quest_id": 6773,
+          "items": [
+            100331558
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 87,
+          "objective_ints": [
+            2884
+          ],
+          "reward_item": 100331558
+        },
+        {
+          "slot": 83,
+          "flag": 0,
+          "quest_id": 6774,
+          "items": [
+            100331559
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 87,
+          "objective_ints": [
+            2885
+          ],
+          "reward_item": 100331559
+        },
+        {
+          "slot": 84,
+          "flag": 0,
+          "quest_id": 6775,
+          "items": [
+            100331560
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 87,
+          "objective_ints": [
+            2886
+          ],
+          "reward_item": 100331560
+        },
+        {
+          "slot": 85,
+          "flag": 0,
+          "quest_id": 6776,
+          "items": [
+            100331561
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 88,
+          "objective_ints": [
+            2887
+          ],
+          "reward_item": 100331561
+        },
+        {
+          "slot": 90,
+          "flag": 0,
+          "quest_id": 6545,
+          "items": [
+            26634
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            3606
+          ],
+          "reward_item": 26634
+        },
+        {
+          "slot": 91,
+          "flag": 0,
+          "quest_id": 6546,
+          "items": [
+            26660
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11000,
+            -1,
+            600
+          ],
+          "reward_item": 26660
+        },
+        {
+          "slot": 92,
+          "flag": 0,
+          "quest_id": 6547,
+          "items": [
+            26661
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26661
+        },
+        {
+          "slot": 93,
+          "flag": 0,
+          "quest_id": 6548,
+          "items": [
+            26662
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 13,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11000,
+            -1,
+            -1,
+            -1
+          ],
+          "reward_item": 26662
+        },
+        {
+          "slot": 100,
+          "flag": 0,
+          "quest_id": 6719,
+          "items": [
+            500330002
+          ],
+          "reward_item": 500330002
+        },
+        {
+          "slot": 101,
+          "flag": 0,
+          "quest_id": 6720,
+          "items": [
+            500330002
+          ],
+          "reward_item": 500330002
+        },
+        {
+          "slot": 102,
+          "flag": 0,
+          "quest_id": 6721,
+          "items": [
+            500330002
+          ],
+          "reward_item": 500330002
+        },
+        {
+          "slot": 110,
+          "flag": 0,
+          "quest_id": 6726,
+          "items": [
+            100331317
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10002
+          ],
+          "reward_item": 100331317
+        },
+        {
+          "slot": 111,
+          "flag": 0,
+          "quest_id": 6727,
+          "items": [
+            100331318
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10003
+          ],
+          "reward_item": 100331318
+        },
+        {
+          "slot": 112,
+          "flag": 0,
+          "quest_id": 6728,
+          "items": [
+            100331319
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10004
+          ],
+          "reward_item": 100331319
+        },
+        {
+          "slot": 113,
+          "flag": 0,
+          "quest_id": 6729,
+          "items": [
+            100331320
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10005
+          ],
+          "reward_item": 100331320
+        },
+        {
+          "slot": 114,
+          "flag": 0,
+          "quest_id": 6730,
+          "items": [
+            100331321
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10006
+          ],
+          "reward_item": 100331321
+        },
+        {
+          "slot": 115,
+          "flag": 0,
+          "quest_id": 6731,
+          "items": [
+            100331322
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10007
+          ],
+          "reward_item": 100331322
+        },
+        {
+          "slot": 116,
+          "flag": 0,
+          "quest_id": 6732,
+          "items": [
+            100331323
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10008
+          ],
+          "reward_item": 100331323
+        },
+        {
+          "slot": 117,
+          "flag": 0,
+          "quest_id": 6733,
+          "items": [
+            100331324
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10009
+          ],
+          "reward_item": 100331324
+        },
+        {
+          "slot": 118,
+          "flag": 0,
+          "quest_id": 6734,
+          "items": [
+            100331325
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10010
+          ],
+          "reward_item": 100331325
+        },
+        {
+          "slot": 120,
+          "flag": 0,
+          "quest_id": 6549,
+          "items": [
+            26636
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            399
+          ],
+          "reward_item": 26636
+        },
+        {
+          "slot": 121,
+          "flag": 0,
+          "quest_id": 6550,
+          "items": [
+            26637
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            403
+          ],
+          "reward_item": 26637
+        },
+        {
+          "slot": 122,
+          "flag": 0,
+          "quest_id": 6551,
+          "items": [
+            26638
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            400
+          ],
+          "reward_item": 26638
+        },
+        {
+          "slot": 123,
+          "flag": 0,
+          "quest_id": 6552,
+          "items": [
+            26639
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            401
+          ],
+          "reward_item": 26639
+        },
+        {
+          "slot": 124,
+          "flag": 0,
+          "quest_id": 6553,
+          "items": [
+            26640
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            402
+          ],
+          "reward_item": 26640
+        },
+        {
+          "slot": 125,
+          "flag": 0,
+          "quest_id": 6554,
+          "items": [
+            26641
+          ],
+          "kind": "[clear quest]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            1332
+          ],
+          "reward_item": 26641
+        },
+        {
+          "slot": 130,
+          "flag": 0,
+          "quest_id": 6555,
+          "items": [
+            26663
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26663
+        },
+        {
+          "slot": 131,
+          "flag": 0,
+          "quest_id": 6556,
+          "items": [
+            26664
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 4,
+          "check_count": 10,
+          "min_level": 10,
+          "objective_ints": [
+            -1,
+            -1
+          ],
+          "reward_item": 26664
+        },
+        {
+          "slot": 132,
+          "flag": 0,
+          "quest_id": 6557,
+          "items": [
+            26665
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 13,
+          "check_count": 10,
+          "min_level": 10,
+          "objective_ints": [
+            -1,
+            -1,
+            -1,
+            -1
+          ],
+          "reward_item": 26665
+        },
+        {
+          "slot": 133,
+          "flag": 0,
+          "quest_id": 6558,
+          "items": [
+            26666
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            64,
+            -1,
+            600
+          ],
+          "reward_item": 26666
+        },
+        {
+          "slot": 134,
+          "flag": 0,
+          "quest_id": 6559,
+          "items": [
+            26667
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 50,
+          "min_level": 10,
+          "objective_ints": [
+            63,
+            -1
+          ],
+          "reward_item": 26667
+        },
+        {
+          "slot": 135,
+          "flag": 0,
+          "quest_id": 6560,
+          "items": [
+            26668
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 3,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26668
+        },
+        {
+          "slot": 136,
+          "flag": 0,
+          "quest_id": 6561,
+          "items": [
+            26669
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 100,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26669
+        },
+        {
+          "slot": 137,
+          "flag": 0,
+          "quest_id": 6562,
+          "items": [
+            26670
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 500,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26670
+        },
+        {
+          "slot": 140,
+          "flag": 0,
+          "quest_id": 6649,
+          "items": [
+            26735
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            65,
+            -1
+          ],
+          "reward_item": 26735
+        },
+        {
+          "slot": 141,
+          "flag": 0,
+          "quest_id": 6650,
+          "items": [
+            26736
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 20,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26736
+        },
+        {
+          "slot": 150,
+          "flag": 0,
+          "quest_id": 6741,
+          "items": [
+            100331410
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 30,
+          "min_level": 85,
+          "objective_ints": [
+            1,
+            0,
+            0
+          ],
+          "reward_item": 100331410
+        },
+        {
+          "slot": 151,
+          "flag": 0,
+          "quest_id": 6742,
+          "items": [
+            100331411
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 15,
+          "min_level": 85,
+          "objective_ints": [
+            1,
+            0,
+            15,
+            2
+          ],
+          "reward_item": 100331411
+        },
+        {
+          "slot": 152,
+          "flag": 0,
+          "quest_id": 6743,
+          "items": [
+            100331412
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 15,
+          "min_level": 85,
+          "objective_ints": [
+            1,
+            0,
+            15,
+            1
+          ],
+          "reward_item": 100331412
+        },
+        {
+          "slot": 153,
+          "flag": 0,
+          "quest_id": 6744,
+          "items": [
+            100331413
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 15,
+          "min_level": 85,
+          "objective_ints": [
+            1,
+            0,
+            15,
+            0
+          ],
+          "reward_item": 100331413
+        },
+        {
+          "slot": 154,
+          "flag": 0,
+          "quest_id": 6745,
+          "items": [
+            100331414
+          ],
+          "kind": "[clear a dungeon]",
+          "sub_type": 6,
+          "check_count": 30,
+          "min_level": 85,
+          "objective_ints": [
+            219,
+            -1,
+            5319,
+            -1
+          ],
+          "reward_item": 100331414
+        },
+        {
+          "slot": 155,
+          "flag": 0,
+          "quest_id": 6746,
+          "items": [
+            100331415
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 4,
+          "check_count": 0,
+          "min_level": 85,
+          "objective_ints": [
+            -1,
+            -1
+          ],
+          "reward_item": 100331415
+        },
+        {
+          "slot": 160,
+          "flag": 0,
+          "quest_id": 6754,
+          "items": [
+            100331568
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 30,
+          "min_level": 90,
+          "reward_item": 100331568
+        },
+        {
+          "slot": 161,
+          "flag": 0,
+          "quest_id": 6755,
+          "items": [
+            100331569
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 15,
+          "min_level": 90,
+          "reward_item": 100331569
+        },
+        {
+          "slot": 162,
+          "flag": 0,
+          "quest_id": 6756,
+          "items": [
+            100331570
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 15,
+          "min_level": 90,
+          "reward_item": 100331570
+        },
+        {
+          "slot": 163,
+          "flag": 0,
+          "quest_id": 6757,
+          "items": [
+            100331571
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 15,
+          "min_level": 90,
+          "reward_item": 100331571
+        },
+        {
+          "slot": 164,
+          "flag": 0,
+          "quest_id": 6758,
+          "items": [
+            100331572
+          ],
+          "kind": "[clear a dungeon]",
+          "sub_type": 6,
+          "check_count": 30,
+          "min_level": 90,
+          "reward_item": 100331572
+        },
+        {
+          "slot": 165,
+          "flag": 0,
+          "quest_id": 6759,
+          "items": [
+            100331573
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 4,
+          "check_count": 0,
+          "min_level": 90,
+          "objective_ints": [
+            -1,
+            -1
+          ],
+          "reward_item": 100331573
+        }
+      ]
+    },
+    {
+      "tab": 1,
+      "name": "specific",
+      "max_slots": 190,
+      "entries": [
+        {
+          "slot": 0,
+          "flag": 0,
+          "quest_id": 6532,
+          "items": [
+            26648
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 10000,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            3037,
+            1
+          ],
+          "reward_item": 26648
+        },
+        {
+          "slot": 1,
+          "flag": 0,
+          "quest_id": 6533,
+          "items": [
+            26649
+          ],
+          "kind": "[get score]",
+          "sub_type": 1,
+          "check_count": 500,
+          "min_level": 10,
+          "objective_ints": [
+            5,
+            1
+          ],
+          "reward_item": 26649
+        },
+        {
+          "slot": 2,
+          "flag": 0,
+          "quest_id": 6534,
+          "items": [
+            26650
+          ],
+          "kind": "[get score]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10,
+            985
+          ],
+          "reward_item": 26650
+        },
+        {
+          "slot": 3,
+          "flag": 0,
+          "quest_id": 6535,
+          "items": [
+            26651
+          ],
+          "kind": "[get score]",
+          "sub_type": 1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            0,
+            888
+          ],
+          "reward_item": 26651
+        },
+        {
+          "slot": 4,
+          "flag": 0,
+          "quest_id": 6536,
+          "items": [
+            26652
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            0,
+            5
+          ],
+          "reward_item": 26652
+        },
+        {
+          "slot": 5,
+          "flag": 0,
+          "quest_id": 6537,
+          "items": [
+            26653
+          ],
+          "kind": "[disjoint item]",
+          "sub_type": 1,
+          "check_count": 100,
+          "min_level": 10,
+          "objective_ints": [
+            5,
+            3033,
+            50,
+            3034,
+            50,
+            3035,
+            50,
+            3036,
+            50,
+            3262,
+            50
+          ],
+          "reward_item": 26653
+        },
+        {
+          "slot": 6,
+          "flag": 0,
+          "quest_id": 6539,
+          "items": [
+            26654
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26654
+        },
+        {
+          "slot": 7,
+          "flag": 0,
+          "quest_id": 6597,
+          "items": [
+            26706
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 500,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26706
+        },
+        {
+          "slot": 10,
+          "flag": 0,
+          "quest_id": 6540,
+          "items": [
+            26655
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 50,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26655
+        },
+        {
+          "slot": 11,
+          "flag": 0,
+          "quest_id": 6541,
+          "items": [
+            26656
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 10,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26656
+        },
+        {
+          "slot": 12,
+          "flag": 0,
+          "quest_id": 6542,
+          "items": [
+            26657
+          ],
+          "kind": "[get item]",
+          "sub_type": 2,
+          "check_count": 100,
+          "min_level": 10,
+          "objective_ints": [
+            0,
+            0,
+            -1
+          ],
+          "reward_item": 26657
+        },
+        {
+          "slot": 13,
+          "flag": 0,
+          "quest_id": 6543,
+          "items": [
+            26658
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 100,
+          "min_level": 10,
+          "objective_ints": [
+            19,
+            2600263,
+            1,
+            2600262,
+            1,
+            2600261,
+            1,
+            2600258,
+            1,
+            2600047,
+            1,
+            2600037,
+            1,
+            2600264,
+            1,
+            2600259,
+            1,
+            2600154,
+            1,
+            2600049,
+            1,
+            2600048,
+            1,
+            2600045,
+            1,
+            2600044,
+            1,
+            2600029,
+            1,
+            2600031,
+            1,
+            2600050,
+            1,
+            2600579,
+            1,
+            10015719,
+            1,
+            10015721,
+            1
+          ],
+          "reward_item": 26658
+        },
+        {
+          "slot": 14,
+          "flag": 0,
+          "quest_id": 6544,
+          "items": [
+            26659
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 100,
+          "min_level": 10,
+          "objective_ints": [
+            24,
+            2600265,
+            1,
+            2600260,
+            1,
+            2600053,
+            1,
+            2600052,
+            1,
+            2600041,
+            1,
+            2600036,
+            1,
+            2600035,
+            1,
+            2600034,
+            1,
+            2600032,
+            1,
+            2600033,
+            1,
+            2600030,
+            1,
+            2600040,
+            1,
+            2600039,
+            1,
+            2600038,
+            1,
+            2600046,
+            1,
+            2600043,
+            1,
+            2600042,
+            1,
+            2600051,
+            1,
+            2600578,
+            1,
+            2600580,
+            1,
+            2600581,
+            1,
+            2600582,
+            1,
+            10015720,
+            1,
+            10015717,
+            1
+          ],
+          "reward_item": 26659
+        },
+        {
+          "slot": 40,
+          "flag": 0,
+          "quest_id": 6565,
+          "items": [
+            26673
+          ],
+          "kind": "[equipped item]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            2,
+            1,
+            2,
+            1,
+            2,
+            1,
+            2,
+            1,
+            2,
+            1,
+            2,
+            1,
+            2,
+            1,
+            2,
+            1,
+            2,
+            1
+          ],
+          "reward_item": 26673
+        },
+        {
+          "slot": 41,
+          "flag": 0,
+          "quest_id": 6566,
+          "items": [
+            26674
+          ],
+          "kind": "[equipped item]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            2,
+            50,
+            2,
+            50,
+            2,
+            50,
+            2,
+            50,
+            2,
+            50,
+            2,
+            50,
+            2,
+            50,
+            2,
+            50,
+            2,
+            50,
+            2,
+            50,
+            2,
+            50
+          ],
+          "reward_item": 26674
+        },
+        {
+          "slot": 42,
+          "flag": 0,
+          "quest_id": 6567,
+          "items": [
+            26675
+          ],
+          "kind": "[equipped item]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            3,
+            55
+          ],
+          "reward_item": 26675
+        },
+        {
+          "slot": 43,
+          "flag": 0,
+          "quest_id": 6568,
+          "items": [
+            26676
+          ],
+          "kind": "[equipped item]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            3,
+            50,
+            3,
+            50,
+            3,
+            50
+          ],
+          "reward_item": 26676
+        },
+        {
+          "slot": 50,
+          "flag": 0,
+          "quest_id": 6569,
+          "items": [
+            26677
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 100,
+          "min_level": 10,
+          "objective_ints": [
+            50,
+            7138,
+            1,
+            7143,
+            1,
+            7148,
+            1,
+            7153,
+            1,
+            7189,
+            1,
+            7626,
+            1,
+            7115,
+            1,
+            7120,
+            1,
+            7125,
+            1,
+            7130,
+            1,
+            7110,
+            1,
+            7748,
+            1,
+            7749,
+            1,
+            7750,
+            1,
+            7751,
+            1,
+            7752,
+            1,
+            7753,
+            1,
+            7754,
+            1,
+            7755,
+            1,
+            7756,
+            1,
+            7757,
+            1,
+            7758,
+            1,
+            7759,
+            1,
+            10001079,
+            1,
+            10001085,
+            1,
+            10001084,
+            1,
+            10001080,
+            1,
+            10001083,
+            1,
+            10001088,
+            1,
+            10001086,
+            1,
+            10001077,
+            1,
+            10001081,
+            1,
+            10001078,
+            1,
+            10001082,
+            1,
+            10001087,
+            1,
+            10014960,
+            1,
+            10014961,
+            1,
+            10014962,
+            1,
+            10014963,
+            1,
+            10014964,
+            1,
+            10014959,
+            1,
+            10014971,
+            1,
+            10014972,
+            1,
+            10014965,
+            1,
+            10014966,
+            1,
+            10014967,
+            1,
+            10014968,
+            1,
+            10014969,
+            1,
+            10014970,
+            1,
+            10154136,
+            1
+          ],
+          "reward_item": 26677
+        },
+        {
+          "slot": 51,
+          "flag": 0,
+          "quest_id": 6570,
+          "items": [
+            26678
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 300,
+          "min_level": 10,
+          "objective_ints": [
+            23,
+            7139,
+            1,
+            7144,
+            1,
+            7149,
+            1,
+            7154,
+            1,
+            7190,
+            1,
+            7627,
+            1,
+            7116,
+            1,
+            7121,
+            1,
+            7126,
+            1,
+            7131,
+            1,
+            7111,
+            1,
+            10001153,
+            1,
+            10001158,
+            1,
+            10001157,
+            1,
+            10001154,
+            1,
+            10001156,
+            1,
+            10001171,
+            1,
+            10001159,
+            1,
+            10001151,
+            1,
+            10001155,
+            1,
+            10001152,
+            1,
+            10001160,
+            1,
+            10001798,
+            1
+          ],
+          "reward_item": 26678
+        },
+        {
+          "slot": 52,
+          "flag": 0,
+          "quest_id": 6571,
+          "items": [
+            26679
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 300,
+          "min_level": 10,
+          "objective_ints": [
+            24,
+            7140,
+            1,
+            7145,
+            1,
+            7150,
+            1,
+            7155,
+            1,
+            7191,
+            1,
+            7628,
+            1,
+            7117,
+            1,
+            7122,
+            1,
+            7127,
+            1,
+            7132,
+            1,
+            7135,
+            1,
+            7112,
+            1,
+            10001175,
+            1,
+            10001181,
+            1,
+            10001180,
+            1,
+            10001176,
+            1,
+            10001179,
+            1,
+            10001195,
+            1,
+            10001182,
+            1,
+            10001173,
+            1,
+            10001177,
+            1,
+            10001174,
+            1,
+            10001178,
+            1,
+            10001183,
+            1
+          ],
+          "reward_item": 26679
+        },
+        {
+          "slot": 53,
+          "flag": 0,
+          "quest_id": 6572,
+          "items": [
+            26680
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 300,
+          "min_level": 10,
+          "objective_ints": [
+            24,
+            7141,
+            1,
+            7146,
+            1,
+            7151,
+            1,
+            7156,
+            1,
+            7192,
+            1,
+            7629,
+            1,
+            7118,
+            1,
+            7123,
+            1,
+            7128,
+            1,
+            7133,
+            1,
+            7136,
+            1,
+            7113,
+            1,
+            10001199,
+            1,
+            10001205,
+            1,
+            10001204,
+            1,
+            10001200,
+            1,
+            10001203,
+            1,
+            10001219,
+            1,
+            10001206,
+            1,
+            10001197,
+            1,
+            10001201,
+            1,
+            10001198,
+            1,
+            10001202,
+            1,
+            10001207,
+            1
+          ],
+          "reward_item": 26680
+        },
+        {
+          "slot": 54,
+          "flag": 0,
+          "quest_id": 6573,
+          "items": [
+            26681
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 150,
+          "min_level": 10,
+          "objective_ints": [
+            24,
+            7142,
+            1,
+            7147,
+            1,
+            7152,
+            1,
+            7157,
+            1,
+            7193,
+            1,
+            7630,
+            1,
+            7119,
+            1,
+            7124,
+            1,
+            7129,
+            1,
+            7134,
+            1,
+            7137,
+            1,
+            7114,
+            1,
+            10001223,
+            1,
+            10001229,
+            1,
+            10001228,
+            1,
+            10001224,
+            1,
+            10001227,
+            1,
+            10001243,
+            1,
+            10001230,
+            1,
+            10001221,
+            1,
+            10001225,
+            1,
+            10001222,
+            1,
+            10001226,
+            1,
+            10001231,
+            1
+          ],
+          "reward_item": 26681
+        },
+        {
+          "slot": 55,
+          "flag": 0,
+          "quest_id": 6574,
+          "items": [
+            26682
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 100,
+          "min_level": 10,
+          "objective_ints": [
+            29,
+            7772,
+            1,
+            7866,
+            1,
+            7867,
+            1,
+            7766,
+            1,
+            7767,
+            1,
+            7768,
+            1,
+            7769,
+            1,
+            7770,
+            1,
+            7771,
+            1,
+            7761,
+            1,
+            7762,
+            1,
+            7763,
+            1,
+            7764,
+            1,
+            7765,
+            1,
+            7760,
+            1,
+            10001102,
+            1,
+            10001091,
+            1,
+            10001097,
+            1,
+            10001096,
+            1,
+            10001092,
+            1,
+            10001095,
+            1,
+            10001100,
+            1,
+            10001098,
+            1,
+            10001101,
+            1,
+            10001089,
+            1,
+            10001093,
+            1,
+            10001090,
+            1,
+            10001094,
+            1,
+            10001099,
+            1
+          ],
+          "reward_item": 26682
+        },
+        {
+          "slot": 60,
+          "flag": 0,
+          "quest_id": 6575,
+          "items": [
+            26683
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 1000,
+          "min_level": 10,
+          "objective_ints": [
+            3,
+            1000,
+            1,
+            1055,
+            1,
+            1089,
+            1
+          ],
+          "reward_item": 26683
+        },
+        {
+          "slot": 61,
+          "flag": 0,
+          "quest_id": 6576,
+          "items": [
+            26684
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 1000,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            2600655,
+            1
+          ],
+          "reward_item": 26684
+        },
+        {
+          "slot": 62,
+          "flag": 0,
+          "quest_id": 6577,
+          "items": [
+            26685
+          ],
+          "kind": "[ui click]",
+          "sub_type": -1,
+          "check_count": 5,
+          "min_level": 10,
+          "objective_ints": [
+            1
+          ],
+          "reward_item": 26685
+        },
+        {
+          "slot": 63,
+          "flag": 0,
+          "quest_id": 6578,
+          "items": [
+            26686
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 500,
+          "min_level": 10,
+          "objective_ints": [
+            2,
+            1234,
+            1,
+            1235,
+            1
+          ],
+          "reward_item": 26686
+        },
+        {
+          "slot": 64,
+          "flag": 0,
+          "quest_id": 6579,
+          "items": [
+            26687
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 500,
+          "min_level": 10,
+          "objective_ints": [
+            50,
+            2600000,
+            1,
+            2600001,
+            1,
+            2600002,
+            1,
+            2600003,
+            1,
+            2600004,
+            1,
+            2600005,
+            1,
+            2600006,
+            1,
+            2600007,
+            1,
+            2600008,
+            1,
+            2600009,
+            1,
+            2600010,
+            1,
+            2600011,
+            1,
+            2600012,
+            1,
+            2600013,
+            1,
+            2600014,
+            1,
+            2600015,
+            1,
+            2600016,
+            1,
+            2600017,
+            1,
+            2600018,
+            1,
+            2600019,
+            1,
+            2600020,
+            1,
+            2600021,
+            1,
+            2600022,
+            1,
+            2600023,
+            1,
+            2600024,
+            1,
+            2600025,
+            1,
+            2600026,
+            1,
+            2600027,
+            1,
+            2600028,
+            1,
+            2600251,
+            1,
+            2600252,
+            1,
+            2600253,
+            1,
+            2600254,
+            1,
+            2600255,
+            1,
+            2600256,
+            1,
+            2600257,
+            1,
+            2600551,
+            1,
+            2600552,
+            1,
+            2600553,
+            1,
+            2600554,
+            1,
+            2600555,
+            1,
+            2600556,
+            1,
+            2600557,
+            1,
+            2600558,
+            1,
+            2600559,
+            1,
+            2600560,
+            1,
+            2600561,
+            1,
+            2600562,
+            1,
+            2600655,
+            1,
+            2600656,
+            1
+          ],
+          "reward_item": 26687
+        },
+        {
+          "slot": 70,
+          "flag": 0,
+          "quest_id": 6580,
+          "items": [
+            26688
+          ],
+          "kind": "[seeking]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            7740,
+            1000,
+            7741,
+            1000
+          ],
+          "reward_item": 26688
+        },
+        {
+          "slot": 71,
+          "flag": 0,
+          "quest_id": 6581,
+          "items": [
+            26689
+          ],
+          "kind": "[seeking]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            -7,
+            30
+          ],
+          "reward_item": 26689
+        },
+        {
+          "slot": 72,
+          "flag": 0,
+          "quest_id": 6582,
+          "items": [
+            26690
+          ],
+          "kind": "[equipped item]",
+          "sub_type": 1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            2,
+            1,
+            2,
+            1,
+            2,
+            1,
+            2,
+            1,
+            2,
+            1,
+            2,
+            1,
+            2,
+            1,
+            2,
+            1
+          ],
+          "reward_item": 26690
+        },
+        {
+          "slot": 73,
+          "flag": 0,
+          "quest_id": 6583,
+          "items": [
+            26691
+          ],
+          "kind": "[seeking]",
+          "sub_type": 25,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            -7,
+            5
+          ],
+          "reward_item": 26691
+        },
+        {
+          "slot": 74,
+          "flag": 0,
+          "quest_id": 6584,
+          "items": [
+            26692
+          ],
+          "kind": "[disjoint item]",
+          "sub_type": 0,
+          "check_count": 10,
+          "min_level": 10,
+          "objective_ints": [
+            -1,
+            -1,
+            -1
+          ],
+          "reward_item": 26692
+        },
+        {
+          "slot": 80,
+          "flag": 0,
+          "quest_id": 6585,
+          "items": [
+            26693
+          ],
+          "kind": "[seeking]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            3033,
+            5000,
+            3034,
+            5000,
+            3035,
+            5000,
+            3036,
+            5000,
+            3262,
+            5000
+          ],
+          "reward_item": 26693
+        },
+        {
+          "slot": 81,
+          "flag": 0,
+          "quest_id": 6586,
+          "items": [
+            26694
+          ],
+          "kind": "[seeking]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            3243,
+            200
+          ],
+          "reward_item": 26694
+        },
+        {
+          "slot": 82,
+          "flag": 0,
+          "quest_id": 6587,
+          "items": [
+            26695
+          ],
+          "kind": "[seeking]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            3244,
+            50
+          ],
+          "reward_item": 26695
+        },
+        {
+          "slot": 83,
+          "flag": 0,
+          "quest_id": 6588,
+          "items": [
+            26697
+          ],
+          "kind": "[seeking]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            10158124,
+            20
+          ],
+          "reward_item": 26697
+        },
+        {
+          "slot": 90,
+          "flag": 0,
+          "quest_id": 6589,
+          "items": [
+            26698
+          ],
+          "kind": "[amplify item]",
+          "sub_type": 3,
+          "check_count": 20,
+          "min_level": 10,
+          "objective_ints": [
+            -1,
+            2,
+            -1
+          ],
+          "reward_item": 26698
+        },
+        {
+          "slot": 91,
+          "flag": 0,
+          "quest_id": 6590,
+          "items": [
+            26699
+          ],
+          "kind": "[amplify item]",
+          "sub_type": 0,
+          "check_count": 30,
+          "min_level": 10,
+          "objective_ints": [
+            10,
+            2,
+            -1
+          ],
+          "reward_item": 26699
+        },
+        {
+          "slot": 92,
+          "flag": 0,
+          "quest_id": 6591,
+          "items": [
+            26700
+          ],
+          "kind": "[amplify item]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            15,
+            -1,
+            -1
+          ],
+          "reward_item": 26700
+        },
+        {
+          "slot": 100,
+          "flag": 0,
+          "quest_id": 6592,
+          "items": [
+            26701
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 1,
+          "check_count": 5,
+          "min_level": 35,
+          "objective_ints": [
+            5,
+            0
+          ],
+          "reward_item": 26701
+        },
+        {
+          "slot": 101,
+          "flag": 0,
+          "quest_id": 6593,
+          "items": [
+            26702
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 30,
+          "min_level": 35,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26702
+        },
+        {
+          "slot": 102,
+          "flag": 0,
+          "quest_id": 6594,
+          "items": [
+            26703
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 30,
+          "min_level": 35,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 26703
+        },
+        {
+          "slot": 110,
+          "flag": 0,
+          "quest_id": 6595,
+          "items": [
+            26704
+          ],
+          "kind": "[check time]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            1,
+            -1,
+            18000000,
+            -1
+          ],
+          "reward_item": 26704
+        },
+        {
+          "slot": 111,
+          "flag": 0,
+          "quest_id": 6596,
+          "items": [
+            500330002
+          ],
+          "kind": "[check time]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            -1,
+            1,
+            14400000,
+            21
+          ],
+          "reward_item": 26705
+        },
+        {
+          "slot": 112,
+          "flag": 0,
+          "quest_id": 6598,
+          "items": [
+            26707
+          ],
+          "kind": "[use item]",
+          "sub_type": -1,
+          "check_count": 100,
+          "min_level": 10,
+          "objective_ints": [
+            3,
+            36,
+            1,
+            898,
+            1,
+            10000844,
+            1
+          ],
+          "reward_item": 26707
+        },
+        {
+          "slot": 113,
+          "flag": 0,
+          "quest_id": 6599,
+          "items": [
+            26708
+          ],
+          "kind": "[assault count]",
+          "sub_type": 1,
+          "check_count": 3,
+          "min_level": 10,
+          "reward_item": 26708
+        },
+        {
+          "slot": 120,
+          "flag": 0,
+          "quest_id": 6761,
+          "items": [
+            100331608
+          ],
+          "kind": "[awakening]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 50,
+          "objective_ints": [
+            1
+          ],
+          "reward_item": 100331608
+        },
+        {
+          "slot": 121,
+          "flag": 0,
+          "quest_id": 6762,
+          "items": [
+            100331607
+          ],
+          "kind": "[awakening]",
+          "sub_type": -1,
+          "check_count": 0,
+          "min_level": 75,
+          "objective_ints": [
+            2
+          ],
+          "reward_item": 100331607
+        },
+        {
+          "slot": 130,
+          "flag": 0,
+          "quest_id": 7003,
+          "items": [
+            100331740
+          ],
+          "kind": "[clear a dungeon]",
+          "sub_type": 6,
+          "check_count": 30,
+          "min_level": 95,
+          "objective_ints": [
+            291100364,
+            -1,
+            291100339,
+            -1
+          ],
+          "reward_item": 100331740
+        },
+        {
+          "slot": 131,
+          "flag": 0,
+          "quest_id": 7004,
+          "items": [
+            100331741
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 5,
+          "min_level": 95,
+          "objective_ints": [
+            0,
+            2,
+            5,
+            12
+          ],
+          "reward_item": 100331741
+        },
+        {
+          "slot": 132,
+          "flag": 0,
+          "quest_id": 7005,
+          "items": [
+            100331742
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 10,
+          "min_level": 95,
+          "objective_ints": [
+            0,
+            2,
+            10,
+            11
+          ],
+          "reward_item": 100331742
+        },
+        {
+          "slot": 133,
+          "flag": 0,
+          "quest_id": 7006,
+          "items": [
+            100331743
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 1,
+          "check_count": 100,
+          "min_level": 95,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 100331743
+        },
+        {
+          "slot": 134,
+          "flag": 0,
+          "quest_id": 7007,
+          "items": [
+            100331744
+          ],
+          "kind": "[hunt monster]",
+          "sub_type": -1,
+          "check_count": 100,
+          "min_level": 95,
+          "objective_ints": [
+            -1,
+            -1,
+            -5,
+            1
+          ],
+          "reward_item": 100331744
+        },
+        {
+          "slot": 135,
+          "flag": 0,
+          "quest_id": 7008,
+          "items": [
+            100331745
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 4,
+          "check_count": 0,
+          "min_level": 95,
+          "objective_ints": [
+            -1,
+            -1
+          ],
+          "reward_item": 100331745
+        },
+        {
+          "slot": 140,
+          "flag": 0,
+          "quest_id": 8919,
+          "items": [
+            100331805
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 30,
+          "min_level": 90,
+          "objective_ints": [
+            2,
+            3,
+            30,
+            2
+          ],
+          "reward_item": 100331805
+        },
+        {
+          "slot": 141,
+          "flag": 0,
+          "quest_id": 8920,
+          "items": [
+            100331806
+          ],
+          "kind": "[clear a dungeon]",
+          "sub_type": 6,
+          "check_count": 30,
+          "min_level": 95,
+          "objective_ints": [
+            4995,
+            -1,
+            4996,
+            -1,
+            4997,
+            -1,
+            4998,
+            -1
+          ],
+          "reward_item": 100331806
+        },
+        {
+          "slot": 142,
+          "flag": 0,
+          "quest_id": 8921,
+          "items": [
+            100331807
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 5,
+          "min_level": 95,
+          "objective_ints": [
+            0,
+            3,
+            7,
+            13
+          ],
+          "reward_item": 100331807
+        },
+        {
+          "slot": 143,
+          "flag": 0,
+          "quest_id": 8922,
+          "items": [
+            100331808
+          ],
+          "kind": "[clear a dungeon]",
+          "sub_type": 6,
+          "check_count": 1,
+          "min_level": 90,
+          "objective_ints": [
+            5003,
+            -1
+          ],
+          "reward_item": 100331808
+        },
+        {
+          "slot": 144,
+          "flag": 0,
+          "quest_id": 8923,
+          "items": [
+            100331809
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 10,
+          "min_level": 95,
+          "objective_ints": [
+            1,
+            3,
+            10,
+            14
+          ],
+          "reward_item": 100331809
+        },
+        {
+          "slot": 145,
+          "flag": 0,
+          "quest_id": 8924,
+          "items": [
+            100331810
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 95,
+          "objective_ints": [
+            0,
+            3,
+            0,
+            15
+          ],
+          "reward_item": 100331810
+        },
+        {
+          "slot": 150,
+          "flag": 0,
+          "quest_id": 7012,
+          "items": [
+            100331875
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100000157,
+            -1
+          ],
+          "reward_item": 100331875
+        },
+        {
+          "slot": 151,
+          "flag": 0,
+          "quest_id": 7013,
+          "items": [
+            100331876
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100000158,
+            -1
+          ],
+          "reward_item": 100331876
+        },
+        {
+          "slot": 152,
+          "flag": 0,
+          "quest_id": 7014,
+          "items": [
+            100331877
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100000159,
+            -1
+          ],
+          "reward_item": 100331877
+        },
+        {
+          "slot": 153,
+          "flag": 0,
+          "quest_id": 7015,
+          "items": [
+            100331878
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100000160,
+            -1
+          ],
+          "reward_item": 100331878
+        },
+        {
+          "slot": 154,
+          "flag": 0,
+          "quest_id": 7016,
+          "items": [
+            100331879
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100000161,
+            -1
+          ],
+          "reward_item": 100331879
+        },
+        {
+          "slot": 160,
+          "flag": 0,
+          "quest_id": 8926,
+          "items": [
+            100331922
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 30,
+          "min_level": 100,
+          "objective_ints": [
+            1,
+            6,
+            30,
+            2
+          ],
+          "reward_item": 100331922
+        },
+        {
+          "slot": 161,
+          "flag": 0,
+          "quest_id": 8927,
+          "items": [
+            100331923
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 15,
+          "min_level": 100,
+          "objective_ints": [
+            1,
+            6,
+            15,
+            0
+          ],
+          "reward_item": 100331923
+        },
+        {
+          "slot": 162,
+          "flag": 0,
+          "quest_id": 8928,
+          "items": [
+            100331924
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 15,
+          "min_level": 100,
+          "objective_ints": [
+            1,
+            6,
+            15,
+            1
+          ],
+          "reward_item": 100331924
+        },
+        {
+          "slot": 163,
+          "flag": 0,
+          "quest_id": 8929,
+          "items": [
+            100331925
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 10,
+          "min_level": 100,
+          "objective_ints": [
+            1,
+            6,
+            10,
+            16
+          ],
+          "reward_item": 100331925
+        },
+        {
+          "slot": 164,
+          "flag": 0,
+          "quest_id": 8930,
+          "items": [
+            100331926
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 10,
+          "min_level": 100,
+          "objective_ints": [
+            1,
+            6,
+            10,
+            17
+          ],
+          "reward_item": 100331926
+        },
+        {
+          "slot": 165,
+          "flag": 0,
+          "quest_id": 8931,
+          "items": [
+            100331927
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 100,
+          "objective_ints": [
+            1,
+            6,
+            1,
+            15
+          ],
+          "reward_item": 100331927
+        },
+        {
+          "slot": 170,
+          "flag": 0,
+          "quest_id": 7017,
+          "items": [
+            400330336
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100002473,
+            10
+          ],
+          "reward_item": 400330336
+        },
+        {
+          "slot": 171,
+          "flag": 0,
+          "quest_id": 7018,
+          "items": [
+            400330337
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100002473,
+            20
+          ],
+          "reward_item": 400330337
+        },
+        {
+          "slot": 172,
+          "flag": 0,
+          "quest_id": 7019,
+          "items": [
+            400330338
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100002473,
+            30
+          ],
+          "reward_item": 400330338
+        },
+        {
+          "slot": 173,
+          "flag": 0,
+          "quest_id": 7020,
+          "items": [
+            400330339
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100002473,
+            40
+          ],
+          "reward_item": 400330339
+        },
+        {
+          "slot": 174,
+          "flag": 0,
+          "quest_id": 7021,
+          "items": [
+            400330340
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100002473,
+            50
+          ],
+          "reward_item": 400330340
+        },
+        {
+          "slot": 175,
+          "flag": 0,
+          "quest_id": 7022,
+          "items": [
+            400330341
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100002473,
+            60
+          ],
+          "reward_item": 400330341
+        },
+        {
+          "slot": 176,
+          "flag": 0,
+          "quest_id": 7023,
+          "items": [
+            400330342
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100002473,
+            70
+          ],
+          "reward_item": 400330342
+        },
+        {
+          "slot": 177,
+          "flag": 0,
+          "quest_id": 7024,
+          "items": [
+            400330343
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100002473,
+            80
+          ],
+          "reward_item": 400330343
+        },
+        {
+          "slot": 178,
+          "flag": 0,
+          "quest_id": 7025,
+          "items": [
+            400330344
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100002473,
+            90
+          ],
+          "reward_item": 400330344
+        },
+        {
+          "slot": 179,
+          "flag": 0,
+          "quest_id": 7026,
+          "items": [
+            400330335
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            100002473,
+            100
+          ],
+          "reward_item": 400330335
+        },
+        {
+          "slot": 180,
+          "flag": 0,
+          "quest_id": 7028,
+          "items": [
+            100332211
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 5,
+          "min_level": 100,
+          "objective_ints": [
+            1,
+            7,
+            5,
+            18
+          ],
+          "reward_item": 100332211
+        },
+        {
+          "slot": 181,
+          "flag": 0,
+          "quest_id": 7029,
+          "items": [
+            100332212
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 5,
+          "min_level": 100,
+          "objective_ints": [
+            1,
+            7,
+            5,
+            19
+          ],
+          "reward_item": 100332212
+        },
+        {
+          "slot": 182,
+          "flag": 0,
+          "quest_id": 7030,
+          "items": [
+            100332213
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 30,
+          "min_level": 100,
+          "objective_ints": [
+            1,
+            7,
+            30,
+            2
+          ],
+          "reward_item": 100332213
+        },
+        {
+          "slot": 183,
+          "flag": 0,
+          "quest_id": 7031,
+          "items": [
+            100332214
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 5,
+          "min_level": 100,
+          "objective_ints": [
+            1,
+            7,
+            5,
+            0
+          ],
+          "reward_item": 100332214
+        },
+        {
+          "slot": 184,
+          "flag": 0,
+          "quest_id": 7032,
+          "items": [
+            100332215
+          ],
+          "kind": "[clear a dungeon]",
+          "sub_type": 6,
+          "check_count": 100,
+          "min_level": 100,
+          "objective_ints": [
+            100000593,
+            -1,
+            100000594,
+            -1,
+            100000595,
+            -1,
+            100000596,
+            -1,
+            100000598,
+            -1,
+            100000599,
+            -1,
+            100000600,
+            -1,
+            100000601,
+            -1,
+            100000603,
+            -1,
+            100000604,
+            -1,
+            100000605,
+            -1,
+            100000606,
+            -1,
+            100000607,
+            -1,
+            100000608,
+            -1,
+            100000609,
+            -1,
+            100000610,
+            -1,
+            100000611,
+            -1,
+            100000612,
+            -1
+          ],
+          "reward_item": 100332215
+        },
+        {
+          "slot": 185,
+          "flag": 0,
+          "quest_id": 7033,
+          "items": [
+            100332216
+          ],
+          "kind": "[raid phase clear]",
+          "sub_type": 0,
+          "check_count": 0,
+          "min_level": 100,
+          "objective_ints": [
+            1,
+            7,
+            1,
+            20
+          ],
+          "reward_item": 100332216
+        }
+      ]
+    },
+    {
+      "tab": 2,
+      "name": "pvp",
+      "max_slots": 50,
+      "entries": [
+        {
+          "slot": 0,
+          "flag": 0,
+          "quest_id": 6663,
+          "items": [
+            100331198
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 8,
+          "check_count": 0,
+          "min_level": 10000,
+          "objective_ints": [
+            3
+          ],
+          "reward_item": 100331198
+        },
+        {
+          "slot": 1,
+          "flag": 0,
+          "quest_id": 6664,
+          "items": [
+            100331199
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 8,
+          "check_count": 0,
+          "min_level": 10000,
+          "objective_ints": [
+            5
+          ],
+          "reward_item": 100331199
+        },
+        {
+          "slot": 2,
+          "flag": 0,
+          "quest_id": 6665,
+          "items": [
+            100331200
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 8,
+          "check_count": 0,
+          "min_level": 10000,
+          "objective_ints": [
+            7
+          ],
+          "reward_item": 100331200
+        },
+        {
+          "slot": 3,
+          "flag": 0,
+          "quest_id": 6666,
+          "items": [
+            100331201
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 8,
+          "check_count": 0,
+          "min_level": 10000,
+          "objective_ints": [
+            9
+          ],
+          "reward_item": 100331201
+        },
+        {
+          "slot": 4,
+          "flag": 0,
+          "quest_id": 6667,
+          "items": [
+            100331202
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 8,
+          "check_count": 0,
+          "min_level": 10000,
+          "objective_ints": [
+            11
+          ],
+          "reward_item": 100331202
+        },
+        {
+          "slot": 5,
+          "flag": 0,
+          "quest_id": 6668,
+          "items": [
+            100331203
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 8,
+          "check_count": 0,
+          "min_level": 10000,
+          "objective_ints": [
+            13
+          ],
+          "reward_item": 100331203
+        },
+        {
+          "slot": 10,
+          "flag": 0,
+          "quest_id": 6669,
+          "items": [
+            100331204
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 8,
+          "check_count": 0,
+          "min_level": 10000,
+          "objective_ints": [
+            15
+          ],
+          "reward_item": 100331204
+        },
+        {
+          "slot": 11,
+          "flag": 0,
+          "quest_id": 6670,
+          "items": [
+            100331205
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 8,
+          "check_count": 0,
+          "min_level": 10000,
+          "objective_ints": [
+            17
+          ],
+          "reward_item": 100331205
+        },
+        {
+          "slot": 12,
+          "flag": 0,
+          "quest_id": 6671,
+          "items": [
+            100331206
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 8,
+          "check_count": 0,
+          "min_level": 10000,
+          "objective_ints": [
+            20
+          ],
+          "reward_item": 100331206
+        },
+        {
+          "slot": 20,
+          "flag": 0,
+          "quest_id": 6672,
+          "items": [
+            100331207
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 0,
+          "check_count": 20,
+          "min_level": 10000,
+          "objective_ints": [
+            20,
+            -1
+          ],
+          "reward_item": 100331207
+        },
+        {
+          "slot": 21,
+          "flag": 0,
+          "quest_id": 6673,
+          "items": [
+            100331208
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 0,
+          "check_count": 50,
+          "min_level": 10000,
+          "objective_ints": [
+            50,
+            -1
+          ],
+          "reward_item": 100331208
+        },
+        {
+          "slot": 22,
+          "flag": 0,
+          "quest_id": 6674,
+          "items": [
+            100331209
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 0,
+          "check_count": 100,
+          "min_level": 10000,
+          "objective_ints": [
+            100,
+            -1
+          ],
+          "reward_item": 100331209
+        },
+        {
+          "slot": 23,
+          "flag": 0,
+          "quest_id": 6675,
+          "items": [
+            100331210
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 0,
+          "check_count": 500,
+          "min_level": 10000,
+          "objective_ints": [
+            500,
+            -1
+          ],
+          "reward_item": 100331210
+        },
+        {
+          "slot": 30,
+          "flag": 0,
+          "quest_id": 6676,
+          "items": [
+            100331211
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 0,
+          "check_count": 1000,
+          "min_level": 10000,
+          "objective_ints": [
+            1000,
+            -1
+          ],
+          "reward_item": 100331211
+        },
+        {
+          "slot": 31,
+          "flag": 0,
+          "quest_id": 6677,
+          "items": [
+            100331212
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 0,
+          "check_count": 2000,
+          "min_level": 10000,
+          "objective_ints": [
+            2000,
+            -1
+          ],
+          "reward_item": 100331212
+        },
+        {
+          "slot": 32,
+          "flag": 0,
+          "quest_id": 6678,
+          "items": [
+            100331213
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 0,
+          "check_count": 5000,
+          "min_level": 10000,
+          "objective_ints": [
+            5000,
+            -1
+          ],
+          "reward_item": 100331213
+        },
+        {
+          "slot": 33,
+          "flag": 0,
+          "quest_id": 6679,
+          "items": [
+            100331214
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 0,
+          "check_count": 10000,
+          "min_level": 10000,
+          "objective_ints": [
+            10000,
+            -1
+          ],
+          "reward_item": 100331214
+        },
+        {
+          "slot": 40,
+          "flag": 0,
+          "quest_id": 6680,
+          "items": [
+            100331215
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 7,
+          "check_count": 30,
+          "min_level": 10000,
+          "objective_ints": [
+            30,
+            0,
+            5
+          ],
+          "reward_item": 100331215
+        },
+        {
+          "slot": 41,
+          "flag": 0,
+          "quest_id": 6681,
+          "items": [
+            100331216
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 3,
+          "check_count": 30,
+          "min_level": 10000,
+          "objective_ints": [
+            30,
+            0
+          ],
+          "reward_item": 100331216
+        },
+        {
+          "slot": 42,
+          "flag": 0,
+          "quest_id": 6682,
+          "items": [
+            100331217
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 30,
+          "min_level": 10000,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 100331217
+        },
+        {
+          "slot": 43,
+          "flag": 0,
+          "quest_id": 6683,
+          "items": [
+            100331218
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 4,
+          "check_count": 30,
+          "min_level": 10000,
+          "objective_ints": [
+            30,
+            0,
+            5
+          ],
+          "reward_item": 100331218
+        },
+        {
+          "slot": 44,
+          "flag": 0,
+          "quest_id": 6684,
+          "items": [
+            100331219
+          ],
+          "kind": "[pvp quest]",
+          "sub_type": 5,
+          "check_count": 30,
+          "min_level": 10000,
+          "objective_ints": [
+            30,
+            0,
+            30
+          ],
+          "reward_item": 100331219
+        }
+      ]
+    },
+    {
+      "tab": 3,
+      "name": "despair",
+      "max_slots": 100,
+      "entries": [
+        {
+          "slot": 0,
+          "flag": 0,
+          "quest_id": 6600,
+          "items": [
+            26541
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11008,
+            -1
+          ],
+          "reward_item": 26541
+        },
+        {
+          "slot": 1,
+          "flag": 0,
+          "quest_id": 6601,
+          "items": [
+            26542
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11010,
+            -1
+          ],
+          "reward_item": 26542
+        },
+        {
+          "slot": 2,
+          "flag": 0,
+          "quest_id": 6602,
+          "items": [
+            26543
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11012,
+            -1
+          ],
+          "reward_item": 26543
+        },
+        {
+          "slot": 3,
+          "flag": 0,
+          "quest_id": 6603,
+          "items": [
+            26544
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11014,
+            -1
+          ],
+          "reward_item": 26544
+        },
+        {
+          "slot": 4,
+          "flag": 0,
+          "quest_id": 6604,
+          "items": [
+            26545
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11015,
+            -1
+          ],
+          "reward_item": 26545
+        },
+        {
+          "slot": 10,
+          "flag": 0,
+          "quest_id": 6605,
+          "items": [
+            26546
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11016,
+            -1
+          ],
+          "reward_item": 26546
+        },
+        {
+          "slot": 11,
+          "flag": 0,
+          "quest_id": 6606,
+          "items": [
+            26547
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11018,
+            -1
+          ],
+          "reward_item": 26547
+        },
+        {
+          "slot": 12,
+          "flag": 0,
+          "quest_id": 6607,
+          "items": [
+            26548
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11021,
+            -1
+          ],
+          "reward_item": 26548
+        },
+        {
+          "slot": 13,
+          "flag": 0,
+          "quest_id": 6608,
+          "items": [
+            26549
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11023,
+            -1
+          ],
+          "reward_item": 26549
+        },
+        {
+          "slot": 14,
+          "flag": 0,
+          "quest_id": 6609,
+          "items": [
+            26550
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11024,
+            -1
+          ],
+          "reward_item": 26550
+        },
+        {
+          "slot": 20,
+          "flag": 0,
+          "quest_id": 6610,
+          "items": [
+            26551
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11025,
+            -1
+          ],
+          "reward_item": 26551
+        },
+        {
+          "slot": 21,
+          "flag": 0,
+          "quest_id": 6611,
+          "items": [
+            26552
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11028,
+            -1
+          ],
+          "reward_item": 26552
+        },
+        {
+          "slot": 22,
+          "flag": 0,
+          "quest_id": 6612,
+          "items": [
+            26553
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11029,
+            -1
+          ],
+          "reward_item": 26553
+        },
+        {
+          "slot": 23,
+          "flag": 0,
+          "quest_id": 6613,
+          "items": [
+            26554
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11031,
+            -1
+          ],
+          "reward_item": 26554
+        },
+        {
+          "slot": 24,
+          "flag": 0,
+          "quest_id": 6614,
+          "items": [
+            26555
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11032,
+            -1
+          ],
+          "reward_item": 26555
+        },
+        {
+          "slot": 30,
+          "flag": 0,
+          "quest_id": 6615,
+          "items": [
+            26556
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11034,
+            -1
+          ],
+          "reward_item": 26556
+        },
+        {
+          "slot": 31,
+          "flag": 0,
+          "quest_id": 6616,
+          "items": [
+            26557
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11035,
+            -1
+          ],
+          "reward_item": 26557
+        },
+        {
+          "slot": 32,
+          "flag": 0,
+          "quest_id": 6617,
+          "items": [
+            26558
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11036,
+            -1
+          ],
+          "reward_item": 26558
+        },
+        {
+          "slot": 33,
+          "flag": 0,
+          "quest_id": 6618,
+          "items": [
+            26559
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11038,
+            -1
+          ],
+          "reward_item": 26559
+        },
+        {
+          "slot": 34,
+          "flag": 0,
+          "quest_id": 6619,
+          "items": [
+            26560
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11040,
+            -1
+          ],
+          "reward_item": 26560
+        },
+        {
+          "slot": 40,
+          "flag": 0,
+          "quest_id": 6620,
+          "items": [
+            26561
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11041,
+            -1
+          ],
+          "reward_item": 26561
+        },
+        {
+          "slot": 41,
+          "flag": 0,
+          "quest_id": 6621,
+          "items": [
+            26562
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11042,
+            -1
+          ],
+          "reward_item": 26562
+        },
+        {
+          "slot": 42,
+          "flag": 0,
+          "quest_id": 6622,
+          "items": [
+            26563
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11043,
+            -1
+          ],
+          "reward_item": 26563
+        },
+        {
+          "slot": 43,
+          "flag": 0,
+          "quest_id": 6623,
+          "items": [
+            26564
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11045,
+            -1
+          ],
+          "reward_item": 26564
+        },
+        {
+          "slot": 44,
+          "flag": 0,
+          "quest_id": 6624,
+          "items": [
+            26565
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11046,
+            -1
+          ],
+          "reward_item": 26565
+        },
+        {
+          "slot": 50,
+          "flag": 0,
+          "quest_id": 6625,
+          "items": [
+            26566
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11050,
+            -1
+          ],
+          "reward_item": 26566
+        },
+        {
+          "slot": 51,
+          "flag": 0,
+          "quest_id": 6626,
+          "items": [
+            26567
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11051,
+            -1
+          ],
+          "reward_item": 26567
+        },
+        {
+          "slot": 52,
+          "flag": 0,
+          "quest_id": 6627,
+          "items": [
+            26568
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11052,
+            -1
+          ],
+          "reward_item": 26568
+        },
+        {
+          "slot": 53,
+          "flag": 0,
+          "quest_id": 6628,
+          "items": [
+            26569
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11053,
+            -1
+          ],
+          "reward_item": 26569
+        },
+        {
+          "slot": 54,
+          "flag": 0,
+          "quest_id": 6629,
+          "items": [
+            26570
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11054,
+            -1
+          ],
+          "reward_item": 26570
+        },
+        {
+          "slot": 60,
+          "flag": 0,
+          "quest_id": 6630,
+          "items": [
+            26571
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11056,
+            -1
+          ],
+          "reward_item": 26571
+        },
+        {
+          "slot": 61,
+          "flag": 0,
+          "quest_id": 6631,
+          "items": [
+            26572
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11062,
+            -1
+          ],
+          "reward_item": 26572
+        },
+        {
+          "slot": 62,
+          "flag": 0,
+          "quest_id": 6632,
+          "items": [
+            26573
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11066,
+            -1
+          ],
+          "reward_item": 26573
+        },
+        {
+          "slot": 63,
+          "flag": 0,
+          "quest_id": 6633,
+          "items": [
+            26574
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11068,
+            -1
+          ],
+          "reward_item": 26574
+        },
+        {
+          "slot": 64,
+          "flag": 0,
+          "quest_id": 6634,
+          "items": [
+            26575
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11070,
+            -1
+          ],
+          "reward_item": 26575
+        },
+        {
+          "slot": 70,
+          "flag": 0,
+          "quest_id": 6635,
+          "items": [
+            26576
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11075,
+            -1
+          ],
+          "reward_item": 26576
+        },
+        {
+          "slot": 71,
+          "flag": 0,
+          "quest_id": 6636,
+          "items": [
+            26577
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11076,
+            -1
+          ],
+          "reward_item": 26577
+        },
+        {
+          "slot": 72,
+          "flag": 0,
+          "quest_id": 6637,
+          "items": [
+            26578
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11080,
+            -1
+          ],
+          "reward_item": 26578
+        },
+        {
+          "slot": 73,
+          "flag": 0,
+          "quest_id": 6638,
+          "items": [
+            26579
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11085,
+            -1
+          ],
+          "reward_item": 26579
+        },
+        {
+          "slot": 74,
+          "flag": 0,
+          "quest_id": 6639,
+          "items": [
+            26580
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11089,
+            -1
+          ],
+          "reward_item": 26580
+        },
+        {
+          "slot": 80,
+          "flag": 0,
+          "quest_id": 6640,
+          "items": [
+            26581
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11090,
+            -1
+          ],
+          "reward_item": 26581
+        },
+        {
+          "slot": 81,
+          "flag": 0,
+          "quest_id": 6641,
+          "items": [
+            26582
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11091,
+            -1
+          ],
+          "reward_item": 26582
+        },
+        {
+          "slot": 82,
+          "flag": 0,
+          "quest_id": 6642,
+          "items": [
+            26583
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11095,
+            -1
+          ],
+          "reward_item": 26583
+        },
+        {
+          "slot": 83,
+          "flag": 0,
+          "quest_id": 6643,
+          "items": [
+            26584
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11096,
+            -1
+          ],
+          "reward_item": 26584
+        },
+        {
+          "slot": 84,
+          "flag": 0,
+          "quest_id": 6644,
+          "items": [
+            26585
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11100,
+            -1
+          ],
+          "reward_item": 26585
+        },
+        {
+          "slot": 90,
+          "flag": 0,
+          "quest_id": 6645,
+          "items": [
+            26586
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11102,
+            -1
+          ],
+          "reward_item": 26586
+        },
+        {
+          "slot": 91,
+          "flag": 0,
+          "quest_id": 6646,
+          "items": [
+            26587
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11104,
+            -1
+          ],
+          "reward_item": 26587
+        },
+        {
+          "slot": 92,
+          "flag": 0,
+          "quest_id": 6647,
+          "items": [
+            26588
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11105,
+            -1
+          ],
+          "reward_item": 26588
+        },
+        {
+          "slot": 93,
+          "flag": 0,
+          "quest_id": 6648,
+          "items": [
+            26589
+          ],
+          "kind": "[condition under clear]",
+          "sub_type": 6,
+          "check_count": 0,
+          "min_level": 10,
+          "objective_ints": [
+            11107,
+            -1
+          ],
+          "reward_item": 26589
+        }
+      ]
+    },
+    {
+      "tab": 4,
+      "name": "event",
+      "max_slots": 100,
+      "entries": [
+        {
+          "slot": 0,
+          "flag": 1,
+          "quest_id": 6748,
+          "items": [
+            100331478
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 1,
+          "min_level": 15,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 100331478
+        },
+        {
+          "slot": 1,
+          "flag": 1,
+          "quest_id": 6749,
+          "items": [
+            100331479
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 10,
+          "min_level": 15,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 100331479
+        },
+        {
+          "slot": 2,
+          "flag": 1,
+          "quest_id": 6750,
+          "items": [
+            100331480
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 30,
+          "min_level": 15,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 100331480
+        },
+        {
+          "slot": 3,
+          "flag": 1,
+          "quest_id": 6751,
+          "items": [
+            100331481
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 10,
+          "min_level": 15,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 100331481
+        },
+        {
+          "slot": 4,
+          "flag": 1,
+          "quest_id": 6752,
+          "items": [
+            100331482
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 20,
+          "min_level": 15,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 100331482
+        },
+        {
+          "slot": 5,
+          "flag": 1,
+          "quest_id": 6753,
+          "items": [
+            100331483
+          ],
+          "kind": "[custom quest]",
+          "sub_type": 0,
+          "check_count": 3,
+          "min_level": 15,
+          "objective_ints": [
+            1,
+            0,
+            1
+          ],
+          "reward_item": 100331483
+        },
+        {
+          "slot": 10,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 11,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 12,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 13,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 14,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 20,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 21,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 22,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 23,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 24,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 30,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 31,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 32,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 33,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 34,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 40,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 41,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 42,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 43,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 44,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 50,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 51,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 52,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 53,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 54,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 60,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 61,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 62,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 63,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 64,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 70,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 71,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 72,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 73,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 74,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 80,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 81,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 82,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 83,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 84,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 90,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 91,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 92,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 93,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        },
+        {
+          "slot": 94,
+          "flag": 1,
+          "quest_id": -1,
+          "items": [
+            -1
+          ],
+          "reward_item": -1
+        }
+      ]
+    }
+  ]
+}

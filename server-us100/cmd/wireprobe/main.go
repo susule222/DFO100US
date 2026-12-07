@@ -945,6 +945,7 @@ func main() {
 		worldService.Catalog.Source.Checksum != wisdom.source || lootService.Catalog.Source.Checksum != wisdom.source) {
 		log.Fatal("Wisdom isolated preview requires the same source game world and loot")
 	}
+	titleBookCatalog := catalog.LoadTitleBookCatalogBestEffort(*questCatalogFile)
 	responses := map[uint16][]byte{}
 	if *questCatalogFile != "" {
 		if worldService == nil {
@@ -1451,7 +1452,7 @@ func main() {
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot}
 			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
 			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
 				ov := legacyPreviewPolicy
@@ -2225,6 +2226,7 @@ func main() {
 					}
 					continue
 				}
+				plan = append(plan, worldState.checkTitleBookServerConditions(context.Background())...)
 				prepared, e := preparePackets(keys, plan)
 				if e != nil {
 					event(map[string]any{"kind": "equipment_encode_error", "error": e.Error()})
@@ -3468,6 +3470,40 @@ func main() {
 				}
 				continue
 			}
+			if worldState != nil && bootstrapped && (frame.ID == protocol.CmdTitleBookInsert || frame.ID == protocol.CmdTitleBookTake || frame.ID == protocol.CmdTitleBookQuestProgress || frame.ID == protocol.CmdTitleBookSkin) {
+				if !verified {
+					event(map[string]any{"kind": "titlebook_rejected", "id": frame.ID, "reason": "checksum failed"})
+					continue
+				}
+				var plan []outboundPacket
+				var e error
+				switch frame.ID {
+				case protocol.CmdTitleBookInsert:
+					plan, e = worldState.handleTitleBookInsert(plaintext, frame.Raw)
+				case protocol.CmdTitleBookTake:
+					plan, e = worldState.handleTitleBookTake(plaintext, frame.Raw)
+				case protocol.CmdTitleBookQuestProgress:
+					plan, e = worldState.handleTitleBookQuestProgress(plaintext)
+				case protocol.CmdTitleBookSkin:
+					plan, e = worldState.handleTitleBookSkin(plaintext)
+				}
+				if e != nil {
+					event(map[string]any{"kind": "titlebook_error", "character_id": worldState.role.ID, "id": frame.ID, "reason": e.Error()})
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "titlebook_encode_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID})
+				}); e != nil {
+					event(map[string]any{"kind": "titlebook_write_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				continue
+			}
 			if characters != nil && bootstrapped && frame.ID == 143 {
 				if !verified || selectedCharacterID == 0 {
 					event(map[string]any{"kind": "tutorial_rejected", "reason": "invalid checksum or no selected character"})
@@ -4270,6 +4306,7 @@ func main() {
 						e = nil
 					}
 				}
+				var entryCompletedQuests []uint32
 				if progressionService != nil {
 					plan.Experience, e = character.ExperiencePayload(role)
 					if e != nil {
@@ -4290,6 +4327,7 @@ func main() {
 							ids = worldState.appendPixelIntroQuestDone(ids, time.Now())
 						}
 						if qe == nil {
+							entryCompletedQuests = append([]uint32(nil), ids...)
 							plan.CompletedQuests, qe = protocol.CompletedQuests(ids)
 							if worldState != nil {
 								worldState.lastSyncedCompletedQuests = baseCompletedCount
@@ -4312,7 +4350,19 @@ func main() {
 							// available lists both go empty.
 							event(map[string]any{"kind": "entry_completed_quests_error", "error": qe.Error(), "character_id": role.ID})
 							plan.CompletedQuests, plan.AvailableQuests = nil, nil
+							entryCompletedQuests = nil
 						}
+					}
+				}
+				var entryTitleBookSkin []byte
+				if titleBookCatalog != nil {
+					tbSpaces, tbQuests, tbSkin, tbErr := prepareTitleBookEntry(characters.Store, titleBookCatalog, characters.Equipment, developmentAccount, role, entryCompletedQuests, entryAccountMats)
+					if tbErr != nil {
+						event(map[string]any{"kind": "entry_titlebook_error", "error": tbErr.Error(), "character_id": role.ID})
+					} else {
+						plan.TitleBookSpaces = tbSpaces
+						plan.TitleBookQuests = tbQuests
+						entryTitleBookSkin = tbSkin
 					}
 				}
 				if len(addition) > 0 {
@@ -4394,6 +4444,9 @@ func main() {
 					entryBoosters = lootService.Boosters
 				}
 				packets = append(packets, skinStoragePacketsOnEntry(characters.Store, entryBoosters, developmentAccount, role.ID)...)
+				if len(entryTitleBookSkin) > 0 {
+					packets = append(packets, outboundPacket{"titlebook_skin_restored", 1, protocol.CmdTitleBookSkin, entryTitleBookSkin})
+				}
 				packets = append(packets, adventurePacketsOnEntryWithContext(characters.Store, developmentAccount, role.WireID, byte(serverID), characters.Equipment, time.Now())...)
 				if body, ke := basicKeysOnEntry(characters.Store, developmentAccount); ke != nil {
 					event(map[string]any{"kind": "basic_keys_read_error", "error": ke.Error()})

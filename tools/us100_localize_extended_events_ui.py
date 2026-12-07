@@ -1215,7 +1215,7 @@ def _build_511_specs(prefix: str, *, music_variant: bool = False) -> dict[str, d
             ((416, 404, 578, 450), "每日任选1种实用增益助力地下城冒险！", {"bg_mode": "solid", "fill": (20, 38, 72, 255), "max_size": 11}),
         ]),
         21: make_rects_patcher([
-            ((2, 1, 90, 16), "庆典筹备进度", {"bg_mode": "edge_h", "fill": (236, 248, 255, 255), "max_size": 11, "align": "left"}),
+            ((2, 1, 125, 16), "庆典筹备进度", {"bg_mode": "edge_h", "fill": (236, 248, 255, 255), "max_size": 11, "align": "left"}),
         ]),
         **fn_group(
             [34, 35, 36],

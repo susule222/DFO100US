@@ -202,6 +202,7 @@ func TestExtendedEventCurrenciesMigrateToSpace2ASlots8To10(t *testing.T) {
 				{"slot": 125, "Template": 50009379, "Amount": 45},
 				{"slot": 126, "Template": 10335315, "Amount": 100},
 				{"slot": 127, "Template": 50061226, "Amount": 10},
+				{"slot": 128, "Template": 50061818, "Amount": 4},
 				{"slot": 154, "Template": 490021192, "Amount": 5}
 			]
 		}
@@ -210,10 +211,14 @@ func TestExtendedEventCurrenciesMigrateToSpace2ASlots8To10(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadBag legacy failed: %v", err)
 	}
+	if slot, ok := AradAdventureSpace2ASlot(50061818); !ok || slot != 11 {
+		t.Fatalf("AradAdventureSpace2ASlot(50061818) = (%d, %v), want (11, true)", slot, ok)
+	}
 	want := map[uint32]uint32{
 		10335315: 100, // slot 8
 		50061226: 10,  // slot 9
 		50009379: 45,  // slot 10
+		50061818: 4,   // slot 11
 	}
 	for tpl, amt := range want {
 		if migrated.Space2A[tpl] != amt {

@@ -144,7 +144,7 @@ func stackableSlotType(src catalog.LootCatalog, tpl uint32) string {
 		return inventory.EmblemBagCategory
 	}
 	switch tpl {
-	case 10307438, 50052385, 10327281, 10327282, 10327283, 10327286, 590006231, 590006232,
+	case 10307438, 50052385, 10327281, 10327282, 10327283, 10327286, 50061837, 590006231, 590006232,
 		catalog.SpacetimeTicketBound, catalog.SpacetimeTicketAccount:
 		return "[material]"
 	case 590006264:

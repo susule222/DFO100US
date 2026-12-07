@@ -165,6 +165,7 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 		plan = append(plan, w.levelUpStatusPackets()...)
 	}
 	plan = append(plan, w.onInteractiveEventQuestFinish(time.Now())...)
+	plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	available, e := w.availableQuestPayload(ctx)
 	if e != nil {
 		return nil, e

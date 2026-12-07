@@ -206,39 +206,73 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		t.Fatalf("%s: expected NOTI 14 inventory update packet, got %+v", label, pkts)
 	}
 	tCmd := now.Add(66 * time.Minute)
-	if _, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 0, 351), tCmd); err != nil {
-		t.Fatalf("511 buff failed: %v", err)
-	}
-	pkts511, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 1), tCmd)
+	pkts511Sel, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 0, 4), tCmd)
 	if err != nil {
-		t.Fatalf("511 claim failed: %v", err)
+		t.Fatalf("511 buff select failed: %v", err)
 	}
-	assertHasNoti14("511 claim", pkts511)
-	// Verify Space 0x2a restore contains Event 518/615/519 currencies at slots 8..10 before consumption.
+	var saw511Status, saw511VBAdd bool
+	for _, p := range pkts511Sel {
+		if p.Kind == 0 && p.ID == protocol.NotiEv511MusicStatus && len(p.Payload) == 20 {
+			saw511Status = true
+			if binary.LittleEndian.Uint16(p.Payload[0:2]) != 6 ||
+				binary.LittleEndian.Uint16(p.Payload[2:4]) != 4 ||
+				binary.LittleEndian.Uint32(p.Payload[4:8]) != 1<<4 ||
+				p.Payload[8] != 0 ||
+				binary.LittleEndian.Uint16(p.Payload[9:11]) != 0 {
+				t.Fatalf("unexpected NOTI 2132 after buff select: %x", p.Payload)
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiVariousBuffAdd && len(p.Payload) == 17 {
+			saw511VBAdd = true
+			if p.Payload[0] != 1 || binary.LittleEndian.Uint32(p.Payload[1:5]) != 357 || binary.LittleEndian.Uint32(p.Payload[5:9]) != 0 {
+				t.Fatalf("unexpected NOTI 473 after buff 4 select: %x", p.Payload)
+			}
+		}
+	}
+	if !saw511Status || !saw511VBAdd {
+		t.Fatalf("expected NOTI 2132 & NOTI 473 on 511 buff select, got %+v", pkts511Sel)
+	}
+	// Selecting another buff on the same day must be refused.
+	pkts511Dup, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 0, 2), tCmd)
+	if err != nil || len(pkts511Dup) == 0 || pkts511Dup[0].ID != protocol.CmdEventQuery || pkts511Dup[0].Payload[0] != 0 {
+		t.Fatalf("expected second buff select on same day refused, got %+v err=%v", pkts511Dup, err)
+	}
+	// Encore before 75% (step < 15) must also be refused without granting or consuming.
+	pkts511EarlyEncore, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 1), tCmd)
+	if err != nil || len(pkts511EarlyEncore) == 0 || pkts511EarlyEncore[0].ID != protocol.CmdEventQuery || pkts511EarlyEncore[0].Payload[0] != 0 {
+		t.Fatalf("expected early 511 encore refused, got %+v err=%v", pkts511EarlyEncore, err)
+	}
+	// Relogging on same day re-emits active NOTI 473 (357) and NOTI 2132 (selected=4).
+	relog511 := w.interactiveEventInitPackets(pol, tCmd)
+	var relogHas473 bool
+	for _, p := range relog511 {
+		if p.Kind == 0 && p.ID == protocol.NotiVariousBuffAdd && len(p.Payload) == 17 && binary.LittleEndian.Uint32(p.Payload[1:5]) == 357 {
+			relogHas473 = true
+		}
+	}
+	if !relogHas473 {
+		t.Fatalf("expected relog init to re-emit NOTI 473 (357), got %+v", relog511)
+	}
+	// Auto-granted 25% milestone ticket (50061818 x4 in Space 0x2a) and flyers (50061837 in [material] 121..176) from 6 clears.
+	if b, bErr := inventory.ReadBag(w.role.State); bErr != nil || b.Space2A[ev511TicketItem] != 4 || bagTemplateTotal(b, ev511FlyerItem) < 6 {
+		t.Fatalf("expected 4x ev511TicketItem in Space2A and >=6x ev511FlyerItem after 6 clears, got space2a=%d flyer=%d err=%v", b.Space2A[ev511TicketItem], bagTemplateTotal(b, ev511FlyerItem), bErr)
+	} else {
+		for _, it := range b.Items {
+			if it.Template == ev511TicketItem {
+				t.Fatalf("ev511TicketItem %d must live only in Space 0x2a, found in Space 0 slot %d", ev511TicketItem, it.Slot)
+			}
+			if it.Template == ev511FlyerItem && (it.Slot < 121 || it.Slot > 176) {
+				t.Fatalf("ev511FlyerItem %d placed in non-material slot %d, want [121..176]", ev511FlyerItem, it.Slot)
+			}
+		}
+	}
+	// Verify Space 0x2a restore contains Event 518/615/519/511 currencies at slots 8..11 before consumption.
 	if djRestore, djErr := danjiSpaceRestorePayload(w.role.State); djErr != nil {
 		t.Fatalf("danjiSpaceRestorePayload failed: %v", djErr)
 	} else {
-		rows2A := map[uint16]struct {
-			tpl uint32
-			amt uint32
-		}{}
-		const rowSize = 0xb1
-		if len(djRestore) >= 3 && djRestore[0] == 0x2a {
-			cnt := int(binary.LittleEndian.Uint16(djRestore[1:3]))
-			for i := 0; i < cnt && 3+(i+1)*rowSize <= len(djRestore); i++ {
-				row := djRestore[3+i*rowSize : 3+(i+1)*rowSize]
-				s := binary.LittleEndian.Uint16(row[0:2])
-				rows2A[s] = struct {
-					tpl uint32
-					amt uint32
-				}{
-					tpl: binary.LittleEndian.Uint32(row[2:6]),
-					amt: binary.LittleEndian.Uint32(row[6:10]),
-				}
-			}
-		}
-		if rows2A[8].tpl != ev518CoinItem || rows2A[8].amt == 0 || rows2A[10].tpl != ev519MaterialItem || rows2A[10].amt == 0 {
-			t.Fatalf("expected Space 0x2a slot 8 (%d) and slot 10 (%d) populated, got %+v", ev518CoinItem, ev519MaterialItem, rows2A)
+		rows2A := compatDecodeSpace2ARows(t, djRestore)
+		if rows2A[8][0] != ev518CoinItem || rows2A[8][1] == 0 || rows2A[10][0] != ev519MaterialItem || rows2A[10][1] == 0 || rows2A[11] != [2]uint32{ev511TicketItem, 4} {
+			t.Fatalf("expected Space 0x2a slot 8 (%d), slot 10 (%d), slot 11 (%d x4) populated, got %+v", ev518CoinItem, ev519MaterialItem, ev511TicketItem, rows2A)
 		}
 	}
 	pkts518, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(518, 0, 0), tCmd)
@@ -635,5 +669,216 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		len(pkts617Refuse[0].Payload) != 47 || pkts617Refuse[0].Payload[0] != 0 ||
 		binary.LittleEndian.Uint32(pkts617Refuse[0].Payload[3:7]) != 617 {
 		t.Fatalf("expected 47-byte ACK 681 refusal for CMD 681 [617,14,5], got %+v err=%v", pkts617Refuse, err)
+	}
+}
+
+func TestEv511MusicFestivalTier2AndEncoreFlow(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev511.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev511-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Ev511Hero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.Local)
+	_ = w.interactiveEventInitPackets(pol, now)
+	// Seed legacy pre-fix state (score=10 -> progress=2, buffID=4, lastDay="") and confirm migration cleans buffID & preserves progress.
+	stSeed := w.loadEventUIState(now)
+	stSeed.Ext.Ev511LastDay = ""
+	stSeed.Ext.Ev511Progress = 0
+	stSeed.Ext.Ev511Score = 10
+	stSeed.Ext.Ev511BuffID = 4
+	_ = w.saveEventUIState(stSeed)
+	_ = w.interactiveEventInitPackets(pol, now)
+	stMigrated := w.loadEventUIState(now)
+	if stMigrated.Ext.Ev511Progress != 2 || stMigrated.Ext.Ev511BuffID != 0 {
+		t.Fatalf("expected legacy migration progress=2 buff=0, got progress=%d buff=%d", stMigrated.Ext.Ev511Progress, stMigrated.Ext.Ev511BuffID)
+	}
+
+	// Advance 13 more clears -> progress reaches 15 (75%), unlocking Lv2 buffs, all 3 milestone tickets (12 total), and Encore.
+	for i := 0; i < 13; i++ {
+		_ = w.onInteractiveEventClear(now.Add(time.Minute))
+	}
+	b, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Space2A[ev511TicketItem] != 12 {
+		t.Fatalf("expected 12x milestone tickets in Space2A at 75%% progress, got %d", b.Space2A[ev511TicketItem])
+	}
+	for _, it := range b.Items {
+		if it.Template == ev511TicketItem {
+			t.Fatalf("ev511TicketItem %d must live only in Space 0x2a, found in Space 0 slot %d", ev511TicketItem, it.Slot)
+		}
+		if it.Template == ev511FlyerItem && (it.Slot < 121 || it.Slot > 176) {
+			t.Fatalf("ev511FlyerItem %d placed in non-material slot %d, want [121..176]", ev511FlyerItem, it.Slot)
+		}
+	}
+	flyersBefore := bagTemplateTotal(b, ev511FlyerItem)
+	if flyersBefore < 13 {
+		t.Fatalf("expected >=13x flyers after 13 clears, got %d", flyersBefore)
+	}
+
+	// Lv1 slot 4 must be rejected at Tier 2 (>=75%); Lv2 slot 11 succeeds and emits NOTI 473 (358) & encoreRight=1.
+	tCmd := now.Add(2 * time.Minute)
+	if pktsBad, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 0, 4), tCmd); err != nil || pktsBad[0].Payload[0] != 0 {
+		t.Fatalf("expected Lv1 slot 4 refused at Tier 2, got %+v err=%v", pktsBad, err)
+	}
+	pktsLv2, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 0, 11), tCmd)
+	if err != nil {
+		t.Fatalf("Lv2 buff 11 select failed: %v", err)
+	}
+	var sawStatus11, sawVB358 bool
+	for _, p := range pktsLv2 {
+		if p.Kind == 0 && p.ID == protocol.NotiEv511MusicStatus && len(p.Payload) == 20 {
+			sawStatus11 = true
+			if binary.LittleEndian.Uint16(p.Payload[0:2]) != 15 ||
+				binary.LittleEndian.Uint16(p.Payload[2:4]) != 11 ||
+				binary.LittleEndian.Uint32(p.Payload[4:8]) != 1<<11 ||
+				p.Payload[8] != 1 {
+				t.Fatalf("unexpected NOTI 2132 at Tier 2: %x", p.Payload)
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiVariousBuffAdd && len(p.Payload) == 17 && binary.LittleEndian.Uint32(p.Payload[1:5]) == 358 {
+			sawVB358 = true
+		}
+	}
+	if !sawStatus11 || !sawVB358 {
+		t.Fatalf("expected NOTI 2132 (11) and NOTI 473 (358), got %+v", pktsLv2)
+	}
+
+	// Encore [511, 1]: consumes 4 flyers, emits NOTI 474 (358) and NOTI 2132 with buff=0, usedMask=0, encoreRight=0.
+	pktsEncore, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 1), tCmd)
+	if err != nil {
+		t.Fatalf("511 encore failed: %v", err)
+	}
+	var sawRem358, sawReset2132, sawNoti14 bool
+	for _, p := range pktsEncore {
+		if p.Kind == 0 && p.ID == 14 {
+			sawNoti14 = true
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiVariousBuffRemove && len(p.Payload) == 5 && p.Payload[0] == 1 && binary.LittleEndian.Uint32(p.Payload[1:5]) == 358 {
+			sawRem358 = true
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv511MusicStatus && len(p.Payload) == 20 {
+			if binary.LittleEndian.Uint16(p.Payload[2:4]) == 0 &&
+				binary.LittleEndian.Uint32(p.Payload[4:8]) == 0 &&
+				p.Payload[8] == 0 {
+				sawReset2132 = true
+			}
+		}
+	}
+	if !sawNoti14 || !sawRem358 || !sawReset2132 {
+		t.Fatalf("expected NOTI 14, NOTI 474 (358), and reset NOTI 2132 after Encore, got %+v", pktsEncore)
+	}
+	bAfterEncore, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bagTemplateTotal(bAfterEncore, ev511FlyerItem); got != flyersBefore-4 {
+		t.Fatalf("expected 4x flyers consumed by Encore (%d -> %d), got %d", flyersBefore, flyersBefore-4, got)
+	}
+
+	// Immediately pick cooldown buff 8 (352) -> advance 30 dungeon clears -> removes 352 after 30th run.
+	if _, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 0, 8), tCmd); err != nil {
+		t.Fatalf("buff 8 select failed after Encore: %v", err)
+	}
+	var sawCDRemove bool
+	for i := 0; i < 30; i++ {
+		clrPkts := w.onInteractiveEventClear(tCmd)
+		for _, p := range clrPkts {
+			if p.Kind == 0 && p.ID == protocol.NotiVariousBuffRemove && len(p.Payload) == 5 && binary.LittleEndian.Uint32(p.Payload[1:5]) == 352 {
+				sawCDRemove = true
+			}
+		}
+	}
+	if !sawCDRemove {
+		t.Fatalf("expected cooldown buff 8 (352) removal after 30 clears")
+	}
+
+	// Next day keeps usedMask but resets daily selectedBuff=0.
+	nextDay := now.Add(24 * time.Hour)
+	dayInit := w.interactiveEventInitPackets(pol, nextDay)
+	var sawNextDay2132 bool
+	for _, p := range dayInit {
+		if p.Kind == 0 && p.ID == protocol.NotiEv511MusicStatus && len(p.Payload) == 20 {
+			sawNextDay2132 = true
+			if binary.LittleEndian.Uint16(p.Payload[2:4]) != 0 ||
+				binary.LittleEndian.Uint32(p.Payload[4:8]) != 1<<8 {
+				t.Fatalf("expected next-day selectedBuff=0 and usedMask=(1<<8), got %x", p.Payload)
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiVariousBuffAdd {
+			t.Fatalf("expected no active 511 VariousBuff on next-day login, got %+v", p)
+		}
+	}
+	if !sawNextDay2132 {
+		t.Fatalf("missing NOTI 2132 on next-day login")
+	}
+
+	// Next week resets usedMask=0 and restores encoreRight=1.
+	nextWeek := now.AddDate(0, 0, 7)
+	weekInit := w.interactiveEventInitPackets(pol, nextWeek)
+	var sawNextWeek2132 bool
+	for _, p := range weekInit {
+		if p.Kind == 0 && p.ID == protocol.NotiEv511MusicStatus && len(p.Payload) == 20 {
+			sawNextWeek2132 = true
+			if binary.LittleEndian.Uint16(p.Payload[2:4]) != 0 ||
+				binary.LittleEndian.Uint32(p.Payload[4:8]) != 0 ||
+				p.Payload[8] != 1 {
+				t.Fatalf("expected next-week selectedBuff=0 usedMask=0 encoreRight=1, got %x", p.Payload)
+			}
+		}
+	}
+	if !sawNextWeek2132 {
+		t.Fatalf("missing NOTI 2132 on next-week login")
 	}
 }

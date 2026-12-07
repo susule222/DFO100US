@@ -133,6 +133,7 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	plan := []outboundPacket{{"dungeon_play_result", 0, 34, notice}, {"dungeon_clear_experience", 0, 37, experience}, {"dungeon_clear_reward", 0, 35, reward}}
 	if w.level > previousLevel {
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	}
 	if w.quests != nil {
 		available, e := w.availableQuestPayload(ctx)

@@ -1129,6 +1129,9 @@ func (w *worldSession) completeDungeon() ([]outboundPacket, error) {
 		plan = append(plan, outboundPacket{"boss_check_confirmed", 0, 115, body})
 	}
 	plan = append(plan, outboundPacket{"dungeon_clear_enabled", 0, 31, protocol.DungeonClearEnabled()})
+	if w.activeDungeon != nil {
+		plan = append(plan, w.checkTitleBookAfterDungeonClear(w.activeDungeon.Definition.ID)...)
+	}
 	return plan, nil
 }
 func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPacket, error) {

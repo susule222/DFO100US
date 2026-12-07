@@ -6,19 +6,35 @@ import (
 )
 
 func TestExtendedEventNotiLayouts(t *testing.T) {
-	p511 := Ev511MusicFestivalStatus(2, 75, 100, 1, 351, 2, 11, 22)
+	p511 := Ev511MusicFestivalStatus(15, 11, 1<<11, 1, 7, 1, 11, 22)
 	if len(p511) != 20 {
 		t.Fatalf("NOTI 2132 len=%d, want 20", len(p511))
 	}
-	if binary.LittleEndian.Uint16(p511[0:2]) != 2 ||
-		binary.LittleEndian.Uint16(p511[2:4]) != 75 ||
-		binary.LittleEndian.Uint32(p511[4:8]) != 100 ||
+	if binary.LittleEndian.Uint16(p511[0:2]) != 15 ||
+		binary.LittleEndian.Uint16(p511[2:4]) != 11 ||
+		binary.LittleEndian.Uint32(p511[4:8]) != 1<<11 ||
 		p511[8] != 1 ||
-		binary.LittleEndian.Uint16(p511[9:11]) != 351 ||
-		p511[11] != 2 ||
+		binary.LittleEndian.Uint16(p511[9:11]) != 7 ||
+		p511[11] != 1 ||
 		binary.LittleEndian.Uint32(p511[12:16]) != 11 ||
 		binary.LittleEndian.Uint32(p511[16:20]) != 22 {
 		t.Fatalf("unexpected NOTI 2132 bytes: %x", p511)
+	}
+
+	vbAdd := VariousBuffAdd([]VariousBuffEntry{{BuffIndex: 357, Param0: 0, Param1: 0, Overlap: 0}})
+	if len(vbAdd) != 17 || vbAdd[0] != 1 ||
+		binary.LittleEndian.Uint32(vbAdd[1:5]) != 357 ||
+		binary.LittleEndian.Uint32(vbAdd[5:9]) != 0 ||
+		binary.LittleEndian.Uint32(vbAdd[9:13]) != 0 ||
+		binary.LittleEndian.Uint32(vbAdd[13:17]) != 0 {
+		t.Fatalf("unexpected NOTI 473 bytes: %x", vbAdd)
+	}
+
+	vbRem := VariousBuffRemove([]uint32{357, 358})
+	if len(vbRem) != 9 || vbRem[0] != 2 ||
+		binary.LittleEndian.Uint32(vbRem[1:5]) != 357 ||
+		binary.LittleEndian.Uint32(vbRem[5:9]) != 358 {
+		t.Fatalf("unexpected NOTI 474 bytes: %x", vbRem)
 	}
 
 	s511 := Ev511MusicFestivalSchedule(1, 30, 60)
