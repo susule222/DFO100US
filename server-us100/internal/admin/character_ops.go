@@ -72,6 +72,12 @@ type CharacterOp struct {
 
 	// avatar (space 1 / 装扮栏)
 	AvatarIDs []uint32 `json:"avatar_ids,omitempty"`
+
+	// battle_pass (Event 802 Blitz Pass / Event 516 Arad Pass)
+	PassTarget   string `json:"pass_target,omitempty"`   // "blitz" | "arad" | "all"
+	PassUnlocked *bool  `json:"pass_unlocked,omitempty"` // for blitz: true=unlocked, false=locked
+	PassTier     *int   `json:"pass_tier,omitempty"`     // for arad: 0=free, 1=plus, 2=royal
+	PassLevel    *int   `json:"pass_level,omitempty"`    // optional: blitz 1..40, arad 1..50
 }
 
 // OpReceipt summarizes a completed CharacterOp for the launcher UI and audit log.
@@ -141,6 +147,18 @@ func rebuildAttributes(prof catalog.Profession, level byte) map[string]float32 {
 	return attrs
 }
 
+// IsAccountWideAction reports whether action mutates account-scoped state
+// (battle pass, contracts, refresh sync) and must wake all active sessions
+// on the account regardless of CharacterID.
+func IsAccountWideAction(action string) bool {
+	switch action {
+	case "battle_pass", "contract", "refresh_sync":
+		return true
+	default:
+		return false
+	}
+}
+
 // ApplyOp executes a CharacterOp atomically and idempotently.
 func (s *Service) ApplyOp(ctx context.Context, op CharacterOp) (OpReceipt, bool, error) {
 	var out OpReceipt
@@ -189,6 +207,8 @@ func (s *Service) ApplyOp(ctx context.Context, op CharacterOp) (OpReceipt, bool,
 			return s.execMileageRedeem(atx, role, op)
 		case "activity_claim":
 			return s.execActivityClaim(atx, role, op)
+		case "battle_pass":
+			return s.execBattlePass(atx, op)
 		case "refresh_sync":
 			return s.execRefreshSync(atx, role, op)
 		default:

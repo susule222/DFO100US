@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
+	"time"
 
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
@@ -34,15 +36,116 @@ func isTownAuctionSequentialID(id uint64) bool {
 	return id > base && id-base < (uint64(1)<<32)
 }
 
+func (w *worldSession) townAuctionIndex() *auctionCatalogIndex {
+	if w == nil {
+		return nil
+	}
+	if w.townAuctionAI != nil && w.townAuctionAI.catalog != nil {
+		return w.townAuctionAI.catalog
+	}
+	if w.loot != nil && (len(w.loot.Catalog.Items) > 0 || w.titleBookEquipmentCatalog() != nil) {
+		return buildAuctionCatalogIndex(w.loot, w.titleBookEquipmentCatalog())
+	}
+	return nil
+}
+
+func (w *worldSession) townAuctionRules() storage.TownAuctionRules {
+	if w != nil && w.townAuctionAI != nil {
+		return w.townAuctionAI.rules
+	}
+	return storage.TownAuctionRules{
+		SellerLimit: storage.TownAuctionSellerLimit,
+	}
+}
+
+func (w *worldSession) townAuctionStackableRule(rules inventory.BagRules, id uint32) (slotRange [2]uint16, stackLimit uint32, meta auctionItemMeta, ok bool) {
+	if townAuctionMaterial(id) {
+		slots := rules.Slots["[material]"]
+		limit := rules.DefaultStackLimitForCategory("[material]")
+		if slots[0] == 0 || slots[1] < slots[0] || limit == 0 {
+			return [2]uint16{}, 0, auctionItemMeta{}, false
+		}
+		meta = auctionItemMeta{Template: id, Tradeable: true, ItemKind: "stackable", Category: 14000}
+		if idx := w.townAuctionIndex(); idx != nil {
+			if m, found := idx.Lookup(id); found {
+				meta = m
+			}
+		}
+		return slots, limit, meta, true
+	}
+	idx := w.townAuctionIndex()
+	if idx == nil || w.loot == nil {
+		return [2]uint16{}, 0, auctionItemMeta{}, false
+	}
+	m, found := idx.Lookup(id)
+	if !found || !m.Tradeable || m.ItemKind != "stackable" {
+		return [2]uint16{}, 0, auctionItemMeta{}, false
+	}
+	catKey := "[throw]"
+	var itemLimit uint32
+	if catItem, hasItem := w.loot.Catalog.Items[id]; hasItem {
+		itemLimit = catItem.StackLimit
+		st := catItem.StackableType
+		if alias, ok := rules.SlotAliases[st]; ok {
+			catKey = alias
+		} else if st != "" {
+			catKey = st
+		}
+	} else {
+		switch m.Category {
+		case 14000:
+			catKey = "[material]"
+		case 17000:
+			catKey = "[material expert job]"
+		case 33000:
+			catKey = "[avatar emblem]"
+		}
+	}
+	slots := rules.Slots[catKey]
+	if slots[0] == 0 || slots[1] < slots[0] {
+		slots = rules.Slots["[throw]"]
+	}
+	if slots[0] == 0 || slots[1] < slots[0] {
+		slots = rules.Slots["[material]"]
+	}
+	if slots[0] == 0 || slots[1] < slots[0] {
+		return [2]uint16{}, 0, auctionItemMeta{}, false
+	}
+	limit := itemLimit
+	if limit == 0 {
+		limit = rules.DefaultStackLimitForCategory(catKey)
+	}
+	if limit == 0 {
+		limit = 1000
+	}
+	return slots, limit, m, true
+}
+
+func (w *worldSession) townAuctionEquipmentRule(rules inventory.BagRules, id uint32) (slotRange [2]uint16, meta auctionItemMeta, ok bool) {
+	eqSlots := rules.EquipmentSlots
+	if eqSlots[0] == 0 || eqSlots[1] < eqSlots[0] {
+		eqSlots = [2]uint16{9, 64}
+	}
+	idx := w.townAuctionIndex()
+	if idx == nil {
+		return [2]uint16{}, auctionItemMeta{}, false
+	}
+	m, found := idx.Lookup(id)
+	if !found || !m.Tradeable || m.ItemKind != "equipment" {
+		return [2]uint16{}, auctionItemMeta{}, false
+	}
+	return eqSlots, m, true
+}
+
 func (w *worldSession) buildTownAuctionInventory() (storage.TownAuctionInventory, *[]byte, error) {
 	if w == nil || w.loot == nil {
 		return storage.TownAuctionInventory{}, nil, storage.ErrAuctionItem
 	}
 	rules := w.loot.BagRules
-	slots := rules.Slots["[material]"]
+	matSlots := rules.Slots["[material]"]
 	matLimit := rules.DefaultStackLimitForCategory("[material]")
 	if rules.Source != townAuctionCatalog || w.loot.Catalog.Source.Checksum != rules.Source ||
-		w.role.ConfigVersion != rules.Source || slots[0] == 0 || slots[1] < slots[0] || matLimit == 0 {
+		w.role.ConfigVersion != rules.Source || matSlots[0] == 0 || matSlots[1] < matSlots[0] || matLimit == 0 {
 		return storage.TownAuctionInventory{}, nil, storage.ErrAuctionItem
 	}
 	var changes [][protocol.CurrentItemRecordSize]byte
@@ -58,12 +161,28 @@ func (w *worldSession) buildTownAuctionInventory() (storage.TownAuctionInventory
 	var inventoryPacket []byte
 	inv := storage.TownAuctionInventory{
 		Take: func(role storage.Character, slot uint16, item, count uint32) (json.RawMessage, error) {
-			if !townAuctionMaterial(item) || slot < slots[0] || slot > slots[1] || count > matLimit {
-				return nil, storage.ErrAuctionItem
-			}
 			b, err := read(role)
 			if err != nil {
 				return nil, err
+			}
+			eqSlots, _, isEq := w.townAuctionEquipmentRule(rules, item)
+			if isEq && slot >= eqSlots[0] && slot <= eqSlots[1] && count == 1 {
+				for i, row := range b.Equipment {
+					if row.Slot != slot {
+						continue
+					}
+					if row.Template != item || !townAuctionEquipmentUnlocked(row) {
+						return nil, storage.ErrAuctionItem
+					}
+					b.Equipment = append(b.Equipment[:i], b.Equipment[i+1:]...)
+					changes = append(changes, protocol.EmptySlotItem(slot))
+					return save(role, b)
+				}
+				return nil, storage.ErrAuctionItem
+			}
+			slots, limit, _, ok := w.townAuctionStackableRule(rules, item)
+			if !ok || slot < slots[0] || slot > slots[1] || count == 0 || count > limit {
+				return nil, storage.ErrAuctionItem
 			}
 			for i, row := range b.Items {
 				if row.Slot != slot {
@@ -109,20 +228,48 @@ func (w *worldSession) buildTownAuctionInventory() (storage.TownAuctionInventory
 			changes = append(changes, protocol.OrdinaryItem(0, 0, b.Gold))
 			return save(role, b)
 		}
-		if (mail.Kind != "purchase" && mail.Kind != "return") || mail.Gold != 0 ||
-			!townAuctionMaterial(mail.Template) || mail.Count == 0 || mail.Count > matLimit {
+		if (mail.Kind != "purchase" && mail.Kind != "return") || mail.Gold != 0 || mail.Template == 0 || mail.Count == 0 {
 			return nil, storage.ErrAuctionItem
 		}
-		// Unlike the general award path, never merge delivered items into
-		// a locked stack or write beyond the verified material slot range.
 		occupied := make(map[uint16]bool, len(b.Items)+len(b.Equipment))
 		for _, row := range b.Equipment {
 			occupied[row.Slot] = true
 		}
-		for i, row := range b.Items {
+		for _, row := range b.Items {
 			occupied[row.Slot] = true
+		}
+		if mail.ItemKind == "equipment" {
+			eqSlots, meta, ok := w.townAuctionEquipmentRule(rules, mail.Template)
+			if !ok || mail.Count != 1 {
+				return nil, storage.ErrAuctionItem
+			}
+			dur := mail.Durability
+			if dur == 0 {
+				dur = meta.Durability
+			}
+			if dur == 0 {
+				dur = 35
+			}
+			for k := uint32(eqSlots[0]); k <= uint32(eqSlots[1]); k++ {
+				slot := uint16(k)
+				if !occupied[slot] {
+					eq := auctionEquipmentRecord(mail.Template, dur, mail.Upgrade, mail.Equipment)
+					eq.Slot = slot
+					b.Equipment = append(b.Equipment, eq)
+					changes = append(changes, inventory.EquipmentRow(eq))
+					return save(role, b)
+				}
+			}
+			return nil, storage.ErrAuctionFull
+		}
+		slots, limit, _, ok := w.townAuctionStackableRule(rules, mail.Template)
+		if !ok || mail.Count > limit {
+			return nil, storage.ErrAuctionItem
+		}
+		// Never merge delivered items into a locked stack or write beyond the verified slot range.
+		for i, row := range b.Items {
 			if row.Template == mail.Template && row.Slot >= slots[0] && row.Slot <= slots[1] &&
-				townAuctionUnlocked(row) && uint64(row.Amount)+uint64(mail.Count) <= uint64(matLimit) {
+				townAuctionUnlocked(row) && uint64(row.Amount)+uint64(mail.Count) <= uint64(limit) {
 				b.Items[i].Amount += mail.Count
 				changes = append(changes, protocol.OrdinaryItem(row.Slot, row.Template, b.Items[i].Amount))
 				return save(role, b)
@@ -187,8 +334,6 @@ func townAuctionAck(id uint16, payload []byte) outboundPacket {
 }
 
 func townAuctionReject(id uint16, code uint16) []outboundPacket {
-	// The dedicated native mailbox ACK reads a status byte on failure;
-	// auction commands use their separate two-byte DSTR failure family.
 	if townAuctionMailboxCommand(id) {
 		return []outboundPacket{townAuctionAck(id, []byte{0, 0})}
 	}
@@ -199,10 +344,99 @@ func townAuctionUnlocked(row inventory.BagItem) bool {
 	return !row.SortLocked && row.ItemLock == 0 && row.UnlockAt == 0
 }
 
+func townAuctionEquipmentUnlocked(row inventory.BagEquipment) bool {
+	return !row.SortLocked && row.ItemLock == 0 && row.UnlockAt == 0 && row.RentalUntil == 0
+}
+
+func auctionEquipmentRecord(template uint32, durability uint16, upgrade byte, raw json.RawMessage) inventory.BagEquipment {
+	var eq inventory.BagEquipment
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &eq)
+	}
+	eq.Slot = 0
+	eq.SortLocked = false
+	eq.ItemLock = 0
+	eq.UnlockAt = 0
+	eq.RentalUntil = 0
+	if eq.Template == 0 {
+		eq.Template = template
+	}
+	if eq.Upgrade == 0 && upgrade != 0 {
+		eq.Upgrade = upgrade
+	}
+	if eq.Durability == 0 {
+		eq.Durability = durability
+	}
+	if eq.Durability == 0 {
+		eq.Durability = 35
+	}
+	return eq
+}
+
+func offerToMaterialRow(o storage.TownAuctionOffer) protocol.AuctionMaterialRow {
+	row := protocol.AuctionMaterialRow{
+		ID:         o.ID,
+		Template:   o.Template,
+		Count:      o.Count,
+		TotalPrice: o.Count * o.UnitPrice,
+	}
+	if o.ItemKind == "equipment" {
+		row.ItemRecord = inventory.EquipmentRow(auctionEquipmentRecord(o.Template, o.Durability, o.Upgrade, o.Equipment))
+		row.HasItemRecord = true
+	}
+	return row
+}
+
+func offerToSummaryRow(o storage.TownAuctionOffer, ts uint32) protocol.AuctionSummaryRow {
+	var rec [protocol.CurrentItemRecordSize]byte
+	if o.ItemKind == "equipment" {
+		rec = inventory.EquipmentRow(auctionEquipmentRecord(o.Template, o.Durability, o.Upgrade, o.Equipment))
+	} else {
+		rec = protocol.OrdinaryItem(0, o.Template, o.Count)
+	}
+	return protocol.AuctionSummaryRow{
+		ItemRecord: rec,
+		Timestamp:  ts,
+		UnitPrice:  o.UnitPrice,
+	}
+}
+
+func (w *worldSession) inspectPlayerBagItem(slot uint16, template uint32) (itemKind string, upgrade byte, durability uint16, eqRaw json.RawMessage, ok bool) {
+	if w == nil || w.characters == nil || w.characters.Store == nil {
+		return "", 0, 0, nil, false
+	}
+	role, err := w.characters.Store.LiveCharacter(w.account, w.role.ID)
+	if err != nil {
+		return "", 0, 0, nil, false
+	}
+	b, err := inventory.ReadBag(role.State)
+	if err != nil {
+		return "", 0, 0, nil, false
+	}
+	for _, eq := range b.Equipment {
+		if eq.Slot == slot && eq.Template == template {
+			clean := eq
+			clean.Slot = 0
+			clean.SortLocked = false
+			clean.ItemLock = 0
+			clean.UnlockAt = 0
+			clean.RentalUntil = 0
+			rawEq, _ := json.Marshal(clean)
+			return "equipment", eq.Upgrade, eq.Durability, rawEq, true
+		}
+	}
+	for _, it := range b.Items {
+		if it.Slot == slot && it.Template == template {
+			return "stackable", 0, 0, nil, true
+		}
+	}
+	return "", 0, 0, nil, false
+}
+
 // The caller has already verified the session and selected character. Keep
 // transactional decisions on the persisted bag, not the world-session copy.
 func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw []byte) ([]outboundPacket, string) {
-	if id == protocol.CmdRaidAuctionBid || id == protocol.CmdAuctionPriceInfo || id == protocol.CmdAuctionBidList {
+	if id == protocol.CmdRaidAuctionBid || id == protocol.CmdAuctionBidList {
 		p, result := auctionCommandPlan(id, body)
 		return []outboundPacket{p}, result
 	}
@@ -210,11 +444,38 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		w.activeDungeon != nil || w.selectingDungeon || w.inTutorial {
 		return townAuctionReject(id, protocol.AuctionClosed), "town_market_unavailable"
 	}
+	store := w.characters.Store
+	nowSec := time.Now().Unix()
+
+	if id == protocol.CmdAuctionPriceInfo {
+		if err := protocol.ValidateAuctionRequest(id, body); err != nil {
+			return townAuctionReject(id, protocol.AuctionBadRequest), "invalid_body"
+		}
+		item := binary.LittleEndian.Uint32(body)
+		ref, pHist, vHist, hasData, err := store.AuctionPriceStats(ctx, item)
+		if err == nil && hasData && ref > 0 {
+			return []outboundPacket{townAuctionAck(id, protocol.AuctionPriceInfo(item, ref, pHist, vHist))}, "town_market_price_info"
+		}
+		offers, oerr := store.TownAuctionOffersAt(ctx, w.account, w.role.ID, false, map[uint32]bool{item: true}, nowSec)
+		if oerr == nil && len(offers) > 0 {
+			var sumP, sumC uint64
+			for _, o := range offers {
+				sumP += uint64(o.UnitPrice) * uint64(o.Count)
+				sumC += uint64(o.Count)
+			}
+			if sumC > 0 {
+				avg := uint32(sumP / sumC)
+				pHist[5], vHist[5] = avg, uint32(sumC)
+				return []outboundPacket{townAuctionAck(id, protocol.AuctionPriceInfo(item, avg, pHist, vHist))}, "town_market_price_info"
+			}
+		}
+		return []outboundPacket{townAuctionAck(id, protocol.AuctionPriceInfoWithoutHistory(item))}, "no_price_history"
+	}
+
 	inv, inventoryPacketPtr, err := w.buildTownAuctionInventory()
 	if err != nil {
 		return townAuctionReject(id, protocol.AuctionClosed), "town_market_unsupported_inventory"
 	}
-	store := w.characters.Store
 	bad := func() ([]outboundPacket, string) {
 		return townAuctionReject(id, protocol.AuctionBadRequest), "invalid_body"
 	}
@@ -236,34 +497,255 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		}
 		return out, label
 	}
-	switch id {
-	case protocol.CmdAuctionSearch, protocol.CmdAuctionSellerList:
-		var filter map[uint32]bool
-		var err error
-		own := id == protocol.CmdAuctionSellerList
-		if own {
-			err = protocol.ValidateAuctionRequest(id, body)
-		} else {
-			filter, err = protocol.AuctionSearchTemplates(body)
+
+	rules := w.townAuctionRules()
+	idx := w.townAuctionIndex()
+	itemAllowed := func(o storage.TownAuctionOffer) bool {
+		if townAuctionMaterial(o.Template) {
+			return true
 		}
-		if err != nil {
+		if idx == nil {
+			return false
+		}
+		m, ok := idx.Lookup(o.Template)
+		return ok && m.Tradeable
+	}
+
+	switch id {
+	case protocol.CmdAuctionQuickSearch, protocol.CmdAuctionCategorySearch:
+		var filter map[uint32]bool
+		var catCode uint16
+		if id == protocol.CmdAuctionQuickSearch {
+			ids, derr := protocol.DecodeAuctionQuickSearch(body)
+			if derr != nil {
+				return bad()
+			}
+			filter = make(map[uint32]bool, len(ids))
+			for _, t := range ids {
+				filter[t] = true
+			}
+		} else {
+			c, derr := protocol.DecodeAuctionCategorySearch(body)
+			if derr != nil {
+				return bad()
+			}
+			catCode = c
+		}
+		offers, oerr := store.TownAuctionOffersAt(ctx, w.account, w.role.ID, false, filter, nowSec)
+		if oerr != nil {
+			return refused(oerr)
+		}
+		bestByTemplate := make(map[uint32]storage.TownAuctionOffer)
+		order := make([]uint32, 0, len(offers))
+		for _, o := range offers {
+			if !itemAllowed(o) {
+				continue
+			}
+			if id == protocol.CmdAuctionCategorySearch && !auctionCategoryMatches(o.Category, catCode) {
+				continue
+			}
+			prev, exists := bestByTemplate[o.Template]
+			if !exists {
+				bestByTemplate[o.Template] = o
+				order = append(order, o.Template)
+			} else if o.UnitPrice < prev.UnitPrice {
+				bestByTemplate[o.Template] = o
+			}
+		}
+		summaryRows := make([]protocol.AuctionSummaryRow, 0, len(order))
+		for _, tmpl := range order {
+			o := bestByTemplate[tmpl]
+			ts := uint32(nowSec)
+			if o.CreatedAt > 0 {
+				ts = uint32(o.CreatedAt)
+			}
+			summaryRows = append(summaryRows, offerToSummaryRow(o, ts))
+			if len(summaryRows) >= 100 {
+				break
+			}
+		}
+		payload, perr := protocol.AuctionSummaryList(summaryRows)
+		if perr != nil {
+			return refused(perr)
+		}
+		return []outboundPacket{townAuctionAck(id, payload)}, "town_market_summary"
+
+	case protocol.CmdAuctionBulkQuote:
+		tmpl, wantCount, derr := protocol.DecodeAuctionBulkQuote(body)
+		if derr != nil {
 			return bad()
 		}
-		offers, err := store.TownAuctionOffers(ctx, w.account, w.role.ID, own, filter)
+		offers, oerr := store.TownAuctionOffersAt(ctx, w.account, w.role.ID, false, map[uint32]bool{tmpl: true}, nowSec)
+		if oerr != nil {
+			return refused(oerr)
+		}
+		entries := make([]protocol.AuctionBulkQuoteEntry, 0, len(offers))
+		var acc uint32
+		for _, o := range offers {
+			if !itemAllowed(o) {
+				continue
+			}
+			take := o.Count
+			if wantCount > 0 && acc+take > wantCount {
+				take = wantCount - acc
+			}
+			entries = append(entries, protocol.AuctionBulkQuoteEntry{
+				ID:        o.ID,
+				UnitPrice: o.UnitPrice,
+				Count:     take,
+			})
+			acc += take
+			if (wantCount > 0 && acc >= wantCount) || len(entries) >= 30 {
+				break
+			}
+		}
+		return []outboundPacket{townAuctionAck(id, protocol.AuctionBulkQuoteAck(tmpl, entries))}, "town_market_bulk_quote"
+
+	case protocol.CmdAuctionBulkBuy:
+		ids, derr := protocol.DecodeAuctionBulkBuy(body)
+		if derr != nil {
+			return bad()
+		}
+		offers, oerr := store.TownAuctionOffersAt(ctx, w.account, w.role.ID, false, nil, nowSec)
+		if oerr != nil {
+			return refused(oerr)
+		}
+		byID := make(map[uint64]storage.TownAuctionOffer, len(offers))
+		for _, o := range offers {
+			byID[o.ID] = o
+		}
+		var rows [][3]uint32
+		var firstID uint64
+		var totalBought uint16
+		var lastSaved storage.Character
+		anyBought := false
+		for i, oid := range ids {
+			o, ok := byID[oid]
+			if !ok || !itemAllowed(o) {
+				continue
+			}
+			total64 := uint64(o.Count) * uint64(o.UnitPrice)
+			if total64 == 0 || total64 > math.MaxInt32 {
+				continue
+			}
+			total := uint32(total64)
+			act := storage.TownAuctionAction{
+				Mode:        "buy",
+				Key:         fmt.Sprintf("%x-%d", sha256.Sum256(raw), i),
+				ID:          o.ID,
+				Template:    o.Template,
+				Count:       o.Count,
+				QuotedTotal: total,
+				Now:         nowSec,
+				Rules:       rules,
+			}
+			saved, serr := store.ApplyTownAuction(ctx, w.account, w.role.ID, act, inv)
+			if serr != nil {
+				if !anyBought {
+					return refused(serr)
+				}
+				break
+			}
+			anyBought = true
+			lastSaved = saved
+			if firstID == 0 {
+				firstID = o.ID
+			}
+			totalBought++
+			rows = append(rows, [3]uint32{o.Template, o.Count, total})
+		}
+		if !anyBought {
+			return townAuctionReject(id, townAuctionCode(storage.ErrAuctionOffer)), storage.ErrAuctionOffer.Error()
+		}
+		return finish(lastSaved, protocol.AuctionBulkBuyAck(firstID, totalBought, rows), "town_auction_bulk_buy")
+
+	case protocol.CmdAuctionSearch, protocol.CmdAuctionSellerList:
+		own := id == protocol.CmdAuctionSellerList
+		var query protocol.AuctionSearchQuery
+		var filter map[uint32]bool
+		if own {
+			if err := protocol.ValidateAuctionRequest(id, body); err != nil {
+				return bad()
+			}
+		} else {
+			var err error
+			query, err = protocol.DecodeAuctionSearchQuery(body)
+			if err != nil {
+				return bad()
+			}
+			if len(query.Templates) > 0 {
+				filter = query.Templates
+			} else if w.townAuctionAI != nil || (query.Category != 0 && query.Category != protocol.AuctionCategoryAll) {
+				filter = nil
+			} else {
+				filter = query.Templates
+			}
+		}
+		offers, err := store.TownAuctionOffersAt(ctx, w.account, w.role.ID, own, filter, nowSec)
 		if err != nil {
 			return refused(err)
 		}
-		rows := make([]protocol.AuctionMaterialRow, 0, len(offers))
+		filtered := make([]storage.TownAuctionOffer, 0, len(offers))
 		for _, o := range offers {
-			if townAuctionMaterial(o.Template) {
-				rows = append(rows, protocol.AuctionMaterialRow{ID: o.ID, Template: o.Template, Count: o.Count, TotalPrice: o.Count * o.UnitPrice})
+			if !itemAllowed(o) {
+				continue
+			}
+			if !own {
+				if len(query.Templates) == 0 && !auctionCategoryMatches(o.Category, query.Category) {
+					continue
+				}
+				total64 := uint64(o.Count) * uint64(o.UnitPrice)
+			if total64 == 0 || total64 > math.MaxInt32 {
+				continue
+			}
+			total := uint32(total64)
+				if query.MinPrice > 0 && total < query.MinPrice {
+					continue
+				}
+				if query.MaxPrice > 0 && query.MaxPrice < math.MaxInt32 && total > query.MaxPrice {
+					continue
+				}
+				if query.RarityMask != 0 && query.RarityMask != 0x1f && query.RarityMask != 0xff && o.Rarity < 5 {
+					if (query.RarityMask & (1 << o.Rarity)) == 0 {
+						continue
+					}
+				}
+			}
+			filtered = append(filtered, o)
+		}
+		if !own && query.Sort == 1 {
+			sort.Slice(filtered, func(i, j int) bool {
+				if filtered[i].UnitPrice != filtered[j].UnitPrice {
+					return filtered[i].UnitPrice > filtered[j].UnitPrice
+				}
+				return filtered[i].ID < filtered[j].ID
+			})
+		}
+		totalCount := uint32(len(filtered))
+		pageSlice := filtered
+		if !own && (w.townAuctionAI != nil || len(filtered) > 10 || query.Page > 0) {
+			const pageSize = 10
+			start := int(query.Page) * pageSize
+			if start >= len(filtered) {
+				pageSlice = nil
+			} else {
+				end := start + pageSize
+				if end > len(filtered) {
+					end = len(filtered)
+				}
+				pageSlice = filtered[start:end]
 			}
 		}
-		payload, err := protocol.AuctionMaterialList(id, rows)
+		rows := make([]protocol.AuctionMaterialRow, 0, len(pageSlice))
+		for _, o := range pageSlice {
+			rows = append(rows, offerToMaterialRow(o))
+		}
+		payload, err := protocol.AuctionPagedList(id, totalCount, rows)
 		if err != nil {
 			return refused(err)
 		}
 		return []outboundPacket{townAuctionAck(id, payload)}, "town_market_list"
+
 	case protocol.CmdAuctionMailboxOpen:
 		if len(body) != 0 {
 			return bad()
@@ -274,7 +756,13 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		}
 		rows := make([]protocol.AuctionMailboxAttachment, len(deliveries))
 		for i, d := range deliveries {
-			rows[i] = protocol.AuctionMailboxAttachment{ID: d.ID, Template: d.Template, Count: d.Count, Gold: d.Gold}
+			att := protocol.AuctionMailboxAttachment{ID: d.ID, Template: d.Template, Count: d.Count, Gold: d.Gold}
+			if d.ItemKind == "equipment" && d.Template != 0 {
+				rec := inventory.EquipmentRow(auctionEquipmentRecord(d.Template, d.Durability, d.Upgrade, d.Equipment))
+				att.Count = 1
+				att.ItemRecord = &rec
+			}
+			rows[i] = att
 		}
 		payload, err := protocol.AuctionMailboxSnapshot(rows)
 		if err != nil {
@@ -284,6 +772,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 			{Name: "auction_mailbox", Kind: 0, ID: protocol.NotiAuctionMailbox, Payload: payload},
 			townAuctionAck(id, []byte{1, 0, 0}),
 		}, "town_auction_mailbox"
+
 	case protocol.CmdAuctionMailboxCollect:
 		ids, err := protocol.DecodeAuctionMailboxCollect(body)
 		if err != nil {
@@ -295,17 +784,47 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		}
 		return finish(saved, protocol.AuctionMailboxCollected(ids), "town_auction_delivery")
 	}
+
 	if len(raw) == 0 {
 		return bad()
 	}
-	a := storage.TownAuctionAction{Key: fmt.Sprintf("%x", sha256.Sum256(raw))}
+	a := storage.TownAuctionAction{
+		Key:   fmt.Sprintf("%x", sha256.Sum256(raw)),
+		Now:   nowSec,
+		Rules: rules,
+	}
 	switch id {
 	case protocol.CmdAuctionListItem:
-		x, err := protocol.DecodeAuctionListing(body)
+		var x protocol.AuctionListingRequest
+		var err error
+		if w.townAuctionAI != nil || len(body) > 32 {
+			x, err = protocol.DecodeAuctionListingLenient(body)
+		} else {
+			x, err = protocol.DecodeAuctionListing(body)
+		}
 		if err != nil {
 			return bad()
 		}
 		a.Mode, a.Slot, a.Template, a.Count, a.UnitPrice, a.QuotedTotal = "list", x.Slot, x.Template, x.Count, x.UnitPrice, x.Total
+		if kind, upg, dur, eqRaw, found := w.inspectPlayerBagItem(x.Slot, x.Template); found {
+			a.ItemKind, a.Upgrade, a.Durability, a.Equipment = kind, upg, dur, eqRaw
+		}
+		if idx != nil {
+			if m, found := idx.Lookup(x.Template); found {
+				a.Category = m.Category
+				a.Rarity = m.Rarity
+				a.MinLevel = m.MinLevel
+				if a.ItemKind == "" {
+					a.ItemKind = m.ItemKind
+				}
+				if a.ItemKind == "equipment" && a.Durability == 0 {
+					a.Durability = m.Durability
+				}
+			}
+		}
+		if a.Category == 0 && townAuctionMaterial(x.Template) {
+			a.Category = 14000
+		}
 	case protocol.CmdAuctionCancel:
 		if protocol.ValidateAuctionRequest(id, body) != nil {
 			return bad()

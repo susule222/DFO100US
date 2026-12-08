@@ -10,6 +10,14 @@ import (
 	"dfolan/internal/db100"
 )
 
+// DefaultPersonalVault2Slots is the minimum initial capacity (24 slots, grade 1)
+// for Personal Safe II (space 0x2d). Verified from DFO_unpacked.exe:
+//   - 0x144ae9b31: omitting space 0x2d leaves Safe2Grade=0 -> GetVaultGrade(1)=-1,
+//     causing OOB VaultSlotTable[-1] reads ("522846544/5...") and broken UI slots.
+//   - 0x142a3f328 / 0x142a3f4b2: the first Cera shop Safe II kit (3001202 / 10333160)
+//     requires grade 1 (24 slots) and upgrades 24 -> 40.
+const DefaultPersonalVault2Slots uint16 = 24
+
 type VaultState struct {
 	Slots         uint16
 	Slots2        uint16
@@ -69,7 +77,23 @@ func (s *Store) LoadVault(ctx context.Context, account, id int64, initial uint16
 			return e
 		}
 		if !found {
-			r = vaultRow{CharacterID: id, Slots: int(initial), Items: json.RawMessage("[]"), ConfigVersion: version, UpdatedAt: nowStamp()}
+			r = vaultRow{
+				CharacterID:   id,
+				Slots:         int(initial),
+				Slots2:        int(DefaultPersonalVault2Slots),
+				Items:         json.RawMessage("[]"),
+				Items2:        json.RawMessage("[]"),
+				ConfigVersion: version,
+				UpdatedAt:     nowStamp(),
+			}
+			if e = tx.Put("character_vaults", idKey(id), r); e != nil {
+				return e
+			}
+		} else if r.Slots2 == 0 {
+			r.Slots2 = int(DefaultPersonalVault2Slots)
+			r.Items = defaultItemsJSON(r.Items)
+			r.Items2 = defaultItemsJSON(r.Items2)
+			r.UpdatedAt = nowStamp()
 			if e = tx.Put("character_vaults", idKey(id), r); e != nil {
 				return e
 			}
@@ -103,7 +127,9 @@ func (s *Store) SavePersonalVaultSlots(ctx context.Context, account, id int64, i
 			return e
 		}
 		if !found {
-			r = vaultRow{CharacterID: id, Slots: int(initial), Items: json.RawMessage("[]"), Items2: json.RawMessage("[]"), ConfigVersion: version, UpdatedAt: nowStamp()}
+			r = vaultRow{CharacterID: id, Slots: int(initial), Slots2: int(DefaultPersonalVault2Slots), Items: json.RawMessage("[]"), Items2: json.RawMessage("[]"), ConfigVersion: version, UpdatedAt: nowStamp()}
+		} else if r.Slots2 == 0 {
+			r.Slots2 = int(DefaultPersonalVault2Slots)
 		}
 		if tab == 0 {
 			if int(newSlots) > r.Slots {
@@ -217,7 +243,9 @@ func (s *Store) CommitVaultOp(
 			return e
 		}
 		if !vFound {
-			vr = vaultRow{CharacterID: id, Slots: int(initialSlots), Items: json.RawMessage("[]"), Items2: json.RawMessage("[]"), ConfigVersion: vaultVersion, UpdatedAt: nowStamp()}
+			vr = vaultRow{CharacterID: id, Slots: int(initialSlots), Slots2: int(DefaultPersonalVault2Slots), Items: json.RawMessage("[]"), Items2: json.RawMessage("[]"), ConfigVersion: vaultVersion, UpdatedAt: nowStamp()}
+		} else if vr.Slots2 == 0 {
+			vr.Slots2 = int(DefaultPersonalVault2Slots)
 		}
 		var ar accountVaultRow
 		aFound, e := tx.Get("account_vaults", idKey(account), &ar)

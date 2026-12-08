@@ -291,10 +291,21 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 		))
 	}
 	if pol.Extra.ExtendedEventsEnabled {
-		entries = append(entries, extendedActiveEventEntries(makeEntry)...)
+		blitzStart, blitzEnd := pol.BattlePass.BlitzPass.ResolveWindow(now, startTS, endTS)
+		aradStart, aradEnd := pol.BattlePass.AradPass.ResolveWindow(now, startTS, endTS)
+		extEntries := extendedActiveEventEntries(makeEntry)
+		for i := range extEntries {
+			switch extEntries[i].EventID {
+			case uint16(protocol.EventIDNewCharacterPass):
+				extEntries[i].StartTime, extEntries[i].EndTime = blitzStart, blitzEnd
+			case uint16(protocol.EventIDAradPass):
+				extEntries[i].StartTime, extEntries[i].EndTime = aradStart, aradEnd
+			}
+		}
+		entries = append(entries, extEntries...)
 		params = append(params, protocol.EventInitParam{
 			EventID: uint16(protocol.EventIDNewCharacterPass),
-			Params:  [12]uint32{uint32(startTS), uint32(endTS)},
+			Params:  [12]uint32{uint32(blitzStart), uint32(blitzEnd)},
 		})
 	}
 	if start, end, ok := pol.SummerAttendance.ActiveWindow(now); ok {

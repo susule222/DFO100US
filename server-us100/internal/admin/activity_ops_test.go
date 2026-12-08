@@ -181,4 +181,64 @@ func TestActivityContractMileageAndClaimOps(t *testing.T) {
 		t.Fatalf("expected multi-space rewards routed cleanly, got avatars=%d creatures=%d insignias=%d gems=%d runes=%d",
 			len(bag.Avatars), len(bag.Creatures), len(bag.Insignias), len(bag.Gems), len(bag.Runes))
 	}
+
+	// 6. Battle Pass unlock & level op persists into event_ui_state under account:<id>
+	unlockFalse := false
+	tierPlus := 1
+	lv25 := 25
+	bpRec, applied, err := svc.ApplyOp(ctx, CharacterOp{
+		ID:           "op-bp-1",
+		AccountID:    acctID,
+		CharacterID:  role.ID,
+		Action:       "battle_pass",
+		PassTarget:   "all",
+		PassUnlocked: &unlockFalse,
+		PassTier:     &tierPlus,
+		PassLevel:    &lv25,
+		Reason:       "test battle pass lock + plus lv25",
+	})
+	if err != nil || !applied || bpRec.Action != "battle_pass" {
+		t.Fatalf("battle_pass op 1 failed: rec=%+v applied=%v err=%v", bpRec, applied, err)
+	}
+	rawEv, ok, err := store.GetEventUIState(ctx, acctID)
+	if err != nil || !ok {
+		t.Fatalf("GetEventUIState failed: ok=%v err=%v", ok, err)
+	}
+	var parsed struct {
+		StateVersion int `json:"state_version"`
+		Ext          struct {
+			Ev516XP         uint32 `json:"ev516_xp"`
+			Ev516TierSet    bool   `json:"ev516_tier_set"`
+			Ev516Tier       uint8  `json:"ev516_tier"`
+			Ev802XP         uint32 `json:"ev802_xp"`
+			Ev802PaidSet    bool   `json:"ev802_paid_set"`
+			Ev802PaidUnlock bool   `json:"ev802_paid_unlock"`
+		} `json:"ext"`
+	}
+	if err := json.Unmarshal(rawEv, &parsed); err != nil {
+		t.Fatalf("unmarshal event_ui_state: %v", err)
+	}
+	if parsed.StateVersion != 2 || !parsed.Ext.Ev802PaidSet || parsed.Ext.Ev802PaidUnlock || parsed.Ext.Ev802XP != 10700 ||
+		!parsed.Ext.Ev516TierSet || parsed.Ext.Ev516Tier != 1 || parsed.Ext.Ev516XP != 18400 {
+		t.Fatalf("unexpected persisted battle pass state: %+v", parsed)
+	}
+
+	unlockTrue := true
+	tierRoyal := 2
+	if _, applied, err := svc.ApplyOp(ctx, CharacterOp{
+		ID:           "op-bp-2",
+		AccountID:    acctID,
+		Action:       "battle_pass",
+		PassTarget:   "all",
+		PassUnlocked: &unlockTrue,
+		PassTier:     &tierRoyal,
+		Reason:       "test battle pass unlock",
+	}); err != nil || !applied {
+		t.Fatalf("battle_pass unlock op failed: applied=%v err=%v", applied, err)
+	}
+	rawEv2, _, _ := store.GetEventUIState(ctx, acctID)
+	_ = json.Unmarshal(rawEv2, &parsed)
+	if !parsed.Ext.Ev802PaidUnlock || parsed.Ext.Ev516Tier != 2 || parsed.Ext.Ev802XP != 10700 {
+		t.Fatalf("unlock op did not preserve XP or set unlock: %+v", parsed)
+	}
 }

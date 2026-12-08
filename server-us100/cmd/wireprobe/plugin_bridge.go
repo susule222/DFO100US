@@ -184,8 +184,12 @@ func (b *wirePluginBackend) ExecAdminOpJSON(opJSON []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if b.gm != nil && op.CharacterID > 0 {
-		b.gm.committed(op.CharacterID)
+	if b.gm != nil {
+		if admin.IsAccountWideAction(op.Action) || op.CharacterID <= 0 {
+			b.gm.committed(0)
+		} else {
+			b.gm.committed(op.CharacterID)
+		}
 	}
 	return json.Marshal(receipt)
 }

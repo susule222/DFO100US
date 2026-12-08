@@ -4,10 +4,11 @@ from __future__ import annotations
 import datetime
 from typing import Dict, List
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QDate, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QDoubleSpinBox,
     QFrame,
     QGridLayout,
@@ -240,6 +241,7 @@ class ActivityCenterPage(QWidget):
         self.tabs.addTab(self._build_protocol_events_tab(), '⚔️ 深渊 / 挑战 / 周常')
         self.tabs.addTab(self._build_mileage_tab(), '💎 积分商城 (Mileage)')
         self.tabs.addTab(self._build_extra_activities_tab(), '🎁 运营福利 & 契约特权')
+        self.tabs.addTab(self._build_battle_pass_tab(), '🎫 通行证管理')
         root.addWidget(self.tabs, 1)
 
         # Bottom action bar
@@ -683,6 +685,212 @@ class ActivityCenterPage(QWidget):
         lay.addStretch()
         return _scroll_container(inner)
 
+    # ---------------- Tab 5: Battle Pass Schedule & Unlock ----------------
+    def _build_pass_schedule_controls(self, grid: QGridLayout, start_row: int, prefix: str, preset_days=(14, 30, 90, 365)):
+        chk = QCheckBox('启用自定义通行证时间（保存并热生效后立即改变游戏内「距结束还有 XXD」）')
+        mode = QComboBox()
+        mode.addItem('按剩余天数（自动续期）', 'days')
+        mode.addItem('指定开始与结束日期', 'dates')
+
+        days_spin = QSpinBox()
+        days_spin.setRange(1, 3650)
+        days_spin.setValue(30)
+        days_spin.setSuffix(' 天')
+
+        today_qd = QDate.currentDate()
+        start_edit = QDateEdit(today_qd)
+        start_edit.setDisplayFormat('yyyy-MM-dd')
+        start_edit.setCalendarPopup(True)
+        end_edit = QDateEdit(today_qd.addDays(30))
+        end_edit.setDisplayFormat('yyyy-MM-dd')
+        end_edit.setCalendarPopup(True)
+
+        preview_lbl = QLabel('当前使用服务端默认窗口（距结束约 13D）')
+        preview_lbl.setStyleSheet('font-size:12px;font-weight:bold;color:#4ade80;border:none;background:transparent;')
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        preset_row.addWidget(days_spin)
+        for d in preset_days:
+            btn = QPushButton(f'{d}天')
+            btn.setObjectName('DarkBtn')
+            btn.clicked.connect(lambda checked=False, val=d, sp=days_spin, md=mode, ck=chk: (
+                ck.setChecked(True), md.setCurrentIndex(0), sp.setValue(val)
+            ))
+            preset_row.addWidget(btn)
+        preset_row.addStretch()
+
+        date_row = QHBoxLayout()
+        date_row.setSpacing(8)
+        date_row.addWidget(QLabel('开始:'))
+        date_row.addWidget(start_edit)
+        date_row.addWidget(QLabel('结束:'))
+        date_row.addWidget(end_edit)
+        date_row.addStretch()
+
+        def _sync_mode_widgets(*_):
+            is_dates = mode.currentData() == 'dates'
+            days_spin.setEnabled(not is_dates)
+            start_edit.setEnabled(is_dates)
+            end_edit.setEnabled(is_dates)
+            self._update_pass_preview(prefix)
+
+        chk.stateChanged.connect(_sync_mode_widgets)
+        mode.currentIndexChanged.connect(_sync_mode_widgets)
+        days_spin.valueChanged.connect(lambda *_: self._update_pass_preview(prefix))
+        start_edit.dateChanged.connect(lambda *_: self._update_pass_preview(prefix))
+        end_edit.dateChanged.connect(lambda *_: self._update_pass_preview(prefix))
+
+        grid.addWidget(chk, start_row, 0, 1, 2)
+        grid.addWidget(QLabel('时间模式:'), start_row + 1, 0)
+        grid.addWidget(mode, start_row + 1, 1)
+        grid.addWidget(QLabel('持续天数:'), start_row + 2, 0)
+        grid.addLayout(preset_row, start_row + 2, 1)
+        grid.addWidget(QLabel('起止日期:'), start_row + 3, 0)
+        grid.addLayout(date_row, start_row + 3, 1)
+        grid.addWidget(QLabel('效果预览:'), start_row + 4, 0)
+        grid.addWidget(preview_lbl, start_row + 4, 1)
+
+        setattr(self, f'{prefix}_sched_chk', chk)
+        setattr(self, f'{prefix}_sched_mode', mode)
+        setattr(self, f'{prefix}_days_spin', days_spin)
+        setattr(self, f'{prefix}_start_edit', start_edit)
+        setattr(self, f'{prefix}_end_edit', end_edit)
+        setattr(self, f'{prefix}_preview_lbl', preview_lbl)
+        _sync_mode_widgets()
+
+    def _build_battle_pass_tab(self) -> QWidget:
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(12)
+
+        # Quick Combined Bar
+        top_card, top_lay = _make_card(
+            '通行证快捷控制（支持在线实时生效 NOTI 108 / 2104 / 2216）',
+            '无需重启服务端：解锁/调级即时推送给在线玩家；修改时间后点击「保存并热生效」即可同步刷新游戏内倒计时',
+        )
+        quick_row = QHBoxLayout()
+        quick_row.setSpacing(8)
+        btn_unlock_all = QPushButton('✨ 一键全部解锁通行证（802 付费 + 516 皇家）')
+        btn_unlock_all.setObjectName('GoldBtn')
+        btn_unlock_all.clicked.connect(lambda: self._apply_battle_pass_op('all', unlocked=True, tier=2, desc='一键解锁全部通行证'))
+        btn_save_pass = QPushButton('💾 保存通行证时间并实时生效')
+        btn_save_pass.setObjectName('DarkBtn')
+        btn_save_pass.clicked.connect(self.save_policy)
+        quick_row.addWidget(btn_unlock_all)
+        quick_row.addWidget(btn_save_pass)
+        quick_row.addStretch()
+        top_lay.addLayout(quick_row)
+        lay.addWidget(top_card)
+
+        # Card 1: Event 802 Blitz Pass (奔雷逐浪通行证)
+        c802, l802 = _make_card(
+            '奔雷逐浪 通行证（活动 802 · 合金通行证）',
+            '对应游戏内「奔雷逐浪 通行证」奖励列与右上角倒计时（NOTI 2104 + NOTI 108 EventInitParam）',
+        )
+        st802_row = QHBoxLayout()
+        st802_row.setSpacing(14)
+        self.blitz_status_lbl = QLabel('付费通行证：已解锁')
+        self.blitz_status_lbl.setStyleSheet('font-weight:bold;color:#4ade80;border:none;background:transparent;')
+        self.blitz_level_lbl = QLabel('通行等级：Lv.1 / 40')
+        self.blitz_level_lbl.setStyleSheet('color:#ffe285;font-weight:bold;border:none;background:transparent;')
+        self.blitz_role_lbl = QLabel('指定角色：未指定（请在游戏内点击「指定角色」）')
+        self.blitz_role_lbl.setStyleSheet('color:#cfc4ae;font-size:12px;border:none;background:transparent;')
+        st802_row.addWidget(self.blitz_status_lbl)
+        st802_row.addWidget(self.blitz_level_lbl)
+        st802_row.addWidget(self.blitz_role_lbl, 1)
+        l802.addLayout(st802_row)
+
+        act802_row = QHBoxLayout()
+        act802_row.setSpacing(8)
+        btn_blitz_unlock = QPushButton('🔓 解锁奔雷逐浪通行证')
+        btn_blitz_unlock.setObjectName('GoldBtn')
+        btn_blitz_unlock.clicked.connect(lambda: self._apply_battle_pass_op('blitz', unlocked=True, desc='解锁奔雷逐浪付费通行证'))
+        btn_blitz_lock = QPushButton('🔒 切回免费档')
+        btn_blitz_lock.setObjectName('DarkBtn')
+        btn_blitz_lock.clicked.connect(lambda: self._apply_battle_pass_op('blitz', unlocked=False, desc='切回奔雷逐浪免费档'))
+        self.blitz_lv_spin = QSpinBox()
+        self.blitz_lv_spin.setRange(1, 40)
+        self.blitz_lv_spin.setPrefix('Lv.')
+        btn_blitz_lv = QPushButton('设置等级')
+        btn_blitz_lv.setObjectName('DarkBtn')
+        btn_blitz_lv.clicked.connect(lambda: self._apply_battle_pass_op('blitz', level=self.blitz_lv_spin.value(), desc=f'设置奔雷逐浪等级 Lv.{self.blitz_lv_spin.value()}'))
+        btn_blitz_max = QPushButton('⚡ 一键满级 (Lv.40)')
+        btn_blitz_max.setObjectName('DarkBtn')
+        btn_blitz_max.clicked.connect(lambda: self._apply_battle_pass_op('blitz', level=40, desc='奔雷逐浪通行证升至满级 Lv.40'))
+        act802_row.addWidget(btn_blitz_unlock)
+        act802_row.addWidget(btn_blitz_lock)
+        act802_row.addSpacing(8)
+        act802_row.addWidget(self.blitz_lv_spin)
+        act802_row.addWidget(btn_blitz_lv)
+        act802_row.addWidget(btn_blitz_max)
+        act802_row.addStretch()
+        l802.addLayout(act802_row)
+
+        g802 = QGridLayout()
+        g802.setHorizontalSpacing(12)
+        g802.setVerticalSpacing(6)
+        self._build_pass_schedule_controls(g802, 0, 'blitz')
+        l802.addLayout(g802)
+        lay.addWidget(c802)
+
+        # Card 2: Event 516 Arad Pass (阿拉德通行证)
+        c516, l516 = _make_card(
+            '阿拉德通行证（活动 516 · Season 11）',
+            '对应游戏内阿拉德通行证免费 / 高级 (Plus) / 皇家 (Royal) 档位与剩余时间（NOTI 2216 + NOTI 108）',
+        )
+        st516_row = QHBoxLayout()
+        st516_row.setSpacing(14)
+        self.arad_status_lbl = QLabel('当前档位：皇家通行证 (Royal)')
+        self.arad_status_lbl.setStyleSheet('font-weight:bold;color:#4ade80;border:none;background:transparent;')
+        self.arad_level_lbl = QLabel('通行等级：Lv.1 / 50')
+        self.arad_level_lbl.setStyleSheet('color:#ffe285;font-weight:bold;border:none;background:transparent;')
+        st516_row.addWidget(self.arad_status_lbl)
+        st516_row.addWidget(self.arad_level_lbl)
+        st516_row.addStretch()
+        l516.addLayout(st516_row)
+
+        act516_row = QHBoxLayout()
+        act516_row.setSpacing(8)
+        btn_arad_royal = QPushButton('👑 解锁皇家通行证 (Royal)')
+        btn_arad_royal.setObjectName('GoldBtn')
+        btn_arad_royal.clicked.connect(lambda: self._apply_battle_pass_op('arad', tier=2, desc='解锁阿拉德皇家通行证 (Royal)'))
+        btn_arad_plus = QPushButton('🔓 解锁高级通行证 (Plus)')
+        btn_arad_plus.setObjectName('DarkBtn')
+        btn_arad_plus.clicked.connect(lambda: self._apply_battle_pass_op('arad', tier=1, desc='解锁阿拉德高级通行证 (Plus)'))
+        btn_arad_free = QPushButton('🔒 切回免费档')
+        btn_arad_free.setObjectName('DarkBtn')
+        btn_arad_free.clicked.connect(lambda: self._apply_battle_pass_op('arad', tier=0, desc='切回阿拉德免费档'))
+        self.arad_lv_spin = QSpinBox()
+        self.arad_lv_spin.setRange(1, 50)
+        self.arad_lv_spin.setPrefix('Lv.')
+        btn_arad_lv = QPushButton('设置等级')
+        btn_arad_lv.setObjectName('DarkBtn')
+        btn_arad_lv.clicked.connect(lambda: self._apply_battle_pass_op('arad', level=self.arad_lv_spin.value(), desc=f'设置阿拉德通行证等级 Lv.{self.arad_lv_spin.value()}'))
+        btn_arad_max = QPushButton('⚡ 一键满级 (Lv.50)')
+        btn_arad_max.setObjectName('DarkBtn')
+        btn_arad_max.clicked.connect(lambda: self._apply_battle_pass_op('arad', level=50, desc='阿拉德通行证升至满级 Lv.50'))
+        act516_row.addWidget(btn_arad_royal)
+        act516_row.addWidget(btn_arad_plus)
+        act516_row.addWidget(btn_arad_free)
+        act516_row.addSpacing(8)
+        act516_row.addWidget(self.arad_lv_spin)
+        act516_row.addWidget(btn_arad_lv)
+        act516_row.addWidget(btn_arad_max)
+        act516_row.addStretch()
+        l516.addLayout(act516_row)
+
+        g516 = QGridLayout()
+        g516.setHorizontalSpacing(12)
+        g516.setVerticalSpacing(6)
+        self._build_pass_schedule_controls(g516, 0, 'arad')
+        l516.addLayout(g516)
+        lay.addWidget(c516)
+
+        lay.addStretch()
+        return _scroll_container(inner)
+
     # ---------------- Data Sync & Actions ----------------
     def activate(self):
         self._load_policy_into_ui()
@@ -764,10 +972,92 @@ class ActivityCenterPage(QWidget):
         self.summer_starts.setText(summer.get('starts_at', ''))
         self.summer_ends.setText(summer.get('ends_at', ''))
 
+        bp = p.get('battle_pass') or {}
+        self._load_pass_schedule('blitz', bp.get('blitz_pass') or {})
+        self._load_pass_schedule('arad', bp.get('arad_pass') or {})
+
+    def _load_pass_schedule(self, prefix: str, sched: dict):
+        chk: QCheckBox = getattr(self, f'{prefix}_sched_chk')
+        mode: QComboBox = getattr(self, f'{prefix}_sched_mode')
+        days_spin: QSpinBox = getattr(self, f'{prefix}_days_spin')
+        start_edit: QDateEdit = getattr(self, f'{prefix}_start_edit')
+        end_edit: QDateEdit = getattr(self, f'{prefix}_end_edit')
+
+        chk.setChecked(bool(sched.get('enabled')))
+        days = int(sched.get('duration_days', 30) or 30)
+        days_spin.setValue(max(1, min(3650, days)))
+        sa = str(sched.get('starts_at') or '').strip()
+        ea = str(sched.get('ends_at') or '').strip()
+        if sa and ea:
+            mode.setCurrentIndex(1)
+            qd_s = QDate.fromString(sa[:10], 'yyyy-MM-dd')
+            qd_e = QDate.fromString(ea[:10], 'yyyy-MM-dd')
+            if qd_s.isValid():
+                start_edit.setDate(qd_s)
+            if qd_e.isValid():
+                end_edit.setDate(qd_e)
+        else:
+            mode.setCurrentIndex(0)
+        self._update_pass_preview(prefix)
+
+    def _collect_pass_schedule(self, prefix: str) -> dict:
+        chk: QCheckBox = getattr(self, f'{prefix}_sched_chk')
+        mode: QComboBox = getattr(self, f'{prefix}_sched_mode')
+        days_spin: QSpinBox = getattr(self, f'{prefix}_days_spin')
+        start_edit: QDateEdit = getattr(self, f'{prefix}_start_edit')
+        end_edit: QDateEdit = getattr(self, f'{prefix}_end_edit')
+        if mode.currentData() == 'dates':
+            return {
+                'enabled': chk.isChecked(),
+                'duration_days': int(days_spin.value()),
+                'starts_at': start_edit.date().toString('yyyy-MM-dd'),
+                'ends_at': end_edit.date().toString('yyyy-MM-dd'),
+            }
+        return {
+            'enabled': chk.isChecked(),
+            'duration_days': int(days_spin.value()),
+            'starts_at': '',
+            'ends_at': '',
+        }
+
+    def _update_pass_preview(self, prefix: str):
+        chk: QCheckBox = getattr(self, f'{prefix}_sched_chk')
+        mode: QComboBox = getattr(self, f'{prefix}_sched_mode')
+        days_spin: QSpinBox = getattr(self, f'{prefix}_days_spin')
+        start_edit: QDateEdit = getattr(self, f'{prefix}_start_edit')
+        end_edit: QDateEdit = getattr(self, f'{prefix}_end_edit')
+        lbl: QLabel = getattr(self, f'{prefix}_preview_lbl')
+
+        if not chk.isChecked():
+            lbl.setText('未启用自定义（沿用服务端默认：距结束约 13D）')
+            lbl.setStyleSheet('font-size:12px;color:#94a3b8;border:none;background:transparent;')
+            return
+        if mode.currentData() == 'dates':
+            d_s = start_edit.date()
+            d_e = end_edit.date()
+            if d_e <= d_s:
+                lbl.setText('结束日期必须晚于开始日期')
+                lbl.setStyleSheet('font-size:12px;font-weight:bold;color:#f87171;border:none;background:transparent;')
+                return
+            today = QDate.currentDate()
+            rem = today.daysTo(d_e)
+            if rem <= 0:
+                lbl.setText(f"{d_s.toString('yyyy-MM-dd')} ~ {d_e.toString('yyyy-MM-dd')}（已到期 / 今日结束）")
+            else:
+                lbl.setText(f"{d_s.toString('yyyy-MM-dd')} ~ {d_e.toString('yyyy-MM-dd')} · 游戏内预计显示：距结束还有 {rem}D")
+            lbl.setStyleSheet('font-size:12px;font-weight:bold;color:#4ade80;border:none;background:transparent;')
+            return
+        d = int(days_spin.value())
+        end_dt = QDate.currentDate().addDays(d).toString('yyyy-MM-dd')
+        lbl.setText(f'持续 {d} 天（至 {end_dt}）· 游戏内预计显示：距结束还有 {d}D')
+        lbl.setStyleSheet('font-size:12px;font-weight:bold;color:#4ade80;border:none;background:transparent;')
+
     def collect_policy(self) -> dict:
         extra = {field: chk.isChecked() for field, chk in self._extra_chks.items()}
         extra['pcbang_bonus_enabled'] = self.pcbang_chk.isChecked()
-        return {
+        prior_extra = (self._policy.get('extra') or {}) if isinstance(self._policy, dict) else {}
+        extra['extended_events_enabled'] = bool(prior_extra.get('extended_events_enabled', True))
+        out = {
             'version': 1,
             'exp_event_enabled': self.exp_chk.isChecked(),
             'exp_multiplier': round(self.exp_spin.value(), 2),
@@ -820,12 +1110,20 @@ class ActivityCenterPage(QWidget):
                 'unstable_rift_bonus': self.contract_rift_chk.isChecked(),
             },
             'extra': extra,
+            'battle_pass': {
+                'blitz_pass': self._collect_pass_schedule('blitz'),
+                'arad_pass': self._collect_pass_schedule('arad'),
+            },
             'summer_attendance': {
                 'enabled': self.summer_chk.isChecked(),
                 'starts_at': self.summer_starts.text().strip(),
                 'ends_at': self.summer_ends.text().strip(),
             },
         }
+        for extra_sched in ('halloween_forest', 'spacetime', 'lotus'):
+            if isinstance(self._policy, dict) and isinstance(self._policy.get(extra_sched), dict):
+                out[extra_sched] = dict(self._policy[extra_sched])
+        return out
 
     def _count_active_toggles(self, p: dict) -> int:
         fp = p.get('fatigue') or {}
@@ -906,6 +1204,40 @@ class ActivityCenterPage(QWidget):
         gd_on = gd_exists and (gd['global']['enabled'] or gd['normal_abyss']['enabled'] or gd['lv100_abyss']['enabled'])
         self.gd_status_lbl.setText('当前状态：全局掉落 / 100级智慧的引导 已开启 ✓' if gd_on else '当前状态：未开启（仅原版掉落）')
 
+        bp = core.battle_pass_state()
+        if not bp.get('has_account'):
+            self.blitz_status_lbl.setText('付费通行证：请先在首页登录账号')
+            self.blitz_status_lbl.setStyleSheet('font-weight:bold;color:#94a3b8;border:none;background:transparent;')
+            self.blitz_level_lbl.setText('通行等级：Lv.- / 40')
+            self.blitz_role_lbl.setText('指定角色：-')
+            self.arad_status_lbl.setText('当前档位：请先在首页登录账号')
+            self.arad_status_lbl.setStyleSheet('font-weight:bold;color:#94a3b8;border:none;background:transparent;')
+            self.arad_level_lbl.setText('通行等级：Lv.- / 50')
+        else:
+            if bp['blitz_unlocked']:
+                self.blitz_status_lbl.setText('付费通行证：已解锁 ✓')
+                self.blitz_status_lbl.setStyleSheet('font-weight:bold;color:#4ade80;border:none;background:transparent;')
+            else:
+                self.blitz_status_lbl.setText('付费通行证：未解锁（仅免费档）')
+                self.blitz_status_lbl.setStyleSheet('font-weight:bold;color:#fbbf24;border:none;background:transparent;')
+            self.blitz_level_lbl.setText(f"通行等级：Lv.{bp['blitz_level']} / 40")
+            if bp['blitz_role_selected']:
+                self.blitz_role_lbl.setText('指定角色：已指定 ✓')
+                self.blitz_role_lbl.setStyleSheet('color:#4ade80;font-size:12px;border:none;background:transparent;')
+            else:
+                self.blitz_role_lbl.setText('指定角色：未指定（请在游戏内点击「指定角色」）')
+                self.blitz_role_lbl.setStyleSheet('color:#fbbf24;font-size:12px;border:none;background:transparent;')
+
+            tier_map = {
+                0: ('当前档位：仅免费档（未解锁）', '#fbbf24'),
+                1: ('当前档位：高级通行证 (Plus) ✓', '#60a5fa'),
+                2: ('当前档位：皇家通行证 (Royal) ✓', '#4ade80'),
+            }
+            t_txt, t_col = tier_map.get(bp['arad_tier'], tier_map[2])
+            self.arad_status_lbl.setText(t_txt)
+            self.arad_status_lbl.setStyleSheet(f'font-weight:bold;color:{t_col};border:none;background:transparent;')
+            self.arad_level_lbl.setText(f"通行等级：Lv.{bp['arad_level']} / 50")
+
     def _enqueue_and_track(self, action: str, payload: dict, reason: str):
         job_id = core.submit_op(action, payload, reason=reason)
         self._last_job_id = job_id
@@ -980,10 +1312,30 @@ class ActivityCenterPage(QWidget):
     def apply_recommended_preset(self):
         pol = core.default_events_policy(active=True)
         # The generic preset should not reschedule a manually configured season.
-        pol['summer_attendance'] = self.collect_policy()['summer_attendance']
+        cur = self.collect_policy()
+        pol['summer_attendance'] = cur['summer_attendance']
+        pol['battle_pass'] = cur['battle_pass']
+        for extra_sched in ('halloween_forest', 'spacetime', 'lotus'):
+            if extra_sched in cur:
+                pol[extra_sched] = cur[extra_sched]
         self._save_and_sync_policy(pol, '一键开启推荐活动并实时同步', '已应用推荐全开预设')
         self._load_policy_into_ui()
         self.refresh_state()
+
+    def _apply_battle_pass_op(self, target: str, unlocked: bool | None = None, tier: int | None = None, level: int | None = None, desc: str = ''):
+        if core.account_id() is None:
+            raise ValueError('请先在登录页登录账号。')
+        payload: dict = {'pass_target': target}
+        rid = self.selected_role_id()
+        if rid:
+            payload['character_id'] = rid
+        if unlocked is not None:
+            payload['pass_unlocked'] = bool(unlocked)
+        if tier is not None:
+            payload['pass_tier'] = int(tier)
+        if level is not None:
+            payload['pass_level'] = int(level)
+        self._enqueue_and_track('battle_pass', payload, desc or '通行证管理操作')
 
     def reset_to_vanilla(self):
         pol = core.default_events_policy(active=False)

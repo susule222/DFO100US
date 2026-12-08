@@ -959,10 +959,64 @@ def _build_413_newbie() -> dict[str, dict[int, Callable[[Image.Image], Image.Ima
 # Event 617: Arcade Legend Online (Legend of Bits)
 # ---------------------------------------------------------------------------
 
-def _build_617_bits() -> dict[str, dict[int, Callable[[Image.Image], Image.Image]]]:
+def _extract_617_clean_icon(hover_im: Image.Image, text_start_y: int) -> Image.Image:
+    """Keep 100% of intact pixel-art icon pixels (incl. bottom rim & 1px outline) while removing English text."""
+    arr = np.asarray(hover_im.convert("RGBA"), dtype=np.uint8).copy()
+    h, w = arr.shape[:2]
+    alpha_on = arr[:, :, 3] > 128
+    max_rgb = arr[:, :, :3].max(axis=2).astype(np.int16)
+    min_rgb = arr[:, :, :3].min(axis=2).astype(np.int16)
+    sat = max_rgb - min_rgb
+
+    is_colored = alpha_on & (sat > 15)
+    is_white_text = alpha_on & (min_rgb >= 170) & (sat <= 15)
+    is_dark_outline = alpha_on & (max_rgb < 75)
+
+    # Seed from intact upper rows (< text_start_y) + all saturated icon pixels below text_start_y
+    core_icon = np.zeros((h, w), dtype=bool)
+    core_icon[:text_start_y, :] = alpha_on[:text_start_y, :] & ~is_white_text[:text_start_y, :]
+    core_icon[text_start_y:, :] = is_colored[text_start_y:, :]
+
+    # 8-neighbor dilation of core_icon
+    pad = np.pad(core_icon, 1, mode="constant", constant_values=False)
+    adj8 = np.zeros((h, w), dtype=bool)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            adj8 |= pad[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+
+    # 4-neighbor dilation of white English glyph cores (their dark stroke must be stripped)
+    pad_w = np.pad(is_white_text, 1, mode="constant", constant_values=False)
+    adj4_white = (
+        pad_w[:-2, 1:-1]
+        | pad_w[2:, 1:-1]
+        | pad_w[1:-1, :-2]
+        | pad_w[1:-1, 2:]
+    )
+
+    keep = np.zeros((h, w), dtype=bool)
+    keep[:text_start_y, :] = alpha_on[:text_start_y, :]
+    keep[text_start_y:, :] = is_colored[text_start_y:, :] | (
+        is_dark_outline[text_start_y:, :] & adj8[text_start_y:, :] & ~adj4_white[text_start_y:, :]
+    )
+    arr[~keep] = (0, 0, 0, 0)
+    return Image.fromarray(arr, "RGBA")
+
+
+def _desaturate_icon(im: Image.Image) -> Image.Image:
+    """Convert an intact icon RGBA image into disabled grayscale matching original frame tone."""
+    arr = np.asarray(im.convert("RGBA"), dtype=np.float32).copy()
+    lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    v = np.clip(lum * 0.88, 0.0, 255.0)
+    arr[:, :, 0] = v
+    arr[:, :, 1] = v
+    arr[:, :, 2] = v
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGBA")
+
+
+def _build_617_bits(backup_dir: Path = DEFAULT_BACKUP_DIR) -> dict[str, dict[int, Callable[[Image.Image], Image.Image]]]:
     q_color = (28, 44, 128, 255)
-    b_fill = (255, 255, 255, 255)
-    b_stroke = (16, 16, 24, 255)
     img: dict[int, Callable[[Image.Image], Image.Image]] = {
         138: make_label_patcher("持有材料不足。", q_color, max_size=12, align="center"),
         139: make_label_patcher("是否切换装备？", q_color, max_size=12, align="center"),
@@ -976,16 +1030,99 @@ def _build_617_bits() -> dict[str, dict[int, Callable[[Image.Image], Image.Image
         147: make_label_patcher("购买道具？", q_color, max_size=11, min_size=9, align="center"),
         159: make_label_patcher("良好", (110, 232, 82, 255), stroke_fill=(20, 48, 16, 255), max_size=11),
     }
-    for idx in (1, 2, 3, 4):
-        img[idx] = make_bottom_label_patcher("结局", box=(0, idx == 4 and 54 or (idx == 3 and 52 or 53), 56, 68), fill=b_fill, stroke_fill=b_stroke, bg_mode="clear", max_size=11)
-    for idx in (5, 6, 7, 8):
-        img[idx] = make_bottom_label_patcher("冒险家", box=(0, 52, 65, 68), fill=b_fill, stroke_fill=b_stroke, bg_mode="clear", max_size=11)
-    for idx in (9, 10, 11, 12):
-        img[idx] = make_bottom_label_patcher("背包", box=(0, 52, 64, 68), fill=b_fill, stroke_fill=b_stroke, bg_mode="clear", max_size=11)
-    for idx in (13, 14, 15, 16):
-        img[idx] = make_bottom_label_patcher("自动狩猎", box=(0, 50, 63, 66), fill=b_fill, stroke_fill=b_stroke, bg_mode="clear", max_size=11)
-    for idx in (17, 18, 19, 20):
-        img[idx] = make_bottom_label_patcher("成就", box=(0, 50, 65, 66), fill=b_fill, stroke_fill=b_stroke, bg_mode="clear", max_size=11)
+
+    # Load clean hover icons once from the pristine backup NPK so icon tips/chins stay 100% intact.
+    src_npk = backup_dir / "sprite_live_event_kor_2021_1021_legendofbits.NPK"
+    if not src_npk.is_file():
+        src_npk = eui.DEFAULT_CLIENT_PACKS / "sprite_live_event_kor_2021_1021_legendofbits.NPK"
+    orig_frames = []
+    if src_npk.is_file():
+        raw_img = atlas.member(src_npk, "sprite/live/event/kor/2021/1021_legendofbits/legendofbits.img")
+        orig_frames = eui.split_img_lenient(raw_img)[0]
+
+    # Per-state typography styles: Normal, Hover (warm gold highlight), Pressed, Disabled
+    state_styles = [
+        # 0: Normal
+        {"gradient_fill": ((255, 255, 255, 255), (224, 232, 246, 255)), "stroke_fill": (18, 20, 30, 255), "shadow": (0, 1, (10, 12, 20, 190))},
+        # 1: Hover
+        {"gradient_fill": ((255, 252, 210, 255), (255, 208, 92, 255)), "stroke_fill": (36, 20, 8, 255), "shadow": (0, 1, (16, 10, 4, 200))},
+        # 2: Pressed
+        {"gradient_fill": ((236, 240, 246, 255), (196, 202, 216, 255)), "stroke_fill": (16, 18, 26, 255), "shadow": (0, 1, (8, 10, 16, 180))},
+        # 3: Disabled
+        {"gradient_fill": ((192, 194, 200, 255), (150, 152, 160, 255)), "stroke_fill": (32, 34, 40, 255), "shadow": (0, 1, (16, 16, 20, 160))},
+    ]
+
+    dock_specs = [
+        ("结局", (1, 2, 3, 4), 58, (0, 0, 0, 0), 4, (3, 1, 5, 3)),
+        ("冒险家", (5, 6, 7, 8), 59, (1, 0, 1, 1), 0, (1, 0, 3, 1)),
+        ("背包", (9, 10, 11, 12), 58, (0, 0, 0, 0), 1, (3, 1, 5, 3)),
+        ("自动狩猎", (13, 14, 15, 16), 58, (0, 0, 0, 0), 1, (3, 1, 5, 3)),
+        ("成就", (17, 18, 19, 20), 56, (0, 0, 0, 0), 0, (3, 1, 5, 3)),
+    ]
+
+    for label, idxs, text_start_y, dy_icons, key_x, key_ys in dock_specs:
+        hover_idx = idxs[1]
+        clean_icon = (
+            _extract_617_clean_icon(orig_frames[hover_idx].image(), text_start_y)
+            if hover_idx < len(orig_frames)
+            else None
+        )
+        gray_icon = _desaturate_icon(clean_icon) if clean_icon is not None else None
+
+        for st_idx, (frame_idx, dy_icon, key_y) in enumerate(zip(idxs, dy_icons, key_ys)):
+            st_style = state_styles[st_idx]
+
+            def _make_dock_fn(
+                _label: str = label,
+                _st_idx: int = st_idx,
+                _dy_icon: int = dy_icon,
+                _key_x: int = key_x,
+                _key_y: int = key_y,
+                _text_start_y: int = text_start_y,
+                _icon: Image.Image | None = gray_icon if st_idx == 3 else clean_icon,
+                _style: dict = st_style,
+            ) -> Callable[[Image.Image], Image.Image]:
+                def _render(im: Image.Image, *, compact_size: int | None = None) -> Image.Image:
+                    w, h = im.size
+                    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+                    if _icon is not None:
+                        out.paste(_icon, (0, _dy_icon))
+                    else:
+                        # Fallback if backup NPK is missing: clear everything below text_start_y
+                        out.paste(im.crop((0, 0, w, min(h, _text_start_y))), (0, 0))
+
+                    # Align all 5 labels to identical canvas band y=56..71 and canvas x center 32.5
+                    box_y0 = max(0, 56 - _key_y)
+                    box_y1 = min(h, 71 - _key_y)
+                    pad_x = max(0, 2 - _key_x)
+                    box = (0, box_y0, max(10, w - pad_x), box_y1)
+                    sz = compact_size if compact_size is not None else 12
+                    sw = 1 if compact_size is not None else 2
+                    eui.draw_fitted_text(
+                        out,
+                        box,
+                        _label,
+                        max_size=sz,
+                        min_size=min(10, sz),
+                        gradient_fill=_style["gradient_fill"],
+                        stroke_fill=_style["stroke_fill"],
+                        stroke_width=sw,
+                        shadow=_style["shadow"],
+                        supersample=(compact_size is None),
+                        align="center",
+                        valign="center",
+                        bold=True,
+                    )
+                    return out
+
+                def _compact(im: Image.Image) -> list[Image.Image]:
+                    return [_render(im, compact_size=11), _render(im, compact_size=10)]
+
+                _render.compact_fallback = _compact  # type: ignore[attr-defined]
+                return _render
+
+            img[frame_idx] = _make_dock_fn()
+
     for idx in (152, 153, 154):
         c = (158, 224, 246, 255) if idx != 154 else (210, 238, 250, 255)
         img[idx] = make_label_patcher("— 开始 —", c, stroke_fill=(14, 42, 82, 255), max_size=12)
@@ -1414,14 +1551,14 @@ def _build_516_aradpass() -> dict[str, dict[int, Callable[[Image.Image], Image.I
 # Unified Build / Preview / Install / Rollback
 # ---------------------------------------------------------------------------
 
-def build_localization_plan() -> dict[str, dict[str, dict[int, Callable[[Image.Image], Image.Image]]]]:
+def build_localization_plan(backup_dir: Path = DEFAULT_BACKUP_DIR) -> dict[str, dict[str, dict[int, Callable[[Image.Image], Image.Image]]]]:
     return {
         "sprite_live_event_kor_2022_0414_presentformintai.NPK": _build_519_mintai(),
         "sprite_live_event_kor_2022_0210_sweetmachine.NPK": _build_514_valentine(),
         "sprite_live_event_kor_2021_1223_assaultready.NPK": _build_320_assault(),
         "sprite_live_event_kor_2022_0707_newroadmap.NPK": _build_518_himan(),
         "sprite_live_event_univ_2022_1108_newbie.NPK": _build_413_newbie(),
-        "sprite_live_event_kor_2021_1021_legendofbits.NPK": _build_617_bits(),
+        "sprite_live_event_kor_2021_1021_legendofbits.NPK": _build_617_bits(backup_dir),
         "sprite_live_event_kor_2021_1216_dalbi.NPK": _build_620_dalbi(),
         "sprite_live_event_kor_2021_0805_festival16.NPK": _build_511_specs("sprite/live/event/kor/2021/0805_festival16/", music_variant=False),
         "sprite_interface2_event_20210805_musicfestival.NPK": _build_511_specs("sprite/interface2/event/20210805_musicfestival/", music_variant=True),
@@ -1436,11 +1573,18 @@ def run_build(
     preview_dir: Path | None = None,
     install: bool = False,
     backup_dir: Path = DEFAULT_BACKUP_DIR,
+    only: list[str] | None = None,
 ) -> dict:
     if install and eui.is_dfo_running():
         raise RuntimeError("检测到 DFO.exe 正在运行，请先关闭客户端再安装 NPK 贴图")
 
-    plan = build_localization_plan()
+    plan = build_localization_plan(backup_dir)
+    if only:
+        want = {name.strip() for name in only if name.strip()}
+        unknown = sorted(want - set(plan))
+        if unknown:
+            raise ValueError(f"未知的 NPK 名称：{unknown}")
+        plan = {k: v for k, v in plan.items() if k in want}
     if preview_dir is not None:
         preview_dir.mkdir(parents=True, exist_ok=True)
     if install:
@@ -1521,11 +1665,12 @@ def main():
     ap.add_argument("--preview-dir", type=Path, default=None, help="Export rendered frames to this folder")
     ap.add_argument("--install", action="store_true", help="Install localized NPKs into client ImagePacks2")
     ap.add_argument("--rollback", action="store_true", help="Restore backed-up original NPKs")
+    ap.add_argument("--only", nargs="*", default=None, help="Restrict build/install to specific NPK filenames")
     args = ap.parse_args()
     if args.rollback:
         res = rollback_all()
     else:
-        res = run_build(preview_dir=args.preview_dir, install=args.install)
+        res = run_build(preview_dir=args.preview_dir, install=args.install, only=args.only)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 

@@ -88,7 +88,7 @@ func CheckScriptedTerminal(c catalog.DungeonCatalog, d catalog.DungeonDefinition
 				count++
 			}
 		}
-		objects, _, _ := parseRoomMeta(script)
+		objects, _, _, _ := parseRoomMeta(script)
 		if count != 1 || objects[object] != 1 {
 			return fmt.Errorf("missing or duplicated scripted terminal fixture/object")
 		}

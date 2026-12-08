@@ -156,17 +156,25 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 			}
 			for _, d := range auctionDeliveries {
 				bodyText := "Your auction material is attached."
-				if d.Gold != 0 {
+				if d.ItemKind == "equipment" {
+					bodyText = "Your auction equipment is attached."
+				} else if d.Gold != 0 {
 					bodyText = "Your auction proceeds are attached."
 				}
-				items = append(items, protocol.PassMailboxListEntry{
+				entry := protocol.PassMailboxListEntry{
 					ID:       d.ID,
 					Template: d.Template,
 					Amount:   d.Count,
 					Gold:     d.Gold,
 					Label:    "Auction",
 					Body:     bodyText,
-				})
+				}
+				if d.ItemKind == "equipment" && d.Template != 0 {
+					row := inventory.EquipmentRow(auctionEquipmentRecord(d.Template, d.Durability, d.Upgrade, d.Equipment))
+					entry.Amount = 1
+					entry.ItemRecord = &row
+				}
+				items = append(items, entry)
 			}
 		}
 		encodeList := func(entries []protocol.PassMailboxListEntry) ([]byte, error) {
@@ -200,12 +208,22 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 		}
 		return []outboundPacket{{"legacy_preview_mailbox_list", 0, protocol.NotiMailboxList, list},
 			{"legacy_preview_mailbox_open", 1, cmd, protocol.PassMailboxOpenOK()}}, nil
-	case protocol.CmdMailboxAttachments:
-		ids, err := protocol.DecodeMailboxAttachments(body)
+	case protocol.CmdMailboxReceive, protocol.CmdMailboxAttachments:
+		var ids []uint64
+		var err error
+		if cmd == protocol.CmdMailboxReceive {
+			ids, err = protocol.DecodeMailboxReceive(body)
+		} else {
+			ids, err = protocol.DecodeMailboxAttachments(body)
+		}
 		if err != nil {
 			return nil, err
 		}
-		if _, err := protocol.MailboxAttachmentsCollected(ids); err != nil {
+		if cmd == protocol.CmdMailboxReceive {
+			if _, err := protocol.MailboxReceiveCollected(ids); err != nil {
+				return nil, err
+			}
+		} else if _, err := protocol.MailboxAttachmentsCollected(ids); err != nil {
 			return nil, err
 		}
 		var legacyIDs, auctionIDs []uint64
@@ -309,7 +327,12 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 				return nil, err
 			}
 		}
-		ack, err := protocol.MailboxAttachmentsCollected(committed)
+		var ack []byte
+		if cmd == protocol.CmdMailboxReceive {
+			ack, err = protocol.MailboxReceiveCollected(committed)
+		} else {
+			ack, err = protocol.MailboxAttachmentsCollected(committed)
+		}
 		if err != nil {
 			return nil, err
 		}

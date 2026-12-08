@@ -78,3 +78,58 @@ func TestLauncherQueueCommitsOnce(t *testing.T) {
 		t.Fatalf("duplicate grant: %+v %v", bag, err)
 	}
 }
+
+func TestDrainAndNotifyBroadcastsAccountWideOps(t *testing.T) {
+	ctx := context.Background()
+	temp := t.TempDir()
+	s, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(temp, "broadcast-inbox.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	account, err := s.DevelopmentAccount(ctx, "inbox-broadcast")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cfgVer = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	role, err := s.CreateCharacter(ctx, storage.Character{AccountID: account, Name: "InboxRole", ConfigVersion: cfgVer, State: json.RawMessage("{}")}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{Store: s}
+	pending := filepath.Join(temp, "pending")
+	if err = os.MkdirAll(pending, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	unlocked := true
+	var gotIDs []int64
+	notify := func(id int64) { gotIDs = append(gotIDs, id) }
+
+	for _, tc := range []struct {
+		name   string
+		charID int64
+	}{
+		{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json", 0},
+		{"cccccccccccccccccccccccccccccccc.json", role.ID},
+	} {
+		raw, _ := json.Marshal(CharacterOp{
+			Action:       "battle_pass",
+			CharacterID:  tc.charID,
+			PassTarget:   "blitz",
+			PassUnlocked: &unlocked,
+		})
+		if err = os.WriteFile(filepath.Join(pending, tc.name), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = DrainAndNotify(temp, svc, account, notify); err != nil {
+			t.Fatalf("DrainAndNotify(%s): %v", tc.name, err)
+		}
+	}
+	if len(gotIDs) != 2 || gotIDs[0] != 0 || gotIDs[1] != 0 {
+		t.Fatalf("expected committed(0) broadcast for both account-wide ops, got %v", gotIDs)
+	}
+}

@@ -6,6 +6,7 @@ import (
 )
 
 const (
+	CmdMailboxReceive     uint16 = 95
 	CmdMailboxOpen        uint16 = 96
 	NotiMailboxList       uint16 = 97
 	CmdMailboxAttachments uint16 = 134
@@ -19,6 +20,7 @@ type PassMailboxListEntry struct {
 	Template, Amount uint32
 	Gold             uint32
 	Label, Body      string
+	ItemRecord       *[CurrentItemRecordSize]byte
 }
 
 func mailPreviewASCII(s string, limit int) bool {
@@ -86,6 +88,10 @@ func previewMailboxFullList(rows []PassMailboxListEntry, maxRows, maxBytes int) 
 		p = add32(p, x.Amount)
 		p = append(p, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 		item := OrdinaryItem(0, x.Template, x.Amount)
+		if x.ItemRecord != nil {
+			item = *x.ItemRecord
+			item[0], item[1] = 0, 0
+		}
 		p = append(p, item[:mailItemSize]...)
 		p = add32(p, 0) // no original-mail warning (0x143FA93D0)
 		p = binary.LittleEndian.AppendUint64(p, x.ID)
@@ -164,4 +170,51 @@ func MailboxAttachmentsCollected(ids []uint64) ([]byte, error) {
 		p = add16(p, 0)
 	}
 	return p, nil
+}
+
+// DecodeMailboxReceive decodes CMD 95 (0x5f, sender 0x143fb4416):
+// u32 count, count * u64 mailID (+ Blowfish 8-byte zero padding).
+func DecodeMailboxReceive(p []byte) ([]uint64, error) {
+	if len(p) < 12 {
+		return nil, fmt.Errorf("short mailbox receive request")
+	}
+	count := binary.LittleEndian.Uint32(p)
+	if count < 1 || count > MailboxAttachmentReplayLimit || !legacyEventSize(p, 4+int(count)*8) {
+		return nil, fmt.Errorf("invalid mailbox receive count or padding")
+	}
+	ids := make([]uint64, count)
+	seen := make(map[uint64]bool, count)
+	for i := range ids {
+		id := binary.LittleEndian.Uint64(p[4+8*i:])
+		if id == 0 || id == ^uint64(0) || seen[id] {
+			return nil, fmt.Errorf("invalid or duplicate mailbox receive ID")
+		}
+		seen[id], ids[i] = true, id
+	}
+	return ids, nil
+}
+
+// MailboxReceiveCollected encodes ACK 95 success (0x1434b33c0):
+// u8 1, u32 count, count * (u64 letterID, u64 attachmentID, u32 resultCode=0).
+func MailboxReceiveCollected(ids []uint64) ([]byte, error) {
+	if len(ids) < 1 || len(ids) > MailboxAttachmentReplayLimit {
+		return nil, fmt.Errorf("invalid mailbox receive reply count")
+	}
+	p := add32([]byte{1}, uint32(len(ids)))
+	seen := make(map[uint64]bool, len(ids))
+	for _, id := range ids {
+		if id == 0 || id == ^uint64(0) || seen[id] {
+			return nil, fmt.Errorf("invalid mailbox receive reply ID")
+		}
+		seen[id] = true
+		p = binary.LittleEndian.AppendUint64(p, id)
+		p = binary.LittleEndian.AppendUint64(p, id)
+		p = add32(p, 0)
+	}
+	return p, nil
+}
+
+// MailboxReceiveRefused encodes ACK 95 refusal (0x1434b3556): u8 0, u16 errCode.
+func MailboxReceiveRefused(code uint16) []byte {
+	return add16([]byte{0}, code)
 }

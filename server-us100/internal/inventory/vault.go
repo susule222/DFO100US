@@ -49,8 +49,9 @@ var PersonalVaultTiers = []uint16{
 }
 
 const (
-	MaxPersonalVaultSlots uint16 = 264
-	MaxAccountVaultSlots  uint16 = 240
+	InitialPersonalVault2Slots uint16 = storage.DefaultPersonalVault2Slots
+	MaxPersonalVaultSlots      uint16 = 264
+	MaxAccountVaultSlots       uint16 = 240
 )
 
 // NextPersonalVaultSlots computes the next valid Personal Safe capacity from
@@ -274,7 +275,8 @@ func (s *VaultService) Bootstrap(ctx context.Context, role storage.Character) ([
 }
 
 // BootstrapAll builds NOTI 13 restore payloads for Personal Safe I (space 2),
-// Personal Safe II (space 0x2d, omitted when 0), and Account Vault (space 0x0c,
+// Personal Safe II (space 0x2d, always restored with minimum InitialPersonalVault2Slots=24
+// so client Safe2Grade is never uninitialized/-1), and Account Vault (space 0x0c,
 // omitted when 0), including all persisted items.
 func (s *VaultService) BootstrapAll(ctx context.Context, role storage.Character) (vault1, vault2, accountVault []byte, err error) {
 	v, e := s.Store.LoadVault(ctx, role.AccountID, role.ID, s.Rules.InitialSlots, s.Rules.SourceSHA256)
@@ -292,15 +294,20 @@ func (s *VaultService) BootstrapAll(ctx context.Context, role storage.Character)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if v.Slots2 > 0 {
-		items2, e := ParseVaultItems(v.Items2)
-		if e != nil {
-			return nil, nil, nil, e
-		}
-		vault2, err = protocol.US224PersonalVault2Restore(v.Slots2, VaultRows(items2))
-		if err != nil {
-			return nil, nil, nil, err
-		}
+	slots2 := v.Slots2
+	if slots2 == 0 {
+		slots2 = InitialPersonalVault2Slots
+	}
+	if !s.Rules.allows(slots2) {
+		return nil, nil, nil, fmt.Errorf("vault2 capacity %d invalid", slots2)
+	}
+	items2, e := ParseVaultItems(v.Items2)
+	if e != nil {
+		return nil, nil, nil, e
+	}
+	vault2, err = protocol.US224PersonalVault2Restore(slots2, VaultRows(items2))
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	if av, aerr := s.Store.LoadAccountVault(ctx, role.AccountID); aerr == nil && av.Slots > 0 {
 		accItems, e := ParseVaultItems(av.Items)

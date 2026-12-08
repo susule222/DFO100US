@@ -411,6 +411,7 @@ func main() {
 	rosterMarkers := flag.Bool("roster-markers", false, "fill unknown roster fields with distinct markers (semantic recovery only)")
 	rosterLayoutProbe := flag.Bool("roster-layout-probe", false, "send explicit post-name roster bytes per row to bisect the portrait field (semantic recovery only)")
 	townAuctionPilot := flag.Bool("town-auction-pilot", false, "enable the isolated fixed-price material market and its dedicated mailbox")
+	townAuctionAI := flag.Bool("town-auction-ai", false, "enable AI dummy auction sellers/buyers and full auction hall rules (requires -town-auction-pilot)")
 	flag.Parse()
 	if *legacyClientDir != "" {
 		legacyClientDirOverride = *legacyClientDir
@@ -1369,6 +1370,7 @@ func main() {
 		"dynamic_keys":       *dynamicKeys,
 		"launcher_gm":        *gmDir != "",
 		"town_auction_pilot": *townAuctionPilot,
+		"town_auction_ai":    *townAuctionPilot && (*townAuctionAI || (*legacyLiveEnable && !explicitFlags["town-auction-ai"])),
 		"online_item_grants": *gmDir != "",
 		"character_gm":       *gmDir != "",
 		"avatar_gm":          *gmDir != "",
@@ -1394,6 +1396,15 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Println(string(ready))
+	townAuctionAIEnabled := *townAuctionPilot && (*townAuctionAI || (*legacyLiveEnable && !explicitFlags["town-auction-ai"]))
+	var auctionAIMarket *townAuctionAIMarket
+	if townAuctionAIEnabled && characters != nil && characters.Store != nil {
+		auctionAIMarket = newTownAuctionAIMarket(characters.Store, lootService, characters.Equipment)
+		aiCtx, aiCancel := context.WithCancel(context.Background())
+		defer aiCancel()
+		startTownAuctionAIWorker(aiCtx, auctionAIMarket)
+		log.Printf("town auction AI dummy market active (items=%d, 5%% commission, 1%% deposit)", len(auctionAIMarket.catalog.items))
+	}
 	var townAuctionRoleWriters sync.Map // one gateway session may mutate a pilot role at a time
 	serveConn := func(c net.Conn, serverID uint32, chID uint32, chName string, chRaw []byte) {
 		defer c.Close()
@@ -1452,7 +1463,7 @@ func main() {
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket}
 			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
 			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
 				ov := legacyPreviewPolicy
@@ -1994,7 +2005,7 @@ func main() {
 				}
 				continue
 			}
-			if frame.Type == 1 && (frame.ID == protocol.CmdMailboxOpen || frame.ID == protocol.CmdMailboxAttachments) &&
+			if frame.Type == 1 && (frame.ID == protocol.CmdMailboxReceive || frame.ID == protocol.CmdMailboxOpen || frame.ID == protocol.CmdMailboxAttachments) &&
 				worldState.legacyMailboxEnabled() {
 				if !verified || !bootstrapped || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
 					continue
@@ -2004,6 +2015,11 @@ func main() {
 				cancel()
 				if err != nil {
 					event(map[string]any{"kind": "legacy_preview_mailbox_refused", "id": frame.ID, "reason": err.Error()})
+					if frame.ID == protocol.CmdMailboxReceive {
+						if sendPayload(1, protocol.CmdMailboxReceive, protocol.MailboxReceiveRefused(1)) != nil {
+							return
+						}
+					}
 					continue
 				}
 				for _, p := range plan {
@@ -2072,7 +2088,9 @@ func main() {
 				continue
 			}
 			if frame.Type == 1 && (frame.ID == protocol.CmdEventAction || frame.ID == protocol.CmdEventQuery) {
-				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+				inWorldReady := verified && bootstrapped && characters != nil && worldState != nil && lootService != nil && selectedCharacterID != 0 && worldState.role.ID == selectedCharacterID && worldState.role.AccountID == developmentAccount
+				charSelectPassReady := verified && bootstrapped && characters != nil && worldState != nil && selectedCharacterID == 0 && worldState.account == developmentAccount && frame.ID == protocol.CmdEventQuery
+				if !inWorldReady && !charSelectPassReady {
 					continue
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -4752,6 +4770,25 @@ func main() {
 					return
 				}
 				event(map[string]any{"kind": "character_response", "id": id, "bytes": len(response), "payload": len(payload), "roster_pad": protocol.RosterRowPad, "hex": hex.EncodeToString(response)})
+				if frame.ID == 8 && userInfoMode == 2 && kind == 0 && worldState != nil {
+					if passPkts := worldState.characterSelectPassPackets(time.Now()); len(passPkts) > 0 {
+						netPlan := make([]network.OutboundPacket, len(passPkts))
+						for i, p := range passPkts {
+							netPlan[i] = network.OutboundPacket{
+								Name:    p.Name,
+								Kind:    p.Kind,
+								ID:      p.ID,
+								Payload: p.Payload,
+							}
+						}
+						if e := netSess.SendBatch(netPlan, func(p network.PreparedPacket) {
+							event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+						}); e != nil {
+							event(map[string]any{"kind": "character_select_pass_sync_failed", "error": e.Error()})
+							return
+						}
+					}
+				}
 				// Development knob: re-send the same reply inside the SAME
 				// connection. The client parses a repeated roster into the
 				// buffers it already holds (the parse allocates nothing), which

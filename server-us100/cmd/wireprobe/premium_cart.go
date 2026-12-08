@@ -180,12 +180,13 @@ func vaultUpgradeTarget(template uint32) (byte, uint16, bool) {
 		return vaultUpgradeSafe1, inventory.MaxPersonalVaultSlots, true
 	}
 
-	// Personal Safe II (0x142a3f4ab..0x142a3f514: 10333724 unlock, 10333160..10333174 tiers 1..15)
+	// Personal Safe II (0x142a3f4ab..0x142a3f514: 10333724 upgrades 8->24,
+	// 10333160..10333174 upgrade tiers 1..15 -> 40..264).
 	if template == 10333724 {
-		return vaultUpgradeSafe2, 8, true
+		return vaultUpgradeSafe2, 24, true
 	}
 	if template >= 10333160 && template <= 10333174 {
-		tier := uint16(template-10333160) + 1
+		tier := uint16(template-10333160) + 2
 		return vaultUpgradeSafe2, 8 + tier*16, true
 	}
 

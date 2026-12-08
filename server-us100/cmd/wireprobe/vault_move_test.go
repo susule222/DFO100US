@@ -11,6 +11,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -273,5 +275,183 @@ func TestVaultMoveLiveCaptureSafe1Safe2AccountVaultShareAndSort(t *testing.T) {
 	}
 	if len(sortPlan) < 2 || sortPlan[0].ID != 13 || binary.LittleEndian.Uint16(sortPlan[0].Payload[5:7]) != 2 {
 		t.Fatalf("expected Safe I sort restore with item moved to slot 2, got %+v", sortPlan)
+	}
+}
+
+func TestFreshAndLegacySafe2AutoInitMoveSortAndRestore(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "vault_safe2.db")
+	store, err := storage.Open(ctx, storage.Config{DBPath: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.DevelopmentAccount(ctx, "safe2-autoinit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join("..", "..", "configs")
+	vaultRules, err := inventory.LoadVaultRules(filepath.Join(cfg, "vault.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat, err := catalog.LoadLoot(filepath.Join(cfg, "us100", "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules, err := inventory.LoadBagRules(filepath.Join(cfg, "us100", "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver := lootCat.Source.Checksum
+
+	// Case A: fresh character without any UpgradePersonal(..., 1, ...) call.
+	roleFresh, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     account,
+		Name:          "FreshSafe2",
+		Profession:    0,
+		ConfigVersion: ver,
+		State: json.RawMessage(`{
+			"level": 100,
+			"inventory": {
+				"version": "ordinary-bag-v1",
+				"items": [{"slot": 121, "Template": 10327281, "Amount": 50}],
+				"equipment": [{"slot": 10, "template": 100180873, "durability": 35, "upgrade": 12, "amplify_type": 1, "amplify_value": 45}]
+			}
+		}`),
+	}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vaultSvc := &inventory.VaultService{Store: store, Rules: vaultRules}
+	wearSvc := &inventory.WearService{Store: store, BagRules: bagRules}
+	wFresh := &worldSession{
+		account:    account,
+		role:       roleFresh,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+		vaults:     vaultSvc,
+	}
+	var eqSess equipmentSession
+
+	// Direct deposit into Safe II slot 5 (0x2d) on a brand-new character.
+	depEq := encodeMove19(0, 10, 100180873, 1, protocol.PersonalVault2Space, 5, 0)
+	if _, err = eqSess.handle(wearSvc, wFresh, depEq, append([]byte("fresh-safe2-dep"), depEq...)); err != nil {
+		t.Fatalf("fresh Safe II equipment deposit failed: %v", err)
+	}
+	// Same-space Safe II drag using live client empty-source ordering: src=slot 12 (empty), dst=slot 5 (item).
+	dragS2 := encodeMove19(protocol.PersonalVault2Space, 12, 0, 0, protocol.PersonalVault2Space, 5, 100180873)
+	if _, err = eqSess.handle(wearSvc, wFresh, dragS2, append([]byte("fresh-safe2-drag"), dragS2...)); err != nil {
+		t.Fatalf("fresh Safe II drag failed: %v", err)
+	}
+	// Sort Safe II (CMD 20) slot 12 -> slot 0.
+	sortPlain := make([]byte, 8)
+	sortPlain[0] = protocol.PersonalVault2Space
+	binary.LittleEndian.PutUint16(sortPlain[2:4], 1)
+	binary.LittleEndian.PutUint16(sortPlain[4:6], 12)
+	binary.LittleEndian.PutUint16(sortPlain[6:8], 0)
+	if _, sortPlan, space, err := sortInventoryWithVaults(ctx, store, vaultSvc, account, wFresh.role, []byte("sort-safe2"), sortPlain); err != nil || space != protocol.PersonalVault2Space || len(sortPlan) == 0 {
+		t.Fatalf("Safe II sort failed: space=%d err=%v plan=%+v", space, err, sortPlan)
+	}
+	// Reconnect BootstrapAll restores Safe II=24 slots with equipment at slot 0 and exact upgrade/amp stats.
+	_, v2Fresh, _, err := vaultSvc.BootstrapAll(ctx, wFresh.role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v2Fresh) != 5+0xb1 || v2Fresh[0] != protocol.PersonalVault2Space ||
+		binary.LittleEndian.Uint16(v2Fresh[1:3]) != inventory.InitialPersonalVault2Slots ||
+		binary.LittleEndian.Uint16(v2Fresh[3:5]) != 1 ||
+		binary.LittleEndian.Uint16(v2Fresh[5:7]) != 0 ||
+		binary.LittleEndian.Uint32(v2Fresh[7:11]) != 100180873 ||
+		v2Fresh[15] != 12 || v2Fresh[24] != 1 || binary.LittleEndian.Uint16(v2Fresh[25:27]) != 45 {
+		t.Fatalf("unexpected fresh Safe II BootstrapAll restore: hex=%x", v2Fresh)
+	}
+
+	// Case B: legacy character row with slots=264, slots2=0 (omitted slots2) auto-backfills to 24 slots.
+	roleLegacy, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     account,
+		Name:          "LegacySafe2",
+		Profession:    0,
+		ConfigVersion: ver,
+		State: json.RawMessage(`{
+			"level": 100,
+			"inventory": {
+				"version": "ordinary-bag-v1",
+				"items": [{"slot": 121, "Template": 10327281, "Amount": 25}]
+			}
+		}`),
+	}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = vaultSvc.UpgradePersonal(ctx, roleLegacy, 0, 264); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+
+	// Overwrite legacy row in temp dbPath to mimic pre-fix character_vaults (slots=264, slots2=0 omitted).
+	rawDB, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dbDoc struct {
+		Magic    string                     `json:"magic"`
+		Version  int                        `json:"version"`
+		Revision int64                      `json:"revision"`
+		Tables   map[string]json.RawMessage `json:"tables"`
+	}
+	if err = json.Unmarshal(rawDB, &dbDoc); err != nil {
+		t.Fatal(err)
+	}
+	var vaultsMap map[string]map[string]any
+	if err = json.Unmarshal(dbDoc.Tables["character_vaults"], &vaultsMap); err != nil {
+		t.Fatal(err)
+	}
+	legacyKey := fmt.Sprintf("%d", roleLegacy.ID)
+	delete(vaultsMap[legacyKey], "slots2")
+	delete(vaultsMap[legacyKey], "items2")
+	dbDoc.Tables["character_vaults"], err = json.Marshal(vaultsMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patchedDB, err := json.Marshal(dbDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(dbPath, patchedDB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store2, err := storage.Open(ctx, storage.Config{DBPath: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store2.Close()
+	if err = store2.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	vaultSvc2 := &inventory.VaultService{Store: store2, Rules: vaultRules}
+	wearSvc2 := &inventory.WearService{Store: store2, BagRules: bagRules}
+	_, v2Legacy, _, err := vaultSvc2.BootstrapAll(ctx, roleLegacy)
+	if err != nil {
+		t.Fatalf("legacy BootstrapAll failed: %v", err)
+	}
+	if len(v2Legacy) != 5 || v2Legacy[0] != protocol.PersonalVault2Space ||
+		binary.LittleEndian.Uint16(v2Legacy[1:3]) != inventory.InitialPersonalVault2Slots {
+		t.Fatalf("expected legacy Safe II backfilled to %d slots, got %x", inventory.InitialPersonalVault2Slots, v2Legacy)
+	}
+	wLegacy := &worldSession{
+		account:    account,
+		role:       roleLegacy,
+		characters: &character.Service{Store: store2},
+		loot:       &loot.Service{Store: store2, Catalog: lootCat, BagRules: bagRules},
+		vaults:     vaultSvc2,
+	}
+	depStackS2 := encodeMove19(0, 121, 10327281, 25, protocol.PersonalVault2Space, 23, 0)
+	if _, err = eqSess.handle(wearSvc2, wLegacy, depStackS2, append([]byte("legacy-safe2-dep"), depStackS2...)); err != nil {
+		t.Fatalf("legacy Safe II stack deposit failed: %v", err)
 	}
 }

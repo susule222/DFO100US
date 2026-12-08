@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -377,6 +378,86 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		t.Fatalf("802 free claim failed: %v", err)
 	}
 	assertHasNoti14("802 free claim", pkts802)
+
+	// Verify Battle Pass custom schedule (NOTI 108 Start/End + EventInitParam) & unlock gating for 802 / 516
+	polPass := pol
+	polPass.BattlePass.BlitzPass = events.BattlePassSchedule{Enabled: true, DurationDays: 45}
+	polPass.BattlePass.AradPass = events.BattlePassSchedule{Enabled: true, StartsAt: "2026-12-01", EndsAt: "2027-01-31"}
+	evBody, err := buildActiveEventsPayload(polPass, now)
+	if err != nil {
+		t.Fatalf("buildActiveEventsPayload: %v", err)
+	}
+	wantBlitzStart, wantBlitzEnd := polPass.BattlePass.BlitzPass.ResolveWindow(now, 0, 0)
+	// ActiveEventEntry for 802 carries StartTime/EndTime and EventInitParam for 802 carries [blitzStart, blitzEnd].
+	wantInitBytes := make([]byte, 10)
+	binary.LittleEndian.PutUint16(wantInitBytes[0:2], uint16(protocol.EventIDNewCharacterPass))
+	binary.LittleEndian.PutUint32(wantInitBytes[2:6], uint32(wantBlitzStart))
+	binary.LittleEndian.PutUint32(wantInitBytes[6:10], uint32(wantBlitzEnd))
+	if !bytes.Contains(evBody, wantInitBytes) {
+		t.Fatalf("NOTI 108 missing custom EventInitParam for 802 (%d..%d)", wantBlitzStart, wantBlitzEnd)
+	}
+	wantCalWin := make([]byte, 8)
+	binary.LittleEndian.PutUint32(wantCalWin[0:4], uint32(wantBlitzStart))
+	binary.LittleEndian.PutUint32(wantCalWin[4:8], uint32(wantBlitzEnd))
+	if !bytes.Contains(evBody, wantCalWin) {
+		t.Fatalf("NOTI 108 missing custom calendar window for 802 (%d..%d)", wantBlitzStart, wantBlitzEnd)
+	}
+
+	// Locking 802 sets NOTI 2104 Control=0 and blocks paid-track claims; unlocking restores Control=1 and allows claim.
+	stPass := w.loadEventUIState(tCmd)
+	stPass.Ext.Ev802XP = 20700
+	stPass.Ext.Ev802PaidSet = true
+	stPass.Ext.Ev802PaidUnlock = false
+	stPass.Ext.Ev802PaidMask = 0
+	stPass.Ext.Ev516XP = 50000
+	stPass.Ext.Ev516TierSet = true
+	stPass.Ext.Ev516Tier = 0
+	stPass.Ext.Ev516PlusMask = 0
+	stPass.Ext.Ev516RoyalMask = 0
+	if err := w.saveEventUIState(stPass); err != nil {
+		t.Fatalf("saveEventUIState: %v", err)
+	}
+	if p802Locked := ev802StatusPacket(stPass.Ext); p802Locked.Payload[0] != 0 {
+		t.Fatalf("expected locked 802 Control=0, got %d", p802Locked.Payload[0])
+	}
+	pkts802PaidBlocked, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(802, 1, 1), tCmd)
+	if err != nil {
+		t.Fatalf("802 locked paid claim err: %v", err)
+	}
+	for _, p := range pkts802PaidBlocked {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("locked 802 paid claim unexpectedly granted NOTI 14")
+		}
+	}
+	pkts516PaidBlocked, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(516, 1, 2), tCmd)
+	if err != nil {
+		t.Fatalf("516 locked plus claim err: %v", err)
+	}
+	for _, p := range pkts516PaidBlocked {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("free-tier 516 plus claim unexpectedly granted NOTI 14")
+		}
+	}
+
+	stPass.Ext.Ev802PaidUnlock = true
+	stPass.Ext.Ev516Tier = 1
+	_ = w.saveEventUIState(stPass)
+	if p802Unlocked := ev802StatusPacket(stPass.Ext); p802Unlocked.Payload[0] != 1 {
+		t.Fatalf("expected unlocked 802 Control=1, got %d", p802Unlocked.Payload[0])
+	}
+	if p516Plus := ev516StatusPacket(stPass.Ext); p516Plus.Payload[0] != 1 {
+		t.Fatalf("expected 516 Plus Prefix[0]=1, got %d", p516Plus.Payload[0])
+	}
+	pkts802PaidOK, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(802, 1, 1), tCmd)
+	if err != nil {
+		t.Fatalf("802 unlocked paid claim err: %v", err)
+	}
+	assertHasNoti14("802 unlocked paid claim", pkts802PaidOK)
+	pkts516PlusOK, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(516, 1, 2), tCmd)
+	if err != nil {
+		t.Fatalf("516 Plus claim err: %v", err)
+	}
+	assertHasNoti14("516 Plus claim", pkts516PlusOK)
 
 	// 5. Event 620 weekly playtime claim via CMD 680 [620, 3, 0] reaches target at >=2h, emits NOTI 14 + NOTI 2162, and ignores duplicate week claims.
 	later := now.Add(130 * time.Minute)

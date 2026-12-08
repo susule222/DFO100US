@@ -61,6 +61,7 @@ type worldSession struct {
 	lastSyncedPremium         map[byte]uint64
 	lastSyncedPremiumInit     bool
 	lastSyncedEvents          string
+	lastSyncedPassSig         string
 	lastSyncedCompletedQuests int
 	lastSyncedCompletedInit   bool
 	eventLastTickAt           time.Time
@@ -70,6 +71,7 @@ type worldSession struct {
 	summerMailboxCandidate         bool // queue 612 rewards for the disposable batch inbox
 	legacyPassMailFlows            []storage.LegacyPassFlow
 	townAuctionEnabled             bool // merge town material auction deliveries into unified mailbox
+	townAuctionAI                  *townAuctionAIMarket
 
 	halloween                 *halloweenRuntime
 	halloweenPermit           halloweenGatePermit

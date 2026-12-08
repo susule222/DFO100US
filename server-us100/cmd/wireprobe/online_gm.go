@@ -18,10 +18,11 @@ import (
 // Only the connection owner modifies worldSession or writes inventory packets.
 // The inbox worker only invalidates snapshots; one wakeup covers any number of commits.
 type gmSessions struct {
-	mu         sync.Mutex
-	version    uint64
-	lastChange map[int64]uint64
-	members    map[chan struct{}]int64
+	mu            sync.Mutex
+	version       uint64
+	lastBroadcast uint64
+	lastChange    map[int64]uint64
+	members       map[chan struct{}]int64
 }
 
 func (s *gmSessions) beforeSelect() uint64 {
@@ -50,8 +51,8 @@ func (s *gmSessions) bind(ch chan struct{}, id int64, since uint64) {
 		s.members = make(map[chan struct{}]int64)
 	}
 	s.members[ch] = id
-	// A grant can commit after the entry snapshot but before entry finishes.
-	if s.lastChange[id] > since {
+	// A grant or account-wide op can commit after the entry snapshot but before entry finishes.
+	if s.lastChange[id] > since || s.lastBroadcast > since {
 		gmWake(ch)
 	}
 }
@@ -59,6 +60,13 @@ func (s *gmSessions) committed(id int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.version++
+	if id <= 0 {
+		s.lastBroadcast = s.version
+		for ch := range s.members {
+			gmWake(ch)
+		}
+		return
+	}
 	if s.lastChange == nil {
 		s.lastChange = make(map[int64]uint64)
 	}
@@ -521,6 +529,26 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 						}
 					}
 				}
+			}
+		}
+		if pol.Extra.ExtendedEventsEnabled {
+			st := w.loadEventUIState(now)
+			sig := passSyncSignature(st.Ext)
+			if w.lastSyncedPassSig != "" && sig != w.lastSyncedPassSig {
+				for _, pkt := range []outboundPacket{
+					ev516StatusPacket(st.Ext),
+					ev516AuxPacket(st.Ext),
+					ev802StatusPacket(st.Ext),
+				} {
+					if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+						return err
+					}
+					event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
+				}
+				event(map[string]any{"kind": "gm_battle_pass_synced", "character_id": id, "sig": sig})
+				w.lastSyncedPassSig = sig
+			} else if w.lastSyncedPassSig == "" {
+				w.lastSyncedPassSig = sig
 			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

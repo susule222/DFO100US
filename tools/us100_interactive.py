@@ -356,6 +356,8 @@ def main():
             addr = ipaddress.ip_address(LISTEN_HOST)
             if addr.is_loopback or addr.is_unspecified:
                 cmd.append('-town-auction-pilot')
+                if os.environ.get('TOWN_AUCTION_AI', '1') != '0':
+                    cmd.append('-town-auction-ai')
                 log('town material auction enabled (%s)' % LISTEN_HOST)
             else:
                 log('town material auction skipped: listen host %s is neither loopback nor wildcard' % LISTEN_HOST)

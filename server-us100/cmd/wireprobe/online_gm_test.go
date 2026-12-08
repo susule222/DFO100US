@@ -128,3 +128,83 @@ func TestOnlineGMCommitAndRefresh(t *testing.T) {
 		t.Fatal("rejected grant signaled success")
 	}
 }
+
+func TestGMAccountBroadcastWakesAllActiveSessions(t *testing.T) {
+	var s gmSessions
+	ch1, ch2 := make(chan struct{}, 1), make(chan struct{}, 1)
+	before := s.beforeSelect()
+	s.bind(ch1, 39, before)
+	s.bind(ch2, 40, before)
+
+	// Broadcast committed(0) wakes all bound sessions regardless of character ID,
+	// and wakes sessions completing selection concurrently after the commit.
+	s.committed(0)
+	if len(ch1) != 1 || len(ch2) != 1 {
+		t.Fatalf("expected committed(0) to wake both active sessions, got ch1=%d ch2=%d", len(ch1), len(ch2))
+	}
+	<-ch1
+	<-ch2
+	late := make(chan struct{}, 1)
+	s.bind(late, 41, before)
+	if len(late) != 1 {
+		t.Fatalf("expected late-binding session to inherit missed broadcast, got len=%d", len(late))
+	}
+
+	// DrainAndNotify with account-wide action (battle_pass) wakes bound online role
+	// both when CharacterID is omitted (0) and when targeting a different CharacterID (999).
+	dir := t.TempDir()
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "broadcast.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.DevelopmentAccount(ctx, "gm-broadcast-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cfgVer = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	role, err := store.CreateCharacter(ctx, storage.Character{AccountID: account, Name: "OnlineRole", ConfigVersion: cfgVer, State: json.RawMessage("{}")}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRole, err := store.CreateCharacter(ctx, storage.Character{AccountID: account, Name: "OtherRole", ConfigVersion: cfgVer, State: json.RawMessage("{}")}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hub gmSessions
+	onlineCh := make(chan struct{}, 1)
+	hub.bind(onlineCh, role.ID, hub.beforeSelect())
+	svc := admin.Service{Store: store}
+	if err = os.Mkdir(filepath.Join(dir, "pending"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	unlocked := true
+	for _, tc := range []struct {
+		key    string
+		charID int64
+	}{
+		{"11111111111111111111111111111111", 0},
+		{"22222222222222222222222222222222", otherRole.ID},
+	} {
+		b, _ := json.Marshal(admin.CharacterOp{
+			Action:       "battle_pass",
+			CharacterID:  tc.charID,
+			PassTarget:   "blitz",
+			PassUnlocked: &unlocked,
+		})
+		if err = os.WriteFile(filepath.Join(dir, "pending", tc.key+".json"), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = admin.DrainAndNotify(dir, &svc, account, hub.committed); err != nil {
+			t.Fatalf("DrainAndNotify(%d): %v", tc.charID, err)
+		}
+		if len(onlineCh) != 1 {
+			t.Fatalf("expected battle_pass op (charID=%d) to wake bound role %d", tc.charID, role.ID)
+		}
+		<-onlineCh
+	}
+}

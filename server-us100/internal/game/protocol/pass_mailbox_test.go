@@ -141,3 +141,43 @@ func TestPassMailboxFitsAllFourPreviewSources(t *testing.T) {
 		t.Fatal("4165 expanded preview accepted an unbounded row count")
 	}
 }
+
+func TestMailboxReceiveCMD95AndACK95(t *testing.T) {
+	// Exact live capture from events.jsonl: 2 mail IDs padded to 24 bytes.
+	raw := []byte{
+		0x02, 0x00, 0x00, 0x00,
+		0xb4, 0x07, 0x36, 0x8a, 0x19, 0xc5, 0x55, 0x53,
+		0xed, 0x4a, 0x52, 0x63, 0x3c, 0x4d, 0xbe, 0x1f,
+		0x00, 0x00, 0x00, 0x00,
+	}
+	ids, err := DecodeMailboxReceive(raw)
+	if err != nil {
+		t.Fatalf("DecodeMailboxReceive: %v", err)
+	}
+	if len(ids) != 2 || ids[0] != 6004922391652075444 || ids[1] != 2287350582510504685 {
+		t.Fatalf("unexpected decoded IDs: %v", ids)
+	}
+
+	ack, err := MailboxReceiveCollected(ids)
+	if err != nil {
+		t.Fatalf("MailboxReceiveCollected: %v", err)
+	}
+	if len(ack) != 1+4+2*20 || ack[0] != 1 || binary.LittleEndian.Uint32(ack[1:5]) != 2 {
+		t.Fatalf("unexpected ACK 95 frame header: len=%d bytes=%x", len(ack), ack[:5])
+	}
+	for i, want := range ids {
+		off := 5 + i*20
+		if gotLetter := binary.LittleEndian.Uint64(ack[off:]); gotLetter != want {
+			t.Fatalf("entry %d letterID = %d, want %d", i, gotLetter, want)
+		}
+		if gotAttach := binary.LittleEndian.Uint64(ack[off+8:]); gotAttach != want {
+			t.Fatalf("entry %d attachID = %d, want %d", i, gotAttach, want)
+		}
+		if gotErr := binary.LittleEndian.Uint32(ack[off+16:]); gotErr != 0 {
+			t.Fatalf("entry %d errCode = %d, want 0", i, gotErr)
+		}
+	}
+	if ref := MailboxReceiveRefused(3); !bytes.Equal(ref, []byte{0, 3, 0}) {
+		t.Fatalf("unexpected ACK 95 refused bytes: %x", ref)
+	}
+}

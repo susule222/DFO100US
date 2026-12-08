@@ -1033,6 +1033,12 @@ func (w *worldSession) onInteractiveEventEquipUpgrade(now time.Time) []outboundP
 // (0x2a9 query/reset) across all active US100 event windows with strict
 // step-by-step prerequisite enforcement.
 func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, plaintext []byte, now time.Time) ([]outboundPacket, error) {
+	if w != nil && w.role.ID == 0 {
+		if pkts, handled, err := w.handleCharacterSelectEventCommand(cmdID, plaintext, now); handled {
+			return pkts, err
+		}
+		return nil, fmt.Errorf("world session not ready for event command %d", cmdID)
+	}
 	if w == nil || w.characters == nil || w.loot == nil || w.role.ID == 0 {
 		return nil, fmt.Errorf("world session not ready for event command %d", cmdID)
 	}

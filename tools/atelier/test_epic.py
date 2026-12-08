@@ -271,7 +271,17 @@ class EpicChecks(unittest.TestCase):
     def test_activity_center_page_toggles_and_ops(self):
         w=self.w
         orig_submit=core.submit_op
+        # Seed pre-existing seasonal schedules so we verify save_events_policy preserves them
+        core.atomic(self.data/'events.json',{
+            'version':1,
+            'extra':{'extended_events_enabled':True},
+            'halloween_forest':{'enabled':True,'starts_at':'2026-12-01T08:00:00+08:00','ends_at':'2026-12-22T08:00:00+08:00'},
+            'spacetime':{'enabled':True,'starts_at':'2026-12-01T08:00:00+08:00','ends_at':'2026-12-22T08:00:00+08:00'},
+            'lotus':{'enabled':True,'starts_at':'2026-12-01T08:00:00+08:00','ends_at':'2026-12-22T08:00:00+08:00'},
+        })
+        w.activity_page._load_policy_into_ui()
         with patch.object(core,'submit_op',side_effect=lambda a,p,reason='':orig_submit(a,p,reason=reason,directory=self.data)), \
+             patch.object(core,'account_id',return_value=1), \
              patch.object(core,'account_mileage',return_value=500), \
              patch.object(core,'account_contracts',return_value={118:86400*7}), \
              patch.object(QMessageBox,'question',return_value=QMessageBox.Yes):
@@ -323,9 +333,50 @@ class EpicChecks(unittest.TestCase):
             }):
                 ap.refresh_state()
                 self.assertTrue(ap.badge_weekly.text().startswith('0/6 周常'))
+
+            # Verify Battle Pass tab (tab 4): custom duration/date schedule + pass unlock/level ops + preservation of extended_events_enabled
+            self.assertEqual(ap.tabs.count(),5)
+            ap.tabs.setCurrentIndex(4)
+            ap.blitz_sched_chk.setChecked(True)
+            ap.blitz_days_spin.setValue(60)
+            ap.arad_sched_chk.setChecked(True)
+            ap.arad_sched_mode.setCurrentIndex(1)
+            from PySide6.QtCore import QDate
+            ap.arad_start_edit.setDate(QDate(2026,12,1))
+            ap.arad_end_edit.setDate(QDate(2027,2,1))
+            ap.save_policy()
+            saved_bp=core.read(self.data/'events.json')
+            self.assertTrue(saved_bp['extra']['extended_events_enabled'])
+            self.assertEqual(saved_bp['halloween_forest']['enabled'],True)
+            self.assertEqual(saved_bp['spacetime']['enabled'],True)
+            self.assertEqual(saved_bp['lotus']['enabled'],True)
+            self.assertEqual(saved_bp['battle_pass']['blitz_pass']['enabled'],True)
+            self.assertEqual(saved_bp['battle_pass']['blitz_pass']['duration_days'],60)
+            self.assertEqual(saved_bp['battle_pass']['arad_pass']['starts_at'],'2026-12-01')
+            self.assertEqual(saved_bp['battle_pass']['arad_pass']['ends_at'],'2027-02-01')
+
+            ap._apply_battle_pass_op('all',unlocked=True,tier=2,desc='解锁全部通行证')
+            ap._apply_battle_pass_op('blitz',level=40,desc='802满级')
+            ap._apply_battle_pass_op('arad',tier=1,level=30,desc='516 Plus Lv30')
+            with patch.object(core,'battle_pass_state',return_value={
+                'has_account':True,'blitz_unlocked':False,'blitz_xp':1600,'blitz_level':6,
+                'blitz_role_selected':True,'arad_tier':1,'arad_xp':23400,'arad_level':30,
+            }):
+                ap.refresh_state()
+                self.assertIn('未解锁',ap.blitz_status_lbl.text())
+                self.assertIn('Lv.6 / 40',ap.blitz_level_lbl.text())
+                self.assertIn('已指定',ap.blitz_role_lbl.text())
+                self.assertIn('Plus',ap.arad_status_lbl.text())
+                self.assertIn('Lv.30 / 50',ap.arad_level_lbl.text())
+
         jobs=[core.read(p) for p in (self.data/'pending').glob('*.json')]
         actions=sorted(d['action'] for d in jobs)
-        self.assertEqual(actions,['activity_claim','activity_claim','contract','mileage_redeem','refresh_sync','refresh_sync'])
+        self.assertEqual(actions,[
+            'activity_claim','activity_claim','battle_pass','battle_pass','battle_pass',
+            'contract','mileage_redeem','refresh_sync','refresh_sync','refresh_sync',
+        ])
+        bp_all=next(d for d in jobs if d['action']=='battle_pass' and d['pass_target']=='all')
+        self.assertEqual((bp_all['pass_unlocked'],bp_all['pass_tier']),(True,2))
 
     def test_new_server_multispace_grant_awakening_mileage_and_expand(self):
         w=self.w

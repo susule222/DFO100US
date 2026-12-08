@@ -60,8 +60,12 @@ func DrainAndNotify(dir string, svc *Service, account int64, committed func(int6
 				if err == nil {
 					result["op_receipt"] = rec
 					result["character_id"] = op.CharacterID
-					if committed != nil && op.CharacterID > 0 {
-						committed(op.CharacterID)
+					if committed != nil {
+						if IsAccountWideAction(op.Action) || op.CharacterID <= 0 {
+							committed(0)
+						} else {
+							committed(op.CharacterID)
+						}
 					}
 				}
 			}

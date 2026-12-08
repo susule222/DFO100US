@@ -8,6 +8,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"time"
 
 	"dfolan/internal/db100"
 )
@@ -19,11 +20,14 @@ const (
 	townAuctionMail     = "us224_town_auction_delivery"
 	townAuctionRequests = "us224_town_auction_receipts"
 	townAuctionState    = "us224_town_auction_sequence"
+	townAuctionHistory  = "us224_town_auction_history"
 	townAuctionMailBase = uint64(1) << 62
 
-	TownAuctionMarketLimit = 128
-	TownAuctionSellerLimit = 10
-	TownAuctionMailLimit   = 64
+	TownAuctionMarketLimit    = 512
+	TownAuctionSellerLimit    = 10
+	TownAuctionSellerMaxLimit = 30
+	TownAuctionMailLimit      = 64
+	townAuctionHistoryCap     = 20
 )
 
 var (
@@ -41,20 +45,43 @@ type TownAuctionOffer struct {
 	ID            uint64 `json:"id"`
 	SellerAccount int64  `json:"seller_account"`
 	Seller        int64  `json:"seller"`
+	IsBot         bool   `json:"is_bot,omitempty"`
+	BotName       string `json:"bot_name,omitempty"`
 	Template      uint32 `json:"template"`
+	Category      uint16 `json:"category,omitempty"`
+	ItemKind      string `json:"item_kind,omitempty"`
 	Count         uint32 `json:"count"`
 	UnitPrice     uint32 `json:"unit_price"`
+	Upgrade       byte            `json:"upgrade,omitempty"`
+	Durability    uint16          `json:"durability,omitempty"`
+	Equipment     json.RawMessage `json:"equipment,omitempty"`
+	Rarity        byte            `json:"rarity,omitempty"`
+	MinLevel      uint16 `json:"min_level,omitempty"`
+	Deposit       uint32 `json:"deposit,omitempty"`
+	CreatedAt     int64  `json:"created_at,omitempty"`
+	ExpiresAt     int64  `json:"expires_at,omitempty"`
 }
 
 type TownAuctionDelivery struct {
-	ID        uint64 `json:"id"`
-	Account   int64  `json:"account"`
-	Recipient int64  `json:"recipient"`
-	Kind      string `json:"kind"`
-	Template  uint32 `json:"template,omitempty"`
-	Count     uint32 `json:"count,omitempty"`
-	Gold      uint32 `json:"gold,omitempty"`
-	Collected bool   `json:"collected,omitempty"`
+	ID         uint64 `json:"id"`
+	Account    int64  `json:"account"`
+	Recipient  int64  `json:"recipient"`
+	Kind       string `json:"kind"`
+	ItemKind   string `json:"item_kind,omitempty"`
+	Template   uint32 `json:"template,omitempty"`
+	Count      uint32 `json:"count,omitempty"`
+	Gold       uint32 `json:"gold,omitempty"`
+	Upgrade    byte            `json:"upgrade,omitempty"`
+	Durability uint16          `json:"durability,omitempty"`
+	Equipment  json.RawMessage `json:"equipment,omitempty"`
+	Collected  bool            `json:"collected,omitempty"`
+}
+
+type TownAuctionRules struct {
+	CommissionBps uint32
+	DepositBps    uint32
+	DurationSec   int64
+	SellerLimit   int
 }
 
 type TownAuctionAction struct {
@@ -63,6 +90,22 @@ type TownAuctionAction struct {
 	ID                                      uint64
 	Slot                                    uint16
 	Template, Count, UnitPrice, QuotedTotal uint32
+	Category                                uint16
+	ItemKind                                string
+	Upgrade                                 byte
+	Durability                              uint16
+	Equipment                               json.RawMessage
+	Rarity                                  byte
+	MinLevel                                uint16
+	Now                                     int64
+	Rules                                   TownAuctionRules
+}
+
+type AuctionHistoryEntry struct {
+	Template  uint32 `json:"template"`
+	UnitPrice uint32 `json:"unit_price"`
+	Count     uint32 `json:"count"`
+	SoldAt    int64  `json:"sold_at"`
 }
 
 // Inventory logic stays behind callbacks to avoid a storage/inventory import
@@ -172,12 +215,70 @@ func queueAuctionDelivery(tx *db100.Tx, m TownAuctionDelivery) error {
 	return tx.Put(townAuctionMail, prefix+auctionStoreKey(m.ID), m)
 }
 
+func isOfferExpired(o TownAuctionOffer, now int64) bool {
+	return o.ExpiresAt > 0 && now > 0 && o.ExpiresAt <= now
+}
+
+func computeAuctionDeposit(total uint32, rules TownAuctionRules) uint32 {
+	if rules.DepositBps == 0 {
+		return 0
+	}
+	dep := uint64(total) * uint64(rules.DepositBps) / 10000
+	if dep < 100 {
+		dep = 100
+	}
+	if dep > 100000 {
+		dep = 100000
+	}
+	return uint32(dep)
+}
+
+func computeAuctionCommission(total uint32, commissionBps uint32) uint32 {
+	if commissionBps == 0 {
+		return 0
+	}
+	fee := uint64(total) * uint64(commissionBps) / 10000
+	if fee == 0 && total >= 20 {
+		fee = 1
+	}
+	if fee >= uint64(total) {
+		return 0
+	}
+	return uint32(fee)
+}
+
+func recordAuctionHistoryTx(tx *db100.Tx, template, unitPrice, count uint32, soldAt int64) error {
+	if template == 0 || unitPrice == 0 || count == 0 {
+		return nil
+	}
+	if soldAt <= 0 {
+		soldAt = time.Now().Unix()
+	}
+	key := strconv.FormatUint(uint64(template), 10)
+	var list []AuctionHistoryEntry
+	_, _ = tx.Get(townAuctionHistory, key, &list)
+	list = append(list, AuctionHistoryEntry{
+		Template:  template,
+		UnitPrice: unitPrice,
+		Count:     count,
+		SoldAt:    soldAt,
+	})
+	if len(list) > townAuctionHistoryCap {
+		list = list[len(list)-townAuctionHistoryCap:]
+	}
+	return tx.Put(townAuctionHistory, key, list)
+}
+
 // ApplyTownAuction validates ownership/quote inside the write lock. A partial
 // purchase decrements escrow exactly once and emits two deliveries, one for
 // each owner. Every asset-bearing change rolls back if a callback or flush fails.
 func (s *Store) ApplyTownAuction(ctx context.Context, account, actor int64, a TownAuctionAction, inv TownAuctionInventory) (saved Character, err error) {
 	if account <= 0 || actor <= 0 || len(a.Key) == 0 || len(a.Key) > 100 || inv.Prepare == nil {
 		return Character{}, ErrAuctionRequest
+	}
+	now := a.Now
+	if now <= 0 {
+		now = time.Now().Unix()
 	}
 	err = s.db.Mutate(func(tx *db100.Tx) error {
 		if err := ctx.Err(); err != nil {
@@ -201,6 +302,13 @@ func (s *Store) ApplyTownAuction(ctx context.Context, account, actor int64, a To
 			if t, ok := auctionTotal(a.Count, a.UnitPrice); !ok || t != a.QuotedTotal {
 				return ErrAuctionPrice
 			}
+			sellerLimit := a.Rules.SellerLimit
+			if sellerLimit <= 0 {
+				sellerLimit = TownAuctionSellerLimit
+			}
+			if sellerLimit > TownAuctionSellerMaxLimit {
+				sellerLimit = TownAuctionSellerMaxLimit
+			}
 			keys := tx.Keys(townAuctionOffers)
 			if len(keys) >= TownAuctionMarketLimit {
 				return ErrAuctionFull
@@ -215,8 +323,18 @@ func (s *Store) ApplyTownAuction(ctx context.Context, account, actor int64, a To
 					own++
 				}
 			}
-			if own >= TownAuctionSellerLimit {
+			if own >= sellerLimit {
 				return ErrAuctionFull
+			}
+			deposit := computeAuctionDeposit(a.QuotedTotal, a.Rules)
+			if deposit > 0 {
+				if inv.Pay == nil {
+					return ErrAuctionFunds
+				}
+				role.State, err = inv.Pay(role, deposit)
+				if err != nil {
+					return err
+				}
 			}
 			role.State, err = inv.Take(role, a.Slot, a.Template, a.Count)
 			if err != nil {
@@ -226,7 +344,28 @@ func (s *Store) ApplyTownAuction(ctx context.Context, account, actor int64, a To
 			if err != nil {
 				return err
 			}
-			o := TownAuctionOffer{id, account, actor, a.Template, a.Count, a.UnitPrice}
+			var expiresAt int64
+			if a.Rules.DurationSec > 0 {
+				expiresAt = now + a.Rules.DurationSec
+			}
+			o := TownAuctionOffer{
+				ID:            id,
+				SellerAccount: account,
+				Seller:        actor,
+				Template:      a.Template,
+				Category:      a.Category,
+				ItemKind:      a.ItemKind,
+				Count:         a.Count,
+				UnitPrice:     a.UnitPrice,
+				Upgrade:       a.Upgrade,
+				Durability:    a.Durability,
+				Equipment:     a.Equipment,
+				Rarity:        a.Rarity,
+				MinLevel:      a.MinLevel,
+				Deposit:       deposit,
+				CreatedAt:     now,
+				ExpiresAt:     expiresAt,
+			}
 			if err := tx.Put(townAuctionOffers, auctionStoreKey(id), o); err != nil {
 				return err
 			}
@@ -236,22 +375,36 @@ func (s *Store) ApplyTownAuction(ctx context.Context, account, actor int64, a To
 				return err
 			}
 			if a.Mode == "cancel" {
-				if o.Seller != actor || o.SellerAccount != account {
+				if o.IsBot || o.Seller != actor || o.SellerAccount != account {
 					return ErrAuctionOwner
 				}
-				if err := queueAuctionDelivery(tx, TownAuctionDelivery{Account: account, Recipient: actor, Kind: "return", Template: o.Template, Count: o.Count}); err != nil {
+				if err := queueAuctionDelivery(tx, TownAuctionDelivery{
+					Account:    account,
+					Recipient:  actor,
+					Kind:       "return",
+					ItemKind:   o.ItemKind,
+					Template:   o.Template,
+					Count:      o.Count,
+					Upgrade:    o.Upgrade,
+					Durability: o.Durability,
+					Equipment:  o.Equipment,
+				}); err != nil {
 					return err
 				}
 				tx.Delete(townAuctionOffers, auctionStoreKey(o.ID))
 				break
 			}
-			if inv.Pay == nil || o.Seller == actor {
+			if isOfferExpired(o, now) {
+				return ErrAuctionOffer
+			}
+			if inv.Pay == nil || (!o.IsBot && o.Seller == actor) {
 				return ErrAuctionOwner
 			}
-			// Fail closed for a removed seller. Their visible offers are also
-			// excluded by the read path. Never pay an uncollectable recipient.
-			if _, _, err := auctionCharacter(tx, o.SellerAccount, o.Seller); err != nil {
-				return ErrAuctionOffer
+			// Fail closed for a removed human seller. Bot offers have no character row.
+			if !o.IsBot {
+				if _, _, err := auctionCharacter(tx, o.SellerAccount, o.Seller); err != nil {
+					return ErrAuctionOffer
+				}
 			}
 			qty := a.Count // zero in CMD185 means purchase the whole current listing
 			if qty == 0 {
@@ -265,10 +418,40 @@ func (s *Store) ApplyTownAuction(ctx context.Context, account, actor int64, a To
 			if err != nil {
 				return err
 			}
-			if err := queueAuctionDelivery(tx, TownAuctionDelivery{Account: account, Recipient: actor, Kind: "purchase", Template: o.Template, Count: qty}); err != nil {
+			if err := queueAuctionDelivery(tx, TownAuctionDelivery{
+				Account:    account,
+				Recipient:  actor,
+				Kind:       "purchase",
+				ItemKind:   o.ItemKind,
+				Template:   o.Template,
+				Count:      qty,
+				Upgrade:    o.Upgrade,
+				Durability: o.Durability,
+				Equipment:  o.Equipment,
+			}); err != nil {
 				return err
 			}
-			if err := queueAuctionDelivery(tx, TownAuctionDelivery{Account: o.SellerAccount, Recipient: o.Seller, Kind: "proceeds", Gold: total}); err != nil {
+			if !o.IsBot {
+				fee := computeAuctionCommission(total, a.Rules.CommissionBps)
+				payout := uint64(total - fee)
+				if qty == o.Count && o.Deposit > 0 {
+					payout += uint64(o.Deposit)
+				}
+				if payout > math.MaxUint32 {
+					payout = math.MaxUint32
+				}
+				if payout > 0 {
+					if err := queueAuctionDelivery(tx, TownAuctionDelivery{
+						Account:   o.SellerAccount,
+						Recipient: o.Seller,
+						Kind:      "proceeds",
+						Gold:      uint32(payout),
+					}); err != nil {
+						return err
+					}
+				}
+			}
+			if err := recordAuctionHistoryTx(tx, o.Template, o.UnitPrice, qty, now); err != nil {
 				return err
 			}
 			o.Count -= qty
@@ -302,6 +485,10 @@ func (s *Store) ApplyTownAuction(ctx context.Context, account, actor int64, a To
 }
 
 func (s *Store) TownAuctionOffers(ctx context.Context, account, actor int64, own bool, templates map[uint32]bool) (out []TownAuctionOffer, err error) {
+	return s.TownAuctionOffersAt(ctx, account, actor, own, templates, time.Now().Unix())
+}
+
+func (s *Store) TownAuctionOffersAt(ctx context.Context, account, actor int64, own bool, templates map[uint32]bool, now int64) (out []TownAuctionOffer, err error) {
 	err = s.db.Mutate(func(tx *db100.Tx) error {
 		if _, _, err := auctionCharacter(tx, account, actor); err != nil {
 			return err
@@ -318,7 +505,23 @@ func (s *Store) TownAuctionOffers(ctx context.Context, account, actor int64, own
 			if err != nil {
 				return err
 			}
-			if own && (o.Seller != actor || o.SellerAccount != account) || !own && (!templates[o.Template] || o.Seller == actor) {
+			if isOfferExpired(o, now) {
+				continue
+			}
+			if own {
+				if o.IsBot || o.Seller != actor || o.SellerAccount != account {
+					continue
+				}
+			} else {
+				if !o.IsBot && o.Seller == actor {
+					continue
+				}
+				if templates != nil && !templates[o.Template] {
+					continue
+				}
+			}
+			if o.IsBot {
+				out = append(out, o)
 				continue
 			}
 			if _, _, err := auctionCharacter(tx, o.SellerAccount, o.Seller); err == nil {
@@ -336,6 +539,290 @@ func (s *Store) TownAuctionOffers(ctx context.Context, account, actor int64, own
 		return out[i].ID < out[j].ID
 	})
 	return
+}
+
+func (s *Store) ListAllActiveAuctionOffers(ctx context.Context, now int64) (out []TownAuctionOffer, err error) {
+	err = s.db.Mutate(func(tx *db100.Tx) error {
+		for _, k := range tx.Keys(townAuctionOffers) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			id, err := strconv.ParseUint(k, 10, 64)
+			if err != nil {
+				return err
+			}
+			o, err := loadTownAuctionOffer(tx, id)
+			if err != nil {
+				return err
+			}
+			if isOfferExpired(o, now) {
+				continue
+			}
+			out = append(out, o)
+		}
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return
+}
+
+func (s *Store) PutBotAuctionOffers(ctx context.Context, offers []TownAuctionOffer) (added int, err error) {
+	if len(offers) == 0 {
+		return 0, nil
+	}
+	err = s.db.Mutate(func(tx *db100.Tx) error {
+		existingKeys := tx.Keys(townAuctionOffers)
+		marketCount := len(existingKeys)
+		botCounts := make(map[int64]int)
+		for _, k := range existingKeys {
+			var o TownAuctionOffer
+			if ok, gerr := tx.Get(townAuctionOffers, k, &o); gerr == nil && ok && o.IsBot {
+				botCounts[o.Seller]++
+			}
+		}
+		for _, o := range offers {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if marketCount >= TownAuctionMarketLimit {
+				break
+			}
+			if !o.IsBot || o.Seller >= 0 || o.Template == 0 || o.Count == 0 || o.UnitPrice == 0 {
+				continue
+			}
+			if _, ok := auctionTotal(o.Count, o.UnitPrice); !ok {
+				continue
+			}
+			if botCounts[o.Seller] >= TownAuctionSellerLimit {
+				continue
+			}
+			id, serr := auctionSequence(tx)
+			if serr != nil {
+				return serr
+			}
+			o.ID = id
+			o.SellerAccount = -1
+			if err := tx.Put(townAuctionOffers, auctionStoreKey(id), o); err != nil {
+				return err
+			}
+			botCounts[o.Seller]++
+			marketCount++
+			added++
+		}
+		return nil
+	})
+	return added, err
+}
+
+func (s *Store) ExpireTownAuctionOffers(ctx context.Context, now int64) (expiredPlayers, expiredBots int, err error) {
+	if now <= 0 {
+		return 0, 0, nil
+	}
+	err = s.db.Mutate(func(tx *db100.Tx) error {
+		for _, k := range tx.Keys(townAuctionOffers) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var o TownAuctionOffer
+			ok, gerr := tx.Get(townAuctionOffers, k, &o)
+			if gerr != nil {
+				return gerr
+			}
+			if !ok || !isOfferExpired(o, now) {
+				continue
+			}
+			if o.IsBot {
+				tx.Delete(townAuctionOffers, k)
+				expiredBots++
+				continue
+			}
+			if _, _, err := auctionCharacter(tx, o.SellerAccount, o.Seller); err == nil {
+				if err := queueAuctionDelivery(tx, TownAuctionDelivery{
+					Account:    o.SellerAccount,
+					Recipient:  o.Seller,
+					Kind:       "return",
+					ItemKind:   o.ItemKind,
+					Template:   o.Template,
+					Count:      o.Count,
+					Upgrade:    o.Upgrade,
+					Durability: o.Durability,
+					Equipment:  o.Equipment,
+				}); err != nil {
+					return err
+				}
+				if o.Deposit > 0 {
+					if err := queueAuctionDelivery(tx, TownAuctionDelivery{
+						Account:   o.SellerAccount,
+						Recipient: o.Seller,
+						Kind:      "proceeds",
+						Gold:      o.Deposit,
+					}); err != nil {
+						return err
+					}
+				}
+			}
+			tx.Delete(townAuctionOffers, k)
+			expiredPlayers++
+		}
+		return nil
+	})
+	return expiredPlayers, expiredBots, err
+}
+
+func (s *Store) BuyPlayerOfferByBot(ctx context.Context, offerID uint64, qty uint32, commissionBps uint32, now int64) (bought bool, err error) {
+	if offerID == 0 {
+		return false, nil
+	}
+	err = s.db.Mutate(func(tx *db100.Tx) error {
+		o, err := loadTownAuctionOffer(tx, offerID)
+		if err != nil {
+			if errors.Is(err, ErrAuctionOffer) {
+				return nil
+			}
+			return err
+		}
+		if o.IsBot || isOfferExpired(o, now) {
+			return nil
+		}
+		if _, _, err := auctionCharacter(tx, o.SellerAccount, o.Seller); err != nil {
+			return nil
+		}
+		if qty == 0 || qty > o.Count {
+			qty = o.Count
+		}
+		total, ok := auctionTotal(qty, o.UnitPrice)
+		if !ok {
+			return nil
+		}
+		fee := computeAuctionCommission(total, commissionBps)
+		payout := uint64(total - fee)
+		if qty == o.Count && o.Deposit > 0 {
+			payout += uint64(o.Deposit)
+		}
+		if payout > math.MaxUint32 {
+			payout = math.MaxUint32
+		}
+		if payout > 0 {
+			if err := queueAuctionDelivery(tx, TownAuctionDelivery{
+				Account:   o.SellerAccount,
+				Recipient: o.Seller,
+				Kind:      "proceeds",
+				Gold:      uint32(payout),
+			}); err != nil {
+				return err
+			}
+		}
+		if err := recordAuctionHistoryTx(tx, o.Template, o.UnitPrice, qty, now); err != nil {
+			return err
+		}
+		o.Count -= qty
+		if o.Count == 0 {
+			tx.Delete(townAuctionOffers, auctionStoreKey(o.ID))
+		} else if err := tx.Put(townAuctionOffers, auctionStoreKey(o.ID), o); err != nil {
+			return err
+		}
+		bought = true
+		return nil
+	})
+	return bought, err
+}
+
+func (s *Store) SeedAuctionTradeHistory(ctx context.Context, entries map[uint32][]AuctionHistoryEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	return s.db.Mutate(func(tx *db100.Tx) error {
+		for tmpl, rows := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if tmpl == 0 || len(rows) == 0 {
+				continue
+			}
+			key := strconv.FormatUint(uint64(tmpl), 10)
+			if exists, err := tx.Get(townAuctionHistory, key, nil); err != nil {
+				return err
+			} else if exists {
+				continue
+			}
+			if len(rows) > townAuctionHistoryCap {
+				rows = rows[len(rows)-townAuctionHistoryCap:]
+			}
+			if err := tx.Put(townAuctionHistory, key, rows); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) AuctionPriceStats(ctx context.Context, template uint32) (refPrice uint32, priceHist, volHist [6]uint32, hasData bool, err error) {
+	if template == 0 {
+		return 0, priceHist, volHist, false, nil
+	}
+	err = s.db.Mutate(func(tx *db100.Tx) error {
+		key := strconv.FormatUint(uint64(template), 10)
+		var rows []AuctionHistoryEntry
+		ok, gerr := tx.Get(townAuctionHistory, key, &rows)
+		if gerr != nil {
+			return gerr
+		}
+		if !ok || len(rows) == 0 {
+			return nil
+		}
+		hasData = true
+		var sumPrice uint64
+		var sumVol uint64
+		for _, r := range rows {
+			sumPrice += uint64(r.UnitPrice) * uint64(r.Count)
+			sumVol += uint64(r.Count)
+		}
+		if sumVol > 0 {
+			avg := sumPrice / sumVol
+			if avg > math.MaxUint32 {
+				avg = math.MaxUint32
+			}
+			refPrice = uint32(avg)
+		}
+		start := 0
+		if len(rows) > 6 {
+			start = len(rows) - 6
+		}
+		recent := rows[start:]
+		for i, r := range recent {
+			idx := 6 - len(recent) + i
+			priceHist[idx] = r.UnitPrice
+			volHist[idx] = r.Count
+		}
+		return nil
+	})
+	return refPrice, priceHist, volHist, hasData, err
+}
+
+func (s *Store) AllAuctionTradeHistory(ctx context.Context) (out map[uint32][]AuctionHistoryEntry, err error) {
+	out = make(map[uint32][]AuctionHistoryEntry)
+	err = s.db.Mutate(func(tx *db100.Tx) error {
+		for _, k := range tx.Keys(townAuctionHistory) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var rows []AuctionHistoryEntry
+			ok, gerr := tx.Get(townAuctionHistory, k, &rows)
+			if gerr != nil {
+				return gerr
+			}
+			if !ok || len(rows) == 0 {
+				continue
+			}
+			id, perr := strconv.ParseUint(k, 10, 32)
+			if perr != nil {
+				continue
+			}
+			out[uint32(id)] = rows
+		}
+		return nil
+	})
+	return out, err
 }
 
 func (s *Store) TownAuctionDeliveries(ctx context.Context, account, actor int64) (out []TownAuctionDelivery, err error) {

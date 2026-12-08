@@ -656,7 +656,7 @@ def character_snapshot(role_id):
 def submit_op(action, payload, reason='GM 角色属性操作', directory=DATA):
     if action not in (
         'currency', 'level', 'advancement', 'bag', 'quest', 'avatar',
-        'contract', 'mileage_redeem', 'activity_claim', 'refresh_sync',
+        'contract', 'mileage_redeem', 'activity_claim', 'battle_pass', 'refresh_sync',
     ):
         raise ValueError(f'不支持的操作类型: {action}')
     body = dict(payload)
@@ -956,9 +956,94 @@ def default_events_policy(active=False):
             'returnee_care_enabled': bool(active),
             'otp_security_enabled': bool(active),
             'pcbang_bonus_enabled': False,
+            'extended_events_enabled': True,
+        },
+        'battle_pass': {
+            'blitz_pass': {'enabled': False, 'duration_days': 30, 'starts_at': '', 'ends_at': ''},
+            'arad_pass': {'enabled': False, 'duration_days': 30, 'starts_at': '', 'ends_at': ''},
         },
         'summer_attendance': {'enabled': False, 'starts_at': '', 'ends_at': ''},
     }
+
+
+_PASS_SCHEDULE_KEYS = ('summer_attendance', 'halloween_forest', 'spacetime', 'lotus')
+
+_EV516_LEVEL_XP = (
+    0, 600, 1200, 1800, 2400, 3000, 3600, 4200, 4800, 5400,
+    6200, 7000, 7800, 8600, 9400, 10200, 11000, 11800, 12600, 13400,
+    14400, 15400, 16400, 17400, 18400, 19400, 20400, 21400, 22400, 23400,
+    24600, 25800, 27000, 28200, 29400, 30600, 31800, 33000, 34200, 35400,
+    36800, 38200, 39600, 41000, 42500, 44000, 45500, 47000, 48500, 50000,
+)
+
+_EV802_LEVEL_XP = (
+    0, 300, 600, 900, 1200, 1600, 2000, 2400, 2800, 3200,
+    3600, 4000, 4400, 4800, 5200, 5700, 6200, 6700, 7200, 7700,
+    8300, 8900, 9500, 10100, 10700, 11300, 11900, 12500, 13100, 13700,
+    14400, 15100, 15800, 16500, 17200, 17900, 18600, 19300, 20000, 20700,
+)
+
+
+def _xp_to_pass_level(xp, table):
+    lv = 1
+    val = int(xp or 0)
+    for idx in range(1, len(table)):
+        if val >= table[idx]:
+            lv = idx + 1
+    return lv
+
+
+def _battle_pass_schedule(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    try:
+        days = int(raw.get('duration_days', 30) or 0)
+    except (TypeError, ValueError):
+        days = 30
+    days = max(0, min(3650, days))
+    return {
+        'enabled': raw.get('enabled') is True,
+        'duration_days': days if days > 0 else 30,
+        'starts_at': str(raw.get('starts_at') or '').strip(),
+        'ends_at': str(raw.get('ends_at') or '').strip(),
+    }
+
+
+def _parse_pass_bound(raw, end_of_day=False):
+    text = str(raw or '').strip()
+    if not text:
+        return None
+    if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', text):
+        try:
+            d = datetime.strptime(text, '%Y-%m-%d')
+            if end_of_day:
+                d = d.replace(hour=23, minute=59, second=59)
+            return d.timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+    pattern = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})'
+    if re.fullmatch(pattern, text):
+        try:
+            return datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+    return None
+
+
+def _validate_battle_pass_schedule(label, sched):
+    if not sched['enabled']:
+        return
+    a, b = sched['starts_at'], sched['ends_at']
+    if a or b:
+        if not (a and b):
+            raise ValueError(f'{label}自定义日期需要同时填写开始日期与结束日期')
+        start = _parse_pass_bound(a, end_of_day=False)
+        end = _parse_pass_bound(b, end_of_day=True)
+        if start is None or end is None or not (0 < start < end <= 2147483647):
+            raise ValueError(f'{label}需要有效的开始/结束日期（如 2026-12-07），且结束日期须晚于开始日期')
+        return
+    days = int(sched.get('duration_days', 0) or 0)
+    if days < 1 or days > 3650:
+        raise ValueError(f'{label}持续天数须在 1 到 3650 天之间')
 
 
 def _summer_schedule(raw):
@@ -1011,7 +1096,15 @@ def load_events_policy(directory=None):
                         out[section][k] = int(src[k])
                     else:
                         out[section][k] = src[k]
+    bp_src = raw.get('battle_pass') if isinstance(raw.get('battle_pass'), dict) else {}
+    out['battle_pass'] = {
+        'blitz_pass': _battle_pass_schedule(bp_src.get('blitz_pass')),
+        'arad_pass': _battle_pass_schedule(bp_src.get('arad_pass')),
+    }
     out['summer_attendance'] = _summer_schedule(raw.get('summer_attendance'))
+    for extra_sched in ('halloween_forest', 'spacetime', 'lotus'):
+        if extra_sched in raw and isinstance(raw.get(extra_sched), dict):
+            out[extra_sched] = _summer_schedule(raw.get(extra_sched))
     return out, True
 
 
@@ -1019,6 +1112,15 @@ def save_events_policy(policy, directory=None):
     directory = DATA if directory is None else directory
     if not isinstance(policy, dict):
         raise ValueError('无效的服务器活动配置')
+    existing_raw = {}
+    existing_path = directory / 'events.json'
+    if existing_path.is_file():
+        try:
+            existing_raw = read(existing_path)
+            if not isinstance(existing_raw, dict):
+                existing_raw = {}
+        except Exception:
+            existing_raw = {}
     payload = default_events_policy(active=False)
     payload['exp_event_enabled'] = bool(policy.get('exp_event_enabled', False))
     payload['exp_multiplier'] = round(max(1.0, min(10.0, float(policy.get('exp_multiplier', 1.0) or 1.0))), 2)
@@ -1036,11 +1138,65 @@ def save_events_policy(policy, directory=None):
                         payload[section][k] = bool(src[k])
                     elif isinstance(default_v, int):
                         payload[section][k] = int(src[k])
+        elif section == 'extra' and isinstance(existing_raw.get('extra'), dict) and 'extended_events_enabled' in existing_raw['extra']:
+            payload['extra']['extended_events_enabled'] = bool(existing_raw['extra']['extended_events_enabled'])
+    if isinstance(policy.get('extra'), dict) and 'extended_events_enabled' not in policy['extra']:
+        if isinstance(existing_raw.get('extra'), dict) and 'extended_events_enabled' in existing_raw['extra']:
+            payload['extra']['extended_events_enabled'] = bool(existing_raw['extra']['extended_events_enabled'])
+    bp_src = policy.get('battle_pass') if isinstance(policy.get('battle_pass'), dict) else {}
+    blitz_sched = _battle_pass_schedule(bp_src.get('blitz_pass'))
+    arad_sched = _battle_pass_schedule(bp_src.get('arad_pass'))
+    _validate_battle_pass_schedule('奔雷逐浪通行证 (802)', blitz_sched)
+    _validate_battle_pass_schedule('阿拉德通行证 (516)', arad_sched)
+    payload['battle_pass'] = {'blitz_pass': blitz_sched, 'arad_pass': arad_sched}
     payload['summer_attendance'] = _summer_schedule(policy.get('summer_attendance'))
     _validate_summer_schedule(payload['summer_attendance'])
+    for extra_sched in ('halloween_forest', 'spacetime', 'lotus'):
+        if isinstance(policy.get(extra_sched), dict):
+            payload[extra_sched] = _summer_schedule(policy.get(extra_sched))
+        elif isinstance(existing_raw.get(extra_sched), dict):
+            payload[extra_sched] = _summer_schedule(existing_raw.get(extra_sched))
     payload['version'] = 1
     atomic(directory / 'events.json', payload)
     return directory / 'events.json'
+
+
+def battle_pass_state(username=None):
+    out = {
+        'has_account': False,
+        'blitz_unlocked': True,
+        'blitz_xp': 0,
+        'blitz_level': 1,
+        'blitz_role_selected': False,
+        'arad_tier': 2,
+        'arad_xp': 0,
+        'arad_level': 1,
+    }
+    aid = account_id(username)
+    if aid is None:
+        return out
+    out['has_account'] = True
+    tables = _load_db_tables()
+    row = tables.get('event_ui_state', {}).get(f'account:{aid}')
+    if not isinstance(row, dict):
+        return out
+    ext = row.get('ext')
+    if not isinstance(ext, dict):
+        return out
+    if ext.get('ev802_paid_set'):
+        out['blitz_unlocked'] = bool(ext.get('ev802_paid_unlock', False))
+    else:
+        out['blitz_unlocked'] = True
+    out['blitz_xp'] = int(ext.get('ev802_xp', 0) or 0)
+    out['blitz_level'] = _xp_to_pass_level(out['blitz_xp'], _EV802_LEVEL_XP)
+    out['blitz_role_selected'] = bool(ext.get('ev802_role_selected', False))
+    if ext.get('ev516_tier_set'):
+        out['arad_tier'] = max(0, min(2, int(ext.get('ev516_tier', 0) or 0)))
+    else:
+        out['arad_tier'] = 2
+    out['arad_xp'] = int(ext.get('ev516_xp', 0) or 0)
+    out['arad_level'] = _xp_to_pass_level(out['arad_xp'], _EV516_LEVEL_XP)
+    return out
 
 
 def client_up():

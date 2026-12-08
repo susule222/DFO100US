@@ -305,3 +305,143 @@ func (s *Service) execRefreshSync(atx *storage.AdminTx, role *storage.Character,
 	b, err := json.Marshal(rec)
 	return nil, b, err
 }
+
+var (
+	adminEv516LevelXP = [50]uint32{
+		0, 600, 1200, 1800, 2400, 3000, 3600, 4200, 4800, 5400,
+		6200, 7000, 7800, 8600, 9400, 10200, 11000, 11800, 12600, 13400,
+		14400, 15400, 16400, 17400, 18400, 19400, 20400, 21400, 22400, 23400,
+		24600, 25800, 27000, 28200, 29400, 30600, 31800, 33000, 34200, 35400,
+		36800, 38200, 39600, 41000, 42500, 44000, 45500, 47000, 48500, 50000,
+	}
+	adminEv802LevelXP = [40]uint32{
+		0, 300, 600, 900, 1200, 1600, 2000, 2400, 2800, 3200,
+		3600, 4000, 4400, 4800, 5200, 5700, 6200, 6700, 7200, 7700,
+		8300, 8900, 9500, 10100, 10700, 11300, 11900, 12500, 13100, 13700,
+		14400, 15100, 15800, 16500, 17200, 17900, 18600, 19300, 20000, 20700,
+	}
+)
+
+func putJSONField(m map[string]json.RawMessage, key string, val any) error {
+	b, err := json.Marshal(val)
+	if err != nil {
+		return err
+	}
+	m[key] = b
+	return nil
+}
+
+func (s *Service) execBattlePass(atx *storage.AdminTx, op CharacterOp) (json.RawMessage, json.RawMessage, error) {
+	target := strings.ToLower(strings.TrimSpace(op.PassTarget))
+	if target == "" {
+		target = "blitz"
+	}
+	if target != "blitz" && target != "arad" && target != "all" {
+		return nil, nil, fmt.Errorf("invalid pass_target %q", op.PassTarget)
+	}
+
+	root, err := atx.GetAccountEventUIState()
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, ok := root["state_version"]; !ok {
+		if err = putJSONField(root, "state_version", 2); err != nil {
+			return nil, nil, err
+		}
+	}
+	ext := map[string]json.RawMessage{}
+	if rawExt, ok := root["ext"]; ok && len(rawExt) > 0 {
+		if err = json.Unmarshal(rawExt, &ext); err != nil {
+			return nil, nil, err
+		}
+	}
+	if ext == nil {
+		ext = map[string]json.RawMessage{}
+	}
+
+	var parts []string
+	if target == "blitz" || target == "all" {
+		if op.PassUnlocked != nil {
+			if err = putJSONField(ext, "ev802_paid_set", true); err != nil {
+				return nil, nil, err
+			}
+			if err = putJSONField(ext, "ev802_paid_unlock", *op.PassUnlocked); err != nil {
+				return nil, nil, err
+			}
+			if *op.PassUnlocked {
+				parts = append(parts, "已解锁奔雷逐浪付费通行证")
+			} else {
+				parts = append(parts, "已将奔雷逐浪通行证切换为免费档")
+			}
+		}
+		if op.PassLevel != nil {
+			lv := *op.PassLevel
+			if lv < 1 {
+				lv = 1
+			}
+			if lv > len(adminEv802LevelXP) {
+				lv = len(adminEv802LevelXP)
+			}
+			if err = putJSONField(ext, "ev802_xp", adminEv802LevelXP[lv-1]); err != nil {
+				return nil, nil, err
+			}
+			parts = append(parts, fmt.Sprintf("奔雷逐浪等级 → Lv.%d", lv))
+		}
+	}
+	if target == "arad" || target == "all" {
+		if op.PassTier != nil {
+			tier := *op.PassTier
+			if tier < 0 {
+				tier = 0
+			}
+			if tier > 2 {
+				tier = 2
+			}
+			if err = putJSONField(ext, "ev516_tier_set", true); err != nil {
+				return nil, nil, err
+			}
+			if err = putJSONField(ext, "ev516_tier", uint8(tier)); err != nil {
+				return nil, nil, err
+			}
+			switch tier {
+			case 0:
+				parts = append(parts, "阿拉德通行证已切回免费档")
+			case 1:
+				parts = append(parts, "已解锁阿拉德高级通行证 (Plus)")
+			case 2:
+				parts = append(parts, "已解锁阿拉德皇家通行证 (Royal)")
+			}
+		}
+		if op.PassLevel != nil {
+			lv := *op.PassLevel
+			if lv < 1 {
+				lv = 1
+			}
+			if lv > len(adminEv516LevelXP) {
+				lv = len(adminEv516LevelXP)
+			}
+			if err = putJSONField(ext, "ev516_xp", adminEv516LevelXP[lv-1]); err != nil {
+				return nil, nil, err
+			}
+			parts = append(parts, fmt.Sprintf("阿拉德等级 → Lv.%d", lv))
+		}
+	}
+	if len(parts) == 0 {
+		return nil, nil, fmt.Errorf("battle_pass op requires pass_unlocked, pass_tier or pass_level")
+	}
+	if err = putJSONField(root, "ext", ext); err != nil {
+		return nil, nil, err
+	}
+	if err = atx.PutAccountEventUIState(root); err != nil {
+		return nil, nil, err
+	}
+	rec := OpReceipt{
+		ID:          op.ID,
+		Action:      "battle_pass",
+		Op:          target,
+		CharacterID: op.CharacterID,
+		Summary:     strings.Join(parts, "；"),
+	}
+	b, err := json.Marshal(rec)
+	return nil, b, err
+}

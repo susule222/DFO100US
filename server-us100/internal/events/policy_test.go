@@ -74,3 +74,42 @@ func TestPolicyLoadAndWeeklyCycleKey(t *testing.T) {
 		t.Fatalf("tuesday cycle key = %q, want week-2026-12-01", k)
 	}
 }
+
+func TestBattlePassScheduleResolveWindow(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*3600)
+	now := time.Date(2026, 12, 7, 15, 30, 0, 0, loc)
+	defStart := int32(100)
+	defEnd := int32(200)
+
+	// Disabled falls back to default.
+	sOff := BattlePassSchedule{Enabled: false, DurationDays: 60}
+	if gs, ge := sOff.ResolveWindow(now, defStart, defEnd); gs != defStart || ge != defEnd {
+		t.Fatalf("disabled ResolveWindow = (%d,%d), want (%d,%d)", gs, ge, defStart, defEnd)
+	}
+
+	// Relative duration days anchors to dayStart and end-of-day 23:59:59 so remaining days equals DurationDays.
+	sDays := BattlePassSchedule{Enabled: true, DurationDays: 45}
+	gs, ge := sDays.ResolveWindow(now, defStart, defEnd)
+	wantStart := int32(time.Date(2026, 12, 5, 0, 0, 0, 0, loc).Unix())
+	wantEnd := int32(time.Date(2027, 1, 21, 23, 59, 59, 0, loc).Unix())
+	if gs != wantStart || ge != wantEnd {
+		t.Fatalf("duration ResolveWindow = (%d,%d), want (%d,%d)", gs, ge, wantStart, wantEnd)
+	}
+	if remDays := (int64(ge) - now.Unix()) / 86400; remDays != 45 {
+		t.Fatalf("remaining days = %d, want 45", remDays)
+	}
+
+	// Explicit YYYY-MM-DD dates use 00:00:00 and 23:59:59 in now's location.
+	sDate := BattlePassSchedule{Enabled: true, StartsAt: "2026-12-01", EndsAt: "2027-02-01"}
+	gs, ge = sDate.ResolveWindow(now, defStart, defEnd)
+	if gs != int32(time.Date(2026, 12, 1, 0, 0, 0, 0, loc).Unix()) ||
+		ge != int32(time.Date(2027, 2, 1, 23, 59, 59, 0, loc).Unix()) {
+		t.Fatalf("date-only ResolveWindow = (%d,%d)", gs, ge)
+	}
+
+	// Invalid range falls back safely to defaults.
+	sBad := BattlePassSchedule{Enabled: true, StartsAt: "2027-02-01", EndsAt: "2026-12-01"}
+	if gs, ge := sBad.ResolveWindow(now, defStart, defEnd); gs != defStart || ge != defEnd {
+		t.Fatalf("invalid date ResolveWindow = (%d,%d), want defaults", gs, ge)
+	}
+}

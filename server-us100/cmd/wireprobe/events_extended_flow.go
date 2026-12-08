@@ -71,8 +71,11 @@ type extendedEventState struct {
 
 	// Event 516: New Arad Pass
 	Ev516XP            uint32    `json:"ev516_xp,omitempty"`
+	Ev516TierSet       bool      `json:"ev516_tier_set,omitempty"`
+	Ev516Tier          uint8     `json:"ev516_tier,omitempty"` // 0=Free, 1=Plus, 2=Royal
 	Ev516RoyalSelector uint32    `json:"ev516_royal_selector,omitempty"`
 	Ev516RoyalSelected bool      `json:"ev516_royal_selected,omitempty"`
+	Ev516RoyalChanged  bool      `json:"ev516_royal_changed,omitempty"`
 	Ev516DailyDay      string    `json:"ev516_daily_day,omitempty"`
 	Ev516DailyClaimed  bool      `json:"ev516_daily_claimed,omitempty"`
 	Ev516RentalClaimed bool      `json:"ev516_rental_claimed,omitempty"`
@@ -83,6 +86,8 @@ type extendedEventState struct {
 
 	// Event 802: New Character / Blitz Pass
 	Ev802XP           uint32     `json:"ev802_xp,omitempty"`
+	Ev802PaidSet      bool       `json:"ev802_paid_set,omitempty"`
+	Ev802PaidUnlock   bool       `json:"ev802_paid_unlock,omitempty"`
 	Ev802SelectedNode uint32     `json:"ev802_selected_node,omitempty"`
 	Ev802RoleSelected bool       `json:"ev802_role_selected,omitempty"`
 	Ev802FreeMask     uint64     `json:"ev802_free_mask,omitempty"`
@@ -570,9 +575,30 @@ func ev802Level(xp uint32) uint16 {
 	return lv
 }
 
+func ev516EffectiveTier(ext extendedEventState) byte {
+	if !ext.Ev516TierSet {
+		return 2
+	}
+	if ext.Ev516Tier > 2 {
+		return 2
+	}
+	return ext.Ev516Tier
+}
+
+func ev802EffectivePaid(ext extendedEventState) bool {
+	if !ext.Ev802PaidSet {
+		return true
+	}
+	return ext.Ev802PaidUnlock
+}
+
+func passSyncSignature(ext extendedEventState) string {
+	return fmt.Sprintf("%d:%d:%v:%d", ev516EffectiveTier(ext), ext.Ev516XP, ev802EffectivePaid(ext), ext.Ev802XP)
+}
+
 func ev516StatusPacket(ext extendedEventState) outboundPacket {
 	var s protocol.AradPassStatus
-	s.Prefix[0] = 2
+	s.Prefix[0] = ev516EffectiveTier(ext)
 	_ = s.SetLevelProgress(ev516Level(ext.Ev516XP), ext.Ev516XP)
 	normalIDs := [8]byte{1, 2, 17, 18, 19, 20, 3, 4}
 	for i, id := range normalIDs {
@@ -609,14 +635,94 @@ func ev516AuxPacket(ext extendedEventState) outboundPacket {
 	if ext.Ev516RoyalSelected {
 		sel = ext.Ev516RoyalSelector
 	}
-	a := protocol.AradPassAux{Callbacks: [2]byte{1, 1}}
+	callbacks := [2]byte{1, 1}
+	if ext.Ev516RoyalSelected {
+		callbacks[0] = 0
+		if ext.Ev516RoyalChanged {
+			callbacks[1] = 0
+		}
+	}
+	a := protocol.AradPassAux{Callbacks: callbacks}
 	raw := a.WithRoyalSelector(sel)
 	return outboundPacket{"event_516_arad_pass_aux", 0, protocol.NotiAradPassExtra, raw[:]}
 }
 
+func (w *worldSession) characterSelectPassPackets(now time.Time) []outboundPacket {
+	if w == nil || w.characters == nil || w.account <= 0 || !w.eventPolicy().Extra.ExtendedEventsEnabled {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	return []outboundPacket{
+		ev516StatusPacket(st.Ext),
+		ev516AuxPacket(st.Ext),
+		ev802StatusPacket(st.Ext),
+	}
+}
+
+func (w *worldSession) applyAradRoyalSelection(st *persistedEventUIState, cmdID uint16, plaintext []byte) ([]outboundPacket, bool, error) {
+	sel, err := protocol.DecodeAradRoyalSelection(cmdID, plaintext)
+	if err != nil {
+		return nil, false, nil
+	}
+	if st.Ext.Ev516RoyalSelected {
+		if st.Ext.Ev516RoyalSelector != sel {
+			if st.Ext.Ev516RoyalChanged {
+				return nil, true, fmt.Errorf("arad royal pass character change limit exhausted")
+			}
+			st.Ext.Ev516RoyalChanged = true
+		}
+	} else {
+		st.Ext.Ev516RoyalSelected = true
+	}
+	st.Ext.Ev516RoyalSelector = sel
+	_ = w.saveEventUIState(*st)
+	return []outboundPacket{
+		{"event_516_royal_select_ack", 1, cmdID, protocol.EventActionSuccess(protocol.EventIDAradPass, [10]uint32{1, sel})},
+		ev516AuxPacket(st.Ext),
+	}, true, nil
+}
+
+func (w *worldSession) applyBlitzCharacterSelection(st *persistedEventUIState, cmdID uint16, plaintext []byte) ([]outboundPacket, bool) {
+	sel, err := protocol.DecodeBlitzCharacterSelection(cmdID, plaintext)
+	if err != nil {
+		return nil, false
+	}
+	st.Ext.Ev802SelectedNode = sel
+	st.Ext.Ev802RoleSelected = true
+	_ = w.saveEventUIState(*st)
+	return []outboundPacket{
+		{"event_802_select_ack", 1, cmdID, protocol.EventActionSuccess(protocol.EventIDNewCharacterPass, [10]uint32{1, sel})},
+		ev802StatusPacket(st.Ext),
+	}, true
+}
+
+func (w *worldSession) handleCharacterSelectEventCommand(cmdID uint16, plaintext []byte, now time.Time) ([]outboundPacket, bool, error) {
+	if w == nil || w.characters == nil || w.account <= 0 || cmdID != protocol.CmdEventQuery || !w.eventPolicy().Extra.ExtendedEventsEnabled {
+		return nil, false, nil
+	}
+	req, err := protocol.DecodeEventCommand(plaintext)
+	if err != nil {
+		return nil, false, nil
+	}
+	st := w.loadEventUIState(now)
+	switch req.EventID {
+	case protocol.EventIDAradPass:
+		return w.applyAradRoyalSelection(&st, cmdID, plaintext)
+	case protocol.EventIDNewCharacterPass:
+		pkts, ok := w.applyBlitzCharacterSelection(&st, cmdID, plaintext)
+		return pkts, ok, nil
+	default:
+		return nil, false, nil
+	}
+}
+
 func ev802StatusPacket(ext extendedEventState) outboundPacket {
 	var s protocol.NewCharacterPassStatus
-	s.Control = 1
+	if ev802EffectivePaid(ext) {
+		s.Control = 1
+	} else {
+		s.Control = 0
+	}
 	_ = s.SetLevelProgress(ev802Level(ext.Ev802XP), ext.Ev802XP)
 	sel := protocol.BlitzNoSelector
 	if ext.Ev802RoleSelected {
@@ -826,6 +932,9 @@ func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedE
 		if vbPkt, ok := ev511VariousBuffAddPacket(st.Ext.Ev511BuffID); ok {
 			out = append(out, vbPkt)
 		}
+	}
+	if w != nil {
+		w.lastSyncedPassSig = passSyncSignature(st.Ext)
 	}
 	out = append(out,
 		ev320StatusPacket(st.Ext),
@@ -1494,14 +1603,8 @@ func (w *worldSession) handleExtendedEventCommand(
 		return append(out, outboundPacket{"event_852_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{idx, arg(1)})}), true, nil
 
 	case protocol.EventIDAradPass: // 516
-		if sel, err := protocol.DecodeAradRoyalSelection(cmdID, plaintext); err == nil {
-			st.Ext.Ev516RoyalSelector = sel
-			st.Ext.Ev516RoyalSelected = true
-			_ = w.saveEventUIState(*st)
-			return []outboundPacket{
-				{"event_516_royal_select_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{1, sel})},
-				ev516AuxPacket(st.Ext),
-			}, true, nil
+		if pkts, handled, selErr := w.applyAradRoyalSelection(st, cmdID, plaintext); handled {
+			return pkts, true, selErr
 		}
 		isDailyClaim := cmdID == protocol.CmdEventAction && arg(0) == 3
 		dailyIdx := arg(1)
@@ -1549,6 +1652,9 @@ func (w *worldSession) handleExtendedEventCommand(
 						}
 					}
 				case 1:
+					if ev516EffectiveTier(st.Ext) < 1 {
+						return nil
+					}
 					for slot := uint32(1); slot <= 25; slot++ {
 						reqLv := slot * 2
 						if (targetLv == 0 || reqLv == targetLv) && uint32(lv) >= reqLv && (st.Ext.Ev516PlusMask&(uint64(1)<<slot)) == 0 {
@@ -1561,6 +1667,9 @@ func (w *worldSession) handleExtendedEventCommand(
 						}
 					}
 				case 2:
+					if ev516EffectiveTier(st.Ext) < 2 {
+						return nil
+					}
 					for slot := uint32(1); slot <= 5; slot++ {
 						reqLv := slot * 10
 						if uint32(lv) >= reqLv && (st.Ext.Ev516RoyalMask&(uint64(1)<<slot)) == 0 {
@@ -1592,14 +1701,8 @@ func (w *worldSession) handleExtendedEventCommand(
 		}, true, nil
 
 	case protocol.EventIDNewCharacterPass: // 802
-		if sel, err := protocol.DecodeBlitzCharacterSelection(cmdID, plaintext); err == nil {
-			st.Ext.Ev802SelectedNode = sel
-			st.Ext.Ev802RoleSelected = true
-			_ = w.saveEventUIState(*st)
-			return []outboundPacket{
-				{"event_802_select_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{1, sel})},
-				ev802StatusPacket(st.Ext),
-			}, true, nil
+		if pkts, handled := w.applyBlitzCharacterSelection(st, cmdID, plaintext); handled {
+			return pkts, true, nil
 		}
 		if weekly, id, err := protocol.DecodeBlitzMissionEXPClaim(cmdID, plaintext); err == nil {
 			if !weekly {
@@ -1639,7 +1742,7 @@ func (w *worldSession) handleExtendedEventCommand(
 						}
 						out = append(out, pkts...)
 						st.Ext.Ev802FreeMask |= uint64(1) << slot
-					} else if track == 1 && (st.Ext.Ev802PaidMask&(uint64(1)<<slot)) == 0 {
+					} else if track == 1 && ev802EffectivePaid(st.Ext) && (st.Ext.Ev802PaidMask&(uint64(1)<<slot)) == 0 {
 						pkts, err := grantItem(fmt.Sprintf("ev802_claim:1:%d", slot), "us100-ev802-reward-v1", eventRewardItem{ev802PaidRewards[slot-1], 1})
 						if err != nil {
 							return nil, true, err
