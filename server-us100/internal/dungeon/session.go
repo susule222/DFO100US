@@ -32,10 +32,11 @@ type Session struct {
 	EnemyAIBossCount int
 	DynamicEntities  map[uint16]bool
 	DynamicBosses    map[uint16]bool
-	NextPassiveSeq   uint16
-	CampfireSpawned  bool
-	completionTarget uint16
-	completed        bool
+	NextPassiveSeq       uint16
+	CampfireSpawned      bool
+	EventMonsterPosCount int
+	completionTarget     uint16
+	completed            bool
 }
 
 // AssignRandomHell picks a non-start combat room as a native NOTI 28 Random Hell
@@ -198,15 +199,16 @@ func newSession(c catalog.DungeonCatalog, d catalog.DungeonDefinition, chosen ca
 }
 
 func (s *Session) applyRoomMeta(script catalog.ScriptRecord) {
-	s.PassiveObjects, s.EnemyAICount, s.EnemyAIBossCount = parseRoomMeta(script)
+	s.PassiveObjects, s.EnemyAICount, s.EnemyAIBossCount, s.EventMonsterPosCount = parseRoomMeta(script)
 	s.DynamicEntities = map[uint16]bool{}
 	s.DynamicBosses = map[uint16]bool{}
 }
 
-func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, enemyAI, enemyAIBoss int) {
+func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, enemyAI, enemyAIBoss, eventMonsterPos int) {
 	c := script.Cells
 	sec := ""
 	var poCells, spoCells, aiCells []int
+	var evIntCount int
 	for i := range c {
 		if c[i].Type == 3 {
 			sec = c[i].Text
@@ -219,8 +221,13 @@ func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, enemyAI
 			spoCells = append(spoCells, i)
 		case "[ai character]":
 			aiCells = append(aiCells, i)
+		case "[event monster position]":
+			if c[i].Type == 0 {
+				evIntCount++
+			}
 		}
 	}
+	eventMonsterPos = evIntCount / 3
 	if len(poCells) >= 4 {
 		passive = map[uint32]int{}
 		for i := 0; i+3 < len(poCells); i += 4 {
@@ -253,7 +260,7 @@ func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, enemyAI
 			}
 		}
 	}
-	return passive, enemyAI, enemyAIBoss
+	return passive, enemyAI, enemyAIBoss, eventMonsterPos
 }
 
 // HasMonster reports whether entity is a server-spawned source monster in the
@@ -366,7 +373,7 @@ func (s *Session) RoomCleared() bool {
 		return false
 	}
 	for _, m := range s.Monsters {
-		if !m.NonCombat && !s.Dead[m.Entity] {
+		if !m.NonCombat && !m.CanPass && !s.Dead[m.Entity] {
 			return false
 		}
 	}
@@ -428,6 +435,7 @@ func (s *Session) Move(c catalog.DungeonCatalog, target [2]byte) (*Session, erro
 		next.PassiveObjects = nil
 		next.EnemyAICount = 0
 		next.EnemyAIBossCount = 0
+		next.EventMonsterPosCount = 0
 		next.DynamicEntities = map[uint16]bool{}
 		next.DynamicBosses = map[uint16]bool{}
 	}
@@ -565,7 +573,7 @@ func fixedMonsters(script catalog.ScriptRecord, basis uint32) ([]protocol.Dungeo
 		if level < 1 || level > 255 {
 			return nil, fmt.Errorf("invalid monster level")
 		}
-		out = append(out, protocol.DungeonMonster{Entity: uint16(4096 + len(out)), SourceIndex: uint32(len(out)), Level: byte(level), Template: uint32(v[0]), Rank: rank, Team: 100, NonCombat: nonCombat, SourceTail: [2]int32{v[6], v[7]}})
+		out = append(out, protocol.DungeonMonster{Entity: uint16(4096 + len(out)), SourceIndex: uint32(len(out)), Level: byte(level), Template: uint32(v[0]), Rank: rank, Team: 100, NonCombat: nonCombat, SourceTail: [2]int32{v[6], v[7]}, SpawnX: v[3]})
 	}
 	// Source teams are parallel to monster rows. Team0 supplies friendly
 	// cinematic actors in this route; team100 supplies enemies. Never remove

@@ -649,8 +649,12 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		}}
 	}
 	plan = append(plan, dailyLimitPackets...)
+	var eventObjects []protocol.DungeonEventObject
+	if s.CampfireSpawned {
+		eventObjects = []protocol.DungeonEventObject{{ObjectIndex: campfireEmberTemplate, Room: s.Maze.Start}}
+	}
 	plan = append(plan, []outboundPacket{
-		{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss, HasRandomHell: s.HasHellRoom, RandomHell: s.HellRoom})},
+		{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss, HasRandomHell: s.HasHellRoom, RandomHell: s.HellRoom, EventObjects: eventObjects})},
 		{"dungeon_start_map_sent", 0, 29, start},
 	}...)
 	plan = append(plan, campfirePackets...)

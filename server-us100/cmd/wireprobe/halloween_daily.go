@@ -60,20 +60,75 @@ func (w *worldSession) addHalloweenWisp(s *dungeon.Session, now time.Time) {
 			return
 		}
 	}
+	hasEligible := false
 	for _, m := range s.Monsters {
-		if m.NonCombat || m.Rank != 0 || m.Team != 100 || m.SourceIndex >= uint32(len(s.Monsters)) {
-			continue
+		if !m.NonCombat && m.Rank == 0 && m.Team == 100 && m.SourceIndex < uint32(len(s.Monsters)) {
+			hasEligible = true
+			break
 		}
-		wisp := protocol.DungeonMonster{
-			Entity: s.NextEntity, SourceIndex: m.SourceIndex, Level: w.level,
-			Template: catalog.LegacyHalloweenWispTemplate, Rank: 0, Team: 100,
-			HalloweenWispSeason: season,
-		}
-		s.NextEntity++
-		s.Monsters = append(append([]protocol.DungeonMonster(nil), s.Monsters...), wisp)
-		s.Visited[s.Room.Map] = s.Monsters
+	}
+	if !hasEligible {
 		return
 	}
+	sourceIndex, ok := eventSpawnSourceIndex(s, 0)
+	if !ok {
+		return
+	}
+	wisp := protocol.DungeonMonster{
+		Entity: s.NextEntity, SourceIndex: sourceIndex, Level: w.level,
+		Template: catalog.LegacyHalloweenWispTemplate, Rank: 0, Team: 100, CanPass: true,
+		HalloweenWispSeason: season,
+	}
+	s.NextEntity++
+	s.Monsters = append(append([]protocol.DungeonMonster(nil), s.Monsters...), wisp)
+	s.Visited[s.Room.Map] = s.Monsters
+}
+
+// eventSpawnSourceIndex picks a safe NOTI 29 SourceIndex for injected event actors.
+// When the room defines [event monster position] triples and at least one source [monster]
+// row exists, SourceIndex >= 10000 routes through the native event-monster spawner (0x143b63fd0)
+// so actors spawn at playable coordinates inside the room rather than behind a wall (e.g.
+// Map 91461's off-screen monster #0 at SpawnX = -204). Otherwise it falls back to an on-screen
+// source [monster] anchor to avoid div-by-zero in 0x143b64192.
+func eventSpawnSourceIndex(s *dungeon.Session, offset uint32) (uint32, bool) {
+	if s == nil {
+		return 0, false
+	}
+	sourceMonsterCount := 0
+	for _, m := range s.Monsters {
+		if !m.CampfireEmber && m.HalloweenWispSeason == "" && m.Rank <= 3 && m.SourceIndex < 10000 {
+			sourceMonsterCount++
+		}
+	}
+	if sourceMonsterCount == 0 {
+		return 0, false
+	}
+	if s.EventMonsterPosCount > 0 {
+		return 10000 + offset, true
+	}
+	limit := uint32(sourceMonsterCount)
+	predicates := []func(protocol.DungeonMonster) bool{
+		func(m protocol.DungeonMonster) bool {
+			return !m.NonCombat && m.Rank == 0 && m.Team == 100 && m.SpawnX >= 0 && m.SourceIndex < limit
+		},
+		func(m protocol.DungeonMonster) bool {
+			return m.Rank <= 3 && m.SpawnX >= 0 && m.SourceIndex < limit
+		},
+		func(m protocol.DungeonMonster) bool {
+			return !m.NonCombat && m.Rank == 0 && m.Team == 100 && m.SourceIndex < limit
+		},
+		func(m protocol.DungeonMonster) bool {
+			return m.Rank <= 3 && m.SourceIndex < limit
+		},
+	}
+	for _, match := range predicates {
+		for _, m := range s.Monsters {
+			if match(m) {
+				return m.SourceIndex, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func halloweenWispInRoom(s *dungeon.Session, entity uint16) string {
@@ -127,22 +182,15 @@ func (w *worldSession) addCampfireEmber(s *dungeon.Session, now time.Time) []out
 			return nil
 		}
 	}
-	anchor := -1
-	for i, m := range s.Monsters {
-		if !m.NonCombat && m.Rank == 0 && m.Team == 100 && m.SourceIndex < uint32(len(s.Monsters)) {
-			anchor = i
+	offset := uint32(0)
+	for _, m := range s.Monsters {
+		if m.SourceIndex == 10000 {
+			offset = 1
 			break
 		}
 	}
-	if anchor < 0 {
-		for i, m := range s.Monsters {
-			if m.SourceIndex < uint32(len(s.Monsters)) {
-				anchor = i
-				break
-			}
-		}
-	}
-	if anchor < 0 {
+	sourceIndex, ok := eventSpawnSourceIndex(s, offset)
+	if !ok {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -153,12 +201,13 @@ func (w *worldSession) addCampfireEmber(s *dungeon.Session, now time.Time) []out
 	}
 	ember := protocol.DungeonMonster{
 		Entity:        s.NextEntity,
-		SourceIndex:   s.Monsters[anchor].SourceIndex,
+		SourceIndex:   sourceIndex,
 		Level:         w.level,
 		Template:      campfireEmberTemplate,
 		Rank:          0,
 		Team:          0, // friendly fixture; Action/Proc.act switches to team 20 on frame 0
 		NonCombat:     true,
+		CanPass:       true, // event/eventobject.evt [can pass monster] 1 -> NOTI 29 byte 24 = 1
 		CampfireEmber: true,
 	}
 	s.NextEntity++

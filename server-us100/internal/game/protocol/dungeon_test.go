@@ -229,3 +229,61 @@ func TestDungeonDailyEnterCount(t *testing.T) {
 		t.Fatalf("4000 (0,0): got %s, want a00f00000000", got)
 	}
 }
+
+func TestStartMapUS100CanPassAndEventSourceIndex(t *testing.T) {
+	s := StartMapState{
+		Position: [2]byte{0, 1},
+		Seed:     12345,
+		Map:      91461,
+		Monsters: []DungeonMonster{
+			{SourceIndex: 0, Entity: 0x1000, Template: 0x12345678, Level: 45, Rank: 0, Team: 100, CanPass: false},
+			{SourceIndex: 10000, Entity: 0x1001, Template: 500000292, Level: 45, Rank: 0, Team: 0, NonCombat: true, CanPass: true},
+		},
+	}
+	body, err := StartMapUS100(s)
+	if err != nil {
+		t.Fatalf("StartMapUS100 error: %v", err)
+	}
+	const wantHeader = "000100393000000000010000000145650100" + "02"
+	const row0 = "0000000000" + "00000000" + "0010" + "78563412" + "2d000000ff" + "64000000" + "00"
+	const row1 = "0000000000" + "10270000" + "0110" + "2466cd1d" + "2d000000ff" + "00000000" + "01"
+	const wantTrailer = "00000000"
+	if got := hex.EncodeToString(body); got != wantHeader+row0+row1+wantTrailer {
+		t.Fatalf("StartMapUS100 CanPass/EventSource mismatch\ngot:  %s\nwant: %s", got, wantHeader+row0+row1+wantTrailer)
+	}
+}
+
+func TestDungeonInfoEventObjects(t *testing.T) {
+	empty := DungeonInfo(DungeonInfoState{ID: 36, Difficulty: 0, Maze: 1, Boss: [2]byte{3, 1}})
+	if len(empty) != 41 {
+		t.Fatalf("empty EventObjects len = %d, want 41", len(empty))
+	}
+	if empty[29] != 0 {
+		t.Fatalf("empty EventObjects count = %d, want 0", empty[29])
+	}
+
+	withEmber := DungeonInfo(DungeonInfoState{
+		ID:           36,
+		Difficulty:   0,
+		Maze:         1,
+		Boss:         [2]byte{3, 1},
+		EventObjects: []DungeonEventObject{{ObjectIndex: 500000292, Room: [2]byte{0, 1}}},
+	})
+	if len(withEmber) != 47 {
+		t.Fatalf("single EventObject len = %d, want 47", len(withEmber))
+	}
+	if !bytes.Equal(withEmber[:29], empty[:29]) {
+		t.Fatalf("prefix bytes 0..28 differ when EventObjects present")
+	}
+	if withEmber[29] != 1 {
+		t.Fatalf("EventObjects count = %d, want 1", withEmber[29])
+	}
+	if got := hex.EncodeToString(withEmber[30:36]); got != "2466cd1d0001" {
+		t.Fatalf("EventObject entry = %s, want 2466cd1d0001", got)
+	}
+	for i := 36; i < 47; i++ {
+		if withEmber[i] != 0 {
+			t.Fatalf("trailing byte %d = %#x, want 0", i, withEmber[i])
+		}
+	}
+}

@@ -253,19 +253,31 @@ func DungeonDailyEnterCount(dungeonID uint32, charRemain, accountRemain byte) []
 	return append(p, charRemain, accountRemain)
 }
 
+type DungeonEventObject struct {
+	ObjectIndex uint32
+	Room        [2]byte
+}
+
 type DungeonInfoState struct {
 	ID               uint32
 	Difficulty, Maze byte
 	Boss             [2]byte
 	HasRandomHell    bool
 	RandomHell       [2]byte
+	EventObjects     []DungeonEventObject
 }
 
-// DungeonInfo encodes the ordinary solo branch of US100 NOTI28. The group
-// count at offset 13 and optional row count at 29 are both zero. See the
-// native cursor fixture for the field widths at these two branches.
+// DungeonInfo encodes the ordinary solo branch of US100 NOTI28 (0x1434d8ee0).
+// The group count at offset 13 is zero; offset 29 carries the counted
+// EventObject list (0x1434d9c45: u8 count, then per entry u32 objectIndex +
+// u8 roomX + u8 roomY -> 0x143b56f00) followed by 11 bytes of trailing scalars.
+// When EventObjects is empty, the result is the exact 41-byte cursor fixture.
 func DungeonInfo(s DungeonInfoState) []byte {
-	p := make([]byte, 41)
+	count := len(s.EventObjects)
+	if count > 255 {
+		count = 255
+	}
+	p := make([]byte, 30+count*6+11)
 	binary.LittleEndian.PutUint32(p, s.ID)
 	p[4] = s.Difficulty
 	p[7] = s.Maze
@@ -277,6 +289,13 @@ func DungeonInfo(s DungeonInfoState) []byte {
 	}
 	binary.LittleEndian.PutUint16(p[16:], 0x000c)
 	binary.LittleEndian.PutUint32(p[19:], 0xffffffff) // skip seed application
+	p[29] = byte(count)
+	for i := 0; i < count; i++ {
+		off := 30 + i*6
+		binary.LittleEndian.PutUint32(p[off:], s.EventObjects[i].ObjectIndex)
+		p[off+4] = s.EventObjects[i].Room[0]
+		p[off+5] = s.EventObjects[i].Room[1]
+	}
 	return p
 }
 
@@ -288,7 +307,9 @@ type DungeonMonster struct {
 	Rank                byte     // Original map parser1471e92ac..9368: normal0, champion1, super2, boss3.
 	Team                uint32   // Current actor affiliation: source team0 friendly, default100 enemy.
 	NonCombat           bool     // Source team0/dummy; still spawned for native cinematic scripts.
+	CanPass             bool     // NOTI 29 trailing byte (0x1434e2e27 -> [entry+0x48] -> 0x143c68960 SetCanPass); room gates open even while alive (0x143df87e6).
 	SourceTail          [2]int32 // Map row fields6/7, retained separately from spawn count.
+	SpawnX              int32    `json:"-"` // Map [monster] X coordinate; local only, not written to NOTI 29.
 	HalloweenWispSeason string   `json:"-"` // Local spawn provenance; not written to NOTI 29.
 	CampfireEmber       bool     `json:"-"` // Local Event 157 EventObject (500000292) marker; not written to NOTI 29.
 }
@@ -376,7 +397,11 @@ func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byt
 		p = add32(p, m.Template)
 		p = append(p, m.Level, m.Rank, 0, 0, 255)
 		p = add32(p, m.Team)
-		p = append(p, 0)
+		var canPass byte
+		if m.CanPass {
+			canPass = 1
+		}
+		p = append(p, canPass)
 	}
 	return p, nil
 }
