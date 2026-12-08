@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"dfolan/internal/catalog"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
@@ -297,16 +298,19 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 	}
 	// Preflight routing before granting an automatic unclaimed free card.
 	var pending *dungeon.Session
+	var nextCatalog *catalog.DungeonCatalog
 	var route []outboundPacket
 	switch r.Option {
 	case 0:
 		copy := *w
 		copy.activeDungeon = nil
+		copy.activeDungeonCatalog = nil
 		request := make([]byte, 32)
 		binary.LittleEndian.PutUint32(request, w.activeDungeon.Definition.ID)
 		binary.LittleEndian.PutUint16(request[9:], 65535)
 		binary.LittleEndian.PutUint32(request[16:], uint32(w.activeDungeon.Maze.Quest))
 		pending, route, e = copy.selectDungeon(request)
+		nextCatalog = copy.activeDungeonCatalog
 	case 1:
 		copy := *w
 		copy.activeDungeon = nil
@@ -328,6 +332,9 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 		if e != nil {
 			return nil, nil, e
 		}
+	}
+	if pending != nil {
+		w.activeDungeonCatalog = nextCatalog
 	}
 	ack.Name = "settlement_exit_ack"
 	plan = append(plan, ack)

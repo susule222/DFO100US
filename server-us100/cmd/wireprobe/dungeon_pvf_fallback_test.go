@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
 	"dfolan/internal/catalog"
+	"dfolan/internal/character"
 	"dfolan/internal/dungeon"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/loot"
+	"dfolan/internal/storage"
 	"dfolan/internal/world"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -227,4 +233,227 @@ func TestPVFDungeonFallbackLiveArchiveGateAndEntry(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestSelectDungeonAtFailureLeavesActiveDungeonCatalogUntouched(t *testing.T) {
+	w, _ := setupScenarioTestWorld(t, 100, nil, 0)
+	dir := filepath.Join("..", "..", "configs", "us100")
+	wc, err := catalog.LoadWorld(filepath.Join(dir, "world.generated.json"))
+	if err != nil {
+		t.Fatalf("load world: %v", err)
+	}
+	w.service = &world.Service{Store: w.quests.Store, Catalog: wc}
+
+	var (
+		targetArea catalog.WorldArea
+		targetID   uint32
+	)
+	areaKeys := make([]string, 0, len(wc.Areas))
+	for k := range wc.Areas {
+		areaKeys = append(areaKeys, k)
+	}
+	sort.Strings(areaKeys)
+	emptyStatus := map[uint16]string{}
+	for _, k := range areaKeys {
+		area := wc.Areas[k]
+		if area.Kind != "[dungeon gate]" || area.Worldmap == 0 || len(area.Walkable) == 0 {
+			continue
+		}
+		w.state.Position.Town = area.Town
+		w.state.Position.Area = area.Area
+		w.state.Position.X = uint16(area.Walkable[0][0])
+		w.state.Position.Y = uint16(area.Walkable[0][1])
+		if w.checkTownGate() != nil {
+			continue
+		}
+		for _, node := range w.dungeons.Gates[area.Worldmap] {
+			if node.Quest > 0 || isSpecialIsolatedDungeon(node.Dungeon) || !node.Allows(emptyStatus) {
+				continue
+			}
+			def, ok := w.dungeons.Dungeons[node.Dungeon]
+			if !ok || def.Tutorial || def.NoFatigue || def.MinimumLevel > 100 {
+				continue
+			}
+			if _, err := dungeon.EntryMaze(def, func(uint16) bool { return false }); err != nil {
+				continue
+			}
+			targetArea = area
+			targetID = node.Dungeon
+			break
+		}
+		if targetID != 0 {
+			break
+		}
+	}
+	if targetID == 0 {
+		t.Skip("no eligible static fatigue-consuming Quest==0 gate dungeon found")
+	}
+
+	now := time.Now()
+	fatigueSvc := &character.FatigueService{
+		Store:    w.quests.Store,
+		Rules:    character.FatigueRules{DailyLimit: 1, RoomCost: 1, Timezone: "UTC", ResetHour: 6, Source: w.dungeons.Source.Checksum},
+		Location: time.UTC,
+	}
+	if _, _, err := fatigueSvc.EnterRoom(context.Background(), w.account, w.role.ID, "0123456789abcdef0123456789abcdef", 1, false, now); err != nil {
+		t.Fatalf("exhaust fatigue failed: %v", err)
+	}
+	w.fatigue = fatigueSvc
+	w.state.Position.Town = targetArea.Town
+	w.state.Position.Area = targetArea.Area
+	w.state.Position.X = uint16(targetArea.Walkable[0][0])
+	w.state.Position.Y = uint16(targetArea.Walkable[0][1])
+
+	sentinel := &catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{999999: {ID: 999999}},
+	}
+	w.activeDungeonCatalog = sentinel
+
+	if _, _, err := w.selectDungeonAt(makeSelectDungeonPayload(targetID), now); !errors.Is(err, storage.ErrFatigueExhausted) {
+		t.Fatalf("expected ErrFatigueExhausted, got %v", err)
+	}
+	if w.activeDungeonCatalog != sentinel {
+		t.Fatalf("selectDungeonAt failure modified activeDungeonCatalog: got %p, want sentinel %p", w.activeDungeonCatalog, sentinel)
+	}
+}
+
+func TestPVFDungeonFallbackSettlementRetryPropagatesOverlay(t *testing.T) {
+	pvfPath := discoverInnerPVF(filepath.Join("..", "..", "configs", "us100", "dungeons.generated.json"))
+	if pvfPath == "" {
+		t.Skip("local inner PVF archive not present; skipping live PVF fallback retry test")
+	}
+
+	w, _ := setupScenarioTestWorld(t, 100, nil, 0)
+	dir := filepath.Join("..", "..", "configs", "us100")
+	wc, err := catalog.LoadWorld(filepath.Join(dir, "world.generated.json"))
+	if err != nil {
+		t.Fatalf("load world: %v", err)
+	}
+	w.service = &world.Service{Store: w.quests.Store, Catalog: wc}
+	resolver := newPVFDungeonResolver(pvfPath)
+	if resolver == nil {
+		t.Fatalf("expected non-nil resolver for %s", pvfPath)
+	}
+	w.dungeonPVF = resolver
+
+	var (
+		targetArea catalog.WorldArea
+		targetID   uint32
+	)
+	emptyStatus := map[uint16]string{}
+	areaKeys := make([]string, 0, len(wc.Areas))
+	for k := range wc.Areas {
+		areaKeys = append(areaKeys, k)
+	}
+	sort.Strings(areaKeys)
+	for _, k := range areaKeys {
+		area := wc.Areas[k]
+		if area.Kind != "[dungeon gate]" || area.Worldmap == 0 || len(area.Walkable) == 0 {
+			continue
+		}
+		w.state.Position.Town = area.Town
+		w.state.Position.Area = area.Area
+		w.state.Position.X = uint16(area.Walkable[0][0])
+		w.state.Position.Y = uint16(area.Walkable[0][1])
+		if w.checkTownGate() != nil {
+			continue
+		}
+		for _, node := range w.dungeons.Gates[area.Worldmap] {
+			if node.Quest > 0 || isSpecialIsolatedDungeon(node.Dungeon) || !node.Allows(emptyStatus) {
+				continue
+			}
+			if _, ok := w.dungeons.Dungeons[node.Dungeon]; ok {
+				continue
+			}
+			def, ok := resolver.LookupDefinition(node.Dungeon)
+			if !ok || def.Tutorial || def.MinimumLevel > 100 {
+				continue
+			}
+			m, err := dungeon.EntryMaze(def, func(uint16) bool { return false })
+			if err != nil || len(m.Rooms) < 2 {
+				continue
+			}
+			ov, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, node.Dungeon, nil)
+			if err != nil || dungeon.CheckEntryRoute(*ov, def, *m) != nil {
+				continue
+			}
+			targetArea = area
+			targetID = node.Dungeon
+			break
+		}
+		if targetID != 0 {
+			break
+		}
+	}
+	if targetID == 0 {
+		t.Skip("no eligible unimported Quest==0 gate dungeon found in archive")
+	}
+
+	w.state.Position.Town = targetArea.Town
+	w.state.Position.Area = targetArea.Area
+	w.state.Position.X = uint16(targetArea.Walkable[0][0])
+	w.state.Position.Y = uint16(targetArea.Walkable[0][1])
+
+	sess, _, err := w.selectDungeonAt(makeSelectDungeonPayload(targetID), time.Now())
+	if err != nil {
+		t.Fatalf("selectDungeonAt(%d) failed: %v", targetID, err)
+	}
+
+	// Mark an active boss dead so sess.Completed() holds for settlementExit.
+	boss := protocol.DungeonMonster{Entity: 50001, Level: 100, Template: 9001, Rank: 3, Team: 100}
+	sess.Loaded = true
+	sess.Room = catalog.DungeonRoom{X: sess.Maze.Boss[0], Y: sess.Maze.Boss[1], Map: sess.Room.Map, Boss: true}
+	sess.Monsters = []protocol.DungeonMonster{boss}
+	if err := sess.BossCheck(protocol.BossCheckRequest{Actor: 1, Target: boss.Entity}, 1); err != nil {
+		t.Fatalf("BossCheck failed: %v", err)
+	}
+	if _, err := sess.ConfirmDeath(uint32(boss.Entity), 1, 1); err != nil {
+		t.Fatalf("ConfirmDeath failed: %v", err)
+	}
+	if !sess.Completed() {
+		t.Fatalf("expected session completed after boss death")
+	}
+
+	// Simulate an outdated or cleared overlay before Option 0 (retry) in settlementExit.
+	staleOverlay := &catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{999999: {ID: 999999}},
+	}
+	w.activeDungeon = sess
+	w.activeDungeonCatalog = staleOverlay
+	w.completionSent = true
+	w.resultSent = true
+	w.loot = &loot.Service{}
+	w.cardPlan = &loot.CardPlan{Run: sess.RunID}
+	w.cardReceipt = &loot.CardReceipt{Index: 0}
+
+	pending, _, err := w.settlementExit([]byte{1, 0, 1})
+	if err != nil {
+		t.Fatalf("settlementExit Option 0 retry failed: %v", err)
+	}
+	if pending == nil || pending.Definition.ID != targetID {
+		t.Fatalf("expected retry pending session for dungeon %d, got %+v", targetID, pending)
+	}
+	if w.activeDungeonCatalog == nil || w.activeDungeonCatalog == staleOverlay {
+		t.Fatalf("expected w.activeDungeonCatalog updated away from stale overlay, got %p", w.activeDungeonCatalog)
+	}
+	if got := w.activeDungeonCatalog.Dungeons[targetID].ID; got != targetID {
+		t.Fatalf("expected w.activeDungeonCatalog to contain dungeon %d, got %d", targetID, got)
+	}
+
+	pending.Loaded = true
+	w.activeDungeon = pending
+	for _, rm := range pending.Maze.Rooms {
+		dx := int(rm.X) - int(pending.Room.X)
+		dy := int(rm.Y) - int(pending.Room.Y)
+		if dx*dx+dy*dy == 1 && pending.RoomCleared() {
+			moved, _, err := w.moveDungeonRoom([]byte{rm.X, rm.Y, 0, 0})
+			if err != nil {
+				t.Fatalf("post-retry moveDungeonRoom(%d -> [%d,%d]) failed: %v", targetID, rm.X, rm.Y, err)
+			}
+			if moved.Room.X != rm.X || moved.Room.Y != rm.Y {
+				t.Fatalf("unexpected post-retry room %v", moved.Room)
+			}
+			break
+		}
+	}
 }

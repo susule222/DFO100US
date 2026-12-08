@@ -600,7 +600,6 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 			return nil, nil, fmt.Errorf("dungeon %d not eligible at worldmap %d for current quests", r.ID, w.gateWorldmap())
 		}
 	}
-	w.activeDungeonCatalog = nil
 	selectCat := w.dungeons
 	if _, ok := w.dungeons.Dungeons[r.ID]; !ok && w.dungeonPVF != nil && !isSpecialIsolatedDungeon(r.ID) {
 		overlay, err := w.dungeonPVF.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, r.ID, accepted)
@@ -612,9 +611,6 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	s, e := dungeon.Select(*selectCat, r, w.level, accepted)
 	if e != nil {
 		return nil, nil, e
-	}
-	if selectCat != w.dungeons {
-		w.activeDungeonCatalog = selectCat
 	}
 	if w.fatigue != nil && w.fatigue.EffectiveRoomCost(s.Definition.NoFatigue) > 0 {
 		fp, err := w.fatigue.State(ctx, w.account, w.role.ID, time.Now())
@@ -680,6 +676,11 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		{"dungeon_start_map_sent", 0, 29, start},
 	}...)
 	plan = append(plan, campfirePackets...)
+	if selectCat != w.dungeons {
+		w.activeDungeonCatalog = selectCat
+	} else {
+		w.activeDungeonCatalog = nil
+	}
 	return s, plan, nil
 }
 
