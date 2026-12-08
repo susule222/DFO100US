@@ -43,6 +43,7 @@ type entryPayloads struct {
 	TimeSync                                                                  []byte
 	Events                                                                    []byte
 	DanjiStatus                                                               []byte
+	AuctionState                                                              []byte
 	WornUpdate                                                                []byte
 	Stat                                                                      []byte
 	// StatResend is the end-of-sequence mode-6 copy. It must carry DIFFERENT
@@ -128,6 +129,7 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"fatigue_sent", 0, 36, p.Fatigue},
 		{"fatigue_express_initialized", 0, protocol.NotiFatigueExpress, p.FatigueExpress},
 		{"titlebook_quests_restored", 0, protocol.NotiTitleBookQuests, p.TitleBookQuests},
+		{"auction_state_initialized", 0, protocol.NotiAuctionState, p.AuctionState},
 		{"enter_gameworld_complete_sent", 0, 124, p.Complete},
 		{"entry_experience_restored", 0, 37, p.Experience},
 		{"completed_quests_restored", 0, 342, p.CompletedQuests},

@@ -4394,6 +4394,9 @@ func main() {
 						e = nil
 					}
 				}
+				if len(areaPayload) > 0 {
+					plan.AuctionState = protocol.AuctionHallState(protocol.AuctionHallOpenSilent)
+				}
 				if len(addition) > 0 && len(areaPayload) > 0 {
 					plan.Complete = protocol.EnterGameworldComplete()
 				}

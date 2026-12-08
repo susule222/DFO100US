@@ -23,6 +23,11 @@ const (
 	CmdAuctionBulkQuote      uint16 = 1843 // 0x733
 	CmdRaidAuctionBid        uint16 = 1901
 
+	NotiAuctionState      uint16 = 183 // 0xB7, handler 0x143519ec0 (0x14352b074)
+	AuctionHallClosed     byte   = 0
+	AuctionHallOpenNotify byte   = 1
+	AuctionHallOpenSilent byte   = 2
+
 	AuctionClosed         uint16 = 0x8c // DSTR 60105
 	AuctionBadRequest     uint16 = 0x99 // DSTR 60119
 	RaidAuctionNotRunning uint16 = 19   // DSTR 100002489
@@ -134,4 +139,11 @@ func AuctionEmptyList(id uint16) []byte {
 
 func AuctionFailure(code uint16) []byte {
 	return binary.LittleEndian.AppendUint16([]byte{0}, code)
+}
+
+// AuctionHallState encodes NOTI 183 (0xB7, handler 0x143519ec0).
+// State 0 closes with toast (DSTR 0xa491), 1 opens with toast (DSTR 0xa490),
+// and 2 enables the Auction Hall silently on world entry without a toast.
+func AuctionHallState(state byte) []byte {
+	return []byte{state}
 }

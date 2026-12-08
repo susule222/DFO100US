@@ -266,8 +266,12 @@ func connectAuctionTCPPeer(t *testing.T, addr string, slot uint32) *auctionTCPPe
 	binary.LittleEndian.PutUint32(selectRole, slot)
 	p.send(t, 4, selectRole)
 	p.ack(t, 4, true)
-	// Entry inventory leaves the gateway before the auction's NOTI14 deltas.
+	// Entry inventory leaves the gateway before NOTI 183 and the auction's NOTI14 deltas.
 	p.expect(t, 0, 13)
+	auctionState := p.expect(t, 0, protocol.NotiAuctionState)
+	if len(auctionState) < 1 || auctionState[0] != protocol.AuctionHallOpenSilent {
+		t.Fatalf("entry NOTI 183 state = %x, want %d", auctionState, protocol.AuctionHallOpenSilent)
+	}
 	return p
 }
 
