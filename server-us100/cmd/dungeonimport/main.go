@@ -17,6 +17,7 @@ func main() {
 	source := flag.String("source", "", "original PVF (read-only)")
 	ids := flag.String("ids", "", "source dungeon IDs to import")
 	refresh := flag.String("refresh", "", "existing dungeon catalog to refresh missing maps and validated routes")
+	allowDerivedPVF := flag.Bool("allow-derived-pvf", false, "allow reading from a derived PVF while preserving catalog source checksum")
 	dest := flag.String("output", "configs/dungeons.generated.json", "output catalog")
 	flag.Parse()
 	var (
@@ -40,7 +41,7 @@ func main() {
 			log.Fatal(e)
 		}
 		if a != nil {
-			if a.Snapshot().Checksum != c.Source.Checksum {
+			if a.Snapshot().Checksum != c.Source.Checksum && !*allowDerivedPVF {
 				log.Fatalf("source checksum mismatch: archive=%s catalog=%s", a.Snapshot().Checksum, c.Source.Checksum)
 			}
 			idx, e := catalog.ReadScript(a, "list/map.lst")
@@ -148,12 +149,25 @@ func main() {
 			}
 			for _, id := range extraIDs {
 				d := c.Dungeons[id]
-				m, err := dungeon.EntryMaze(d, func(uint16) bool { return false })
-				if err != nil {
-					log.Fatalf("dungeon %d entry maze: %v", id, err)
+				var valid []byte
+				var lastErr error
+				for _, m := range d.Mazes {
+					if err := dungeon.CheckEntryRoute(c, d, m); err == nil {
+						valid = append(valid, m.Index)
+					} else {
+						lastErr = err
+					}
 				}
-				if err := dungeon.CheckEntryRoute(c, d, *m); err != nil {
-					log.Fatalf("dungeon %d check entry route: %v", id, err)
+				if len(valid) == 0 {
+					log.Fatalf("dungeon %d check entry route: %v", id, lastErr)
+				}
+				if len(valid) < len(d.Mazes) {
+					if c.Expanded == nil {
+						c.Expanded = map[uint32][]byte{}
+					}
+					c.Expanded[id] = valid
+				} else {
+					delete(c.Expanded, id)
 				}
 			}
 		}

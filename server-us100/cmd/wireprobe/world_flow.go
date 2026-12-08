@@ -25,6 +25,8 @@ type worldSession struct {
 	state                     storage.WorldState
 	flags                     [3]byte
 	dungeons                  *catalog.DungeonCatalog
+	dungeonPVF                *pvfDungeonResolver
+	activeDungeonCatalog      *catalog.DungeonCatalog
 	tutorials                 *catalog.TutorialCatalog
 	tutorialDungeons          *catalog.DungeonCatalog
 	professions               catalog.Characters
@@ -140,6 +142,7 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 	w.lotusTokenBalance = 0
 	w.halloweenNextProgressPoll, w.halloweenLastProgress = time.Time{}, ""
 	w.activeDungeon = nil
+	w.activeDungeonCatalog = nil
 	w.wornScenePending = true
 	w.dungeonStatusSynced = false
 	w.soloPartyReady = false

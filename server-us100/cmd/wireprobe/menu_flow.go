@@ -12,6 +12,7 @@ func clearSelectedWorld(w *worldSession) {
 		w.level = 0
 		w.state = storage.WorldState{}
 		w.activeDungeon = nil
+		w.activeDungeonCatalog = nil
 		w.soloPartyReady = false
 	}
 }

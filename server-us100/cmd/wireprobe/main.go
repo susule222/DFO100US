@@ -356,6 +356,7 @@ func main() {
 	vaultRulesFile := flag.String("vault-rules", "", "source vault capacity and empty-state initialization")
 	fatigueRulesFile := flag.String("fatigue-rules", "", "separate persisted fatigue and rollover policy")
 	dungeonCatalogFile := flag.String("dungeon-catalog", "", "source dungeon layouts and first-room loading experiment")
+	pvfSourceFile := flag.String("pvf-source", "", "optional inner PVF archive for on-demand dungeon loading")
 	halloweenBundle := flag.String("legacy-halloween-bundle", "", "optional candidate source-rule/dungeon bundle; no default activation")
 	spacetimeBundle := flag.String("legacy-spacetime-bundle", "", "isolated spacetime entry candidate; does not advertise the event")
 	spacetimeStage := flag.Int("legacy-spacetime-stage", 0, "explicit candidate timeline stage (1..3)")
@@ -770,6 +771,7 @@ func main() {
 			log.Fatal(e)
 		}
 	}
+	var dungeonPVF *pvfDungeonResolver
 	if *dungeonCatalogFile != "" {
 		if worldService == nil {
 			log.Fatal("dungeons require world sessions")
@@ -782,6 +784,10 @@ func main() {
 			log.Fatal("dungeon/world source versions differ")
 		}
 		dungeonCatalog = &data
+		dungeonPVF = newPVFDungeonResolver(*pvfSourceFile, *dir, *dungeonCatalogFile, *lootCatalogFile)
+		if dungeonPVF != nil {
+			log.Printf("pvf dungeon fallback: configured (%s)", dungeonPVF.path)
+		}
 	}
 	if *halloweenBundle != "" {
 		if dungeonCatalog == nil {
@@ -1463,7 +1469,7 @@ func main() {
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket}
 			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
 			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
 				ov := legacyPreviewPolicy
@@ -3750,6 +3756,7 @@ func main() {
 					if p.Name == "settlement_exit_ack" && pending == nil {
 						worldState.stopWisdomNativeArcadeTap()
 						worldState.activeDungeon = nil
+						worldState.activeDungeonCatalog = nil
 						worldState.drops = nil
 						worldState.deathSent = nil
 						worldState.completionSent = false
@@ -3777,6 +3784,7 @@ func main() {
 				if frame.ID == 42 {
 					worldState.stopWisdomNativeArcadeTap()
 					worldState.activeDungeon = nil
+					worldState.activeDungeonCatalog = nil
 					worldState.drops = nil
 					worldState.deathSent = nil
 					worldState.completionSent = false

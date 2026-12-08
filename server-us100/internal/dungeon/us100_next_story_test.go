@@ -132,3 +132,61 @@ func TestUS100SpiderKingdomAndExpandedScenarioRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestUS100UnderfootOutskirts7144StoryEntryAndClear(t *testing.T) {
+	c, e := catalog.LoadDungeons("../../configs/us100/dungeons.generated.json")
+	if e != nil {
+		t.Fatal(e)
+	}
+	// Exact live captured CMD 16 frame for Underfoot Outskirts (dungeon 7144, quest 3248).
+	raw, _ := hex.DecodeString("e81b00000000000000ffff0000000000b00c0000000000000000000000000000")
+	req, e := protocol.DecodeDungeonSelection(raw)
+	if e != nil {
+		t.Fatalf("decode live CMD 16: %v", e)
+	}
+	s, err := Select(c, req, 46, map[uint16]bool{3248: true})
+	if err != nil {
+		t.Fatalf("quest 3248 select dungeon 7144 failed: %v", err)
+	}
+	if s.Maze.Index != 0 || s.Maze.Quest != 3248 || s.Room.Map != 91472 {
+		t.Fatalf("unexpected maze=%d quest=%d startMap=%d, want 0/3248/91472", s.Maze.Index, s.Maze.Quest, s.Room.Map)
+	}
+	if err := CheckEntryRoute(c, s.Definition, s.Maze); err != nil {
+		t.Fatalf("dungeon 7144 CheckEntryRoute failed: %v", err)
+	}
+	s.Loaded = true
+	if !s.RoomCleared() {
+		t.Fatalf("expected start room 91472 (team-0 only) to be cleared, monsters=%+v", s.Monsters)
+	}
+	s, err = s.Move(c, [2]byte{1, 0})
+	if err != nil {
+		t.Fatalf("move to boss room 91473 failed: %v", err)
+	}
+	if !s.Room.Boss || s.Room.Map != 91473 {
+		t.Fatalf("expected boss room 91473, got %+v", s.Room)
+	}
+	s.Loaded = true
+	var bossEntity uint32
+	for _, m := range s.Monsters {
+		if protocol.IsBossRank(m.Rank) && m.Template == 107000153 {
+			bossEntity = uint32(m.Entity)
+			break
+		}
+	}
+	if bossEntity == 0 {
+		t.Fatalf("boss template 107000153 missing from room 91473: %+v", s.Monsters)
+	}
+	if _, err := s.ConfirmDeath(bossEntity, 65535, 10); err != nil {
+		t.Fatalf("confirm dummy boss death failed: %v", err)
+	}
+	if !s.Completed() {
+		t.Fatalf("expected dungeon 7144 to be completed after boss 107000153 death")
+	}
+	cleared := map[uint32]bool{}
+	for _, id := range s.ClearedMaps() {
+		cleared[id] = true
+	}
+	if !cleared[91472] || !cleared[91473] {
+		t.Fatalf("cleared maps=%v, want both 91472 and 91473", s.ClearedMaps())
+	}
+}

@@ -358,7 +358,7 @@ func (w *worldSession) sourceGateRows() []protocol.DungeonPermissionRow {
 			status[q.ID] = q.Status
 		}
 	}
-	rows := gateRows(w.dungeons, w.gateWorldmap(), w.level, status)
+	rows := gateRowsWithResolver(w.dungeons, w.dungeonPVF, w.gateWorldmap(), w.level, status)
 	if w.wisdomEntryOffered() && status[catalog.WisdomDungeonQuest] == "completed" &&
 		!slices.ContainsFunc(rows, func(r protocol.DungeonPermissionRow) bool { return r.ID == catalog.WisdomDungeonID }) {
 		rows = append(rows, protocol.DungeonPermissionRow{ID: catalog.WisdomDungeonID, State: 1})
@@ -448,11 +448,21 @@ func (w *worldSession) gateDailyLimits(now time.Time) []outboundPacket {
 }
 
 func gateRows(c *catalog.DungeonCatalog, gate uint32, level byte, status map[uint16]string) []protocol.DungeonPermissionRow {
+	return gateRowsWithResolver(c, nil, gate, level, status)
+}
+
+func gateRowsWithResolver(c *catalog.DungeonCatalog, resolver *pvfDungeonResolver, gate uint32, level byte, status map[uint16]string) []protocol.DungeonPermissionRow {
 	var rows []protocol.DungeonPermissionRow
 	seen := map[uint32]bool{}
 	for _, n := range c.Gates[gate] {
+		if seen[n.Dungeon] || !n.Allows(status) {
+			continue
+		}
 		d, ok := c.Dungeons[n.Dungeon]
-		if !ok || seen[n.Dungeon] || d.Tutorial || d.MinimumLevel > uint32(level) || !n.Allows(status) {
+		if !ok && resolver != nil && !isSpecialIsolatedDungeon(n.Dungeon) {
+			d, ok = resolver.LookupDefinition(n.Dungeon)
+		}
+		if !ok || d.Tutorial || d.MinimumLevel > uint32(level) {
 			continue
 		}
 		if _, err := dungeon.EntryMaze(d, func(id uint16) bool { return status[id] == "accepted" }); err != nil {
@@ -590,9 +600,21 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 			return nil, nil, fmt.Errorf("dungeon %d not eligible at worldmap %d for current quests", r.ID, w.gateWorldmap())
 		}
 	}
-	s, e := dungeon.Select(*w.dungeons, r, w.level, accepted)
+	w.activeDungeonCatalog = nil
+	selectCat := w.dungeons
+	if _, ok := w.dungeons.Dungeons[r.ID]; !ok && w.dungeonPVF != nil && !isSpecialIsolatedDungeon(r.ID) {
+		overlay, err := w.dungeonPVF.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, r.ID, accepted)
+		if err != nil {
+			return nil, nil, err
+		}
+		selectCat = overlay
+	}
+	s, e := dungeon.Select(*selectCat, r, w.level, accepted)
 	if e != nil {
 		return nil, nil, e
+	}
+	if selectCat != w.dungeons {
+		w.activeDungeonCatalog = selectCat
 	}
 	if w.fatigue != nil && w.fatigue.EffectiveRoomCost(s.Definition.NoFatigue) > 0 {
 		fp, err := w.fatigue.State(ctx, w.account, w.role.ID, time.Now())
@@ -1160,6 +1182,8 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 			return nil, nil, e
 		}
 		source = &w.wisdom.entry.catalog
+	} else if w.activeDungeonCatalog != nil && w.activeDungeonCatalog.Dungeons[w.activeDungeon.Definition.ID].ID != 0 {
+		source = w.activeDungeonCatalog
 	}
 	next, e := w.activeDungeon.Move(*source, xy)
 	if e != nil {
