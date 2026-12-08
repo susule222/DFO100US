@@ -10,8 +10,9 @@ const (
 	EmblemSlotEnd     uint16 = 360 // 0x168
 )
 
-// us100EmblemBands covers all 4,971 [avatar emblem] stackable templates in
-// US100 Script.pvf with zero overlap against any non-emblem item ID.
+// us100EmblemBands covers all 5,020 [avatar emblem] stackable templates in
+// US100 Script.pvf (including 490706338..490706386 Linglong and Blue Attack
+// emblems) with zero overlap against any non-emblem item ID.
 var us100EmblemBands = [][2]uint32{
 	{2050, 2057}, {2059, 2066}, {2500000, 2550120}, {10001268, 10001278},
 	{10088976, 10088982}, {10092545, 10092550}, {10093684, 10093689}, {10094844, 10094844},
@@ -72,6 +73,7 @@ var us100EmblemBands = [][2]uint32{
 	{50061108, 50061112}, {50061388, 50061397}, {50061399, 50061408}, {50061522, 50061529},
 	{50061531, 50061538}, {50061549, 50061568}, {50061755, 50061762}, {50061764, 50061771},
 	{50061782, 50061801}, {50070194, 50070233}, {50070244, 50070251}, {50081787, 50081795},
+	{490706338, 490706386},
 	{590004572, 590004580}, {590004703, 590004899}, {590702736, 590702744}, {590704481, 590704677},
 }
 

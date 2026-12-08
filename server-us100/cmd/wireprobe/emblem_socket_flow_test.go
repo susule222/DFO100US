@@ -327,3 +327,55 @@ func TestUseEmblemOnDefaultSocketedRareCloneCoat(t *testing.T) {
 		t.Fatal("EntryAdditionStatsUS100 missing Rare Clone Coat Platinum+2xGreen emblem trailer")
 	}
 }
+
+func TestUseEmblemSocketsLinglongEmblem490706359(t *testing.T) {
+	const (
+		avatarTemplate uint32 = 42215
+		linglongMAtk   uint32 = 490706359
+	)
+	seedBag := inventory.Bag{
+		Items: []inventory.BagItem{
+			{Slot: 289, Template: linglongMAtk, Amount: 1},
+		},
+		WornAvatars: []inventory.BagEquipment{
+			{
+				Slot:     0,
+				Template: avatarTemplate,
+				EmblemSockets: &protocol.AvatarEmblemSockets{
+					{Color: protocol.EmblemColorBlue},
+				},
+			},
+		},
+	}
+	ws, _ := newEmblemTestWorldSession(t, seedBag)
+
+	req := make([]byte, 16)
+	req[0] = 3
+	binary.LittleEndian.PutUint16(req[1:3], 0)
+	binary.LittleEndian.PutUint32(req[3:7], avatarTemplate)
+	req[7] = 1
+	binary.LittleEndian.PutUint16(req[8:10], 289)
+	binary.LittleEndian.PutUint32(req[10:14], linglongMAtk)
+	req[14] = 0
+
+	plan, code, err := ws.handleUseEmblem(req, append([]byte{0x01, 0xc9, 0x00, 0x07}, req...))
+	if err != nil || code != 0 {
+		t.Fatalf("handleUseEmblem(490706359) failed: code=0x%x err=%v", code, err)
+	}
+	wantSockets := protocol.AvatarEmblemSockets{
+		{Color: protocol.EmblemColorBlue, Emblem: linglongMAtk},
+	}
+	if !bytes.Contains(plan[0].Payload, wantSockets.EncodeTrailer()) {
+		t.Fatal("NOTI 14 space 3 missing Linglong emblem 490706359 trailer")
+	}
+	bagAfter, err := inventory.ReadBag(ws.role.State)
+	if err != nil {
+		t.Fatalf("ReadBag: %v", err)
+	}
+	if len(bagAfter.Items) != 0 {
+		t.Fatalf("expected consumed Linglong emblem 490706359 removed from emblem tab, got %+v", bagAfter.Items)
+	}
+	if bagAfter.WornAvatars[0].AvatarEmblems() != wantSockets {
+		t.Fatalf("persisted avatar sockets = %+v, want %+v", bagAfter.WornAvatars[0].AvatarEmblems(), wantSockets)
+	}
+}
