@@ -253,3 +253,60 @@ func TestTitleBookSwapBackSyncsQuestCompletion(t *testing.T) {
 		t.Fatalf("expected QuestRemaining[6501] deleted after swap-back")
 	}
 }
+
+func TestTitleBookTakeAndInsertEmitAdventurerFame(t *testing.T) {
+	w, _, _ := setupTitleBookTestSession(t)
+	w.role.WireID = 77
+	lootCat, err := catalog.LoadLoot(filepath.Join("..", "..", "configs", "us100", "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog(filepath.Join("..", "..", "configs", "us100", "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.characters.Equipment = eqCat
+
+	// Unlock 26652 (quest 6536 -> tab=1 slot=4).
+	unlockReq := make([]byte, 16)
+	binary.LittleEndian.PutUint32(unlockReq[0:4], 6536)
+	binary.LittleEndian.PutUint16(unlockReq[4:6], 1)
+	if _, err := w.handleTitleBookQuestProgress(unlockReq); err != nil {
+		t.Fatalf("unlock 6536: %v", err)
+	}
+
+	findFamePkt := func(pkts []outboundPacket) (uint32, bool) {
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == protocol.AdventurerFameNotiID && len(p.Payload) == 8 {
+				return binary.LittleEndian.Uint32(p.Payload[4:8]), true
+			}
+		}
+		return 0, false
+	}
+
+	// Equip title via CMD 405 -> must emit NOTI 2264 with > 0 fame.
+	takeReq := make([]byte, 24)
+	binary.LittleEndian.PutUint32(takeReq[0:4], 3)
+	binary.LittleEndian.PutUint32(takeReq[4:8], uint32(protocol.WornTitleSlot))
+	binary.LittleEndian.PutUint32(takeReq[8:12], 26652)
+	binary.LittleEndian.PutUint32(takeReq[12:16], 1)
+	binary.LittleEndian.PutUint32(takeReq[16:20], 4)
+	takePkts, err := w.handleTitleBookTake(takeReq, []byte("fame-take"))
+	if err != nil {
+		t.Fatalf("handleTitleBookTake: %v", err)
+	}
+	fameOnEquip, ok := findFamePkt(takePkts)
+	if !ok || fameOnEquip == 0 || fameOnEquip != eqCat.AdventurerFame(w.role.State) {
+		t.Fatalf("expected NOTI 2264 with >0 fame on title take, got ok=%v fame=%d pkts=%+v", ok, fameOnEquip, takePkts)
+	}
+
+	// Unequip title via CMD 404 -> must emit NOTI 2264 dropping fame back to 0.
+	insPkts, err := w.handleTitleBookInsert(takeReq, []byte("fame-insert"))
+	if err != nil {
+		t.Fatalf("handleTitleBookInsert: %v", err)
+	}
+	fameOnRemove, ok := findFamePkt(insPkts)
+	if !ok || fameOnRemove != 0 {
+		t.Fatalf("expected NOTI 2264 with 0 fame on title insert, got ok=%v fame=%d pkts=%+v", ok, fameOnRemove, insPkts)
+	}
+}

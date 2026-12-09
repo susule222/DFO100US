@@ -3,13 +3,19 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"dfolan/internal/catalog"
+	"dfolan/internal/character"
 	"dfolan/internal/db100"
+	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
+	"dfolan/internal/loot"
+	"dfolan/internal/progression"
 	"dfolan/internal/quest"
 	"dfolan/internal/storage"
 	"dfolan/internal/world"
@@ -277,4 +283,226 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(buf[i:])
+}
+
+func TestSeekAndMeetNPCQuest3610AndParent3249(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join("..", "..", "configs", "us100")
+	qc, err := catalog.LoadQuests(filepath.Join(dir, "quests.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wc, err := catalog.LoadWorld(filepath.Join(dir, "world.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := catalog.LoadCharacters(filepath.Join(dir, "characters.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	progCat, err := catalog.LoadProgression(filepath.Join(dir, "progression.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expRules, err := progression.LoadRules(filepath.Join(dir, "rules.experience.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat, err := catalog.LoadLoot(filepath.Join(dir, "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules, err := inventory.LoadBagRules(filepath.Join(dir, "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "q3610_3249.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	accID, err := store.DevelopmentAccount(ctx, "q3610-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0 := prof.Professions[0]
+	initState := character.State{
+		Level:         100,
+		Experience:    progCat.Thresholds[99],
+		Advancement:   1,
+		SourceSHA256:  p0.RawSHA256,
+		Attributes:    p0.InitialAttributes,
+		InitialSkills: p0.InitialSkills,
+	}
+	rawState, err := json.Marshal(initState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawState, err = inventory.SaveBag(rawState, inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Items:   []inventory.BagItem{{Slot: 179, Template: 10164786, Amount: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "MayaQuestTester",
+		Profession:    0,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 10
+
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		for _, cid := range []int{3248, 3609} {
+			if err := tx.Put("character_quests", fmt.Sprintf("%d/%d", role.ID, cid), map[string]any{
+				"character_id":   role.ID,
+				"quest_id":       cid,
+				"config_version": qc.Source.Checksum,
+				"status":         "completed",
+				"completed_at":   "2026-12-09T04:34:36Z",
+			}); err != nil {
+				return err
+			}
+		}
+		for _, aq := range []struct {
+			id    int
+			model string
+		}{
+			{3249, quest.ClearNamedQuest},
+			{3610, quest.SeekAndMeetNPC},
+		} {
+			if err := tx.Put("character_quests", fmt.Sprintf("%d/%d", role.ID, aq.id), map[string]any{
+				"character_id":   role.ID,
+				"quest_id":       aq.id,
+				"config_version": qc.Source.Checksum,
+				"status":         "accepted",
+				"progress":       1,
+				"progress_model": aq.model,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	progSvc := &character.ProgressionService{Store: store, Catalog: progCat, Professions: prof, Rules: expRules}
+	awarder := &inventory.Awarder{Catalog: lootCat, Rules: bagRules}
+	questSvc := &quest.Service{Store: store, Catalog: qc, Professions: prof, Progression: progSvc, Inventory: awarder}
+	w := &worldSession{
+		account:    accID,
+		role:       role,
+		level:      100,
+		service:    &world.Service{Store: store, Catalog: wc},
+		characters: &character.Service{Store: store, Catalog: prof},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+		quests:     questSvc,
+	}
+	// NPC 303 (Queen Maya) is in Town 42 Area 2 (royal_palace.map), not Area 1.
+	w.state.Position = storage.WorldPosition{Town: 42, Area: 1, X: 395, Y: 231}
+	if _, err := w.questInteraction([]byte{0x21, 0x00, 0x1a, 0x0e, 0x10, 0x00, 0x00, 0x00}); err == nil {
+		t.Fatal("accepted Q3610 CMD 33 from wrong area 42/1")
+	}
+	w.state.Position = storage.WorldPosition{Town: 42, Area: 2, X: 704, Y: 222}
+
+	// Verify rejected CMD 33 flag variants (invalid flag 0x30 / 0x01, invalid p[5]=2, trailing byte p[6]=1).
+	for _, bad := range [][]byte{
+		{0x21, 0x00, 0x1a, 0x0e, 0x30, 0x00, 0x00, 0x00},
+		{0x21, 0x00, 0x1a, 0x0e, 0x01, 0x00, 0x00, 0x00},
+		{0x21, 0x00, 0x1a, 0x0e, 0x10, 0x02, 0x00, 0x00},
+		{0x21, 0x00, 0x1a, 0x0e, 0x20, 0x01, 0x01, 0x00},
+	} {
+		if _, err := w.questInteraction(bad); err == nil {
+			t.Fatalf("expected invalid CMD 33 check payload %x to fail", bad)
+		}
+	}
+	// Verify valid 0x20 and 0x40 check variants (with p[5]=1) are also accepted.
+	for _, okFlag := range [][]byte{
+		{0x21, 0x00, 0x1a, 0x0e, 0x20, 0x01, 0x00, 0x00},
+		{0x21, 0x00, 0x1a, 0x0e, 0x40, 0x01, 0x00, 0x00},
+	} {
+		if pkts, err := w.questInteraction(okFlag); err != nil || len(pkts) != 1 || pkts[0].ID != 291 {
+			t.Fatalf("expected valid CMD 33 flag payload %x to settle, got pkts=%+v err=%v", okFlag, pkts, err)
+		}
+	}
+
+	// Exact live-captured CMD 33 payload for Q3610: 21001a0e10000000.
+	live33 := []byte{0x21, 0x00, 0x1a, 0x0e, 0x10, 0x00, 0x00, 0x00}
+	pkts33, err := w.questInteraction(live33)
+	if err != nil || len(pkts33) != 1 || pkts33[0].ID != 291 {
+		t.Fatalf("Q3610 live CMD 33 failed: pkts=%+v err=%v", pkts33, err)
+	}
+	hasTrigger := func(payload []byte, qid uint16, want uint32) bool {
+		if len(payload) < 2 {
+			return false
+		}
+		n := int(binary.LittleEndian.Uint16(payload[:2]))
+		for i := 0; i < n; i++ {
+			off := 2 + 6*i
+			if off+6 <= len(payload) && binary.LittleEndian.Uint16(payload[off:off+2]) == qid &&
+				binary.LittleEndian.Uint32(payload[off+2:off+6]) == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasTrigger(pkts33[0].Payload, 3610, 0) {
+		t.Fatalf("expected NOTI 291 (3610, 0), got %x", pkts33[0].Payload)
+	}
+
+	// Finish Q3610: consumes item 10164786 and advances parent main quest Q3249 to progress=0.
+	fin3610, err := w.finishQuest(protocol.QuestSubmitRequest{ID: 3610, Option: 1, RewardSelection: 65535})
+	if err != nil {
+		t.Fatalf("finishQuest(3610) failed: %v", err)
+	}
+	bagAfter, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range bagAfter.Items {
+		if it.Template == 10164786 {
+			t.Fatalf("expected quest item 10164786 consumed by Q3610 finish, remaining=%+v", it)
+		}
+	}
+	var parentReady bool
+	for _, p := range fin3610 {
+		if p.Kind == 0 && p.ID == 291 && hasTrigger(p.Payload, 3249, 0) {
+			parentReady = true
+		}
+	}
+	if !parentReady {
+		t.Fatalf("expected NOTI 291 with parent Q3249 settled to 0 after Q3610 finish, got %+v", fin3610)
+	}
+
+	// Finish parent main quest Q3249 cleanly and confirm NOTI 342 completed list includes 3249.
+	fin3249, err := w.finishQuest(protocol.QuestSubmitRequest{ID: 3249, Option: 1, RewardSelection: 65535})
+	if err != nil {
+		t.Fatalf("finishQuest(3249) failed: %v", err)
+	}
+	var saw3249Ack, saw3249Done bool
+	for _, p := range fin3249 {
+		if p.Kind == 1 && p.ID == 34 {
+			saw3249Ack = true
+		}
+		if p.Kind == 0 && p.ID == 342 {
+			for i := 0; i+1 < len(p.Payload); i += 2 {
+				if binary.LittleEndian.Uint16(p.Payload[i:i+2]) == 3249 {
+					saw3249Done = true
+				}
+			}
+		}
+	}
+	if !saw3249Ack || !saw3249Done {
+		t.Fatalf("expected Q3249 ACK 34 + NOTI 342 completion, got ack=%v done=%v pkts=%+v", saw3249Ack, saw3249Done, fin3249)
+	}
 }

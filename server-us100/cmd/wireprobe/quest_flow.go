@@ -174,6 +174,28 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	return plan, nil
 }
 
+func validQuestCheckFields(fields []byte) bool {
+	if len(fields) < 2 {
+		return false
+	}
+	allZero := func(b []byte) bool {
+		for _, v := range b {
+			if v != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	switch fields[0] {
+	case 0:
+		return allZero(fields[1:])
+	case 0x10, 0x20, 0x40:
+		return fields[1] <= 1 && allZero(fields[2:])
+	default:
+		return false
+	}
+}
+
 func (w *worldSession) availableQuestPayload(ctx context.Context) ([]byte, error) {
 	ids, e := w.quests.Available(ctx, w.role)
 	if e != nil {
@@ -191,15 +213,16 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 	if w == nil || w.role.ID == 0 || w.quests == nil {
 		return nil, fmt.Errorf("NPC interaction requires an owned town character")
 	}
-	// US100 sends the short, 8-byte check on NPC dialogue as well as
-	// the 16-byte form. Both carry the same ID and zero reserved fields.
+	// US100 SendQuestCheck (DFO_unpacked.exe 0x1433ec010 @ 0x1433ec076..0x1433ec0ad)
+	// sends either 8 or 16 bytes:
+	//   - p[4:] == 0 when r8b == 0xff (no sub-slot flag)
+	//   - p[4] in {0x10, 0x20, 0x40}, p[5] in {0, 1}, p[6:] == 0 for sub-slot checks
+	//     such as [seek n meet npc] (live Q3610 capture: 21001a0e10000000).
 	if (len(p) != 8 && len(p) != 16) || binary.LittleEndian.Uint16(p) != 33 {
 		return nil, fmt.Errorf("unsupported quest check request")
 	}
-	for _, v := range p[4:] {
-		if v != 0 {
-			return nil, fmt.Errorf("unsupported quest check fields")
-		}
+	if !validQuestCheckFields(p[4:]) {
+		return nil, fmt.Errorf("unsupported quest check fields")
 	}
 	id := binary.LittleEndian.Uint16(p[2:])
 	if isSpacetimeQuest(id) {

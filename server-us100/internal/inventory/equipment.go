@@ -173,8 +173,8 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 	if err := c.includeNeoRentals(); err != nil {
 		return nil, err
 	}
-	famePath := filepath.Join(filepath.Dir(path), "fame.generated.json.gz")
-	if _, statErr := os.Stat(famePath); statErr == nil {
+	famePath := resolveFameCatalogPath(path)
+	if famePath != "" {
 		fc, ferr := LoadFameCatalog(famePath, "")
 		if ferr != nil {
 			return nil, ferr
@@ -182,6 +182,50 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 		c.fame = fc
 	}
 	return &c, nil
+}
+
+func resolveFameCatalogPath(equipmentPath string) string {
+	candidates := []string{
+		filepath.Join(filepath.Dir(equipmentPath), "fame.generated.json.gz"),
+		filepath.Join("configs", "us100", "fame.generated.json.gz"),
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		candidates = append(candidates,
+			filepath.Join(filepath.Dir(exe), "..", "configs", "us100", "fame.generated.json.gz"),
+			filepath.Join(filepath.Dir(exe), "configs", "us100", "fame.generated.json.gz"),
+		)
+	}
+	candidates = append(candidates,
+		filepath.Join("server-us100", "configs", "us100", "fame.generated.json.gz"),
+		filepath.Join("..", "..", "configs", "us100", "fame.generated.json.gz"),
+	)
+	for _, cand := range candidates {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+// LoadFameFile loads or overrides the FameCatalog backing CNFameSystem lookups.
+func (c *EquipmentCatalog) LoadFameFile(famePath string) error {
+	if c == nil || famePath == "" {
+		return nil
+	}
+	fc, err := LoadFameCatalog(famePath, "")
+	if err != nil {
+		return err
+	}
+	c.fame = fc
+	return nil
+}
+
+// FameEntryCount returns the number of entries in the loaded FameCatalog.
+func (c *EquipmentCatalog) FameEntryCount() int {
+	if c == nil || c.fame == nil {
+		return 0
+	}
+	return len(c.fame.Entries)
 }
 
 type MagicSealOption struct {

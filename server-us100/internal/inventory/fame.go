@@ -437,9 +437,12 @@ func (c *EquipmentCatalog) fameMetaStruct(template uint32) (FameMeta, bool) {
 			if !found {
 				return fm, true
 			}
-			// Merge PVF fame tags (e.g. LinearRanges, TableKind, AddFame) stripped from equipment.generated.json.
+			// Merge PVF fame tags (e.g. Rarity, LinearRanges, TableKind, AddFame) stripped from equipment.generated.json.
 			if out.MinLevel == 0 && fm.MinLevel > 0 {
 				out.MinLevel = fm.MinLevel
+			}
+			if out.Rarity == 0 && fm.Rarity > 0 {
+				out.Rarity = fm.Rarity
 			}
 			if out.TableKind == FameTableNone && fm.TableKind != FameTableNone {
 				out.TableKind = fm.TableKind

@@ -388,6 +388,7 @@ func main() {
 	learningFile := flag.String("skill-catalog", "", "current PVF learning metadata; enables manual learning and persisted skill slots")
 	channelRefreshFile := flag.String("channel-refresh-config", "", "separate local channel directory service for native refresh")
 	equipmentRewardFile := flag.String("quest-equipment-catalog", "", "source basic-equipment metadata for atomic quest rewards")
+	fameCatalogFile := flag.String("fame-catalog", "", "source PVF fame metadata catalog (.json or .json.gz)")
 	wearRulesFile := flag.String("equipment-wear-rules", "", "current-client equipment slots and persistent wear handling")
 	soloPartyBootstrap := flag.Bool("solo-party-bootstrap", false, "initialize the owned actor in the current solo party roster")
 	accountOptionsFile := flag.String("account-options", "", "sparse current-client account option overrides; other defaults remain client-owned")
@@ -974,6 +975,12 @@ func main() {
 			if e != nil {
 				log.Fatal(e)
 			}
+			if *fameCatalogFile != "" {
+				if ferr := equipment.LoadFameFile(*fameCatalogFile); ferr != nil {
+					log.Fatal(ferr)
+				}
+			}
+			log.Printf("fame catalog: loaded %d entries", equipment.FameEntryCount())
 			if *spacetimeTerminalProof != "" {
 				if spacetime == nil || *spacetimeFinaleReceipt == "" {
 					log.Fatal("Spacetime terminal-drop candidate requires the explicit source bundle and paired client receipt")

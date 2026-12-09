@@ -642,6 +642,11 @@ func (w *worldSession) handleTitleBookInsert(p, rawFrame []byte) ([]outboundPack
 		{"titlebook_insert_ack", 1, protocol.CmdTitleBookInsert, protocol.TitleBookMoveSuccess(req.InvSpace, req.InvSlot, req.TabIdx, req.SlotIdx)},
 	}
 	if req.InvSpace == 3 {
+		if saved.WireID != 0 && saved.WireID != 0xffff {
+			if fameBody, ferr := protocol.AdventurerFameUpdate(saved.WireID, w.titleBookEquipmentCatalog().AdventurerFame(saved.State)); ferr == nil {
+				out = append(out, outboundPacket{"titlebook_fame_updated", 0, protocol.AdventurerFameNotiID, fameBody})
+			}
+		}
 		if w.characters != nil && w.activeDungeon == nil && !w.selectingDungeon && saved.WireID != 0 && saved.WireID != 0xffff && saved.Name != "" {
 			if body, berr := w.characters.EntryBasicProbe(saved, w.channelCtx); berr == nil {
 				out = append(out, outboundPacket{"titlebook_town_appearance_updated", 0, 2, body})
@@ -784,6 +789,11 @@ func (w *worldSession) handleTitleBookTake(p, rawFrame []byte) ([]outboundPacket
 		if swappedToBag != nil {
 			if bagUpd, uerr := protocol.US224InventoryUpdate([][protocol.CurrentItemRecordSize]byte{inventory.EquipmentRow(*swappedToBag)}); uerr == nil {
 				out = append(out, outboundPacket{"titlebook_swapped_bag_updated", 0, 14, bagUpd})
+			}
+		}
+		if saved.WireID != 0 && saved.WireID != 0xffff {
+			if fameBody, ferr := protocol.AdventurerFameUpdate(saved.WireID, w.titleBookEquipmentCatalog().AdventurerFame(saved.State)); ferr == nil {
+				out = append(out, outboundPacket{"titlebook_fame_updated", 0, protocol.AdventurerFameNotiID, fameBody})
 			}
 		}
 		if w.characters != nil && w.activeDungeon == nil && !w.selectingDungeon && saved.WireID != 0 && saved.WireID != 0xffff && saved.Name != "" {
