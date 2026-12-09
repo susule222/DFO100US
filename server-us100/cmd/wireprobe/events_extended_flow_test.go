@@ -963,3 +963,139 @@ func TestEv511MusicFestivalTier2AndEncoreFlow(t *testing.T) {
 		t.Fatalf("missing NOTI 2132 on next-week login")
 	}
 }
+
+func TestAradPassMileageExpPurchaseAndStatusFields(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev516_mileage.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev516-mileage-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AddAccountMileage(ctx, acctID, 1428, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "PassHero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	bagRules := inventory.BagRules{
+		Source:         checksum,
+		EquipmentSlots: [2]uint16{9, 64},
+		Slots:          map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+	}
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
+
+	// Seed 4 clears on Normal mission 1 (goal=4, xp=300) before init packet inspection.
+	stInit := w.loadEventUIState(now)
+	stInit.Ext.Ev516MissionCounts[0] = 4
+	_ = w.saveEventUIState(stInit)
+	p0 := ev516StatusPacket(stInit.Ext)
+	s0, err := protocol.DecodeAradPassStatus(p0.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s0.BuyableMileageEXP() != 50000 {
+		t.Fatalf("initial BuyableMileageEXP = %d, want 50000", s0.BuyableMileageEXP())
+	}
+	if g, c := s0.WeeklyEXP(); g != 300 || c != protocol.AradPassWeeklyGainableXP {
+		t.Fatalf("initial WeeklyEXP = (%d, %d), want (300, %d)", g, c, protocol.AradPassWeeklyGainableXP)
+	}
+	if binary.LittleEndian.Uint16(s0.First[0][3:5]) != 30 || binary.LittleEndian.Uint16(s0.First[0][5:7]) != 1 {
+		t.Fatalf("expected First[0] accumXP/10=30 clears=1, got %x", s0.First[0])
+	}
+
+	// Purchase 10 units (250 Mileage -> +1000 Pass EXP). Must emit ACK 681 -> NOTI 524 -> NOTI 2216.
+	pkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(protocol.EventIDAradPass, 3, 10), now)
+	if err != nil || len(pkts) != 3 {
+		t.Fatalf("CMD 681 [516, 3, 10] failed: pkts=%d err=%v", len(pkts), err)
+	}
+	if pkts[0].Kind != 1 || pkts[0].ID != protocol.CmdEventQuery || pkts[0].Payload[0] != 1 {
+		t.Fatalf("unexpected pkts[0]: %+v", pkts[0])
+	}
+	if pkts[1].Kind != 0 || pkts[1].ID != protocol.NotiMileageUpdate {
+		t.Fatalf("expected NOTI 524 before NOTI 2216, got pkts[1]=%+v", pkts[1])
+	}
+	if pkts[2].Kind != 0 || pkts[2].ID != protocol.NotiAradPassMain {
+		t.Fatalf("expected NOTI 2216 as pkts[2], got pkts[2]=%+v", pkts[2])
+	}
+	bal, err := store.AccountMileage(ctx, acctID)
+	if err != nil || bal != 1178 {
+		t.Fatalf("remaining mileage = %d (err=%v), want 1178", bal, err)
+	}
+	s1, err := protocol.DecodeAradPassStatus(pkts[2].Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lv, xp := s1.LevelProgress(); lv != 2 || xp != 1000 {
+		t.Fatalf("after buy LevelProgress = (%d, %d), want (2, 1000)", lv, xp)
+	}
+	if s1.BuyableMileageEXP() != 49000 {
+		t.Fatalf("after buy BuyableMileageEXP = %d, want 49000", s1.BuyableMileageEXP())
+	}
+
+	// Insufficient mileage: 50 units costs 1250 (> 1178 remaining). Must fail without modifying balances or EXP.
+	if _, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(protocol.EventIDAradPass, 3, 50), now); err == nil {
+		t.Fatal("expected purchase exceeding mileage balance to be refused")
+	}
+	balAfterFail, _ := store.AccountMileage(ctx, acctID)
+	stAfterFail := w.loadEventUIState(now)
+	if balAfterFail != 1178 || stAfterFail.Ext.Ev516XP != 1000 {
+		t.Fatalf("state mutated on refused purchase: bal=%d xp=%d", balAfterFail, stAfterFail.Ext.Ev516XP)
+	}
+
+	// Near Lv50 cap (49900 EXP -> max 1 unit allowed; 2 units must fail; buying 1 sets BuyableMileageEXP=0).
+	stCap := w.loadEventUIState(now)
+	stCap.Ext.Ev516XP = 49900
+	_ = w.saveEventUIState(stCap)
+	if _, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(protocol.EventIDAradPass, 3, 2), now); err == nil {
+		t.Fatal("expected purchase exceeding remaining pass EXP cap to be refused")
+	}
+	pktsCap, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(protocol.EventIDAradPass, 3, 1), now)
+	if err != nil || len(pktsCap) != 3 {
+		t.Fatalf("final 1-unit purchase failed: pkts=%d err=%v", len(pktsCap), err)
+	}
+	sCap, err := protocol.DecodeAradPassStatus(pktsCap[2].Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lv, xp := sCap.LevelProgress(); lv != 50 || xp != 50000 || sCap.BuyableMileageEXP() != 0 {
+		t.Fatalf("at max EXP expected (lv=50, xp=50000, buyable=0), got (%d, %d, %d)", lv, xp, sCap.BuyableMileageEXP())
+	}
+}

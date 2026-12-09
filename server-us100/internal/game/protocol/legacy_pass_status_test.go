@@ -181,3 +181,55 @@ func TestAradPassNativeProjectionUsesExactClaimSlotsAndMissionWords(t *testing.T
 		t.Fatal("accepted a missing/ambiguous row, out-of-range field or changed the prior status on rejection")
 	}
 }
+
+func TestAradPassWeeklyAndBuyableMileageFieldsAndCommand(t *testing.T) {
+	var s AradPassStatus
+	s.SetWeeklyEXP(1200, AradPassWeeklyGainableXP)
+	s.SetBuyableMileageEXP(48800)
+	if gained, capXP := s.WeeklyEXP(); gained != 1200 || capXP != AradPassWeeklyGainableXP {
+		t.Fatalf("WeeklyEXP() = (%d, %d), want (1200, %d)", gained, capXP, AradPassWeeklyGainableXP)
+	}
+	if buy := s.BuyableMileageEXP(); buy != 48800 {
+		t.Fatalf("BuyableMileageEXP() = %d, want 48800", buy)
+	}
+	raw := s.Encode()
+	if binary.LittleEndian.Uint32(raw[9:13]) != 1200 ||
+		binary.LittleEndian.Uint32(raw[13:17]) != AradPassWeeklyGainableXP ||
+		binary.LittleEndian.Uint32(raw[17:21]) != 48800 {
+		t.Fatalf("unexpected wire bytes at offsets 9..20: %x", raw[9:21])
+	}
+	rt, err := DecodeAradPassStatus(raw[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g, c := rt.WeeklyEXP(); g != 1200 || c != AradPassWeeklyGainableXP || rt.BuyableMileageEXP() != 48800 {
+		t.Fatalf("round-trip mismatch: weekly=(%d,%d) buyable=%d", g, c, rt.BuyableMileageEXP())
+	}
+
+	req12 := make([]byte, 12)
+	binary.LittleEndian.PutUint32(req12[0:4], EventIDAradPass)
+	binary.LittleEndian.PutUint32(req12[4:8], 3)
+	binary.LittleEndian.PutUint32(req12[8:12], 14)
+	if cnt, err := DecodeAradPassMileageBuy(CmdEventQuery, req12); err != nil || cnt != 14 {
+		t.Fatalf("DecodeAradPassMileageBuy(12B) = (%d, %v), want (14, nil)", cnt, err)
+	}
+	req16 := append(bytes.Clone(req12), 0, 0, 0, 0)
+	if cnt, err := DecodeAradPassMileageBuy(CmdEventQuery, req16); err != nil || cnt != 14 {
+		t.Fatalf("DecodeAradPassMileageBuy(16B) = (%d, %v), want (14, nil)", cnt, err)
+	}
+
+	badZero := bytes.Clone(req12)
+	binary.LittleEndian.PutUint32(badZero[8:12], 0)
+	badOver := bytes.Clone(req12)
+	binary.LittleEndian.PutUint32(badOver[8:12], 501)
+	badAct := bytes.Clone(req12)
+	binary.LittleEndian.PutUint32(badAct[4:8], 2)
+	for _, bad := range [][]byte{badZero, badOver, badAct} {
+		if _, err := DecodeAradPassMileageBuy(CmdEventQuery, bad); err == nil {
+			t.Fatalf("expected DecodeAradPassMileageBuy error for %x", bad)
+		}
+	}
+	if _, err := DecodeAradPassMileageBuy(CmdEventAction, req12); err == nil {
+		t.Fatal("expected DecodeAradPassMileageBuy to reject CMD 680")
+	}
+}

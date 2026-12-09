@@ -596,15 +596,36 @@ func passSyncSignature(ext extendedEventState) string {
 	return fmt.Sprintf("%d:%d:%v:%d", ev516EffectiveTier(ext), ext.Ev516XP, ev802EffectivePaid(ext), ext.Ev802XP)
 }
 
+func ev516BuyableMileageXP(xp uint32) uint32 {
+	if xp >= protocol.AradPassMaxXP {
+		return 0
+	}
+	return ((protocol.AradPassMaxXP - xp + 99) / 100) * 100
+}
+
 func ev516StatusPacket(ext extendedEventState) outboundPacket {
 	var s protocol.AradPassStatus
 	s.Prefix[0] = ev516EffectiveTier(ext)
 	_ = s.SetLevelProgress(ev516Level(ext.Ev516XP), ext.Ev516XP)
 	normalIDs := [8]byte{1, 2, 17, 18, 19, 20, 3, 4}
+	normalGoals := [8]uint16{4, 3, 3, 3, 1, 3, 3, 3}
+	normalXPs := [8]uint32{300, 100, 50, 50, 50, 50, 100, 100}
+	var weeklyGained uint32
 	for i, id := range normalIDs {
 		s.First[i][0] = id
-		binary.LittleEndian.PutUint16(s.First[i][1:3], ext.Ev516MissionCounts[i])
+		cnt := ext.Ev516MissionCounts[i]
+		binary.LittleEndian.PutUint16(s.First[i][1:3], cnt)
+		clears := cnt / normalGoals[i]
+		accumXP := uint32(clears) * normalXPs[i]
+		binary.LittleEndian.PutUint16(s.First[i][3:5], uint16(accumXP/10))
+		binary.LittleEndian.PutUint16(s.First[i][5:7], clears)
+		weeklyGained += accumXP
 	}
+	if weeklyGained > protocol.AradPassWeeklyGainableXP {
+		weeklyGained = protocol.AradPassWeeklyGainableXP
+	}
+	s.SetWeeklyEXP(weeklyGained, protocol.AradPassWeeklyGainableXP)
+	s.SetBuyableMileageEXP(ev516BuyableMileageXP(ext.Ev516XP))
 	royalIDs := [4]byte{1, 3, 9, 10}
 	for i, id := range royalIDs {
 		s.Second[i][0] = id
@@ -1605,6 +1626,29 @@ func (w *worldSession) handleExtendedEventCommand(
 	case protocol.EventIDAradPass: // 516
 		if pkts, handled, selErr := w.applyAradRoyalSelection(st, cmdID, plaintext); handled {
 			return pkts, true, selErr
+		}
+		if buyCount, err := protocol.DecodeAradPassMileageBuy(cmdID, plaintext); err == nil {
+			maxUnits := ev516BuyableMileageXP(st.Ext.Ev516XP) / protocol.AradPassMileageXPPerUnit
+			if buyCount == 0 || buyCount > maxUnits {
+				return nil, true, fmt.Errorf("arad pass mileage exp purchase exceeds remaining cap (%d > %d)", buyCount, maxUnits)
+			}
+			cost := int64(buyCount) * int64(protocol.AradPassMileageCostPerUnit)
+			prevMileage, nextMileage, serr := w.characters.Store.SpendAccountMileage(ctx, w.account, cost)
+			if serr != nil {
+				return nil, true, serr
+			}
+			st.Ext.Ev516XP += buyCount * protocol.AradPassMileageXPPerUnit
+			if st.Ext.Ev516XP > protocol.AradPassMaxXP {
+				st.Ext.Ev516XP = protocol.AradPassMaxXP
+			}
+			_ = w.saveEventUIState(*st)
+			w.lastSyncedMileage = nextMileage
+			daily := w.dailyMileage(ctx, now)
+			return []outboundPacket{
+				{"event_516_mileage_buy_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{3, buyCount})},
+				{"event_516_mileage_spent", 0, protocol.NotiMileageUpdate, protocol.MileageUpdate(protocol.MileageReasonShop, clampU32(prevMileage), clampU32(nextMileage), daily)},
+				ev516StatusPacket(st.Ext),
+			}, true, nil
 		}
 		isDailyClaim := cmdID == protocol.CmdEventAction && arg(0) == 3
 		dailyIdx := arg(1)

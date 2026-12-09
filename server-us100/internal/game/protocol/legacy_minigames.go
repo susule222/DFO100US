@@ -103,6 +103,20 @@ func DecodeAradPassClaimIntent(cmd uint16, p []byte) (AradPassClaimIntent, error
 	return AradPassClaimIntent{Track: a.Action, Level: a.Index}, nil
 }
 
+// DecodeAradPassMileageBuy reads the BuyPassExp popup confirmation CMD 681 [516, 3, buyCount]
+// (0x140c0e4a6..0x140c0e505), padded to 16 bytes for cipher slot 9.
+func DecodeAradPassMileageBuy(cmd uint16, p []byte) (count uint32, err error) {
+	if cmd != CmdEventQuery || !legacyEventQuerySize(p, 12) ||
+		binary.LittleEndian.Uint32(p) != EventIDAradPass || binary.LittleEndian.Uint32(p[4:]) != 3 {
+		return 0, fmt.Errorf("invalid Arad Pass mileage EXP purchase command")
+	}
+	count = binary.LittleEndian.Uint32(p[8:])
+	if count == 0 || count > 500 {
+		return 0, fmt.Errorf("invalid Arad Pass mileage EXP purchase count %d", count)
+	}
+	return count, nil
+}
+
 // DecodeBlitzLevelClaim is CMD680 [802, track, display level], confirmed
 // at 0x140DF36A0/0x140638DF0. The aggregate button sends one request per
 // track with level 0. The current US archive has only tracks 0 and 1; an
