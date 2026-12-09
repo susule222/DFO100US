@@ -253,19 +253,31 @@ func DungeonDailyEnterCount(dungeonID uint32, charRemain, accountRemain byte) []
 	return append(p, charRemain, accountRemain)
 }
 
+type DungeonEventObject struct {
+	ObjectIndex uint32
+	Room        [2]byte
+}
+
 type DungeonInfoState struct {
 	ID               uint32
 	Difficulty, Maze byte
 	Boss             [2]byte
 	HasRandomHell    bool
 	RandomHell       [2]byte
+	EventObjects     []DungeonEventObject
 }
 
-// DungeonInfo encodes the ordinary solo branch of US100 NOTI28. The group
-// count at offset 13 and optional row count at 29 are both zero. See the
-// native cursor fixture for the field widths at these two branches.
+// DungeonInfo encodes the ordinary solo branch of US100 NOTI28 (0x1434d8ee0).
+// The group count at offset 13 is zero; offset 29 carries the counted
+// EventObject list (0x1434d9c45: u8 count, then per entry u32 objectIndex +
+// u8 roomX + u8 roomY -> 0x143b56f00) followed by 11 bytes of trailing scalars.
+// When EventObjects is empty, the result is the exact 41-byte cursor fixture.
 func DungeonInfo(s DungeonInfoState) []byte {
-	p := make([]byte, 41)
+	count := len(s.EventObjects)
+	if count > 255 {
+		count = 255
+	}
+	p := make([]byte, 30+count*6+11)
 	binary.LittleEndian.PutUint32(p, s.ID)
 	p[4] = s.Difficulty
 	p[7] = s.Maze
@@ -277,6 +289,13 @@ func DungeonInfo(s DungeonInfoState) []byte {
 	}
 	binary.LittleEndian.PutUint16(p[16:], 0x000c)
 	binary.LittleEndian.PutUint32(p[19:], 0xffffffff) // skip seed application
+	p[29] = byte(count)
+	for i := 0; i < count; i++ {
+		off := 30 + i*6
+		binary.LittleEndian.PutUint32(p[off:], s.EventObjects[i].ObjectIndex)
+		p[off+4] = s.EventObjects[i].Room[0]
+		p[off+5] = s.EventObjects[i].Room[1]
+	}
 	return p
 }
 
@@ -288,8 +307,11 @@ type DungeonMonster struct {
 	Rank                byte     // Original map parser1471e92ac..9368: normal0, champion1, super2, boss3.
 	Team                uint32   // Current actor affiliation: source team0 friendly, default100 enemy.
 	NonCombat           bool     // Source team0/dummy; still spawned for native cinematic scripts.
+	CanPass             bool     // NOTI 29 trailing byte (0x1434e2e27 -> [entry+0x48] -> 0x143c68960 SetCanPass); room gates open even while alive (0x143df87e6).
 	SourceTail          [2]int32 // Map row fields6/7, retained separately from spawn count.
+	SpawnX              int32    `json:"-"` // Map [monster] X coordinate; local only, not written to NOTI 29.
 	HalloweenWispSeason string   `json:"-"` // Local spawn provenance; not written to NOTI 29.
+	CampfireEmber       bool     `json:"-"` // Local Event 157 EventObject (500000292) marker; not written to NOTI 29.
 }
 type StartMapState struct {
 	Position  [2]byte
@@ -338,6 +360,26 @@ func StartMap(s StartMapState) ([]byte, error) {
 	return append(p, 0, 0, 0, 255), nil // no extra APC/group rows; no other-party actor
 }
 
+// IsAICharacterRank reports whether rank selects the US100 CAICharacter spawn
+// branch (0x145640440: (rank - 5) <= 3 -> 5=normal, 6=champion, 7=named, 8=boss).
+func IsAICharacterRank(rank byte) bool {
+	return rank >= 5 && rank <= 8
+}
+
+// IsBossRank reports whether rank is a monster boss (3) or AI character boss (8).
+func IsBossRank(rank byte) bool {
+	return rank == 3 || rank == 8
+}
+
+// CombatMonsterRank maps AI character ranks (5..8) onto monster combat ranks (0..3)
+// for experience, drop-rate, and clear-receipt tables.
+func CombatMonsterRank(rank byte) byte {
+	if IsAICharacterRank(rank) {
+		return rank - 5
+	}
+	return rank
+}
+
 func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byte) ([]byte, error) {
 	if len(monsters) > 255 {
 		return nil, fmt.Errorf("too many start map monsters: %d", len(monsters))
@@ -345,7 +387,7 @@ func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byt
 	p = append(p, byte(len(monsters)))
 	seen := make(map[uint16]bool, len(monsters))
 	for _, m := range monsters {
-		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || m.Rank > 3 || (m.Team != 0 && m.Team != 50 && m.Team != 100 && m.Team != 110 && m.Team != 150 && m.Team != 151 && m.Team != 200) {
+		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || (m.Rank > 3 && !IsAICharacterRank(m.Rank)) || (m.Team != 0 && m.Team != 50 && m.Team != 100 && m.Team != 110 && m.Team != 150 && m.Team != 151 && m.Team != 200) {
 			return nil, fmt.Errorf("invalid monster identity")
 		}
 		seen[m.Entity] = true
@@ -355,7 +397,11 @@ func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byt
 		p = add32(p, m.Template)
 		p = append(p, m.Level, m.Rank, 0, 0, 255)
 		p = add32(p, m.Team)
-		p = append(p, 0)
+		var canPass byte
+		if m.CanPass {
+			canPass = 1
+		}
+		p = append(p, canPass)
 	}
 	return p, nil
 }

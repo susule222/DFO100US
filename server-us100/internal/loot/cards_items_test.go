@@ -286,3 +286,23 @@ func TestCardFreezeAndPickGrantsEquipmentItemsAndPaidCard(t *testing.T) {
 		t.Fatalf("failed PickPaidCard charged gold: %d vs %d", bagAfterFailedPaid.Gold, bagAfterFullFree.Gold)
 	}
 }
+
+func TestGrantCardItemsFallsBackToRawEquipmentWhenCatalogMissing(t *testing.T) {
+	bagRules, err := inventory.LoadBagRules("../../configs/us100/rules.bag.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{
+		BagRules: bagRules,
+		Equipment: nil,
+	}
+	bag := inventory.Bag{Version: "ordinary-bag-v1"}
+	const missingEquipID uint32 = 999888777
+	updated, err := svc.grantCardItems(bag, []CardItem{{Template: missingEquipID, Amount: 1, Equipment: true}}, true)
+	if err != nil {
+		t.Fatalf("grantCardItems fallback failed: %v", err)
+	}
+	if len(updated.Equipment) != 1 || updated.Equipment[0].Template != missingEquipID {
+		t.Fatalf("expected raw equipment %d in bag, got %+v", missingEquipID, updated.Equipment)
+	}
+}

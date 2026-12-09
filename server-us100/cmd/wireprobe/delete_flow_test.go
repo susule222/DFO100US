@@ -66,6 +66,68 @@ func TestDeleteItemThenOpenAbyssFragmentBox50081632(t *testing.T) {
 	}
 }
 
+func TestOpenAbyssFragmentBoxStacksPast1000AndDragMergeClearsSourceSlot(t *testing.T) {
+	// 1. Opening 50081632 (500x Abyss Fragments) when 660 already exist in slot 155
+	// must stack directly to 1160 in slot 155 instead of creating a second stack.
+	s, svc, role := setupBoosterTestStore(t, []inventory.BagItem{
+		{Slot: 81, Template: 50081632, Amount: 1},
+		{Slot: 155, Template: 10307438, Amount: 660, SortLocked: true},
+	})
+	saved, _, box, award, qty, applied, err := openBoosterBox(
+		context.Background(), s, nil, svc, 42, role, []byte("raw-open-50081632-stack"), cmd160Plain(81, 1, 0), nil,
+	)
+	if err != nil || !applied || box != 50081632 || award != 10307438 || qty != 500 {
+		t.Fatalf("openBoosterBox failed: applied=%v box=%d award=%d qty=%d err=%v", applied, box, award, qty, err)
+	}
+	bag, err := inventory.ReadBag(saved.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bag.Items) != 1 || bag.Items[0].Slot != 155 || bag.Items[0].Template != 10307438 || bag.Items[0].Amount != 1160 {
+		t.Fatalf("expected single stacked 1160x 10307438 in slot 155, got %+v", bag.Items)
+	}
+
+	// 2. Dragging a split stack (slot 156, 500x) onto slot 155 (660x) via moveStack
+	// must merge to 1160 at slot 155 AND send EmptySlotItem(156) in NOTI 14 so
+	// no ghost duplicate remains on the client.
+	s2, svc2, role2 := setupBoosterTestStore(t, []inventory.BagItem{
+		{Slot: 155, Template: 10307438, Amount: 660, SortLocked: true},
+		{Slot: 156, Template: 10307438, Amount: 500, SortLocked: true},
+	})
+	svc2.Store = s2
+	w := &worldSession{role: role2, loot: svc2}
+	req := protocol.ItemMoveRequest{
+		SourceList:      0,
+		SourceSlot:      155,
+		SourceItem:      10307438,
+		DestinationList: 0,
+		DestinationSlot: 156,
+		DestinationItem: 10307438,
+	}
+	plan, handled, err := w.moveStack(svc2.BagRules, "movestack:nonce:frame1", req)
+	if err != nil || !handled || len(plan) != 2 || plan[0].ID != 19 || plan[1].ID != 14 {
+		t.Fatalf("moveStack failed: handled=%v plan=%+v err=%v", handled, plan, err)
+	}
+	afterBag, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterBag.Items) != 1 || afterBag.Items[0].Slot != 155 || afterBag.Items[0].Amount != 1160 {
+		t.Fatalf("expected merged 1160 at slot 155 after drag, got %+v", afterBag.Items)
+	}
+	// Verify NOTI 14 carries exactly 2 rows: slot 155 (10307438 x 1160) and slot 156 (EmptySlotItem 0xffffffff).
+	noti14 := plan[1].Payload
+	if len(noti14) != 3+2*177 || noti14[0] != 0 || noti14[1] != 2 || noti14[2] != 0 {
+		t.Fatalf("unexpected NOTI 14 header/len: len=%d hdr=%x", len(noti14), noti14[:3])
+	}
+	// Row 1 (slot 156) must have template 0xffffffff (EmptySlotItem).
+	row1 := noti14[3+177:]
+	if row1[0] != 156 || row1[1] != 0 || row1[2] != 0xff || row1[3] != 0xff || row1[4] != 0xff || row1[5] != 0xff {
+		t.Fatalf("expected EmptySlotItem for emptied slot 156, got %x", row1[:10])
+	}
+	_ = s2
+}
+
 func TestDeleteItemPartialStackAndRefusal(t *testing.T) {
 	s, _, role := setupBoosterTestStore(t, []inventory.BagItem{
 		{Slot: 65, Template: 1113, Amount: 5},

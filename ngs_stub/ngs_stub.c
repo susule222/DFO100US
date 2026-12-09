@@ -2279,6 +2279,229 @@ static void patch_ev500_soul_anvil_ui(void)
     }
 }
 
+static int __fastcall should_emit_level_gap_chat_notice(void)
+{
+    static ULONGLONG g_last_level_gap_chat_ms = 0;
+    ULONGLONG now = GetTickCount64();
+    int emit = 1;
+
+    EnterCriticalSection(&g_cs);
+    if (g_last_level_gap_chat_ms != 0 && (now - g_last_level_gap_chat_ms) < 60000ULL) {
+        emit = 0;
+    } else {
+        g_last_level_gap_chat_ms = now;
+    }
+    LeaveCriticalSection(&g_cs);
+    return emit;
+}
+
+static void patch_level_gap_chat_dedup(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    // 0x4BF40E5..0x4BF40F2 (13B) in CSelectDungeonSlot::vtable+0x158 (0x4BF3E10):
+    // 切换/打开地下城选择窗口时，若选定或悬停的地下城与角色等级差过大，客户端会反复向系统频道输出
+    // DSTR 100007193，导致聊天框连续刷出多条重复警告。此处对聊天框分支做 60 秒去重，保留浮动提示条。
+    static const DWORD site_rva = 0x4BF40E5;
+    static const DWORD resume_rva = 0x4BF40F2;
+    static const DWORD skip_rva = 0x4BF4130;
+    static const DWORD dstr_rva = 0x523FFA0;
+    static const BYTE expected_site[] = {
+        0xB9, 0x19, 0xFD, 0xF5, 0x05,       // mov ecx, 0x5f5fd19 (100007193)
+        0xE8, 0xB1, 0xBE, 0x64, 0x00,       // call 0x14523ffa0
+        0x48, 0x8B, 0xD8                    // mov rbx, rax
+    };
+    static const BYTE expected_skip[] = {
+        0x48, 0x8D, 0x8D, 0x00, 0x01, 0x00, 0x00  // lea rcx, [rbp + 0x100]
+    };
+
+    if (!is_rva_in_exe_image(exe, site_rva, sizeof(expected_site)) ||
+        !is_rva_in_exe_image(exe, skip_rva, sizeof(expected_skip)) ||
+        !is_rva_in_exe_image(exe, dstr_rva, 16)) {
+        return;
+    }
+
+    BYTE *site = (BYTE *)exe + site_rva;
+    BYTE *skip_target = (BYTE *)exe + skip_rva;
+    if (memcmp(site, expected_site, sizeof(expected_site)) != 0 ||
+        memcmp(skip_target, expected_skip, sizeof(expected_skip)) != 0) {
+        return;
+    }
+
+    BYTE *stub = (BYTE *)VirtualAlloc(NULL, 128, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (stub == NULL) {
+        return;
+    }
+
+    int k = 0;
+    // call should_emit_level_gap_chat_notice()
+    stub[k++] = 0x49; stub[k++] = 0xBB;
+    *(void **)(stub + k) = (void *)should_emit_level_gap_chat_notice; k += 8;
+    stub[k++] = 0x41; stub[k++] = 0xFF; stub[k++] = 0xD3;
+    // test eax, eax; jz skip_chat
+    stub[k++] = 0x85; stub[k++] = 0xC0;
+    stub[k++] = 0x74;
+    int jz_disp_pos = k++;
+
+    // emit chat notice: mov ecx, 0x5f5fd19; call dstr; mov rbx, rax; jmp resume
+    stub[k++] = 0xB9; stub[k++] = 0x19; stub[k++] = 0xFD; stub[k++] = 0xF5; stub[k++] = 0x05;
+    stub[k++] = 0x49; stub[k++] = 0xBB;
+    *(void **)(stub + k) = (void *)((BYTE *)exe + dstr_rva); k += 8;
+    stub[k++] = 0x41; stub[k++] = 0xFF; stub[k++] = 0xD3;
+    stub[k++] = 0x48; stub[k++] = 0x8B; stub[k++] = 0xD8;
+    stub[k++] = 0xFF; stub[k++] = 0x25;
+    memset(stub + k, 0, 4); k += 4;
+    *(void **)(stub + k) = (void *)((BYTE *)exe + resume_rva); k += 8;
+
+    // skip_chat:
+    stub[jz_disp_pos] = (BYTE)(k - (jz_disp_pos + 1));
+    stub[k++] = 0xFF; stub[k++] = 0x25;
+    memset(stub + k, 0, 4); k += 4;
+    *(void **)(stub + k) = (void *)skip_target; k += 8;
+
+    DWORD old = 0;
+    if (!VirtualProtect(stub, 128, PAGE_EXECUTE_READ, &old) ||
+        !VirtualProtect(site, sizeof(expected_site), PAGE_EXECUTE_READWRITE, &old)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return;
+    }
+    site[0] = 0x49; site[1] = 0xBB;
+    *(void **)(site + 2) = (void *)stub;
+    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+    VirtualProtect(site, sizeof(expected_site), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), stub, 128);
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(expected_site));
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "level-gap-chat-dedup: hooked 0x4bf40e5 at %p\n", (void *)site);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
+static BYTE *g_equip_sell_exe_base = NULL;
+static unsigned int (__fastcall *g_orig_equip_get_sell_price)(void *item) = NULL;
+
+static unsigned int read_anticheat_u32(const void *p)
+{
+    return (*(const unsigned int *)p ^ 0x1F2A025CU) - 4U;
+}
+
+static unsigned int fallback_equip_base_price(unsigned int repair_price, int min_level, int rarity)
+{
+    static const unsigned int rarity_mult[8] = { 400U, 600U, 800U, 1200U, 1500U, 900U, 1300U, 2000U };
+    if (repair_price > 0U) {
+        unsigned __int64 p = ((unsigned __int64)repair_price * 5ULL) / 4ULL;
+        if (p > 0xFFFFFFFFULL) {
+            return 0xFFFFFFFFU;
+        }
+        return (unsigned int)p;
+    }
+    int lv = min_level > 0 ? min_level : 1;
+    if (lv > 200) {
+        lv = 200;
+    }
+    int r = (rarity >= 0 && rarity < 8) ? rarity : 0;
+    return (unsigned int)lv * rarity_mult[r];
+}
+
+static unsigned int __fastcall hook_equip_get_sell_price(void *item)
+{
+    if (item == NULL || g_equip_sell_exe_base == NULL) {
+        return 0U;
+    }
+    unsigned int native_price = *(const unsigned int *)((const BYTE *)item + 0x14C);
+    if (native_price != 0U && g_orig_equip_get_sell_price != NULL) {
+        return g_orig_equip_get_sell_price(item);
+    }
+    void **vt = *(void ***)item;
+    if (vt == NULL) {
+        return 0U;
+    }
+    if (((BYTE (__fastcall *)(void *))vt[0xF0 / 8])(item) == 0) {
+        return 0U;
+    }
+    void *extra = ((void *(__fastcall *)(void *))vt[0x358 / 8])(item);
+    if (extra == NULL || ((BYTE (__fastcall *)(void *))(g_equip_sell_exe_base + 0x391E040))(extra) != 0) {
+        return 0U;
+    }
+    unsigned int base_price = 0U;
+    if (((BYTE (__fastcall *)(void *))(g_equip_sell_exe_base + 0x391DFB0))((BYTE *)item + 0x1550) != 0) {
+        base_price = read_anticheat_u32((const BYTE *)item + 0x1258);
+    }
+    if (base_price == 0U) {
+        unsigned int repair_price = read_anticheat_u32((const BYTE *)item + 0x120);
+        int min_level = *(const int *)((const BYTE *)item + 0xA0);
+        int rarity = *(const int *)((const BYTE *)item + 0x340);
+        base_price = fallback_equip_base_price(repair_price, min_level, rarity);
+    }
+    void *equip_info = ((void *(__fastcall *)(void *))vt[0x338 / 8])(item);
+    unsigned int max_dur = equip_info != NULL ? read_anticheat_u32((const BYTE *)equip_info + 0x0C) : 0U;
+    unsigned int cur_dur = read_anticheat_u32((const BYTE *)extra + 0x30);
+    BYTE rate_idx = *((const BYTE *)item + 0x888);
+    return ((unsigned int (__fastcall *)(unsigned int, unsigned int, unsigned int, BYTE))(g_equip_sell_exe_base + 0x51D89B0))(
+        base_price, cur_dur, max_dur, rate_idx);
+}
+
+static void patch_equip_sell_price_fallback(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    static const DWORD site_rva = 0x3ACB930;
+    static const DWORD resume_rva = 0x3ACB93D;
+    static const BYTE expected_site[] = {
+        0x40, 0x53,                         // push rbx
+        0x48, 0x83, 0xEC, 0x30,             // sub rsp, 0x30
+        0x83, 0xB9, 0x4C, 0x01, 0x00, 0x00, 0x00 // cmp dword ptr [rcx + 0x14c], 0
+    };
+    if (!is_rva_in_exe_image(exe, site_rva, sizeof(expected_site)) ||
+        !is_rva_in_exe_image(exe, 0x391E040, 16) ||
+        !is_rva_in_exe_image(exe, 0x391DFB0, 16) ||
+        !is_rva_in_exe_image(exe, 0x51D89B0, 16)) {
+        return;
+    }
+    BYTE *site = (BYTE *)exe + site_rva;
+    if (memcmp(site, expected_site, sizeof(expected_site)) != 0) {
+        return;
+    }
+    BYTE *trampoline = (BYTE *)VirtualAlloc(NULL, 128, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (trampoline == NULL) {
+        return;
+    }
+    int k = 0;
+    memcpy(trampoline + k, expected_site, sizeof(expected_site));
+    k += (int)sizeof(expected_site);
+    trampoline[k++] = 0xFF; trampoline[k++] = 0x25;
+    memset(trampoline + k, 0, 4); k += 4;
+    *(void **)(trampoline + k) = (void *)((BYTE *)exe + resume_rva); k += 8;
+
+    DWORD old = 0;
+    if (!VirtualProtect(trampoline, 128, PAGE_EXECUTE_READ, &old) ||
+        !VirtualProtect(site, sizeof(expected_site), PAGE_EXECUTE_READWRITE, &old)) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return;
+    }
+    g_equip_sell_exe_base = (BYTE *)exe;
+    g_orig_equip_get_sell_price = (unsigned int (__fastcall *)(void *))trampoline;
+
+    site[0] = 0x49; site[1] = 0xBB;
+    *(void **)(site + 2) = (void *)hook_equip_get_sell_price;
+    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+    VirtualProtect(site, sizeof(expected_site), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 128);
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(expected_site));
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "equip-sell-price-fallback: hooked 0x3acb930 at %p\n", (void *)site);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
 static void patch_game_startup_checks(int fast_channel_select, int skip_server_select, int ime_fix)
 {
     // US100 NGS 初始化成功判定：0x4EC40B7 的 je 0x4EC40E1 -> jmp，
@@ -2288,6 +2511,8 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_game_bytes(0x4EC40B7, ngs_expected, ngs_replacement, 2);
 
     patch_ev500_soul_anvil_ui();
+    patch_level_gap_chat_dedup();
+    patch_equip_sell_price_fallback();
 
     if (ime_fix) {
         // 美服客户端在 WM_SETFOCUS (0x38B775D) 与 WM_KEYDOWN (0x4FCB15C) 中直接调用

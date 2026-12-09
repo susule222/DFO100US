@@ -28,6 +28,226 @@ type BagRules struct {
 	QuickSlots [2]uint16 `json:"quick_slots,omitempty"`
 }
 
+// DefaultMaterialStackLimit is the US100 stack limit for [material] and
+// [material expert job] items that omit an explicit [stack limit] tag in PVF
+// (such as Abyss Fragment 10307438 and 50052385). The US100 client UI renders
+// uint32 stack counts across 3 digit-width tiers (<10k, 10k..99999, 100k+ at
+// 0x143255b72..0x143255cda).
+const DefaultMaterialStackLimit uint32 = 999999
+
+func IsMaterialCategory(cat string) bool {
+	return cat == "[material]" || cat == "[material expert job]"
+}
+
+// DefaultStackLimitForCategory returns the fallback stack limit when an item
+// has no explicit PVF [stack limit] (StackLimit == 0).
+func (r BagRules) DefaultStackLimitForCategory(cat string) uint32 {
+	if IsMaterialCategory(cat) {
+		if r.MissingStackLimit > DefaultMaterialStackLimit {
+			return r.MissingStackLimit
+		}
+		return DefaultMaterialStackLimit
+	}
+	return r.MissingStackLimit
+}
+
+// IsMaterialSlot reports whether slot falls inside the [material] or
+// [material expert job] tab ranges configured in rules.
+func (r BagRules) IsMaterialSlot(slot uint16) bool {
+	for _, cat := range []string{"[material]", "[material expert job]"} {
+		if rng, ok := r.Slots[cat]; ok && rng[0] != 0 && slot >= rng[0] && slot <= rng[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// ConsolidateMaterialStacks merges duplicate same-template stacks inside the
+// [material] and [material expert job] tabs up to each template's effective
+// stack limit, preserving the primary slot and any sort/safety locks.
+func (b *Bag) ConsolidateMaterialStacks(r BagRules, c catalog.LootCatalog) bool {
+	if b == nil || len(b.Items) < 2 {
+		return false
+	}
+	changed := false
+	for _, cat := range []string{"[material]", "[material expert job]"} {
+		rng, ok := r.Slots[cat]
+		if !ok || rng[0] == 0 || rng[1] < rng[0] {
+			continue
+		}
+		var indices []int
+		for i, it := range b.Items {
+			if it.Slot >= rng[0] && it.Slot <= rng[1] && it.Amount > 0 {
+				indices = append(indices, i)
+			}
+		}
+		if len(indices) < 2 {
+			continue
+		}
+		// Order by slot ascending, preferring sort-locked stacks as primary
+		// anchors when a locked and unlocked stack share a template.
+		sort.Slice(indices, func(a, cIdx int) bool {
+			ia, ib := b.Items[indices[a]], b.Items[indices[cIdx]]
+			if ia.SortLocked != ib.SortLocked {
+				return ia.SortLocked
+			}
+			return ia.Slot < ib.Slot
+		})
+		for pos := 0; pos < len(indices); pos++ {
+			dstIdx := indices[pos]
+			if b.Items[dstIdx].Amount == 0 {
+				continue
+			}
+			tpl := b.Items[dstIdx].Template
+			limit := r.DefaultStackLimitForCategory(cat)
+			if item, ok := c.Items[tpl]; ok && item.Kind == "stackable" && item.StackLimit > 0 {
+				limit = item.StackLimit
+			}
+			for next := pos + 1; next < len(indices); next++ {
+				srcIdx := indices[next]
+				if b.Items[srcIdx].Amount == 0 || b.Items[srcIdx].Template != tpl {
+					continue
+				}
+				if b.Items[dstIdx].Amount >= limit {
+					break
+				}
+				space := limit - b.Items[dstIdx].Amount
+				take := b.Items[srcIdx].Amount
+				if take > space {
+					take = space
+				}
+				b.Items[dstIdx].Amount += take
+				b.Items[dstIdx].SortLocked = b.Items[dstIdx].SortLocked || b.Items[srcIdx].SortLocked
+				if b.Items[dstIdx].ItemLock == 0 && b.Items[srcIdx].ItemLock != 0 {
+					b.Items[dstIdx].ItemLock = b.Items[srcIdx].ItemLock
+					b.Items[dstIdx].UnlockAt = b.Items[srcIdx].UnlockAt
+				}
+				b.Items[srcIdx].Amount -= take
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return false
+	}
+	kept := b.Items[:0]
+	for _, it := range b.Items {
+		if it.Amount > 0 {
+			kept = append(kept, it)
+		}
+	}
+	b.Items = kept
+	return true
+}
+
+// RelocateMisplacedExpertPotions moves or merges any [expert town potion]
+// stackables that were previously persisted inside [material expert job] slots
+// (233..288) into Consumable ([throw]) slots (65..120), preserving locks.
+func (b *Bag) RelocateMisplacedExpertPotions(r BagRules, c catalog.LootCatalog) bool {
+	if b == nil || len(b.Items) == 0 {
+		return false
+	}
+	if r.SlotAliases["[expert town potion]"] != "[throw]" {
+		return false
+	}
+	profRng, okProf := r.Slots["[material expert job]"]
+	consRng, okCons := r.Slots["[throw]"]
+	if !okProf || !okCons || profRng[0] == 0 || profRng[1] < profRng[0] || consRng[0] == 0 || consRng[1] < consRng[0] {
+		return false
+	}
+	var srcIndices []int
+	for i, it := range b.Items {
+		if it.Amount == 0 || it.Slot < profRng[0] || it.Slot > profRng[1] {
+			continue
+		}
+		item, ok := c.Items[it.Template]
+		if ok && item.Kind == "stackable" && item.StackableType == "[expert town potion]" {
+			srcIndices = append(srcIndices, i)
+		}
+	}
+	if len(srcIndices) == 0 {
+		return false
+	}
+	sort.Slice(srcIndices, func(a, cIdx int) bool {
+		return b.Items[srcIndices[a]].Slot < b.Items[srcIndices[cIdx]].Slot
+	})
+	occupied := make(map[uint16]bool, len(b.Equipment)+len(b.Items))
+	for _, eq := range b.Equipment {
+		occupied[eq.Slot] = true
+	}
+	for _, it := range b.Items {
+		if it.Amount > 0 {
+			occupied[it.Slot] = true
+		}
+	}
+	changed := false
+	for _, srcIdx := range srcIndices {
+		if b.Items[srcIdx].Amount == 0 {
+			continue
+		}
+		tpl := b.Items[srcIdx].Template
+		limit := c.Items[tpl].StackLimit
+		if limit == 0 {
+			limit = r.DefaultStackLimitForCategory("[throw]")
+		}
+		var dstIndices []int
+		for i, it := range b.Items {
+			if it.Amount > 0 && it.Template == tpl && it.Slot >= consRng[0] && it.Slot <= consRng[1] {
+				dstIndices = append(dstIndices, i)
+			}
+		}
+		sort.Slice(dstIndices, func(a, cIdx int) bool {
+			return b.Items[dstIndices[a]].Slot < b.Items[dstIndices[cIdx]].Slot
+		})
+		for _, dstIdx := range dstIndices {
+			if b.Items[srcIdx].Amount == 0 {
+				break
+			}
+			if b.Items[dstIdx].Amount >= limit {
+				continue
+			}
+			space := limit - b.Items[dstIdx].Amount
+			take := b.Items[srcIdx].Amount
+			if take > space {
+				take = space
+			}
+			b.Items[dstIdx].Amount += take
+			b.Items[dstIdx].SortLocked = b.Items[dstIdx].SortLocked || b.Items[srcIdx].SortLocked
+			if b.Items[dstIdx].ItemLock == 0 && b.Items[srcIdx].ItemLock != 0 {
+				b.Items[dstIdx].ItemLock = b.Items[srcIdx].ItemLock
+				b.Items[dstIdx].UnlockAt = b.Items[srcIdx].UnlockAt
+			}
+			b.Items[srcIdx].Amount -= take
+			changed = true
+		}
+		if b.Items[srcIdx].Amount == 0 {
+			delete(occupied, b.Items[srcIdx].Slot)
+			continue
+		}
+		for n := uint32(consRng[0]); n <= uint32(consRng[1]); n++ {
+			slot := uint16(n)
+			if !occupied[slot] {
+				delete(occupied, b.Items[srcIdx].Slot)
+				b.Items[srcIdx].Slot = slot
+				occupied[slot] = true
+				changed = true
+				break
+			}
+		}
+	}
+	if !changed {
+		return false
+	}
+	kept := b.Items[:0]
+	for _, it := range b.Items {
+		if it.Amount > 0 {
+			kept = append(kept, it)
+		}
+	}
+	b.Items = kept
+	return true
+}
+
 // Quick reports whether a slot is part of the quick-use belt.
 func (r BagRules) Quick(slot uint16) bool {
 	return r.QuickSlots != [2]uint16{} && slot >= r.QuickSlots[0] && slot <= r.QuickSlots[1]
@@ -42,7 +262,7 @@ func LoadBagRules(p string) (BagRules, error) {
 	if e = json.Unmarshal(b, &r); e != nil {
 		return r, e
 	}
-	if r.Model != "reference90-bag-v1" || len(r.Source) != 64 || r.MissingStackLimit == 0 {
+	if (r.Model != "us100-bag-v1" && r.Model != "reference90-bag-v1") || len(r.Source) != 64 || r.MissingStackLimit == 0 {
 		return r, fmt.Errorf("invalid bag policy")
 	}
 	seen := map[uint16]bool{}
@@ -86,7 +306,11 @@ func LoadBagRules(p string) (BagRules, error) {
 	return r, nil
 }
 
-const AvatarBagCapacity uint16 = 280
+const (
+	AvatarBagBaseCapacity uint16 = 120 // Native client base capacity (0x78 at DFO_unpacked.exe 0x14398b0b4)
+	AvatarBagCapacity     uint16 = 280 // Default server avatar capacity (120 + 160)
+	MaxAvatarBagCapacity  uint16 = 560 // Maximum expanded avatar capacity (120 + 440)
+)
 
 // Talisman & Rune Inventory (space 0x2b) slot layout verified from DFO_unpacked.exe:
 //
@@ -135,22 +359,24 @@ type BagItem struct {
 	UnlockAt   int64 `json:"unlock_at,omitempty"`
 }
 type Bag struct {
-	Version           string         `json:"version"`
-	Gold              uint32         `json:"gold"`
-	Coins             uint32         `json:"coins,omitempty"`
-	ExpandedSlots     uint16         `json:"expanded_slots,omitempty"`
-	Items             []BagItem      `json:"items"`
-	Equipment         []BagEquipment `json:"equipment,omitempty"`
-	Worn              []BagEquipment `json:"worn,omitempty"`
-	Avatars           []BagEquipment `json:"avatars,omitempty"`
-	WornAvatars       []BagEquipment `json:"worn_avatars,omitempty"`
-	Creatures         []BagEquipment `json:"creatures,omitempty"`
-	CreatureArtifacts []BagEquipment `json:"creature_artifacts,omitempty"`
-	CreatureItems     []BagItem      `json:"creature_items,omitempty"`
-	Insignias         []BagEquipment `json:"insignias,omitempty"`
-	Gems              []BagItem      `json:"gems,omitempty"`
-	Talismans         []BagEquipment `json:"talismans,omitempty"`
-	Runes             []BagItem      `json:"runes,omitempty"`
+	Version             string            `json:"version"`
+	Gold                uint32            `json:"gold"`
+	Coins               uint32            `json:"coins,omitempty"`
+	Space2A             map[uint32]uint32 `json:"space2a,omitempty"`
+	ExpandedSlots       uint16            `json:"expanded_slots,omitempty"`
+	ExpandedAvatarSlots uint16            `json:"expanded_avatar_slots,omitempty"`
+	Items               []BagItem         `json:"items"`
+	Equipment           []BagEquipment    `json:"equipment,omitempty"`
+	Worn                []BagEquipment    `json:"worn,omitempty"`
+	Avatars             []BagEquipment    `json:"avatars,omitempty"`
+	WornAvatars         []BagEquipment    `json:"worn_avatars,omitempty"`
+	Creatures           []BagEquipment    `json:"creatures,omitempty"`
+	CreatureArtifacts   []BagEquipment    `json:"creature_artifacts,omitempty"`
+	CreatureItems       []BagItem         `json:"creature_items,omitempty"`
+	Insignias           []BagEquipment    `json:"insignias,omitempty"`
+	Gems                []BagItem         `json:"gems,omitempty"`
+	Talismans           []BagEquipment    `json:"talismans,omitempty"`
+	Runes               []BagItem         `json:"runes,omitempty"`
 }
 
 // ExpandInventory upgrades the character's ordinary inventory expansion slots
@@ -178,6 +404,46 @@ func (b *Bag) ExpandInventory(target uint16) (uint16, error) {
 	return b.ExpandedSlots, nil
 }
 
+// AvatarCapacity returns the character's effective Avatar Inventory (space 1)
+// slot capacity, starting at AvatarBagCapacity (280) and growing by
+// ExpandedAvatarSlots up to MaxAvatarBagCapacity (560).
+func (b Bag) AvatarCapacity() uint16 {
+	capSlots := AvatarBagCapacity + b.ExpandedAvatarSlots
+	if capSlots > MaxAvatarBagCapacity {
+		return MaxAvatarBagCapacity
+	}
+	return capSlots
+}
+
+// AvatarNotiExpandedSlots returns the expanded-slot count above the client's
+// 120-slot base for NOTI 66 subType 15 (0x14398b0b4: capacity = 120 + arg).
+func (b Bag) AvatarNotiExpandedSlots() uint16 {
+	capSlots := b.AvatarCapacity()
+	if capSlots <= AvatarBagBaseCapacity {
+		return 0
+	}
+	return capSlots - AvatarBagBaseCapacity
+}
+
+// ExpandAvatarInventory expands the character's Avatar Inventory (space 1) by
+// step slots (default 8 = 1 full row matching DFO_unpacked.exe 0x14398b0b7)
+// up to MaxAvatarBagCapacity, returning the NOTI 66 subType 15 value.
+func (b *Bag) ExpandAvatarInventory(step uint16) (uint16, error) {
+	if step == 0 {
+		step = 8
+	}
+	maxExtra := MaxAvatarBagCapacity - AvatarBagCapacity
+	if b.ExpandedAvatarSlots >= maxExtra {
+		return b.AvatarNotiExpandedSlots(), fmt.Errorf("avatar inventory is already at maximum capacity")
+	}
+	next := b.ExpandedAvatarSlots + step
+	if next > maxExtra {
+		next = maxExtra
+	}
+	b.ExpandedAvatarSlots = next
+	return b.AvatarNotiExpandedSlots(), nil
+}
+
 func ReadBag(state json.RawMessage) (Bag, error) {
 	var fields map[string]json.RawMessage
 	var b Bag
@@ -199,6 +465,9 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 	}
 	if b.ExpandedSlots > MaxExpandedInventorySlots || b.ExpandedSlots%8 != 0 {
 		return b, fmt.Errorf("invalid saved inventory expansion %d", b.ExpandedSlots)
+	}
+	if b.ExpandedAvatarSlots > MaxAvatarBagCapacity-AvatarBagCapacity {
+		return b, fmt.Errorf("invalid saved avatar inventory expansion %d", b.ExpandedAvatarSlots)
 	}
 	now := time.Now().Unix()
 	b.Equipment = activeLoans(b.Equipment, now)
@@ -237,8 +506,9 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 		seen[i.Slot] = true
 	}
 	seenAvatar := map[uint16]bool{}
+	avatarCap := b.AvatarCapacity()
 	for idx, i := range b.Avatars {
-		if i.Slot >= AvatarBagCapacity || i.Template == 0 || seenAvatar[i.Slot] {
+		if i.Slot >= avatarCap || i.Template == 0 || seenAvatar[i.Slot] {
 			return b, fmt.Errorf("invalid saved avatar item")
 		}
 		if i.CloneTemplate != 0 {
@@ -352,12 +622,25 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 				}
 			}
 		}
-		placeEquip(migAv, &b.Avatars, seenAvatar, 0, AvatarBagCapacity-1, false)
+		placeEquip(migAv, &b.Avatars, seenAvatar, 0, avatarCap-1, false)
 		placeEquip(migTal, &b.Talismans, seen, 0, TalismanSlotCount-1, true)
 		placeEquip(migCre, &b.Creatures, seenCreature, CreatureSlotStart, CreatureSlotEnd, false)
 		placeEquip(migArt, &b.CreatureArtifacts, seenCreature, ArtifactSlotStart, ArtifactSlotEnd, false)
 		placeEquip(migIns, &b.Insignias, seenInsignia, InsigniaSlotStart, InsigniaSlotEnd, false)
 		b.Equipment = keptEquip
+	}
+	if len(b.Space2A) > 0 {
+		cleaned := make(map[uint32]uint32, len(b.Space2A))
+		for k, v := range b.Space2A {
+			if k != 0 && v > 0 {
+				cleaned[k] = v
+			}
+		}
+		if len(cleaned) == 0 {
+			b.Space2A = nil
+		} else {
+			b.Space2A = cleaned
+		}
 	}
 	// Auto-migrate any specialized items previously placed in Space 0 stackable tabs
 	// (Avatars/Auras, Talismans, Creatures/Eggs, Artifacts, Creature Consumables,
@@ -379,6 +662,8 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 				} else {
 					b.Coins = uint32(sum)
 				}
+			case IsAradAdventureSpace2ATemplate(it.Template):
+				b.addSpace2ASaturating(it.Template, it.Amount)
 			case IsAvatarTemplate(it.Template):
 				migAv = append(migAv, it)
 			case IsTalismanTemplate(it.Template):
@@ -495,7 +780,7 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 				}
 			}
 		}
-		placeItemAsEquip(migAv, &b.Avatars, seenAvatar, 0, AvatarBagCapacity-1)
+		placeItemAsEquip(migAv, &b.Avatars, seenAvatar, 0, avatarCap-1)
 		if len(migTal) > 0 {
 			before := len(b.Talismans)
 			placeItemAsEquip(migTal, &b.Talismans, seen, 0, TalismanSlotCount-1)
@@ -577,8 +862,92 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 		}
 		b.Items = keptItems
 	}
+	b.ensureAvatarSockets()
+	b.migrateDeadCNSocketGenerators()
 	b.ensureCreatureIDs()
 	return b, nil
+}
+
+// migrateDeadCNSocketGenerators converts China-only [add equipment socket]
+// items (490022744 / 490708923, which are unclickable [etc] leftovers in US224
+// DFO.exe) into US100's native working Skin Avatar Socket Generator (50002361,
+// [waste] `[add avatar socket] 3`, stack limit 10), splitting stacks > 10 across
+// free consumable slots (65..120).
+func (b *Bag) migrateDeadCNSocketGenerators() {
+	if len(b.Items) == 0 {
+		return
+	}
+	var hasDead bool
+	for _, it := range b.Items {
+		if IsDeadCNEquipmentSocketGenerator(it.Template) {
+			hasDead = true
+			break
+		}
+	}
+	if !hasDead {
+		return
+	}
+	occupied := make(map[uint16]bool, len(b.Items)+len(b.Equipment))
+	for _, eq := range b.Equipment {
+		occupied[eq.Slot] = true
+	}
+	for _, it := range b.Items {
+		occupied[it.Slot] = true
+	}
+	var overflow []BagItem
+	for i := range b.Items {
+		if !IsDeadCNEquipmentSocketGenerator(b.Items[i].Template) {
+			continue
+		}
+		b.Items[i].Template = USSkinAvatarSocketGenerator
+		if b.Items[i].Amount > USSkinAvatarSocketGeneratorStackLimit {
+			rem := b.Items[i].Amount - USSkinAvatarSocketGeneratorStackLimit
+			b.Items[i].Amount = USSkinAvatarSocketGeneratorStackLimit
+			for rem > 0 {
+				take := rem
+				if take > USSkinAvatarSocketGeneratorStackLimit {
+					take = USSkinAvatarSocketGeneratorStackLimit
+				}
+				placed := false
+				for slot := uint16(65); slot <= 120; slot++ {
+					if !occupied[slot] {
+						occupied[slot] = true
+						overflow = append(overflow, BagItem{
+							Slot:     slot,
+							Template: USSkinAvatarSocketGenerator,
+							Amount:   take,
+						})
+						placed = true
+						break
+					}
+				}
+				if !placed {
+					break
+				}
+				rem -= take
+			}
+		}
+	}
+	if len(overflow) > 0 {
+		b.Items = append(b.Items, overflow...)
+	}
+}
+
+// ensureAvatarSockets backfills native US100 PVF default emblem sockets on any
+// bag or worn avatar that has no persisted sockets yet (preserving already
+// socketed emblems and keeping Skin Avatars / normal Weapon Avatars at 0 sockets
+// so CMD 206 Skin Avatar Socket Generator remains usable on them).
+func (b *Bag) ensureAvatarSockets() {
+	for idx := range b.Avatars {
+		if b.Avatars[idx].EmblemSockets == nil || !b.Avatars[idx].EmblemSockets.HasAny() {
+			b.Avatars[idx].EmblemSockets = DefaultAvatarEmblemSocketsPtr(b.Avatars[idx].Template)
+		}
+	}
+	for idx := range b.WornAvatars {
+		if b.WornAvatars[idx].EmblemSockets == nil || !b.WornAvatars[idx].EmblemSockets.HasAny() {
+			b.WornAvatars[idx].EmblemSockets = DefaultAvatarEmblemSocketsPtr(b.WornAvatars[idx].Template)
+		}
+	}
 }
 
 func isWornCreatureLikeSlot(slot uint16) bool {
@@ -1073,6 +1442,36 @@ func (b Bag) AvatarRows() [][protocol.CurrentItemRecordSize]byte {
 	return rows
 }
 
+// AvatarEmblemMap returns per-slot emblem sockets for avatars in Space 1.
+func (b Bag) AvatarEmblemMap() map[uint16]protocol.AvatarEmblemSockets {
+	var m map[uint16]protocol.AvatarEmblemSockets
+	for _, a := range b.Avatars {
+		if em := a.AvatarEmblems(); em.HasAny() {
+			if m == nil {
+				m = map[uint16]protocol.AvatarEmblemSockets{}
+			}
+			m[a.Slot] = em
+		}
+	}
+	return m
+}
+
+// WornAvatarEmblemMap returns per-slot emblem sockets for worn avatars in Space 3 (slots 0..11).
+func (b Bag) WornAvatarEmblemMap() map[uint16]protocol.AvatarEmblemSockets {
+	var m map[uint16]protocol.AvatarEmblemSockets
+	for _, a := range b.WornAvatars {
+		if a.Slot <= 11 {
+			if em := a.AvatarEmblems(); em.HasAny() {
+				if m == nil {
+					m = map[uint16]protocol.AvatarEmblemSockets{}
+				}
+				m[a.Slot] = em
+			}
+		}
+	}
+	return m
+}
+
 // HasAvatarTemplate reports whether the character currently holds at least one
 // copy of avatar template id in their Avatar Inventory (space 1).
 func (b Bag) HasAvatarTemplate(id uint32) bool {
@@ -1130,7 +1529,8 @@ func (b Bag) AddAvatars(ids []uint32) (Bag, []uint16, error) {
 		occupied[a.Slot] = true
 	}
 	slots := make([]uint16, 0, len(ids))
-	for n := uint16(0); n < AvatarBagCapacity && len(slots) < len(ids); n++ {
+	avatarCap := b.AvatarCapacity()
+	for n := uint16(0); n < avatarCap && len(slots) < len(ids); n++ {
 		if !occupied[n] {
 			slots = append(slots, n)
 		}
@@ -1143,7 +1543,12 @@ func (b Bag) AddAvatars(ids []uint32) (Bag, []uint16, error) {
 		if id == 0 {
 			return b, nil, fmt.Errorf("invalid avatar template 0")
 		}
-		b.Avatars = append(b.Avatars, BagEquipment{Slot: slots[i], Template: id, Durability: 0})
+		b.Avatars = append(b.Avatars, BagEquipment{
+			Slot:          slots[i],
+			Template:      id,
+			Durability:    0,
+			EmblemSockets: DefaultAvatarEmblemSocketsPtr(id),
+		})
 	}
 	return b, slots, nil
 }
@@ -1169,7 +1574,32 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 		b.Coins += amount
 		return b, LifeTokenSlot, nil
 	}
+	if slot, ok := AradAdventureSpace2ASlot(id); ok {
+		cur := uint64(0)
+		if b.Space2A != nil {
+			cur = uint64(b.Space2A[id])
+		}
+		if cur+uint64(amount) > math.MaxUint32 {
+			return b, 0, fmt.Errorf("account space 0x2a item overflow")
+		}
+		nextMap := cloneUint32Map(b.Space2A)
+		nextMap[id] = uint32(cur + uint64(amount))
+		b.Space2A = nextMap
+		return b, slot, nil
+	}
+	if IsDeadCNEquipmentSocketGenerator(id) {
+		id = USSkinAvatarSocketGenerator
+	}
 	item, ok := c.Items[id]
+	if (!ok || item.Kind != "stackable") && id == USSkinAvatarSocketGenerator {
+		item = catalog.LootItem{
+			ID:            USSkinAvatarSocketGenerator,
+			Kind:          "stackable",
+			StackableType: "[waste]",
+			StackLimit:    USSkinAvatarSocketGeneratorStackLimit,
+		}
+		ok = true
+	}
 	if !ok || item.Kind != "stackable" {
 		return b, 0, fmt.Errorf("unsupported source item")
 	}
@@ -1186,7 +1616,7 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 	}
 	limit := item.StackLimit
 	if limit == 0 {
-		limit = r.MissingStackLimit
+		limit = r.DefaultStackLimitForCategory(category)
 	}
 	if amount > limit {
 		return b, 0, fmt.Errorf("award exceeds stack limit")
@@ -1201,6 +1631,57 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 			b.Items[i].Amount += amount
 			return b, row.Slot, nil
 		}
+	}
+	// If existing partial stacks hold part of the award and a free slot can
+	// take the remainder, top up existing stacks up to limit before allocating
+	// a new slot (all-or-nothing: check capacity before mutating).
+	var partialIdx []int
+	var partialCap uint64
+	for i, row := range b.Items {
+		if row.Template == id && row.Slot >= slots[0] && row.Slot <= slots[1] && row.Amount < limit {
+			partialIdx = append(partialIdx, i)
+			partialCap += uint64(limit - row.Amount)
+		}
+	}
+	if len(partialIdx) > 0 {
+		var freeSlots []uint16
+		for n := uint32(slots[0]); n <= uint32(slots[1]); n++ {
+			slot := uint16(n)
+			if !occupied[slot] {
+				freeSlots = append(freeSlots, slot)
+			}
+		}
+		if partialCap+uint64(len(freeSlots))*uint64(limit) < uint64(amount) {
+			return b, 0, fmt.Errorf("bag category is full")
+		}
+		rem := amount
+		var lastSlot uint16
+		for _, i := range partialIdx {
+			if rem == 0 {
+				break
+			}
+			space := limit - b.Items[i].Amount
+			take := rem
+			if take > space {
+				take = space
+			}
+			b.Items[i].Amount += take
+			rem -= take
+			lastSlot = b.Items[i].Slot
+		}
+		for _, slot := range freeSlots {
+			if rem == 0 {
+				break
+			}
+			take := rem
+			if take > limit {
+				take = limit
+			}
+			b.Items = append(b.Items, BagItem{Slot: slot, Template: id, Amount: take})
+			rem -= take
+			lastSlot = slot
+		}
+		return b, lastSlot, nil
 	}
 	for n := uint32(slots[0]); n <= uint32(slots[1]); n++ {
 		slot := uint16(n)

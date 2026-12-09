@@ -276,7 +276,7 @@ func deleteInventoryItems(
 	case 0:
 		invRestore, err = space0RestorePayload(store, account, bag)
 	case 1:
-		invRestore, err = protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows())
+		invRestore, err = protocol.US224AvatarRestoreWithEmblems(bag.AvatarCapacity(), bag.AvatarRows(), bag.AvatarEmblemMap())
 	case protocol.CreatureSpace:
 		invRestore, err = protocol.US224CreatureRestore(bag.CreatureRows())
 	case protocol.InsigniaSpace:

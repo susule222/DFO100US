@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"time"
 
 	"dfolan/internal/catalog"
@@ -109,6 +110,22 @@ func (w *worldSession) pixelTrialScope(now time.Time) (storage.PixelFatigueOwner
 	return storage.PixelFatigueOwner{Account: w.account, Role: w.role.ID, Source: p.source, Season: events.SummerSeasonKey(start)}, true
 }
 
+// pixelIntroQuestID (0x309f = 12447, n_quest/event/2021_bitandlegend/2021_bitandlegend.qst)
+// is checked by DFO.exe CUIEventLegendOfBits::Open (0x14047515a..0x140475189)
+// via QuestTable::FindQuest(12447) and UserQuestState::IsQuestCleared(12447)
+// before HUD button 251 can open the Event 617 window.
+const pixelIntroQuestID uint32 = 12447
+
+func (w *worldSession) appendPixelIntroQuestDone(done []uint32, now time.Time) []uint32 {
+	if _, ok := w.pixelTrialScope(now); !ok {
+		return done
+	}
+	if slices.Contains(done, pixelIntroQuestID) {
+		return done
+	}
+	return append(done, pixelIntroQuestID)
+}
+
 // Prepare the owner-bound starter view before listing the HUD item. A corrupt
 // or wrong-role existing entitlement must not be advertised or overwritten.
 func (w *worldSession) pixelTrialAdvertised(now time.Time) bool {
@@ -158,7 +175,7 @@ func (w *worldSession) pixelTrialInitPackets(now time.Time) []outboundPacket {
 }
 
 func (w *worldSession) handlePixelOpenTrial(ctx context.Context, cmd uint16, p []byte, now time.Time) ([]outboundPacket, error) {
-	refuse := []outboundPacket{{"event_617_trial_refused", 1, cmd, protocol.EventActionRefused(2, protocol.EventIDPixelWarrior)}}
+	refuse := []outboundPacket{{"event_617_trial_refused", 1, cmd, protocol.EventCommandRefused(cmd, 2, protocol.EventIDPixelWarrior)}}
 	who, ok := w.pixelTrialScope(now)
 	a, err := protocol.DecodePixelUIAction(p)
 	if !ok || w.pixelOpenView.who != who || !w.pixelOpenView.coldTrial || err != nil || cmd != protocol.CmdEventQuery {

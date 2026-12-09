@@ -314,3 +314,71 @@ func TestOpenLv100EpicSelectionBox10333090MultiDim(t *testing.T) {
 		t.Fatalf("expected 100401044 and 100401093 in talisman bag (space 0x2b), got %+v", bag.Talismans)
 	}
 }
+
+func TestOpenLinglongAndAttackEmblemBoxesRouteToEmblemTab(t *testing.T) {
+	s, svc, role := setupBoosterTestStore(t, []inventory.BagItem{
+		{Slot: 79, Template: 490708983, Amount: 3}, // 玲珑徽章神秘礼盒
+		{Slot: 80, Template: 490708986, Amount: 2}, // 玲珑徽章自选礼盒
+		{Slot: 81, Template: 490708985, Amount: 1}, // 灿烂的徽章自选礼盒
+	})
+
+	// 1. Open 490708983 (single and multi-open) -> must land in 289..360 (never [throw] slot 79).
+	seq := uint32(0)
+	detRand := func(n uint32) uint32 {
+		if n == 0 {
+			return 0
+		}
+		v := seq % n
+		seq++
+		return v
+	}
+	role, _, box1, award1, qty1, applied1, err := openBoosterBox(
+		context.Background(), s, nil, svc, 42, role, []byte("raw-490708983-1"), cmd160Plain(79, 1, 0), detRand,
+	)
+	if err != nil || !applied1 || box1 != 490708983 || qty1 != 1 || award1 < 490706338 || award1 > 490706360 {
+		t.Fatalf("open 490708983 failed: err=%v applied=%v box=%d award=%d qty=%d", err, applied1, box1, award1, qty1)
+	}
+	role, _, _, award1b, _, applied1b, err := openBoosterBox(
+		context.Background(), s, nil, svc, 42, role, []byte("raw-490708983-2"), cmd160Plain(79, 2, 0), detRand,
+	)
+	if err != nil || !applied1b || award1b < 490706338 || award1b > 490706360 {
+		t.Fatalf("multi-open 490708983 failed: err=%v applied=%v award=%d", err, applied1b, award1b)
+	}
+
+	// 2. Open 490708986 (Linglong selection box) choosing 490706359 (Mag Atk) and 490706338 (STR).
+	role, _, _, award2, _, applied2, err := openBoosterBox(
+		context.Background(), s, nil, svc, 42, role, []byte("raw-490708986-359"), cmd160Choice(80, 1, 0, 490706359), detRand,
+	)
+	if err != nil || !applied2 || award2 != 490706359 {
+		t.Fatalf("open 490708986->490706359 failed: err=%v applied=%v award=%d", err, applied2, award2)
+	}
+	role, _, _, award3, _, applied3, err := openBoosterBox(
+		context.Background(), s, nil, svc, 42, role, []byte("raw-490708986-338"), cmd160Choice(80, 1, 0, 490706338), detRand,
+	)
+	if err != nil || !applied3 || award3 != 490706338 {
+		t.Fatalf("open 490708986->490706338 failed: err=%v applied=%v award=%d", err, applied3, award3)
+	}
+
+	// 3. Open 490708985 (Glittering selection box) choosing 490706386 (Indep Atk).
+	role, _, _, award4, _, applied4, err := openBoosterBox(
+		context.Background(), s, nil, svc, 42, role, []byte("raw-490708985-386"), cmd160Choice(81, 1, 0, 490706386), detRand,
+	)
+	if err != nil || !applied4 || award4 != 490706386 {
+		t.Fatalf("open 490708985->490706386 failed: err=%v applied=%v award=%d", err, applied4, award4)
+	}
+
+	bag, err := inventory.ReadBag(role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[uint32]uint32{}
+	for _, it := range bag.Items {
+		if it.Slot < inventory.EmblemSlotStart || it.Slot > inventory.EmblemSlotEnd {
+			t.Fatalf("expected all opened items in emblem tab %d..%d, got misplaced item %+v", inventory.EmblemSlotStart, inventory.EmblemSlotEnd, it)
+		}
+		seen[it.Template] += it.Amount
+	}
+	if seen[490706359] != 1 || seen[490706338] < 1 || seen[490706386] != 1 {
+		t.Fatalf("unexpected emblem counts in emblem tab: %+v", seen)
+	}
+}

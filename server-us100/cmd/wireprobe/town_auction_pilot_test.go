@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"dfolan/internal/catalog"
 	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/character"
+	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/game/wire"
 	"dfolan/internal/inventory"
@@ -315,5 +319,252 @@ func TestAuctionPilotFullMailboxRollsBackBothSides(t *testing.T) {
 	if len(auctionFixtureOffers(t, seller)) != 0 || len(auctionFixtureMail(t, last)) != 1 ||
 		auctionFixtureBag(t, last).Gold != 0 {
 		t.Fatal("could not complete checkout after releasing a mailbox slot")
+	}
+}
+
+func TestUnifiedMailboxCoexistsWithTownAuction(t *testing.T) {
+	const item = 3166
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "unified_mail.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	a := auctionFixtureAccount(t, store, "test_unified")
+	seller := auctionFixtureActor(t, store, a, "Seller", inventory.Bag{
+		Gold:  10,
+		Items: []inventory.BagItem{{Slot: 121, Template: item, Amount: 5}},
+	})
+	buyer := auctionFixtureActor(t, store, a, "Buyer", inventory.Bag{Gold: 100})
+	seller.townAuctionEnabled = true
+	seller.summerMailboxCandidate = true
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC)
+	policy := events.Neutral()
+	policy.SummerAttendance = events.SummerAttendancePolicy{
+		Enabled:  true,
+		StartsAt: start.Format(time.RFC3339),
+		EndsAt:   end.Format(time.RFC3339),
+	}
+	evPath := filepath.Join(t.TempDir(), "events.json")
+	evRaw, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(evPath, evRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	seller.eventsPath = evPath
+	seller.wisdom = &wisdomRuntime{summerWindow: summerPreviewWindow{start: start, end: end}}
+	seller.loot.BagRules.Slots["[throw]"] = [2]uint16{65, 120}
+
+	// Queue a Summer Attendance (Event 612) mail for Seller.
+	scope := seller.summerMailScope(start, end)
+	_, template, err := store.QueueSummerAttendanceMail(ctx, scope, events.SummerAttendanceDay(start, now), now,
+		func(s *events.SummerAttendanceState, _ bool) (uint32, bool) {
+			s.AddOnline(now.Add(-30*time.Minute), now)
+			return s.ClaimDaily(), false
+		})
+	if err != nil || template != events.SummerDailyBox {
+		t.Fatalf("QueueSummerAttendanceMail = (%d, %v), want (%d, nil)", template, err, events.SummerDailyBox)
+	}
+
+	// Seller lists 5x item at 10g each; Buyer buys 2x; Seller cancels remaining 3x.
+	auctionExpectAck(t, auctionNative(t, seller, 183, 1, auctionFixtureList(item, 5, 10)), 183, true)
+	offerID := auctionFixtureOffers(t, seller)[0].ID
+	auctionExpectAck(t, auctionNative(t, buyer, 334, 2, auctionFixtureBuy(20, 2, offerID, item)), 334, true)
+	auctionExpectAck(t, auctionNative(t, seller, 184, 3, binary.LittleEndian.AppendUint64(nil, offerID)), 184, true)
+
+	// Open unified mailbox via handleLegacyPreviewMailbox (CMD 96): must contain
+	// 1 Summer Attendance mail + 2 Auction deliveries (gold proceeds + returned material) = 3 rows.
+	openPlan, err := seller.handleLegacyPreviewMailbox(ctx, protocol.CmdMailboxOpen, nil, now)
+	if err != nil {
+		t.Fatalf("unified CMD 96 failed: %v", err)
+	}
+	if len(openPlan) != 2 || openPlan[0].ID != protocol.NotiMailboxList || openPlan[0].Payload[0] != 3 {
+		t.Fatalf("unified NOTI 97 want 3 entries, got plan=%+v count=%d", openPlan, openPlan[0].Payload[0])
+	}
+
+	// Collect all 3 attachments (1 legacy + 2 auction) in a single CMD 134 batch!
+	legacyMails, err := store.ListLegacyPreviewMailbox(ctx, storage.LegacyPreviewMailbox{
+		Account: a, Role: seller.role.ID, Source: seller.role.ConfigVersion, Summer: &scope,
+	}, now)
+	if err != nil || len(legacyMails) != 1 {
+		t.Fatalf("ListLegacyPreviewMailbox = (%d, %v), want 1", len(legacyMails), err)
+	}
+	auctionMails := auctionFixtureMail(t, seller)
+	if len(auctionMails) != 2 {
+		t.Fatalf("want 2 auction mails, got %d", len(auctionMails))
+	}
+	collectBody := auctionFixtureCollect(legacyMails[0].ID, auctionMails[0].ID, auctionMails[1].ID)
+	collectPlan, err := seller.handleLegacyPreviewMailbox(ctx, protocol.CmdMailboxAttachments, collectBody, now)
+	if err != nil {
+		t.Fatalf("unified mixed CMD 134 failed: %v", err)
+	}
+	if len(collectPlan) < 2 || collectPlan[0].ID != 14 || collectPlan[len(collectPlan)-1].ID != protocol.CmdMailboxAttachments {
+		t.Fatalf("unexpected unified CMD 134 packets: %+v", collectPlan)
+	}
+
+	// Verify final persisted state: gold=10+20=30, returned 3x item, and 1x Summer reward box!
+	bag := auctionFixtureBag(t, seller)
+	if bag.Gold != 30 {
+		t.Fatalf("final gold = %d, want 30", bag.Gold)
+	}
+	var gotMat, gotSummer uint32
+	for _, it := range bag.Items {
+		if it.Template == item {
+			gotMat += it.Amount
+		}
+		if it.Template == events.SummerDailyBox {
+			gotSummer += it.Amount
+		}
+	}
+	if gotMat != 3 || gotSummer != 1 {
+		t.Fatalf("final bag items mismatch: mat=%d summer=%d items=%+v", gotMat, gotSummer, bag.Items)
+	}
+	if len(auctionFixtureMail(t, seller)) != 0 {
+		t.Fatal("auction deliveries were not cleared after unified collection")
+	}
+}
+
+func TestUnifiedMailboxPartialCollectAcksOnlyCommitted(t *testing.T) {
+	const item = 3166
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "partial_mail.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	a := auctionFixtureAccount(t, store, "test_partial_mail")
+	seller := auctionFixtureActor(t, store, a, "Seller", inventory.Bag{
+		Items: []inventory.BagItem{{Slot: 121, Template: item, Amount: 3}},
+	})
+	buyer := auctionFixtureActor(t, store, a, "Buyer", inventory.Bag{
+		Gold: 40,
+		Items: []inventory.BagItem{
+			{Slot: 121, Template: 3166, Amount: 10, SortLocked: true},
+			{Slot: 122, Template: 3167, Amount: 10},
+		},
+	})
+	buyer.townAuctionEnabled = true
+	buyer.summerMailboxCandidate = true
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC)
+	policy := events.Neutral()
+	policy.SummerAttendance = events.SummerAttendancePolicy{
+		Enabled:  true,
+		StartsAt: start.Format(time.RFC3339),
+		EndsAt:   end.Format(time.RFC3339),
+	}
+	evPath := filepath.Join(t.TempDir(), "events.json")
+	evRaw, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(evPath, evRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	buyer.eventsPath = evPath
+	buyer.wisdom = &wisdomRuntime{summerWindow: summerPreviewWindow{start: start, end: end}}
+	buyer.loot.BagRules.Slots["[throw]"] = [2]uint16{65, 120}
+
+	// Seller lists 3x3166; buyer buys it creating a purchase delivery that cannot fit in locked/occupied {121,122}.
+	auctionExpectAck(t, auctionNative(t, seller, 183, 1, auctionFixtureList(item, 3, 2)), 183, true)
+	offerID := auctionFixtureOffers(t, seller)[0].ID
+	auctionExpectAck(t, auctionNative(t, buyer, 185, 2, auctionFixtureBuy(6, 0, offerID, item)), 185, true)
+	auctionMails := auctionFixtureMail(t, buyer)
+	if len(auctionMails) != 1 {
+		t.Fatalf("want 1 pending auction mail for buyer, got %d", len(auctionMails))
+	}
+	purchaseID := auctionMails[0].ID
+
+	// Queue one Summer Attendance mail for buyer.
+	scope := buyer.summerMailScope(start, end)
+	_, template, err := store.QueueSummerAttendanceMail(ctx, scope, events.SummerAttendanceDay(start, now), now,
+		func(s *events.SummerAttendanceState, _ bool) (uint32, bool) {
+			s.AddOnline(now.Add(-30*time.Minute), now)
+			return s.ClaimDaily(), false
+		})
+	if err != nil || template != events.SummerDailyBox {
+		t.Fatalf("QueueSummerAttendanceMail = (%d, %v), want (%d, nil)", template, err, events.SummerDailyBox)
+	}
+	legacyMails, err := store.ListLegacyPreviewMailbox(ctx, storage.LegacyPreviewMailbox{
+		Account: a, Role: buyer.role.ID, Source: buyer.role.ConfigVersion, Summer: &scope,
+	}, now)
+	if err != nil || len(legacyMails) != 1 {
+		t.Fatalf("ListLegacyPreviewMailbox = (%d, %v), want 1", len(legacyMails), err)
+	}
+	summerID := legacyMails[0].ID
+
+	// Mixed collect (summerID + blocked purchaseID): summer commits & is ACKed, purchase stays pending.
+	collectPlan, err := buyer.handleLegacyPreviewMailbox(ctx, protocol.CmdMailboxAttachments, auctionFixtureCollect(summerID, purchaseID), now)
+	if err != nil {
+		t.Fatalf("mixed collect returned unexpected error: %v", err)
+	}
+	if len(collectPlan) < 2 {
+		t.Fatalf("expected NOTI 14 + ACK 134 packets, got %+v", collectPlan)
+	}
+	ackPkt := collectPlan[len(collectPlan)-1]
+	if ackPkt.Kind != 1 || ackPkt.ID != protocol.CmdMailboxAttachments || len(ackPkt.Payload) != 15 {
+		t.Fatalf("unexpected ACK packet: kind=%d id=%d len=%d", ackPkt.Kind, ackPkt.ID, len(ackPkt.Payload))
+	}
+	if ackPkt.Payload[0] != 1 || binary.LittleEndian.Uint32(ackPkt.Payload[1:5]) != 1 || binary.LittleEndian.Uint64(ackPkt.Payload[5:13]) != summerID {
+		t.Fatalf("ACK should contain only committed summerID=%d, got payload=%x", summerID, ackPkt.Payload)
+	}
+	bag := auctionFixtureBag(t, buyer)
+	foundSummer := false
+	for _, it := range bag.Items {
+		if it.Template == events.SummerDailyBox {
+			foundSummer = true
+		}
+	}
+	if !foundSummer {
+		t.Fatalf("bag missing SummerDailyBox after mixed collect: %+v", bag.Items)
+	}
+	if rem := auctionFixtureMail(t, buyer); len(rem) != 1 || rem[0].ID != purchaseID {
+		t.Fatalf("expected purchase delivery to remain pending, got %+v", rem)
+	}
+
+	// Collecting only [purchaseID] when nothing commits must return an error.
+	if _, err := buyer.handleLegacyPreviewMailbox(ctx, protocol.CmdMailboxAttachments, auctionFixtureCollect(purchaseID), now); err == nil {
+		t.Fatal("expected error when collecting only blocked purchaseID")
+	}
+}
+
+func TestAuctionPilotSupportsLargeMaterialStack(t *testing.T) {
+	const item = 3166
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "large_stack.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	a := auctionFixtureAccount(t, store, "test_large_stack")
+	seller := auctionFixtureActor(t, store, a, "Seller", inventory.Bag{
+		Items: []inventory.BagItem{{Slot: 121, Template: item, Amount: 5000}},
+	})
+	buyer := auctionFixtureActor(t, store, a, "Buyer", inventory.Bag{
+		Gold:  10000,
+		Items: []inventory.BagItem{{Slot: 121, Template: item, Amount: 1200}},
+	})
+
+	// List 2500 units (> legacy 1000 MissingStackLimit, <= 999999 US100 material cap).
+	auctionExpectAck(t, auctionNative(t, seller, 183, 1, auctionFixtureList(item, 2500, 2)), 183, true)
+	offerID := auctionFixtureOffers(t, seller)[0].ID
+	auctionExpectAck(t, auctionNative(t, buyer, 185, 2, auctionFixtureBuy(5000, 0, offerID, item)), 185, true)
+
+	bm := auctionFixtureMail(t, buyer)
+	if len(bm) != 1 || bm[0].Count != 2500 {
+		t.Fatalf("buyer delivery = %+v, want 2500", bm)
+	}
+	auctionExpectAck(t, auctionNative(t, buyer, 134, 3, auctionFixtureCollect(bm[0].ID)), 134, true)
+	bb := auctionFixtureBag(t, buyer)
+	if len(bb.Items) != 1 || bb.Items[0].Amount != 3700 {
+		t.Fatalf("buyer merged material stack = %+v, want single stack of 3700", bb.Items)
 	}
 }

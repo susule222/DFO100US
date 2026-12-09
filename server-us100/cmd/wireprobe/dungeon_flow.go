@@ -7,7 +7,9 @@ import (
 	"dfolan/internal/character"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
+	"dfolan/internal/quest"
 	"dfolan/internal/storage"
 	"encoding/binary"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -355,7 +358,7 @@ func (w *worldSession) sourceGateRows() []protocol.DungeonPermissionRow {
 			status[q.ID] = q.Status
 		}
 	}
-	rows := gateRows(w.dungeons, w.gateWorldmap(), w.level, status)
+	rows := gateRowsWithResolver(w.dungeons, w.dungeonPVF, w.gateWorldmap(), w.level, status)
 	if w.wisdomEntryOffered() && status[catalog.WisdomDungeonQuest] == "completed" &&
 		!slices.ContainsFunc(rows, func(r protocol.DungeonPermissionRow) bool { return r.ID == catalog.WisdomDungeonID }) {
 		rows = append(rows, protocol.DungeonPermissionRow{ID: catalog.WisdomDungeonID, State: 1})
@@ -445,11 +448,21 @@ func (w *worldSession) gateDailyLimits(now time.Time) []outboundPacket {
 }
 
 func gateRows(c *catalog.DungeonCatalog, gate uint32, level byte, status map[uint16]string) []protocol.DungeonPermissionRow {
+	return gateRowsWithResolver(c, nil, gate, level, status)
+}
+
+func gateRowsWithResolver(c *catalog.DungeonCatalog, resolver *pvfDungeonResolver, gate uint32, level byte, status map[uint16]string) []protocol.DungeonPermissionRow {
 	var rows []protocol.DungeonPermissionRow
 	seen := map[uint32]bool{}
 	for _, n := range c.Gates[gate] {
+		if seen[n.Dungeon] || !n.Allows(status) {
+			continue
+		}
 		d, ok := c.Dungeons[n.Dungeon]
-		if !ok || seen[n.Dungeon] || d.Tutorial || d.MinimumLevel > uint32(level) || !n.Allows(status) {
+		if !ok && resolver != nil && !isSpecialIsolatedDungeon(n.Dungeon) {
+			d, ok = resolver.LookupDefinition(n.Dungeon)
+		}
+		if !ok || d.Tutorial || d.MinimumLevel > uint32(level) {
 			continue
 		}
 		if _, err := dungeon.EntryMaze(d, func(id uint16) bool { return status[id] == "accepted" }); err != nil {
@@ -587,7 +600,15 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 			return nil, nil, fmt.Errorf("dungeon %d not eligible at worldmap %d for current quests", r.ID, w.gateWorldmap())
 		}
 	}
-	s, e := dungeon.Select(*w.dungeons, r, w.level, accepted)
+	selectCat := w.dungeons
+	if _, ok := w.dungeons.Dungeons[r.ID]; !ok && w.dungeonPVF != nil && !isSpecialIsolatedDungeon(r.ID) {
+		overlay, err := w.dungeonPVF.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, r.ID, accepted)
+		if err != nil {
+			return nil, nil, err
+		}
+		selectCat = overlay
+	}
+	s, e := dungeon.Select(*selectCat, r, w.level, accepted)
 	if e != nil {
 		return nil, nil, e
 	}
@@ -607,7 +628,8 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	if ev := w.eventPolicy(); ev.HellParty.Enabled {
 		s.AssignRandomHell(seed, ev.HellParty.TriggerChance, ev.HellParty.MinDungeonLevel)
 	}
-	w.addHalloweenWisp(s, time.Now())
+	w.addHalloweenWisp(s, now)
+	campfirePackets := w.addCampfireEmber(s, now)
 	w.dungeonStatusSynced = false
 	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: s.Monsters})
 	if e != nil {
@@ -645,10 +667,20 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		}}
 	}
 	plan = append(plan, dailyLimitPackets...)
+	var eventObjects []protocol.DungeonEventObject
+	if s.CampfireSpawned {
+		eventObjects = []protocol.DungeonEventObject{{ObjectIndex: campfireEmberTemplate, Room: s.Maze.Start}}
+	}
 	plan = append(plan, []outboundPacket{
-		{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss, HasRandomHell: s.HasHellRoom, RandomHell: s.HellRoom})},
+		{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss, HasRandomHell: s.HasHellRoom, RandomHell: s.HellRoom, EventObjects: eventObjects})},
 		{"dungeon_start_map_sent", 0, 29, start},
 	}...)
+	plan = append(plan, campfirePackets...)
+	if selectCat != w.dungeons {
+		w.activeDungeonCatalog = selectCat
+	} else {
+		w.activeDungeonCatalog = nil
+	}
 	return s, plan, nil
 }
 
@@ -740,7 +772,11 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	w.stopWisdomNativeArcadeTap()
 	w.wisdomEntryPermit, w.wisdomEntryRun = wisdomEntryPermit{}, ""
 	w.wisdomTerminalPickup, w.wisdomTerminalArcade = nil, nil
-	return []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}, {"dungeon_return_users", 0, 24, area}}, nil
+	plan := []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}, {"dungeon_return_users", 0, 24, area}}
+	if w.activeDungeon != nil && w.activeDungeon.CampfireSpawned {
+		plan = append(plan, w.halloweenDailySync(time.Now())...)
+	}
+	return plan, nil
 }
 
 func (w *worldSession) returnFromDungeonSelection(p []byte) ([]outboundPacket, error) {
@@ -754,6 +790,66 @@ func (w *worldSession) returnFromDungeonSelection(p []byte) ([]outboundPacket, e
 	plan[0] = outboundPacket{"dungeon_selection_return", 0, 132, protocol.DungeonSelectionReturn()}
 	return plan, nil
 }
+func isSoftQuestDropError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "bag category is full") ||
+		strings.Contains(msg, "exceeds stack limit") ||
+		strings.Contains(msg, "overflow")
+}
+
+func (w *worldSession) grantDirectQuestDrops(ctx context.Context, dropKey string, drops []quest.QuestDropAward, invPacketName string) ([]outboundPacket, error) {
+	if w == nil || w.loot == nil || len(drops) == 0 {
+		return nil, nil
+	}
+	awards := make([]loot.Award, 0, len(drops))
+	for _, d := range drops {
+		if d.Template == 0 || d.Amount == 0 {
+			continue
+		}
+		awards = append(awards, loot.Award{Template: d.Template, Amount: d.Amount})
+	}
+	if len(awards) == 0 {
+		return nil, nil
+	}
+	saved, applied, err := w.loot.AwardQuestItems(ctx, w.role, dropKey, awards)
+	if err != nil {
+		if isSoftQuestDropError(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !applied {
+		return nil, nil
+	}
+	saved.WireID = w.role.WireID
+	w.role = saved
+	var plan []outboundPacket
+	if b, err := inventory.ReadBag(saved.State); err == nil {
+		rows := b.Rows()
+		if w.loot.Store != nil && w.account != 0 {
+			if mats, merr := w.loot.Store.AccountMaterials(w.account); merr == nil {
+				rows = inventory.MergeAccountCubeSoulRows(rows, mats)
+			}
+		}
+		if update, err := protocol.US224InventoryUpdate(rows); err == nil {
+			plan = append(plan, outboundPacket{invPacketName, 0, 14, update})
+		}
+	}
+	if w.quests != nil {
+		if settled, err := w.quests.RefreshLedger(ctx, saved); err == nil && len(settled) > 0 {
+			if active, err := w.quests.Active(ctx, saved); err == nil {
+				if payload, err := w.mergedQuestTriggers(active); err == nil {
+					plan = append(plan, outboundPacket{"pickup_quest_triggers", 0, 291, payload})
+				}
+			}
+		}
+	}
+	return plan, nil
+}
+
 func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 	return w.monsterDeathAt(p, time.Now())
 }
@@ -807,6 +903,22 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 					}
 					plan = append(plan, outboundPacket{"hunt_quest_triggers", 0, 291, payload})
 				}
+				if w.loot != nil {
+					passiveDrops, err := w.quests.QuestDropsForPassiveObject(ctx, w.role, w.activeDungeon, r.Entity, uint32(seq))
+					if err != nil {
+						cancel()
+						return nil, err
+					}
+					if len(passiveDrops) > 0 {
+						dropKey := fmt.Sprintf("passive-quest-drop:%s:%d:%d:%d", w.activeDungeon.RunID, w.activeDungeon.Room.Map, r.Entity, seq)
+						qpkts, err := w.grantDirectQuestDrops(ctx, dropKey, passiveDrops, "passive_quest_drop_inventory")
+						if err != nil {
+							cancel()
+							return nil, err
+						}
+						plan = append(plan, qpkts...)
+					}
+				}
 				cancel()
 			}
 			if !w.nativeLegacyDungeonRun() && (credited || (w.quests != nil && w.quests.HasPassiveObjectTarget(w.activeDungeon, r.Entity))) && w.activeDungeon.CompletePassiveBossRoom() {
@@ -837,6 +949,9 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return w.finishHalloweenWispDeath(ctx, spawnSeason, uint16(r.Entity), now)
+	}
+	if campfireEmberInRoom(w.activeDungeon, uint16(r.Entity)) {
+		return w.finishCampfireEmberDeath(uint16(r.Entity))
 	}
 	// A monster the boss took with it is confirmed dead so the room can
 	// clear, but it was not killed by this character: it pays no drops and
@@ -921,6 +1036,25 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			}
 		}
 		plan = append(plan, outboundPacket{"monster_death_confirmed", 0, 38, body})
+		if w.loot != nil && w.quests != nil && !unowned && hasSourceMonster && !w.nativeSpacetimeRun() && !w.nativeLegacyDungeonRun() {
+			qctx, qcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			questDrops, qdErr := w.quests.QuestDropsForKill(qctx, w.role, w.activeDungeon, uint16(r.Entity), nil)
+			if qdErr != nil {
+				qcancel()
+				return nil, qdErr
+			}
+			if len(questDrops) > 0 {
+				dropKey := fmt.Sprintf("monster-quest-drop:%s:%d:%d", w.activeDungeon.RunID, w.activeDungeon.Room.Map, r.Entity)
+				qpkts, qErr := w.grantDirectQuestDrops(qctx, dropKey, questDrops, "monster_quest_drop_inventory")
+				qcancel()
+				if qErr != nil {
+					return nil, qErr
+				}
+				plan = append(plan, qpkts...)
+			} else {
+				qcancel()
+			}
+		}
 	}
 	if w.progression != nil && !unowned && hasSourceMonster && !w.nativeLegacyDungeonRun() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1022,6 +1156,9 @@ func (w *worldSession) completeDungeon() ([]outboundPacket, error) {
 		plan = append(plan, outboundPacket{"boss_check_confirmed", 0, 115, body})
 	}
 	plan = append(plan, outboundPacket{"dungeon_clear_enabled", 0, 31, protocol.DungeonClearEnabled()})
+	if w.activeDungeon != nil {
+		plan = append(plan, w.checkTitleBookAfterDungeonClear(w.activeDungeon.Definition.ID)...)
+	}
 	return plan, nil
 }
 func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPacket, error) {
@@ -1046,6 +1183,8 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 			return nil, nil, e
 		}
 		source = &w.wisdom.entry.catalog
+	} else if w.activeDungeonCatalog != nil && w.activeDungeonCatalog.Dungeons[w.activeDungeon.Definition.ID].ID != 0 {
+		source = w.activeDungeonCatalog
 	}
 	next, e := w.activeDungeon.Move(*source, xy)
 	if e != nil {
@@ -1054,8 +1193,11 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	if wisdomMove && (next.RunID != w.wisdomEntryRun || next.Room.Map != catalog.WisdomDungeonBoss || !next.Room.Boss) {
 		return nil, nil, fmt.Errorf("paid Wisdom route did not reach the pinned terminal map")
 	}
+	var campfirePackets []outboundPacket
 	if _, seen := w.activeDungeon.Visited[next.Room.Map]; !seen {
-		w.addHalloweenWisp(next, time.Now())
+		now := time.Now()
+		w.addHalloweenWisp(next, now)
+		campfirePackets = w.addCampfireEmber(next, now)
 	}
 	var seed uint32
 	if e = binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
@@ -1078,7 +1220,9 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	if e != nil {
 		return nil, nil, e
 	}
-	return next, []outboundPacket{{"dungeon_move_ack", 1, 45, []byte{1}}, {"dungeon_next_map_sent", 0, 29, body}}, nil
+	plan := []outboundPacket{{"dungeon_move_ack", 1, 45, []byte{1}}, {"dungeon_next_map_sent", 0, 29, body}}
+	plan = append(plan, campfirePackets...)
+	return next, plan, nil
 }
 
 func (w *worldSession) toggleFatigueExpress(ctx context.Context, p []byte, now time.Time) ([]outboundPacket, bool, error) {

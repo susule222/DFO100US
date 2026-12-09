@@ -662,3 +662,104 @@ func TestExpertJobQuestPersistsAndBackfillsEntryBasicProbe(t *testing.T) {
 		t.Fatalf("legacy EntryBasicProbe expertJobExp = %d, want 0", gotExp)
 	}
 }
+
+func TestQuest355AlbertStealSkillSoloPvE(t *testing.T) {
+	ctx := context.Background()
+	store, svc, prof, progSvc, qc := setupNonEpicQuestHarness(t)
+	accID, err := store.DevelopmentAccount(ctx, "albert_355_tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0 := prof.Professions[0]
+	initState := character.State{
+		Level:         35,
+		Experience:    progSvc.Catalog.Thresholds[33],
+		Advancement:   5,
+		SourceSHA256:  p0.RawSHA256,
+		Attributes:    p0.InitialAttributes,
+		InitialSkills: p0.InitialSkills,
+	}
+	rawState, err := json.Marshal(initState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawState, err = inventory.SaveBag(rawState, inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "Lv35Ghostblade",
+		Profession:    0,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	avail, err := svc.Available(ctx, role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(avail, 355) {
+		t.Fatalf("expected Q355 in Lv.35 Available()")
+	}
+
+	qs, err := svc.Accept(ctx, role, 355)
+	if err != nil {
+		t.Fatalf("Accept 355: %v", err)
+	}
+	if qs.Progress != 1 || qs.ProgressModel != ClearNamedQuest {
+		t.Fatalf("Accept 355 unexpected state: %+v", qs)
+	}
+
+	// RefreshLedger must settle Q355 immediately because its child Q2674 lives
+	// in n_quest/pvp/ (Town 10 Fair_PVP, unreachable in solo PvE).
+	advanced, err := svc.RefreshLedger(ctx, role)
+	if err != nil {
+		t.Fatalf("RefreshLedger: %v", err)
+	}
+	if !slices.Contains(advanced, 355) {
+		t.Fatalf("expected RefreshLedger to advance Q355, got %v", advanced)
+	}
+
+	active, err := svc.Active(ctx, role)
+	if err != nil {
+		t.Fatalf("Active: %v", err)
+	}
+	if len(active) != 1 || active[0].ID != 355 || active[0].Progress != 0 {
+		t.Fatalf("expected active Q355 with progress=0, got %+v", active)
+	}
+
+	fin, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: 355, Option: 1, RewardSelection: 65535})
+	if err != nil || !fin.Applied {
+		t.Fatalf("Finish 355 failed: err=%v applied=%v", err, fin.Applied)
+	}
+	if fin.Receipt.Gold == 0 {
+		t.Fatalf("expected non-zero gold reward for Q355, got %+v", fin.Receipt)
+	}
+
+	// Non-PvP ClearNamedQuest (Q3146 -> 3157, 3054) must remain strictly gated.
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put("character_quests", fmt.Sprintf("%d/%d", fin.Role.ID, 4873), map[string]any{
+			"character_id":   fin.Role.ID,
+			"quest_id":       4873,
+			"config_version": qc.Source.Checksum,
+			"status":         "completed",
+			"completed_at":   "2026-12-04T00:00:00Z",
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Accept(ctx, fin.Role, 3146); err != nil {
+		t.Fatalf("Accept 3146: %v", err)
+	}
+	adv2, err := svc.RefreshLedger(ctx, fin.Role)
+	if err != nil {
+		t.Fatalf("RefreshLedger 3146: %v", err)
+	}
+	if slices.Contains(adv2, 3146) {
+		t.Fatalf("non-PvP ClearNamedQuest Q3146 must not auto-settle without children completed")
+	}
+}

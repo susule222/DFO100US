@@ -356,6 +356,7 @@ func main() {
 	vaultRulesFile := flag.String("vault-rules", "", "source vault capacity and empty-state initialization")
 	fatigueRulesFile := flag.String("fatigue-rules", "", "separate persisted fatigue and rollover policy")
 	dungeonCatalogFile := flag.String("dungeon-catalog", "", "source dungeon layouts and first-room loading experiment")
+	pvfSourceFile := flag.String("pvf-source", "", "optional inner PVF archive for on-demand dungeon loading")
 	halloweenBundle := flag.String("legacy-halloween-bundle", "", "optional candidate source-rule/dungeon bundle; no default activation")
 	spacetimeBundle := flag.String("legacy-spacetime-bundle", "", "isolated spacetime entry candidate; does not advertise the event")
 	spacetimeStage := flag.Int("legacy-spacetime-stage", 0, "explicit candidate timeline stage (1..3)")
@@ -411,10 +412,12 @@ func main() {
 	rosterMarkers := flag.Bool("roster-markers", false, "fill unknown roster fields with distinct markers (semantic recovery only)")
 	rosterLayoutProbe := flag.Bool("roster-layout-probe", false, "send explicit post-name roster bytes per row to bisect the portrait field (semantic recovery only)")
 	townAuctionPilot := flag.Bool("town-auction-pilot", false, "enable the isolated fixed-price material market and its dedicated mailbox")
+	townAuctionAI := flag.Bool("town-auction-ai", false, "enable AI dummy auction sellers/buyers and full auction hall rules (requires -town-auction-pilot)")
 	flag.Parse()
 	if *legacyClientDir != "" {
 		legacyClientDirOverride = *legacyClientDir
 	}
+	legacyLiveModeOverride = *legacyLiveEnable
 	if *legacyBatchNativeTrace && (*legacyBatchSchedulePath == "" || *wisdomProfile == "" ||
 		(!*legacyLiveEnable && (*gmDir != "" || *pluginsDir != "" || *injectWatch != "" || *injectWatchDir != ""))) {
 		log.Fatal("native batch trace requires an isolated profile and schedule, with no GM, plugins or injection watches")
@@ -450,10 +453,10 @@ func main() {
 	if *townAuctionPilot {
 		host, _, splitErr := net.SplitHostPort(*gameListen)
 		ip := net.ParseIP(host)
-		if !*dynamicKeys || *characterStorage == "" || splitErr != nil || ip == nil || !ip.IsLoopback() {
-			log.Fatal("-town-auction-pilot requires dynamic keys, persisted character storage and a loopback -game-listen")
+		if !*dynamicKeys || *characterStorage == "" || splitErr != nil || ip == nil || !(ip.IsLoopback() || ip.IsUnspecified()) {
+			log.Fatal("-town-auction-pilot requires dynamic keys, persisted character storage and a loopback or wildcard -game-listen")
 		}
-		if *wisdomProfile != "" || *legacyPassMailBundle != "" {
+		if !*legacyLiveEnable && (*wisdomProfile != "" || *legacyPassMailBundle != "") {
 			log.Fatal("-town-auction-pilot cannot be combined with isolated legacy preview mailbox flags")
 		}
 	}
@@ -594,7 +597,7 @@ func main() {
 			}
 		}
 		var e error
-		wisdom, e = loadWisdomPreviewWithClientDir(*wisdomProfile, *legacyClientDir)
+		wisdom, e = loadWisdomPreviewWithOptions(*wisdomProfile, *legacyClientDir, *legacyLiveEnable)
 		if e != nil {
 			log.Fatalf("Wisdom isolated profile: %v", e)
 		}
@@ -768,6 +771,7 @@ func main() {
 			log.Fatal(e)
 		}
 	}
+	var dungeonPVF *pvfDungeonResolver
 	if *dungeonCatalogFile != "" {
 		if worldService == nil {
 			log.Fatal("dungeons require world sessions")
@@ -780,6 +784,10 @@ func main() {
 			log.Fatal("dungeon/world source versions differ")
 		}
 		dungeonCatalog = &data
+		dungeonPVF = newPVFDungeonResolver(*pvfSourceFile, *dir, *dungeonCatalogFile, *lootCatalogFile)
+		if dungeonPVF != nil {
+			log.Printf("pvf dungeon fallback: configured (%s)", dungeonPVF.path)
+		}
 	}
 	if *halloweenBundle != "" {
 		if dungeonCatalog == nil {
@@ -944,6 +952,7 @@ func main() {
 		worldService.Catalog.Source.Checksum != wisdom.source || lootService.Catalog.Source.Checksum != wisdom.source) {
 		log.Fatal("Wisdom isolated preview requires the same source game world and loot")
 	}
+	titleBookCatalog := catalog.LoadTitleBookCatalogBestEffort(*questCatalogFile)
 	responses := map[uint16][]byte{}
 	if *questCatalogFile != "" {
 		if worldService == nil {
@@ -1077,7 +1086,11 @@ func main() {
 		if e != nil {
 			log.Fatal(e)
 		}
-		vaultService = &inventory.VaultService{Store: characters.Store, Rules: rules}
+		var vaultLootCat *catalog.LootCatalog
+		if lootService != nil {
+			vaultLootCat = &lootService.Catalog
+		}
+		vaultService = &inventory.VaultService{Store: characters.Store, Rules: rules, Catalog: vaultLootCat}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		e = characters.Store.MigrateVault(ctx)
 		cancel()
@@ -1363,6 +1376,7 @@ func main() {
 		"dynamic_keys":       *dynamicKeys,
 		"launcher_gm":        *gmDir != "",
 		"town_auction_pilot": *townAuctionPilot,
+		"town_auction_ai":    *townAuctionPilot && (*townAuctionAI || (*legacyLiveEnable && !explicitFlags["town-auction-ai"])),
 		"online_item_grants": *gmDir != "",
 		"character_gm":       *gmDir != "",
 		"avatar_gm":          *gmDir != "",
@@ -1388,6 +1402,15 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Println(string(ready))
+	townAuctionAIEnabled := *townAuctionPilot && (*townAuctionAI || (*legacyLiveEnable && !explicitFlags["town-auction-ai"]))
+	var auctionAIMarket *townAuctionAIMarket
+	if townAuctionAIEnabled && characters != nil && characters.Store != nil {
+		auctionAIMarket = newTownAuctionAIMarket(characters.Store, lootService, characters.Equipment)
+		aiCtx, aiCancel := context.WithCancel(context.Background())
+		defer aiCancel()
+		startTownAuctionAIWorker(aiCtx, auctionAIMarket)
+		log.Printf("town auction AI dummy market active (items=%d, 5%% commission, 1%% deposit)", len(auctionAIMarket.catalog.items))
+	}
 	var townAuctionRoleWriters sync.Map // one gateway session may mutate a pilot role at a time
 	serveConn := func(c net.Conn, serverID uint32, chID uint32, chName string, chRaw []byte) {
 		defer c.Close()
@@ -1446,7 +1469,7 @@ func main() {
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket}
 			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
 			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
 				ov := legacyPreviewPolicy
@@ -1687,6 +1710,7 @@ func main() {
 			characterPreference := frame.Type == 1 && frame.ID == 439
 			targetPreference := frame.Type == 1 && frame.ID == 2065
 			openChild := frame.Type == 1 && frame.ID == 160
+			openRuneBox := frame.Type == 1 && frame.ID == 27
 			openPackage := frame.Type == 1 && frame.ID == 510
 			shopBuy := frame.Type == 1 && frame.ID == 64
 			adventureCmd := frame.Type == 1 && isAdventureCommand(frame.ID)
@@ -1696,7 +1720,8 @@ func main() {
 			sortItems := frame.Type == 1 && frame.ID == 20
 			deleteItems := frame.Type == 1 && frame.ID == protocol.CmdDeleteItem
 			expandInven := frame.Type == 1 && frame.ID == protocol.CmdExpandInventory
-			shouldRetain := openChild || openPackage || shopBuy || adventureCmd || auctionCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || retainRequestBody(frame.ID, bodySamples)
+			useLevelUpTicket := frame.Type == 1 && frame.ID == protocol.CmdUseLevelUpTicket
+			shouldRetain := openChild || openRuneBox || openPackage || shopBuy || adventureCmd || auctionCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || useLevelUpTicket || retainRequestBody(frame.ID, bodySamples)
 			wantPluginDecrypt := pluginHost != nil && pluginHost.HasClientPacketHooks()
 			if len(frame.Raw) >= wire.ClientHeaderSize && (shouldRetain || wantPluginDecrypt) {
 				if shouldRetain {
@@ -1712,7 +1737,7 @@ func main() {
 					if shouldRetain {
 						entry["plain_hex"] = hex.EncodeToString(p)
 						entry["checksum_ok"] = verified
-						if !openChild && !openPackage && !shopBuy && !adventureCmd && !auctionCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !observedGameRequest(frame.ID) {
+						if !openChild && !openRuneBox && !openPackage && !shopBuy && !adventureCmd && !auctionCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !useLevelUpTicket && !observedGameRequest(frame.ID) {
 							entry["unimplemented_sample"] = true
 						}
 					}
@@ -1793,6 +1818,26 @@ func main() {
 				plan, err := worldState.expandInventory(plaintext, frame.Raw)
 				if err != nil {
 					event(map[string]any{"kind": "expand_inventory_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if useLevelUpTicket {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				plan, err := worldState.useLevelUpTicket(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "levelup_ticket_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdUseLevelUpTicket, protocol.LevelUpTicketRefused(3)) != nil {
+						return
+					}
 					continue
 				}
 				for _, p := range plan {
@@ -1966,7 +2011,7 @@ func main() {
 				}
 				continue
 			}
-			if frame.Type == 1 && (frame.ID == protocol.CmdMailboxOpen || frame.ID == protocol.CmdMailboxAttachments) &&
+			if frame.Type == 1 && (frame.ID == protocol.CmdMailboxReceive || frame.ID == protocol.CmdMailboxOpen || frame.ID == protocol.CmdMailboxAttachments) &&
 				worldState.legacyMailboxEnabled() {
 				if !verified || !bootstrapped || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
 					continue
@@ -1976,6 +2021,68 @@ func main() {
 				cancel()
 				if err != nil {
 					event(map[string]any{"kind": "legacy_preview_mailbox_refused", "id": frame.ID, "reason": err.Error()})
+					if frame.ID == protocol.CmdMailboxReceive {
+						if sendPayload(1, protocol.CmdMailboxReceive, protocol.MailboxReceiveRefused(1)) != nil {
+							return
+						}
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdEv514Valentine {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleEv514ValentineCommand(ctx, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "event_514_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdEv599AttendanceWar {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleEv599AttendanceWarCommand(ctx, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "event_599_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdEv320DailyGift {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleEv320DailyGiftCommand(ctx, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "event_320_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
 					continue
 				}
 				for _, p := range plan {
@@ -1987,7 +2094,9 @@ func main() {
 				continue
 			}
 			if frame.Type == 1 && (frame.ID == protocol.CmdEventAction || frame.ID == protocol.CmdEventQuery) {
-				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+				inWorldReady := verified && bootstrapped && characters != nil && worldState != nil && lootService != nil && selectedCharacterID != 0 && worldState.role.ID == selectedCharacterID && worldState.role.AccountID == developmentAccount
+				charSelectPassReady := verified && bootstrapped && characters != nil && worldState != nil && selectedCharacterID == 0 && worldState.account == developmentAccount && frame.ID == protocol.CmdEventQuery
+				if !inWorldReady && !charSelectPassReady {
 					continue
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1998,7 +2107,7 @@ func main() {
 				}
 				if err != nil {
 					event(map[string]any{"kind": "event_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
-					if sendPayload(1, frame.ID, protocol.EventActionRefused(2, 0)) != nil {
+					if sendPayload(1, frame.ID, protocol.EventCommandRefused(frame.ID, 2, 0)) != nil {
 						return
 					}
 					continue
@@ -2141,6 +2250,7 @@ func main() {
 					}
 					continue
 				}
+				plan = append(plan, worldState.checkTitleBookServerConditions(context.Background())...)
 				prepared, e := preparePackets(keys, plan)
 				if e != nil {
 					event(map[string]any{"kind": "equipment_encode_error", "error": e.Error()})
@@ -2311,10 +2421,152 @@ func main() {
 				event(map[string]any{"kind": "account_vault_upgraded", "id": frame.ID, "character_id": selectedCharacterID, "slots": av.Slots})
 				continue
 			}
+			if frame.Type == 1 && frame.ID == protocol.CmdAuraAvatarEmblemMove && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, errCode, err := worldState.handleAuraAvatarEmblemMove(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "aura_emblem_move_refused", "character_id": selectedCharacterID, "code": errCode, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdAuraAvatarEmblemMove, protocol.Refusal(errCode)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdEquipmentTextureChange && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, errCode, err := worldState.handleEquipmentTextureChange(wearService, plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "equipment_texture_change_refused", "character_id": selectedCharacterID, "code": errCode, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdEquipmentTextureChange, protocol.Refusal(errCode)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdAvatarOptionChange && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, errCode, err := worldState.handleAvatarOptionChange(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "avatar_option_change_refused", "character_id": selectedCharacterID, "code": errCode, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdAvatarOptionChange, protocol.Refusal(errCode)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdRenameCreature && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, errCode, err := worldState.handleRenameCreature(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "rename_creature_refused", "character_id": selectedCharacterID, "code": errCode, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdRenameCreature, protocol.Refusal(errCode)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdServerMessageCheck && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, err := worldState.handleServerMessageCheck(plaintext)
+				if err != nil {
+					event(map[string]any{"kind": "server_message_check_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdServerMessageCheck, protocol.ServerMessageCheckFailure(4, 0)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdServerMessageSend && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				plan, errCode, err := worldState.handleServerMessageSend(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "server_message_send_refused", "character_id": selectedCharacterID, "code": errCode, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdServerMessageSend, protocol.Refusal(errCode)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
 			if frame.Type != 1 {
 				event(map[string]any{"kind": "unsupported_client_type", "type": frame.Type})
 				continue
 			}
+			if openRuneBox {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				var slot uint16
+				if len(plaintext) >= 2 {
+					slot = binary.LittleEndian.Uint16(plaintext)
+				}
+				saved, plan, box, award, destSlot, applied, err := openRuneRandomBox(
+					context.Background(),
+					characters.Store,
+					lootService,
+					developmentAccount,
+					worldState.role,
+					frame.Raw,
+					plaintext,
+					nil,
+				)
+				if err != nil {
+					event(map[string]any{"kind": "rune_box_refused", "slot": slot, "reason": err.Error()})
+					code := uint16(4)
+					if err.Error() == "rune bag is full" || err.Error() == "talisman bag is full" {
+						code = 22
+					}
+					if sendPayload(1, 27, protocol.Refusal(code)) != nil {
+						return
+					}
+					continue
+				}
+				saved.WireID = worldState.role.WireID
+				worldState.role = saved
+				for _, pkt := range plan {
+					if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
+						return
+					}
+				}
+				event(map[string]any{"kind": "rune_box_settled", "box": box, "award": award, "slot": slot, "dest_slot": destSlot, "applied": applied})
+				continue
+			}
+
 			if openChild {
 				if !verified || !bootstrapped || characters == nil || worldState == nil || lootService == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
 					continue
@@ -2493,10 +2745,10 @@ func main() {
 					product = binary.LittleEndian.Uint32(plaintext[6:])
 				}
 				isNeo := neoShopOrder(plaintext)
-				lines, parseErr := premiumOrder(plaintext)
+				checkoutMode, lines, parseErr := premiumOrderWithMode(plaintext)
 				if (!isNeo && parseErr != nil) || lootService == nil {
-					event(map[string]any{"kind": "shop_buy_refused", "product": product, "reason": fmt.Sprint(parseErr)})
-					if sendPayload(1, 64, neoShopAck(product, 20)) != nil {
+					event(map[string]any{"kind": "shop_buy_refused", "product": product, "mode": checkoutMode, "reason": fmt.Sprint(parseErr)})
+					if sendPayload(1, 64, cartAckMode(product, 20, 0, 1, checkoutMode)) != nil {
 						return
 					}
 					continue
@@ -2517,14 +2769,18 @@ func main() {
 				}
 				if e != nil {
 					reason := uint16(20)
-					if e.Error() == "insufficient CERA" || e.Error() == "insufficient gold" {
+					switch e.Error() {
+					case "insufficient CERA", "insufficient gold", "insufficient mileage":
 						reason = 11
-					} else if e.Error() == "bag category is full" || e.Error() == "avatar bag is full" {
+					case "bag category is full", "avatar bag is full",
+						"creature bag is full", "creature artifact bag is full", "creature consumable bag is full",
+						"insignia bag is full", "flag gem bag is full",
+						"talisman bag is full", "rune bag is full":
 						reason = 4
 					}
-					event(map[string]any{"kind": "shop_buy_refused", "product": product, "reason": e.Error(), "character_id": selectedCharacterID, "lines": len(lines)})
+					event(map[string]any{"kind": "shop_buy_refused", "product": product, "mode": checkoutMode, "reason": e.Error(), "character_id": selectedCharacterID, "lines": len(lines)})
 					for i, l := range lines {
-						if sendPayload(1, 64, cartAck(l.Product, reason, i, len(lines))) != nil {
+						if sendPayload(1, 64, cartAckMode(l.Product, reason, i, len(lines), checkoutMode)) != nil {
 							return
 						}
 					}
@@ -2543,6 +2799,7 @@ func main() {
 					return
 				}
 				var mileageAdded int64
+				var mileageSpent int64
 				var mileageTotal uint64
 				if applied {
 					var ceraSpent int64
@@ -2551,6 +2808,7 @@ func main() {
 					} else {
 						for _, l := range lines {
 							ceraSpent += l.Cera
+							mileageSpent += l.Mileage
 						}
 					}
 					if ceraSpent > 0 {
@@ -2572,7 +2830,7 @@ func main() {
 				worldState.role = latest
 				worldState.lastSyncedCera = bal
 				worldState.lastSyncedMileage = mileage
-				event(map[string]any{"kind": "shop_buy_committed", "product": product, "character_id": selectedCharacterID, "delivery": delivery, "applied": applied, "lines": len(lines), "mileage_rebate": mileageAdded, "mileage_total": mileage})
+				event(map[string]any{"kind": "shop_buy_committed", "product": product, "mode": checkoutMode, "character_id": selectedCharacterID, "delivery": delivery, "applied": applied, "lines": len(lines), "mileage_rebate": mileageAdded, "mileage_spent": mileageSpent, "mileage_total": mileage})
 				if sendPayload(0, 14, inv) != nil || sendPayload(0, 53, funds) != nil {
 					return
 				}
@@ -2582,10 +2840,15 @@ func main() {
 					if sendPayload(0, protocol.NotiMileageUpdate, protocol.MileageUpdate(protocol.MileageReasonShop, clampU32(prevMileage), clampU32(mileageTotal), daily)) != nil {
 						return
 					}
+				} else if mileageSpent > 0 {
+					daily := worldState.dailyMileage(context.Background(), time.Now())
+					if sendPayload(0, protocol.NotiMileageRestore, protocol.MileageRestore(clampU32(mileage), daily)) != nil {
+						return
+					}
 				}
 				for _, l := range lines {
 					if isAccountEventSpace2AItem(l.Template) {
-						if djInv, djErr := danjiSpaceUpdatePayload(bag); djErr == nil {
+						if djInv, djErr := danjiSpaceUpdatePayloadFor(bag, l.Template); djErr == nil {
 							if sendPayload(0, 14, djInv) != nil {
 								return
 							}
@@ -2694,7 +2957,7 @@ func main() {
 					}
 				}
 				for i, l := range lines {
-					if sendPayload(1, 64, cartAck(l.Product, 0, i, len(lines))) != nil {
+					if sendPayload(1, 64, cartAckMode(l.Product, 0, i, len(lines), checkoutMode)) != nil {
 						return
 					}
 				}
@@ -2866,6 +3129,26 @@ func main() {
 				}
 				continue
 			}
+			if frame.Type == 1 && frame.ID == protocol.CmdGuideFlagUpdate {
+				if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
+					event(map[string]any{"kind": "guide_flag_rejected", "reason": "invalid checksum or no selected character"})
+					continue
+				}
+				upd, decErr := protocol.DecodeGuideFlagUpdate(plaintext)
+				if decErr != nil {
+					event(map[string]any{"kind": "guide_flag_rejected", "reason": decErr.Error()})
+					continue
+				}
+				if recErr := recordGuideFlag(characters.Store, selectedCharacterID, upd); recErr != nil {
+					event(map[string]any{"kind": "guide_flag_save_error", "character_id": selectedCharacterID, "error": recErr.Error()})
+					continue
+				}
+				if e = sendPayload(1, protocol.CmdGuideFlagUpdate, protocol.GuideFlagUpdateAck()); e != nil {
+					return
+				}
+				event(map[string]any{"kind": "guide_flag_saved", "character_id": selectedCharacterID, "flag_kind": upd.Kind, "index": upd.Index})
+				continue
+			}
 			if characterPreference {
 				if !bootstrapped || !verified || selectedCharacterID == 0 || characters == nil {
 					event(map[string]any{"kind": "character_options_rejected", "reason": "not verified and selected"})
@@ -2942,6 +3225,153 @@ func main() {
 						if e = sendPayload(1, 44, protocol.UseStackableRefused(r)); e != nil {
 							return
 						}
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdAddAvatarSocket {
+				if !verified {
+					event(map[string]any{"kind": "add_avatar_socket_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleAddAvatarSocket(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "add_avatar_socket_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdAddAvatarSocket, protocol.AddAvatarSocketRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdUseEmblem {
+				if !verified {
+					event(map[string]any{"kind": "use_emblem_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleUseEmblem(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "use_emblem_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdUseEmblem, protocol.UseEmblemRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdUseEnchantBead {
+				if !verified {
+					event(map[string]any{"kind": "use_enchant_bead_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleUseEnchantBead(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "use_enchant_bead_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdUseEnchantBead, protocol.UseEnchantBeadRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdUseLimitCube {
+				if !verified {
+					event(map[string]any{"kind": "use_limit_cube_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleUseLimitCube(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "use_limit_cube_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdUseLimitCube, protocol.UseLimitCubeRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdTransformationItem {
+				if !verified {
+					event(map[string]any{"kind": "transform_item_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleTransformationItem(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "transform_item_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdTransformationItem, protocol.TransformationItemRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdCargoTransportItem {
+				if !verified {
+					event(map[string]any{"kind": "cargo_transport_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleCargoTransportItem(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "cargo_transport_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdCargoTransportItem, protocol.CargoTransportItemRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdMountFlagGem {
+				if !verified {
+					event(map[string]any{"kind": "mount_flag_gem_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleMountFlagGem(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "mount_flag_gem_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdMountFlagGem, protocol.MountFlagGemRefused(errCode)); e != nil {
+						return
 					}
 					continue
 				}
@@ -3064,6 +3494,40 @@ func main() {
 				}
 				continue
 			}
+			if worldState != nil && bootstrapped && (frame.ID == protocol.CmdTitleBookInsert || frame.ID == protocol.CmdTitleBookTake || frame.ID == protocol.CmdTitleBookQuestProgress || frame.ID == protocol.CmdTitleBookSkin) {
+				if !verified {
+					event(map[string]any{"kind": "titlebook_rejected", "id": frame.ID, "reason": "checksum failed"})
+					continue
+				}
+				var plan []outboundPacket
+				var e error
+				switch frame.ID {
+				case protocol.CmdTitleBookInsert:
+					plan, e = worldState.handleTitleBookInsert(plaintext, frame.Raw)
+				case protocol.CmdTitleBookTake:
+					plan, e = worldState.handleTitleBookTake(plaintext, frame.Raw)
+				case protocol.CmdTitleBookQuestProgress:
+					plan, e = worldState.handleTitleBookQuestProgress(plaintext)
+				case protocol.CmdTitleBookSkin:
+					plan, e = worldState.handleTitleBookSkin(plaintext)
+				}
+				if e != nil {
+					event(map[string]any{"kind": "titlebook_error", "character_id": worldState.role.ID, "id": frame.ID, "reason": e.Error()})
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "titlebook_encode_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID})
+				}); e != nil {
+					event(map[string]any{"kind": "titlebook_write_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				continue
+			}
 			if characters != nil && bootstrapped && frame.ID == 143 {
 				if !verified || selectedCharacterID == 0 {
 					event(map[string]any{"kind": "tutorial_rejected", "reason": "invalid checksum or no selected character"})
@@ -3173,7 +3637,17 @@ func main() {
 					if len(plaintext) != 0 {
 						e = fmt.Errorf("unexpected give-up body")
 					} else {
-						plan, e = worldState.leaveDungeon()
+						var cardPlan []outboundPacket
+						if worldState.cardsReady() == nil && worldState.cardReceipt == nil {
+							cardPlan, e = worldState.grantFreeCard(0)
+						}
+						if e == nil {
+							var leavePlan []outboundPacket
+							leavePlan, e = worldState.leaveDungeon()
+							if e == nil {
+								plan = append(cardPlan, leavePlan...)
+							}
+						}
 					}
 				}
 				if *legacyBatchNativeTrace && frame.Type == wire.PacketKindCmd && selectedCharacterID == worldState.role.ID &&
@@ -3282,6 +3756,7 @@ func main() {
 					if p.Name == "settlement_exit_ack" && pending == nil {
 						worldState.stopWisdomNativeArcadeTap()
 						worldState.activeDungeon = nil
+						worldState.activeDungeonCatalog = nil
 						worldState.drops = nil
 						worldState.deathSent = nil
 						worldState.completionSent = false
@@ -3307,7 +3782,14 @@ func main() {
 					}
 				}
 				if frame.ID == 42 {
+					worldState.stopWisdomNativeArcadeTap()
 					worldState.activeDungeon = nil
+					worldState.activeDungeonCatalog = nil
+					worldState.drops = nil
+					worldState.deathSent = nil
+					worldState.completionSent = false
+					worldState.resultSent = false
+					worldState.resetCards()
 				}
 				if frame.ID == 42 || frame.ID == 132 {
 					worldState.selectingDungeon = false
@@ -3833,6 +4315,12 @@ func main() {
 					}
 				}
 				if lootService != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					role = lootService.ConsolidateMaterialStacksOnEntry(ctx, role)
+					cancel()
+					if worldState != nil {
+						worldState.role = role
+					}
 					plan.Inventory, e = lootService.BootstrapWithAccountMaterials(role, entryAccountMats)
 					if e != nil {
 						// Same policy as quest/world migration gaps: a bag saved
@@ -3844,6 +4332,7 @@ func main() {
 						e = nil
 					}
 				}
+				var entryCompletedQuests []uint32
 				if progressionService != nil {
 					plan.Experience, e = character.ExperiencePayload(role)
 					if e != nil {
@@ -3860,7 +4349,11 @@ func main() {
 								ids, spacetimeOffer = appendSpacetimeDone(ids, q), offer
 							}
 						}
+						if qe == nil && worldState != nil {
+							ids = worldState.appendPixelIntroQuestDone(ids, time.Now())
+						}
 						if qe == nil {
+							entryCompletedQuests = append([]uint32(nil), ids...)
 							plan.CompletedQuests, qe = protocol.CompletedQuests(ids)
 							if worldState != nil {
 								worldState.lastSyncedCompletedQuests = baseCompletedCount
@@ -3883,7 +4376,19 @@ func main() {
 							// available lists both go empty.
 							event(map[string]any{"kind": "entry_completed_quests_error", "error": qe.Error(), "character_id": role.ID})
 							plan.CompletedQuests, plan.AvailableQuests = nil, nil
+							entryCompletedQuests = nil
 						}
+					}
+				}
+				var entryTitleBookSkin []byte
+				if titleBookCatalog != nil {
+					tbSpaces, tbQuests, tbSkin, tbErr := prepareTitleBookEntry(characters.Store, titleBookCatalog, characters.Equipment, developmentAccount, role, entryCompletedQuests, entryAccountMats)
+					if tbErr != nil {
+						event(map[string]any{"kind": "entry_titlebook_error", "error": tbErr.Error(), "character_id": role.ID})
+					} else {
+						plan.TitleBookSpaces = tbSpaces
+						plan.TitleBookQuests = tbQuests
+						entryTitleBookSkin = tbSkin
 					}
 				}
 				if len(addition) > 0 {
@@ -3896,6 +4401,9 @@ func main() {
 						plan.Skills = nil
 						e = nil
 					}
+				}
+				if len(areaPayload) > 0 {
+					plan.AuctionState = protocol.AuctionHallState(protocol.AuctionHallOpenSilent)
 				}
 				if len(addition) > 0 && len(areaPayload) > 0 {
 					plan.Complete = protocol.EnterGameworldComplete()
@@ -3919,6 +4427,11 @@ func main() {
 					event(map[string]any{"kind": "story_digest_level_read_error", "error": digestErr.Error()})
 				} else {
 					plan.StoryDigestLevel = digestBody
+				}
+				if guideBody, guideErr := guideFlagsOnEntry(characters.Store, role.ID); guideErr != nil {
+					event(map[string]any{"kind": "guide_flags_read_error", "character_id": role.ID, "error": guideErr.Error()})
+				} else {
+					plan.GuideFlags = guideBody
 				}
 				nowEntry := time.Now()
 				plan.TimeSync = protocol.UserInfoTimeSyncUS100(uint32(nowEntry.Unix()))
@@ -3952,11 +4465,17 @@ func main() {
 					plan.ItemLocks = locksBody
 				}
 				packets := plan.packets()
+				if entryBag, berr := inventory.ReadBag(role.State); berr == nil && entryBag.ExpandedAvatarSlots > 0 {
+					packets = append(packets, outboundPacket{"avatar_inventory_expanded_restored", 0, 66, protocol.AvatarInventoryExpandNoti(entryBag.AvatarNotiExpandedSlots())})
+				}
 				var entryBoosters *catalog.BoosterCatalog
 				if lootService != nil {
 					entryBoosters = lootService.Boosters
 				}
 				packets = append(packets, skinStoragePacketsOnEntry(characters.Store, entryBoosters, developmentAccount, role.ID)...)
+				if len(entryTitleBookSkin) > 0 {
+					packets = append(packets, outboundPacket{"titlebook_skin_restored", 1, protocol.CmdTitleBookSkin, entryTitleBookSkin})
+				}
 				packets = append(packets, adventurePacketsOnEntryWithContext(characters.Store, developmentAccount, role.WireID, byte(serverID), characters.Equipment, time.Now())...)
 				if body, ke := basicKeysOnEntry(characters.Store, developmentAccount); ke != nil {
 					event(map[string]any{"kind": "basic_keys_read_error", "error": ke.Error()})
@@ -4262,6 +4781,25 @@ func main() {
 					return
 				}
 				event(map[string]any{"kind": "character_response", "id": id, "bytes": len(response), "payload": len(payload), "roster_pad": protocol.RosterRowPad, "hex": hex.EncodeToString(response)})
+				if frame.ID == 8 && userInfoMode == 2 && kind == 0 && worldState != nil {
+					if passPkts := worldState.characterSelectPassPackets(time.Now()); len(passPkts) > 0 {
+						netPlan := make([]network.OutboundPacket, len(passPkts))
+						for i, p := range passPkts {
+							netPlan[i] = network.OutboundPacket{
+								Name:    p.Name,
+								Kind:    p.Kind,
+								ID:      p.ID,
+								Payload: p.Payload,
+							}
+						}
+						if e := netSess.SendBatch(netPlan, func(p network.PreparedPacket) {
+							event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+						}); e != nil {
+							event(map[string]any{"kind": "character_select_pass_sync_failed", "error": e.Error()})
+							return
+						}
+					}
+				}
 				// Development knob: re-send the same reply inside the SAME
 				// connection. The client parses a repeated roster into the
 				// buffers it already holds (the parse allocates nothing), which

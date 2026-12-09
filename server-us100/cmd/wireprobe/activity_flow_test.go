@@ -164,7 +164,7 @@ func TestHellPartyNoti28AndActivityClearFlow(t *testing.T) {
 		t.Fatalf("daily contents mileage = %d, want 2, err=%v", dailyEarned, err)
 	}
 	fp := fundsPayload(1234)
-	if len(fp) != 9 || fp[0] != 1 || binary.LittleEndian.Uint32(fp[1:5]) != 1234 || binary.LittleEndian.Uint32(fp[5:9]) != 0 {
+	if len(fp) != 9 || fp[0] != 1 || binary.LittleEndian.Uint32(fp[1:5]) != 1234 || binary.LittleEndian.Uint32(fp[5:9]) != 1 {
 		t.Fatalf("unexpected NOTI 53 fundsPayload: %x", fp)
 	}
 }
@@ -236,8 +236,10 @@ func TestActiveEventsCalendarHUDAndLiveActivation(t *testing.T) {
 		cnt := int(binary.LittleEndian.Uint16(evBytes[0:2]))
 		off := 2
 		var saw115, saw388, saw131, saw4189 bool
+		seen := make(map[uint16]bool)
 		for i := 0; i < cnt; i++ {
 			evID := binary.LittleEndian.Uint16(evBytes[off : off+2])
+			seen[evID] = true
 			off += 2
 			hasDetail := evBytes[off]
 			off++
@@ -251,6 +253,12 @@ func TestActiveEventsCalendarHUDAndLiveActivation(t *testing.T) {
 					saw131 = true
 				case protocol.EventIDCapsuleDraw:
 					saw4189 = true
+				case protocol.EventIDThreeBuff,
+					protocol.EventIDEpicDropBuff,
+					protocol.EventIDPcRoomContractPremium,
+					protocol.EventIDNewbieMinInfo,
+					protocol.EventIDNewbieParty,
+					protocol.EventIDNewbieChat:
 				default:
 					t.Fatalf("unexpected non-detail entry %d eventID=%d", i, evID)
 				}
@@ -293,17 +301,26 @@ func TestActiveEventsCalendarHUDAndLiveActivation(t *testing.T) {
 		}
 		paramCount := evBytes[off]
 		off++
-		if paramCount != 1 {
-			t.Fatalf("expected Part-2 paramCount=1 (for Event 607), got %d", paramCount)
+		if paramCount != 2 {
+			t.Fatalf("expected Part-2 paramCount=2 (Event 607 + Event 802), got %d", paramCount)
 		}
-		if len(evBytes)-off != 50 {
-			t.Fatalf("expected 50 bytes of Part-2 params, got %d", len(evBytes)-off)
+		if len(evBytes)-off != 100 {
+			t.Fatalf("expected 100 bytes of Part-2 params, got %d", len(evBytes)-off)
 		}
 		if pEvID := binary.LittleEndian.Uint16(evBytes[off : off+2]); pEvID != eventIDReturneeCare {
-			t.Fatalf("Part-2 param eventID=%d, want %d", pEvID, eventIDReturneeCare)
+			t.Fatalf("Part-2 param[0] eventID=%d, want %d", pEvID, eventIDReturneeCare)
 		}
 		if p0 := binary.LittleEndian.Uint32(evBytes[off+2 : off+6]); p0 != 1 {
-			t.Fatalf("Part-2 param[0]=%d, want 1", p0)
+			t.Fatalf("Part-2 param[0][0]=%d, want 1", p0)
+		}
+		off += 50
+		if pEvID2 := binary.LittleEndian.Uint16(evBytes[off : off+2]); pEvID2 != uint16(protocol.EventIDNewCharacterPass) {
+			t.Fatalf("Part-2 param[1] eventID=%d, want %d", pEvID2, protocol.EventIDNewCharacterPass)
+		}
+		start802 := binary.LittleEndian.Uint32(evBytes[off+2 : off+6])
+		end802 := binary.LittleEndian.Uint32(evBytes[off+6 : off+10])
+		if start802 == 0 || end802 <= start802 {
+			t.Fatalf("Part-2 Event 802 timestamps invalid: start=%d end=%d", start802, end802)
 		}
 	}
 

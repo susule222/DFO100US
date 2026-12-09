@@ -14,12 +14,25 @@ import "fmt"
 // The destination must be a quick slot or inside the range the source item's
 // own type occupies, so an item can reach the belt and return to where it
 // belongs, but cannot be parked in another type's range.
+// MoveStackable moves, splits, merges, or swaps a stack between ordinary bag
+// slots (including the quick-use belt). Dragging a stack onto another stack of
+// the same template merges them up to the stack limit (leaving any overflow in
+// the source slot, or swapping only if the destination stack is already full).
 func (b Bag) MoveStackable(rules BagRules, from, to uint16, template uint32) (Bag, error) {
+	out, _, err := b.MoveStackableWithLimit(rules, from, to, template, 0, 0)
+	return out, err
+}
+
+// MoveStackableWithLimit executes a stack move/merge/split with an explicit
+// requested count (0 means the whole stack) and stackLimit (0 falls back to
+// rules.DefaultStackLimitForCategory based on slot tab). Returns the updated
+// bag and the number of items transferred.
+func (b Bag) MoveStackableWithLimit(rules BagRules, from, to uint16, template, count, stackLimit uint32) (Bag, uint32, error) {
 	if from == to {
-		return b, fmt.Errorf("identical stack locations")
+		return b, 0, fmt.Errorf("identical stack locations")
 	}
 	if to == GoldSlot || to == LifeTokenSlot || to == MedalSlot {
-		return b, fmt.Errorf("destination slot %d is a reserved currency slot", to)
+		return b, 0, fmt.Errorf("destination slot %d is a reserved currency slot", to)
 	}
 	source := -1
 	target := -1
@@ -32,29 +45,77 @@ func (b Bag) MoveStackable(rules BagRules, from, to uint16, template uint32) (Ba
 		}
 	}
 	if source < 0 {
-		return b, fmt.Errorf("source slot holds no stack")
+		return b, 0, fmt.Errorf("source slot holds no stack")
 	}
 	if template != 0 && b.Items[source].Template != template {
-		return b, fmt.Errorf("stack identity does not match the request")
+		return b, 0, fmt.Errorf("stack identity does not match the request")
 	}
 	if b.Items[source].Amount == 0 {
-		return b, fmt.Errorf("source stack is empty")
+		return b, 0, fmt.Errorf("source stack is empty")
 	}
 	for _, v := range b.Equipment {
 		if v.Slot == to {
-			return b, fmt.Errorf("destination slot holds equipment")
+			return b, 0, fmt.Errorf("destination slot holds equipment")
 		}
 	}
 	if !rules.Quick(to) && !returnsHome(rules, from, to) {
-		return b, fmt.Errorf("destination slot is outside the belt and the item's own range")
+		return b, 0, fmt.Errorf("destination slot is outside the belt and the item's own range")
 	}
 	moved := append([]BagItem(nil), b.Items...)
+	reqCount := count
+	if reqCount == 0 || reqCount > moved[source].Amount {
+		reqCount = moved[source].Amount
+	}
+	if target >= 0 && moved[target].Template == moved[source].Template {
+		limit := stackLimit
+		if limit == 0 {
+			if rules.IsMaterialSlot(to) || rules.IsMaterialSlot(from) {
+				limit = DefaultMaterialStackLimit
+			} else {
+				limit = rules.MissingStackLimit
+				if limit == 0 {
+					limit = 1000
+				}
+			}
+		}
+		if moved[target].Amount < limit {
+			space := limit - moved[target].Amount
+			take := reqCount
+			if take > space {
+				take = space
+			}
+			moved[target].Amount += take
+			moved[target].SortLocked = moved[target].SortLocked || moved[source].SortLocked
+			if moved[target].ItemLock == 0 && moved[source].ItemLock != 0 {
+				moved[target].ItemLock = moved[source].ItemLock
+				moved[target].UnlockAt = moved[source].UnlockAt
+			}
+			if take == moved[source].Amount {
+				moved = append(moved[:source], moved[source+1:]...)
+			} else {
+				moved[source].Amount -= take
+			}
+			b.Items = moved
+			return b, take, nil
+		}
+		// Destination stack is already at or above stack limit: fall through to slot swap.
+	}
+	if target < 0 && reqCount < moved[source].Amount {
+		moved[source].Amount -= reqCount
+		moved = append(moved, BagItem{
+			Slot:     to,
+			Template: moved[source].Template,
+			Amount:   reqCount,
+		})
+		b.Items = moved
+		return b, reqCount, nil
+	}
 	moved[source].Slot = to
 	if target >= 0 {
 		moved[target].Slot = from
 	}
 	b.Items = moved
-	return b, nil
+	return b, moved[source].Amount, nil
 }
 
 

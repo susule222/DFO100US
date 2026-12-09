@@ -262,7 +262,7 @@ func TestCreatureBoosterHatchEquipSortAndAllCategoryMigrations(t *testing.T) {
 		"[etc]":                  "[throw]",
 		"[recipe]":               "[throw]",
 		"[quest receive]":        "[quest]",
-		"[expert town potion]":   "[material expert job]",
+		"[expert town potion]":   "[throw]",
 		"[material instant item]": "[material]",
 	} {
 		if got := r.SlotAliases[stType]; got != wantTarget {

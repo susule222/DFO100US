@@ -12,6 +12,7 @@ import (
 type CartLine struct {
 	Product, Template, Gold uint32
 	Cera                    int64
+	Mileage                 int64  `json:"mileage,omitempty"`
 	Quantity                uint32 `json:"quantity,omitempty"`
 	Kind                    string `json:"kind,omitempty"`
 }
@@ -52,6 +53,9 @@ var shopTerms = map[CartLine]ContractTerm{
 }
 
 func (l CartLine) Contract() (ContractTerm, bool) {
+	if l.Mileage != 0 {
+		return ContractTerm{}, false
+	}
 	v, ok := shopTerms[CartLine{Product: l.Product, Template: l.Template, Gold: l.Gold, Cera: l.Cera}]
 	return v, ok
 }
@@ -99,15 +103,26 @@ type CartDeliver func(Character, []CartLine) (json.RawMessage, json.RawMessage, 
 // One purchase request is one commit. The role callback must deduct any gold
 // from the same bag it fills. Never call the single-item cashier in a loop.
 func (s *Store) CompletePremiumCart(ctx context.Context, account, role int64, key string, lines []CartLine, deliver CartDeliver) (out CartReceipt, applied bool, err error) {
-	if account <= 0 || role <= 0 || len(lines) == 0 || len(lines) > 10 || len(key) == 0 || len(key) > 132 || deliver == nil {
+	if account <= 0 || role <= 0 || len(lines) == 0 || len(lines) > 33 || len(key) == 0 || len(key) > 132 || deliver == nil {
 		return out, false, fmt.Errorf("invalid cart")
 	}
-	var cost int64
+	var ceraCost, mileageCost int64
 	for _, l := range lines {
-		if l.Product == 0 || l.Template == 0 || l.Cera < 0 || l.Cera > 2147483647 || (l.Cera > 0) == (l.Gold > 0) {
+		currencies := 0
+		if l.Cera > 0 {
+			currencies++
+		}
+		if l.Gold > 0 {
+			currencies++
+		}
+		if l.Mileage > 0 {
+			currencies++
+		}
+		if l.Product == 0 || l.Template == 0 || l.Cera < 0 || l.Cera > 2147483647 || l.Mileage < 0 || l.Mileage > 2147483647 || currencies != 1 {
 			return out, false, fmt.Errorf("invalid listing")
 		}
-		cost += l.Cera
+		ceraCost += l.Cera
+		mileageCost += l.Mileage
 	}
 	err = s.db.Mutate(func(tx *db100.Tx) error {
 		if e := ctx.Err(); e != nil {
@@ -129,12 +144,15 @@ func (s *Store) CompletePremiumCart(ctx context.Context, account, role int64, ke
 			}
 			return nil
 		}
-		bal, e := ceraTx(tx, account)
+		cur, e := currencyRowTx(tx, account)
 		if e != nil {
 			return e
 		}
-		if bal < cost {
+		if cur.Cera < ceraCost {
 			return fmt.Errorf("insufficient CERA")
+		}
+		if cur.Mileage < mileageCost {
+			return fmt.Errorf("insufficient mileage")
 		}
 		c, e := r.character()
 		if e != nil {
@@ -154,12 +172,9 @@ func (s *Store) CompletePremiumCart(ctx context.Context, account, role int64, ke
 		if e = tx.Put("characters", idKey(role), r); e != nil {
 			return e
 		}
-		if cost > 0 {
-			cur, e := currencyRowTx(tx, account)
-			if e != nil {
-				return e
-			}
-			cur.Cera = bal - cost
+		if ceraCost > 0 || mileageCost > 0 {
+			cur.Cera -= ceraCost
+			cur.Mileage -= mileageCost
 			cur.UpdatedAt = nowStamp()
 			if e = tx.Put("account_currency", idKey(account), cur); e != nil {
 				return e

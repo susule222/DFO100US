@@ -566,18 +566,36 @@ func AdventureAchievementStageNoti(a, b uint16) []byte {
 // AradAdventureSlotState describes one 0xc8-byte (200-byte) slot inside one
 // 0xfa8-byte tab of NOTI 1969 (0x140f9faf0 / 0x140fa3270 / 0x140fa7260).
 // Slot array starts at tab + 0x08 (matched at slot+0x08 = tab+0x10 by 0x140fa32bf).
+//
+// Client remaining-time calculation (0x140fa3920, called by tile UI 0x140c54446 and
+// battle detail UI 0x140b719e8):
+//   remain = (EndTime - RewardCnt - GetServerTime()) + (Extra - GetServerTime())
+// Both UI tickers (0x140c563ea / 0x140b72986) decrement remain by 1 every 500ms (0x1f4,
+// 2x online speed). Setting EndTime = Extra = endUnix and RewardCnt = 0 yields
+// remain = 2*(endUnix - now), counting down with zero drift and hitting 00:00:00 at endUnix.
+// Completed expiry check (0x140c5289c) compares GetServerTime() - EndTime >= 86400.
 type AradAdventureSlotState struct {
 	AreaID      uint32                         // slot+0x08 (= tab+0x10): conquer dungeonID (30001..30014)
 	StartTime   uint32                         // slot+0x0c (= tab+0x14): unix start sec
-	EndTime     uint32                         // slot+0x10 (= tab+0x18): unix end sec
-	RewardCnt   uint32                         // slot+0x14 (= tab+0x1c): duration / reward count
-	Extra       uint32                         // slot+0x18 (= tab+0x20)
+	EndTime     uint32                         // slot+0x10 (= tab+0x18): unix end sec (0x140fa3920 arg3 & 0x140c5289c)
+	RewardCnt   uint32                         // slot+0x14 (= tab+0x1c): reduce sec subtracted in 0x140fa3920 (arg4)
+	Extra       uint32                         // slot+0x18 (= tab+0x20): online-accel end/anchor unix sec in 0x140fa3920 (arg5)
 	ClearStatus uint32                         // slot+0x1c (= tab+0x24): 0=normal, 2=cleared/hidden
 	PartyPower  uint32                         // slot+0x20 (= tab+0x28): power score for grade calc
 	ClearCount  uint32                         // slot+0x28 (= tab+0x30): clears (unlocks boss prerequisite)
 	Traits      [5]uint32                      // slot+0x30..0x43 (= tab+0x38..0x4b): 3 named / 5 boss traits
-	State       uint32                         // slot+0x44 (= tab+0x4c): 0=idle, 1=running, 2=completed/claimable
-	Parties     [AradAdventurePartyBlobSize]byte // slot+0x48..0xa7 (= tab+0x50..0xaf): 2x4x12B party slots
+	State              uint32                           // slot+0x44 (= tab+0x4c): 0=idle, 1=running, 2=completed/claimable
+	Parties            [AradAdventurePartyBlobSize]byte // slot+0x48..0xa7 (= tab+0x50..0xaf): 2x4x12B party slots
+	SpecialRewardID    uint32                           // slot+0xa8 (= tab+0xb0): special bonus item template (0x140c57624, SPECIAL frame)
+	SpecialRewardCount uint32                           // slot+0xac (= tab+0xb4): special bonus item count (0x140c5762f)
+	BaseRewardIDs      [3]uint32                        // slot+0xb0..0xbb (= tab+0xb8..0xc3): up to 3 guaranteed reward item templates (0x140c57560)
+	BaseRewardCounts   [3]uint32                        // slot+0xbc..0xc7 (= tab+0xc4..0xcf): corresponding guaranteed reward counts (0x140c57567)
+}
+
+// AradAdventureClientRemainSeconds mirrors the client's 0x140fa3920 remaining-time
+// formula for a subjugation slot: (EndTime - RewardCnt - now) + (Extra - now).
+func AradAdventureClientRemainSeconds(slot AradAdventureSlotState, serverNow uint32) int32 {
+	return int32(slot.EndTime-slot.RewardCnt-serverNow) + int32(slot.Extra-serverNow)
 }
 
 // AradAdventureTabState describes one 0xfa8-byte tab in NOTI 1969 (tab 1=Oculus, tab 2=MtRangeOfExile).
@@ -587,11 +605,9 @@ type AradAdventureTabState struct {
 }
 
 // EncodeAradAdventureBoard encodes NOTI 1969 (0x7b1, 0x140f9faf0):
-//   u32 activeTabID (stored at [mgr+0x30f4]) + 2 * 0xfa8-byte tab structs (= 8020 bytes total).
+//
+//	u32 activeTabID (stored at [mgr+0x30f4]: 0=unlocked/selectable, 1=Oculus, 2=MtRangeOfExile) + 2 * 0xfa8-byte tab structs (= 8020 bytes total).
 func EncodeAradAdventureBoard(activeTabID uint32, tabs [2]AradAdventureTabState) []byte {
-	if activeTabID == 0 {
-		activeTabID = 1
-	}
 	p := make([]byte, 4+AradAdventureBoardSize)
 	binary.LittleEndian.PutUint32(p[0:4], activeTabID)
 	for t := 0; t < 2; t++ {
@@ -622,6 +638,12 @@ func EncodeAradAdventureBoard(activeTabID uint32, tabs [2]AradAdventureTabState)
 			}
 			binary.LittleEndian.PutUint32(p[slotBase+0x44:slotBase+0x48], st.State)
 			copy(p[slotBase+0x48:slotBase+0xa8], st.Parties[:])
+			binary.LittleEndian.PutUint32(p[slotBase+0xa8:slotBase+0xac], st.SpecialRewardID)
+			binary.LittleEndian.PutUint32(p[slotBase+0xac:slotBase+0xb0], st.SpecialRewardCount)
+			for i := 0; i < 3; i++ {
+				binary.LittleEndian.PutUint32(p[slotBase+0xb0+i*4:slotBase+0xb4+i*4], st.BaseRewardIDs[i])
+				binary.LittleEndian.PutUint32(p[slotBase+0xbc+i*4:slotBase+0xc0+i*4], st.BaseRewardCounts[i])
+			}
 		}
 	}
 	return p

@@ -27,7 +27,7 @@ class TestEventPvfLocalization(unittest.TestCase):
                 self.assertTrue(zh_re.search(v), f'missing Chinese in {table}:{k}={v!r}')
                 self.assertNotIn('\n', v)
                 self.assertNotIn('\r', v)
-        self.assertEqual(total, 65)
+        self.assertGreaterEqual(total, 630)
 
     def test_required_event_items_and_becky_dialogs_covered(self):
         # Event 520 reward boxes + recursive children/grandchildren
@@ -36,6 +36,17 @@ class TestEventPvfLocalization(unittest.TestCase):
             self.assertIn(f'explain_{iid}', mod.STACKABLE_STRING_PATCHES)
         # Event 619 reward items (including child material 10326708)
         for iid in range(10326700, 10326710):
+            self.assertIn(f'name_{iid}', mod.STACKABLE_STRING_PATCHES)
+            self.assertIn(f'explain_{iid}', mod.STACKABLE_STRING_PATCHES)
+        # Recursive child/grandchild boxes across Events 852, 620, 599, 878, 516
+        for iid in (
+            10336648, 10336649, 10336650,  # Char 48 Lv105 special equipment selection boxes
+            10326086, 10326087, 10326088,  # Event 852 Lv100 epic/mythic boxes
+            10326962, 10326963, 10326975,  # Event 620 avatar/emblem boxes
+            10331888, 10331893, 10331937,  # Event 599 child boxes & portable upgrader
+            10336608, 10336609, 10336613, 10336626, 10336687, 10336692,  # Event 878 swap/talisman/Lv105/mythic boxes
+            10338209, 10338312, 10338321, 10338371,  # Event 516 recursive child boxes & beads
+        ):
             self.assertIn(f'name_{iid}', mod.STACKABLE_STRING_PATCHES)
             self.assertIn(f'explain_{iid}', mod.STACKABLE_STRING_PATCHES)
         # Event 520 Becky speech bubble keys
@@ -56,6 +67,7 @@ class TestEventPvfLocalization(unittest.TestCase):
             mod.STK_STR_ENTRY: dict(mod.STACKABLE_STRING_PATCHES),
             mod.EV_STR_ENTRY: {},
             mod.UI_STR_ENTRY: dict(mod.UI_STRING_PATCHES),
+            mod.DNF_STR_ENTRY: dict(mod.DNF_STRING_PATCHES),
         }
         diff = mod.compute_missing_patches(partial)
         self.assertEqual(set(diff.keys()), {mod.EV_STR_ENTRY})

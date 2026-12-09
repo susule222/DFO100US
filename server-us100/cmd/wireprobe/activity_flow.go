@@ -290,19 +290,44 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 			"Status: Active on server",
 		))
 	}
+	if pol.Extra.ExtendedEventsEnabled {
+		blitzStart, blitzEnd := pol.BattlePass.BlitzPass.ResolveWindow(now, startTS, endTS)
+		aradStart, aradEnd := pol.BattlePass.AradPass.ResolveWindow(now, startTS, endTS)
+		extEntries := extendedActiveEventEntries(makeEntry)
+		for i := range extEntries {
+			switch extEntries[i].EventID {
+			case uint16(protocol.EventIDNewCharacterPass):
+				extEntries[i].StartTime, extEntries[i].EndTime = blitzStart, blitzEnd
+			case uint16(protocol.EventIDAradPass):
+				extEntries[i].StartTime, extEntries[i].EndTime = aradStart, aradEnd
+			}
+		}
+		entries = append(entries, extEntries...)
+		params = append(params, protocol.EventInitParam{
+			EventID: uint16(protocol.EventIDNewCharacterPass),
+			Params:  [12]uint32{uint32(blitzStart), uint32(blitzEnd)},
+		})
+	}
 	if start, end, ok := pol.SummerAttendance.ActiveWindow(now); ok {
+		// Event 612 is not in event/eventlistwindow.evt, so NOTI 108 owns its
+		// calendar title and link ("summer attendance window" from
+		// ui/event/informationbuttoninfo.evn) so clicking the calendar bar opens
+		// the localized Summer Attendance UI instead of an empty EventDesignWindow.
 		entry := makeEntry(protocol.EventIDSummerAttendance, 3, "Summer Attendance", "Daily Playtime",
 			"Summer Attendance", "Play for 30 minutes to claim a daily gift.",
 			"Eligible dungeon clears add 1 minute.", "Up to 4 days per week; milestones at 4/8/12/16 days.")
 		entry.StartTime, entry.EndTime = int32(start.Unix()), int32(end.Unix())
+		entry.Link = "summer attendance window"
 		entries = append(entries, entry)
 	}
 	if len(checkedLegacy) >= 1 && checkedLegacy[0] {
 		if start, end, ok := pol.HalloweenForest.ActiveWindow(now); ok {
 			// Event 157 owns the native quest state, not a second calendar
 			// listing. 651 is the visible event and enables the source NPC.
+			// Leave NOTI 108 Title empty so main.xui/cal.xui preserve native
+			// UTF-16LE TitleString (<20::us100_hw651_title> = "鬼怪抓捕行动").
 			entries = append(entries, protocol.ActiveEventEntry{EventID: uint16(protocol.EventNPCReturnItem)})
-			entry := makeEntry(protocol.HalloweenForestEventID, 4, "Goblin Hunt", "Halloween",
+			entry := makeEntry(protocol.HalloweenForestEventID, 4, "", "Halloween",
 				"Defeat 20 Wisps in optimal-level dungeons.", "Visit Sau in Seria's Room to enter the forest.")
 			entry.StartTime, entry.EndTime = int32(start.Unix()), int32(end.Unix())
 			entry.Link = "Live/Event/Kor/2022/1027_Halloween/cal.xui"
@@ -337,15 +362,17 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 }
 
 // fundsPayload encodes NOTI 53 (0x35, 0x14351ac00): u8 silentFlag(1),
-// u32 cera (-> g_cera 0x14a210e38), u32 shopMode(0). Note that the 2nd u32 is
-// a 0/1 shop mode enum (values >1 are ignored by the client), NOT Mileage.
+// u32 cera (-> g_cera 0x14a210e38), u32 ceraShopAllowed(1). The 2nd u32 sets
+// CeraShop+0x2d1cc via 0x142a3d5b0 (values >1 are ignored by the client);
+// sending 0 locks in-game CERA Shop purchases with DSTR 91302 ("Web Store"),
+// whereas 1 matches CeraShop's constructor default (0x142a40a1d).
 // Mileage balances use NOTI 413 (silent restore) and NOTI 524 (live rebate/earn).
 func fundsPayload(cera uint64) []byte {
 	if cera > math.MaxInt32 {
 		cera = math.MaxInt32
 	}
 	p := binary.LittleEndian.AppendUint32([]byte{1}, uint32(cera))
-	return binary.LittleEndian.AppendUint32(p, 0)
+	return binary.LittleEndian.AppendUint32(p, 1)
 }
 
 func clampU32(v uint64) uint32 {
@@ -532,12 +559,12 @@ func (w *worldSession) grantActivityReward(ctx context.Context, eventKey, model 
 			}
 			if template > 0 && amount > 0 {
 				if isAccountEventSpace2AItem(template) {
-					if djUpd, djErr := danjiSpaceUpdatePayload(bag); djErr == nil {
+					if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, template); djErr == nil {
 						out = append(out, outboundPacket{"activity_reward_space2a", 0, 14, djUpd})
 					}
 				}
 				if inventory.IsAvatarTemplate(template) {
-					if avInv, aerr := protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows()); aerr == nil {
+					if avInv, aerr := protocol.US224AvatarRestoreWithEmblems(bag.AvatarCapacity(), bag.AvatarRows(), bag.AvatarEmblemMap()); aerr == nil {
 						out = append(out, outboundPacket{"activity_reward_avatars", 0, 13, avInv})
 					}
 				}
@@ -606,6 +633,10 @@ func (w *worldSession) onActivityLogin(ctx context.Context) []outboundPacket {
 		{ev.Extra.SeriaWelcomeEnabled, "auto_seria_welcome", "us100-auto-seria-welcome-v1", 300000, 2660671, 30, 20},
 		{ev.Extra.ReturneeCareEnabled, fmt.Sprintf("auto_returnee_care:%s", week), "us100-auto-returnee-care-v1", 500000, 10327282, 50, 30},
 		{ev.Extra.OTPSecurityEnabled, fmt.Sprintf("auto_otp_security:%s", day), "us100-auto-otp-security-v1", 50000, 15, 10, 5},
+		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev519_daily_mat:%s", day), "us100-ev519-daily-mat-v1", 0, ev519MaterialItem, 45, 0},
+		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev518_daily_coin:%s", day), "us100-ev518-daily-coin-v1", 0, ev518CoinItem, 100, 0},
+		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev615_daily_coin:%s", day), "us100-ev615-daily-coin-v1", 0, ev615CoinItem, 10, 0},
+		{ev.Extra.ExtendedEventsEnabled, fmt.Sprintf("ev511_daily_flyer:%s", day), "us100-ev511-daily-flyer-v1", 0, ev511FlyerItem, 4, 0},
 	}
 	for _, g := range grants {
 		if !g.enabled {
@@ -755,6 +786,23 @@ func (w *worldSession) onActivityClear(ctx context.Context) []outboundPacket {
 			0,
 			ev500MaterialItem,
 			stoneCount,
+			0,
+			day,
+			0,
+		); rerr == nil {
+			out = append(out, pkts...)
+		}
+	}
+
+	// 3c. Event 615 (Danjin's Wandering Jar Shop): grant Danjin Coins (50061226) on dungeon clear.
+	if ev.Extra.ExtendedEventsEnabled {
+		if pkts, rerr := w.grantActivityReward(
+			ctx,
+			fmt.Sprintf("ev615_clear:%s", w.activeDungeon.RunID),
+			"us100-ev615-clear-v1",
+			0,
+			ev615CoinItem,
+			3,
 			0,
 			day,
 			0,

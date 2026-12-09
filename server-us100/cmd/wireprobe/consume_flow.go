@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"dfolan/internal/catalog"
+	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
@@ -79,7 +80,32 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 			plan = append(plan, vpkts...)
 		}
 	}
+	if bonus, dur, ok := growthPotionEffect(r.Template); ok && applied && w.characters != nil && w.characters.Store != nil {
+		until := time.Now().Add(dur).Unix()
+		buffKey := fmt.Sprintf("expbuff44/%d/%x", w.role.ID, sha256.Sum256(rawFrame))
+		if buffed, _, berr := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, buffKey, "us100-exp-buff-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+			nextState, aerr := character.ApplyExpBuff(current.State, bonus, until)
+			if aerr != nil {
+				return nil, nil, aerr
+			}
+			receipt, _ := json.Marshal(map[string]any{"template": r.Template, "bonus": bonus, "until": until})
+			return nextState, receipt, nil
+		}); berr == nil {
+			buffed.WireID = w.role.WireID
+			w.role = buffed
+		}
+	}
 	return plan, nil
+}
+
+// growthPotionEffect maps US100 Growth Potion templates to their PVF
+// [exp bonus rate] (additive rate, e.g. 2.0 = +200% = 3x EXP) and duration.
+func growthPotionEffect(tpl uint32) (float64, time.Duration, bool) {
+	switch tpl {
+	case 50020670: // 3倍成长秘药[30分钟] (growth_potion.stk: [exp bonus rate] 2, [stat change duration] 1800000)
+		return 2.0, 30 * time.Minute, true
+	}
+	return 0, 0, false
 }
 
 // useStackableAction answers CMD 507 (0x1fb) for [action type] consumables such as
@@ -110,6 +136,8 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 	var remaining uint32
 	var expandedSlots uint16
 	var didExpand bool
+	var expandedAvatarSlots uint16
+	var didExpandAvatar bool
 	saved, applied, e := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, "us100-consume-507-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		b, err := inventory.ReadBag(current.State)
 		if err != nil {
@@ -142,6 +170,14 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 			expandedSlots = nextSlots
 			didExpand = true
 		}
+		if avStep, ok := avatarInventoryExpandStep(usedTemplate); ok {
+			nextAvExpanded, expErr := b.ExpandAvatarInventory(avStep)
+			if expErr != nil {
+				return nil, nil, expErr
+			}
+			expandedAvatarSlots = nextAvExpanded
+			didExpandAvatar = true
+		}
 		if b.Items[idx].Amount > 1 {
 			b.Items[idx].Amount--
 			remaining = b.Items[idx].Amount
@@ -153,7 +189,7 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 		if err != nil {
 			return nil, nil, err
 		}
-		receipt, err := json.Marshal(map[string]any{"slot": r.Slot, "template": usedTemplate, "action": r.ActionType, "remaining": remaining, "expanded_slots": expandedSlots})
+		receipt, err := json.Marshal(map[string]any{"slot": r.Slot, "template": usedTemplate, "action": r.ActionType, "remaining": remaining, "expanded_slots": expandedSlots, "expanded_avatar_slots": expandedAvatarSlots})
 		return updated, receipt, err
 	})
 	if e != nil {
@@ -195,6 +231,16 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 		}
 		if slots > 0 {
 			plan = append(plan, outboundPacket{"inventory_expanded", 0, 66, protocol.InventoryExpandNoti(slots)})
+		}
+	}
+	if didExpandAvatar || (b.ExpandedAvatarSlots > 0 && usedTemplate == ceraAvatarExpandTicketTemplate) {
+		avNoti := expandedAvatarSlots
+		if avNoti == 0 {
+			avNoti = b.AvatarNotiExpandedSlots()
+		}
+		plan = append(plan, outboundPacket{"avatar_inventory_expanded", 0, 66, protocol.AvatarInventoryExpandNoti(avNoti)})
+		if avInv, aerr := protocol.US224AvatarRestoreWithEmblems(b.AvatarCapacity(), b.AvatarRows(), b.AvatarEmblemMap()); aerr == nil {
+			plan = append(plan, outboundPacket{"avatar_inventory_restored", 0, 13, avInv})
 		}
 	}
 	if kind, days, ok := directContractItem(usedTemplate); ok {
@@ -365,4 +411,200 @@ func (w *worldSession) expandInventory(p, rawFrame []byte) ([]outboundPacket, er
 		{"expand_inventory_bag_updated", 0, 14, update},
 		{"inventory_expanded", 0, 66, protocol.InventoryExpandNoti(b.ExpandedSlots)},
 	}, nil
+}
+
+// levelUpTicketSpec returns the PVF [levelup range] (number of levels granted)
+// and optional [maximum level] for US100 [action type] [level up ticket] items.
+// All 12 multi-level tickets in US100 PVF are enumerated explicitly; all other
+// 684 [level up ticket] items (such as 50007821 Lv.1-99) grant +1 level.
+func levelUpTicketSpec(template uint32) (levels byte, maxUsableLevel byte) {
+	switch template {
+	case 50005863:
+		return 3, 83
+	case 50005935:
+		return 3, 75
+	case 10000209:
+		return 10, 25
+	case 10000211:
+		return 10, 35
+	case 10000213:
+		return 10, 45
+	case 10000215:
+		return 10, 55
+	case 10000217:
+		return 10, 65
+	case 10099881:
+		return 10, 75
+	case 10151466, 10327594:
+		return 10, 89
+	case 10319069, 10334818:
+		return 10, 99
+	default:
+		return 1, 99
+	}
+}
+
+type levelUpTicketReceipt struct {
+	Slot      uint16 `json:"slot"`
+	Container byte   `json:"container"`
+	Template  uint32 `json:"template"`
+	Remaining uint32 `json:"remaining"`
+	OldLevel  byte   `json:"old_level"`
+	NewLevel  byte   `json:"new_level"`
+	ExpGain   uint64 `json:"exp_gain"`
+	SPGain    uint16 `json:"sp_gain"`
+	TPGain    uint16 `json:"tp_gain"`
+}
+
+// useLevelUpTicket answers CMD 410 (0x019a), sent by DFO_unpacked.exe (0x1448b7f40)
+// when right-clicking a [level up ticket] stackable in the bag (e.g. 50007821).
+func (w *worldSession) useLevelUpTicket(p, rawFrame []byte) ([]outboundPacket, error) {
+	if w == nil || w.role.ID == 0 || w.characters == nil || w.progression == nil {
+		return nil, fmt.Errorf("level-up ticket requires selected character and progression service")
+	}
+	r, e := protocol.DecodeLevelUpTicket(p)
+	if e != nil {
+		return nil, e
+	}
+	if r.Container != 0 {
+		return nil, fmt.Errorf("unsupported level-up ticket container %d", r.Container)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	key := fmt.Sprintf("levelup410/%d/%d/%d/%x", w.role.ID, r.Container, r.Slot, sha256.Sum256(rawFrame))
+
+	var rec levelUpTicketReceipt
+	saved, applied, e := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, "us100-levelup-ticket-410-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, err
+		}
+		idx := -1
+		for i, it := range b.Items {
+			if it.Slot == r.Slot && it.Amount > 0 {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return nil, nil, fmt.Errorf("no level-up ticket at slot %d", r.Slot)
+		}
+		tpl := b.Items[idx].Template
+		if isCeraEventBox(tpl) || tpl == catalog.PixelFatiguePotionTemplate || tpl == protocol.LotusFinalBoxTemplate || tpl == catalog.SpacetimeFinalReward || catalog.WisdomTicketBox(tpl) {
+			return nil, nil, fmt.Errorf("template %d is not a level-up ticket", tpl)
+		}
+		var st character.State
+		if err := json.Unmarshal(current.State, &st); err != nil {
+			return nil, nil, err
+		}
+		capLv := w.progression.Rules.LevelCap
+		if st.Level == 0 || st.Level >= capLv {
+			return nil, nil, fmt.Errorf("character level %d already at or above cap %d", st.Level, capLv)
+		}
+		deltaLv, maxUsable := levelUpTicketSpec(tpl)
+		if maxUsable > 0 && st.Level > maxUsable {
+			return nil, nil, fmt.Errorf("character level %d exceeds ticket max level %d", st.Level, maxUsable)
+		}
+		targetLv := int(st.Level) + int(deltaLv)
+		if targetLv > int(capLv) {
+			targetLv = int(capLv)
+		}
+		if targetLv < 2 || targetLv-2 >= len(w.progression.Catalog.Thresholds) {
+			return nil, nil, fmt.Errorf("missing experience threshold for target level %d", targetLv)
+		}
+		targetExp := w.progression.Catalog.Thresholds[targetLv-2]
+		var expGain uint64
+		if targetExp > st.Experience {
+			expGain = targetExp - st.Experience
+		}
+		var remaining uint32
+		if b.Items[idx].Amount > 1 {
+			b.Items[idx].Amount--
+			remaining = b.Items[idx].Amount
+		} else {
+			b.Items = append(b.Items[:idx], b.Items[idx+1:]...)
+			remaining = 0
+		}
+		withBag, err := inventory.SaveBag(current.State, b)
+		if err != nil {
+			return nil, nil, err
+		}
+		current.State = withBag
+		updated, adv, err := w.progression.ApplyGain(current, expGain)
+		if err != nil {
+			return nil, nil, err
+		}
+		var tpGain uint16
+		for lv := int(st.Level) + 1; lv <= int(adv.Level); lv++ {
+			if lv >= 50 && lv <= 100 {
+				tpGain++
+			}
+		}
+		spGain := uint16(min(adv.SkillPointGain, 65535))
+		rec = levelUpTicketReceipt{
+			Slot:      r.Slot,
+			Container: r.Container,
+			Template:  tpl,
+			Remaining: remaining,
+			OldLevel:  st.Level,
+			NewLevel:  adv.Level,
+			ExpGain:   expGain,
+			SPGain:    spGain,
+			TPGain:    tpGain,
+		}
+		rawRec, err := json.Marshal(rec)
+		return updated.State, rawRec, err
+	})
+	if e != nil {
+		return nil, e
+	}
+	if !applied {
+		var st character.State
+		if json.Unmarshal(saved.State, &st) == nil {
+			rec.NewLevel = st.Level
+		}
+	}
+	saved.WireID = w.role.WireID
+	prevLevel := w.level
+	w.role = saved
+	expNoti, e := character.ExperiencePayload(saved)
+	if e != nil {
+		return nil, e
+	}
+	w.level = expNoti[0]
+
+	b, e := inventory.ReadBag(saved.State)
+	if e != nil {
+		return nil, e
+	}
+	rows := b.Rows()
+	if rec.Remaining == 0 {
+		rows = append(rows, protocol.EmptySlotItem(r.Slot))
+		sort.Slice(rows, func(i, j int) bool {
+			return binary.LittleEndian.Uint16(rows[i][:]) < binary.LittleEndian.Uint16(rows[j][:])
+		})
+	}
+	update, e := protocol.US224InventoryUpdate(rows)
+	if e != nil {
+		return nil, e
+	}
+
+	plan := []outboundPacket{
+		{"levelup_ticket_ack", 1, protocol.CmdUseLevelUpTicket, protocol.LevelUpTicketSuccess(r.Slot, r.Container, rec.ExpGain, rec.SPGain, rec.TPGain)},
+		{"levelup_ticket_inventory_updated", 0, 14, update},
+		{"levelup_ticket_experience", 0, 37, expNoti},
+	}
+	if skillsBody, serr := w.characters.EntrySkills(saved); serr == nil {
+		plan = append(plan, outboundPacket{"levelup_ticket_skills_updated", 0, 19, skillsBody})
+	}
+	if w.quests != nil {
+		if availBody, qerr := w.availableQuestPayload(ctx); qerr == nil {
+			plan = append(plan, outboundPacket{"levelup_ticket_available_quests", 0, 21, availBody})
+		}
+	}
+	if w.level > prevLevel || rec.NewLevel > rec.OldLevel {
+		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
+	}
+	return plan, nil
 }

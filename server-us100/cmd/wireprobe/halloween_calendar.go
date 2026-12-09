@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"time"
 
 	"dfolan/internal/events"
@@ -92,19 +91,8 @@ func loadHalloweenClientCalendar(receiptPath string) (halloweenClientCalendar, e
 	if err != nil || len(want) != sha256.Size {
 		return out, fmt.Errorf("invalid Halloween candidate digest")
 	}
-	f, err := openLegacyClientAsset(receiptPath, "Script.pvf")
-	if err != nil {
-		return out, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 2<<30 {
-		return out, fmt.Errorf("invalid Halloween candidate file size")
-	}
-	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, info.Size()+1))
-	if err != nil || n != info.Size() || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), rec.CandidateSHA) {
-		return out, fmt.Errorf("Halloween candidate hash mismatch")
+	if err := verifyLegacyReceiptScriptPVF(receiptPath, rec.CandidateSHA, legacyLiveModeOverride); err != nil {
+		return out, fmt.Errorf("Halloween candidate hash mismatch: %w", err)
 	}
 	return out, nil
 }

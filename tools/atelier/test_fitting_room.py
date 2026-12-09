@@ -162,5 +162,91 @@ class FittingChecks(unittest.TestCase):
         # Reset rarity filter back to all
         v.rarity.setCurrentIndex(0)
 
+    def test_additive_f_layers_and_stray_offset_trimming(self):
+        from appearance import _is_additive_suffix, _is_opaque_black_glow
+        self.assertTrue(_is_additive_suffix('f'))
+        self.assertTrue(_is_additive_suffix('af'))
+        self.assertTrue(_is_additive_suffix('df'))
+        self.assertFalse(_is_additive_suffix('a'))
+        self.assertFalse(_is_additive_suffix('face'))
+
+        w=self.w;w.switch_page(3);v=w.fitting
+        v.job.setCurrentIndex(v.job.findData('[swordman]'));v.reset()
+
+        # 1. Verify '暗影御龙猎刃' (stackable id=921 稀有礼包 [鬼剑士] or composed set) has no opaque dark glow orbs from f-layers
+        sd_rows,_,_=v.source.costume_cards('[swordman]','set','','921',0,page_size=5)
+        if not sd_rows:
+            sd_rows,_,_=v.source.costume_cards('[swordman]','set','','流光御龙猎刃',0,page_size=5)
+        self.assertTrue(sd_rows)
+        sd_pack=v.source.visual(sd_rows[0]['g'],sd_rows[0]['id'])
+        sd_chosen={}
+        for pid in json.loads(sd_pack['visual']):
+            pr=v.source.visual('equipment',pid)
+            if pr: sd_chosen[pr['slot']]=pr
+        # Render cap-only (contains sm_cap6600f.img orb) with no defaults: orb edge must be additive/transparent, not (7,7,7,255)
+        cap_only,errs=v.stage.render('[swordman]',{'cap':sd_chosen['cap']},show_defaults=False)
+        self.assertFalse(errs)
+        dark_opaque=[px for px in cap_only.get_flattened_data() if px==(7,7,7,255)]
+        self.assertEqual(len(dark_opaque),0,'cap_f additive glow must not render opaque (7,7,7,255) orb')
+        full_sd,errs=v.stage.render('[swordman]',sd_chosen)
+        self.assertFalse(errs)
+        self.assertFalse(_is_opaque_black_glow(full_sd))
+
+        # 2. Verify '神秘 套装 [B型]' trims stray sm_belt12701c pixel and anchors skin near center
+        mys_rows,_,_=v.source.costume_cards('[swordman]','set','','神秘 套装 [B型]',0,page_size=5)
+        self.assertTrue(mys_rows)
+        mys_pack=v.source.visual(mys_rows[0]['g'],mys_rows[0]['id'])
+        mys_chosen={}
+        for pid in json.loads(mys_pack['visual']):
+            pr=v.source.visual('equipment',pid)
+            if pr: mys_chosen[pr['slot']]=pr
+        mys_im,errs=v.stage.render('[swordman]',mys_chosen)
+        self.assertFalse(errs)
+        self.assertLess(mys_im.width,150,'Stray pixel in belt must be trimmed so sprite width stays compact')
+        self.assertLess(mys_im.height,160,'Stray pixel in belt must be trimmed so sprite height stays compact')
+        self.assertIsNotNone(v.stage.last_anchor)
+        self.assertLess(abs(v.stage.last_anchor[0]-mys_im.width/2.0),40)
+
+        # 3. Verify dark-outlined sets like '维度大师' render pants/shoes/sleeves/face normally (no false-positive additive)
+        skin_only,_=v.stage.render('[swordman]',{},show_defaults=False)
+        dim_rows,_,_=v.source.costume_cards('[swordman]','set','','维度大师',0,page_size=5)
+        self.assertTrue(dim_rows)
+        dim_pack=v.source.visual(dim_rows[0]['g'],dim_rows[0]['id'])
+        dim_chosen={}
+        for pid in json.loads(dim_pack['visual']):
+            pr=v.source.visual('equipment',pid)
+            if pr: dim_chosen[pr['slot']]=pr
+        dim_im,errs=v.stage.render('[swordman]',dim_chosen)
+        self.assertFalse(errs)
+        self.assertIsNotNone(v.stage.last_outfit_rect)
+        sx0,sy0,sx1,sy1=v.stage.last_skin_rect
+        mid_y=(sy0+sy1)//2
+        lower=dim_im.crop((sx0,mid_y,sx1,sy1))
+        skin_tones=[px for px in lower.get_flattened_data() if px[3]>200 and px[0]>200 and px[1]>140 and px[2]>100]
+        bare_tones=[px for px in skin_only.crop((0,skin_only.height//2,skin_only.width,skin_only.height)).get_flattened_data() if px[3]>200 and px[0]>200 and px[1]>140 and px[2]>100]
+        self.assertLess(len(skin_tones),max(20,len(bare_tones)//4),'Dimension Master pants/boots must cover bare legs')
+        v.choice=dim_chosen
+        v.render()
+        self.assertTrue(v.figure.pixmap() and not v.figure.pixmap().isNull())
+
+    def test_composed_and_rare_sets_have_complete_8_slots(self):
+        expected_body={'cap','hair','face','neck','coat','belt','pants','shoes'}
+        src=self.w.source
+        for kw in (
+            '混沌鬼影噬魂 套装',
+            '光明鬼影噬魂 套装',
+            '深渊骑士 套装',
+            '暗黑骑士戾芒 套装',
+            '流光御龙猎刃 套装',
+            '白银至尊魅影 套装',
+            '重返校园 套装 [A型]',
+            '稀有礼包 [鬼剑士]',
+        ):
+            rows,_,_=src.costume_cards('[swordman]','set','',kw,0,page_size=5)
+            self.assertTrue(rows,f'Missing set {kw}')
+            pack=src.visual(rows[0]['g'],rows[0]['id'])
+            slots={src.visual('equipment',pid)['slot'] for pid in json.loads(pack['visual'])}
+            self.assertTrue(expected_body<=slots,f'{kw} missing slots: {sorted(expected_body-slots)}')
+
 
 if __name__=='__main__':unittest.main()

@@ -130,6 +130,40 @@ func (a *AdminTx) DeleteQuest(qid uint16) {
 	a.tx.Delete("character_quest_rewards", key)
 }
 
+func (a *AdminTx) GetAccountEventUIState() (map[string]json.RawMessage, error) {
+	out := map[string]json.RawMessage{}
+	key := fmt.Sprintf("account:%d", a.account)
+	raw, ok := a.tx.Raw("event_ui_state", key)
+	if !ok || len(raw) == 0 {
+		return out, nil
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = map[string]json.RawMessage{}
+	}
+	return out, nil
+}
+
+func (a *AdminTx) PutAccountEventUIState(state map[string]json.RawMessage) error {
+	if state == nil {
+		state = map[string]json.RawMessage{}
+	}
+	return a.tx.Put("event_ui_state", fmt.Sprintf("account:%d", a.account), state)
+}
+
+func (s *Store) GetEventUIState(ctx context.Context, accountID int64) (json.RawMessage, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	b, ok := s.db.Raw("event_ui_state", fmt.Sprintf("account:%d", accountID))
+	if !ok || len(b) == 0 {
+		return nil, false, nil
+	}
+	return append([]byte(nil), b...), true, nil
+}
+
 // ApplyAdminOp executes an idempotent GM mutation in one atomic db100 transaction.
 // The callback returns the updated character state (nil means leave character state unchanged)
 // and the JSON receipt to persist in admin_grants.

@@ -144,7 +144,7 @@ func stackableSlotType(src catalog.LootCatalog, tpl uint32) string {
 		return inventory.EmblemBagCategory
 	}
 	switch tpl {
-	case 10327281, 10327282, 10327283, 10327286, 590006231, 590006232,
+	case 10307438, 50052385, 10327281, 10327282, 10327283, 10327286, 50061837, 590006231, 590006232,
 		catalog.SpacetimeTicketBound, catalog.SpacetimeTicketAccount:
 		return "[material]"
 	case 590006264:
@@ -154,20 +154,26 @@ func stackableSlotType(src catalog.LootCatalog, tpl uint32) string {
 }
 
 func localCatalogEntry(src catalog.LootCatalog, tpl, qty uint32) catalog.LootItem {
+	st := stackableSlotType(src, tpl)
 	limit := uint32(1000)
+	if inventory.IsMaterialCategory(st) {
+		limit = inventory.DefaultMaterialStackLimit
+	}
 	if qty > limit {
 		limit = qty
 	}
 	if existing, ok := src.Items[tpl]; ok && existing.Kind == "stackable" {
-		if existing.StackLimit < limit {
+		if existing.StackLimit == 0 {
 			existing.StackLimit = limit
+		} else if existing.StackLimit < qty {
+			existing.StackLimit = qty
 		}
 		return existing
 	}
 	return catalog.LootItem{
 		ID:            tpl,
 		Kind:          "stackable",
-		StackableType: stackableSlotType(src, tpl),
+		StackableType: st,
 		StackLimit:    limit,
 	}
 }
@@ -185,6 +191,9 @@ func localCatalogEntryWithHint(src catalog.LootCatalog, r inventory.BagRules, tp
 		st = "[throw]"
 	}
 	item.StackableType = st
+	if inventory.IsMaterialCategory(st) && item.StackLimit < inventory.DefaultMaterialStackLimit {
+		item.StackLimit = inventory.DefaultMaterialStackLimit
+	}
 	return item
 }
 
@@ -1088,7 +1097,7 @@ func finalizeBoosterPackets(
 		}
 	}
 	if syncAvatars {
-		avInv, aerr := protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows())
+		avInv, aerr := protocol.US224AvatarRestoreWithEmblems(bag.AvatarCapacity(), bag.AvatarRows(), bag.AvatarEmblemMap())
 		if aerr != nil {
 			return saved, nil, box, 0, 0, applied, aerr
 		}
@@ -1133,4 +1142,259 @@ func finalizeBoosterPackets(
 		firstAward, firstQty = awards[0].Template, awards[0].Quantity
 	}
 	return saved, plan, box, firstAward, firstQty, applied, nil
+}
+
+func pvfJobTagForProfession(prof byte) string {
+	switch prof {
+	case 0:
+		return "[swordman]"
+	case 1:
+		return "[fighter]"
+	case 2:
+		return "[gunner]"
+	case 3:
+		return "[mage]"
+	case 4:
+		return "[priest]"
+	case 5:
+		return "[at gunner]"
+	case 6:
+		return "[thief]"
+	case 7:
+		return "[at fighter]"
+	case 8:
+		return "[at mage]"
+	case 9:
+		return "[demonic swordman]"
+	case 10:
+		return "[creator mage]"
+	case 11:
+		return "[at swordman]"
+	case 12:
+		return "[knight]"
+	case 13:
+		return "[demonic lancer]"
+	case 14:
+		return "[at priest]"
+	case 15:
+		return "[gun blader]"
+	default:
+		return ""
+	}
+}
+
+func findRuneChooseRule(rs *catalog.RuneSystemCatalog, cat uint8, ruleIdx uint32) (catalog.RuneChooseRule, bool) {
+	if rs == nil {
+		return catalog.RuneChooseRule{}, false
+	}
+	for _, r := range rs.Rules {
+		if r.Category == cat && r.RuleIndex == ruleIdx {
+			return r, true
+		}
+	}
+	return catalog.RuneChooseRule{}, false
+}
+
+func pickRuneGrade(grades []catalog.RuneGradeWeight, nextRand func(uint32) uint32) uint8 {
+	var total uint32
+	for _, g := range grades {
+		total += g.Weight
+	}
+	if total == 0 {
+		return grades[0].Grade
+	}
+	r := nextRand(total)
+	var acc uint32
+	for _, g := range grades {
+		acc += g.Weight
+		if r < acc {
+			return g.Grade
+		}
+	}
+	return grades[len(grades)-1].Grade
+}
+
+func pickRuneSystemTemplate(
+	rs *catalog.RuneSystemCatalog,
+	rule catalog.RuneChooseRule,
+	grade uint8,
+	prof byte,
+	grow byte,
+	nextRand func(uint32) uint32,
+) (uint32, error) {
+	if rs == nil {
+		return 0, fmt.Errorf("rune system catalog missing")
+	}
+	bucket := fmt.Sprintf("%d:%d", rule.Category, grade)
+	pools := rs.Pools[bucket]
+	if len(pools) == 0 {
+		return 0, fmt.Errorf("empty rune pool %s", bucket)
+	}
+	jobTag := pvfJobTagForProfession(prof)
+	if (prof == 9 || prof == 10) && grow == 0 {
+		grow = 1
+	}
+	var ownIDs, otherIDs []uint32
+	for _, p := range pools {
+		if jobTag != "" && p.Job == jobTag && (grow == 0 || p.Grow == grow) {
+			ownIDs = append(ownIDs, p.IDs...)
+		} else {
+			otherIDs = append(otherIDs, p.IDs...)
+		}
+	}
+	if len(ownIDs) == 0 && jobTag != "" {
+		for _, p := range pools {
+			if p.Job == jobTag {
+				ownIDs = append(ownIDs, p.IDs...)
+			}
+		}
+	}
+	ownRoll := rule.OwnJobRate >= 10000 || (rule.OwnJobRate > 0 && nextRand(10000) < rule.OwnJobRate)
+	chosenPool := otherIDs
+	if ownRoll && len(ownIDs) > 0 {
+		chosenPool = ownIDs
+	} else if len(chosenPool) == 0 {
+		chosenPool = ownIDs
+	}
+	if len(chosenPool) == 0 {
+		return 0, fmt.Errorf("no candidate items in pool %s", bucket)
+	}
+	return chosenPool[int(nextRand(uint32(len(chosenPool))))], nil
+}
+
+// openRuneRandomBox handles CMD 27 (0x1b) for [action type] `[rune random box]`
+// stackables (e.g. 10321127 `[冒险]黑夜符文原石`). On success it deducts 1 box
+// from the requested Space 0 slot, grants 1 Rune (category 0 -> Space 0x2b 80..319)
+// or Talisman (category 1/2 -> Space 0x2b 0..79), and returns ACK 27
+// (byte(1) + u16(slot) + [177]byte(awardRow)) plus Space 0 and Space 0x2b NOTI 13 restores.
+func openRuneRandomBox(
+	ctx context.Context,
+	store *storage.Store,
+	lootSvc *loot.Service,
+	account int64,
+	role storage.Character,
+	rawFrame []byte,
+	plaintext []byte,
+	nextRand func(uint32) uint32,
+) (storage.Character, []outboundPacket, uint32, uint32, uint16, bool, error) {
+	if store == nil || lootSvc == nil || lootSvc.Boosters == nil {
+		return role, nil, 0, 0, 0, false, fmt.Errorf("rune box service unavailable")
+	}
+	if len(plaintext) != 2 && len(plaintext) != 8 {
+		return role, nil, 0, 0, 0, false, fmt.Errorf("invalid CMD 27 length %d", len(plaintext))
+	}
+	for _, b := range plaintext[2:] {
+		if b != 0 {
+			return role, nil, 0, 0, 0, false, fmt.Errorf("unexpected CMD 27 padding")
+		}
+	}
+	if nextRand == nil {
+		nextRand = cryptoRandUint32
+	}
+	slot := binary.LittleEndian.Uint16(plaintext[:2])
+	bagNow, err := inventory.ReadBag(role.State)
+	if err != nil {
+		return role, nil, 0, 0, 0, false, err
+	}
+	var box uint32
+	for _, it := range bagNow.Items {
+		if it.Slot == slot && it.Amount >= 1 {
+			box = it.Template
+			break
+		}
+	}
+	if box == 0 {
+		return role, nil, 0, 0, 0, false, fmt.Errorf("slot %d does not hold an item", slot)
+	}
+	spec, ok := lootSvc.Boosters.RuneRandomBoxes[box]
+	if !ok {
+		return role, nil, box, 0, 0, false, fmt.Errorf("item %d is not a rune random box", box)
+	}
+	rule, ok := findRuneChooseRule(lootSvc.Boosters.RuneSystem, spec.Category, spec.RuleIndex)
+	if !ok {
+		return role, nil, box, 0, 0, false, fmt.Errorf("missing rune rule (%d,%d) for box %d", spec.Category, spec.RuleIndex, box)
+	}
+	var cs character.State
+	_ = json.Unmarshal(role.State, &cs)
+	grade := pickRuneGrade(rule.Grades, nextRand)
+	chosen, err := pickRuneSystemTemplate(lootSvc.Boosters.RuneSystem, rule, grade, role.Profession, cs.Advancement, nextRand)
+	if err != nil {
+		return role, nil, box, 0, 0, false, err
+	}
+
+	var destSlot uint16
+	var awardRow [protocol.CurrentItemRecordSize]byte
+	key := fmt.Sprintf("runebox27/%x", sha256.Sum256(rawFrame))
+	saved, applied, err := store.CommitCharacterEvent(ctx, account, role.ID, lootSvc.Catalog.Source.Checksum, key, "US224-rune-random-box-v1", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, e := inventory.ReadBag(cur.State)
+		if e != nil {
+			return nil, nil, e
+		}
+		if e = deductBagSlot(&b, slot, box, 1); e != nil {
+			return nil, nil, e
+		}
+		if spec.Category == 0 {
+			var slots []uint16
+			b, slots, e = b.AddRunes(chosen, 1)
+			if e != nil {
+				return nil, nil, e
+			}
+			destSlot = slots[0]
+			awardRow = protocol.OrdinaryItem(destSlot, chosen, 1)
+		} else {
+			var slots []uint16
+			b, slots, e = b.AddTalismans([]uint32{chosen})
+			if e != nil {
+				return nil, nil, e
+			}
+			destSlot = slots[0]
+			for _, t := range b.Talismans {
+				if t.Slot == destSlot {
+					awardRow = inventory.EquipmentRow(t)
+					break
+				}
+			}
+		}
+		state, e := inventory.SaveBag(cur.State, b)
+		if e != nil {
+			return nil, nil, e
+		}
+		receipt, e := json.Marshal(map[string]any{
+			"slot":      slot,
+			"box":       box,
+			"award":     chosen,
+			"dest_slot": destSlot,
+			"category":  spec.Category,
+			"grade":     grade,
+		})
+		return state, receipt, e
+	})
+	if err != nil {
+		return role, nil, box, chosen, 0, false, err
+	}
+	bagAfter, err := inventory.ReadBag(saved.State)
+	if err != nil {
+		return saved, nil, box, chosen, destSlot, applied, err
+	}
+	inv, err := space0RestorePayload(store, account, bagAfter)
+	if err != nil {
+		return saved, nil, box, chosen, destSlot, applied, err
+	}
+	talInv, err := protocol.US224TalismanRestore(bagAfter.TalismanRows())
+	if err != nil {
+		return saved, nil, box, chosen, destSlot, applied, err
+	}
+	var plan []outboundPacket
+	if applied {
+		ack := make([]byte, 0, 3+protocol.CurrentItemRecordSize)
+		ack = append(ack, 1)
+		ack = binary.LittleEndian.AppendUint16(ack, slot)
+		ack = append(ack, awardRow[:]...)
+		plan = append(plan, outboundPacket{"rune_box_open_ack", 1, 27, ack})
+	}
+	plan = append(plan,
+		outboundPacket{"rune_box_inventory_restored", 0, 13, inv},
+		outboundPacket{"rune_box_talisman_restored", 0, 13, talInv},
+	)
+	return saved, plan, box, chosen, destSlot, applied, nil
 }

@@ -49,18 +49,34 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 			{"vault_move_committed", 1, 19, protocol.ItemMoveSuccess(r, movedCount)},
 		}
 		if len(srcRows) > 0 {
-			body, err := protocol.US224InventorySpaceUpdate(r.SourceList, srcRows)
-			if err != nil {
-				return nil, err
+			if r.SourceList == 1 {
+				if bagAfter, berr := inventory.ReadBag(saved.State); berr == nil {
+					if avInv, aerr := protocol.US224AvatarRestoreWithEmblems(bagAfter.AvatarCapacity(), bagAfter.AvatarRows(), bagAfter.AvatarEmblemMap()); aerr == nil {
+						plan = append(plan, outboundPacket{"vault_src_avatars_restored", 0, 13, avInv})
+					}
+				}
+			} else {
+				body, err := protocol.US224InventorySpaceUpdate(r.SourceList, srcRows)
+				if err != nil {
+					return nil, err
+				}
+				plan = append(plan, outboundPacket{"vault_src_slots_updated", 0, 14, body})
 			}
-			plan = append(plan, outboundPacket{"vault_src_slots_updated", 0, 14, body})
 		}
 		if r.DestinationList != r.SourceList && len(dstRows) > 0 {
-			body, err := protocol.US224InventorySpaceUpdate(r.DestinationList, dstRows)
-			if err != nil {
-				return nil, err
+			if r.DestinationList == 1 {
+				if bagAfter, berr := inventory.ReadBag(saved.State); berr == nil {
+					if avInv, aerr := protocol.US224AvatarRestoreWithEmblems(bagAfter.AvatarCapacity(), bagAfter.AvatarRows(), bagAfter.AvatarEmblemMap()); aerr == nil {
+						plan = append(plan, outboundPacket{"vault_dst_avatars_restored", 0, 13, avInv})
+					}
+				}
+			} else {
+				body, err := protocol.US224InventorySpaceUpdate(r.DestinationList, dstRows)
+				if err != nil {
+					return nil, err
+				}
+				plan = append(plan, outboundPacket{"vault_dst_slots_updated", 0, 14, body})
 			}
-			plan = append(plan, outboundPacket{"vault_dst_slots_updated", 0, 14, body})
 		}
 		if (r.SourceList == 0 || r.DestinationList == 0) && (isAccountEventSpace2AItem(r.SourceItem) || isAccountEventSpace2AItem(r.DestinationItem)) {
 			if bagAfter, berr := inventory.ReadBag(saved.State); berr == nil {
@@ -71,17 +87,18 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 		}
 		return plan, nil
 	}
-	// CMD19 carries every bag move, not only equipment. A stack going onto
-	// the quick-use belt belongs to the stackable path; anything it does not
-	// recognise falls through to the equipment move unchanged.
-	if plan, handled, e := w.moveStack(service.BagRules, r); handled {
-		return plan, e
-	}
+	// CMD19 carries every bag move, not only equipment. A stack moving,
+	// splitting, or merging inside Space 0 belongs to the stackable path;
+	// anything it does not recognise falls through to the equipment move unchanged.
 	if !s.initialized {
 		if _, e = rand.Read(s.nonce[:]); e != nil {
 			return nil, e
 		}
 		s.initialized = true
+	}
+	stackKey := fmt.Sprintf("movestack:%x:%x", s.nonce, sha256.Sum256(raw))
+	if plan, handled, e := w.moveStack(service.BagRules, stackKey, r); handled {
+		return plan, e
 	}
 	hash := sha256.Sum256(raw)
 	key := fmt.Sprintf("equipment:%x:%x", s.nonce, hash)
@@ -201,7 +218,13 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 			rows = append(rows, row)
 		}
 		if len(rows) > 0 {
-			body, e := protocol.US224InventorySpaceUpdate(space, rows)
+			var emblems map[uint16]protocol.AvatarEmblemSockets
+			if space == 1 {
+				emblems = b.AvatarEmblemMap()
+			} else if space == 3 {
+				emblems = b.WornAvatarEmblemMap()
+			}
+			body, e := protocol.US224InventorySpaceUpdateWithEmblems(space, rows, emblems)
 			if e != nil {
 				return nil, e
 			}

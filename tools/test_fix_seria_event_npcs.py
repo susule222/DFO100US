@@ -28,8 +28,8 @@ class TestFixSeriaEventNPCs(unittest.TestCase):
         ]
         raw = b''.join(struct.pack('<Bi', t['type'], t['value']) for t in tokens)
         patched, added = mod.patch_gate_seria_map_bytes(raw, tokens)
-        self.assertEqual(added, [100000827, 500000169, 100000592])
-        self.assertEqual(len(patched), len(raw) + 3 * 25)
+        self.assertEqual(added, [100000827, 500000169, 100000592, 100001505])
+        self.assertEqual(len(patched), len(raw) + 4 * 25)
         # Verify [/NPC] remains at the tail
         self.assertEqual(patched[-5:], struct.pack('<Bi', 3, 43304144))
 
@@ -68,6 +68,14 @@ class TestFixSeriaEventNPCs(unittest.TestCase):
         patched2, changed2 = mod.patch_himan_npc_visible_event(patched, tokens)
         self.assertFalse(changed2)
         self.assertEqual(patched2, patched)
+
+    def test_etc_string_patches_popup_menu_640(self):
+        self.assertIn(mod.ETC_STR_ENTRY, mod.TARGET_ENTRIES)
+        self.assertEqual(mod.ETC_STRING_PATCHES.get('popup_menu_640'), '闪电动员准备')
+        overlay = mod.render_uv_str_overlay(mod.ETC_STRING_PATCHES)
+        raw = overlay.encode('utf-16-le') + b'\x00\x00\x00\x00'
+        parsed = mod.parse_uv_str_utf16(raw)
+        self.assertEqual(parsed, mod.ETC_STRING_PATCHES)
 
 
 if __name__ == '__main__':

@@ -45,7 +45,7 @@ func sortInventoryWithVaults(
 		if req.Space == 0 && (pair.From < 9 || pair.To < 9 || pair.From > inventory.EmblemSlotEnd || pair.To > inventory.EmblemSlotEnd) {
 			return role, nil, req.Space, fmt.Errorf("sort slot out of ordinary bag range: %d->%d", pair.From, pair.To)
 		}
-		if req.Space == 1 && (pair.From >= inventory.AvatarBagCapacity || pair.To >= inventory.AvatarBagCapacity) {
+		if req.Space == 1 && (pair.From >= inventory.MaxAvatarBagCapacity || pair.To >= inventory.MaxAvatarBagCapacity) {
 			return role, nil, req.Space, fmt.Errorf("sort slot out of avatar bag range: %d->%d", pair.From, pair.To)
 		}
 		if req.Space == protocol.CreatureSpace && (pair.From >= inventory.CreatureBagCapacity || pair.To >= inventory.CreatureBagCapacity) {
@@ -220,7 +220,7 @@ func sortInventoryWithVaults(
 	if req.Space == 0 {
 		invRestore, err = space0RestorePayload(store, account, bag)
 	} else if req.Space == 1 {
-		invRestore, err = protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows())
+		invRestore, err = protocol.US224AvatarRestoreWithEmblems(bag.AvatarCapacity(), bag.AvatarRows(), bag.AvatarEmblemMap())
 	} else if req.Space == protocol.CreatureSpace {
 		invRestore, err = protocol.US224CreatureRestore(bag.CreatureRows())
 	} else if req.Space == protocol.InsigniaSpace {

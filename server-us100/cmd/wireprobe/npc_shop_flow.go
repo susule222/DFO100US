@@ -434,7 +434,11 @@ func shopCatalogLootEntry(base catalog.LootCatalog, rules inventory.BagRules, id
 	st := resolveType(entry.StackType)
 	sl := entry.StackLimit
 	if sl == 0 {
-		sl = 1000
+		if inventory.IsMaterialCategory(st) {
+			sl = inventory.DefaultMaterialStackLimit
+		} else {
+			sl = 1000
+		}
 		if entry.StackType == "[booster]" || entry.StackType == "[booster selection]" {
 			sl = 100
 		}
@@ -808,7 +812,17 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 				out = append(out, outboundPacket{Name: "npc_shop_creature_info_sync", Kind: 0, ID: protocol.NotiCreatureInfo, Payload: ciPayload})
 			}
 		}
-		if upd, err := protocol.US224InventorySpaceUpdate(boughtSpace, spaceRows); err == nil {
+		var emblems map[uint16]protocol.AvatarEmblemSockets
+		if boughtSpace == 1 || boughtSpace == 3 {
+			if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
+				if boughtSpace == 1 {
+					emblems = afterBag.AvatarEmblemMap()
+				} else {
+					emblems = afterBag.WornAvatarEmblemMap()
+				}
+			}
+		}
+		if upd, err := protocol.US224InventorySpaceUpdateWithEmblems(boughtSpace, spaceRows, emblems); err == nil {
 			out = append(out, outboundPacket{Name: "npc_shop_space_sync", Kind: 0, ID: 14, Payload: upd})
 		}
 	}
@@ -876,6 +890,29 @@ func maxBagGoldForLevel(level byte) uint32 {
 	default:
 		return 800_000_000
 	}
+}
+
+func fallbackEquipBasePrice(repairPrice uint32, minLevel, rarity int32) uint32 {
+	if repairPrice > 0 {
+		p := (uint64(repairPrice) * 5) / 4
+		if p > 0xffffffff {
+			return 0xffffffff
+		}
+		return uint32(p)
+	}
+	rarityMult := [8]uint32{400, 600, 800, 1200, 1500, 900, 1300, 2000}
+	lv := minLevel
+	if lv <= 0 {
+		lv = 1
+	}
+	if lv > 200 {
+		lv = 200
+	}
+	r := rarity
+	if r < 0 || r >= int32(len(rarityMult)) {
+		r = 0
+	}
+	return uint32(lv) * rarityMult[r]
 }
 
 // calcUS100SellPrice reproduces DFO_unpacked.exe 0x1451d89b0 using the live
@@ -1115,7 +1152,13 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 					return 0, fmt.Errorf("equipment %d is unsellable by rule", eq.Template)
 				}
 				meta, _ := cat.sellMeta(eq.Template)
-				return calcUS100SellPrice(meta.Price, uint32(eq.Durability), meta.MaxDurability), nil
+				basePrice := meta.Price
+				if basePrice == 0 && w.loot != nil && w.loot.Equipment != nil {
+					if minLevel, rarity, ok := w.loot.Equipment.Meta(eq.Template); ok {
+						basePrice = fallbackEquipBasePrice(0, minLevel, rarity)
+					}
+				}
+				return calcUS100SellPrice(basePrice, uint32(eq.Durability), meta.MaxDurability), nil
 			}
 
 			checkStackSell := func(tmpl, have, wantAmt uint32) (uint32, error) {
@@ -1582,7 +1625,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 			}
 			wornRows = appendEmptiedSlots(wornRows, emptiedBySpace[3])
 			if len(wornRows) > 0 {
-				if upd, uerr := protocol.US224WornUpdate(wornRows); uerr == nil {
+				if upd, uerr := protocol.US224WornUpdateWithEmblems(wornRows, b.WornAvatarEmblemMap()); uerr == nil {
 					out = append(out, outboundPacket{Name: "npc_shop_sell_worn_sync", Kind: 0, ID: 14, Payload: upd})
 				}
 			}
@@ -1774,8 +1817,11 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 							if bag.Insignias[i].Slot == added[0] {
 								bag.Insignias[i].Durability = entry.Equip.Durability
 								bag.Insignias[i].Upgrade = entry.Equip.Upgrade
+								bag.Insignias[i].EnchantCard = entry.Equip.EnchantCard
+								bag.Insignias[i].EnchantUpgrade = entry.Equip.EnchantUpgrade
 								bag.Insignias[i].AmplifyType = entry.Equip.AmplifyType
 								bag.Insignias[i].AmplifyValue = entry.Equip.AmplifyValue
+								bag.Insignias[i].FlagGems = entry.Equip.FlagGems
 								break
 							}
 						}
@@ -1882,7 +1928,17 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 				out = append(out, outboundPacket{Name: "npc_shop_buyback_creature_info_sync", Kind: 0, ID: protocol.NotiCreatureInfo, Payload: ciPayload})
 			}
 		}
-		if upd, uerr := protocol.US224InventorySpaceUpdate(entry.Space, spaceRows); uerr == nil {
+		var emblems map[uint16]protocol.AvatarEmblemSockets
+		if entry.Space == 1 || entry.Space == 3 {
+			if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
+				if entry.Space == 1 {
+					emblems = afterBag.AvatarEmblemMap()
+				} else {
+					emblems = afterBag.WornAvatarEmblemMap()
+				}
+			}
+		}
+		if upd, uerr := protocol.US224InventorySpaceUpdateWithEmblems(entry.Space, spaceRows, emblems); uerr == nil {
 			out = append(out, outboundPacket{Name: "npc_shop_buyback_space_sync", Kind: 0, ID: 14, Payload: upd})
 		}
 	}

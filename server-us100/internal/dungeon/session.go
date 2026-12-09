@@ -32,9 +32,11 @@ type Session struct {
 	EnemyAIBossCount int
 	DynamicEntities  map[uint16]bool
 	DynamicBosses    map[uint16]bool
-	NextPassiveSeq   uint16
-	completionTarget uint16
-	completed        bool
+	NextPassiveSeq       uint16
+	CampfireSpawned      bool
+	EventMonsterPosCount int
+	completionTarget     uint16
+	completed            bool
 }
 
 // AssignRandomHell picks a non-start combat room as a native NOTI 28 Random Hell
@@ -197,15 +199,16 @@ func newSession(c catalog.DungeonCatalog, d catalog.DungeonDefinition, chosen ca
 }
 
 func (s *Session) applyRoomMeta(script catalog.ScriptRecord) {
-	s.PassiveObjects, s.EnemyAICount, s.EnemyAIBossCount = parseRoomMeta(script)
+	s.PassiveObjects, s.EnemyAICount, s.EnemyAIBossCount, s.EventMonsterPosCount = parseRoomMeta(script)
 	s.DynamicEntities = map[uint16]bool{}
 	s.DynamicBosses = map[uint16]bool{}
 }
 
-func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, enemyAI, enemyAIBoss int) {
+func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, enemyAI, enemyAIBoss, eventMonsterPos int) {
 	c := script.Cells
 	sec := ""
 	var poCells, spoCells, aiCells []int
+	var evIntCount int
 	for i := range c {
 		if c[i].Type == 3 {
 			sec = c[i].Text
@@ -218,8 +221,13 @@ func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, enemyAI
 			spoCells = append(spoCells, i)
 		case "[ai character]":
 			aiCells = append(aiCells, i)
+		case "[event monster position]":
+			if c[i].Type == 0 {
+				evIntCount++
+			}
 		}
 	}
+	eventMonsterPos = evIntCount / 3
 	if len(poCells) >= 4 {
 		passive = map[uint32]int{}
 		for i := 0; i+3 < len(poCells); i += 4 {
@@ -252,7 +260,7 @@ func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, enemyAI
 			}
 		}
 	}
-	return passive, enemyAI, enemyAIBoss
+	return passive, enemyAI, enemyAIBoss, eventMonsterPos
 }
 
 // HasMonster reports whether entity is a server-spawned source monster in the
@@ -365,7 +373,7 @@ func (s *Session) RoomCleared() bool {
 		return false
 	}
 	for _, m := range s.Monsters {
-		if !m.NonCombat && !s.Dead[m.Entity] {
+		if !m.NonCombat && !m.CanPass && !s.Dead[m.Entity] {
 			return false
 		}
 	}
@@ -427,6 +435,7 @@ func (s *Session) Move(c catalog.DungeonCatalog, target [2]byte) (*Session, erro
 		next.PassiveObjects = nil
 		next.EnemyAICount = 0
 		next.EnemyAIBossCount = 0
+		next.EventMonsterPosCount = 0
 		next.DynamicEntities = map[uint16]bool{}
 		next.DynamicBosses = map[uint16]bool{}
 	}
@@ -564,7 +573,7 @@ func fixedMonsters(script catalog.ScriptRecord, basis uint32) ([]protocol.Dungeo
 		if level < 1 || level > 255 {
 			return nil, fmt.Errorf("invalid monster level")
 		}
-		out = append(out, protocol.DungeonMonster{Entity: uint16(4096 + len(out)), SourceIndex: uint32(len(out)), Level: byte(level), Template: uint32(v[0]), Rank: rank, Team: 100, NonCombat: nonCombat, SourceTail: [2]int32{v[6], v[7]}})
+		out = append(out, protocol.DungeonMonster{Entity: uint16(4096 + len(out)), SourceIndex: uint32(len(out)), Level: byte(level), Template: uint32(v[0]), Rank: rank, Team: 100, NonCombat: nonCombat, SourceTail: [2]int32{v[6], v[7]}, SpawnX: v[3]})
 	}
 	// Source teams are parallel to monster rows. Team0 supplies friendly
 	// cinematic actors in this route; team100 supplies enemies. Never remove
@@ -592,6 +601,72 @@ func fixedMonsters(script catalog.ScriptRecord, basis uint32) ([]protocol.Dungeo
 			out[i].Team = uint32(team)
 			out[i].NonCombat = out[i].NonCombat || team == 0
 		}
+	}
+	// In online mode (0x143b65e4f), the US100 client skips its local .map
+	// [ai character] spawn loop and spawns every [ai character] row strictly
+	// from NOTI 29 (0x143b67307 -> 0x145640440 -> 0x143b62190) when Rank is in
+	// 5..8 (5=normal, 6=champion, 7=named, 8=boss) and SourceIndex indexes the
+	// map's [ai character] table (0..63). Omitting these rows prevents story
+	// AI bosses (e.g. Q3213 map 53529 Aganzo, Q3203 map 53399, Q3463 map 70300)
+	// and ally APCs from spawning at all, permanently stalling the boss room.
+	var aiCells []int
+	active = false
+	for i := range c {
+		if c[i].Type == 3 {
+			active = c[i].Text == "[ai character]"
+			continue
+		}
+		if active {
+			aiCells = append(aiCells, i)
+		}
+	}
+	aiLevel := basis
+	if aiLevel < 1 {
+		aiLevel = 1
+	}
+	if aiLevel > 255 {
+		aiLevel = 255
+	}
+	for rowIdx, i := 0, 0; i+7 < len(aiCells) && rowIdx < 64 && len(out) < 255; rowIdx, i = rowIdx+1, i+8 {
+		idTok := c[aiCells[i]]
+		teamTok := c[aiCells[i+4]]
+		rankTok := c[aiCells[i+5]]
+		if idTok.Type != 0 || idTok.Value <= 0 || teamTok.Type != 6 || rankTok.Type != 6 {
+			continue
+		}
+		var team uint32
+		var nonCombat bool
+		switch teamTok.Text {
+		case "[character]":
+			team = 0
+			nonCombat = true
+		case "[monster]":
+			team = 100
+		default:
+			continue
+		}
+		var rank byte
+		switch rankTok.Text {
+		case "[normal]":
+			rank = 5
+		case "[champion]":
+			rank = 6
+		case "[named]", "[super]":
+			rank = 7
+		case "[boss]":
+			rank = 8
+		default:
+			rank = 5
+		}
+		out = append(out, protocol.DungeonMonster{
+			Entity:      uint16(4096 + len(out)),
+			SourceIndex: uint32(rowIdx),
+			Level:       byte(aiLevel),
+			Template:    uint32(idTok.Value),
+			Rank:        rank,
+			Team:        team,
+			NonCombat:   nonCombat,
+		})
 	}
 	return out, nil
 }

@@ -25,6 +25,9 @@ func repeatTemplate(id, amount uint32) []uint32 {
 }
 
 func (a *Awarder) Grant(raw json.RawMessage, id, amount uint32) (json.RawMessage, AwardReceipt, error) {
+	if IsDeadCNEquipmentSocketGenerator(id) {
+		id = USSkinAvatarSocketGenerator
+	}
 	r := AwardReceipt{Template: id, Amount: amount}
 	if a == nil || a.Catalog.Source.Checksum != a.Rules.Source {
 		return nil, r, fmt.Errorf("inventory award source missing")
@@ -34,8 +37,37 @@ func (a *Awarder) Grant(raw json.RawMessage, id, amount uint32) (json.RawMessage
 		return nil, r, e
 	}
 	switch {
+	case id == USSkinAvatarSocketGenerator:
+		if amount == 0 {
+			return nil, r, fmt.Errorf("invalid socket generator award")
+		}
+		local := catalog.LootCatalog{
+			Source: a.Catalog.Source,
+			Items: map[uint32]catalog.LootItem{
+				USSkinAvatarSocketGenerator: {
+					ID:            USSkinAvatarSocketGenerator,
+					Kind:          "stackable",
+					StackableType: "[waste]",
+					StackLimit:    USSkinAvatarSocketGeneratorStackLimit,
+				},
+			},
+		}
+		rem := amount
+		for rem > 0 {
+			take := rem
+			if take > USSkinAvatarSocketGeneratorStackLimit {
+				take = USSkinAvatarSocketGeneratorStackLimit
+			}
+			var slot uint16
+			b, slot, e = b.Add(local, a.Rules, USSkinAvatarSocketGenerator, take)
+			if e != nil {
+				return nil, r, e
+			}
+			r.Slots = append(r.Slots, slot)
+			rem -= take
+		}
 	case IsAvatarTemplate(id):
-		if amount == 0 || amount > uint32(AvatarBagCapacity) {
+		if amount == 0 || amount > uint32(MaxAvatarBagCapacity) {
 			return nil, r, fmt.Errorf("invalid avatar award")
 		}
 		b, r.Slots, e = b.AddAvatars(repeatTemplate(id, amount))
@@ -83,7 +115,7 @@ func (a *Awarder) Grant(raw json.RawMessage, id, amount uint32) (json.RawMessage
 		var slot uint16
 		b, slot, e = b.Add(local, a.Rules, id, amount)
 		r.Slots = []uint16{slot}
-	case id == GoldTemplate || id == LifeTokenTemplate || a.Catalog.Items[id].Kind == "stackable":
+	case id == GoldTemplate || id == LifeTokenTemplate || IsAradAdventureSpace2ATemplate(id) || a.Catalog.Items[id].Kind == "stackable":
 		var slot uint16
 		b, slot, e = b.Add(a.Catalog, a.Rules, id, amount)
 		r.Slots = []uint16{slot}
@@ -107,14 +139,14 @@ func (a *Awarder) GrantMaterial(raw json.RawMessage, id, amount uint32) (json.Ra
 	if a == nil || a.Catalog.Source.Checksum != a.Rules.Source {
 		return nil, r, fmt.Errorf("inventory award source missing")
 	}
-	if id == GoldTemplate || id == LifeTokenTemplate || a.Catalog.Items[id].Kind == "stackable" {
+	if id == GoldTemplate || id == LifeTokenTemplate || IsAradAdventureSpace2ATemplate(id) || a.Catalog.Items[id].Kind == "stackable" {
 		return a.Grant(raw, id, amount)
 	}
 	b, e := ReadBag(raw)
 	if e != nil {
 		return nil, r, e
 	}
-	limit := uint32(1000)
+	limit := DefaultMaterialStackLimit
 	if amount > limit {
 		limit = amount
 	}

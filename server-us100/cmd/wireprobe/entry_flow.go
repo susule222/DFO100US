@@ -30,16 +30,20 @@ type entryPayloads struct {
 	Talismans                                                                 []byte
 	AvailableQuests                                                           []byte
 	Worn                                                                      []byte
+	TitleBookSpaces                                                           [protocol.TitleBookTabCount][]byte
+	TitleBookQuests                                                           []byte
 	ItemLocks                                                                 []byte
 	AccountMaterials                                                          []byte
 	GeneralOptions                                                            []byte
 	CharacterOptions                                                          []byte
 	SeenCinematics                                                            []byte
 	StoryDigestLevel                                                          []byte
+	GuideFlags                                                                []byte
 	AccountOptions                                                            []byte
 	TimeSync                                                                  []byte
 	Events                                                                    []byte
 	DanjiStatus                                                               []byte
+	AuctionState                                                              []byte
 	WornUpdate                                                                []byte
 	Stat                                                                      []byte
 	// StatResend is the end-of-sequence mode-6 copy. It must carry DIFFERENT
@@ -90,6 +94,11 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"insignia_inventory_restored", 0, 13, p.Insignias},
 		{"talisman_inventory_restored", 0, 13, p.Talismans},
 		{"worn_equipment_restored", 0, 13, p.Worn},
+		{"titlebook_tab0_restored", 0, 13, p.TitleBookSpaces[0]},
+		{"titlebook_tab1_restored", 0, 13, p.TitleBookSpaces[1]},
+		{"titlebook_tab2_restored", 0, 13, p.TitleBookSpaces[2]},
+		{"titlebook_tab3_restored", 0, 13, p.TitleBookSpaces[3]},
+		{"titlebook_tab4_restored", 0, 13, p.TitleBookSpaces[4]},
 		{"item_locks_restored", 0, 251, p.ItemLocks},
 		{"account_materials_restored", 0, 1140, p.AccountMaterials},
 		// Restore the saved scale before the first town scene, not after world entry.
@@ -101,15 +110,26 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"seen_cinematics_initialized", 0, 1352, p.SeenCinematics},
 		// Restore StoryDigest seen level (NOTI 1370) before NOTI 124 so StoryDigest/MoviePlayer does not replay on every client launch.
 		{"story_digest_level_initialized", 0, protocol.NotiStoryDigestLevel, p.StoryDigestLevel},
+		// Restore seen guide and in-dungeon skill tutorial banner bitmasks (NOTI 1362)
+		// before NOTI 124 so already-viewed banners do not reappear on every dungeon entry.
+		{"guide_flags_initialized", 0, protocol.NotiGuideFlags, p.GuideFlags},
 		// Sync server clock (CMD 1959) before NOTI 108 so EventCalendar renders
 		// today's real date and active event date ranges instead of 1970-01-01.
+		// Send NOTI 108 twice on entry: DFO.exe EventListManager::BuildActiveList
+		// (0x14383d230) copies eventlistwindow.evt entries in Loop 1 BEFORE Loop 2
+		// (0x14383d4d3) sets ShowOnCalendar (+0xe8) = 1 on the source templates;
+		// the renderer (0x1438c6f07) skips +0xe8==0 rows, so a single NOTI 108 hides
+		// all 14 localized eventlistwindow.evt activities from EventCalendar.
 		{"server_time_synced", 1, 1959, p.TimeSync},
 		{"active_events_initialized", 0, 108, p.Events},
+		{"active_events_calendar_refresh", 0, 108, p.Events},
 		{"danji_status_initialized", 0, 2279, p.DanjiStatus},
 		{"user_area_sent", 0, 23, p.UserArea},
 		{"town_entry_probe_sent", 0, 24, p.Area},
 		{"fatigue_sent", 0, 36, p.Fatigue},
 		{"fatigue_express_initialized", 0, protocol.NotiFatigueExpress, p.FatigueExpress},
+		{"titlebook_quests_restored", 0, protocol.NotiTitleBookQuests, p.TitleBookQuests},
+		{"auction_state_initialized", 0, protocol.NotiAuctionState, p.AuctionState},
 		{"enter_gameworld_complete_sent", 0, 124, p.Complete},
 		{"entry_experience_restored", 0, 37, p.Experience},
 		{"completed_quests_restored", 0, 342, p.CompletedQuests},

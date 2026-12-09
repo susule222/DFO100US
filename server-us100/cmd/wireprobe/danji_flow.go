@@ -183,14 +183,7 @@ func danjiStatusOnEntry(store *storage.Store, account int64) ([]byte, error) {
 
 // Account-event Space 0x2a extra items (aradadventure/aradadvinfo.evt [pick item]):
 // Adventure Rubies (gems) and Mercenary Summon Tickets read by GetItemCount / 0x140fa4450.
-var aradAdventureSpace2AItems = []uint32{
-	10316361, // Adventure Ruby (Special Shop 3)
-	10316410, // Adventure Ruby (alt/event)
-	10316385, // Mercenary Summon Ticket (tutorial / limit dungeon)
-	10316892, // Mercenary Summon Ticket
-	50051939, // Mercenary Summon Ticket
-	50080946, // Mercenary Summon Ticket
-}
+var aradAdventureSpace2AItems = inventory.AradAdventureSpace2ATemplates
 
 func isAccountEventSpace2AItem(tpl uint32) bool {
 	if tpl == danjiPotTemplate || tpl == ev4189CoinItem || tpl == ev4189AltCoinItem {
@@ -206,6 +199,9 @@ func isAccountEventSpace2AItem(tpl uint32) bool {
 
 func bagTemplateTotal(b inventory.Bag, tpl uint32) uint32 {
 	var total uint64
+	if b.Space2A != nil {
+		total += uint64(b.Space2A[tpl])
+	}
 	for _, it := range b.Items {
 		if it.Template == tpl {
 			total += uint64(it.Amount)

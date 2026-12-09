@@ -25,6 +25,8 @@ type worldSession struct {
 	state                     storage.WorldState
 	flags                     [3]byte
 	dungeons                  *catalog.DungeonCatalog
+	dungeonPVF                *pvfDungeonResolver
+	activeDungeonCatalog      *catalog.DungeonCatalog
 	tutorials                 *catalog.TutorialCatalog
 	tutorialDungeons          *catalog.DungeonCatalog
 	professions               catalog.Characters
@@ -33,6 +35,7 @@ type worldSession struct {
 	characters                *character.Service
 	vaults                    *inventory.VaultService
 	quests                    *quest.Service
+	titleBook                 *catalog.TitleBookCatalog
 	progression               *character.ProgressionService
 	loot                      *loot.Service
 	drops                     *loot.Session
@@ -60,6 +63,7 @@ type worldSession struct {
 	lastSyncedPremium         map[byte]uint64
 	lastSyncedPremiumInit     bool
 	lastSyncedEvents          string
+	lastSyncedPassSig         string
 	lastSyncedCompletedQuests int
 	lastSyncedCompletedInit   bool
 	eventLastTickAt           time.Time
@@ -68,6 +72,8 @@ type worldSession struct {
 	summerSeason, summerLastStatus string
 	summerMailboxCandidate         bool // queue 612 rewards for the disposable batch inbox
 	legacyPassMailFlows            []storage.LegacyPassFlow
+	townAuctionEnabled             bool // merge town material auction deliveries into unified mailbox
+	townAuctionAI                  *townAuctionAIMarket
 
 	halloween                 *halloweenRuntime
 	halloweenPermit           halloweenGatePermit
@@ -136,6 +142,7 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 	w.lotusTokenBalance = 0
 	w.halloweenNextProgressPoll, w.halloweenLastProgress = time.Time{}, ""
 	w.activeDungeon = nil
+	w.activeDungeonCatalog = nil
 	w.wornScenePending = true
 	w.dungeonStatusSynced = false
 	w.soloPartyReady = false

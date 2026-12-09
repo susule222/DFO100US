@@ -2,6 +2,7 @@ package loot
 
 import (
 	"context"
+	"crypto/sha256"
 	"dfolan/internal/catalog"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
@@ -52,6 +53,53 @@ func (s *Service) BootstrapWithAccountMaterials(role storage.Character, accountM
 	return protocol.US224InventoryRestoreWithExpansion(b.ExpandedSlots, rows)
 }
 
+// ConsolidateMaterialStacksOnEntry merges any legacy split same-template stacks
+// in the [material] / [material expert job] tabs (e.g. Abyss Fragment 10307438
+// split by the former 1000-cap), relocates any misplaced [expert town potion]
+// stackables from [material expert job] into Consumables ([throw]), and
+// persists the normalized bag once.
+func (s *Service) ConsolidateMaterialStacksOnEntry(ctx context.Context, role storage.Character) storage.Character {
+	if s == nil || s.Store == nil || role.ID == 0 || role.ConfigVersion != s.Catalog.Source.Checksum {
+		return role
+	}
+	b, err := inventory.ReadBag(role.State)
+	if err != nil {
+		return role
+	}
+	relocated := b.RelocateMisplacedExpertPotions(s.BagRules, s.Catalog)
+	consolidated := b.ConsolidateMaterialStacks(s.BagRules, s.Catalog)
+	if !relocated && !consolidated {
+		return role
+	}
+	sum := sha256.Sum256(role.State)
+	key := fmt.Sprintf("consolidate-materials:%x", sum[:8])
+	model := s.Rules.Model
+	if model == "" {
+		model = "US224-material-consolidate-v1"
+	}
+	saved, _, err := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID,
+		s.Catalog.Source.Checksum, key, model,
+		func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+			curBag, e := inventory.ReadBag(current.State)
+			if e != nil {
+				return nil, nil, e
+			}
+			curBag.RelocateMisplacedExpertPotions(s.BagRules, s.Catalog)
+			curBag.ConsolidateMaterialStacks(s.BagRules, s.Catalog)
+			updated, e := inventory.SaveBag(current.State, curBag)
+			if e != nil {
+				return nil, nil, e
+			}
+			receipt, e := json.Marshal(map[string]any{"consolidated": true})
+			return updated, receipt, e
+		})
+	if err != nil {
+		return role
+	}
+	saved.WireID = role.WireID
+	return saved
+}
+
 // ResolvePickup verifies the same owned scene object and request geometry
 // before either the standard bag or a source-specific account ledger is used.
 func (s *Service) ResolvePickup(role storage.Character, session *Session, d *dungeon.Session, r protocol.PickupRequest) (Drop, error) {
@@ -82,10 +130,7 @@ func (s *Service) Pickup(ctx context.Context, role storage.Character, session *S
 	if e != nil {
 		return fail(e)
 	}
-	pickupCatalog := s.Catalog
-	if session.usesSceneRewardCatalog() {
-		pickupCatalog = session.Catalog
-	}
+	pickupCatalog := session.PickupCatalog(s.Catalog)
 	key := fmt.Sprintf("pickup:%s:%d", drop.Run, drop.Object)
 	var saved storage.Character
 	var applied bool
@@ -146,6 +191,63 @@ func (s *Service) Pickup(ctx context.Context, role storage.Character, session *S
 	if result.Source != s.Catalog.Source.Checksum || result.Run != drop.Run || result.Object != drop.Object || result.Award != drop.Award {
 		return fail(fmt.Errorf("pickup receipt conflict"))
 	}
+	session.MarkPicked(drop.Object)
 	saved.WireID = role.WireID
 	return saved, result, applied, nil
+}
+
+// AwardQuestItems idempotently grants PVF quest stackable drops directly into
+// the character's bag [quest] tab (e.g. destructible passive object drops).
+func (s *Service) AwardQuestItems(ctx context.Context, role storage.Character, key string, awards []Award) (storage.Character, bool, error) {
+	if s == nil || len(awards) == 0 {
+		return role, false, nil
+	}
+	cat := s.Catalog
+	var cloned map[uint32]catalog.LootItem
+	for _, a := range awards {
+		if a.Template == 0 || a.Amount == 0 || cat.Items[a.Template].Kind == "stackable" {
+			continue
+		}
+		if cloned == nil {
+			cloned = make(map[uint32]catalog.LootItem, len(cat.Items)+len(awards))
+			for k, v := range cat.Items {
+				cloned[k] = v
+			}
+		}
+		cloned[a.Template] = catalog.LootItem{
+			ID:            a.Template,
+			Kind:          "stackable",
+			StackableType: "[quest]",
+			StackLimit:    1000,
+		}
+	}
+	if cloned != nil {
+		cat.Items = cloned
+	}
+	saved, applied, err := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, s.Catalog.Source.Checksum, key, s.Rules.Model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, a := range awards {
+			if a.Template == 0 || a.Amount == 0 {
+				continue
+			}
+			b, _, err = b.Add(cat, s.BagRules, a.Template, a.Amount)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		updated, err := inventory.SaveBag(current.State, b)
+		if err != nil {
+			return nil, nil, err
+		}
+		receipt, err := json.Marshal(awards)
+		return updated, receipt, err
+	})
+	if err != nil {
+		return role, false, err
+	}
+	saved.WireID = role.WireID
+	return saved, applied, nil
 }

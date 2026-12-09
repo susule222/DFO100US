@@ -17,6 +17,11 @@ Root causes verified from live US100 Script.pvf + DFO_unpacked.exe:
   3. Event 500 (Anvil of Souls / 灵魂石的洗礼) is active on the server, but its
      Seria's Room NPC 100000592 (Npc/100000592_event_Npc_Illusion.npc, shop 500000086,
      `[open visible event] 500`) was absent from map/common/(r)gate_seria.map.
+  4. Event 320 (AT-SO Walker / 闪电动员准备活动, Npc/100001505_event_ATSOwalker.npc)
+     defines its 3rd popup menu option via `[role] [daily gift] 0`, which maps to
+     popup menu ID 640 in etc/popupmenu.etc (`<4::popup_menu_640>`). In US100's
+     string/etc.uv.str, `popup_menu_640` was commented out (`//popup_menu_640>Mobilization Ready`),
+     leaving the popup menu option blank next to its icon.
 
 This tool patches all three PVF entries cleanly via `pvfmerge` (preserving exact 5-byte
 binary script cells and UTF-16LE NUL terminators), verifies every token and string on
@@ -45,12 +50,14 @@ from mod_workshop import _ensure_merger_binary, rewrap_inner_to_client_pvf  # no
 MAP_ENTRY = 'map/common/(r)gate_seria.map'
 HIMAN_NPC_ENTRY = 'npc/100000827_event_himan_seria.npc'
 NPC_STR_ENTRY = 'string/npc.uv.str'
-TARGET_ENTRIES = (MAP_ENTRY, HIMAN_NPC_ENTRY, NPC_STR_ENTRY)
+ETC_STR_ENTRY = 'string/etc.uv.str'
+TARGET_ENTRIES = (MAP_ENTRY, HIMAN_NPC_ENTRY, NPC_STR_ENTRY, ETC_STR_ENTRY)
 
 HIMAN_NPC_ID = 100000827
 HIMAN_TARGET_EVENT_ID = 614
 LIA_LAB_NPC_ID = 500000169
 SOUL_ANVIL_NPC_ID = 100000592
+ATSO_WALKER_NPC_ID = 100001505
 
 # Non-overlapping, walkable positions inside map/common/(r)gate_seria.map:
 #   Seria (2) at (555,146), Storage (22) at (367,200), PostBox (32) at (866,190),
@@ -59,6 +66,7 @@ SERIA_EVENT_NPCS: tuple[tuple[int, str, int, int, int], ...] = (
     (HIMAN_NPC_ID, '[left]', 715, 225, 0),
     (LIA_LAB_NPC_ID, '[right]', 250, 265, 0),
     (SOUL_ANVIL_NPC_ID, '[left]', 805, 290, 0),
+    (ATSO_WALKER_NPC_ID, '[right]', 165, 290, 0),
 )
 
 NPC_STRING_PATCHES: dict[str, str] = {
@@ -68,6 +76,10 @@ NPC_STRING_PATCHES: dict[str, str] = {
     'field_role_name_100001400': '活动商店',
     'role_name1_100001400': '特别魔盒实验室',
     'role_name2_100001400': '活动说明',
+}
+
+ETC_STRING_PATCHES: dict[str, str] = {
+    'popup_menu_640': '闪电动员准备',
 }
 
 STAGE_DIR = ROOT / 'runtime' / 'seria-npc-pvf-build'
@@ -251,8 +263,22 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
             not raws[NPC_STR_ENTRY].endswith(b'\x00\x00\x00\x00')
             or '\x00' in raws[NPC_STR_ENTRY][:-4].decode('utf-16-le')
         )
+        orig_etc_str = parse_uv_str_utf16(raws[ETC_STR_ENTRY])
+        missing_etc_str = {k: v for k, v in ETC_STRING_PATCHES.items() if orig_etc_str.get(k) != v}
+        bad_etc_nul = (
+            not raws[ETC_STR_ENTRY].endswith(b'\x00\x00\x00\x00')
+            or '\x00' in raws[ETC_STR_ENTRY][:-4].decode('utf-16-le')
+        )
 
-        if not added_npcs and not himan_changed and not missing_str and not bad_nul and inner_override is None:
+        if (
+            not added_npcs
+            and not himan_changed
+            and not missing_str
+            and not bad_nul
+            and not missing_etc_str
+            and not bad_etc_nul
+            and inner_override is None
+        ):
             return {
                 'status': 'already_patched',
                 'sha256': before_sha,
@@ -270,6 +296,10 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
         str_ov = tmp / '02-npc.uv.str'
         str_ov.write_text(render_uv_str_overlay(NPC_STRING_PATCHES), encoding='utf-8')
         layers.append({'path': NPC_STR_ENTRY, 'source': str(str_ov), 'mod_id': 'seria-event-npcs', 'priority': 2})
+
+        etc_str_ov = tmp / '03-etc.uv.str'
+        etc_str_ov.write_text(render_uv_str_overlay(ETC_STRING_PATCHES), encoding='utf-8')
+        layers.append({'path': ETC_STR_ENTRY, 'source': str(etc_str_ov), 'mod_id': 'seria-event-npcs', 'priority': 3})
 
         plan_file = tmp / 'plan.json'
         plan_file.write_text(json.dumps({'layers': layers}, ensure_ascii=False), encoding='utf-8')
@@ -298,15 +328,19 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
         if still_wrong_ev:
             raise RuntimeError('合并后 100000827_event_himan_seria.npc [open visible event] 校验失败')
 
-        v_str_raw = v_raws[NPC_STR_ENTRY]
-        if not v_str_raw.endswith(b'\x00\x00\x00\x00') or '\x00' in v_str_raw[:-4].decode('utf-16-le'):
-            raise RuntimeError('合并后 string/npc.uv.str UTF-16LE NUL 终止符异常')
-        v_kv = parse_uv_str_utf16(v_str_raw)
-        if len(v_kv) < len(orig_npc_str):
-            raise RuntimeError(f'合并后 string/npc.uv.str 词条数异常减少：{len(v_kv)} < {len(orig_npc_str)}')
-        for k, expected_v in NPC_STRING_PATCHES.items():
-            if v_kv.get(k) != expected_v:
-                raise RuntimeError(f'合并后 string/npc.uv.str 校验失败 {k}: got={v_kv.get(k)!r}')
+        for str_entry, orig_kv, patches in (
+            (NPC_STR_ENTRY, orig_npc_str, NPC_STRING_PATCHES),
+            (ETC_STR_ENTRY, orig_etc_str, ETC_STRING_PATCHES),
+        ):
+            v_str_raw = v_raws[str_entry]
+            if not v_str_raw.endswith(b'\x00\x00\x00\x00') or '\x00' in v_str_raw[:-4].decode('utf-16-le'):
+                raise RuntimeError(f'合并后 {str_entry} UTF-16LE NUL 终止符异常')
+            v_kv = parse_uv_str_utf16(v_str_raw)
+            if len(v_kv) < len(orig_kv):
+                raise RuntimeError(f'合并后 {str_entry} 词条数异常减少：{len(v_kv)} < {len(orig_kv)}')
+            for k, expected_v in patches.items():
+                if v_kv.get(k) != expected_v:
+                    raise RuntimeError(f'合并后 {str_entry} 校验失败 {k}: got={v_kv.get(k)!r}')
 
         staged_pvf = STAGE_DIR / 'Script.pvf'
         if is_inner:
@@ -326,6 +360,7 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
             'added_npcs': added_npcs,
             'himan_event_id': HIMAN_TARGET_EVENT_ID,
             'npc_strings_patched': len(NPC_STRING_PATCHES),
+            'etc_strings_patched': len(ETC_STRING_PATCHES),
         })
         return {
             'status': 'staged',

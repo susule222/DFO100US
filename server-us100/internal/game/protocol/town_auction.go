@@ -11,6 +11,8 @@ const (
 	NotiAuctionMailbox       uint16 = 97
 	CmdAuctionMailboxCollect uint16 = 134
 	AuctionRowSize                  = 0x110
+	AuctionSummaryRowSize           = 0xec
+	AuctionCategoryAll       uint16 = 51007 // 0xc73f
 )
 
 type AuctionListingRequest struct {
@@ -18,22 +20,46 @@ type AuctionListingRequest struct {
 	Template, Count, Total, UnitPrice uint32
 }
 
-// DecodeAuctionListing accepts only the ordinary fixed-price variation from
-// 0x14482be30. The simple path uses -1 at +11; the three filter triples
-// from 0x144845643 must be empty. Specialized appraisal stays unsupported.
+// DecodeAuctionListing accepts the ordinary fixed-price layout (23+ bytes,
+// 32-byte padded stackable or longer equipment layout from 0x14482be30).
+// Wait/filter trailing bytes beyond +23 may be populated by the equipment path;
+// buyout total price and non-zero buyout sentinel (-1 or explicit Total) are required.
 func DecodeAuctionListing(p []byte) (AuctionListingRequest, error) {
-	if !auctionBody(p, 32, 8) || p[0] != 0 || binary.LittleEndian.Uint32(p[11:15]) != math.MaxUint32 {
-		return AuctionListingRequest{}, fmt.Errorf("unsupported auction listing layout")
-	}
-	for _, b := range p[23:] {
-		if b != 0 {
-			return AuctionListingRequest{}, fmt.Errorf("unsupported auction listing option")
+	return decodeAuctionListing(p, false)
+}
+
+// DecodeAuctionListingLenient accepts equipment & non-zero trailing option bytes
+// while keeping strict validation on item, slot, quantity and buyout total.
+func DecodeAuctionListingLenient(p []byte) (AuctionListingRequest, error) {
+	return decodeAuctionListing(p, true)
+}
+
+func decodeAuctionListing(p []byte, allowExtended bool) (AuctionListingRequest, error) {
+	if !allowExtended {
+		if !auctionBody(p, 32, 8) || p[0] != 0 || binary.LittleEndian.Uint32(p[11:15]) != math.MaxUint32 {
+			return AuctionListingRequest{}, fmt.Errorf("unsupported auction listing layout")
+		}
+		for _, b := range p[23:] {
+			if b != 0 {
+				return AuctionListingRequest{}, fmt.Errorf("unsupported auction listing option")
+			}
+		}
+	} else {
+		if len(p) < 23 || p[0] != 0 {
+			return AuctionListingRequest{}, fmt.Errorf("unsupported extended auction listing layout")
 		}
 	}
 	x := AuctionListingRequest{
 		Slot: binary.LittleEndian.Uint16(p[1:]), Template: binary.LittleEndian.Uint32(p[3:]),
 		Count: binary.LittleEndian.Uint32(p[7:]), Total: binary.LittleEndian.Uint32(p[15:]),
 		UnitPrice: binary.LittleEndian.Uint32(p[19:]),
+	}
+	if allowExtended && x.Total == 0 {
+		// If client sent start bid only in +11:+15 without separate buyout, treat it cleanly if non-zero & != -1.
+		startBid := binary.LittleEndian.Uint32(p[11:15])
+		if startBid != 0 && startBid != math.MaxUint32 {
+			x.Total = startBid
+		}
 	}
 	if x.Template == 0 || x.Count == 0 || x.Total == 0 || x.Total > math.MaxInt32 ||
 		uint64(x.Count)*uint64(x.UnitPrice) != uint64(x.Total) {
@@ -72,40 +98,79 @@ func DecodeAuctionPurchase(id uint16, p []byte) (AuctionPurchaseRequest, error) 
 	return x, nil
 }
 
-func AuctionSearchTemplates(p []byte) (map[uint32]bool, error) {
+type AuctionSearchQuery struct {
+	Page       uint32
+	Sort       byte
+	RarityMask byte
+	Category   uint16
+	Templates  map[uint32]bool
+	MinPrice   uint32
+	MaxPrice   uint32
+}
+
+func DecodeAuctionSearchQuery(p []byte) (AuctionSearchQuery, error) {
 	if err := ValidateAuctionRequest(CmdAuctionSearch, p); err != nil {
-		return nil, err
+		return AuctionSearchQuery{}, err
 	}
-	items := make(map[uint32]bool)
-	// Simple results use the explicit template array; don't return arbitrary
-	// items for an advanced filter or for a free-text lookup with no matches.
-	for i := 0; i < int(p[6]); i++ {
+	n := int(p[6])
+	q := AuctionSearchQuery{
+		Page:       binary.LittleEndian.Uint32(p[0:4]),
+		Sort:       p[4],
+		RarityMask: p[5],
+		Category:   binary.LittleEndian.Uint16(p[7:9]),
+		Templates:  make(map[uint32]bool, n),
+	}
+	for i := 0; i < n; i++ {
 		item := binary.LittleEndian.Uint32(p[9+8*i:])
 		if item != 0 && item != math.MaxUint32 {
-			items[item] = true
+			q.Templates[item] = true
 		}
 	}
-	return items, nil
+	base := 9 + 8*n
+	if len(p) >= base+9+8 {
+		q.MinPrice = binary.LittleEndian.Uint32(p[base+9:])
+		q.MaxPrice = binary.LittleEndian.Uint32(p[base+13:])
+	}
+	return q, nil
+}
+
+func AuctionSearchTemplates(p []byte) (map[uint32]bool, error) {
+	q, err := DecodeAuctionSearchQuery(p)
+	if err != nil {
+		return nil, err
+	}
+	return q.Templates, nil
 }
 
 type AuctionMaterialRow struct {
 	ID                          uint64
 	Template, Count, TotalPrice uint32
+	ItemRecord                  [CurrentItemRecordSize]byte
+	HasItemRecord               bool
 }
 
 // AuctionMaterialList writes only the proven ordinary item prefix and fixed
 // price fields. 0x14481c0a9 copies the slab to +0x4d8; 0x14481c118 decodes
 // the item at +0x4f1 and uses +0x4ec as its amount.
 func AuctionMaterialList(id uint16, rows []AuctionMaterialRow) ([]byte, error) {
+	return AuctionPagedList(id, uint32(len(rows)), rows)
+}
+
+// AuctionPagedList encodes CMD 186 search results (with full totalCount header for
+// client pagination at 10 rows/page) or CMD 188 seller listings (up to 30 rows).
+func AuctionPagedList(id uint16, totalCount uint32, rows []AuctionMaterialRow) ([]byte, error) {
 	var p []byte
 	switch id {
 	case CmdAuctionSearch:
 		if len(rows) > 128 {
 			return nil, fmt.Errorf("too many auction results")
 		}
-		p = add16(add32([]byte{1}, uint32(len(rows))), uint16(len(rows)))
+		if totalCount < uint32(len(rows)) {
+			totalCount = uint32(len(rows))
+		}
+		p = add16(add32([]byte{1}, totalCount), uint16(len(rows)))
 	case CmdAuctionSellerList:
-		if len(rows) > 10 {
+		if len(rows) > 30 {
 			return nil, fmt.Errorf("too many seller listings")
 		}
 		p = []byte{1, 0, byte(len(rows))}
@@ -125,16 +190,134 @@ func AuctionMaterialList(id uint16, rows []AuctionMaterialRow) ([]byte, error) {
 		binary.LittleEndian.PutUint32(b[0x10:], x.TotalPrice)
 		binary.LittleEndian.PutUint32(b[0x14:], x.Count)
 		item := OrdinaryItem(0, x.Template, x.Count)
+		if x.HasItemRecord {
+			item = x.ItemRecord
+			item[0], item[1] = 0, 0
+		}
 		copy(b[0x19:], item[:0xb1])
 		p = append(p, b[:]...)
 	}
 	return p, nil
 }
 
+// DecodeAuctionQuickSearch parses CMD 1841 (0x731): u8 count + count*(u32 id, u32 extra).
+func DecodeAuctionQuickSearch(p []byte) ([]uint32, error) {
+	if len(p) < 1 {
+		return nil, fmt.Errorf("short quick search")
+	}
+	n := int(p[0])
+	if !auctionBody(p, 1+8*n, 8) {
+		return nil, fmt.Errorf("invalid quick search body len %d for count %d", len(p), n)
+	}
+	ids := make([]uint32, 0, n)
+	for i := 0; i < n; i++ {
+		id := binary.LittleEndian.Uint32(p[1+8*i:])
+		if id != 0 && id != math.MaxUint32 {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+// DecodeAuctionCategorySearch parses CMD 1842 (0x732): u16 categoryCode.
+func DecodeAuctionCategorySearch(p []byte) (uint16, error) {
+	if !auctionBody(p, 2, 8) {
+		return 0, fmt.Errorf("invalid category search len %d", len(p))
+	}
+	return binary.LittleEndian.Uint16(p[:2]), nil
+}
+
+// AuctionSummaryRow is one 0xec-byte entry for ACK 1841 / 1842 (0x14349acc0 -> 0x144831bc0).
+type AuctionSummaryRow struct {
+	ItemRecord [CurrentItemRecordSize]byte
+	Timestamp  uint32 // +0xe4: Unix timestamp rendered by localtime32 at 0x14481a5a3
+	UnitPrice  uint32 // +0xe8: price rendered at 0x14481a3f3
+}
+
+// AuctionSummaryList encodes ACK 1841 / 1842: u8 1 + u8 count + count * 0xec bytes.
+func AuctionSummaryList(rows []AuctionSummaryRow) ([]byte, error) {
+	if len(rows) > 100 {
+		rows = rows[:100]
+	}
+	p := []byte{1, byte(len(rows))}
+	for _, r := range rows {
+		var b [AuctionSummaryRowSize]byte
+		r.ItemRecord[0], r.ItemRecord[1] = 0, 0
+		copy(b[0x00:0xb1], r.ItemRecord[:0xb1])
+		binary.LittleEndian.PutUint32(b[0xe4:0xe8], r.Timestamp)
+		binary.LittleEndian.PutUint32(b[0xe8:0xec], r.UnitPrice)
+		p = append(p, b[:]...)
+	}
+	return p, nil
+}
+
+type AuctionBulkQuoteEntry struct {
+	ID        uint64
+	UnitPrice uint32
+	Count     uint32
+}
+
+// DecodeAuctionBulkQuote parses CMD 1843 (0x733).
+func DecodeAuctionBulkQuote(p []byte) (template uint32, count uint32, err error) {
+	if len(p) < 4 {
+		return 0, 0, fmt.Errorf("short bulk quote request")
+	}
+	template = binary.LittleEndian.Uint32(p[:4])
+	if template == 0 {
+		return 0, 0, fmt.Errorf("zero template in bulk quote")
+	}
+	if len(p) >= 8 {
+		count = binary.LittleEndian.Uint32(p[4:8])
+	}
+	return template, count, nil
+}
+
+// DecodeAuctionBulkBuy parses CMD 1840 (0x730): u64 listingID (8 bytes at 0x14481603b).
+func DecodeAuctionBulkBuy(p []byte) ([]uint64, error) {
+	if len(p) < 8 {
+		return nil, fmt.Errorf("short bulk buy request")
+	}
+	id := binary.LittleEndian.Uint64(p[:8])
+	if id == 0 {
+		return nil, fmt.Errorf("zero id in bulk buy")
+	}
+	return []uint64{id}, nil
+}
+
+// AuctionBulkQuoteAck encodes ACK 1843 (0x733 -> 0x14349ade0).
+func AuctionBulkQuoteAck(template uint32, entries []AuctionBulkQuoteEntry) []byte {
+	if len(entries) > 255 {
+		entries = entries[:255]
+	}
+	p := add32([]byte{1}, template)
+	p = append(p, byte(len(entries)))
+	for _, e := range entries {
+		p = binary.LittleEndian.AppendUint64(p, e.ID)
+		p = add32(p, e.UnitPrice)
+		p = add32(p, e.Count)
+	}
+	return p
+}
+
+// AuctionBulkBuyAck encodes ACK 1840 (0x730 -> 0x1434ba0b0).
+func AuctionBulkBuyAck(firstID uint64, boughtCount uint16, rows [][3]uint32) []byte {
+	if len(rows) > 255 {
+		rows = rows[:255]
+	}
+	p := binary.LittleEndian.AppendUint64([]byte{1}, firstID)
+	p = add16(p, boughtCount)
+	p = append(p, byte(len(rows)))
+	for _, r := range rows {
+		p = add32(add32(add32(p, r[0]), r[1]), r[2])
+	}
+	return p
+}
+
 type AuctionMailboxAttachment struct {
 	ID              uint64
 	Template, Count uint32
 	Gold            uint32
+	ItemRecord      *[CurrentItemRecordSize]byte
 }
 
 func DecodeAuctionMailboxCollect(p []byte) ([]uint64, error) {
@@ -184,6 +367,10 @@ func AuctionMailboxSnapshot(rows []AuctionMailboxAttachment) ([]byte, error) {
 		p = add32(append(p, 0), x.Count)
 		p = append(p, make([]byte, 11)...)
 		item := OrdinaryItem(0, x.Template, x.Count)
+		if x.ItemRecord != nil {
+			item = *x.ItemRecord
+			item[0], item[1] = 0, 0
+		}
 		p = add32(append(p, item[:0xb1]...), 0)
 		p = append(binary.LittleEndian.AppendUint64(p, x.ID), 1)
 	}

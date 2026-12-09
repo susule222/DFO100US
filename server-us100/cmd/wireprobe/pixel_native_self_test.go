@@ -346,7 +346,7 @@ func TestPixelNativeEnemyKOSettlesThroughWorldDispatcher(t *testing.T) {
 	}
 	// Without a witnessed native KO, CMD 681 [617,4,9] must be refused cleanly.
 	out, err := w.handlePixelOpenTrial(ctx, protocol.CmdEventQuery, makeEventCMD(617, 4, 9), at)
-	if err != nil || len(out) != 1 || !bytes.Equal(out[0].Payload, protocol.EventActionRefused(2, 617)) {
+	if err != nil || len(out) != 1 || !bytes.Equal(out[0].Payload, protocol.EventQueryRefused(2, 617)) {
 		t.Fatalf("unwitnessed 617 monster report was not refused: %+v %v", out, err)
 	}
 
@@ -377,7 +377,7 @@ func TestPixelNativeEnemyKOSettlesThroughWorldDispatcher(t *testing.T) {
 	}
 	// Duplicate report for the same consumed KO must be refused.
 	out, err = w.handlePixelOpenTrial(ctx, protocol.CmdEventQuery, makeEventCMD(617, 4, 9), at.Add(400*time.Millisecond))
-	if err != nil || len(out) != 1 || !bytes.Equal(out[0].Payload, protocol.EventActionRefused(2, 617)) {
+	if err != nil || len(out) != 1 || !bytes.Equal(out[0].Payload, protocol.EventQueryRefused(2, 617)) {
 		t.Fatalf("duplicate consumed 617 native KO was not refused: %+v %v", out, err)
 	}
 }

@@ -46,6 +46,43 @@ var ceraShopListings = func() map[uint32]storage.CartLine {
 	return out
 }()
 
+// Full US100 etc/mileageshop.etc product table (216 entries: 16 items + 200 avatars).
+//
+//go:embed mileageshop_us100.json
+var mileageShopCatalogJSON []byte
+
+var mileageShopListings = func() map[uint32]storage.CartLine {
+	var raw struct {
+		Source string     `json:"source"`
+		Rows   [][5]int64 `json:"rows"`
+	}
+	if err := json.Unmarshal(mileageShopCatalogJSON, &raw); err != nil {
+		panic(err)
+	}
+	out := make(map[uint32]storage.CartLine, len(raw.Rows))
+	for _, r := range raw.Rows {
+		pid := uint32(r[0])
+		tid := uint32(r[1])
+		qty := uint32(r[2])
+		mileage := r[3]
+		kind := ""
+		if r[4] == 1 {
+			kind = "avatar"
+		}
+		if qty <= 1 {
+			qty = 0
+		}
+		out[pid] = storage.CartLine{
+			Product:  pid,
+			Template: tid,
+			Mileage:  mileage,
+			Quantity: qty,
+			Kind:     kind,
+		}
+	}
+	return out
+}()
+
 // US100 (r)cerashop.etc, item period or contract, shown states 0/4.
 // Stackable identities verified against list/stackable.lst, not the global equipment/creature namespace.
 var premiumListings = map[uint32]storage.CartLine{

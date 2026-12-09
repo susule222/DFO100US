@@ -140,7 +140,7 @@ func TestUS100SoulExtractionCapturedClick(t *testing.T) {
 		{"full material bag", `{"expert_job":4}`, func(b *inventory.Bag) {
 			b.Items = b.Items[:1]
 			for i := uint16(233); i <= 288; i++ {
-				b.Items = append(b.Items, inventory.BagItem{Slot: i, Template: 2610042, Amount: 1000})
+				b.Items = append(b.Items, inventory.BagItem{Slot: i, Template: 2610042, Amount: inventory.DefaultMaterialStackLimit})
 			}
 		}, 4},
 	} {

@@ -1,0 +1,965 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"dfolan/internal/catalog"
+	"dfolan/internal/character"
+	"dfolan/internal/events"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
+	"dfolan/internal/loot"
+	"dfolan/internal/storage"
+)
+
+func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ext_ev.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ext-event-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "ExtEventsHero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+
+	// 1. Neutral() must NOT emit extended events in NOTI 108 or extended init NOTIs.
+	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.Local)
+	neutralBytes, err := buildActiveEventsPayload(events.Neutral(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cnt := binary.LittleEndian.Uint16(neutralBytes[0:2]); cnt >= 10 {
+		t.Fatalf("expected Neutral() NOTI 108 to omit extended events, got count=%d", cnt)
+	}
+	if initN := w.interactiveEventInitPackets(events.Neutral(), now); len(initN) != 1 { // only 4189
+		t.Fatalf("expected Neutral() init packets to only contain 4189, got %d", len(initN))
+	}
+
+	// 2. DefaultActive() must emit all 19 extended event IDs in NOTI 108 and all init NOTIs.
+	activeBytes, err := buildActiveEventsPayload(pol, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIDs := map[uint16]bool{
+		89: true, 320: true, 390: true, 413: true, 502: true,
+		511: true, 514: true, 516: true, 518: true, 519: true,
+		599: true, 615: true, 616: true, 620: true, 675: true,
+		800: true, 802: true, 852: true, 878: true,
+	}
+	{
+		rd := func(off int) (string, int) {
+			n := int(binary.LittleEndian.Uint32(activeBytes[off : off+4]))
+			return string(activeBytes[off+4 : off+4+n]), off + 4 + n
+		}
+		cnt := int(binary.LittleEndian.Uint16(activeBytes[0:2]))
+		off := 2
+		found := map[uint16]bool{}
+		for i := 0; i < cnt; i++ {
+			id := binary.LittleEndian.Uint16(activeBytes[off : off+2])
+			found[id] = true
+			off += 2
+			hasDetail := activeBytes[off]
+			off++
+			if hasDetail == 0 {
+				continue
+			}
+			off += 2
+			var title, subtitle, desc, notice, link string
+			title, off = rd(off)
+			subtitle, off = rd(off)
+			desc, off = rd(off)
+			off += 8 // timestamps
+			link, off = rd(off)
+			if id == protocol.EventIDDnf17thBirthday && link != "Live/Event/Kor/2022/0804_ThingSSpecialMission/main.xui" {
+				t.Fatalf("event 878 link=%q", link)
+			}
+			notice, off = rd(off)
+			off++ // showOnCalendar
+			if wantIDs[id] {
+				if title != "" {
+					t.Fatalf("event %d NOTI 108 Title=%q, want empty so PVF TitleString is preserved", id, title)
+				}
+				for field, val := range map[string]string{"title": title, "subtitle": subtitle, "desc": desc, "notice": notice} {
+					for i := 0; i < len(val); i++ {
+						if val[i] >= 0x80 {
+							t.Fatalf("event %d NOTI 108 %s contains non-ASCII byte %#x (%q) which garbles under CP437", id, field, val[i], val)
+						}
+					}
+				}
+			}
+		}
+		for id := range wantIDs {
+			if !found[id] {
+				t.Fatalf("missing extended event ID %d in NOTI 108", id)
+			}
+		}
+	}
+
+	initPkts := w.interactiveEventInitPackets(pol, now)
+	wantNotis := map[uint16]int{
+		protocol.NotiEv320DailyGift:     1,
+		protocol.NotiEv511MusicStatus:   20,
+		protocol.NotiEv511MusicSchedule: 9,
+		protocol.NotiEv514Valentine:     38,
+		protocol.NotiEv518HimanStella:   128,
+		protocol.NotiEv519PresentMintai: 72,
+		protocol.NotiEv599AttendanceWar: 14,
+		protocol.NotiEv615JarShop:       28,
+		protocol.NotiEv620WeeklyTime:     8,
+		protocol.NotiEv878Birthday17th:  164,
+		protocol.NotiAradPassMain:       protocol.AradPassStatusBytes,
+		protocol.NotiAradPassExtra:      protocol.AradPassAuxBytes,
+		protocol.NotiNewCharacterPass:   protocol.NewCharacterPassStatusBytes,
+	}
+	gotNotis := map[uint16]int{}
+	for _, p := range initPkts {
+		if p.Kind == 0 {
+			gotNotis[p.ID] = len(p.Payload)
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv514Valentine && len(p.Payload) == 38 {
+			if p.Payload[4] != 4 || p.Payload[5] != 0 || p.Payload[6] != 0xff {
+				t.Fatalf("unexpected initial NOTI 2168 bytes: rem=%d prog=%d last0=%#x", p.Payload[4], p.Payload[5], p.Payload[6])
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) > 0 && p.Payload[0] != 2 {
+			t.Fatalf("expected Ev516 Royal Pass Prefix[0]=2, got %d", p.Payload[0])
+		}
+	}
+	for id, wantLen := range wantNotis {
+		if gotLen, ok := gotNotis[id]; !ok || gotLen != wantLen {
+			t.Fatalf("NOTI %d len=%d (present=%v), want %d", id, gotLen, ok, wantLen)
+		}
+	}
+
+	// 3. Online tick & dungeon clears advance timers/progress and unlock claims.
+	w.eventLastTickAt = now
+	if tickPkts := w.onInteractiveEventTick(pol, now.Add(65*time.Minute)); len(tickPkts) == 0 {
+		t.Fatalf("expected tick after 65m to emit updated NOTI packets")
+	}
+	for i := 0; i < 6; i++ {
+		if clrPkts := w.onInteractiveEventClear(now.Add(66 * time.Minute)); len(clrPkts) == 0 {
+			t.Fatalf("expected dungeon clear %d to emit extended updates", i+1)
+		}
+	}
+
+	// 4. Test CMD 680/681 & CMD 1964 interactive handlers in strictly monotonic time and verify NOTI 14 delivery.
+	assertHasNoti14 := func(label string, pkts []outboundPacket) {
+		t.Helper()
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == 14 {
+				return
+			}
+		}
+		t.Fatalf("%s: expected NOTI 14 inventory update packet, got %+v", label, pkts)
+	}
+	tCmd := now.Add(66 * time.Minute)
+	pkts511Sel, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 0, 4), tCmd)
+	if err != nil {
+		t.Fatalf("511 buff select failed: %v", err)
+	}
+	var saw511Status, saw511VBAdd bool
+	for _, p := range pkts511Sel {
+		if p.Kind == 0 && p.ID == protocol.NotiEv511MusicStatus && len(p.Payload) == 20 {
+			saw511Status = true
+			if binary.LittleEndian.Uint16(p.Payload[0:2]) != 6 ||
+				binary.LittleEndian.Uint16(p.Payload[2:4]) != 4 ||
+				binary.LittleEndian.Uint32(p.Payload[4:8]) != 1<<4 ||
+				p.Payload[8] != 0 ||
+				binary.LittleEndian.Uint16(p.Payload[9:11]) != 0 {
+				t.Fatalf("unexpected NOTI 2132 after buff select: %x", p.Payload)
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiVariousBuffAdd && len(p.Payload) == 17 {
+			saw511VBAdd = true
+			if p.Payload[0] != 1 || binary.LittleEndian.Uint32(p.Payload[1:5]) != 357 || binary.LittleEndian.Uint32(p.Payload[5:9]) != 0 {
+				t.Fatalf("unexpected NOTI 473 after buff 4 select: %x", p.Payload)
+			}
+		}
+	}
+	if !saw511Status || !saw511VBAdd {
+		t.Fatalf("expected NOTI 2132 & NOTI 473 on 511 buff select, got %+v", pkts511Sel)
+	}
+	// Selecting another buff on the same day must be refused.
+	pkts511Dup, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 0, 2), tCmd)
+	if err != nil || len(pkts511Dup) == 0 || pkts511Dup[0].ID != protocol.CmdEventQuery || pkts511Dup[0].Payload[0] != 0 {
+		t.Fatalf("expected second buff select on same day refused, got %+v err=%v", pkts511Dup, err)
+	}
+	// Encore before 75% (step < 15) must also be refused without granting or consuming.
+	pkts511EarlyEncore, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 1), tCmd)
+	if err != nil || len(pkts511EarlyEncore) == 0 || pkts511EarlyEncore[0].ID != protocol.CmdEventQuery || pkts511EarlyEncore[0].Payload[0] != 0 {
+		t.Fatalf("expected early 511 encore refused, got %+v err=%v", pkts511EarlyEncore, err)
+	}
+	// Relogging on same day re-emits active NOTI 473 (357) and NOTI 2132 (selected=4).
+	relog511 := w.interactiveEventInitPackets(pol, tCmd)
+	var relogHas473 bool
+	for _, p := range relog511 {
+		if p.Kind == 0 && p.ID == protocol.NotiVariousBuffAdd && len(p.Payload) == 17 && binary.LittleEndian.Uint32(p.Payload[1:5]) == 357 {
+			relogHas473 = true
+		}
+	}
+	if !relogHas473 {
+		t.Fatalf("expected relog init to re-emit NOTI 473 (357), got %+v", relog511)
+	}
+	// Auto-granted 25% milestone ticket (50061818 x4 in Space 0x2a) and flyers (50061837 in [material] 121..176) from 6 clears.
+	if b, bErr := inventory.ReadBag(w.role.State); bErr != nil || b.Space2A[ev511TicketItem] != 4 || bagTemplateTotal(b, ev511FlyerItem) < 6 {
+		t.Fatalf("expected 4x ev511TicketItem in Space2A and >=6x ev511FlyerItem after 6 clears, got space2a=%d flyer=%d err=%v", b.Space2A[ev511TicketItem], bagTemplateTotal(b, ev511FlyerItem), bErr)
+	} else {
+		for _, it := range b.Items {
+			if it.Template == ev511TicketItem {
+				t.Fatalf("ev511TicketItem %d must live only in Space 0x2a, found in Space 0 slot %d", ev511TicketItem, it.Slot)
+			}
+			if it.Template == ev511FlyerItem && (it.Slot < 121 || it.Slot > 176) {
+				t.Fatalf("ev511FlyerItem %d placed in non-material slot %d, want [121..176]", ev511FlyerItem, it.Slot)
+			}
+		}
+	}
+	// Verify Space 0x2a restore contains Event 518/615/519/511 currencies at slots 8..11 before consumption.
+	if djRestore, djErr := danjiSpaceRestorePayload(w.role.State); djErr != nil {
+		t.Fatalf("danjiSpaceRestorePayload failed: %v", djErr)
+	} else {
+		rows2A := compatDecodeSpace2ARows(t, djRestore)
+		if rows2A[8][0] != ev518CoinItem || rows2A[8][1] == 0 || rows2A[10][0] != ev519MaterialItem || rows2A[10][1] == 0 || rows2A[11] != [2]uint32{ev511TicketItem, 4} {
+			t.Fatalf("expected Space 0x2a slot 8 (%d), slot 10 (%d), slot 11 (%d x4) populated, got %+v", ev518CoinItem, ev519MaterialItem, ev511TicketItem, rows2A)
+		}
+	}
+	pkts518, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(518, 0, 0), tCmd)
+	if err != nil {
+		t.Fatalf("518 purchase failed: %v", err)
+	}
+	assertHasNoti14("518 purchase", pkts518)
+	var saw518Space2A bool
+	for _, p := range pkts518 {
+		if p.Kind == 0 && p.ID == 14 && len(p.Payload) > 0 && p.Payload[0] == 0x2a {
+			saw518Space2A = true
+		}
+	}
+	if !saw518Space2A {
+		t.Fatalf("518 purchase did not emit Space 0x2a NOTI 14 update: %+v", pkts518)
+	}
+	pkts519, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(519, 0, 0), tCmd)
+	if err != nil {
+		t.Fatalf("519 gift failed: %v", err)
+	}
+	assertHasNoti14("519 gift", pkts519)
+	pkts599, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(599, 0, 0), tCmd)
+	if err != nil {
+		t.Fatalf("599 claim failed: %v", err)
+	}
+	assertHasNoti14("599 claim", pkts599)
+	// Free Jar 0 (0-based jarIdx=0) draw: emits NOTI 14, ACK 680 [1, 0, tpl, cnt], NOTI 2151 (free used=1, mask[0]=0, totalDraws=0).
+	pkts615Free, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 0), tCmd)
+	if err != nil {
+		t.Fatalf("615 free jar failed: %v", err)
+	}
+	assertHasNoti14("615 free jar", pkts615Free)
+	var freeAckOK, freeNotiOK bool
+	for _, p := range pkts615Free {
+		if p.Kind == 1 && p.ID == protocol.CmdEventAction && len(p.Payload) == 45 && p.Payload[0] == 1 {
+			sub := binary.LittleEndian.Uint32(p.Payload[5:9])
+			jarIdx := binary.LittleEndian.Uint32(p.Payload[9:13])
+			tpl := binary.LittleEndian.Uint32(p.Payload[13:17])
+			cnt := binary.LittleEndian.Uint32(p.Payload[17:21])
+			if sub == 1 && jarIdx == 0 && tpl != 0 && cnt != 0 {
+				freeAckOK = true
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv615JarShop && len(p.Payload) == 28 {
+			if binary.LittleEndian.Uint32(p.Payload[0:4]) == 0 &&
+				p.Payload[16] == 1 &&
+				binary.LittleEndian.Uint32(p.Payload[20:24]) == 0 {
+				freeNotiOK = true
+			}
+		}
+	}
+	if !freeAckOK || !freeNotiOK {
+		t.Fatalf("615 free jar unexpected packets: ack=%v noti=%v pkts=%+v", freeAckOK, freeNotiOK, pkts615Free)
+	}
+	pkts878, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(878, 0, 1), tCmd)
+	if err != nil {
+		t.Fatalf("878 claim failed: %v", err)
+	}
+	assertHasNoti14("878 claim", pkts878)
+	pkts852, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(852, 0), tCmd)
+	if err != nil {
+		t.Fatalf("852 node claim failed: %v", err)
+	}
+	assertHasNoti14("852 node claim", pkts852)
+	pkts516, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(516, 0, 0), tCmd)
+	if err != nil {
+		t.Fatalf("516 free claim failed: %v", err)
+	}
+	assertHasNoti14("516 free claim", pkts516)
+	// Test Event 516 daily PassCharTab reward (CMD 680 [516, 3] and CMD 681 [516, 5])
+	cmd516Daily := make([]byte, 8)
+	binary.LittleEndian.PutUint32(cmd516Daily[0:4], 516)
+	binary.LittleEndian.PutUint32(cmd516Daily[4:8], 3)
+	pkts516Daily, err := w.handleEventCommand(ctx, protocol.CmdEventAction, cmd516Daily, tCmd)
+	if err != nil {
+		t.Fatalf("516 daily claim failed: %v", err)
+	}
+	assertHasNoti14("516 daily claim", pkts516Daily)
+	var saw516DailyFlags bool
+	for _, p := range pkts516Daily {
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
+			if p.Payload[448] == 1 && p.Payload[750] == 1 {
+				saw516DailyFlags = true
+			}
+		}
+	}
+	if !saw516DailyFlags {
+		t.Fatalf("expected NOTI 2216 Trailer[0]=1 and Trailer[302]=1 after daily claim, got %+v", pkts516Daily)
+	}
+	// Duplicate claim via CMD 681 [516, 5] on same day must be idempotent (no second NOTI 14)
+	pkts516DailyDup, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 5)[:8], tCmd)
+	if err != nil {
+		t.Fatalf("516 daily dup failed: %v", err)
+	}
+	for _, p := range pkts516DailyDup {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("516 duplicate daily claim unexpectedly emitted NOTI 14: %+v", pkts516DailyDup)
+		}
+	}
+	pkts802, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(802, 0, 0), tCmd)
+	if err != nil {
+		t.Fatalf("802 free claim failed: %v", err)
+	}
+	assertHasNoti14("802 free claim", pkts802)
+
+	// Verify Battle Pass custom schedule (NOTI 108 Start/End + EventInitParam) & unlock gating for 802 / 516
+	polPass := pol
+	polPass.BattlePass.BlitzPass = events.BattlePassSchedule{Enabled: true, DurationDays: 45}
+	polPass.BattlePass.AradPass = events.BattlePassSchedule{Enabled: true, StartsAt: "2026-12-01", EndsAt: "2027-01-31"}
+	evBody, err := buildActiveEventsPayload(polPass, now)
+	if err != nil {
+		t.Fatalf("buildActiveEventsPayload: %v", err)
+	}
+	wantBlitzStart, wantBlitzEnd := polPass.BattlePass.BlitzPass.ResolveWindow(now, 0, 0)
+	// ActiveEventEntry for 802 carries StartTime/EndTime and EventInitParam for 802 carries [blitzStart, blitzEnd].
+	wantInitBytes := make([]byte, 10)
+	binary.LittleEndian.PutUint16(wantInitBytes[0:2], uint16(protocol.EventIDNewCharacterPass))
+	binary.LittleEndian.PutUint32(wantInitBytes[2:6], uint32(wantBlitzStart))
+	binary.LittleEndian.PutUint32(wantInitBytes[6:10], uint32(wantBlitzEnd))
+	if !bytes.Contains(evBody, wantInitBytes) {
+		t.Fatalf("NOTI 108 missing custom EventInitParam for 802 (%d..%d)", wantBlitzStart, wantBlitzEnd)
+	}
+	wantCalWin := make([]byte, 8)
+	binary.LittleEndian.PutUint32(wantCalWin[0:4], uint32(wantBlitzStart))
+	binary.LittleEndian.PutUint32(wantCalWin[4:8], uint32(wantBlitzEnd))
+	if !bytes.Contains(evBody, wantCalWin) {
+		t.Fatalf("NOTI 108 missing custom calendar window for 802 (%d..%d)", wantBlitzStart, wantBlitzEnd)
+	}
+
+	// Locking 802 sets NOTI 2104 Control=0 and blocks paid-track claims; unlocking restores Control=1 and allows claim.
+	stPass := w.loadEventUIState(tCmd)
+	stPass.Ext.Ev802XP = 20700
+	stPass.Ext.Ev802PaidSet = true
+	stPass.Ext.Ev802PaidUnlock = false
+	stPass.Ext.Ev802PaidMask = 0
+	stPass.Ext.Ev516XP = 50000
+	stPass.Ext.Ev516TierSet = true
+	stPass.Ext.Ev516Tier = 0
+	stPass.Ext.Ev516PlusMask = 0
+	stPass.Ext.Ev516RoyalMask = 0
+	if err := w.saveEventUIState(stPass); err != nil {
+		t.Fatalf("saveEventUIState: %v", err)
+	}
+	if p802Locked := ev802StatusPacket(stPass.Ext); p802Locked.Payload[0] != 0 {
+		t.Fatalf("expected locked 802 Control=0, got %d", p802Locked.Payload[0])
+	}
+	pkts802PaidBlocked, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(802, 1, 1), tCmd)
+	if err != nil {
+		t.Fatalf("802 locked paid claim err: %v", err)
+	}
+	for _, p := range pkts802PaidBlocked {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("locked 802 paid claim unexpectedly granted NOTI 14")
+		}
+	}
+	pkts516PaidBlocked, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(516, 1, 2), tCmd)
+	if err != nil {
+		t.Fatalf("516 locked plus claim err: %v", err)
+	}
+	for _, p := range pkts516PaidBlocked {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("free-tier 516 plus claim unexpectedly granted NOTI 14")
+		}
+	}
+
+	stPass.Ext.Ev802PaidUnlock = true
+	stPass.Ext.Ev516Tier = 1
+	_ = w.saveEventUIState(stPass)
+	if p802Unlocked := ev802StatusPacket(stPass.Ext); p802Unlocked.Payload[0] != 1 {
+		t.Fatalf("expected unlocked 802 Control=1, got %d", p802Unlocked.Payload[0])
+	}
+	if p516Plus := ev516StatusPacket(stPass.Ext); p516Plus.Payload[0] != 1 {
+		t.Fatalf("expected 516 Plus Prefix[0]=1, got %d", p516Plus.Payload[0])
+	}
+	pkts802PaidOK, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(802, 1, 1), tCmd)
+	if err != nil {
+		t.Fatalf("802 unlocked paid claim err: %v", err)
+	}
+	assertHasNoti14("802 unlocked paid claim", pkts802PaidOK)
+	pkts516PlusOK, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(516, 1, 2), tCmd)
+	if err != nil {
+		t.Fatalf("516 Plus claim err: %v", err)
+	}
+	assertHasNoti14("516 Plus claim", pkts516PlusOK)
+
+	// 5. Event 620 weekly playtime claim via CMD 680 [620, 3, 0] reaches target at >=2h, emits NOTI 14 + NOTI 2162, and ignores duplicate week claims.
+	later := now.Add(130 * time.Minute)
+	w.eventLastTickAt = now.Add(65 * time.Minute)
+	tickLater := w.onInteractiveEventTick(pol, later)
+	var saw620Tick bool
+	for _, p := range tickLater {
+		if p.Kind == 0 && p.ID == protocol.NotiEv620WeeklyTime && len(p.Payload) == 8 {
+			if p.Payload[4] == 0 && p.Payload[5] == 1 {
+				saw620Tick = true
+			}
+		}
+	}
+	if !saw620Tick {
+		t.Fatalf("expected tick at 130m to push NOTI 2162 with unlockedStages=1, got %+v", tickLater)
+	}
+	pkts620, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(uint32(protocol.EventIDWeeklyTimeAttendance), 3, 0), later)
+	if err != nil {
+		t.Fatalf("620 weekly claim failed: %v", err)
+	}
+	assertHasNoti14("620 weekly claim", pkts620)
+	var saw620Claimed bool
+	for _, p := range pkts620 {
+		if p.Kind == 0 && p.ID == protocol.NotiEv620WeeklyTime && len(p.Payload) == 8 && p.Payload[4] == 1 && (p.Payload[6]&1) != 0 {
+			saw620Claimed = true
+		}
+	}
+	if !saw620Claimed {
+		t.Fatalf("expected NOTI 2162 with claimedThisWeek=1 and claimedMask&1!=0, got %+v", pkts620)
+	}
+	pkts620Dup, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(uint32(protocol.EventIDWeeklyTimeAttendance), 3, 0), later)
+	if err != nil {
+		t.Fatalf("620 duplicate claim failed: %v", err)
+	}
+	for _, p := range pkts620Dup {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("620 duplicate claim in same week unexpectedly emitted NOTI 14: %+v", pkts620Dup)
+		}
+	}
+
+	// 6. Event 615 paid coin draws & milestone claim:
+	// First verify refusal when <4 coins for Jar 1 (cost 4 coins), then seed enough coins for 5 paid draws across Jars 1..3 & milestone 0 claim.
+	if _, err := w.grantActivityReward(ctx, "seed_ev615_coin_short", "us100-seed-coin-v1", 0, ev615CoinItem, 2, 0, later.Format("2006-01-02"), 0); err != nil {
+		t.Fatalf("seed 615 short coin failed: %v", err)
+	}
+	pkts615Short, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 1), later)
+	if err != nil {
+		t.Fatalf("615 short coin check failed: %v", err)
+	}
+	if len(pkts615Short) == 0 || pkts615Short[0].Name != "event_615_no_coin" {
+		t.Fatalf("expected event_615_no_coin with only 2 coins for Jar 1 (cost 4), got %+v", pkts615Short)
+	}
+
+	// Seed +19 more coins (total 21): Jar 1(4) + Jar 2(3)*3(9) + Jar 3(5) + leftover 3 coins? No, Jar 1(4) + Jar 2(3)*4(12) + Jar 3(5) = 21! Or let's use exact 2 + 17 = 19 coins:
+	// 1x Jar 1 (4) + 3x Jar 2 (9) + 1x Jar 3 (5) = 18; wait: let's seed 16 coins -> total 18 coins -> 0 left after 5 draws!
+	if _, err := w.grantActivityReward(ctx, "seed_ev615_coin_exact", "us100-seed-coin-v1", 0, ev615CoinItem, 16, 0, later.Format("2006-01-02"), 0); err != nil {
+		t.Fatalf("seed 615 exact coin failed: %v", err)
+	}
+	pkts615Paid, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 1), later)
+	if err != nil {
+		t.Fatalf("615 paid jar 1 failed: %v", err)
+	}
+	var noti14Indices []int
+	ackIdx := -1
+	var paidNotiOK bool
+	for i, p := range pkts615Paid {
+		if p.Kind == 0 && p.ID == 14 {
+			noti14Indices = append(noti14Indices, i)
+		}
+		if p.Kind == 1 && p.ID == protocol.CmdEventAction && ackIdx < 0 {
+			ackIdx = i
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv615JarShop && len(p.Payload) == 28 {
+			if binary.LittleEndian.Uint32(p.Payload[4:8]) != 0 && binary.LittleEndian.Uint32(p.Payload[20:24]) == 1 {
+				paidNotiOK = true
+			}
+		}
+	}
+	if len(noti14Indices) < 2 || ackIdx < 0 || noti14Indices[len(noti14Indices)-1] > ackIdx || !paidNotiOK {
+		t.Fatalf("expected >=2 NOTI 14 packets before event_615_ack and Jar 1 mask/totalDraws=1, got noti14=%v ackIdx=%d paidNotiOK=%v (%+v)", noti14Indices, ackIdx, paidNotiOK, pkts615Paid)
+	}
+	lastNoti14 := pkts615Paid[noti14Indices[len(noti14Indices)-1]].Payload
+	jarPoolTemplates := map[uint32]bool{}
+	for _, entry := range ev615JarPools[1] {
+		jarPoolTemplates[entry.Template] = true
+	}
+	foundJarRewardInNoti14 := false
+	if len(lastNoti14) >= 3 && lastNoti14[0] == 0 {
+		cnt := int(binary.LittleEndian.Uint16(lastNoti14[1:3]))
+		const rowSize = 0xb1
+		for i := 0; i < cnt && 3+(i+1)*rowSize <= len(lastNoti14); i++ {
+			row := lastNoti14[3+i*rowSize : 3+(i+1)*rowSize]
+			tpl := binary.LittleEndian.Uint32(row[2:6])
+			amt := binary.LittleEndian.Uint32(row[6:10])
+			if jarPoolTemplates[tpl] && amt > 0 {
+				foundJarRewardInNoti14 = true
+			}
+		}
+	}
+	if !foundJarRewardInNoti14 {
+		t.Fatalf("expected final NOTI 14 in 615 paid draw to reflect granted jar reward, got %x", lastNoti14)
+	}
+	// Do 3 draws on Jar 2 (cost 3*3=9) and 1 draw on Jar 3 (cost 5) -> 5 total paid draws, 0 coins remaining.
+	for j := 0; j < 3; j++ {
+		if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 2), later); err != nil {
+			t.Fatalf("615 paid jar 2 #%d failed: %v", j+1, err)
+		} else {
+			assertHasNoti14("615 jar 2", pkts)
+		}
+	}
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 3), later); err != nil {
+		t.Fatalf("615 paid jar 3 failed: %v", err)
+	} else {
+		assertHasNoti14("615 jar 3", pkts)
+	}
+	// Claim Event 615 milestone 0 (5 draws -> 50061230)
+	pkts615MS, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 2), later)
+	if err != nil {
+		t.Fatalf("615 milestone claim failed: %v", err)
+	}
+	assertHasNoti14("615 milestone claim", pkts615MS)
+	if bagAfter615, berr := inventory.ReadBag(w.role.State); berr != nil {
+		t.Fatal(berr)
+	} else {
+		leftCoin := bagTemplateTotal(bagAfter615, ev615CoinItem)
+		if leftCoin != 0 {
+			t.Fatalf("expected all 18 Event 615 coins consumed across 5 paid draws, still has %d", leftCoin)
+		}
+	}
+	var msAckOK, msNotiOK bool
+	for _, p := range pkts615MS {
+		if p.Kind == 1 && p.ID == protocol.CmdEventAction && len(p.Payload) >= 17 && p.Payload[0] == 1 {
+			sub := binary.LittleEndian.Uint32(p.Payload[5:9])
+			cnt := binary.LittleEndian.Uint32(p.Payload[9:13])
+			idx0 := binary.LittleEndian.Uint32(p.Payload[13:17])
+			if sub == 2 && cnt == 1 && idx0 == 0 {
+				msAckOK = true
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv615JarShop && len(p.Payload) == 28 {
+			if binary.LittleEndian.Uint32(p.Payload[20:24]) == 5 &&
+				binary.LittleEndian.Uint32(p.Payload[24:28]) == 1 &&
+				binary.LittleEndian.Uint32(p.Payload[8:12]) != 0 &&
+				binary.LittleEndian.Uint32(p.Payload[12:16]) != 0 {
+				msNotiOK = true
+			}
+		}
+	}
+	if !msAckOK || !msNotiOK {
+		t.Fatalf("615 milestone claim unexpected packets: ack=%v noti=%v pkts=%+v", msAckOK, msNotiOK, pkts615MS)
+	}
+
+	// 7. Event 514 lottery draws across day+0..day+2 accumulate >= 6 points and unlock cumulative reward.
+	cmd514 := make([]byte, 18)
+	binary.LittleEndian.PutUint32(cmd514[13:17], 0)
+	cmd514[17] = 1
+	if _, err := w.handleEv514ValentineCommand(ctx, cmd514, later); err != nil {
+		t.Fatalf("514 draw day+0 failed: %v", err)
+	}
+	var last514Day time.Time
+	for dOff := 1; dOff <= 2; dOff++ {
+		dNow := now.AddDate(0, 0, dOff)
+		last514Day = dNow
+		for i := 0; i < 6; i++ {
+			_ = w.onInteractiveEventClear(dNow)
+		}
+		cmd514Day := make([]byte, 18)
+		binary.LittleEndian.PutUint32(cmd514Day[13:17], 0)
+		cmd514Day[17] = 3
+		if _, err := w.handleEv514ValentineCommand(ctx, cmd514Day, dNow); err != nil {
+			t.Fatalf("514 draw day+%d failed: %v", dOff, err)
+		}
+	}
+	cmd514Claim := make([]byte, 18)
+	binary.LittleEndian.PutUint32(cmd514Claim[13:17], 1)
+	cmd514Claim[17] = 0
+	claimPkts514, err := w.handleEv514ValentineCommand(ctx, cmd514Claim, last514Day)
+	if err != nil {
+		t.Fatalf("514 cumulative claim failed: %v", err)
+	}
+	var gotAccumBit bool
+	for _, p := range claimPkts514 {
+		if p.Kind == 0 && p.ID == protocol.NotiEv514Valentine && len(p.Payload) == 38 && p.Payload[22] == 1 {
+			if pts := binary.LittleEndian.Uint16(p.Payload[2:4]); pts != 1 {
+				t.Fatalf("expected Ev514 points deducted by 6 to 1, got %d", pts)
+			}
+			gotAccumBit = true
+		}
+	}
+	if !gotAccumBit {
+		t.Fatalf("expected NOTI 2168 p[22]==1 set after claiming cumulative emoticon")
+	}
+
+	// 8. Verify CMD 1970 (Event 599 dedicated claim), CMD 1405 (Event 320 daily gift without login duplicate), and request_scope retention.
+	for _, cmd := range []uint16{protocol.CmdEv320DailyGift, protocol.CmdEv514Valentine, protocol.CmdEv599AttendanceWar} {
+		if !observedGameRequest(cmd) {
+			t.Fatalf("observedGameRequest(%d) = false, want true", cmd)
+		}
+	}
+	countBagItem := func(tpl uint32) uint32 {
+		t.Helper()
+		curBag, berr := inventory.ReadBag(w.role.State)
+		if berr != nil {
+			t.Fatal(berr)
+		}
+		var n uint32
+		for _, it := range curBag.Items {
+			if it.Template == tpl {
+				n += it.Amount
+			}
+		}
+		return n
+	}
+	if got := countBagItem(ev320GiftItem); got != 0 {
+		t.Fatalf("expected 0x ev320GiftItem before Event 320 claim, got %d", got)
+	}
+	_ = w.onActivityLogin(ctx)
+	if got := countBagItem(ev320GiftItem); got != 0 {
+		t.Fatalf("onActivityLogin unexpectedly auto-granted Event 320 gift %d (count=%d)", ev320GiftItem, got)
+	}
+	dayNext := last514Day.AddDate(0, 0, 1)
+	_ = w.interactiveEventInitPackets(pol, dayNext)
+	w.eventLastTickAt = dayNext
+	_ = w.onInteractiveEventTick(pol, dayNext.Add(65*time.Minute))
+	cmd1970 := make([]byte, 17)
+	binary.LittleEndian.PutUint32(cmd1970[13:17], 1) // weekday 60m
+	pkts599Cmd, err := w.handleEv599AttendanceWarCommand(ctx, cmd1970, dayNext.Add(65*time.Minute))
+	if err != nil {
+		t.Fatalf("CMD 1970 failed: %v", err)
+	}
+	assertHasNoti14("CMD 1970 weekday", pkts599Cmd)
+	pkts320, err := w.handleEv320DailyGiftCommand(ctx, dayNext.Add(65*time.Minute))
+	if err != nil {
+		t.Fatalf("CMD 1405 failed: %v", err)
+	}
+	assertHasNoti14("CMD 1405 daily gift", pkts320)
+	var saw320Noti bool
+	for _, p := range pkts320 {
+		if p.Kind == 0 && p.ID == protocol.NotiEv320DailyGift && len(p.Payload) == 1 && p.Payload[0] == 1 {
+			saw320Noti = true
+		}
+	}
+	if !saw320Noti {
+		t.Fatalf("expected NOTI 1340 claimed=1 from CMD 1405, got %+v", pkts320)
+	}
+	if got := countBagItem(ev320GiftItem); got != 5 {
+		t.Fatalf("expected exactly 5x ev320GiftItem after CMD 1405 claim, got %d", got)
+	}
+	pkts320Dup, err := w.handleEv320DailyGiftCommand(ctx, dayNext.Add(65*time.Minute))
+	if err != nil {
+		t.Fatalf("CMD 1405 duplicate failed: %v", err)
+	}
+	var saw320DupNoti1340 bool
+	for _, p := range pkts320Dup {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("CMD 1405 duplicate on same day unexpectedly emitted NOTI 14: %+v", pkts320Dup)
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv320DailyGift && len(p.Payload) == 1 && p.Payload[0] == 1 {
+			saw320DupNoti1340 = true
+		}
+	}
+	if !saw320DupNoti1340 {
+		t.Fatalf("expected NOTI 1340 claimed=1 on duplicate CMD 1405, got %+v", pkts320Dup)
+	}
+	if got := countBagItem(ev320GiftItem); got != 5 {
+		t.Fatalf("expected ev320GiftItem total unchanged at 5 after duplicate CMD 1405, got %d", got)
+	}
+
+	bag, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count620 uint32
+	for _, it := range bag.Items {
+		if it.Template == ev620WeeklyRewards[0] {
+			count620 += it.Amount
+		}
+	}
+	if count620 != 1 {
+		t.Fatalf("expected exactly 1x Event 620 reward %d in bag, got %d", ev620WeeklyRewards[0], count620)
+	}
+	if len(bag.Items) < 10 {
+		t.Fatalf("expected >=10 distinct reward items granted across extended events, got %d (%+v)", len(bag.Items), bag.Items)
+	}
+
+	// Regression: CMD 681 [617, 14, 5] refusal must return 47-byte ACK 681 (1 + 2 + 4 + 40),
+	// otherwise DFO.exe ACK 681 handler (0x14348b350) overflows, sends CMD 217, and blocks all future SendPacket calls.
+	pkts617Refuse, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(617, 14, 5), later)
+	if err != nil || len(pkts617Refuse) != 1 || pkts617Refuse[0].ID != protocol.CmdEventQuery ||
+		len(pkts617Refuse[0].Payload) != 47 || pkts617Refuse[0].Payload[0] != 0 ||
+		binary.LittleEndian.Uint32(pkts617Refuse[0].Payload[3:7]) != 617 {
+		t.Fatalf("expected 47-byte ACK 681 refusal for CMD 681 [617,14,5], got %+v err=%v", pkts617Refuse, err)
+	}
+}
+
+func TestEv511MusicFestivalTier2AndEncoreFlow(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev511.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev511-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Ev511Hero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.Local)
+	_ = w.interactiveEventInitPackets(pol, now)
+	// Seed legacy pre-fix state (score=10 -> progress=2, buffID=4, lastDay="") and confirm migration cleans buffID & preserves progress.
+	stSeed := w.loadEventUIState(now)
+	stSeed.Ext.Ev511LastDay = ""
+	stSeed.Ext.Ev511Progress = 0
+	stSeed.Ext.Ev511Score = 10
+	stSeed.Ext.Ev511BuffID = 4
+	_ = w.saveEventUIState(stSeed)
+	_ = w.interactiveEventInitPackets(pol, now)
+	stMigrated := w.loadEventUIState(now)
+	if stMigrated.Ext.Ev511Progress != 2 || stMigrated.Ext.Ev511BuffID != 0 {
+		t.Fatalf("expected legacy migration progress=2 buff=0, got progress=%d buff=%d", stMigrated.Ext.Ev511Progress, stMigrated.Ext.Ev511BuffID)
+	}
+
+	// Advance 13 more clears -> progress reaches 15 (75%), unlocking Lv2 buffs, all 3 milestone tickets (12 total), and Encore.
+	for i := 0; i < 13; i++ {
+		_ = w.onInteractiveEventClear(now.Add(time.Minute))
+	}
+	b, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Space2A[ev511TicketItem] != 12 {
+		t.Fatalf("expected 12x milestone tickets in Space2A at 75%% progress, got %d", b.Space2A[ev511TicketItem])
+	}
+	for _, it := range b.Items {
+		if it.Template == ev511TicketItem {
+			t.Fatalf("ev511TicketItem %d must live only in Space 0x2a, found in Space 0 slot %d", ev511TicketItem, it.Slot)
+		}
+		if it.Template == ev511FlyerItem && (it.Slot < 121 || it.Slot > 176) {
+			t.Fatalf("ev511FlyerItem %d placed in non-material slot %d, want [121..176]", ev511FlyerItem, it.Slot)
+		}
+	}
+	flyersBefore := bagTemplateTotal(b, ev511FlyerItem)
+	if flyersBefore < 13 {
+		t.Fatalf("expected >=13x flyers after 13 clears, got %d", flyersBefore)
+	}
+
+	// Lv1 slot 4 must be rejected at Tier 2 (>=75%); Lv2 slot 11 succeeds and emits NOTI 473 (358) & encoreRight=1.
+	tCmd := now.Add(2 * time.Minute)
+	if pktsBad, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 0, 4), tCmd); err != nil || pktsBad[0].Payload[0] != 0 {
+		t.Fatalf("expected Lv1 slot 4 refused at Tier 2, got %+v err=%v", pktsBad, err)
+	}
+	pktsLv2, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 0, 11), tCmd)
+	if err != nil {
+		t.Fatalf("Lv2 buff 11 select failed: %v", err)
+	}
+	var sawStatus11, sawVB358 bool
+	for _, p := range pktsLv2 {
+		if p.Kind == 0 && p.ID == protocol.NotiEv511MusicStatus && len(p.Payload) == 20 {
+			sawStatus11 = true
+			if binary.LittleEndian.Uint16(p.Payload[0:2]) != 15 ||
+				binary.LittleEndian.Uint16(p.Payload[2:4]) != 11 ||
+				binary.LittleEndian.Uint32(p.Payload[4:8]) != 1<<11 ||
+				p.Payload[8] != 1 {
+				t.Fatalf("unexpected NOTI 2132 at Tier 2: %x", p.Payload)
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiVariousBuffAdd && len(p.Payload) == 17 && binary.LittleEndian.Uint32(p.Payload[1:5]) == 358 {
+			sawVB358 = true
+		}
+	}
+	if !sawStatus11 || !sawVB358 {
+		t.Fatalf("expected NOTI 2132 (11) and NOTI 473 (358), got %+v", pktsLv2)
+	}
+
+	// Encore [511, 1]: consumes 4 flyers, emits NOTI 474 (358) and NOTI 2132 with buff=0, usedMask=0, encoreRight=0.
+	pktsEncore, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 1), tCmd)
+	if err != nil {
+		t.Fatalf("511 encore failed: %v", err)
+	}
+	var sawRem358, sawReset2132, sawNoti14 bool
+	for _, p := range pktsEncore {
+		if p.Kind == 0 && p.ID == 14 {
+			sawNoti14 = true
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiVariousBuffRemove && len(p.Payload) == 5 && p.Payload[0] == 1 && binary.LittleEndian.Uint32(p.Payload[1:5]) == 358 {
+			sawRem358 = true
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiEv511MusicStatus && len(p.Payload) == 20 {
+			if binary.LittleEndian.Uint16(p.Payload[2:4]) == 0 &&
+				binary.LittleEndian.Uint32(p.Payload[4:8]) == 0 &&
+				p.Payload[8] == 0 {
+				sawReset2132 = true
+			}
+		}
+	}
+	if !sawNoti14 || !sawRem358 || !sawReset2132 {
+		t.Fatalf("expected NOTI 14, NOTI 474 (358), and reset NOTI 2132 after Encore, got %+v", pktsEncore)
+	}
+	bAfterEncore, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bagTemplateTotal(bAfterEncore, ev511FlyerItem); got != flyersBefore-4 {
+		t.Fatalf("expected 4x flyers consumed by Encore (%d -> %d), got %d", flyersBefore, flyersBefore-4, got)
+	}
+
+	// Immediately pick cooldown buff 8 (352) -> advance 30 dungeon clears -> removes 352 after 30th run.
+	if _, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(511, 0, 8), tCmd); err != nil {
+		t.Fatalf("buff 8 select failed after Encore: %v", err)
+	}
+	var sawCDRemove bool
+	for i := 0; i < 30; i++ {
+		clrPkts := w.onInteractiveEventClear(tCmd)
+		for _, p := range clrPkts {
+			if p.Kind == 0 && p.ID == protocol.NotiVariousBuffRemove && len(p.Payload) == 5 && binary.LittleEndian.Uint32(p.Payload[1:5]) == 352 {
+				sawCDRemove = true
+			}
+		}
+	}
+	if !sawCDRemove {
+		t.Fatalf("expected cooldown buff 8 (352) removal after 30 clears")
+	}
+
+	// Next day keeps usedMask but resets daily selectedBuff=0.
+	nextDay := now.Add(24 * time.Hour)
+	dayInit := w.interactiveEventInitPackets(pol, nextDay)
+	var sawNextDay2132 bool
+	for _, p := range dayInit {
+		if p.Kind == 0 && p.ID == protocol.NotiEv511MusicStatus && len(p.Payload) == 20 {
+			sawNextDay2132 = true
+			if binary.LittleEndian.Uint16(p.Payload[2:4]) != 0 ||
+				binary.LittleEndian.Uint32(p.Payload[4:8]) != 1<<8 {
+				t.Fatalf("expected next-day selectedBuff=0 and usedMask=(1<<8), got %x", p.Payload)
+			}
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiVariousBuffAdd {
+			t.Fatalf("expected no active 511 VariousBuff on next-day login, got %+v", p)
+		}
+	}
+	if !sawNextDay2132 {
+		t.Fatalf("missing NOTI 2132 on next-day login")
+	}
+
+	// Next week resets usedMask=0 and restores encoreRight=1.
+	nextWeek := now.AddDate(0, 0, 7)
+	weekInit := w.interactiveEventInitPackets(pol, nextWeek)
+	var sawNextWeek2132 bool
+	for _, p := range weekInit {
+		if p.Kind == 0 && p.ID == protocol.NotiEv511MusicStatus && len(p.Payload) == 20 {
+			sawNextWeek2132 = true
+			if binary.LittleEndian.Uint16(p.Payload[2:4]) != 0 ||
+				binary.LittleEndian.Uint32(p.Payload[4:8]) != 0 ||
+				p.Payload[8] != 1 {
+				t.Fatalf("expected next-week selectedBuff=0 usedMask=0 encoreRight=1, got %x", p.Payload)
+			}
+		}
+	}
+	if !sawNextWeek2132 {
+		t.Fatalf("missing NOTI 2132 on next-week login")
+	}
+}

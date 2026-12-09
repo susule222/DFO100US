@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 )
 
 const (
@@ -343,7 +344,15 @@ func (db *DB) flushLocked() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, db.path)
+	var renameErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		renameErr = os.Rename(tmp, db.path)
+		if renameErr == nil {
+			return nil
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return renameErr
 }
 
 // ImportSeed loads a seed document (tables of row lists) produced by

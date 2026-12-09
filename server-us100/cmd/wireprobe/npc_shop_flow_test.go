@@ -205,7 +205,7 @@ func TestNPCShopSellRulesBatchAndBuyback(t *testing.T) {
 		Equipment: []inventory.BagEquipment{
 			{Slot: 10, Template: 400090164, Durability: 60, Upgrade: 7},                             // [price]=8000, dur 60/60 -> 1600 gold
 			{Slot: 11, Template: 400090164, Durability: 30},                                         // dur 30/60 -> 800 gold
-			{Slot: 12, Template: 101011213, Durability: 45},                                         // [price]=190800 + [add price]=-190800 = 0 gold (sellable for 0)
+			{Slot: 12, Template: 101011213, Durability: 45},                                         // [price]=190800 + [add price]=-190800, fallback base 190800 from [repair price]=152640 -> 38160 gold
 			{Slot: 13, Template: 400090164, Durability: 60, ItemLock: 1},                            // safety-locked -> refuse 0xeb
 			{Slot: 14, Template: 400090164, Durability: 60, RentalUntil: 9999999999}, // rental -> refuse 0xeb
 			{Slot: 15, Template: 101010938, Durability: 45},                                         // [trade delete] -> refuse 0xeb
@@ -285,8 +285,8 @@ func TestNPCShopSellRulesBatchAndBuyback(t *testing.T) {
 		t.Fatalf("ACK 22 gold=%d, want 11600", gotGold)
 	}
 
-	// 3. Batch / quick-sell: damaged equip (slot 11 -> 800), net-zero Epic (slot 12 -> 0),
-	// partial stack (slot 121 x3 -> 60000), full stack (slot 122 x5 -> 10). Total gain = 60810 -> gold = 72410.
+	// 3. Batch / quick-sell: damaged equip (slot 11 -> 800), fallback-priced Epic (slot 12 -> 38160),
+	// partial stack (slot 121 x3 -> 60000), full stack (slot 122 x5 -> 10). Total gain = 98970 -> gold = 110570.
 	batchPkts, code, err := w.handleNPCShopSell(ctx, nil, []byte("sell-batch-1"), makeNPCSellCMD(2, 15, []protocol.NPCShopSellItem{
 		{Space: 0, Slot: 11, Amount: 1},
 		{Space: 0, Slot: 12, Amount: 1},
@@ -296,8 +296,8 @@ func TestNPCShopSellRulesBatchAndBuyback(t *testing.T) {
 	if err != nil || code != 0 {
 		t.Fatalf("batch sell failed: code=%d err=%v", code, err)
 	}
-	if gotGold := binary.LittleEndian.Uint32(batchPkts[0].Payload[1:5]); gotGold != 72410 {
-		t.Fatalf("batch ACK 22 gold=%d, want 72410", gotGold)
+	if gotGold := binary.LittleEndian.Uint32(batchPkts[0].Payload[1:5]); gotGold != 110570 {
+		t.Fatalf("batch ACK 22 gold=%d, want 110570", gotGold)
 	}
 	if gotCnt := binary.LittleEndian.Uint32(batchPkts[0].Payload[5:9]); gotCnt != 4 {
 		t.Fatalf("batch ACK 22 soldCount=%d, want 4", gotCnt)
@@ -306,8 +306,8 @@ func TestNPCShopSellRulesBatchAndBuyback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if afterBag.Gold != 72410 {
-		t.Fatalf("persisted gold=%d, want 72410", afterBag.Gold)
+	if afterBag.Gold != 110570 {
+		t.Fatalf("persisted gold=%d, want 110570", afterBag.Gold)
 	}
 	if rem := countMaterialInBag(afterBag, 10160931); rem != 7 {
 		t.Fatalf("partial stack 10160931 remaining=%d, want 7", rem)
@@ -316,15 +316,15 @@ func TestNPCShopSellRulesBatchAndBuyback(t *testing.T) {
 		t.Fatalf("fully sold stack 10093974 remaining=%d, want 0", rem)
 	}
 
-	// 4. Sell worn equipment (space 3, slot 14 -> +1600 gold -> 74010).
+	// 4. Sell worn equipment (space 3, slot 14 -> +1600 gold -> 112170).
 	wornPkts, code, err := w.handleNPCShopSell(ctx, nil, []byte("sell-worn-14"), makeNPCSellCMD(2, 15, []protocol.NPCShopSellItem{
 		{Space: 3, Slot: 14, Amount: 1},
 	}), now)
 	if err != nil || code != 0 {
 		t.Fatalf("worn sell failed: code=%d err=%v", code, err)
 	}
-	if gotGold := binary.LittleEndian.Uint32(wornPkts[0].Payload[1:5]); gotGold != 74010 {
-		t.Fatalf("worn sell gold=%d, want 74010", gotGold)
+	if gotGold := binary.LittleEndian.Uint32(wornPkts[0].Payload[1:5]); gotGold != 112170 {
+		t.Fatalf("worn sell gold=%d, want 112170", gotGold)
 	}
 
 	// 5. Query buyback list (CMD 309 -> NOTI 292): 6 entries, newest first (index 0 = worn 400090164, index 5 = +7 400090164).
@@ -343,8 +343,8 @@ func TestNPCShopSellRulesBatchAndBuyback(t *testing.T) {
 	}
 	restoredSlot := binary.LittleEndian.Uint16(bbPkts[0].Payload[1:3])
 	afterBB, _ := inventory.ReadBag(w.role.State)
-	if afterBB.Gold != 72410 {
-		t.Fatalf("gold after buyback=%d, want 72410", afterBB.Gold)
+	if afterBB.Gold != 110570 {
+		t.Fatalf("gold after buyback=%d, want 110570", afterBB.Gold)
 	}
 	foundUpgrade := false
 	for _, eq := range afterBB.Equipment {
@@ -450,5 +450,105 @@ func TestNPCShopSoulAnvilIllusionNPC(t *testing.T) {
 	}
 	if got := countMaterialInBag(afterBag, 50060799); got != 1 {
 		t.Fatalf("Soul Stone 50060799 count=%d, want 1", got)
+	}
+}
+
+func TestNPCShopSellZeroBasePriceEquipmentFallback(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "npc_sell_fallback.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "sell-fallback-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	now := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
+
+	bag := inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Gold:    0,
+		Equipment: []inventory.BagEquipment{
+			{Slot: 10, Template: 15329, Durability: 32},     // 5920
+			{Slot: 11, Template: 15329, Durability: 16},     // 2960
+			{Slot: 12, Template: 100080414, Durability: 40}, // 8400
+			{Slot: 13, Template: 101011213, Durability: 45}, // 38160
+			{Slot: 14, Template: 100300212, Durability: 0},  // 25500
+			{Slot: 15, Template: 100300883, Durability: 0},  // 9100
+			{Slot: 16, Template: 101010938, Durability: 45}, // [trade delete] -> 0xeb
+			{Slot: 17, Template: 100331498, Durability: 0},  // [title name] -> 0xeb
+		},
+	}
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), bag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "FallbackSeller",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, err := inventory.LoadBagRules(filepath.Join("..", "..", "configs", "us100", "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		level:      100,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Catalog: lootCat, BagRules: rules},
+	}
+
+	cases := []struct {
+		name string
+		slot uint16
+		want uint32
+	}{
+		{"15329_full", 10, 5920},
+		{"15329_half", 11, 2960},
+		{"100080414_full", 12, 8400},
+		{"101011213_full", 13, 38160},
+		{"100300212_nodur", 14, 25500},
+		{"100300883_nodur", 15, 9100},
+	}
+	var wantTotal uint32
+	for _, tc := range cases {
+		wantTotal += tc.want
+		pkts, code, serr := w.handleNPCShopSell(ctx, nil, []byte("fallback-"+tc.name), makeNPCSellCMD(2, 15, []protocol.NPCShopSellItem{
+			{Space: 0, Slot: tc.slot, Amount: 1},
+		}), now)
+		if serr != nil || code != 0 {
+			t.Fatalf("%s sell failed: code=0x%x err=%v", tc.name, code, serr)
+		}
+		gotGold := binary.LittleEndian.Uint32(pkts[0].Payload[1:5])
+		if gotGold != wantTotal {
+			t.Fatalf("%s total gold=%d, want %d (delta %d)", tc.name, gotGold, wantTotal, tc.want)
+		}
+	}
+
+	for _, slot := range []uint16{16, 17} {
+		_, code, serr := w.handleNPCShopSell(ctx, nil, []byte{byte(slot), 0xeb}, makeNPCSellCMD(2, 15, []protocol.NPCShopSellItem{
+			{Space: 0, Slot: slot, Amount: 1},
+		}), now)
+		if serr == nil || code != 0xeb {
+			t.Fatalf("unsellable slot %d: want code 0xeb, got 0x%x err=%v", slot, code, serr)
+		}
 	}
 }

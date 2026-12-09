@@ -105,10 +105,6 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		}
 		if len(w.cardPlan.PaidItems) > 0 {
 			rewards.GoldCardCost = w.cardPlan.GoldCardCost
-			rewards.GoldCards[0] = []protocol.CardReward{{Template: 0, Amount: 0}}
-			for _, it := range w.cardPlan.PaidItems {
-				rewards.GoldCards[0] = append(rewards.GoldCards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
-			}
 		}
 		if w.cardPlan.NeoBonusGold > 0 || w.cardPlan.VIPBonusGold > 0 || len(w.cardPlan.NeoItems) > 0 {
 			neoGold := uint64(w.cardPlan.NeoBonusGold) + uint64(w.cardPlan.VIPBonusGold)
@@ -137,6 +133,7 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	plan := []outboundPacket{{"dungeon_play_result", 0, 34, notice}, {"dungeon_clear_experience", 0, 37, experience}, {"dungeon_clear_reward", 0, 35, reward}}
 	if w.level > previousLevel {
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	}
 	if w.quests != nil {
 		available, e := w.availableQuestPayload(ctx)

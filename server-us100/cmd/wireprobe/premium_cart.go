@@ -11,7 +11,7 @@ import (
 	"fmt"
 )
 
-func cartListing(id uint32) (storage.CartLine, bool) {
+func ceraCartListing(id uint32) (storage.CartLine, bool) {
 	if v, ok := ceraEvent.Listings[id]; ok {
 		return v, true
 	}
@@ -24,47 +24,85 @@ func cartListing(id uint32) (storage.CartLine, bool) {
 	v, ok := ceraShopListings[id]
 	return v, ok
 }
-func premiumOrder(p []byte) ([]storage.CartLine, error) {
-	if len(p) < 4 || p[0] != 0 || p[1] != 0 {
-		return nil, fmt.Errorf("unsupported checkout mode")
+
+func cartListing(id uint32) (storage.CartLine, bool) {
+	if v, ok := ceraCartListing(id); ok {
+		return v, true
 	}
-	n := int(binary.LittleEndian.Uint16(p[2:]))
+	v, ok := mileageShopListings[id]
+	return v, ok
+}
+
+func premiumOrderWithMode(p []byte) (byte, []storage.CartLine, error) {
+	if len(p) < 4 || (p[0] != 0 && p[0] != 1) || p[1] != 0 || p[3] > 1 {
+		return 0, nil, fmt.Errorf("unsupported checkout mode")
+	}
+	mode := p[0]
+	n := int(p[2])
 	end := 4 + n*14
-	if n < 1 || n > 10 || len(p) != (end+7)/8*8 || !allZero(p[end:]) {
-		return nil, fmt.Errorf("invalid cart dimensions")
+	if n < 1 || n > 33 || len(p) != (end+7)/8*8 || !allZero(p[end:]) {
+		return mode, nil, fmt.Errorf("invalid cart dimensions")
 	}
 	var out []storage.CartLine
 	for i := 0; i < n; i++ {
 		b := p[4+14*i : 18+14*i]
-		if b[0] != 255 || (b[1] >= 10 && !(n == 1 && b[1] == 255)) {
-			return nil, fmt.Errorf("unsupported gift or item option")
-		}
 		id := binary.LittleEndian.Uint32(b[2:])
-		l, ok := cartListing(id)
-		if !ok {
-			return nil, fmt.Errorf("unverified sale %d", id)
+		var (
+			l  storage.CartLine
+			ok bool
+		)
+		if mode == 1 {
+			l, ok = mileageShopListings[id]
+			if !ok || l.Mileage <= 0 {
+				return mode, nil, fmt.Errorf("unverified sale %d", id)
+			}
+		} else {
+			l, ok = ceraCartListing(id)
+			if !ok || l.Mileage != 0 {
+				return mode, nil, fmt.Errorf("unverified sale %d", id)
+			}
 		}
-		// Avatar purchases carry chosen stat option bytes in b[6..13];
-		// non-avatar stackable/contract items must keep b[6..13] zero.
-		if l.Kind != "avatar" && !allZero(b[6:]) {
-			return nil, fmt.Errorf("unsupported gift or item option")
+		validPeriod := b[1] < 10 || b[1] == 255
+		if l.Kind == "avatar" {
+			if !validPeriod {
+				return mode, nil, fmt.Errorf("unsupported gift or item option")
+			}
+		} else {
+			checkoutLine := b[0] == 255 && validPeriod
+			quickBuyLine := n == 1 && b[0] == 0 && b[1] == 0
+			if (!checkoutLine && !quickBuyLine) || !allZero(b[6:]) {
+				return mode, nil, fmt.Errorf("unsupported gift or item option")
+			}
 		}
 		out = append(out, l)
 	}
-	return out, nil
+	return mode, out, nil
 }
+
+func premiumOrder(p []byte) ([]storage.CartLine, error) {
+	_, out, err := premiumOrderWithMode(p)
+	return out, err
+}
+
 func allZero(b []byte) bool { return bytes.Count(b, []byte{0}) == len(b) }
 
 // ACK64 uses one result per line, with 1-based position and total.
-func cartAck(id uint32, reason uint16, index, total int) []byte {
+func cartAckMode(id uint32, reason uint16, index, total int, mode byte) []byte {
 	p := neoShopAck(id, reason)
 	offset := 10
 	if reason != 0 {
+		p[3] = mode
 		offset += 2
+	} else {
+		p[1] = mode
 	}
 	binary.LittleEndian.PutUint32(p[offset:], uint32(index+1))
 	binary.LittleEndian.PutUint32(p[offset+4:], uint32(total))
 	return p
+}
+
+func cartAck(id uint32, reason uint16, index, total int) []byte {
+	return cartAckMode(id, reason, index, total, 0)
 }
 
 // inventoryExpandTarget maps inventory expansion ticket templates to the
@@ -142,12 +180,13 @@ func vaultUpgradeTarget(template uint32) (byte, uint16, bool) {
 		return vaultUpgradeSafe1, inventory.MaxPersonalVaultSlots, true
 	}
 
-	// Personal Safe II (0x142a3f4ab..0x142a3f514: 10333724 unlock, 10333160..10333174 tiers 1..15)
+	// Personal Safe II (0x142a3f4ab..0x142a3f514: 10333724 upgrades 8->24,
+	// 10333160..10333174 upgrade tiers 1..15 -> 40..264).
 	if template == 10333724 {
-		return vaultUpgradeSafe2, 8, true
+		return vaultUpgradeSafe2, 24, true
 	}
 	if template >= 10333160 && template <= 10333174 {
-		tier := uint16(template-10333160) + 1
+		tier := uint16(template-10333160) + 2
 		return vaultUpgradeSafe2, 8 + tier*16, true
 	}
 
@@ -192,7 +231,14 @@ func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.Cart
 				hasActivity = true
 				continue
 			}
-			if l.Kind == "avatar" {
+			if l.Kind == "avatar" ||
+				inventory.IsCreatureTemplate(l.Template) ||
+				inventory.IsCreatureArtifactTemplate(l.Template) ||
+				inventory.IsCreatureStackableTemplate(l.Template) ||
+				inventory.IsInsigniaTemplate(l.Template) ||
+				inventory.IsFlagGemTemplate(l.Template) ||
+				inventory.IsTalismanTemplate(l.Template) ||
+				inventory.IsRuneTemplate(l.Template) {
 				continue
 			}
 			if _, ok := inventoryExpandTarget(l.Template); ok {
@@ -263,12 +309,71 @@ func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.Cart
 			if qty == 0 {
 				qty = 1
 			}
-			var slots uint16
-			b, slots, e = b.Add(local, r, l.Template, qty)
-			if e != nil {
-				return nil, nil, e
+			repeatTemplate := func(tid, count uint32) []uint32 {
+				ids := make([]uint32, int(count))
+				for idx := range ids {
+					ids[idx] = tid
+				}
+				return ids
 			}
-			del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "slot": slots})
+			switch {
+			case inventory.IsCreatureTemplate(l.Template):
+				var slots []uint16
+				b, slots, e = b.AddCreatures(repeatTemplate(l.Template, qty))
+				if e != nil {
+					return nil, nil, e
+				}
+				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "creature_slot": slots[0]})
+			case inventory.IsCreatureArtifactTemplate(l.Template):
+				var slots []uint16
+				b, slots, e = b.AddCreatureArtifacts(repeatTemplate(l.Template, qty))
+				if e != nil {
+					return nil, nil, e
+				}
+				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "artifact_slot": slots[0]})
+			case inventory.IsCreatureStackableTemplate(l.Template):
+				var slot uint16
+				b, slot, e = b.AddCreatureItems(l.Template, qty)
+				if e != nil {
+					return nil, nil, e
+				}
+				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "creature_item_slot": slot})
+			case inventory.IsInsigniaTemplate(l.Template):
+				var slots []uint16
+				b, slots, e = b.AddInsignias(repeatTemplate(l.Template, qty))
+				if e != nil {
+					return nil, nil, e
+				}
+				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "insignia_slot": slots[0]})
+			case inventory.IsFlagGemTemplate(l.Template):
+				var slot uint16
+				b, slot, e = b.AddGems(l.Template, qty)
+				if e != nil {
+					return nil, nil, e
+				}
+				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "gem_slot": slot})
+			case inventory.IsTalismanTemplate(l.Template):
+				var slots []uint16
+				b, slots, e = b.AddTalismans(repeatTemplate(l.Template, qty))
+				if e != nil {
+					return nil, nil, e
+				}
+				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "talisman_slot": slots[0]})
+			case inventory.IsRuneTemplate(l.Template):
+				var slots []uint16
+				b, slots, e = b.AddRunes(l.Template, qty)
+				if e != nil {
+					return nil, nil, e
+				}
+				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "rune_slot": slots[0]})
+			default:
+				var slots uint16
+				b, slots, e = b.Add(local, r, l.Template, qty)
+				if e != nil {
+					return nil, nil, e
+				}
+				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "slot": slots})
+			}
 		}
 		if hasActivity {
 			if _, e := protocol.US224InventoryUpdate(b.Rows()); e != nil {

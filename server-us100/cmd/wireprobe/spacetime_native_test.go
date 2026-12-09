@@ -77,6 +77,7 @@ func TestSpacetimeNativeFinaleRouteAndRealBoxGrant(t *testing.T) {
 	pos := storage.WorldPosition{Town: 39, Area: 0, X: 2210, Y: 246}
 	baseWorld := catalog.WorldCatalog{Source: v.catalog.Source, Areas: map[string]catalog.WorldArea{
 		catalog.AreaKey(39, 0): {Town: 39, Area: 0, Walkable: [][4]int32{{16, 176, 3540, 280}}},
+		catalog.AreaKey(40, 0): {Town: 40, Area: 0, Walkable: [][4]int32{{16, 176, 3540, 400}}},
 	}}
 	w := &worldSession{account: account, role: role, level: 100, state: storage.WorldState{Position: pos}, eventsPath: eventsPath, dungeons: &v.catalog,
 		spacetime: v, characters: &character.Service{Store: s}, service: &world.Service{Store: s, Catalog: baseWorld},
@@ -123,14 +124,16 @@ func TestSpacetimeNativeFinaleRouteAndRealBoxGrant(t *testing.T) {
 		t.Fatal("accepted from an unpaired client candidate")
 	}
 	v.client = window
-	w.state.Position.X = 3300
-	if _, err := w.handleSpacetimeQuest(ctx, intro, storage.SpacetimeQuestAccept, now); err == nil {
-		t.Fatal("accepted remotely in Hendon")
+	// Remote accept from Quest Book (e.g. West Coast) is valid for [special] account quest 12601,
+	// while [meet npc] 100001529 still requires Hendon Myre (Town 39, Area 0).
+	w.state.Position = storage.WorldPosition{Town: 40, Area: 0, X: 1701, Y: 346}
+	if p := call(intro, storage.SpacetimeQuestAccept); p[0].ID != 31 {
+		t.Fatal("missing native accept ACK from remote town")
+	}
+	if _, err := w.handleSpacetimeQuest(ctx, intro, storage.SpacetimeQuestMeet, now); err == nil {
+		t.Fatal("met Hendon Traveler from another town")
 	}
 	w.state.Position = pos
-	if p := call(intro, storage.SpacetimeQuestAccept); p[0].ID != 31 {
-		t.Fatal("missing native accept ACK")
-	}
 	call(intro, storage.SpacetimeQuestMeet)
 	call(intro, storage.SpacetimeQuestHandIn)
 	if bag, err := inventory.ReadBag(w.role.State); err != nil || bag.Gold != 100 {

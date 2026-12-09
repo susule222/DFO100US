@@ -114,12 +114,56 @@ func InventoryExpandNoti(expandedSlots uint16) []byte {
 	return add16(add16(nil, 12), expandedSlots)
 }
 
+// CmdUseLevelUpTicket is CMD 410 (0x019a), sent by DFO_unpacked.exe (0x1448b7f40)
+// when right-clicking a [level up ticket] stackable in the bag:
+//   u16 slot, u8 container (0 = ordinary inventory).
+const CmdUseLevelUpTicket uint16 = 410
+
+type LevelUpTicketRequest struct {
+	Slot      uint16
+	Container byte
+}
+
+// DecodeLevelUpTicket decodes CMD 410 (u16 slot, u8 container + zero padding).
+func DecodeLevelUpTicket(p []byte) (LevelUpTicketRequest, error) {
+	if len(p) != 3 && len(p) != 8 && len(p) != 16 {
+		return LevelUpTicketRequest{}, fmt.Errorf("level-up ticket requires 3, 8, or 16 bytes, got %d", len(p))
+	}
+	for _, b := range p[3:] {
+		if b != 0 {
+			return LevelUpTicketRequest{}, fmt.Errorf("unexpected level-up ticket padding")
+		}
+	}
+	return LevelUpTicketRequest{
+		Slot:      binary.LittleEndian.Uint16(p[:2]),
+		Container: p[2],
+	}, nil
+}
+
+// LevelUpTicketSuccess encodes ACK 410 (0x019a), verified at DFO_unpacked.exe 0x1434bc5f0:
+//   u8 result=1, u16 slot, u8 container, u64 expGain, u16 spGain, u16 tpGain.
+func LevelUpTicketSuccess(slot uint16, container byte, expGain uint64, spGain, tpGain uint16) []byte {
+	out := make([]byte, 16)
+	out[0] = 1
+	binary.LittleEndian.PutUint16(out[1:3], slot)
+	out[3] = container
+	binary.LittleEndian.PutUint64(out[4:12], expGain)
+	binary.LittleEndian.PutUint16(out[12:14], spGain)
+	binary.LittleEndian.PutUint16(out[14:16], tpGain)
+	return out
+}
+
+// LevelUpTicketRefused encodes ACK 410 failure (result=0, u16 errorCode), verified at 0x1434bc9d0.
+func LevelUpTicketRefused(code uint16) []byte {
+	return add16([]byte{0}, code)
+}
+
 // us224AvatarList encodes US224 space 1 (Avatar Inventory) rows.
 // Native readers NOTI13 (0x1434fc9c5/0x1434fc9e7) and NOTI14 (0x1435109e5/0x143510a08)
 // both call 0x143a4cd70 and 0x143a4cdb0 -> 0x144e6eda0 after every 0xb1-byte row:
 // each reads a u32 byte-length followed by that many bytes (emblem sockets + avatar extra).
 // Writing two u32(0) trailers yields exact 185-byte (0xb1+8) aligned avatar rows.
-func us224AvatarList(header []byte, rows [][CurrentItemRecordSize]byte) ([]byte, error) {
+func us224AvatarList(header []byte, rows [][CurrentItemRecordSize]byte, emblems map[uint16]AvatarEmblemSockets) ([]byte, error) {
 	const size = 0xb1
 	if len(rows) > 65535 {
 		return nil, fmt.Errorf("too many inventory rows")
@@ -138,7 +182,11 @@ func us224AvatarList(header []byte, rows [][CurrentItemRecordSize]byte) ([]byte,
 			}
 		}
 		p = append(p, r[:size]...)
-		p = add32(p, 0) // 0x143a4cd70: emblem socket payload length = 0
+		if em, ok := emblems[slot]; ok && em.HasAny() {
+			p = append(p, em.EncodeTrailer()...) // 0x143a4cd70: u32(30) + 5*(u16 color, u32 emblem)
+		} else {
+			p = add32(p, 0) // 0x143a4cd70: emblem socket payload length = 0
+		}
 		p = add32(p, 0) // 0x143a4cdb0: avatar extra payload length = 0
 	}
 	return p, nil
@@ -150,13 +198,13 @@ func US224AvatarRestore(capacity uint16, rows [][CurrentItemRecordSize]byte) ([]
 	if capacity == 0 {
 		capacity = 280
 	}
-	return us224AvatarList(add16([]byte{1}, capacity), rows)
+	return us224AvatarList(add16([]byte{1}, capacity), rows, nil)
 }
 
 // US224AvatarUpdate encodes NOTI14 space 1 (live online Avatar Inventory update):
 // u8 space=1, u16 count, count * (0xb1 + 8) bytes (0x14351074b..0x143510a08).
 func US224AvatarUpdate(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
-	return us224AvatarList([]byte{1}, rows)
+	return us224AvatarList([]byte{1}, rows, nil)
 }
 
 // US224TalismanRestore encodes NOTI13 space 0x2b (Talisman & Rune Inventory / 护石栏):
@@ -265,7 +313,7 @@ func CreatureInfoList(entries []CreatureInfoEntry) []byte {
 // readers: 0xb1 bytes; two length-prefixed extras for an avatar template.
 // The inventory layer keeps avatars, ordinary equipment, and worn talismans
 // (slots 33..35 = 0x21..0x23) in disjoint slots.
-func us224WornList(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
+func us224WornList(rows [][CurrentItemRecordSize]byte, emblems map[uint16]AvatarEmblemSockets) ([]byte, error) {
 	const size = 0xb1
 	if len(rows) > 65535 {
 		return nil, fmt.Errorf("too many inventory rows")
@@ -289,7 +337,11 @@ func us224WornList(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
 		p = append(p, r[:size]...)
 		tpl := binary.LittleEndian.Uint32(r[2:])
 		if slot <= 11 && tpl != 0 && tpl != 0xffffffff {
-			p = add32(p, 0)
+			if em, ok := emblems[slot]; ok && em.HasAny() {
+				p = append(p, em.EncodeTrailer()...)
+			} else {
+				p = add32(p, 0)
+			}
 			p = add32(p, 0)
 		}
 	}
@@ -297,11 +349,11 @@ func us224WornList(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
 }
 
 func US224WornRestore(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
-	return us224WornList(rows)
+	return us224WornList(rows, nil)
 }
 
 func US224WornUpdate(rows [][CurrentItemRecordSize]byte) ([]byte, error) {
-	return us224WornList(rows)
+	return us224WornList(rows, nil)
 }
 
 func US224InventorySpaceUpdate(space byte, rows [][CurrentItemRecordSize]byte) ([]byte, error) {

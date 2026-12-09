@@ -258,7 +258,7 @@ func stackUpdate(bag inventory.Bag, slots ...uint16) ([]byte, error) {
 
 func (w *worldSession) handleLotus(ctx context.Context, cmd uint16, body []byte, now time.Time) ([]outboundPacket, error) {
 	season, active := w.lotusSeason(w.eventPolicy(), now)
-	refused := []outboundPacket{{"event_618_lotus_refused", 1, cmd, protocol.EventActionRefused(2, protocol.EventIDLotus)}}
+	refused := []outboundPacket{{"event_618_lotus_refused", 1, cmd, protocol.EventCommandRefused(cmd, 2, protocol.EventIDLotus)}}
 	if !active || cmd != protocol.CmdEventQuery || w.activeDungeon != nil || w.inTutorial || w.selectingDungeon {
 		return refused, nil
 	}

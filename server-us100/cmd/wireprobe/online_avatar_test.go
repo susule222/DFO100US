@@ -104,13 +104,13 @@ func TestOnlineAvatarGrantPushAndEquip(t *testing.T) {
 	if avatarPkt == nil {
 		t.Fatalf("missing NOTI14 space 1 avatar push; got %d packets", len(packets))
 	}
-	if binary.LittleEndian.Uint16(avatarPkt[1:3]) != 3 || len(avatarPkt) != 3+3*(177+8) {
+	if binary.LittleEndian.Uint16(avatarPkt[1:3]) != 3 || len(avatarPkt) != 3+3*(177+8+protocol.AvatarEmblemTrailerSize) {
 		t.Fatalf("unexpected US224 NOTI14 space 1 layout: len=%d", len(avatarPkt))
 	}
 
-	// Verify NOTI13 login restore payload for space 1 (177 + 8 bytes per avatar row)
+	// Verify NOTI13 login restore payload for space 1 (177 + 8 + 30 bytes per default-socketed avatar row)
 	restore, err := inventory.AvatarPayload(w.role.State)
-	if err != nil || restore[0] != 1 || binary.LittleEndian.Uint16(restore[1:3]) != inventory.AvatarBagCapacity || binary.LittleEndian.Uint16(restore[3:5]) != 3 || len(restore) != 5+3*(177+8) {
+	if err != nil || restore[0] != 1 || binary.LittleEndian.Uint16(restore[1:3]) != inventory.AvatarBagCapacity || binary.LittleEndian.Uint16(restore[3:5]) != 3 || len(restore) != 5+3*(177+8+protocol.AvatarEmblemTrailerSize) {
 		t.Fatalf("unexpected NOTI13 space 1 restore: err=%v len=%d", err, len(restore))
 	}
 

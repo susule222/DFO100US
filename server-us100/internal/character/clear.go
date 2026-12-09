@@ -189,13 +189,14 @@ func aggregateRunKills(kills []storage.MonsterRunKill) (uint64, [4]uint32, []pro
 	killExp := make([]protocol.MonsterKillExp, 0, len(kills))
 	for _, k := range kills {
 		total += k.Gain
+		combatRank := protocol.CombatMonsterRank(k.Rank)
 		switch {
-		case k.Rank == 3:
+		case combatRank == 3:
 			rankSums[3] += k.Gain
 			bossCount++
-		case k.Rank == 1:
+		case combatRank == 1:
 			rankSums[1] += k.Gain
-		case k.Rank == 2 || k.Named:
+		case combatRank == 2 || k.Named:
 			rankSums[2] += k.Gain
 		default:
 			rankSums[0] += k.Gain

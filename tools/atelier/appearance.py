@@ -118,6 +118,13 @@ def picture(pack, stamp, size, name, frame, palette=0):
         return im, x, y
 
 
+_ADDITIVE_SUFFIX_RE = re.compile(r'^[a-z]*f[0-9]*$')
+
+
+def _is_additive_suffix(suffix):
+    return bool(suffix and _ADDITIVE_SUFFIX_RE.fullmatch(suffix.lower()))
+
+
 def _is_opaque_black_glow(im):
     """Detect DNF additive (LinearDodge) aura/effect sprites that use opaque black as transparent."""
     w, h = im.size
@@ -125,7 +132,93 @@ def _is_opaque_black_glow(im):
         return False
     corners = [im.getpixel((0, 0)), im.getpixel((w - 1, 0)), im.getpixel((0, h - 1)), im.getpixel((w - 1, h - 1))]
     black_opaque = sum(1 for r, g, b, a in corners if a >= 240 and r <= 18 and g <= 18 and b <= 18)
-    return black_opaque >= 3
+    if black_opaque >= 3:
+        return True
+    px = im.load()
+    edge_total = 0
+    edge_black = 0
+    max_bright = 0
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            if a == 0:
+                continue
+            mb = r if r >= g else g
+            if b > mb:
+                mb = b
+            if mb > max_bright:
+                max_bright = mb
+            if (
+                x == 0 or y == 0 or x == w - 1 or y == h - 1
+                or px[x - 1, y][3] == 0 or px[x + 1, y][3] == 0
+                or px[x, y - 1][3] == 0 or px[x, y + 1][3] == 0
+            ):
+                edge_total += 1
+                if a >= 240 and mb <= 24:
+                    edge_black += 1
+    return edge_total >= 12 and (edge_black / edge_total) >= 0.80 and max_bright >= 50
+
+
+def _axis_trim_bounds(alpha_img):
+    """Return trimmed (x0, y0, x1, y1) dropping tiny isolated stray specks separated by large gaps."""
+    w, h = alpha_img.size
+    px = alpha_img.load()
+    x0, y0, x1, y1 = 0, 0, w, h
+    changed = True
+    while changed:
+        changed = False
+        col_counts = [sum(1 for y in range(y0, y1) if px[x, y] > 0) for x in range(x0, x1)]
+        runs = []
+        i = 0
+        while i < len(col_counts):
+            if col_counts[i] > 0:
+                s = i
+                while i < len(col_counts) and col_counts[i] > 0:
+                    i += 1
+                runs.append((s, i - 1, sum(col_counts[s:i])))
+            else:
+                i += 1
+        if len(runs) >= 2:
+            if runs[0][2] <= 6 and (runs[1][0] - runs[0][1] - 1) >= 20:
+                x0 = x0 + runs[1][0]
+                changed = True
+                continue
+            if runs[-1][2] <= 6 and (runs[-1][0] - runs[-2][1] - 1) >= 20:
+                x1 = x0 + runs[-2][1] + 1
+                changed = True
+                continue
+        row_counts = [sum(1 for x in range(x0, x1) if px[x, y] > 0) for y in range(y0, y1)]
+        runs = []
+        i = 0
+        while i < len(row_counts):
+            if row_counts[i] > 0:
+                s = i
+                while i < len(row_counts) and row_counts[i] > 0:
+                    i += 1
+                runs.append((s, i - 1, sum(row_counts[s:i])))
+            else:
+                i += 1
+        if len(runs) >= 2:
+            if runs[0][2] <= 6 and (runs[1][0] - runs[0][1] - 1) >= 20:
+                y0 = y0 + runs[1][0]
+                changed = True
+                continue
+            if runs[-1][2] <= 6 and (runs[-1][0] - runs[-2][1] - 1) >= 20:
+                y1 = y0 + runs[-2][1] + 1
+                changed = True
+                continue
+    return x0, y0, x1, y1
+
+
+def _trim_stray_specks(im):
+    x0, y0, x1, y1 = _axis_trim_bounds(im.getchannel('A'))
+    if (x0, y0, x1, y1) != (0, 0, im.width, im.height) and x1 > x0 and y1 > y0:
+        trimmed = im.crop((x0, y0, x1, y1))
+        bb = trimmed.getbbox()
+        if bb:
+            return trimmed.crop(bb), x0 + bb[0], y0 + bb[1]
+        return trimmed, x0, y0
+    return im, 0, 0
 
 
 def _composite_additive(canvas, src, pos):
@@ -186,6 +279,9 @@ class Stage:
         self.ward = ward
         self.source = source
         self.assets = ItemIcons(ward.packs, getattr(ward, 'extra_packs', ()))
+        self.last_anchor = None
+        self.last_skin_rect = None
+        self.last_outfit_rect = None
 
     def sync_sources(self, ward, source):
         self.ward = ward
@@ -217,38 +313,45 @@ class Stage:
         errors = []
         seen = set()
 
-        def add(path, num, z, dx, dy, optional=False, palette=0, is_aura=False):
-            key = (path, num, z, dx, dy, palette, is_aura)
+        def add(path, num, z, dx, dy, optional=False, palette=0, is_aura=False, additive_hint=False, is_skin=False):
+            key = (path, num, z, dx, dy, palette, is_aura, additive_hint, is_skin)
             if key in seen:
                 return True
             try:
                 im, x, y = self.sprite(path, num, palette)
                 seen.add(key)
-                additive = is_aura and _is_opaque_black_glow(im)
+                additive = bool(additive_hint) or (is_aura and _is_opaque_black_glow(im))
                 if additive:
                     sr, sg, sb, _ = im.split()
                     lum = ImageChops.lighter(ImageChops.lighter(sr, sg), sb)
-                    bb = lum.getbbox()
+                    bb = lum.point(lambda p: 255 if p > 10 else 0).getbbox() or lum.getbbox()
                 else:
                     bb = im.getbbox()
                 if bb:
-                    layers.append((z, im.crop(bb), x + dx + bb[0], y + dy + bb[1], additive))
+                    cropped = im.crop(bb)
+                    lx = x + dx + bb[0]
+                    ly = y + dy + bb[1]
+                    if not is_aura and not is_skin and (cropped.width > 120 or cropped.height > 120):
+                        cropped, tx, ty = _trim_stray_specks(cropped)
+                        lx += tx
+                        ly += ty
+                    layers.append((z, cropped, lx, ly, additive, is_skin))
                 return True
             except (OSError, ValueError, KeyError, IndexError, struct.error, zlib.error) as exc:
                 if not optional:
                     errors.append(f'{PurePosixPath(path).name}: {exc}')
                 return False
 
-        def stand(path, z, optional=False, palette=0):
-            return add(path, pose['Frame'], z, pose['X'], pose['Y'], optional, palette)
+        def stand(path, z, optional=False, palette=0, additive_hint=False, is_skin=False):
+            return add(path, pose['Frame'], z, pose['X'], pose['Y'], optional, palette, additive_hint=additive_hint, is_skin=is_skin)
 
-        def try_candidates(candidates, z, err_label):
+        def try_candidates(candidates, z, err_label, additive_hint=False, is_skin=False):
             for path, pal in candidates:
-                if stand(path, z, True, pal):
+                if stand(path, z, True, pal, additive_hint=additive_hint, is_skin=is_skin):
                     return True
             # Emit detailed error from primary candidate
             if candidates:
-                stand(candidates[0][0], z, False, candidates[0][1])
+                stand(candidates[0][0], z, False, candidates[0][1], additive_hint=additive_hint, is_skin=is_skin)
             elif err_label:
                 errors.append(err_label)
             return False
@@ -307,7 +410,7 @@ class Stage:
                             for bname in (f'{prefix}_{stem}{base_var}{suffix}.img', f'{stem}{base_var}{suffix}.img',
                                           f'(tn){prefix}_{stem}{base_var}{suffix}.img', f'(tn){stem}{base_var}{suffix}.img'):
                                 candidates.append((f'{folder}/{bname}', c_num))
-                    if not any(stand(p, s['Z'], True, pal) for p, pal in candidates):
+                    if not any(stand(p, s['Z'], True, pal, additive_hint=_is_additive_suffix(suffix)) for p, pal in candidates):
                         errors.append(f'{stem}{var}{suffix}.img：未找到或无法读取此职业的武器图层')
                     continue
                 elif slot == 'skin' and tag == 'body':
@@ -318,7 +421,7 @@ class Stage:
                         candidates.append((template % (100 * v_num), c_num))
                     if v_num == 0 and c_num > 0:
                         candidates.append((template.replace('%04d', '0000'), c_num))
-                    if try_candidates(candidates, s['Z'], ''):
+                    if try_candidates(candidates, s['Z'], '', is_skin=True):
                         skin = True
                     continue
                 else:
@@ -338,34 +441,35 @@ class Stage:
                     if c_num > 0:
                         candidates.append((f'{folder}/{prefix}_{stem}{base_var}{suffix}.img', c_num))
                         candidates.append((f'{folder}/(tn){prefix}_{stem}{base_var}{suffix}.img', c_num))
-                    try_candidates(candidates, s['Z'], '')
+                    try_candidates(candidates, s['Z'], '', additive_hint=_is_additive_suffix(suffix), is_skin=(target_slot == 'skin' and suffix in ('', 'a', 'body')))
 
         if not skin:
-            stand(template.replace('%04d', '0000'), 1000)
+            stand(template.replace('%04d', '0000'), 1000, is_skin=True)
         if not layers:
             raise ValueError('没有能绘制的站姿图层')
+        skin_layers = [v for v in layers if v[5]]
         body_layers = [v for v in layers if not v[4] and abs(v[0]) < 10000]
-        ref_layers = body_layers or layers
-        bleft = min(x for _, im, x, y, _ in ref_layers)
-        btop = min(y for _, im, x, y, _ in ref_layers)
-        bright = max(x + im.width for _, im, x, y, _ in ref_layers)
-        bbottom = max(y + im.height for _, im, x, y, _ in ref_layers)
+        ref_layers = skin_layers or body_layers or layers
+        sleft = min(x for _, im, x, y, _, _ in ref_layers)
+        stop = min(y for _, im, x, y, _, _ in ref_layers)
+        sright = max(x + im.width for _, im, x, y, _, _ in ref_layers)
+        sbottom = max(y + im.height for _, im, x, y, _, _ in ref_layers)
 
-        left = min(x for _, im, x, y, _ in layers)
-        top = min(y for _, im, x, y, _ in layers)
-        right = max(x + im.width for _, im, x, y, _ in layers)
-        bottom = max(y + im.height for _, im, x, y, _ in layers)
-        # Keep oversized aura particle bounds from shrinking the character preview
-        if body_layers:
-            left = max(left, bleft - 90)
-            top = max(top, btop - 90)
-            right = min(right, bright + 90)
-            bottom = min(bottom, bbottom + 55)
+        left = min(x for _, im, x, y, _, _ in layers)
+        top = min(y for _, im, x, y, _, _ in layers)
+        right = max(x + im.width for _, im, x, y, _, _ in layers)
+        bottom = max(y + im.height for _, im, x, y, _, _ in layers)
+        # Keep oversized aura or far-offset accessory bounds from shifting or shrinking the character preview
+        if ref_layers:
+            left = max(left, sleft - 110)
+            top = max(top, stop - 110)
+            right = min(right, sright + 110)
+            bottom = min(bottom, sbottom + 65)
         if right - left > 4096 or bottom - top > 4096:
             raise ValueError('站姿图层的坐标跨度异常')
         out = Image.new('RGBA', (max(1, right - left), max(1, bottom - top)))
         ow, oh = out.size
-        for z, im, x, y, additive in sorted(layers, key=lambda v: v[0]):
+        for z, im, x, y, additive, _ in sorted(layers, key=lambda v: v[0]):
             dx, dy = x - left, y - top
             # Clip layer to output canvas if aura extended past clamped margin
             cx0 = max(0, -dx)
@@ -380,4 +484,12 @@ class Stage:
                 _composite_additive(out, part_im, (px, py))
             else:
                 out.alpha_composite(part_im, (px, py))
+        outfit_layers = [v for v in layers if abs(v[0]) < 10000] or layers
+        oleft = max(left, min(x for _, im, x, y, _, _ in outfit_layers))
+        otop = max(top, min(y for _, im, x, y, _, _ in outfit_layers))
+        oright = min(right, max(x + im.width for _, im, x, y, _, _ in outfit_layers))
+        obottom = min(bottom, max(y + im.height for _, im, x, y, _, _ in outfit_layers))
+        self.last_anchor = ((sleft + sright) / 2.0 - left, float(sbottom) - top)
+        self.last_skin_rect = (sleft - left, stop - top, sright - left, sbottom - top)
+        self.last_outfit_rect = (oleft - left, otop - top, oright - left, obottom - top)
         return out, errors

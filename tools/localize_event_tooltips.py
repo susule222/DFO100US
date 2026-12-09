@@ -47,16 +47,28 @@ STAGE_MANIFEST = STAGE_DIR / 'pending.json'
 # Active US100 event IDs -> (string/ui.uv.str key, Chinese HUD floating tooltip)
 EVENT_TOOLTIPS: dict[int, tuple[str, str]] = {
     306: ('us100_act_tooltip_306', '网吧特权活动'),
+    320: ('us100_act_tooltip_320', '合金战士起航准备'),
     367: ('us100_act_tooltip_367', '积分商城活动'),
     392: ('us100_act_tooltip_392', '每日挑战活动'),
+    413: ('us100_act_tooltip_413', '新手狂欢：好友击掌'),
     500: ('us100_act_tooltip_500', '深渊派对活动'),
+    511: ('us100_act_tooltip_511', '赫顿玛尔音乐节'),
     512: ('us100_act_tooltip_512', '赛丽亚的欢迎活动'),
+    514: ('us100_act_tooltip_514', '甜蜜惊喜糖果机'),
     515: ('us100_act_tooltip_515', '每日签到活动'),
+    516: ('us100_act_tooltip_516', '阿拉德通行证赛季 11'),
+    518: ('us100_act_tooltip_518', '新绿之路'),
+    519: ('us100_act_tooltip_519', '给敏泰的礼物'),
     520: ('us100_act_tooltip_520', '经验加成热力活动'),
+    599: ('us100_act_tooltip_599', '考勤大作战'),
     602: ('us100_act_tooltip_602', '爆率与金币加成活动'),
     614: ('us100_act_tooltip_614', '周常副本活动'),
-    615: ('us100_act_tooltip_615', '丹吉袖珍罐活动'),
+    615: ('us100_act_tooltip_615', '丹锦的特别袖珍罐商店'),
     619: ('us100_act_tooltip_619', '燃烧疲劳活动'),
+    620: ('us100_act_tooltip_620', '达尔维的秘密衣橱'),
+    802: ('us100_act_tooltip_802', '合金战士通行证'),
+    852: ('us100_act_tooltip_852', '转职成长支援'),
+    878: ('us100_act_tooltip_878', '17周年特别任务'),
 }
 
 

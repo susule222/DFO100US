@@ -12,7 +12,7 @@ func (s *Session) isLoadedBossRoom() bool {
 func (s *Session) bossMonsterCount() int {
 	n := 0
 	for _, m := range s.Monsters {
-		if m.Rank == 3 {
+		if protocol.IsBossRank(m.Rank) {
 			n++
 		}
 	}
@@ -42,7 +42,7 @@ func (s *Session) BossCheck(r protocol.BossCheckRequest, actor uint16) error {
 	found := false
 	targetNonCombat := false
 	for _, m := range s.Monsters {
-		if m.Entity == r.Target && m.Rank == 3 {
+		if m.Entity == r.Target && protocol.IsBossRank(m.Rank) {
 			found = true
 			targetNonCombat = m.NonCombat
 			break
@@ -92,7 +92,7 @@ func (s *Session) tryComplete() {
 		// Cinematic display bosses remain in NOTI29 and require their own death
 		// report for final completion, even though they do not block ordinary doors.
 		for _, m := range s.Monsters {
-			if m.Rank == 3 && !s.Dead[m.Entity] {
+			if protocol.IsBossRank(m.Rank) && !s.Dead[m.Entity] {
 				return
 			}
 		}
@@ -105,7 +105,7 @@ func (s *Session) tryComplete() {
 	// Complete once every source boss in the room has been confirmed dead.
 	if bossCount > 0 {
 		for _, m := range s.Monsters {
-			if m.Rank != 3 {
+			if !protocol.IsBossRank(m.Rank) {
 				continue
 			}
 			if !s.Dead[m.Entity] {

@@ -13,11 +13,20 @@ const (
 	CmdAuctionListItem    uint16 = 183
 	CmdAuctionCancel      uint16 = 184
 	CmdAuctionPurchase    uint16 = 185
-	CmdAuctionSearch      uint16 = 186
-	CmdAuctionSellerList  uint16 = 188
-	CmdAuctionBidList     uint16 = 189
-	CmdAuctionPurchaseQty uint16 = 334
-	CmdRaidAuctionBid     uint16 = 1901
+	CmdAuctionSearch         uint16 = 186
+	CmdAuctionSellerList     uint16 = 188
+	CmdAuctionBidList        uint16 = 189
+	CmdAuctionPurchaseQty    uint16 = 334
+	CmdAuctionBulkBuy        uint16 = 1840 // 0x730
+	CmdAuctionQuickSearch    uint16 = 1841 // 0x731
+	CmdAuctionCategorySearch uint16 = 1842 // 0x732
+	CmdAuctionBulkQuote      uint16 = 1843 // 0x733
+	CmdRaidAuctionBid        uint16 = 1901
+
+	NotiAuctionState      uint16 = 183 // 0xB7, handler 0x143519ec0 (0x14352b074)
+	AuctionHallClosed     byte   = 0
+	AuctionHallOpenNotify byte   = 1
+	AuctionHallOpenSilent byte   = 2
 
 	AuctionClosed         uint16 = 0x8c // DSTR 60105
 	AuctionBadRequest     uint16 = 0x99 // DSTR 60119
@@ -29,7 +38,9 @@ const (
 func IsAuctionCommand(id uint16) bool {
 	switch id {
 	case CmdAuctionPriceInfo, CmdAuctionListItem, CmdAuctionCancel, CmdAuctionPurchase,
-		CmdAuctionSearch, CmdAuctionSellerList, CmdAuctionBidList, CmdAuctionPurchaseQty, CmdRaidAuctionBid:
+		CmdAuctionSearch, CmdAuctionSellerList, CmdAuctionBidList, CmdAuctionPurchaseQty,
+		CmdAuctionBulkBuy, CmdAuctionQuickSearch, CmdAuctionCategorySearch, CmdAuctionBulkQuote,
+		CmdRaidAuctionBid:
 		return true
 	default:
 		return false
@@ -96,6 +107,21 @@ func AuctionPriceInfoWithoutHistory(item uint32) []byte {
 	return p
 }
 
+// AuctionPriceInfo encodes recent price and volume history for CMD 182 (ACK reader 0x14349a860).
+func AuctionPriceInfo(item, refPrice uint32, priceHist, volumeHist [6]uint32) []byte {
+	p := make([]byte, 1+14*4+2)
+	p[0] = 1
+	binary.LittleEndian.PutUint32(p[1:5], item)
+	binary.LittleEndian.PutUint32(p[5:9], refPrice)
+	for i := 0; i < 6; i++ {
+		binary.LittleEndian.PutUint32(p[9+i*4:13+i*4], priceHist[i])
+		binary.LittleEndian.PutUint32(p[33+i*4:37+i*4], volumeHist[i])
+	}
+	p[57] = 1
+	p[58] = 1
+	return p
+}
+
 // AuctionEmptyList encodes a genuinely empty local book on each list path.
 // ACK 186: u32 search result value + u16 row count + 0x110-byte rows.
 // ACK 188: u8 flag + u8 row count + 0x110-byte rows.
@@ -113,4 +139,11 @@ func AuctionEmptyList(id uint16) []byte {
 
 func AuctionFailure(code uint16) []byte {
 	return binary.LittleEndian.AppendUint16([]byte{0}, code)
+}
+
+// AuctionHallState encodes NOTI 183 (0xB7, handler 0x143519ec0).
+// State 0 closes with toast (DSTR 0xa491), 1 opens with toast (DSTR 0xa490),
+// and 2 enables the Auction Hall silently on world entry without a toast.
+func AuctionHallState(state byte) []byte {
+	return []byte{state}
 }

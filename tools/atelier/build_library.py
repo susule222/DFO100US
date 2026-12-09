@@ -195,10 +195,34 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
 
     BODY_SLOTS = ('cap','hair','face','neck','coat','belt','pants','shoes')
     COLOR_LABELS = {0: 'A型', 1: 'B型', 2: 'C型', 3: 'D型', 4: 'E型', 5: 'F型'}
+    VARIANT_TAG_RE = re.compile(r'(?:[\[（(\s]([A-F])型(?:[\]）)]|$)|\[([A-F])\])')
+    TAG_SUFFIX_RE = re.compile(r'(?:\s*[\[（(][^\]）)]*[\]）)]\s*|\s*[A-F]型|\s*GM\b)+$')
+    GENERIC_PREFIXES = {
+        '高级', '高级装扮', '稀有', '稀有装扮', '普通', '普通装扮',
+        '装扮', '时装', '不可交换', '活动', '克隆', '透明', '测试',
+    }
     SLOT_SUFFIX_RE = re.compile(
         r'(?:\s*[\[（(][^\]）)]*[\]）)]\s*|\s*[A-F]型|\s*GM\b|'
-        r'(?:装扮|时装)?(?:帽子|头饰|头盔|发卡|发带|头发|发型|长发|短发|马尾|脸部|面具|面纱|眼镜|耳环|胸部|披风|羽翼|翅膀|围巾|上衣|战袍|胸甲|战甲|盔甲|外套|长袍|夹克|礼服|腰部|腰带|下装|长裤|短裤|护腿|裙子|鞋子|战靴|短靴|长靴|皮肤))$'
+        r'(?:装扮|时装)?(?:'
+        r'腰甲|胫甲|护腿|绑腿|腿甲|护膝|裤甲|长裤|短裤|热裤|裙甲|长裙|短裙|战裙|裤子|裙子|'
+        r'护面|面罩|面具|面纱|眼妆|眼罩|眼镜|耳环|耳坠|耳饰|护颈|'
+        r'护肩|披肩|披风|羽翼|翅膀|围巾|颈饰|锁链|胸部|'
+        r'乱发|碎发|长发|短发|卷发|直发|束发|盘发|马尾|发型|头发|'
+        r'头盔|头饰|头冠|皇冠|王冠|发冠|发饰|发卡|发带|帽子|耳机|'
+        r'胸甲|战甲|铠甲|盔甲|战袍|长袍|礼服|外套|夹克|上衣|'
+        r'腰带|束腰|腰饰|腰部|'
+        r'战靴|短靴|长靴|皮靴|马靴|凉鞋|鞋子|靴子|'
+        r'脸部|下装|皮肤|肤色'
+        r'))$'
     )
+
+    def resolve_variant_color(info: dict) -> int:
+        m = VARIANT_TAG_RE.search(info['name'] or '')
+        if m:
+            letter = m.group(1) or m.group(2)
+            if letter:
+                return ord(letter) - ord('A')
+        return info['color'] if info['color'] >= 0 else 0
 
     def is_placeholder_name(nm: str) -> bool:
         s = (nm or '').strip()
@@ -216,8 +240,12 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
         return rnum, RARITIES.get(rnum, '高级')
 
     def clean_piece_prefix(nm: str) -> str:
-        s = (nm or '').strip()
-        for _ in range(3):
+        s = TAG_SUFFIX_RE.sub('', (nm or '').strip()).strip(' -·_')
+        if '·' in s:
+            left = s.split('·', 1)[0].strip(' -·_')
+            if len(left) >= 2 and left not in GENERIC_PREFIXES:
+                return left
+        for _ in range(4):
             ns = SLOT_SUFFIX_RE.sub('', s).strip(' -·_')
             if ns == s or len(ns) < 2:
                 break
@@ -288,12 +316,17 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
     composed_rows = []
     next_comp_id = 900000001
     for j, entries in job_avatars.items():
-        # Group into candidate sets
+        # Group into candidate sets and build lookup tables for missing-slot completion
         groups = defaultdict(list)
         ps_skins = defaultdict(list)
+        by_slot_color = defaultdict(list)
+        unplaced_rare = []
+        base_slot_variants = defaultdict(lambda: defaultdict(list))
         for aid, info in entries:
             sl = info['slot']
-            c = info['color'] if info['color'] >= 0 else 0
+            c = resolve_variant_color(info)
+            if sl in BODY_SLOTS:
+                by_slot_color[(sl, c)].append((aid, info))
             ps_list = [p for p in info['part_sets'] if p not in (0, 2, 3)]
             if sl == 'skin':
                 for ps in ps_list:
@@ -302,28 +335,65 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
             placed = False
             # Priority 1: Specific [part set index]
             for ps in ps_list:
-                groups[('ps', ps, c)].append((aid, info))
+                gkey = ('ps', ps, c)
+                groups[gkey].append((aid, info))
+                base_slot_variants[(gkey[:-1], sl)][c].append((aid, info))
                 placed = True
             if placed:
                 continue
             # Priority 2: Explicit [set name]
             if info['set_name']:
-                groups[('sn', info['set_name'], c)].append((aid, info))
+                gkey = ('sn', info['set_name'], c)
+                groups[gkey].append((aid, info))
+                base_slot_variants[(gkey[:-1], sl)][c].append((aid, info))
                 continue
             # Priority 3: Rare/Unique Sky Set with [effect part set index]
             if info['effect_set'] > 0:
-                groups[('eps', info['effect_set'], c)].append((aid, info))
+                gkey = ('eps', info['effect_set'], c)
+                groups[gkey].append((aid, info))
+                base_slot_variants[(gkey[:-1], sl)][c].append((aid, info))
                 continue
             # Priority 4: Classic Rare/Unique Sky Sets grouped by cleaned name prefix + color
             if info['rarity_num'] >= 2 and not is_placeholder_name(info['name']):
+                unplaced_rare.append((aid, info, c))
                 pref = clean_piece_prefix(info['name'])
-                if len(pref) >= 2:
+                if len(pref) >= 2 and pref not in GENERIC_PREFIXES:
                     groups[('rn', info['rarity_num'], pref, c)].append((aid, info))
+
+        for k in by_slot_color:
+            by_slot_color[k].sort(key=lambda x: (is_placeholder_name(x[1]['name']), x[0]))
 
         # Track color counts per base key so we only add [A型/B型] suffix when a set has multiple colors
         base_colors = defaultdict(set)
         for gkey in groups:
             base_colors[gkey[:-1]].add(gkey[-1])
+
+        def _match_prefix_piece(sl, color, pref, dot_mode, target_rar, strict_rar):
+            cands = []
+            for aid, info in by_slot_color.get((sl, color), ()):
+                nm = (info['name'] or '').strip()
+                if is_placeholder_name(nm):
+                    continue
+                if dot_mode:
+                    if not nm.startswith(pref + '·'):
+                        continue
+                else:
+                    base_nm = TAG_SUFFIX_RE.sub('', nm).strip(' -·_')
+                    if not base_nm.startswith(pref):
+                        continue
+                    rem = base_nm[len(pref):].strip(' -·_')
+                    if not (1 <= len(rem) <= 6) or rem[0].isdigit():
+                        continue
+                rnum = info['rarity_num']
+                if strict_rar and target_rar >= 0 and rnum != target_rar:
+                    continue
+                if not strict_rar and rnum < 1 and target_rar >= 1:
+                    continue
+                cands.append((rnum != target_rar, is_placeholder_name(nm), aid))
+            if cands:
+                cands.sort()
+                return cands[0][2]
+            return None
 
         for gkey, members in groups.items():
             by_slot = {}
@@ -334,6 +404,78 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
                 if sl not in by_slot:
                     by_slot[sl] = aid
             min_slots = 3 if gkey[0] in ('ps', 'sn', 'eps') else 4
+
+            # Pass A: complete missing body slots on Priority 4 ('rn') sets via rare unplaced prefix match
+            if gkey[0] == 'rn' and 2 <= len(by_slot) < 8:
+                rar_num, pref, col = gkey[1], gkey[2], gkey[3]
+                if len(pref) >= 3 and pref not in GENERIC_PREFIXES:
+                    for aid, info, uc in sorted(unplaced_rare, key=lambda x: (is_placeholder_name(x[1]['name']), x[0])):
+                        sl = info['slot']
+                        if sl not in BODY_SLOTS or sl in by_slot:
+                            continue
+                        if uc != col or info['rarity_num'] != rar_num:
+                            continue
+                        base_nm = TAG_SUFFIX_RE.sub('', info['name'] or '').strip(' -·_')
+                        if not base_nm.startswith(pref):
+                            continue
+                        rem = base_nm[len(pref):].strip(' -·_')
+                        if 1 <= len(rem) <= 6 and not rem[0].isdigit():
+                            by_slot[sl] = aid
+
+            # Pass B: backfill missing body slots for ps / sn / eps groups
+            if gkey[0] in ('ps', 'sn', 'eps') and 3 <= len(by_slot) < 8:
+                # B1: Inherit shared single-color piece inside the exact same base set
+                col = gkey[-1]
+                for sl in BODY_SLOTS:
+                    if sl in by_slot:
+                        continue
+                    slot_vars = base_slot_variants.get((gkey[:-1], sl))
+                    if slot_vars and len(slot_vars) == 1:
+                        only_members = next(iter(slot_vars.values()))
+                        only_members.sort(key=lambda x: (is_placeholder_name(x[1]['name']), x[0]))
+                        by_slot[sl] = only_members[0][0]
+
+                # B2: Exact set-name prefix lookup within the same job & color
+                if len(by_slot) < 8:
+                    cur_names = [
+                        avatars[a]['name'] for s, a in by_slot.items()
+                        if s in BODY_SLOTS and not is_placeholder_name(avatars[a]['name'])
+                    ]
+                    dot_counts = defaultdict(int)
+                    for nm in cur_names:
+                        if '·' in nm:
+                            left = nm.split('·', 1)[0].strip(' -·_')
+                            if len(left) >= 2 and left not in GENERIC_PREFIXES:
+                                dot_counts[left] += 1
+                    pref = ''
+                    dot_mode = False
+                    if dot_counts:
+                        top_p, top_cnt = max(dot_counts.items(), key=lambda kv: kv[1])
+                        if top_cnt >= 2:
+                            pref, dot_mode = top_p, True
+                    if not pref:
+                        cleaned = [clean_piece_prefix(n) for n in cur_names]
+                        cleaned = [c for c in cleaned if len(c) >= 4 and c not in GENERIC_PREFIXES]
+                        if len(cleaned) >= 3:
+                            lcp = cleaned[0]
+                            for c in cleaned[1:]:
+                                k = 0
+                                while k < len(lcp) and k < len(c) and lcp[k] == c[k]:
+                                    k += 1
+                                lcp = lcp[:k]
+                            lcp = lcp.strip(' -·_[]()（）')
+                            if len(lcp) >= 4 and lcp not in GENERIC_PREFIXES:
+                                pref = lcp
+                    if pref:
+                        target_rar, _ = derive_set_rarity(list(by_slot.values()), -1)
+                        strict_rar = (gkey[0] == 'eps')
+                        for sl in BODY_SLOTS:
+                            if sl in by_slot:
+                                continue
+                            match_aid = _match_prefix_piece(sl, col, pref, dot_mode, target_rar, strict_rar)
+                            if match_aid is not None:
+                                by_slot[sl] = match_aid
+
             if len(by_slot) < min_slots:
                 continue
             # Attach matching skin for specific part_set if available

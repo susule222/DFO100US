@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -71,11 +72,81 @@ type ContractEffectsPolicy struct {
 
 // ExtraActivitiesPolicy holds launcher-managed operational activity toggles.
 type ExtraActivitiesPolicy struct {
-	DailyCheckinEnabled bool `json:"daily_checkin_enabled"`
-	SeriaWelcomeEnabled bool `json:"seria_welcome_enabled"`
-	ReturneeCareEnabled bool `json:"returnee_care_enabled"`
-	OTPSecurityEnabled  bool `json:"otp_security_enabled"`
-	PCBangBonusEnabled  bool `json:"pcbang_bonus_enabled"`
+	DailyCheckinEnabled   bool `json:"daily_checkin_enabled"`
+	SeriaWelcomeEnabled   bool `json:"seria_welcome_enabled"`
+	ReturneeCareEnabled   bool `json:"returnee_care_enabled"`
+	OTPSecurityEnabled    bool `json:"otp_security_enabled"`
+	PCBangBonusEnabled    bool `json:"pcbang_bonus_enabled"`
+	ExtendedEventsEnabled bool `json:"extended_events_enabled"`
+}
+
+// BattlePassSchedule configures a custom time window (via explicit dates or
+// relative duration in days) for an extended pass event.
+type BattlePassSchedule struct {
+	Enabled      bool   `json:"enabled"`
+	DurationDays int    `json:"duration_days,omitempty"` // 1..3650; used when StartsAt/EndsAt are empty
+	StartsAt     string `json:"starts_at,omitempty"`     // RFC3339 or "YYYY-MM-DD" (local 00:00:00)
+	EndsAt       string `json:"ends_at,omitempty"`       // RFC3339 or "YYYY-MM-DD" (local 23:59:59)
+}
+
+// BattlePassPolicy configures custom active schedules for Event 802 (Blitz Pass)
+// and Event 516 (Arad Pass).
+type BattlePassPolicy struct {
+	BlitzPass BattlePassSchedule `json:"blitz_pass"`
+	AradPass  BattlePassSchedule `json:"arad_pass"`
+}
+
+// Sanitize clamps DurationDays to 0..3650 and trims date strings.
+func (s BattlePassSchedule) Sanitize() BattlePassSchedule {
+	s.DurationDays = clampInt(s.DurationDays, 0, 3650)
+	s.StartsAt = strings.TrimSpace(s.StartsAt)
+	s.EndsAt = strings.TrimSpace(s.EndsAt)
+	return s
+}
+
+func parseBattlePassTime(raw string, loc *time.Location, endOfDay bool) (int64, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.Unix(), true
+	}
+	if d, err := time.ParseInLocation("2006-01-02", raw, loc); err == nil {
+		if endOfDay {
+			d = d.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
+		}
+		return d.Unix(), true
+	}
+	return 0, false
+}
+
+// ResolveWindow returns the configured UNIX [start, end] window when Enabled is
+// true, falling back to defaultStart/defaultEnd when disabled or invalid.
+func (s BattlePassSchedule) ResolveWindow(now time.Time, defaultStart, defaultEnd int32) (int32, int32) {
+	if !s.Enabled {
+		return defaultStart, defaultEnd
+	}
+	s = s.Sanitize()
+	loc := now.Location()
+	if s.StartsAt != "" && s.EndsAt != "" {
+		startTS, okStart := parseBattlePassTime(s.StartsAt, loc, false)
+		endTS, okEnd := parseBattlePassTime(s.EndsAt, loc, true)
+		if okStart && okEnd && startTS > 0 && startTS < endTS && endTS <= math.MaxInt32 {
+			return int32(startTS), int32(endTS)
+		}
+	}
+	if s.DurationDays > 0 {
+		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+		startTS := dayStart.AddDate(0, 0, -2).Unix()
+		endTS := dayStart.AddDate(0, 0, s.DurationDays).Add(23*time.Hour + 59*time.Minute + 59*time.Second).Unix()
+		if endTS > math.MaxInt32 {
+			endTS = math.MaxInt32
+		}
+		if startTS > 0 && startTS < endTS {
+			return int32(startTS), int32(endTS)
+		}
+	}
+	return defaultStart, defaultEnd
 }
 
 // Policy is the unified hot-reloaded server activity policy saved by the
@@ -96,6 +167,7 @@ type Policy struct {
 	WeeklyDungeon      WeeklyDungeonPolicy   `json:"weekly_dungeon"`
 	Contracts          ContractEffectsPolicy `json:"contracts"`
 	Extra              ExtraActivitiesPolicy `json:"extra"`
+	BattlePass         BattlePassPolicy      `json:"battle_pass"`
 
 	SummerAttendance SummerAttendancePolicy `json:"summer_attendance"`
 	HalloweenForest  SummerAttendancePolicy `json:"halloween_forest"`
@@ -169,11 +241,12 @@ func DefaultActive() Policy {
 			UnstableRiftBonus: true,
 		},
 		Extra: ExtraActivitiesPolicy{
-			DailyCheckinEnabled: true,
-			SeriaWelcomeEnabled: true,
-			ReturneeCareEnabled: true,
-			OTPSecurityEnabled:  true,
-			PCBangBonusEnabled:  false,
+			DailyCheckinEnabled:   true,
+			SeriaWelcomeEnabled:   true,
+			ReturneeCareEnabled:   true,
+			OTPSecurityEnabled:    true,
+			PCBangBonusEnabled:    false,
+			ExtendedEventsEnabled: true,
 		},
 	}
 }
@@ -238,6 +311,8 @@ func (p Policy) Sanitize() Policy {
 		p.WeeklyDungeon.WeeklyLimit = 6
 	}
 	p.WeeklyDungeon.ResetWeekday = clampInt(p.WeeklyDungeon.ResetWeekday, 0, 6)
+	p.BattlePass.BlitzPass = p.BattlePass.BlitzPass.Sanitize()
+	p.BattlePass.AradPass = p.BattlePass.AradPass.Sanitize()
 	return p
 }
 

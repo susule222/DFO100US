@@ -140,7 +140,10 @@ func (w *worldSession) nearSpacetimeTraveler() bool {
 		return false
 	}
 	p := w.state.Position
-	return p.Town == 39 && p.Area == 0 && p.X >= 2080 && p.X <= 2340 && p.Y >= 176 && p.Y <= 332
+	// NPC 100001529 stands in Hendon Myre main square (Town 39, Area 0, new_hendon_main.map).
+	// Match ordinary quest_flow.go HasNPC area-level validation so widescreen clicks and
+	// 1-second CMD 35 position heartbeats never falsely refuse Traveler interaction.
+	return p.Town == 39 && p.Area == 0
 }
 
 func (w *worldSession) spacetimeQuestState(ctx context.Context, role storage.Character, season string) (events.SpacetimeQuestState, error) {
@@ -209,16 +212,20 @@ func (w *worldSession) mergedQuestTriggers(active []protocol.ActiveQuest) ([]byt
 }
 
 func (w *worldSession) mergedCompletedQuestIDs(ctx context.Context, role storage.Character, done []uint32) ([]uint32, error) {
-	if w == nil || w.spacetime == nil {
+	if w == nil {
 		return done, nil
 	}
-	if season, enabled := w.spacetimeFinaleSeason(role, w.eventPolicy(), time.Now()); enabled && characterLevelFromState(role.State) >= 17 {
-		q, err := w.spacetimeQuestState(ctx, role, season)
-		if err != nil {
-			return nil, err
+	now := time.Now()
+	if w.spacetime != nil {
+		if season, enabled := w.spacetimeFinaleSeason(role, w.eventPolicy(), now); enabled && characterLevelFromState(role.State) >= 17 {
+			q, err := w.spacetimeQuestState(ctx, role, season)
+			if err != nil {
+				return nil, err
+			}
+			done = appendSpacetimeDone(done, q)
 		}
-		done = appendSpacetimeDone(done, q)
 	}
+	done = w.appendPixelIntroQuestDone(done, now)
 	return done, nil
 }
 
@@ -250,7 +257,7 @@ func (w *worldSession) spacetimeQuestNotifications(ctx context.Context, now time
 		}
 	}
 	a, ae := protocol.QuestTriggers(appendSpacetimeActive(active, q))
-	d, de := protocol.CompletedQuests(appendSpacetimeDone(done, q))
+	d, de := protocol.CompletedQuests(w.appendPixelIntroQuestDone(appendSpacetimeDone(done, q), now))
 	o, oe := protocol.AvailableQuests(w.level, append(available, adds...))
 	if ae != nil || de != nil || oe != nil {
 		return nil, fmt.Errorf("Spacetime quest notification encoding: %v %v %v", ae, de, oe)
@@ -263,7 +270,19 @@ func (w *worldSession) handleSpacetimeQuest(ctx context.Context, id uint16, op s
 		return nil, fmt.Errorf("Spacetime quest requires a selected character")
 	}
 	season, ok := w.spacetimeFinaleSeason(w.role, w.eventPolicy(), now)
-	if !ok || !isSpacetimeQuest(id) || !w.nearSpacetimeTraveler() {
+	if !ok || !isSpacetimeQuest(id) {
+		return nil, fmt.Errorf("Spacetime quest requires the active Hendon Traveler")
+	}
+	if op == storage.SpacetimeQuestMeet {
+		// [meet npc] 100001529 ("与位于亨登·迈尔的时空旅行者交谈") requires the character
+		// to actually be in Hendon Myre main square (Town 39, Area 0).
+		if !w.nearSpacetimeTraveler() {
+			return nil, fmt.Errorf("Spacetime quest requires the active Hendon Traveler")
+		}
+	} else if w.spacetimeTown() != nil || w.selectingDungeon {
+		// Source QST 12601 & 12602 are [special] account quests advertised across all towns
+		// via NOTI 21 and carry [complete npc index] -1, so accept/abandon/hand-in are valid
+		// from the F1 Quest Book in any town (e.g. West Coast) while not in a dungeon.
 		return nil, fmt.Errorf("Spacetime quest requires the active Hendon Traveler")
 	}
 	var u []byte
@@ -389,7 +408,7 @@ func (w *worldSession) openSpacetimeAura(ctx context.Context, p []byte, now time
 		if err != nil {
 			return nil, err
 		}
-		avatarUpdate, err = protocol.US224AvatarRestore(inventory.AvatarBagCapacity, b.AvatarRows())
+		avatarUpdate, err = protocol.US224AvatarRestoreWithEmblems(b.AvatarCapacity(), b.AvatarRows(), b.AvatarEmblemMap())
 		if err != nil {
 			return nil, err
 		}

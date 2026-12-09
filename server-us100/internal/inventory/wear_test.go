@@ -6,6 +6,7 @@ import (
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/storage"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -97,5 +98,63 @@ func TestWornBootstrapMatchesNativeReader(t *testing.T) {
 	}
 	if _, e = ReadBag(raw); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestWearAvatarMoveExpandedCapacity(t *testing.T) {
+	s, role := wearFixture(t)
+	req := protocol.ItemMoveRequest{
+		SourceList:      1,
+		SourceSlot:      285,
+		SourceItem:      114550006,
+		DestinationList: 3,
+		DestinationSlot: 0,
+		Count:           1,
+		Selection:       0xffffffff,
+	}
+
+	// ExpandedAvatarSlots == 8 (capacity 288): avatar at slot 285 equips cleanly to worn slot 0.
+	expBag := Bag{
+		Version:             "ordinary-bag-v1",
+		ExpandedAvatarSlots: 8,
+		Avatars:             []BagEquipment{{Slot: 285, Template: 114550006}},
+	}
+	rawExp, err := SaveBag(json.RawMessage(`{"level":1}`), expBag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleExp := role
+	roleExp.State = rawExp
+	afterWear, err := s.MoveOrdinary(roleExp, req)
+	if err != nil {
+		t.Fatalf("expected expanded avatar move from slot 285 to succeed, got: %v", err)
+	}
+	gotExp, err := ReadBag(afterWear)
+	if err != nil || len(gotExp.Avatars) != 0 || len(gotExp.WornAvatars) != 1 || gotExp.WornAvatars[0].Template != 114550006 {
+		t.Fatalf("unexpected expanded bag after wear: %+v err=%v", gotExp, err)
+	}
+
+	// ExpandedAvatarSlots == 0 (capacity 280): slot 285 must fail with "slot outside avatar bag".
+	unexpBag := Bag{
+		Version:     "ordinary-bag-v1",
+		WornAvatars: []BagEquipment{{Slot: 0, Template: 114550006}},
+	}
+	rawUnexp, err := SaveBag(json.RawMessage(`{"level":1}`), unexpBag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleUnexp := role
+	roleUnexp.State = rawUnexp
+	_, err = s.MoveOrdinary(roleUnexp, protocol.ItemMoveRequest{
+		SourceList:      3,
+		SourceSlot:      0,
+		SourceItem:      114550006,
+		DestinationList: 1,
+		DestinationSlot: 285,
+		Count:           1,
+		Selection:       0xffffffff,
+	})
+	if err == nil || !strings.Contains(err.Error(), "slot outside avatar bag") {
+		t.Fatalf("expected \"slot outside avatar bag\" error without expansion, got: %v", err)
 	}
 }

@@ -50,6 +50,9 @@ var ceraEvent = func() ceraEventCatalog {
 }()
 
 func isCeraEventBox(template uint32) bool {
+	if template == ceraPlatinumTitleBoxTemplate {
+		return true
+	}
 	_, ok := ceraEvent.Boxes[template]
 	return ok
 }
@@ -202,6 +205,13 @@ func tryCeraEventOpen(ctx context.Context, store *storage.Store, fatigue *charac
 		return refuse(e)
 	}
 	def, ok := ceraEvent.Boxes[box]
+	if !ok && box == ceraPlatinumTitleBoxTemplate {
+		def = catalog.BoosterBox{
+			Mode:   "bst",
+			Groups: [][]catalog.BoosterAward{{{Template: ceraPlatinumTitleEquipTemplate, Quantity: 1, Weight: 100000}}},
+		}
+		ok = true
+	}
 	if !ok {
 		return failed, nil, out, false, false, nil
 	}
@@ -259,8 +269,10 @@ func tryCeraEventOpen(ctx context.Context, store *storage.Store, fatigue *charac
 		for _, a := range awards {
 			if term, ok := ceraEvent.Contracts[a.Template]; ok {
 				days[byte(term[0])] += term[1] * int64(a.Quantity)
+			} else if a.Template == ceraPlatinumTitleEquipTemplate {
+				bag, e = addEquipmentSlots(bag, svc.BagRules.EquipmentSlots, a.Template, a.Quantity)
 			} else if a.Avatar {
-				if a.Quantity > uint32(inventory.AvatarBagCapacity) {
+				if a.Quantity > uint32(bag.AvatarCapacity()) {
 					return nil, nil, fmt.Errorf("avatar bag is full")
 				}
 				ids := make([]uint32, a.Quantity)
@@ -280,7 +292,7 @@ func tryCeraEventOpen(ctx context.Context, store *storage.Store, fatigue *charac
 			return nil, nil, e
 		}
 		if out.SyncAvatar {
-			if _, e = protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows()); e != nil {
+			if _, e = protocol.US224AvatarRestoreWithEmblems(bag.AvatarCapacity(), bag.AvatarRows(), bag.AvatarEmblemMap()); e != nil {
 				return nil, nil, e
 			}
 		}

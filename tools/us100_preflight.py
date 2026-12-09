@@ -47,22 +47,22 @@ CLIENT_CANDIDATES = [
     pathlib.Path(r'D:\DNF\客户端\US100'),
 ]
 
-# Files this project's launchers pass that are NOT derived from the US100 PVF:
-# they carry the 90-level reference model's numbers (see each file's own note,
-# e.g. configs\us100\rules.bag.json "us100_note"). They are listed here so a
-# run never implies these values were recovered from this client.
+# Formula configs that still rely on 90-level reference scalars rather than
+# server-side values recovered from US100 (rules.bag.json, rules.wear.json, and
+# vault.generated.json are now natively verified from US100 DFO.exe/Script.pvf).
 REFERENCE_MODEL_FILES = [
-    'server-us100/configs/us100/rules.bag.json',
     'server-us100/configs/us100/rules.cards.json',
     'server-us100/configs/us100/rules.drop.json',
     'server-us100/configs/us100/rules.experience.json',
-    'server-us100/configs/us100/rules.wear.json',
+]
+
+# Explicit local solo/LAN development policy files (not PVF/reference tables).
+LOCAL_POLICY_FILES = [
     'server-us100/configs/character-probe.json',
     'server-us100/configs/select-world-probe.json',
     'server-us100/configs/town-entry-probe.json',
     'server-us100/configs/world-probe.json',
     'server-us100/configs/fatigue-probe.json',
-    'server-us100/configs/vault.generated.json',
     'server-us100/configs/channel.local34.json',
     'server-us100/configs/account-options.current35.json',
 ]

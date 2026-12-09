@@ -8,15 +8,38 @@ import (
 )
 
 func TestIsEmblemTemplateCoversPlatinumAndRejectsNonEmblems(t *testing.T) {
-	for _, id := range []uint32{2050, 2500000, 590004703, 590004744, 590004899, 590704677} {
+	for _, id := range []uint32{
+		2050, 2500000,
+		490706338, 490706359, 490706360, 490706377, 490706378, 490706386,
+		590004703, 590004744, 590004899, 590704677,
+	} {
 		if !IsEmblemTemplate(id) {
 			t.Fatalf("expected emblem template %d to match IsEmblemTemplate", id)
 		}
 	}
-	for _, id := range []uint32{0, 15, 1107, 10327281, 590006265, 100401044} {
+	for _, id := range []uint32{0, 15, 1107, 10327281, 490706337, 490706387, 490708983, 590006265, 100401044} {
 		if IsEmblemTemplate(id) {
 			t.Fatalf("expected non-emblem template %d not to match IsEmblemTemplate", id)
 		}
+	}
+}
+
+func TestReadBagAutoMigratesLinglongSlot79ToEmblemTab(t *testing.T) {
+	raw := json.RawMessage(`{
+		"inventory": {
+			"version": "ordinary-bag-v1",
+			"gold": 1000,
+			"items": [
+				{"slot": 79, "Template": 490706359, "Amount": 1}
+			]
+		}
+	}`)
+	b, err := ReadBag(raw)
+	if err != nil {
+		t.Fatalf("ReadBag failed: %v", err)
+	}
+	if len(b.Items) != 1 || b.Items[0].Template != 490706359 || b.Items[0].Slot != EmblemSlotStart || b.Items[0].Amount != 1 {
+		t.Fatalf("expected misplaced Linglong emblem 490706359 in slot %d, got %+v", EmblemSlotStart, b.Items)
 	}
 }
 

@@ -121,7 +121,7 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 			}
 		}
 		if syncAvatars {
-			if avInv, aerr := protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows()); aerr == nil {
+			if avInv, aerr := protocol.US224AvatarRestoreWithEmblems(bag.AvatarCapacity(), bag.AvatarRows(), bag.AvatarEmblemMap()); aerr == nil {
 				plan = append(plan, outboundPacket{"quest_avatars_committed", 0, 13, avInv})
 			}
 		}
@@ -165,6 +165,7 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 		plan = append(plan, w.levelUpStatusPackets()...)
 	}
 	plan = append(plan, w.onInteractiveEventQuestFinish(time.Now())...)
+	plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	available, e := w.availableQuestPayload(ctx)
 	if e != nil {
 		return nil, e
@@ -264,6 +265,10 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		// items, including old saves whose material grant never refreshed 291.
 		ready, err := w.quests.SettleCollection(ctx, w.role, id)
 		if err != nil || !ready {
+			return nil, err
+		}
+	case quest.ClearNamedQuest:
+		if _, err := w.quests.RefreshLedger(ctx, w.role); err != nil {
 			return nil, err
 		}
 	case "look-cinematic-client-gated-v1", "question-client-gated-v1", "use-item-client-gated-v1", "play-only-client-gated-v1", "client-gated-v1":

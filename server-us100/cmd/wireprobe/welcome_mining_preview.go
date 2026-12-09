@@ -18,7 +18,7 @@ import (
 func (w *worldSession) handlePairedWelcomeMining(ctx context.Context, cmd uint16, wire []byte,
 	req protocol.EventCommand, now time.Time,
 ) ([]outboundPacket, error) {
-	refuse := outboundPacket{"event_512_refused", 1, cmd, protocol.EventActionRefused(2, uint32(eventIDSeriaWelcome))}
+	refuse := outboundPacket{"event_512_refused", 1, cmd, protocol.EventCommandRefused(cmd, 2, uint32(eventIDSeriaWelcome))}
 	if cmd != protocol.CmdEventAction || (len(wire) != 12 && (len(wire) != 16 || len(req.Args) < 3 || req.Args[2] != 0)) ||
 		len(req.Args) < 2 || req.Args[0] > 3 || req.Args[1] > 4 || !w.eventPolicy().Extra.SeriaWelcomeEnabled ||
 		w.characters == nil || w.characters.Store == nil || w.loot == nil || w.loot.Store != w.characters.Store ||

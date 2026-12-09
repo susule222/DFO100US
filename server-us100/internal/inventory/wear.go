@@ -472,7 +472,7 @@ func (s *WearService) moveOrdinary(role storage.Character, r protocol.ItemMoveRe
 		replaceTalisman(r.DestinationList, r.DestinationSlot, a)
 		return SaveBag(role.State, b)
 	}
-	// Avatar move path: list 1 (Avatar Bag 0..279) <-> list 3 (Worn Avatars 0..11)
+	// Avatar move path: list 1 (Avatar Bag 0..AvatarCapacity()-1) <-> list 3 (Worn Avatars 0..11)
 	if r.SourceList == 1 || r.DestinationList == 1 {
 		if r.SourceList == 0 || r.DestinationList == 0 {
 			return nil, fmt.Errorf("cannot move avatar into ordinary bag")
@@ -480,7 +480,7 @@ func (s *WearService) moveOrdinary(role storage.Character, r protocol.ItemMoveRe
 		findAvatar := func(list byte, slot uint16) (*BagEquipment, error) {
 			rows := b.WornAvatars
 			if list == 1 {
-				if slot >= AvatarBagCapacity {
+				if slot >= b.AvatarCapacity() {
 					return nil, fmt.Errorf("slot outside avatar bag")
 				}
 				rows = b.Avatars
@@ -681,7 +681,7 @@ func WornSpaceUpdate(state json.RawMessage) ([]byte, error) {
 	if len(b.Worn) == 0 && len(b.WornAvatars) == 0 {
 		return nil, nil
 	}
-	return protocol.US224WornUpdate(b.wornRows())
+	return protocol.US224WornUpdateWithEmblems(b.wornRows(), b.WornAvatarEmblemMap())
 }
 
 func WornPayload(state json.RawMessage) ([]byte, error) {
@@ -689,7 +689,7 @@ func WornPayload(state json.RawMessage) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
-	return protocol.US224WornRestore(b.wornRows())
+	return protocol.US224WornRestoreWithEmblems(b.wornRows(), b.WornAvatarEmblemMap())
 }
 
 // AvatarSceneUpdate is a display-only replay of the current worn state. Never
@@ -699,7 +699,7 @@ func AvatarSceneUpdate(state json.RawMessage) ([]byte, int, error) {
 	if e != nil || len(b.WornAvatars) == 0 {
 		return nil, 0, e
 	}
-	p, e := protocol.US224WornUpdate(b.wornRows())
+	p, e := protocol.US224WornUpdateWithEmblems(b.wornRows(), b.WornAvatarEmblemMap())
 	return p, len(b.WornAvatars), e
 }
 
@@ -720,7 +720,7 @@ func AvatarPayload(state json.RawMessage) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
-	return protocol.US224AvatarRestore(AvatarBagCapacity, b.AvatarRows())
+	return protocol.US224AvatarRestoreWithEmblems(b.AvatarCapacity(), b.AvatarRows(), b.AvatarEmblemMap())
 }
 
 // TalismanPayload encodes NOTI13 space 0x2b (Talisman & Rune Inventory / 护石栏)

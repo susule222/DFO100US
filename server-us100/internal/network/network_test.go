@@ -156,12 +156,13 @@ func TestDynamicHandshakeAndRouterEndToEnd(t *testing.T) {
 		t.Fatalf("expected unique per-session CSPRNG keys")
 	}
 
-	snap := srv.Metrics().Snapshot()
-	if snap.ConnectionsTotal != 2 || snap.FramesIn < 6 || snap.FramesOut < 8 {
-		t.Fatalf("unexpected metrics snapshot: %+v", snap)
-	}
 	cancel()
 	wg.Wait()
+
+	snap := srv.Metrics().Snapshot()
+	if snap.ConnectionsTotal != 2 || snap.ConnectionsActive != 0 || snap.FramesIn < 6 || snap.FramesOut < 8 {
+		t.Fatalf("unexpected metrics snapshot: %+v", snap)
+	}
 }
 
 func TestOutboundFilterAppliesToHandshakeAndSendBatch(t *testing.T) {

@@ -169,6 +169,90 @@ var (
 
 const aradSubjugRewardRubyID uint32 = 10316361
 
+// Exact US100 PVF subjugation reward specs from aradadventure/conquer/oculus.con
+// and aradadventure/conquer/mtrangeofexile.con [dungeon info] columns 3..7:
+//   BaseIDs[0]/BaseCounts[0]: guaranteed dungeon box
+//   BaseIDs[1]/BaseCounts[1]: Adventure Ruby (10316361) x3/5/7/10
+//   SpecialID/SpecialCount:   special subjugation reward box (rendered with SPECIAL frame at slot+0xa8/+0xac)
+type aradSubjugRewardSpec struct {
+	BaseIDs      [2]uint32
+	BaseCounts   [2]uint32
+	SpecialID    uint32
+	SpecialCount uint32
+}
+
+var aradSubjugRewardsByDungeon = map[uint32]aradSubjugRewardSpec{
+	// Oculus: The Sanctum of Resurrection (aradadventure/conquer/oculus.con)
+	30001: {BaseIDs: [2]uint32{10318825, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 3}, SpecialID: 10318826, SpecialCount: 1},
+	30002: {BaseIDs: [2]uint32{10318825, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 3}, SpecialID: 10318826, SpecialCount: 1},
+	30003: {BaseIDs: [2]uint32{10318824, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 5}, SpecialID: 10318829, SpecialCount: 1},
+	30004: {BaseIDs: [2]uint32{10318824, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 5}, SpecialID: 10318829, SpecialCount: 1},
+	30005: {BaseIDs: [2]uint32{10318827, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 7}, SpecialID: 10318830, SpecialCount: 1},
+	30006: {BaseIDs: [2]uint32{10318827, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 7}, SpecialID: 10318830, SpecialCount: 1},
+	30007: {BaseIDs: [2]uint32{10318828, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 10}, SpecialID: 10318831, SpecialCount: 1},
+	// The Exile Mountains (aradadventure/conquer/mtrangeofexile.con)
+	30008: {BaseIDs: [2]uint32{10321117, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 3}, SpecialID: 10321121, SpecialCount: 1},
+	30009: {BaseIDs: [2]uint32{10321117, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 3}, SpecialID: 10321121, SpecialCount: 1},
+	30010: {BaseIDs: [2]uint32{10321118, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 5}, SpecialID: 10321122, SpecialCount: 1},
+	30011: {BaseIDs: [2]uint32{10321118, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 5}, SpecialID: 10321122, SpecialCount: 1},
+	30012: {BaseIDs: [2]uint32{10321119, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 7}, SpecialID: 10321123, SpecialCount: 1},
+	30013: {BaseIDs: [2]uint32{10321119, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 7}, SpecialID: 10321123, SpecialCount: 1},
+	30014: {BaseIDs: [2]uint32{10321120, aradSubjugRewardRubyID}, BaseCounts: [2]uint32{1, 10}, SpecialID: 10321124, SpecialCount: 1},
+}
+
+func aradSubjugSlotHasRewards(slot protocol.AradAdventureSlotState) bool {
+	for i := 0; i < 3; i++ {
+		if slot.BaseRewardIDs[i] != 0 && slot.BaseRewardCounts[i] != 0 {
+			return true
+		}
+	}
+	return slot.SpecialRewardID != 0 && slot.SpecialRewardCount != 0
+}
+
+func populateAradSubjugSlotRewards(slot *protocol.AradAdventureSlotState) {
+	if slot == nil {
+		return
+	}
+	spec, ok := aradSubjugRewardsByDungeon[slot.AreaID]
+	if !ok {
+		slot.BaseRewardIDs = [3]uint32{aradSubjugRewardRubyID, 0, 0}
+		slot.BaseRewardCounts = [3]uint32{3, 0, 0}
+		slot.SpecialRewardID = 0
+		slot.SpecialRewardCount = 0
+		return
+	}
+	slot.BaseRewardIDs = [3]uint32{spec.BaseIDs[0], spec.BaseIDs[1], 0}
+	slot.BaseRewardCounts = [3]uint32{spec.BaseCounts[0], spec.BaseCounts[1], 0}
+	slot.SpecialRewardID = spec.SpecialID
+	slot.SpecialRewardCount = spec.SpecialCount
+}
+
+func clearAradSubjugSlotRewards(slot *protocol.AradAdventureSlotState) {
+	if slot == nil {
+		return
+	}
+	slot.BaseRewardIDs = [3]uint32{}
+	slot.BaseRewardCounts = [3]uint32{}
+	slot.SpecialRewardID = 0
+	slot.SpecialRewardCount = 0
+}
+
+func collectAradSubjugSlotRewards(slot protocol.AradAdventureSlotState) [][2]uint32 {
+	if !aradSubjugSlotHasRewards(slot) {
+		populateAradSubjugSlotRewards(&slot)
+	}
+	out := make([][2]uint32, 0, 4)
+	for i := 0; i < 3; i++ {
+		if slot.BaseRewardIDs[i] != 0 && slot.BaseRewardCounts[i] != 0 {
+			out = append(out, [2]uint32{slot.BaseRewardIDs[i], slot.BaseRewardCounts[i]})
+		}
+	}
+	if slot.SpecialRewardID != 0 && slot.SpecialRewardCount != 0 {
+		out = append(out, [2]uint32{slot.SpecialRewardID, slot.SpecialRewardCount})
+	}
+	return out
+}
+
 // PVF etc/adventurersystem/adventurersystem2018.etc [masteryIcon rule set]:
 // mastery index 0..6 -> (threshold, iconID) pairs ascending.
 type masteryRule struct {
@@ -626,10 +710,18 @@ func aradSubjugCapInfo(dungeonID uint32) (capKey uint32, maxCap uint32, isBoss b
 }
 
 func activeConquerTab(st persistedAdventureClub) uint32 {
-	if st.AradActiveConquerTab == 2 {
-		return 2
+	for t := 0; t < 2; t++ {
+		tabID := st.AradTabs[t].TabID
+		if tabID != 1 && tabID != 2 {
+			tabID = uint32(t + 1)
+		}
+		for s := 0; s < protocol.AradAdventureSlotsPerTab; s++ {
+			if state := st.AradTabs[t].Slots[s].State; state == 1 || state == 2 {
+				return tabID
+			}
+		}
 	}
-	return 1
+	return 0
 }
 
 func defaultAradAdventureTabs() [2]protocol.AradAdventureTabState {
@@ -656,13 +748,13 @@ func ensureAradAdventureTabs(st *persistedAdventureClub) bool {
 		return false
 	}
 	changed := false
-	if st.AradActiveConquerTab != 1 && st.AradActiveConquerTab != 2 {
-		st.AradActiveConquerTab = 1
-		changed = true
-	}
 	if st.AradTabs[0].TabID == 0 || st.AradTabs[1].TabID == 0 || st.AradTabs[0].Slots[0].AreaID < 30001 {
 		st.AradTabs = defaultAradAdventureTabs()
-		return true
+		changed = true
+	}
+	if desired := activeConquerTab(*st); st.AradActiveConquerTab != desired {
+		st.AradActiveConquerTab = desired
+		changed = true
 	}
 	return changed
 }
@@ -679,8 +771,24 @@ func advanceAradAdventureTimers(st *persistedAdventureClub, now time.Time) bool 
 	for t := 0; t < 2; t++ {
 		for s := 0; s < protocol.AradAdventureSlotsPerTab; s++ {
 			slot := &st.AradTabs[t].Slots[s]
-			if slot.State == 1 && slot.EndTime > 0 && nowUnix >= slot.EndTime {
-				slot.State = 2 // completed & claimable
+			if slot.State == 1 && slot.EndTime > 0 {
+				if nowUnix >= slot.EndTime {
+					slot.State = 2 // completed & claimable
+					slot.RewardCnt = 0
+					slot.Extra = slot.EndTime
+					populateAradSubjugSlotRewards(slot)
+					changed = true
+				} else if slot.Extra == 0 || slot.RewardCnt != 0 {
+					// Repair legacy running slots saved before 0x140fa3920 timer alignment
+					// (previously RewardCnt=duration and Extra=0 yielded a huge negative remain -> 00:00:00).
+					slot.RewardCnt = 0
+					slot.Extra = slot.EndTime
+					changed = true
+				}
+			} else if slot.State == 2 && !aradSubjugSlotHasRewards(*slot) {
+				// Repair already-completed slots saved before reward fields (slot+0xa8..0xc7) were populated
+				// so popupresult.xui displays real PVF item icons instead of default SPECIAL coin placeholders.
+				populateAradSubjugSlotRewards(slot)
 				changed = true
 			}
 		}
@@ -1024,6 +1132,20 @@ func consumeBagItemsByPriority(bag *inventory.Bag, templateIDs []uint32, need ui
 		if rem == 0 {
 			break
 		}
+		if bag.Space2A != nil {
+			if cur := bag.Space2A[tpl]; cur > 0 {
+				take := cur
+				if take > rem {
+					take = rem
+				}
+				if take == cur {
+					delete(bag.Space2A, tpl)
+				} else {
+					bag.Space2A[tpl] = cur - take
+				}
+				rem -= take
+			}
+		}
 		for i := 0; i < len(bag.Items) && rem > 0; {
 			if bag.Items[i].Template != tpl || bag.Items[i].Amount == 0 {
 				i++
@@ -1180,6 +1302,7 @@ func loadAdventureClub(ctx context.Context, store *storage.Store, account int64,
 				}
 			}
 		}
+		st.AradActiveConquerTab = activeConquerTab(st)
 		dirty = true
 	}
 	if dirty {
@@ -1494,7 +1617,7 @@ func (w *worldSession) deliverAdventureShopItem(ctx context.Context, template, a
 		}
 		restoredSpace := false
 		if inventory.IsAvatarTemplate(template) {
-			if avInv, err := protocol.US224AvatarRestore(inventory.AvatarBagCapacity, bag.AvatarRows()); err == nil {
+			if avInv, err := protocol.US224AvatarRestoreWithEmblems(bag.AvatarCapacity(), bag.AvatarRows(), bag.AvatarEmblemMap()); err == nil {
 				out = append(out, outboundPacket{"adventure_shop_avatars", 0, 13, avInv})
 				restoredSpace = true
 			}
@@ -1529,6 +1652,63 @@ func (w *worldSession) deliverAdventureShopItem(ctx context.Context, template, a
 				if lockBody, lockErr := protocol.ItemLockListNoti(locks); lockErr == nil {
 					out = append(out, outboundPacket{"adventure_shop_locks", 0, protocol.NotiItemLockList, lockBody})
 				}
+			}
+		}
+	}
+	return out, applied, nil
+}
+
+func (w *worldSession) deliverAdventureSubjugRewards(ctx context.Context, rewards [][2]uint32, rawFrame []byte, now time.Time) ([]outboundPacket, bool, error) {
+	if w == nil || w.characters == nil || w.loot == nil || w.role.ID == 0 || len(rewards) == 0 {
+		return nil, false, fmt.Errorf("missing character, loot service, or subjugation rewards")
+	}
+	eventKey := adventureCommandEventKey("arad_subjug_claim_rewards", rawFrame, fmt.Sprintf("%d:%d", len(rewards), now.UnixNano()))
+	hasSpace2A := false
+	saved, applied, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "arad_subjug_claim_rewards", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		bag, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, rw := range rewards {
+			tpl, amt := rw[0], rw[1]
+			if tpl == 0 || amt == 0 {
+				continue
+			}
+			local := catalog.LootCatalog{
+				Source: w.loot.Catalog.Source,
+				Items: map[uint32]catalog.LootItem{
+					tpl: localCatalogEntry(w.loot.Catalog, tpl, amt),
+				},
+			}
+			bag, _, err = bag.Add(local, w.loot.BagRules, tpl, amt)
+			if err != nil {
+				return nil, nil, err
+			}
+			if isAccountEventSpace2AItem(tpl) {
+				hasSpace2A = true
+			}
+		}
+		nextState, err := inventory.SaveBag(current.State, bag)
+		if err != nil {
+			return nil, nil, err
+		}
+		receipt, err := json.Marshal(map[string]any{"rewards": rewards})
+		return nextState, receipt, err
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	saved.WireID = w.role.WireID
+	w.role = saved
+
+	var out []outboundPacket
+	if bag, err := inventory.ReadBag(saved.State); err == nil {
+		if upd, err := protocol.US224InventoryUpdate(bag.Rows()); err == nil {
+			out = append(out, outboundPacket{"adventure_subjug_inventory", 0, 14, upd})
+		}
+		if hasSpace2A {
+			if djUpd, djErr := aradAdventureSpace2AUpdatePayload(bag); djErr == nil {
+				out = append(out, outboundPacket{"adventure_subjug_space2a", 0, 14, djUpd})
 			}
 		}
 	}
@@ -2013,6 +2193,10 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			return []outboundPacket{{Name: "arad_subjug_dispatch_refused", Kind: 1, ID: protocol.CmdAradAdventureSubjugDispatch, Payload: adventureRefusal(3)}},
 				map[string]any{"reason": "invalid subjugation dispatch payload", "err": derr, "conquer_id": conquerID}, nil
 		}
+		if cur := activeConquerTab(st); cur != 0 && cur != conquerID {
+			return []outboundPacket{{Name: "arad_subjug_dispatch_refused", Kind: 1, ID: protocol.CmdAradAdventureSubjugDispatch, Payload: adventureRefusal(3)}},
+				map[string]any{"reason": "another subjugation region is active", "active_tab": cur, "conquer_id": conquerID}, nil
+		}
 		tabIdx := int(conquerID - 1)
 		var matched *protocol.AradAdventureSlotState
 		for i := 0; i < protocol.AradAdventureSlotsPerTab; i++ {
@@ -2037,12 +2221,15 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			st.AradSubjugWeeklyUsed[capKey]++
 		}
 		nowUnix := uint32(now.Unix())
+		endUnix := nowUnix + aradAdventureSlotDurationS
 		matched.StartTime = nowUnix
-		matched.EndTime = nowUnix + aradAdventureSlotDurationS
-		matched.RewardCnt = aradAdventureSlotDurationS
+		matched.EndTime = endUnix
+		matched.RewardCnt = 0
+		matched.Extra = endUnix
 		matched.PartyPower = 15000
 		matched.State = 1
 		matched.Parties = parties
+		clearAradSubjugSlotRewards(matched)
 		st.AradActiveConquerTab = conquerID
 		if err := saveAdventureClub(store, w.account, st); err != nil {
 			return nil, nil, err
@@ -2132,11 +2319,14 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 						slot.StartTime = 0
 						slot.EndTime = 0
 						slot.RewardCnt = 0
+						slot.Extra = 0
 						slot.PartyPower = 0
 						slot.Parties = [protocol.AradAdventurePartyBlobSize]byte{}
+						clearAradSubjugSlotRewards(slot)
 					}
 				}
 			}
+			st.AradActiveConquerTab = activeConquerTab(st)
 			_ = saveAdventureClub(store, w.account, st)
 		}
 		return []outboundPacket{
@@ -2148,6 +2338,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 	case protocol.CmdAradAdventureSubjugClaim:
 		tabID, areaID, derr := protocol.DecodeAradAdventureSubjugPair(plaintext)
 		claimed := false
+		var claimedRewards [][2]uint32
 		if derr == nil {
 			for t := 0; t < 2; t++ {
 				if st.AradTabs[t].TabID != tabID && tabID != 0 {
@@ -2156,21 +2347,22 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 				for i := 0; i < protocol.AradAdventureSlotsPerTab; i++ {
 					slot := &st.AradTabs[t].Slots[i]
 					if slot.AreaID == areaID && (slot.State == 2 || slot.State == 1) {
+						claimedRewards = collectAradSubjugSlotRewards(*slot)
 						slot.State = 0
 						slot.StartTime = 0
 						slot.EndTime = 0
 						slot.RewardCnt = 0
+						slot.Extra = 0
 						slot.PartyPower = 0
 						slot.Parties = [protocol.AradAdventurePartyBlobSize]byte{}
+						clearAradSubjugSlotRewards(slot)
 						slot.ClearCount++
 						claimed = true
 					}
 				}
 			}
 		}
-		if tabID == 1 || tabID == 2 {
-			st.AradActiveConquerTab = tabID
-		}
+		st.AradActiveConquerTab = activeConquerTab(st)
 		var (
 			oldCoins, newCoins uint32
 			bagPackets         []outboundPacket
@@ -2182,8 +2374,8 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 				st.SpecialShopDismissed = false
 				st.SpecialShopPurchases = nil
 			}
-			if w.loot != nil {
-				if bp, _, berr := w.deliverAdventureShopItem(ctx, aradSubjugRewardRubyID, 1, rawFrame, now); berr == nil {
+			if w.loot != nil && len(claimedRewards) > 0 {
+				if bp, _, berr := w.deliverAdventureSubjugRewards(ctx, claimedRewards, rawFrame, now); berr == nil {
 					bagPackets = bp
 				}
 			}
@@ -2706,6 +2898,10 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		return plan, map[string]any{"coins": st.AdventureCoins}, nil
 
 	case protocol.CmdAradAdventureTutorial:
+		if _, err := protocol.DecodeNewCharacterPassUIAction(plaintext); err == nil {
+			plan, err := w.handleEv802Cmd1832(ctx, plaintext, now)
+			return plan, map[string]any{"event": protocol.EventIDNewCharacterPass}, err
+		}
 		st.AradTutorialDone = true
 		_ = saveAdventureClub(store, w.account, st)
 		return []outboundPacket{

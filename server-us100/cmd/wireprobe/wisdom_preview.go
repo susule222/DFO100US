@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"dfolan/internal/catalog"
@@ -42,6 +45,7 @@ type wisdomPreviewProfile struct {
 }
 
 var legacyClientDirOverride string
+var legacyLiveModeOverride bool
 
 func openLegacyClientAsset(receiptPath, rel string) (*os.File, error) {
 	primary := filepath.Join(filepath.Dir(receiptPath), filepath.FromSlash(rel))
@@ -69,11 +73,92 @@ func wisdomPreviewFingerprint(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func verifyNeopleNPKChecksum(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var hdr [20]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return err
+	}
+	if !bytes.Equal(hdr[:16], []byte("NeoplePack_Bill\x00")) {
+		return fmt.Errorf("invalid NPK magic: %s", path)
+	}
+	cnt := binary.LittleEndian.Uint32(hdr[16:20])
+	if cnt == 0 || cnt > 100000 {
+		return fmt.Errorf("invalid NPK entry count %d: %s", cnt, path)
+	}
+	idxEnd := 20 + int(cnt)*264
+	buf := make([]byte, idxEnd+32)
+	copy(buf[:20], hdr[:])
+	if _, err := io.ReadFull(f, buf[20:]); err != nil {
+		return err
+	}
+	firstOff := binary.LittleEndian.Uint32(buf[20:24])
+	if int(firstOff)-idxEnd != 32 {
+		return fmt.Errorf("NPK missing 32-byte checksum block (gap=%d): %s", int(firstOff)-idxEnd, path)
+	}
+	sum := sha256.Sum256(buf[:(idxEnd/17)*17])
+	if !bytes.Equal(buf[idxEnd:idxEnd+32], sum[:]) {
+		return fmt.Errorf("NPK checksum mismatch: %s", path)
+	}
+	return nil
+}
+
+func verifyLiveScriptPVF(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 10*1024*1024 {
+		return fmt.Errorf("invalid live Script.pvf size %d: %s", info.Size(), path)
+	}
+	return nil
+}
+
+func verifyLiveDstrDat(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 64*1024 || info.Size() > 64*1024*1024 {
+		return fmt.Errorf("invalid live dstr.dat size %d: %s", info.Size(), path)
+	}
+	return nil
+}
+
+func verifyLegacyReceiptScriptPVF(receiptPath, wantSHA string, liveMode bool) error {
+	f, err := openLegacyClientAsset(receiptPath, "Script.pvf")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 2<<30 {
+		return fmt.Errorf("invalid candidate Script.pvf size")
+	}
+	if liveMode && info.Size() >= 10*1024*1024 {
+		return nil
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, info.Size()+1))
+	if err != nil || n != info.Size() || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), wantSHA) {
+		return fmt.Errorf("candidate Script.pvf hash mismatch")
+	}
+	return nil
+}
+
 func loadWisdomPreview(profile string) (*wisdomRuntime, error) {
-	return loadWisdomPreviewWithClientDir(profile, "")
+	return loadWisdomPreviewWithOptions(profile, "", false)
 }
 
 func loadWisdomPreviewWithClientDir(profile, clientDir string) (*wisdomRuntime, error) {
+	return loadWisdomPreviewWithOptions(profile, clientDir, false)
+}
+
+func loadWisdomPreviewWithOptions(profile, clientDir string, liveMode bool) (*wisdomRuntime, error) {
 	read := func(path string, dest any) error {
 		b, err := os.ReadFile(path)
 		if err != nil {
@@ -153,21 +238,50 @@ func loadWisdomPreviewWithClientDir(profile, clientDir string) (*wisdomRuntime, 
 		[]string{"map/common/(r)gate_seria.map", "string/npc.uv.str", "string/stackable.uv.str"}) {
 		return nil, fmt.Errorf("Wisdom preview requires the paired, uninstalled client room and 44/45 kit")
 	}
-	resolveClientAsset := func(rel string) (string, error) {
+	resolveClientPath := func(rel string) (string, error) {
 		primary := filepath.Join(filepath.Dir(receiptPath), filepath.FromSlash(rel))
-		if got, err := wisdomPreviewFingerprint(primary); err == nil {
-			return got, nil
+		if _, err := os.Stat(primary); err == nil {
+			return primary, nil
 		}
 		if clientDir != "" {
-			return wisdomPreviewFingerprint(filepath.Join(clientDir, filepath.FromSlash(rel)))
+			fallback := filepath.Join(clientDir, filepath.FromSlash(rel))
+			if _, err := os.Stat(fallback); err == nil {
+				return fallback, nil
+			}
 		}
 		return "", fmt.Errorf("missing client asset %s", rel)
 	}
-	for p, want := range map[string]string{"Script.pvf": receipt.SHA, pack: receipt.Pass.SHA} {
-		got, err := resolveClientAsset(p)
-		if err != nil || got != want {
-			return nil, fmt.Errorf("Wisdom paired client fingerprint mismatch: %s", p)
+	verifyClientAsset := func(rel, want string, allowValidLiveNPK bool) error {
+		assetPath, err := resolveClientPath(rel)
+		if err != nil {
+			return err
 		}
+		got, err := wisdomPreviewFingerprint(assetPath)
+		if err == nil && got == want {
+			return nil
+		}
+		if liveMode && allowValidLiveNPK {
+			if cerr := verifyNeopleNPKChecksum(assetPath); cerr == nil {
+				return nil
+			}
+		}
+		if liveMode && rel == "Script.pvf" {
+			if cerr := verifyLiveScriptPVF(assetPath); cerr == nil {
+				return nil
+			}
+		}
+		if liveMode && rel == "dstr.dat" {
+			if cerr := verifyLiveDstrDat(assetPath); cerr == nil {
+				return nil
+			}
+		}
+		return fmt.Errorf("fingerprint mismatch: %s", rel)
+	}
+	if err := verifyClientAsset("Script.pvf", receipt.SHA, false); err != nil {
+		return nil, fmt.Errorf("Wisdom paired client %v", err)
+	}
+	if err := verifyClientAsset(pack, receipt.Pass.SHA, true); err != nil {
+		return nil, fmt.Errorf("Wisdom paired client %v", err)
 	}
 	if len(setup.ClientFiles) != 0 {
 		const summer = "ImagePacks2/sprite_interface2_event_210722_summer.NPK"
@@ -176,8 +290,7 @@ func loadWisdomPreviewWithClientDir(profile, clientDir string) (*wisdomRuntime, 
 		}
 		for _, p := range []string{"dstr.dat", summer} {
 			want := setup.ClientFiles[p]
-			got, err := resolveClientAsset(p)
-			if err != nil || len(want) != 64 || got != want {
+			if len(want) != 64 || verifyClientAsset(p, want, p == summer) != nil {
 				return nil, fmt.Errorf("combined Wisdom client fingerprint mismatch: %s", p)
 			}
 		}

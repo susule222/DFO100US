@@ -162,6 +162,8 @@ class AccountAuthAndDbGateTests(unittest.TestCase):
         self.assertFalse(self.db_file.exists())
         self.assertIn('数据库尚未生成', w.acc_status_lbl.text())
         self.assertFalse(w.logout_acc_btn.isEnabled())
+        self.assertFalse(w.pwd_confirm_lbl.isHidden())
+        self.assertFalse(w.pwd_confirm_input.isHidden())
 
         # Create account via Homepage UI
         w.acc_input.setText('UiPlayer_01')
@@ -176,12 +178,21 @@ class AccountAuthAndDbGateTests(unittest.TestCase):
         self.assertTrue(w.logout_acc_btn.isEnabled())
         self.assertEqual(w.pwd_input.text(), '')
         self.assertEqual(w.pwd_confirm_input.text(), '')
+        self.assertTrue(w.pwd_confirm_lbl.isHidden())
+        self.assertTrue(w.pwd_confirm_input.isHidden())
+
+        # Clicking create_acc_btn while logged in smoothly reveals confirm password without error dialog
+        w.create_acc_btn.click()
+        self.assertFalse(w.pwd_confirm_lbl.isHidden())
+        self.assertFalse(w.pwd_confirm_input.isHidden())
 
         # Logout via Homepage UI
         w.logout_acc_btn.click()
         self.assertIsNone(core.active_account())
         self.assertFalse(w.logout_acc_btn.isEnabled())
         self.assertIn('数据库已就绪', w.acc_status_lbl.text())
+        self.assertFalse(w.pwd_confirm_lbl.isHidden())
+        self.assertFalse(w.pwd_confirm_input.isHidden())
 
         # Login with wrong password shows warning and stays logged out
         w.acc_input.setText('UiPlayer_01')
@@ -191,11 +202,13 @@ class AccountAuthAndDbGateTests(unittest.TestCase):
             self.assertTrue(warn.called)
         self.assertIsNone(core.active_account())
 
-        # Login with correct password unlocks session
+        # Login with correct password unlocks session and hides confirm password again
         w.pwd_input.setText('UiPass2026')
         w.login_acc_btn.click()
         self.assertEqual(core.active_account(), 'UiPlayer_01')
         self.assertIn('已登录账号：UiPlayer_01', w.acc_status_lbl.text())
+        self.assertTrue(w.pwd_confirm_lbl.isHidden())
+        self.assertTrue(w.pwd_confirm_input.isHidden())
 
     def test_pbkdf2_vector_matches_go_implementation(self):
         dk = hashlib.pbkdf2_hmac('sha256', b'password', bytes.fromhex('0102030405060708'), 1000, dklen=32).hex()

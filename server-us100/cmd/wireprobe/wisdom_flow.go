@@ -114,7 +114,7 @@ func (w *worldSession) openWisdom(ctx context.Context, now time.Time) ([]outboun
 }
 
 func (w *worldSession) handleWisdom(ctx context.Context, cmd uint16, body []byte, now time.Time) ([]outboundPacket, error) {
-	deny := []outboundPacket{{"event_4165_refused", 1, cmd, protocol.EventActionRefused(2, protocol.EventIDWisdomSimulator)}}
+	deny := []outboundPacket{{"event_4165_refused", 1, cmd, protocol.EventCommandRefused(cmd, 2, protocol.EventIDWisdomSimulator)}}
 	owner, when, ok := w.wisdomScope(now)
 	if !ok || cmd != protocol.CmdEventQuery || w.inTutorial || w.nativeWisdomEntryRun() {
 		return deny, nil
@@ -295,7 +295,7 @@ func (w *worldSession) tickWisdom(ctx context.Context, now time.Time) ([]outboun
 		})
 	cur.pickAt = time.Time{} // a refused pickup requires another request; never reroll
 	if err != nil || !applied {
-		return []outboundPacket{{"event_4165_pickup_refused", 1, protocol.CmdEventQuery, protocol.EventActionRefused(2, protocol.EventIDWisdomSimulator)}}, nil
+		return []outboundPacket{{"event_4165_pickup_refused", 1, protocol.CmdEventQuery, protocol.EventQueryRefused(2, protocol.EventIDWisdomSimulator)}}, nil
 	}
 	cur.round = events.WisdomRunID{}
 	return packets, nil

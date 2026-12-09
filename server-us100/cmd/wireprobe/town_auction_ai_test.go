@@ -1,0 +1,445 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"dfolan/internal/catalog"
+	"dfolan/internal/character"
+	"dfolan/internal/events"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
+	"dfolan/internal/loot"
+	"dfolan/internal/storage"
+)
+
+func newAuctionAIFixture(t *testing.T) (*storage.Store, *townAuctionAIMarket, *worldSession, *worldSession) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "auction_ai.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+
+	cfg := filepath.Join("..", "..", "configs", "us100")
+	lootCat, err := catalog.LoadLoot(filepath.Join(cfg, "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules, err := inventory.LoadBagRules(filepath.Join(cfg, "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog(filepath.Join(cfg, "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lootSvc := &loot.Service{
+		Store:    store,
+		Catalog:  lootCat,
+		BagRules: bagRules,
+	}
+	lootSvc.Equipment = eqCat
+
+	market := newTownAuctionAIMarket(store, lootSvc, eqCat)
+	if added, err := market.Tick(ctx, time.Now()); err != nil || added == 0 {
+		t.Fatalf("AI market initial Tick failed: added=%d err=%v", added, err)
+	}
+
+	acc := auctionFixtureAccount(t, store, "ai_market_user")
+	makeRole := func(name string, b inventory.Bag) *worldSession {
+		b.Version = "ordinary-bag-v1"
+		raw, rerr := inventory.SaveBag([]byte(`{"other":"keep"}`), b)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		role, cerr := store.CreateCharacter(ctx, storage.Character{
+			AccountID:     acc,
+			Name:          name,
+			ConfigVersion: lootCat.Source.Checksum,
+			State:         raw,
+		}, 20)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		role.WireID = 77
+		return &worldSession{
+			role:               role,
+			account:            acc,
+			characters:         &character.Service{Store: store, Equipment: eqCat},
+			loot:               lootSvc,
+			townAuctionEnabled: true,
+			townAuctionAI:      market,
+		}
+	}
+
+	buyer := makeRole("AIBuyer", inventory.Bag{Gold: 50000000})
+	seller := makeRole("AISeller", inventory.Bag{
+		Gold: 500000,
+		Items: []inventory.BagItem{
+			{Slot: 121, Template: 3166, Amount: 40},
+		},
+		Equipment: []inventory.BagEquipment{
+			{Slot: 9, Template: 101001024, Durability: 35, Upgrade: 7},
+		},
+	})
+	return store, market, buyer, seller
+}
+
+func makeCategorySearchBody(category uint16, page uint32) []byte {
+	p := make([]byte, 80) // 74 padded to 16
+	binary.LittleEndian.PutUint32(p[0:4], page)
+	p[5] = 0x1f
+	p[6] = 0
+	binary.LittleEndian.PutUint16(p[7:9], category)
+	binary.LittleEndian.PutUint32(p[9+6+3+4:], 0x7fffffff)
+	return p
+}
+
+func TestAuctionAIMarketSeedingAndRulesCompliance(t *testing.T) {
+	ctx := context.Background()
+	store, market, _, _ := newAuctionAIFixture(t)
+
+	offers, err := store.ListAllActiveAuctionOffers(ctx, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offers) < 80 {
+		t.Fatalf("expected rich AI market inventory (>=80 offers), got %d", len(offers))
+	}
+
+	botCounts := make(map[int64]int)
+	catCounts := make(map[uint16]int)
+	now := time.Now().Unix()
+	for _, o := range offers {
+		if !o.IsBot || o.Seller >= 0 {
+			t.Fatalf("unexpected non-bot initial offer: %+v", o)
+		}
+		botCounts[o.Seller]++
+		if botCounts[o.Seller] > storage.TownAuctionSellerLimit {
+			t.Fatalf("bot %d exceeded per-seller limit: %d", o.Seller, botCounts[o.Seller])
+		}
+		if o.ExpiresAt <= now {
+			t.Fatalf("bot offer %d must have future expiry, got %d <= %d", o.ID, o.ExpiresAt, now)
+		}
+		meta, ok := market.catalog.Lookup(o.Template)
+		if !ok || !meta.Tradeable {
+			t.Fatalf("bot listed non-tradeable item %d (%+v)", o.Template, meta)
+		}
+		if o.ItemKind == "equipment" && meta.MinLevel > 105 {
+			t.Fatalf("bot listed item exceeding max level: %+v", meta)
+		}
+		catCounts[o.Category]++
+	}
+
+	for _, requiredCat := range []uint16{10000, 11000, 12000, 12500, 13000, 14000, 17000, 31000} {
+		if catCounts[requiredCat] == 0 {
+			t.Fatalf("expected AI listings in category %d, got counts=%+v", requiredCat, catCounts)
+		}
+	}
+}
+
+func TestAuctionAISearchCategoryPaginationQuickSearchAndPriceInfo(t *testing.T) {
+	_, _, buyer, _ := newAuctionAIFixture(t)
+
+	// 1. CMD 1842 Category Browse (0x732) across All and Weapons returns valid 0xec summary rows.
+	for _, cat := range []uint16{protocol.AuctionCategoryAll, 10000, 14000, 31000} {
+		body := binary.LittleEndian.AppendUint16(make([]byte, 0, 8), cat)
+		body = append(body, make([]byte, 6)...)
+		ack := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionCategorySearch, 1, body), protocol.CmdAuctionCategorySearch, true)
+		cnt := int(ack[1])
+		if cnt == 0 || len(ack) != 2+cnt*protocol.AuctionSummaryRowSize {
+			t.Fatalf("CMD 1842 cat=%d invalid reply cnt=%d len=%d", cat, cnt, len(ack))
+		}
+	}
+
+	// 2. CMD 1841 Quick Search (0x731) for 3166 + 3023.
+	qBody := make([]byte, 24) // 1 + 2*8 = 17 -> padded to 24
+	qBody[0] = 2
+	binary.LittleEndian.PutUint32(qBody[1:], 3166)
+	binary.LittleEndian.PutUint32(qBody[9:], 3023)
+	qAck := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionQuickSearch, 2, qBody), protocol.CmdAuctionQuickSearch, true)
+	if int(qAck[1]) != 2 || len(qAck) != 2+2*protocol.AuctionSummaryRowSize {
+		t.Fatalf("CMD 1841 invalid quick search reply: cnt=%d len=%d", qAck[1], len(qAck))
+	}
+
+	// 3. CMD 186 Page 0 & Page 1 (10 rows/page pagination with full totalCount header).
+	p0 := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 3, makeCategorySearchBody(14000, 0)), protocol.CmdAuctionSearch, true)
+	total0 := binary.LittleEndian.Uint32(p0[1:5])
+	cnt0 := binary.LittleEndian.Uint16(p0[5:7])
+	if total0 < 20 || cnt0 != 10 || len(p0) != 7+10*protocol.AuctionRowSize {
+		t.Fatalf("CMD 186 page 0 pagination mismatch: total=%d cnt=%d len=%d", total0, cnt0, len(p0))
+	}
+	p1 := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 4, makeCategorySearchBody(14000, 1)), protocol.CmdAuctionSearch, true)
+	total1 := binary.LittleEndian.Uint32(p1[1:5])
+	cnt1 := binary.LittleEndian.Uint16(p1[5:7])
+	if total1 != total0 || cnt1 != 10 || binary.LittleEndian.Uint64(p0[7:]) == binary.LittleEndian.Uint64(p1[7:]) {
+		t.Fatalf("CMD 186 page 1 pagination mismatch: total1=%d cnt1=%d", total1, cnt1)
+	}
+
+	// 4. CMD 182 PriceInfo returns seeded historical pricing + non-zero reference price.
+	piReq := make([]byte, 12)
+	binary.LittleEndian.PutUint32(piReq[0:4], 3166)
+	piAck := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionPriceInfo, 5, piReq), protocol.CmdAuctionPriceInfo, true)
+	if len(piAck) != 59 || binary.LittleEndian.Uint32(piAck[5:9]) == 0 {
+		t.Fatalf("CMD 182 expected non-zero reference price, got %x", piAck)
+	}
+}
+
+func TestAuctionAIBuyEquipmentAndUnifiedMailboxDelivery(t *testing.T) {
+	ctx := context.Background()
+	_, _, buyer, _ := newAuctionAIFixture(t)
+
+	// Enable unified legacy + auction mailbox to test CMD 96 / NOTI 97 / CMD 134 end-to-end with equipment.
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC)
+	policy := events.Neutral()
+	policy.SummerAttendance = events.SummerAttendancePolicy{
+		Enabled:  true,
+		StartsAt: start.Format(time.RFC3339),
+		EndsAt:   end.Format(time.RFC3339),
+	}
+	evPath := filepath.Join(t.TempDir(), "events.json")
+	rawPol, _ := json.Marshal(policy)
+	_ = os.WriteFile(evPath, rawPol, 0600)
+	buyer.eventsPath = evPath
+	buyer.wisdom = &wisdomRuntime{summerWindow: summerPreviewWindow{start: start, end: end}}
+	buyer.summerMailboxCandidate = true
+
+	// Browse AI weapons via CMD 186 (category 10000).
+	ack := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 1, makeCategorySearchBody(10000, 0)), protocol.CmdAuctionSearch, true)
+	cnt := int(binary.LittleEndian.Uint16(ack[5:7]))
+	if cnt == 0 {
+		t.Fatal("expected AI weapons in category 10000")
+	}
+	offerID := binary.LittleEndian.Uint64(ack[7:])
+	buyout := binary.LittleEndian.Uint32(ack[7+0x10:])
+	tmpl := binary.LittleEndian.Uint32(ack[7+0x1b:])
+	startGold := auctionFixtureBag(t, buyer).Gold
+
+	// Buy AI equipment listing via CMD 185.
+	auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionPurchase, 2, auctionFixtureBuy(buyout, 0, offerID, tmpl)), protocol.CmdAuctionPurchase, true)
+	if afterGold := auctionFixtureBag(t, buyer).Gold; afterGold != startGold-buyout {
+		t.Fatalf("buyer gold after purchase = %d, want %d", afterGold, startGold-buyout)
+	}
+
+	// Open unified mailbox (CMD 96) and verify ItemRecord equipment entry in NOTI 97.
+	openPlan, err := buyer.handleLegacyPreviewMailbox(ctx, protocol.CmdMailboxOpen, nil, time.Now())
+	if err != nil || len(openPlan) != 2 || openPlan[0].ID != protocol.NotiMailboxList || openPlan[0].Payload[0] != 1 {
+		t.Fatalf("unified mailbox open failed: plan=%+v err=%v", openPlan, err)
+	}
+	mails := auctionFixtureMail(t, buyer)
+	if len(mails) != 1 || mails[0].ItemKind != "equipment" || mails[0].Template != tmpl {
+		t.Fatalf("expected equipment mail row, got %+v", mails)
+	}
+
+	// Collect via CMD 134 and verify equipment arrives in bag slot 9..64!
+	collectPlan, err := buyer.handleLegacyPreviewMailbox(ctx, protocol.CmdMailboxAttachments, auctionFixtureCollect(mails[0].ID), time.Now())
+	if err != nil || len(collectPlan) < 2 {
+		t.Fatalf("collect failed: plan=%+v err=%v", collectPlan, err)
+	}
+	bag := auctionFixtureBag(t, buyer)
+	if len(bag.Equipment) != 1 || bag.Equipment[0].Template != tmpl || bag.Equipment[0].Slot < 9 || bag.Equipment[0].Slot > 64 {
+		t.Fatalf("expected equipment in slots 9..64, got %+v", bag.Equipment)
+	}
+}
+
+func TestAuctionAIPlayerListingDepositExpiryCommissionAndAIBuyer(t *testing.T) {
+	ctx := context.Background()
+	store, market, _, seller := newAuctionAIFixture(t)
+
+	// 1. Player lists +7 equipment with 1% deposit (total=1,000,000 -> deposit=10,000).
+	eqList := make([]byte, 32)
+	binary.LittleEndian.PutUint16(eqList[1:], 9)
+	binary.LittleEndian.PutUint32(eqList[3:], 101001024)
+	binary.LittleEndian.PutUint32(eqList[7:], 1)
+	binary.LittleEndian.PutUint32(eqList[11:], 0xffffffff)
+	binary.LittleEndian.PutUint32(eqList[15:], 1000000)
+	binary.LittleEndian.PutUint32(eqList[19:], 1000000)
+
+	startGold := auctionFixtureBag(t, seller).Gold
+	auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionListItem, 1, eqList), protocol.CmdAuctionListItem, true)
+	if g := auctionFixtureBag(t, seller).Gold; g != startGold-10000 {
+		t.Fatalf("expected 1%% deposit deduction (10000), gold=%d want=%d", g, startGold-10000)
+	}
+
+	// Cancel forfeits deposit and returns +7 equipment via mailbox.
+	offers := auctionFixtureOffers(t, seller)
+	if len(offers) != 1 || offers[0].ItemKind != "equipment" || offers[0].Upgrade != 7 {
+		t.Fatalf("expected listed +7 equipment offer, got %+v", offers)
+	}
+	auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionCancel, 2, binary.LittleEndian.AppendUint64(nil, offers[0].ID)), protocol.CmdAuctionCancel, true)
+	sm := auctionFixtureMail(t, seller)
+	if len(sm) != 1 || sm[0].Kind != "return" || sm[0].Upgrade != 7 {
+		t.Fatalf("expected returned +7 equipment delivery, got %+v", sm)
+	}
+	auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionMailboxCollect, 3, auctionFixtureCollect(sm[0].ID)), protocol.CmdAuctionMailboxCollect, true)
+	if b := auctionFixtureBag(t, seller); b.Gold != startGold-10000 || len(b.Equipment) != 1 || b.Equipment[0].Upgrade != 7 {
+		t.Fatalf("cancel return did not preserve +7 or forfeit deposit: %+v", b)
+	}
+
+	// 2. Player lists fair-priced materials (20x3166 at 200g = 4000g -> deposit 100g min) and overpriced materials (20x3166 at 99999g).
+	listMat := func(qty, unit uint32, seq uint16) {
+		b := make([]byte, 32)
+		binary.LittleEndian.PutUint16(b[1:], 121)
+		binary.LittleEndian.PutUint32(b[3:], 3166)
+		binary.LittleEndian.PutUint32(b[7:], qty)
+		binary.LittleEndian.PutUint32(b[11:], 0xffffffff)
+		binary.LittleEndian.PutUint32(b[15:], qty*unit)
+		binary.LittleEndian.PutUint32(b[19:], unit)
+		auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionListItem, seq, b), protocol.CmdAuctionListItem, true)
+	}
+	listMat(20, 200, 4)   // fair price (<= 120% baseline ~220g)
+	listMat(20, 99999, 5) // overpriced (> 120% baseline)
+
+	// Advance time +120s so AI buyer evaluates player offers.
+	if _, err := market.Tick(ctx, time.Now().Add(120*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fair listing (count 20 -> AI buys 10) leaves 10 remaining + generates proceeds mail (2000g - 5% = 1900g).
+	// Overpriced listing remains untouched!
+	remOffers := auctionFixtureOffers(t, seller)
+	if len(remOffers) != 2 {
+		t.Fatalf("expected 2 remaining player offers (half-bought + overpriced), got %+v", remOffers)
+	}
+	if remOffers[0].Count != 10 || remOffers[1].Count != 20 || remOffers[1].UnitPrice != 99999 {
+		t.Fatalf("unexpected AI buyer partial buy behavior: %+v", remOffers)
+	}
+	mails := auctionFixtureMail(t, seller)
+	if len(mails) != 1 || mails[0].Gold != 1900 {
+		t.Fatalf("expected 1900g proceeds (2000 - 5%% commission), got %+v", mails)
+	}
+	auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionMailboxCollect, 6, auctionFixtureCollect(mails[0].ID)), protocol.CmdAuctionMailboxCollect, true)
+
+	// 3. Advance time +25h: both remaining offers expire cleanly, returning items AND refunding deposits!
+	expP, _, err := store.ExpireTownAuctionOffers(ctx, time.Now().Add(25*time.Hour).Unix())
+	if err != nil || expP != 2 {
+		t.Fatalf("ExpireTownAuctionOffers = (%d, %v), want 2 expired player offers", expP, err)
+	}
+	if len(auctionFixtureOffers(t, seller)) != 0 {
+		t.Fatal("expired player offers still present")
+	}
+	expMail := auctionFixtureMail(t, seller)
+	if len(expMail) != 4 { // 2 returned items + 2 refunded deposits
+		t.Fatalf("expected 4 expiry mails (2 items + 2 deposit refunds), got %+v", expMail)
+	}
+}
+
+func TestAuctionAIBulkQuoteAndBulkBuy(t *testing.T) {
+	_, _, buyer, _ := newAuctionAIFixture(t)
+
+	// CMD 1843 Bulk Quote for 3166
+	qReq := binary.LittleEndian.AppendUint32(nil, 3166)
+	qReq = binary.LittleEndian.AppendUint32(qReq, 20)
+	qAck := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionBulkQuote, 1, qReq), protocol.CmdAuctionBulkQuote, true)
+	if binary.LittleEndian.Uint32(qAck[1:5]) != 3166 || qAck[5] == 0 {
+		t.Fatalf("CMD 1843 bulk quote failed: %x", qAck)
+	}
+	firstID := binary.LittleEndian.Uint64(qAck[6:14])
+
+	// CMD 1840 Bulk Buy
+	bReq := binary.LittleEndian.AppendUint64(nil, firstID)
+	plan := auctionNative(t, buyer, protocol.CmdAuctionBulkBuy, 2, bReq)
+	bAck := auctionExpectAck(t, plan, protocol.CmdAuctionBulkBuy, true)
+	if binary.LittleEndian.Uint64(bAck[1:9]) != firstID || binary.LittleEndian.Uint16(bAck[9:11]) != 1 {
+		t.Fatalf("CMD 1840 bulk buy invalid ack: %x", bAck)
+	}
+}
+
+func TestAuctionEquipmentPreservesFullAttributesAndRejectsRental(t *testing.T) {
+	_, _, _, seller := newAuctionAIFixture(t)
+	ctx := context.Background()
+
+	// Seed slot 10 with enriched equipment (Amplify, EnchantCard, EnchantUpgrade, MagicSeal)
+	// and slot 11 with a time-limited Neo Rental equipment item.
+	magicSeal := &inventory.MagicSealState{
+		RerollCount: 2,
+		Options: []inventory.MagicSealOption{
+			{ID: 12, Ratio1: 85, Ratio2: 100},
+		},
+	}
+	saved, _, err := seller.characters.Store.CommitCharacterEvent(ctx, seller.account, seller.role.ID, seller.role.ConfigVersion, "seed-rich-and-rental", "test-auction-eq", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, berr := inventory.ReadBag(cur.State)
+		if berr != nil {
+			return nil, nil, berr
+		}
+		b.Equipment = append(b.Equipment,
+			inventory.BagEquipment{
+				Slot:           10,
+				Template:       101001024,
+				Durability:     42,
+				Upgrade:        10,
+				EnchantCard:    10002011,
+				EnchantUpgrade: 2,
+				AmplifyType:    1,
+				AmplifyValue:   65,
+				MagicSeal:      magicSeal,
+			},
+			inventory.BagEquipment{
+				Slot:        11,
+				Template:    101001024,
+				Durability:  35,
+				Upgrade:     8,
+				RentalUntil: time.Now().Add(24 * time.Hour).Unix(),
+			},
+		)
+		nextState, serr := inventory.SaveBag(cur.State, b)
+		return nextState, json.RawMessage(`{"ok":true}`), serr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.WireID = seller.role.WireID
+	seller.role = saved
+
+	mkList := func(slot uint16, price uint32) []byte {
+		p := make([]byte, 32)
+		binary.LittleEndian.PutUint16(p[1:], slot)
+		binary.LittleEndian.PutUint32(p[3:], 101001024)
+		binary.LittleEndian.PutUint32(p[7:], 1)
+		binary.LittleEndian.PutUint32(p[11:], 0xffffffff)
+		binary.LittleEndian.PutUint32(p[15:], price)
+		binary.LittleEndian.PutUint32(p[19:], price)
+		return p
+	}
+
+	// 1. Neo Rental equipment at slot 11 must be refused by CMD 183.
+	auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionListItem, 1, mkList(11, 500000)), protocol.CmdAuctionListItem, false)
+
+	// 2. Enriched equipment at slot 10 lists, cancels, and returns via mailbox with ALL attributes preserved.
+	auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionListItem, 2, mkList(10, 500000)), protocol.CmdAuctionListItem, true)
+	offers := auctionFixtureOffers(t, seller)
+	if len(offers) != 1 || len(offers[0].Equipment) == 0 {
+		t.Fatalf("expected persisted offer with full equipment JSON, got %+v", offers)
+	}
+	auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionCancel, 3, binary.LittleEndian.AppendUint64(nil, offers[0].ID)), protocol.CmdAuctionCancel, true)
+	mails := auctionFixtureMail(t, seller)
+	if len(mails) != 1 || mails[0].Kind != "return" {
+		t.Fatalf("expected return mailbox delivery, got %+v", mails)
+	}
+	auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionMailboxCollect, 4, auctionFixtureCollect(mails[0].ID)), protocol.CmdAuctionMailboxCollect, true)
+
+	bagAfter := auctionFixtureBag(t, seller)
+	var restored *inventory.BagEquipment
+	for i := range bagAfter.Equipment {
+		if bagAfter.Equipment[i].Slot != 9 && bagAfter.Equipment[i].Slot != 11 && bagAfter.Equipment[i].Template == 101001024 {
+			restored = &bagAfter.Equipment[i]
+			break
+		}
+	}
+	if restored == nil || restored.Upgrade != 10 || restored.Durability != 42 ||
+		restored.EnchantCard != 10002011 || restored.EnchantUpgrade != 2 ||
+		restored.AmplifyType != 1 || restored.AmplifyValue != 65 ||
+		restored.MagicSeal == nil || restored.MagicSeal.RerollCount != 2 ||
+		len(restored.MagicSeal.Options) != 1 || restored.MagicSeal.Options[0] != (inventory.MagicSealOption{ID: 12, Ratio1: 85, Ratio2: 100}) {
+		t.Fatalf("returned equipment lost attributes: %+v", restored)
+	}
+}

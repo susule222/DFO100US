@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -507,11 +508,26 @@ class ItemCardWidget(QFrame):
         layout.addWidget(btn)
 
 
+class CompactStackedWidget(QStackedWidget):
+    """QStackedWidget whose hidden pages never inflate QMainWindow.minimumSizeHint()."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(560, 500)
+
+    def sizeHint(self) -> QSize:
+        return QSize(954, 720)
+
+
 class LauncherMainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("地下城与勇士 · 智慧的引导 (Lv.100 神话纪元)")
-        self.resize(1180, 760)
+        self.setMinimumSize(800, 560)
+        self.resize(1340, 780)
         self.items: List[GameItem] = self.load_items()
         self.filtered_items: List[GameItem] = list(self.items)
         self.current_page: int = 1
@@ -621,6 +637,8 @@ class LauncherMainWindow(QMainWindow):
         st_title.setStyleSheet("color: #4ade80; font-weight: bold; font-size: 12px; border:none;background:transparent;")
         self.gateway_label = st_info = QLabel("正在查询本地网关…")
         st_info.setWordWrap(True)
+        st_info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        st_info.setMinimumWidth(0)
         st_info.setStyleSheet("color: #cbc0ab; font-size: 11px; border:none;background:transparent;")
         st_lay.addWidget(st_title)
         st_lay.addWidget(st_info)
@@ -629,7 +647,7 @@ class LauncherMainWindow(QMainWindow):
         main_layout.addWidget(sidebar)
 
         # 右侧主内容区（透明以便透出 100 级背景原画）
-        self.stack = QStackedWidget()
+        self.stack = CompactStackedWidget()
         self.stack.setStyleSheet("QStackedWidget{background:transparent;}")
         self.stack.addWidget(self._build_home_page())
         self.stack.addWidget(self._build_item_page())
@@ -721,8 +739,8 @@ class LauncherMainWindow(QMainWindow):
         # 第 2 行：确认密码（创建账号时使用）+ 创建账号 / 登录账号 / 退出登录 按钮
         auth_row = QHBoxLayout()
         auth_row.setSpacing(8)
-        lbl_pwd2 = QLabel("确认密码:")
-        lbl_pwd2.setStyleSheet("color:#d6c7a8;border:none;background:transparent;")
+        self.pwd_confirm_lbl = QLabel("确认密码:")
+        self.pwd_confirm_lbl.setStyleSheet("color:#d6c7a8;border:none;background:transparent;")
         self.pwd_confirm_input = QLineEdit()
         self.pwd_confirm_input.setPlaceholderText("创建账号时再次输入密码")
         self.pwd_confirm_input.setEchoMode(QLineEdit.Password)
@@ -754,17 +772,23 @@ class LauncherMainWindow(QMainWindow):
             "QPushButton:disabled{background:rgba(28,22,34,0.45);color:#756b7d;border-color:rgba(160,145,170,0.22);}"
         )
 
-        auth_row.addWidget(lbl_pwd2)
+        auth_row.addWidget(self.pwd_confirm_lbl)
         auth_row.addWidget(self.pwd_confirm_input, 2)
         auth_row.addWidget(self.create_acc_btn)
         auth_row.addWidget(self.login_acc_btn)
         auth_row.addWidget(self.logout_acc_btn)
         auth_row.addWidget(self.delete_db_btn)
+        self.auth_row_spacer = QWidget()
+        self.auth_row_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.auth_row_spacer.setVisible(False)
+        auth_row.addWidget(self.auth_row_spacer, 1)
         c_lay.addLayout(auth_row)
 
         # 第 3 行：数据库与账号状态提示
         self.acc_status_lbl = QLabel("● 未登录账号 · 请先创建账号及密码以生成数据库，方可进游戏选频道")
         self.acc_status_lbl.setWordWrap(True)
+        self.acc_status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.acc_status_lbl.setMinimumWidth(0)
         self.acc_status_lbl.setStyleSheet(
             "color:#fbbf24;font-size:12px;font-weight:bold;border:none;background:transparent;"
         )

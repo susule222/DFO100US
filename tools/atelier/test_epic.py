@@ -173,6 +173,48 @@ class EpicChecks(unittest.TestCase):
             w.srv_restart_btn.click()
             self.assertIs(start.call_args.args[1],core.restart_server)
 
+    def test_window_size_never_changes_when_server_or_game_starts(self):
+        from PySide6.QtCore import QRect, QSize
+        w=self.w
+        w.resize(1180,760)
+        w.show()
+        self.app.processEvents()
+        before=w.size()
+        # Simulate starting the new US100 v2.24 server with long status/network-stack strings
+        long_state={
+            'address':'0.0.0.0:58231','pid':28412,'account':'probe_long_account_name',
+            'dynamic_keys':True,'channel_refresh_address':'0.0.0.0:7001',
+            'channels':[{'id':i} for i in range(8)],'nudp_address':'0.0.0.0:58232',
+            'webauth_address':'0.0.0.0:58233','server_plugins':['a.dll','b.dll'],
+            'launcher_gm':True,'online_item_grants':True,'character_gm':True,'avatar_gm':True,
+        }
+        with patch.object(core,'gateway',return_value=long_state):
+            w.refresh_status()
+            w.finished(True,'客户端已启动（账号：probe_long_account_name）[动态密钥 · 频道 0.0.0.0:7001 (8线) · NUDP · WebAuth]，请在游戏窗口选择频道并进入游戏。')
+            self.app.processEvents()
+        self.assertEqual(w.size(),before,'Window size must not grow when gateway/game starts')
+        self.assertEqual(before,QSize(1180,760),'Window must honor requested 1180x760 size without hidden-page inflation')
+        self.assertLessEqual(w.minimumSizeHint().width(),before.width())
+        # Switching across every page must never expand the window
+        for idx in range(w.stack.count()):
+            w.switch_page(idx)
+            self.app.processEvents()
+            self.assertEqual(w.size(),before,f'Page {idx} must not change window size')
+        w.switch_page(0)
+        # Simulate DFO.exe temporarily shrinking desktop resolution (even if resizeEvent arrives first)
+        w._preferred_size=QSize(1180,760)
+        w._display_clamped=False
+        small_screen=type('_S',(),{'availableGeometry':lambda _self:QRect(0,0,800,600)})()
+        big_screen=type('_S',(),{'availableGeometry':lambda _self:QRect(0,0,1920,1040)})()
+        with patch.object(w,'screen',return_value=small_screen):
+            w.resize(800,600)
+            self.app.processEvents()
+        self.assertEqual(w._preferred_size,QSize(1180,760),'Fullscreen clamp must not overwrite preferred size')
+        with patch.object(w,'screen',return_value=big_screen):
+            w._on_screen_geometry_changed()
+            self.app.processEvents()
+        self.assertEqual(w.size(),QSize(1180,760),'Window must restore preferred size after fullscreen game resolution change')
+
     def test_character_page_all_modules(self):
         w=self.w
         snap={
@@ -229,7 +271,17 @@ class EpicChecks(unittest.TestCase):
     def test_activity_center_page_toggles_and_ops(self):
         w=self.w
         orig_submit=core.submit_op
+        # Seed pre-existing seasonal schedules so we verify save_events_policy preserves them
+        core.atomic(self.data/'events.json',{
+            'version':1,
+            'extra':{'extended_events_enabled':True},
+            'halloween_forest':{'enabled':True,'starts_at':'2026-12-01T08:00:00+08:00','ends_at':'2026-12-22T08:00:00+08:00'},
+            'spacetime':{'enabled':True,'starts_at':'2026-12-01T08:00:00+08:00','ends_at':'2026-12-22T08:00:00+08:00'},
+            'lotus':{'enabled':True,'starts_at':'2026-12-01T08:00:00+08:00','ends_at':'2026-12-22T08:00:00+08:00'},
+        })
+        w.activity_page._load_policy_into_ui()
         with patch.object(core,'submit_op',side_effect=lambda a,p,reason='':orig_submit(a,p,reason=reason,directory=self.data)), \
+             patch.object(core,'account_id',return_value=1), \
              patch.object(core,'account_mileage',return_value=500), \
              patch.object(core,'account_contracts',return_value={118:86400*7}), \
              patch.object(QMessageBox,'question',return_value=QMessageBox.Yes):
@@ -281,9 +333,50 @@ class EpicChecks(unittest.TestCase):
             }):
                 ap.refresh_state()
                 self.assertTrue(ap.badge_weekly.text().startswith('0/6 周常'))
+
+            # Verify Battle Pass tab (tab 4): custom duration/date schedule + pass unlock/level ops + preservation of extended_events_enabled
+            self.assertEqual(ap.tabs.count(),5)
+            ap.tabs.setCurrentIndex(4)
+            ap.blitz_sched_chk.setChecked(True)
+            ap.blitz_days_spin.setValue(60)
+            ap.arad_sched_chk.setChecked(True)
+            ap.arad_sched_mode.setCurrentIndex(1)
+            from PySide6.QtCore import QDate
+            ap.arad_start_edit.setDate(QDate(2026,12,1))
+            ap.arad_end_edit.setDate(QDate(2027,2,1))
+            ap.save_policy()
+            saved_bp=core.read(self.data/'events.json')
+            self.assertTrue(saved_bp['extra']['extended_events_enabled'])
+            self.assertEqual(saved_bp['halloween_forest']['enabled'],True)
+            self.assertEqual(saved_bp['spacetime']['enabled'],True)
+            self.assertEqual(saved_bp['lotus']['enabled'],True)
+            self.assertEqual(saved_bp['battle_pass']['blitz_pass']['enabled'],True)
+            self.assertEqual(saved_bp['battle_pass']['blitz_pass']['duration_days'],60)
+            self.assertEqual(saved_bp['battle_pass']['arad_pass']['starts_at'],'2026-12-01')
+            self.assertEqual(saved_bp['battle_pass']['arad_pass']['ends_at'],'2027-02-01')
+
+            ap._apply_battle_pass_op('all',unlocked=True,tier=2,desc='解锁全部通行证')
+            ap._apply_battle_pass_op('blitz',level=40,desc='802满级')
+            ap._apply_battle_pass_op('arad',tier=1,level=30,desc='516 Plus Lv30')
+            with patch.object(core,'battle_pass_state',return_value={
+                'has_account':True,'blitz_unlocked':False,'blitz_xp':1600,'blitz_level':6,
+                'blitz_role_selected':True,'arad_tier':1,'arad_xp':23400,'arad_level':30,
+            }):
+                ap.refresh_state()
+                self.assertIn('未解锁',ap.blitz_status_lbl.text())
+                self.assertIn('Lv.6 / 40',ap.blitz_level_lbl.text())
+                self.assertIn('已指定',ap.blitz_role_lbl.text())
+                self.assertIn('Plus',ap.arad_status_lbl.text())
+                self.assertIn('Lv.30 / 50',ap.arad_level_lbl.text())
+
         jobs=[core.read(p) for p in (self.data/'pending').glob('*.json')]
         actions=sorted(d['action'] for d in jobs)
-        self.assertEqual(actions,['activity_claim','activity_claim','contract','mileage_redeem','refresh_sync','refresh_sync'])
+        self.assertEqual(actions,[
+            'activity_claim','activity_claim','battle_pass','battle_pass','battle_pass',
+            'contract','mileage_redeem','refresh_sync','refresh_sync','refresh_sync',
+        ])
+        bp_all=next(d for d in jobs if d['action']=='battle_pass' and d['pass_target']=='all')
+        self.assertEqual((bp_all['pass_unlocked'],bp_all['pass_tier']),(True,2))
 
     def test_new_server_multispace_grant_awakening_mileage_and_expand(self):
         w=self.w

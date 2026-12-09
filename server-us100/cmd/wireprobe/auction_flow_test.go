@@ -85,3 +85,57 @@ func TestAuctionCommandMalformedAndUnrelated(t *testing.T) {
 		}
 	}
 }
+
+func TestEntryPayloadsIncludesAuctionStateBeforeComplete(t *testing.T) {
+	p := entryPayloads{
+		AuctionState: protocol.AuctionHallState(protocol.AuctionHallOpenSilent),
+		Complete:     protocol.EnterGameworldComplete(),
+	}
+	pkts := p.packets()
+	auctionIdx, completeIdx := -1, -1
+	for i, pkt := range pkts {
+		switch pkt.Name {
+		case "auction_state_initialized":
+			auctionIdx = i
+			if pkt.Kind != 0 || pkt.ID != protocol.NotiAuctionState || !bytes.Equal(pkt.Payload, []byte{protocol.AuctionHallOpenSilent}) {
+				t.Fatalf("unexpected auction_state_initialized packet: %+v", pkt)
+			}
+		case "enter_gameworld_complete_sent":
+			completeIdx = i
+		}
+	}
+	if auctionIdx < 0 || completeIdx < 0 || auctionIdx >= completeIdx {
+		t.Fatalf("auction_state_initialized (%d) must precede enter_gameworld_complete_sent (%d)", auctionIdx, completeIdx)
+	}
+
+	keys := make([]byte, wire.SessionKeyBytes)
+	for i := range keys {
+		keys[i] = byte(i%127 + 1)
+	}
+	prepared, err := preparePackets(keys, pkts)
+	if err != nil {
+		t.Fatalf("preparePackets: %v", err)
+	}
+	var foundCipher []byte
+	for _, prep := range prepared {
+		if prep.Kind == 0 && prep.ID == protocol.NotiAuctionState {
+			foundCipher = prep.Raw[wire.ServerHeaderSize:]
+			break
+		}
+	}
+	if len(foundCipher) == 0 {
+		t.Fatalf("prepared NOTI 183 frame missing")
+	}
+	decoded, err := wire.DecryptPayload(keys, protocol.NotiAuctionState, foundCipher)
+	if err != nil {
+		t.Fatalf("DecryptPayload(NOTI 183): %v", err)
+	}
+	if len(decoded) < 1 || decoded[0] != protocol.AuctionHallOpenSilent {
+		t.Fatalf("decoded NOTI 183 payload = %x, want first byte %d", decoded, protocol.AuctionHallOpenSilent)
+	}
+	for _, b := range decoded[1:] {
+		if b != 0 {
+			t.Fatalf("nonzero cipher padding byte in NOTI 183: %x", decoded)
+		}
+	}
+}

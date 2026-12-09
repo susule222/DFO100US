@@ -845,12 +845,12 @@ func TestAradAdventureSubjugationLimitedDungeonAndGabrielFlows(t *testing.T) {
 		return outboundPacket{}, false
 	}
 
-	// 1. Fresh entry packets: activeTab=1, Oculus 30001..30007, Exile 30008..30014,
+	// 1. Fresh entry packets: activeTab=0 (both regions unlocked), Oculus 30001..30007, Exile 30008..30014,
 	//    NOTI 1970 usedCount=0, NOTI 1881 limitDailyCleared=0, NOTI 1884 enabled=1 with real Costs.
 	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
 	board, ok := findPkt(entryPkts, 0, protocol.NotiAradAdventureBoard)
-	if !ok || binary.LittleEndian.Uint32(board.Payload[0:4]) != 1 {
-		t.Fatalf("NOTI 1969 activeTab=%v", ok)
+	if !ok || binary.LittleEndian.Uint32(board.Payload[0:4]) != 0 {
+		t.Fatalf("NOTI 1969 activeTab=%d (ok=%v) want 0", binary.LittleEndian.Uint32(board.Payload[0:4]), ok)
 	}
 	if dgn0 := binary.LittleEndian.Uint32(board.Payload[4+0x10 : 4+0x14]); dgn0 != 30001 {
 		t.Fatalf("Oculus slot 0 AreaID=%d want 30001", dgn0)
@@ -892,17 +892,23 @@ func TestAradAdventureSubjugationLimitedDungeonAndGabrielFlows(t *testing.T) {
 	if state := binary.LittleEndian.Uint32(plan[boardIdx].Payload[4+0x08+0x44 : 4+0x08+0x48]); state != 1 {
 		t.Fatalf("expected dispatched slot+0x44 State=1, got %d", state)
 	}
+	if active := binary.LittleEndian.Uint32(plan[boardIdx].Payload[0:4]); active != 1 {
+		t.Fatalf("expected dispatched NOTI 1969 activeTab=1, got %d", active)
+	}
 	if merPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureMercs); !ok || binary.LittleEndian.Uint32(merPkt.Payload[4:8]) != 1 {
 		t.Fatalf("expected NOTI 1970 usedCount=1 for 30001")
 	}
 
-	// 3. CMD 1834 stop resets State=0 and refunds weekly entrance count to 0.
+	// 3. CMD 1834 stop resets State=0, unlocks activeTab back to 0, and refunds weekly entrance count to 0.
 	stopReq := make([]byte, 8)
 	binary.LittleEndian.PutUint32(stopReq[0:4], 1)
 	binary.LittleEndian.PutUint32(stopReq[4:8], 30001)
 	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugStop, stopReq, now.Add(5*time.Second))
 	if err != nil {
 		t.Fatalf("CMD 1834 err: %v", err)
+	}
+	if stopBoard, ok := findPkt(plan, 0, protocol.NotiAradAdventureBoard); !ok || binary.LittleEndian.Uint32(stopBoard.Payload[0:4]) != 0 {
+		t.Fatalf("expected CMD 1834 to reset NOTI 1969 activeTab=0, got %v", ok)
 	}
 	if merPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureMercs); !ok || binary.LittleEndian.Uint32(merPkt.Payload[4:8]) != 0 {
 		t.Fatalf("expected CMD 1834 to refund NOTI 1970 usedCount back to 0")
@@ -1330,5 +1336,280 @@ func TestAradAdventureOpenRegionProgression(t *testing.T) {
 				t.Fatalf("NOTI 1881 [+0x8ac] hardOpenRegionID = %d, want %d", h, tc.wantHard)
 			}
 		})
+	}
+}
+
+func TestAradSubjugationRemainTimeEncodingAndLegacyRepair(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	ctx := context.Background()
+
+	now := time.Unix(1796389816, 0).UTC()
+	nowUnix := uint32(now.Unix())
+	wantEnd := nowUnix + aradAdventureSlotDurationS
+
+	// 1. Dispatch subjugation slot 30001 and verify NOTI 1969 wire fields match client 0x140fa3920.
+	dispatchReq := make([]byte, protocol.AradAdventureSubjugDispatchSize)
+	binary.LittleEndian.PutUint32(dispatchReq[0:4], 1)
+	binary.LittleEndian.PutUint32(dispatchReq[4:8], 30001)
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchReq, now)
+	if err != nil || len(plan) < 3 || plan[0].ID != protocol.NotiAradAdventureBoard {
+		t.Fatalf("dispatch failed: err=%v plan=%+v", err, plan)
+	}
+	board := plan[0].Payload
+	slotBase := 4 + 0x08
+	gotStart := binary.LittleEndian.Uint32(board[slotBase+0x0c : slotBase+0x10])
+	gotEnd := binary.LittleEndian.Uint32(board[slotBase+0x10 : slotBase+0x14])
+	gotReduce := binary.LittleEndian.Uint32(board[slotBase+0x14 : slotBase+0x18])
+	gotExtra := binary.LittleEndian.Uint32(board[slotBase+0x18 : slotBase+0x1c])
+	if gotStart != nowUnix || gotEnd != wantEnd || gotReduce != 0 || gotExtra != wantEnd {
+		t.Fatalf("NOTI 1969 timer fields = (start=%d end=%d reduce=%d extra=%d), want (%d %d 0 %d)",
+			gotStart, gotEnd, gotReduce, gotExtra, nowUnix, wantEnd, wantEnd)
+	}
+	slot := protocol.AradAdventureSlotState{
+		StartTime: gotStart,
+		EndTime:   gotEnd,
+		RewardCnt: gotReduce,
+		Extra:     gotExtra,
+	}
+	if rem := protocol.AradAdventureClientRemainSeconds(slot, nowUnix); rem != int32(2*aradAdventureSlotDurationS) {
+		t.Fatalf("client remain at dispatch = %d, want %d", rem, 2*aradAdventureSlotDurationS)
+	}
+	if rem := protocol.AradAdventureClientRemainSeconds(slot, nowUnix+25); rem != int32(2*(aradAdventureSlotDurationS-25)) {
+		t.Fatalf("client remain at +25s = %d, want %d", rem, 2*(aradAdventureSlotDurationS-25))
+	}
+	if rem := protocol.AradAdventureClientRemainSeconds(slot, wantEnd); rem != 0 {
+		t.Fatalf("client remain at endUnix = %d, want 0", rem)
+	}
+
+	// 2. Stop subjugation clears all timer fields including Extra.
+	stopReq := make([]byte, 8)
+	binary.LittleEndian.PutUint32(stopReq[0:4], 1)
+	binary.LittleEndian.PutUint32(stopReq[4:8], 30001)
+	if _, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugStop, stopReq, now.Add(5*time.Second)); err != nil {
+		t.Fatalf("stop failed: %v", err)
+	}
+	st, _, err := loadAdventureClub(ctx, store, acctID, now.Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("load after stop: %v", err)
+	}
+	s0 := st.AradTabs[0].Slots[0]
+	if s0.State != 0 || s0.StartTime != 0 || s0.EndTime != 0 || s0.RewardCnt != 0 || s0.Extra != 0 {
+		t.Fatalf("stop did not clear slot timer fields: %+v", s0)
+	}
+
+	// 3. Legacy running slot (RewardCnt=60, Extra=0) is auto-repaired on load before EndTime.
+	st.AradTabs[0].Slots[0].State = 1
+	st.AradTabs[0].Slots[0].StartTime = nowUnix
+	st.AradTabs[0].Slots[0].EndTime = wantEnd
+	st.AradTabs[0].Slots[0].RewardCnt = aradAdventureSlotDurationS
+	st.AradTabs[0].Slots[0].Extra = 0
+	if err := saveAdventureClub(store, acctID, st); err != nil {
+		t.Fatalf("save legacy slot: %v", err)
+	}
+	repaired, _, err := loadAdventureClub(ctx, store, acctID, now.Add(15*time.Second))
+	if err != nil {
+		t.Fatalf("load legacy slot: %v", err)
+	}
+	rs := repaired.AradTabs[0].Slots[0]
+	if rs.State != 1 || rs.RewardCnt != 0 || rs.Extra != wantEnd {
+		t.Fatalf("legacy running slot not repaired: %+v", rs)
+	}
+	if rem := protocol.AradAdventureClientRemainSeconds(rs, nowUnix+15); rem != int32(2*(aradAdventureSlotDurationS-15)) {
+		t.Fatalf("repaired slot client remain at +15s = %d, want %d", rem, 2*(aradAdventureSlotDurationS-15))
+	}
+}
+
+func TestAradSubjugationRewardIconsWireEncodingAndClaim(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	ctx := context.Background()
+
+	now := time.Unix(1796443200, 0).UTC()
+	doneAt := now.Add(time.Duration(aradAdventureSlotDurationS+5) * time.Second)
+
+	// 1. Dispatch Oculus 30001 and let timer complete -> NOTI 1969 must encode exact PVF rewards
+	// at slot+0xa8..0xc7 (read by client 0x140c5750d / 0x140c57624 for popupresult.xui).
+	dispatchReq := make([]byte, protocol.AradAdventureSubjugDispatchSize)
+	binary.LittleEndian.PutUint32(dispatchReq[0:4], 1)
+	binary.LittleEndian.PutUint32(dispatchReq[4:8], 30001)
+	if _, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchReq, now); err != nil {
+		t.Fatalf("dispatch 30001: %v", err)
+	}
+
+	entryPkts := adventurePacketsOnEntry(store, acctID, ws.role.WireID, doneAt)
+	var board []byte
+	for _, p := range entryPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiAradAdventureBoard {
+			board = p.Payload
+			break
+		}
+	}
+	if len(board) != 4+protocol.AradAdventureBoardSize {
+		t.Fatalf("missing NOTI 1969 board after completion: len=%d", len(board))
+	}
+	slotBase := 4 + 0x08
+	if state := binary.LittleEndian.Uint32(board[slotBase+0x44 : slotBase+0x48]); state != 2 {
+		t.Fatalf("slot 30001 state=%d, want 2", state)
+	}
+	specID := binary.LittleEndian.Uint32(board[slotBase+0xa8 : slotBase+0xac])
+	specCnt := binary.LittleEndian.Uint32(board[slotBase+0xac : slotBase+0xb0])
+	base0ID := binary.LittleEndian.Uint32(board[slotBase+0xb0 : slotBase+0xb4])
+	base1ID := binary.LittleEndian.Uint32(board[slotBase+0xb4 : slotBase+0xb8])
+	base2ID := binary.LittleEndian.Uint32(board[slotBase+0xb8 : slotBase+0xbc])
+	base0Cnt := binary.LittleEndian.Uint32(board[slotBase+0xbc : slotBase+0xc0])
+	base1Cnt := binary.LittleEndian.Uint32(board[slotBase+0xc0 : slotBase+0xc4])
+	base2Cnt := binary.LittleEndian.Uint32(board[slotBase+0xc4 : slotBase+0xc8])
+	if base0ID != 10318825 || base0Cnt != 1 || base1ID != 10316361 || base1Cnt != 3 || base2ID != 0 || base2Cnt != 0 || specID != 10318826 || specCnt != 1 {
+		t.Fatalf("unexpected NOTI 1969 slot 30001 rewards: base=(%d x%d, %d x%d, %d x%d) special=(%d x%d)",
+			base0ID, base0Cnt, base1ID, base1Cnt, base2ID, base2Cnt, specID, specCnt)
+	}
+
+	// 2. Claiming 30001 delivers all 3 PVF rewards (10318825 x1, 10318826 x1 in Space 0 + 10316361 x3 in Space 0x2a)
+	// and clears slot+0xa8..0xc7 in the refreshed NOTI 1969.
+	claimReq := make([]byte, 8)
+	binary.LittleEndian.PutUint32(claimReq[0:4], 1)
+	binary.LittleEndian.PutUint32(claimReq[4:8], 30001)
+	claimPlan, _, err := ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureSubjugClaim, []byte("subjug-claim-30001"), claimReq, doneAt)
+	if err != nil {
+		t.Fatalf("claim 30001: %v", err)
+	}
+	bagAfter, err := inventory.ReadBag(ws.role.State)
+	if err != nil {
+		t.Fatalf("read bag after claim: %v", err)
+	}
+	if got := bagTemplateTotal(bagAfter, 10318825); got != 1 {
+		t.Fatalf("expected 10318825 x1 in bag, got %d", got)
+	}
+	if got := bagTemplateTotal(bagAfter, 10318826); got != 1 {
+		t.Fatalf("expected 10318826 x1 in bag, got %d", got)
+	}
+	if got := bagAfter.Space2A[10316361]; got != 3 {
+		t.Fatalf("expected Adventure Gem 10316361 x3 in Space2A, got %d", got)
+	}
+	var afterBoard []byte
+	for _, p := range claimPlan {
+		if p.Kind == 0 && p.ID == protocol.NotiAradAdventureBoard {
+			afterBoard = p.Payload
+			break
+		}
+	}
+	if len(afterBoard) != 4+protocol.AradAdventureBoardSize {
+		t.Fatalf("missing NOTI 1969 on claim")
+	}
+	for off := 0xa8; off < 0xc8; off += 4 {
+		if v := binary.LittleEndian.Uint32(afterBoard[slotBase+off : slotBase+off+4]); v != 0 {
+			t.Fatalf("expected cleared reward field at slot+0x%x after claim, got %d", off, v)
+		}
+	}
+
+	// 3. Legacy completed State=2 slot persisted with zeroed reward fields (e.g. Exile 30008) is auto-repaired on load.
+	st, _, err := loadAdventureClub(ctx, store, acctID, doneAt)
+	if err != nil {
+		t.Fatalf("load club: %v", err)
+	}
+	st.AradTabs[1].Slots[0].State = 2
+	clearAradSubjugSlotRewards(&st.AradTabs[1].Slots[0])
+	if err := saveAdventureClub(store, acctID, st); err != nil {
+		t.Fatalf("save legacy completed exile slot: %v", err)
+	}
+	repaired, _, err := loadAdventureClub(ctx, store, acctID, doneAt)
+	if err != nil {
+		t.Fatalf("reload legacy completed exile slot: %v", err)
+	}
+	ex := repaired.AradTabs[1].Slots[0]
+	if ex.BaseRewardIDs[0] != 10321117 || ex.BaseRewardCounts[0] != 1 ||
+		ex.BaseRewardIDs[1] != 10316361 || ex.BaseRewardCounts[1] != 3 ||
+		ex.SpecialRewardID != 10321121 || ex.SpecialRewardCount != 1 {
+		t.Fatalf("legacy completed Exile 30008 rewards not auto-repaired: %+v", ex)
+	}
+}
+
+func TestAradSubjugationRegionSelectionUnlockAndSwitch(t *testing.T) {
+	ctx := context.Background()
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	readBoardActiveTab := func(plan []outboundPacket) uint32 {
+		t.Helper()
+		for _, p := range plan {
+			if p.Kind == 0 && p.ID == protocol.NotiAradAdventureBoard {
+				return binary.LittleEndian.Uint32(p.Payload[0:4])
+			}
+		}
+		t.Fatalf("NOTI 1969 missing from plan")
+		return 0
+	}
+
+	// 1. Fresh account starts with activeTab=0 so both Oculus (1) and MtRangeOfExile (2) are selectable.
+	entry := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
+	if got := readBoardActiveTab(entry); got != 0 {
+		t.Fatalf("fresh entry activeTab=%d want 0", got)
+	}
+
+	// 2. Dispatch Mt. Range of Exile (tab=2, dungeon=30008) locks activeTab to 2 while running.
+	dispatchExile := make([]byte, protocol.AradAdventureSubjugDispatchSize)
+	binary.LittleEndian.PutUint32(dispatchExile[0:4], 2)
+	binary.LittleEndian.PutUint32(dispatchExile[4:8], 30008)
+	binary.LittleEndian.PutUint32(dispatchExile[8:12], 1)
+	binary.LittleEndian.PutUint32(dispatchExile[12:16], uint32(ws.role.ID))
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchExile, now)
+	if err != nil {
+		t.Fatalf("dispatch Exile 30008: %v", err)
+	}
+	if got := readBoardActiveTab(plan); got != 2 {
+		t.Fatalf("during Exile run activeTab=%d want 2", got)
+	}
+
+	// Dispatching Oculus (tab=1) while Exile is active must be refused cleanly.
+	dispatchOculus := make([]byte, protocol.AradAdventureSubjugDispatchSize)
+	binary.LittleEndian.PutUint32(dispatchOculus[0:4], 1)
+	binary.LittleEndian.PutUint32(dispatchOculus[4:8], 30001)
+	binary.LittleEndian.PutUint32(dispatchOculus[8:12], 1)
+	binary.LittleEndian.PutUint32(dispatchOculus[12:16], uint32(ws.role.ID))
+	refusedPlan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchOculus, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("dispatch Oculus while Exile active err: %v", err)
+	}
+	if len(refusedPlan) == 0 || refusedPlan[0].ID != protocol.CmdAradAdventureSubjugDispatch || refusedPlan[0].Payload[0] == 1 {
+		t.Fatalf("expected refusal when dispatching Oculus while Exile active, got %+v", refusedPlan)
+	}
+
+	// 3. Complete & claim Exile (tab=2, dungeon=30008) -> unlocks back to activeTab=0 and allows switching to Oculus (tab=1).
+	doneAt := now.Add(time.Duration(aradAdventureSlotDurationS+10) * time.Second)
+	claimExile := make([]byte, 8)
+	binary.LittleEndian.PutUint32(claimExile[0:4], 2)
+	binary.LittleEndian.PutUint32(claimExile[4:8], 30008)
+	claimPlan, _, err := ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureSubjugClaim, []byte("claim-exile-30008"), claimExile, doneAt)
+	if err != nil {
+		t.Fatalf("claim Exile 30008: %v", err)
+	}
+	if got := readBoardActiveTab(claimPlan); got != 0 {
+		t.Fatalf("after claim activeTab=%d want 0", got)
+	}
+	oculusPlan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchOculus, doneAt.Add(time.Second))
+	if err != nil {
+		t.Fatalf("dispatch Oculus after Exile claim: %v", err)
+	}
+	if got := readBoardActiveTab(oculusPlan); got != 1 {
+		t.Fatalf("after switching to Oculus activeTab=%d want 1", got)
+	}
+
+	// 4. Stale persisted AradActiveConquerTab=1 with all idle slots auto-repairs to activeTab=0 on entry.
+	stopOculus := make([]byte, 8)
+	binary.LittleEndian.PutUint32(stopOculus[0:4], 1)
+	binary.LittleEndian.PutUint32(stopOculus[4:8], 30001)
+	if _, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugStop, stopOculus, doneAt.Add(2*time.Second)); err != nil {
+		t.Fatalf("stop Oculus: %v", err)
+	}
+	st, _, err := loadAdventureClub(ctx, store, acctID, doneAt)
+	if err != nil {
+		t.Fatalf("load club: %v", err)
+	}
+	st.AradActiveConquerTab = 1
+	if err := saveAdventureClub(store, acctID, st); err != nil {
+		t.Fatalf("save stale active tab: %v", err)
+	}
+	repairedEntry := adventurePacketsOnEntry(store, acctID, ws.role.WireID, doneAt.Add(3*time.Second))
+	if got := readBoardActiveTab(repairedEntry); got != 0 {
+		t.Fatalf("repaired entry activeTab=%d want 0", got)
 	}
 }

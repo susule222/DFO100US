@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 type EquipmentDefinition struct {
@@ -75,6 +76,18 @@ func (c *EquipmentCatalog) Durability(id uint32) (uint16, bool) {
 	return 0, false
 }
 
+// isNonDropRewardPath reports whether an equipment path belongs to jumping,
+// PvP, dummy, temporary, or trial sets that should not drop as dungeon card/monster loot.
+func isNonDropRewardPath(path string) bool {
+	lower := strings.ToLower(path)
+	for _, kw := range []string{"jumping", "pvp", "dummy", "temp", "trial"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 	b, e := os.ReadFile(path)
 	if e != nil {
@@ -103,7 +116,7 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 		"[ring]": true, "[support]": true, "[magic stone]": true, "[earring]": true,
 	}
 	for _, r := range c.Rows {
-		if rd, err := c.Reward(r.ID); err == nil {
+		if rd, err := c.Reward(r.ID); err == nil && !isNonDropRewardPath(r.Path) {
 			kindTok := ""
 			if k := r.Fields["[equipment type]"]; len(k) > 0 {
 				kindTok = k[0].Text
@@ -194,21 +207,28 @@ func (m *MagicSealState) Clone() *MagicSealState {
 }
 
 type BagEquipment struct {
-	RentalUntil   int64           `json:"neo_rental_until,omitempty"`
-	Slot          uint16          `json:"slot"`
-	Template      uint32          `json:"template"`
-	CloneTemplate uint32          `json:"clone_template,omitempty"`
-	Durability    uint16          `json:"durability"`
-	CreatureID    uint32          `json:"creature_id,omitempty"`
-	CreatureEXP   uint32          `json:"creature_exp,omitempty"`
-	Upgrade       byte            `json:"upgrade,omitempty"`
-	AmplifyType   byte            `json:"amplify_type,omitempty"`
-	AmplifyValue  uint16          `json:"amplify_value,omitempty"`
-	RuneSockets   [3]byte         `json:"rune_sockets,omitempty"`
-	MagicSeal     *MagicSealState `json:"magic_seal,omitempty"`
-	SortLocked    bool            `json:"sort_locked,omitempty"`
-	ItemLock      byte            `json:"item_lock,omitempty"`
-	UnlockAt      int64           `json:"unlock_at,omitempty"`
+	RentalUntil             int64                               `json:"neo_rental_until,omitempty"`
+	Slot                    uint16                              `json:"slot"`
+	Template                uint32                              `json:"template"`
+	CloneTemplate           uint32                              `json:"clone_template,omitempty"`
+	Durability              uint16                              `json:"durability"`
+	CreatureID              uint32                              `json:"creature_id,omitempty"`
+	CreatureEXP             uint32                              `json:"creature_exp,omitempty"`
+	CreatureName            string                              `json:"creature_name,omitempty"`
+	Upgrade                 byte                                `json:"upgrade,omitempty"`
+	EnchantCard             uint32                              `json:"enchant_card,omitempty"`
+	EnchantUpgrade          byte                                `json:"enchant_upgrade,omitempty"`
+	RandomTitleEnchantIndex uint16                              `json:"random_title_enchant_index,omitempty"`
+	RandomTitleEnchantSub   uint16                              `json:"random_title_enchant_sub,omitempty"`
+	AmplifyType             byte                                `json:"amplify_type,omitempty"`
+	AmplifyValue            uint16                              `json:"amplify_value,omitempty"`
+	RuneSockets             [3]byte                             `json:"rune_sockets,omitempty"`
+	FlagGems                [protocol.FlagGemSocketCount]uint32 `json:"flag_gems,omitempty"`
+	EmblemSockets           *protocol.AvatarEmblemSockets       `json:"emblem_sockets,omitempty"`
+	MagicSeal               *MagicSealState                     `json:"magic_seal,omitempty"`
+	SortLocked              bool                                `json:"sort_locked,omitempty"`
+	ItemLock                byte                                `json:"item_lock,omitempty"`
+	UnlockAt                int64                               `json:"unlock_at,omitempty"`
 }
 
 // Has reports whether equipment template id exists in the loaded equipment catalog.
@@ -241,6 +261,14 @@ func (c *EquipmentCatalog) IsTalisman(id uint32) bool {
 		}
 	}
 	return IsTalismanTemplate(id)
+}
+
+// AvatarEmblems returns the avatar's 5-slot emblem socket array (or zero when unset).
+func (i BagEquipment) AvatarEmblems() protocol.AvatarEmblemSockets {
+	if i.EmblemSockets == nil {
+		return protocol.AvatarEmblemSockets{}
+	}
+	return *i.EmblemSockets
 }
 
 // EffectiveUpgrade returns the displayed reinforcement/amplification level.
@@ -339,9 +367,20 @@ func EquipmentRow(i BagEquipment) [protocol.CurrentItemRecordSize]byte {
 	r := protocol.OrdinaryItem(i.Slot, i.Template, i.CreatureID)
 	r[10] = i.EffectiveUpgrade()
 	binary.LittleEndian.PutUint16(r[11:], i.Durability)
+	if i.EnchantCard != 0 {
+		binary.LittleEndian.PutUint32(r[protocol.EnchantCardRowOffset:], i.EnchantCard)
+		r[protocol.EnchantUpgradeRowOffset] = i.EnchantUpgrade
+	}
+	if i.RandomTitleEnchantIndex != 0 && i.RandomTitleEnchantSub != 0 {
+		binary.LittleEndian.PutUint16(r[protocol.RandomTitleEnchantRowOffset:], i.RandomTitleEnchantIndex)
+		binary.LittleEndian.PutUint16(r[protocol.RandomTitleEnchantRowOffset+2:], i.RandomTitleEnchantSub)
+	}
 	if i.AmplifyType != 0 {
 		r[19] = i.AmplifyType
 		binary.LittleEndian.PutUint16(r[20:], i.AmplifyValue)
+	}
+	if rawGems, hasGems := protocol.EncodeFlagGems(i.FlagGems); hasGems {
+		copy(r[protocol.FlagGemsRowOffset:protocol.FlagGemsRowOffset+len(rawGems)], rawGems[:])
 	}
 	if i.RuneSockets != [3]byte{} {
 		r[protocol.TalismanRuneSocketsOffset] = i.RuneSockets[0]

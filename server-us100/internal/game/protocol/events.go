@@ -186,6 +186,32 @@ func EventActionRefused(code uint16, eventID uint32) []byte {
 	return p
 }
 
+// EventQueryRefused encodes a failed ACK 681 (0x2a9, handler 0x14348b350).
+// Matches DFO.exe ACK 681 handler 0x14348b350 (0x14348bab7 reads 10*u32 on success==0):
+// u8(0), u16(code), u32(eventID), 10*u32 params (47 bytes total).
+func EventQueryRefused(code uint16, eventID uint32, params ...uint32) []byte {
+	p := make([]byte, 0, 7+40)
+	p = append(p, 0)
+	p = add16(p, code)
+	p = add32(p, eventID)
+	for i := 0; i < 10; i++ {
+		var v uint32
+		if i < len(params) {
+			v = params[i]
+		}
+		p = add32(p, v)
+	}
+	return p
+}
+
+// EventCommandRefused encodes a failed ACK for either CMD 680 or CMD 681.
+func EventCommandRefused(cmd uint16, code uint16, eventID uint32, params ...uint32) []byte {
+	if cmd == CmdEventQuery {
+		return EventQueryRefused(code, eventID, params...)
+	}
+	return EventActionRefused(code, eventID)
+}
+
 // Ev520ReverseHotTimeStatus encodes NOTI 2222 (0x8ae, 12 bytes, handler 0x140421120):
 //   - [0..3]:  u32 accumulated online seconds ([obj+0x194])
 //   - [4]:     u8  5M reward claimed flag (0/1) ([obj+0x198])
