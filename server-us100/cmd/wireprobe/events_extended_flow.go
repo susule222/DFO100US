@@ -79,6 +79,7 @@ type extendedEventState struct {
 	Ev516DailyDay      string    `json:"ev516_daily_day,omitempty"`
 	Ev516DailyClaimed  bool      `json:"ev516_daily_claimed,omitempty"`
 	Ev516RentalClaimed bool      `json:"ev516_rental_claimed,omitempty"`
+	Ev516RentalCount   uint8     `json:"ev516_rental_count,omitempty"` // 0=unclaimed, 1=initial claimed (1 repeat left), 2=exhausted
 	Ev516FreeMask      uint64    `json:"ev516_free_mask,omitempty"`
 	Ev516PlusMask      uint64    `json:"ev516_plus_mask,omitempty"`
 	Ev516RoyalMask     uint64    `json:"ev516_royal_mask,omitempty"`
@@ -315,6 +316,11 @@ var (
 	}
 	ev516RoyalRewards = [5]eventRewardItem{
 		{10338325, 3}, {10338249, 1}, {10338327, 1}, {10338326, 1}, {10338249, 1},
+	}
+	// Event 516 [royalpass first reward] (01-newaradpassevent.evt):
+	// Growth Epic Set Box, Royal Title Box, Royal Rare Clone Avatar Box, Royal Creature Box.
+	ev516RoyalRentalRewards = [4]eventRewardItem{
+		{10318417, 1}, {10319254, 1}, {10318548, 1}, {10319255, 1},
 	}
 
 	// Event 802 (NewCharacterPassEvent.evt): 40 levels & 2 tracks (Free/Paid)
@@ -585,6 +591,16 @@ func ev516EffectiveTier(ext extendedEventState) byte {
 	return ext.Ev516Tier
 }
 
+func ev516EffectiveRentalCount(ext extendedEventState) uint8 {
+	if ext.Ev516RentalCount > 0 {
+		return ext.Ev516RentalCount
+	}
+	if ext.Ev516RentalClaimed {
+		return 2
+	}
+	return 0
+}
+
 func ev802EffectivePaid(ext extendedEventState) bool {
 	if !ext.Ev802PaidSet {
 		return true
@@ -644,8 +660,17 @@ func ev516StatusPacket(ext extendedEventState) outboundPacket {
 		}
 	}
 	if ext.Ev516DailyClaimed {
-		s.Trailer[0] = 1   // track=3 slot=1 (0xac0): hide DailyReward_Activate & show check_00
-		s.Trailer[302] = 1 // 0xbee: disable royalDailyRewardBtn as already claimed today
+		s.Trailer[0] = 1 // track=3 slot=1 (0xac0): hide DailyReward_Activate & show check_00
+	}
+	if ev516EffectiveTier(ext) >= 2 {
+		switch ev516EffectiveRentalCount(ext) {
+		case 0:
+			s.Trailer[302] = 1 // 0xbee: remaining rental claim count (enabled)
+			s.Trailer[303] = 1 // 0xbef: first-time receive ("接收" -> CMD 681 [516, 6])
+		case 1:
+			s.Trailer[302] = 1 // 0xbee: remaining repeat claim count (enabled)
+			s.Trailer[303] = 0 // 0xbef: repeat receive ("重新接收 (1/1)" -> CMD 681 [516, 5])
+		}
 	}
 	raw := s.Encode()
 	return outboundPacket{"event_516_arad_pass_status", 0, protocol.NotiAradPassMain, raw[:]}
@@ -1650,16 +1675,40 @@ func (w *worldSession) handleExtendedEventCommand(
 				ev516StatusPacket(st.Ext),
 			}, true, nil
 		}
+		if act, err := protocol.DecodeAradPassUIAction(cmdID, plaintext); err == nil &&
+			cmdID == protocol.CmdEventQuery && (act.Action == 5 || act.Action == 6) {
+			cnt := ev516EffectiveRentalCount(st.Ext)
+			wantAction := (cnt == 0 && act.Action == 6) || (cnt == 1 && act.Action == 5)
+			if ev516EffectiveTier(st.Ext) >= 2 && wantAction {
+				nextCnt := cnt + 1
+				for i, item := range ev516RoyalRentalRewards {
+					pkts, gerr := grantItem(fmt.Sprintf("ev516_rental:%d:%d", nextCnt, i), "us100-ev516-rental-v1", item)
+					if gerr != nil {
+						return nil, true, gerr
+					}
+					out = append(out, pkts...)
+				}
+				st.Ext.Ev516RentalCount = nextCnt
+				if nextCnt >= 2 {
+					st.Ext.Ev516RentalClaimed = true
+				}
+				_ = w.saveEventUIState(*st)
+			}
+			out = append(out,
+				outboundPacket{"event_516_rental_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{act.Action, 0})},
+				ev516StatusPacket(st.Ext),
+				ev516AuxPacket(st.Ext),
+			)
+			return out, true, nil
+		}
 		isDailyClaim := cmdID == protocol.CmdEventAction && arg(0) == 3
 		dailyIdx := arg(1)
 		dailyAct := arg(0)
-		if act, err := protocol.DecodeAradPassUIAction(cmdID, plaintext); err == nil {
-			if (cmdID == protocol.CmdEventAction && act.Action == 3) ||
-				(cmdID == protocol.CmdEventQuery && (act.Action == 5 || act.Action == 6)) {
-				isDailyClaim = true
-				dailyAct = act.Action
-				dailyIdx = act.Index
-			}
+		if act, err := protocol.DecodeAradPassUIAction(cmdID, plaintext); err == nil &&
+			cmdID == protocol.CmdEventAction && act.Action == 3 {
+			isDailyClaim = true
+			dailyAct = act.Action
+			dailyIdx = act.Index
 		}
 		if isDailyClaim {
 			if !st.Ext.Ev516DailyClaimed {

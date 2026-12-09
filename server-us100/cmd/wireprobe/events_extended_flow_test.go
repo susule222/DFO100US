@@ -343,7 +343,11 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		t.Fatalf("516 free claim failed: %v", err)
 	}
 	assertHasNoti14("516 free claim", pkts516)
-	// Test Event 516 daily PassCharTab reward (CMD 680 [516, 3] and CMD 681 [516, 5])
+	// Test Event 516 daily PassCharTab reward (CMD 680 [516, 3]) and Royal Rental Exclusive Equipment (CMD 681 [516, 6/5])
+	init516 := ev516StatusPacket(w.loadEventUIState(tCmd).Ext)
+	if len(init516.Payload) != protocol.AradPassStatusBytes || init516.Payload[750] != 1 || init516.Payload[751] != 1 {
+		t.Fatalf("expected initial Royal NOTI 2216 Trailer[302]=1 and Trailer[303]=1, got %v/%v", init516.Payload[750], init516.Payload[751])
+	}
 	cmd516Daily := make([]byte, 8)
 	binary.LittleEndian.PutUint32(cmd516Daily[0:4], 516)
 	binary.LittleEndian.PutUint32(cmd516Daily[4:8], 3)
@@ -355,22 +359,122 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	var saw516DailyFlags bool
 	for _, p := range pkts516Daily {
 		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
-			if p.Payload[448] == 1 && p.Payload[750] == 1 {
+			if p.Payload[448] == 1 && p.Payload[750] == 1 && p.Payload[751] == 1 {
 				saw516DailyFlags = true
 			}
 		}
 	}
 	if !saw516DailyFlags {
-		t.Fatalf("expected NOTI 2216 Trailer[0]=1 and Trailer[302]=1 after daily claim, got %+v", pkts516Daily)
+		t.Fatalf("expected NOTI 2216 Trailer[0]=1 while keeping Trailer[302]=1, Trailer[303]=1 after daily claim, got %+v", pkts516Daily)
 	}
-	// Duplicate claim via CMD 681 [516, 5] on same day must be idempotent (no second NOTI 14)
-	pkts516DailyDup, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 5)[:8], tCmd)
+	// Duplicate daily claim via CMD 680 [516, 3] on same day must be idempotent (no second NOTI 14).
+	pkts516DailyDup, err := w.handleEventCommand(ctx, protocol.CmdEventAction, cmd516Daily, tCmd)
 	if err != nil {
 		t.Fatalf("516 daily dup failed: %v", err)
 	}
 	for _, p := range pkts516DailyDup {
 		if p.Kind == 0 && p.ID == 14 {
 			t.Fatalf("516 duplicate daily claim unexpectedly emitted NOTI 14: %+v", pkts516DailyDup)
+		}
+	}
+	// Sending repeat action [516, 5] before initial claim must be ignored (no NOTI 14, keep Trailer[302]=1, Trailer[303]=1).
+	pkts516RentEarlyRepeat, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 5)[:8], tCmd)
+	if err != nil {
+		t.Fatalf("516 early repeat rental failed: %v", err)
+	}
+	var sawEarlyStatus bool
+	for _, p := range pkts516RentEarlyRepeat {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("516 early repeat rental unexpectedly emitted NOTI 14: %+v", pkts516RentEarlyRepeat)
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
+			if p.Payload[750] == 1 && p.Payload[751] == 1 {
+				sawEarlyStatus = true
+			}
+		}
+	}
+	if !sawEarlyStatus {
+		t.Fatalf("expected NOTI 2216 Trailer[302]=1 Trailer[303]=1 after ignored early repeat rental, got %+v", pkts516RentEarlyRepeat)
+	}
+	// First Royal Rental claim via CMD 681 [516, 6] AFTER daily reward is already claimed must grant all 4 rental boxes
+	// and switch Trailer[302]=1, Trailer[303]=0 ("重新接收 (1/1)").
+	pkts516Rent1, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 6)[:8], tCmd)
+	if err != nil {
+		t.Fatalf("516 first rental claim failed: %v", err)
+	}
+	assertHasNoti14("516 first rental claim", pkts516Rent1)
+	var sawRent1Status bool
+	for _, p := range pkts516Rent1 {
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
+			if p.Payload[448] == 1 && p.Payload[750] == 1 && p.Payload[751] == 0 {
+				sawRent1Status = true
+			}
+		}
+	}
+	if !sawRent1Status {
+		t.Fatalf("expected NOTI 2216 Trailer[302]=1 Trailer[303]=0 after first rental claim, got %+v", pkts516Rent1)
+	}
+	// Duplicate initial action [516, 6] (e.g. double-click) must NOT consume the repeat rental slot.
+	pkts516RentDupInitial, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 6)[:8], tCmd)
+	if err != nil {
+		t.Fatalf("516 duplicate initial rental failed: %v", err)
+	}
+	var sawDupInitStatus bool
+	for _, p := range pkts516RentDupInitial {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("516 duplicate initial rental unexpectedly emitted NOTI 14: %+v", pkts516RentDupInitial)
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
+			if p.Payload[750] == 1 && p.Payload[751] == 0 {
+				sawDupInitStatus = true
+			}
+		}
+	}
+	if !sawDupInitStatus {
+		t.Fatalf("expected NOTI 2216 Trailer[302]=1 Trailer[303]=0 preserved after duplicate initial rental, got %+v", pkts516RentDupInitial)
+	}
+	// Second (repeat) Royal Rental claim via CMD 681 [516, 5] must grant all 4 boxes again and exhaust (Trailer[302]=0, Trailer[303]=0).
+	pkts516Rent2, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 5)[:8], tCmd)
+	if err != nil {
+		t.Fatalf("516 repeat rental claim failed: %v", err)
+	}
+	assertHasNoti14("516 repeat rental claim", pkts516Rent2)
+	var sawRent2Status bool
+	for _, p := range pkts516Rent2 {
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
+			if p.Payload[750] == 0 && p.Payload[751] == 0 {
+				sawRent2Status = true
+			}
+		}
+	}
+	if !sawRent2Status {
+		t.Fatalf("expected NOTI 2216 Trailer[302]=0 Trailer[303]=0 after repeat rental claim, got %+v", pkts516Rent2)
+	}
+	bagRent, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatalf("ReadBag after rental claims failed: %v", err)
+	}
+	for _, wantTpl := range []uint32{10318417, 10319254, 10318548, 10319255} {
+		var gotQty uint32
+		for _, it := range bagRent.Items {
+			if it.Template == wantTpl {
+				gotQty += it.Amount
+			}
+		}
+		if gotQty != 2 {
+			t.Fatalf("expected template %d total qty=2 after initial+repeat rental, got %d", wantTpl, gotQty)
+		}
+	}
+	// Third rental attempt via CMD 681 [516, 5] or [516, 6] must emit zero NOTI 14 packets.
+	for _, act := range []uint32{5, 6} {
+		pkts516RentDup, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, act)[:8], tCmd)
+		if err != nil {
+			t.Fatalf("516 exhausted rental (%d) failed: %v", act, err)
+		}
+		for _, p := range pkts516RentDup {
+			if p.Kind == 0 && p.ID == 14 {
+				t.Fatalf("516 exhausted rental (%d) unexpectedly emitted NOTI 14: %+v", act, pkts516RentDup)
+			}
 		}
 	}
 	pkts802, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(802, 0, 0), tCmd)
@@ -447,6 +551,22 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	}
 	if p516Plus := ev516StatusPacket(stPass.Ext); p516Plus.Payload[0] != 1 {
 		t.Fatalf("expected 516 Plus Prefix[0]=1, got %d", p516Plus.Payload[0])
+	} else if p516Plus.Payload[750] != 0 || p516Plus.Payload[751] != 0 {
+		t.Fatalf("expected non-Royal 516 Plus Trailer[302..303]=0/0, got %d/%d", p516Plus.Payload[750], p516Plus.Payload[751])
+	}
+	stPass.Ext.Ev516RentalCount = 0
+	stPass.Ext.Ev516RentalClaimed = false
+	_ = w.saveEventUIState(stPass)
+	for _, act := range []uint32{5, 6} {
+		pktsNonRoyalRent, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, act)[:8], tCmd)
+		if err != nil {
+			t.Fatalf("non-Royal 516 rental (%d) err: %v", act, err)
+		}
+		for _, p := range pktsNonRoyalRent {
+			if p.Kind == 0 && p.ID == 14 {
+				t.Fatalf("non-Royal 516 rental (%d) unexpectedly granted NOTI 14", act)
+			}
+		}
 	}
 	pkts802PaidOK, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(802, 1, 1), tCmd)
 	if err != nil {
