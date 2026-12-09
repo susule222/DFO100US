@@ -58,5 +58,8 @@ func QuestAccepted(id uint16, progress uint32) []byte {
 	return append(add32(add16([]byte{1}, id), progress), 0)
 }
 
+// Native 0x143497660 reads result byte (dl=0) and u16 error code (r8w).
+func QuestRequestRefused() []byte { return Refusal(19) }
+
 // Native 14527ddb6 reads only the abandoned quest ID on success.
 func QuestAbandoned(id uint16) []byte { return add16([]byte{1}, id) }

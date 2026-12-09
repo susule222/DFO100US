@@ -98,5 +98,8 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 			return nil, err
 		}
 	}
+	if _, err := s.RefreshLedger(ctx, role); err != nil {
+		return nil, err
+	}
 	return s.Active(ctx, role)
 }

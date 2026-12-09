@@ -78,7 +78,7 @@ func (s *Store) CommitQuestRewardWithMaterials(ctx context.Context, account, id 
 		if q.Status != "accepted" {
 			return fmt.Errorf("quest is not accepted")
 		}
-		if e := checkQuestLinks(tx, id, version, links); e != nil {
+		if e := checkQuestLinksForFinish(tx, id, version, links); e != nil {
 			return e
 		}
 		var currentMat map[uint32]uint32

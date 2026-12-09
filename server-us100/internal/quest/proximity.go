@@ -89,6 +89,19 @@ func (s *Service) SettleCollection(ctx context.Context, role storage.Character, 
 	return s.Store.SettleQuestObjective(ctx, role.AccountID, role.ID, id, s.Catalog.Source.Checksum, CollectItems)
 }
 
+// isSequentialSubQuestParent reports whether a quest uses the sequential
+// sub-quest pattern ([type] [quest clear] + [sub type] 2), where DFO completes
+// the parent epic quest first once all prior sub-quests are completed and the
+// final sub-quest is ready (accepted with progress == 0), then automatically
+// submits the final sub-quest immediately afterward.
+func isSequentialSubQuestParent(d catalog.QuestDefinition) bool {
+	if d.Kind != "[quest clear]" || len(d.ObjectiveCells) == 0 {
+		return false
+	}
+	sub := cells(d.Script.Cells, "[sub type]")
+	return len(sub) == 1 && sub[0].Type == 0 && sub[0].Value == 2
+}
+
 func (s *Service) refreshObjectives(ctx context.Context, role storage.Character, at storage.WorldPosition, locate NPCLocator, inTown bool) ([]uint16, error) {
 	states, e := s.Store.Quests(ctx, role.AccountID, role.ID)
 	if e != nil {
@@ -97,12 +110,16 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 	var bag inventory.Bag
 	x := s.Index()
 	var advanced []uint16
-	for _, q := range states {
+
+	// Pass 1: settle non-ClearNamedQuest active objectives so Pass 2 sees any
+	// child that became ready (progress == 0) in the same pass regardless of ID order.
+	for i := range states {
+		q := states[i]
 		if q.Status != "accepted" || q.Progress == 0 || q.ConfigVersion != x.Source {
 			continue
 		}
 		en := x.Entries[uint32(q.ID)]
-		if en == nil || !en.Implemented || en.Unverified != "" || q.ProgressModel != en.Model {
+		if en == nil || !en.Implemented || en.Unverified != "" || q.ProgressModel != en.Model || en.Model == ClearNamedQuest {
 			continue
 		}
 		satisfied := false
@@ -131,25 +148,6 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 					satisfied = en.Range.Contains(at)
 				}
 			}
-		case ClearNamedQuest:
-			satisfied = true
-			for _, ref := range s.Catalog.Quests[uint32(q.ID)].ObjectiveCells {
-				childID := uint32(ref.Value)
-				done := false
-				if child, ok := s.Catalog.Quests[childID]; ok && isPvPArenaQuest(child) {
-					done = true
-				}
-				for _, prior := range states {
-					if uint32(prior.ID) == childID && prior.Status == "completed" && prior.ConfigVersion == x.Source {
-						done = true
-						break
-					}
-				}
-				if !done {
-					satisfied = false
-					break
-				}
-			}
 		case SeekAndMeetNPC, CollectItems:
 			if bag.Version == "" {
 				if bag, e = inventory.ReadBag(role.State); e != nil {
@@ -165,6 +163,52 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 			} else {
 				_, _, satisfied = takeItemsWithAccountMaterials(bag, acctMats, en.Seek.Items)
 				satisfied = satisfied && nearNPC(en.NPC, at, locate)
+			}
+		}
+		if !satisfied {
+			continue
+		}
+		applied, e := s.Store.CompleteQuestObjective(ctx, role.AccountID, role.ID, q.ID, x.Source, en.Model)
+		if e != nil {
+			return advanced, e
+		}
+		if applied {
+			states[i].Progress = 0
+			advanced = append(advanced, q.ID)
+		}
+	}
+
+	// Pass 2: evaluate ClearNamedQuest parents against the updated states.
+	for _, q := range states {
+		if q.Status != "accepted" || q.Progress == 0 || q.ConfigVersion != x.Source {
+			continue
+		}
+		en := x.Entries[uint32(q.ID)]
+		if en == nil || !en.Implemented || en.Unverified != "" || q.ProgressModel != en.Model || en.Model != ClearNamedQuest {
+			continue
+		}
+		d := s.Catalog.Quests[uint32(q.ID)]
+		refs := d.ObjectiveCells
+		seqParent := isSequentialSubQuestParent(d)
+		satisfied := true
+		for idx, ref := range refs {
+			childID := uint32(ref.Value)
+			isFinalSeqChild := seqParent && idx == len(refs)-1
+			done := false
+			if child, ok := s.Catalog.Quests[childID]; ok && isPvPArenaQuest(child) {
+				done = true
+			}
+			for _, prior := range states {
+				if uint32(prior.ID) == childID && prior.ConfigVersion == x.Source {
+					if prior.Status == "completed" || (isFinalSeqChild && prior.Status == "accepted" && prior.Progress == 0) {
+						done = true
+						break
+					}
+				}
+			}
+			if !done {
+				satisfied = false
+				break
 			}
 		}
 		if !satisfied {

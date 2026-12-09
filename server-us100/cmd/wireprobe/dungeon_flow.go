@@ -891,6 +891,10 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 				}
 				credited = changed
 				if changed {
+					if _, rerr := w.quests.RefreshLedger(ctx, w.role); rerr != nil {
+						cancel()
+						return nil, rerr
+					}
 					active, err := w.quests.Active(ctx, w.role)
 					if err != nil {
 						cancel()
@@ -968,6 +972,9 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			return nil, err
 		}
 		if changed {
+			if _, rerr := w.quests.RefreshLedger(ctx, w.role); rerr != nil {
+				return nil, rerr
+			}
 			active, err := w.quests.Active(ctx, w.role)
 			if err != nil {
 				return nil, err

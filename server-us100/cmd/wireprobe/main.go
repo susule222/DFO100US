@@ -1464,6 +1464,7 @@ func main() {
 		// Per-command counters for unimplemented high-frequency frames that
 		// are not retained as samples; only a periodic summary is logged.
 		throttledCalls := map[uint16]int{}
+		questRefusals := map[questRefusalKey]int{}
 		var selectedCharacterID int64
 		acceptedReplies := map[uint16]bool{}
 		var selectedBasic []byte
@@ -3850,7 +3851,19 @@ func main() {
 			if questService != nil && bootstrapped && frame.ID == 33 && worldState != nil && verified {
 				plan, e := worldState.questInteraction(plaintext)
 				if e != nil {
-					event(map[string]any{"kind": "quest_interaction_refused", "reason": e.Error()})
+					var qid uint16
+					if len(plaintext) >= 4 {
+						qid = binary.LittleEndian.Uint16(plaintext[2:4])
+					}
+					key := questRefusalKey{
+						Quest:  qid,
+						Town:   worldState.state.Position.Town,
+						Area:   worldState.state.Position.Area,
+						Reason: e.Error(),
+					}
+					if total, emit := recordQuestInteractionRefusal(questRefusals, key); emit {
+						event(map[string]any{"kind": "quest_interaction_refused", "quest": qid, "town": key.Town, "area": key.Area, "total": total, "reason": key.Reason})
+					}
 					continue
 				}
 				for _, p := range plan {
@@ -3947,6 +3960,9 @@ func main() {
 				cancel()
 				if e != nil {
 					event(map[string]any{"kind": "quest_rejected", "quest": qid, "error": e.Error()})
+					if sendPayload(1, frame.ID, protocol.QuestRequestRefused()) != nil {
+						return
+					}
 					continue
 				}
 				if e = sendPayload(1, frame.ID, response); e != nil {

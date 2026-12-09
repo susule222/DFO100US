@@ -4,6 +4,7 @@ import (
 	"dfolan/internal/catalog"
 	"dfolan/internal/game/protocol"
 	"encoding/hex"
+	"slices"
 	"testing"
 )
 
@@ -188,5 +189,44 @@ func TestUS100UnderfootOutskirts7144StoryEntryAndClear(t *testing.T) {
 	}
 	if !cleared[91472] || !cleared[91473] {
 		t.Fatalf("cleared maps=%v, want both 91472 and 91473", s.ClearedMaps())
+	}
+}
+
+func TestExpandedDungeonPermitsDifficultyTiers(t *testing.T) {
+	c, err := catalog.LoadDungeons("../../configs/us100/dungeons.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []uint32
+	for id, indices := range c.Expanded {
+		if len(indices) > 0 {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	if len(ids) == 0 {
+		t.Fatal("expected at least one expanded dungeon in dungeons.generated.json")
+	}
+	expandedID := ids[0]
+	d := c.Dungeons[expandedID]
+	maze := d.Mazes[c.Expanded[expandedID][0]]
+	accepted := map[uint16]bool{}
+	if maze.Quest != 0 {
+		accepted[maze.Quest] = true
+	}
+	for diff := byte(0); diff <= 5; diff++ {
+		s, err := Select(c, protocol.DungeonSelection{ID: expandedID, Difficulty: diff}, 100, accepted)
+		if err != nil {
+			t.Fatalf("expanded dungeon %d rejected difficulty %d: %v", expandedID, diff, err)
+		}
+		if s.Difficulty != diff {
+			t.Fatalf("expanded dungeon %d diff=%d, want %d", expandedID, s.Difficulty, diff)
+		}
+	}
+	if _, err := Select(c, protocol.DungeonSelection{ID: expandedID, Difficulty: 6}, byte(d.MinimumLevel), accepted); err == nil {
+		t.Fatalf("expanded dungeon %d accepted out-of-range difficulty 6", expandedID)
+	}
+	if _, err := Select(c, protocol.DungeonSelection{ID: expandedID, SSO: 1}, 100, accepted); err == nil {
+		t.Fatalf("expanded dungeon %d accepted special mode SSO=1", expandedID)
 	}
 }

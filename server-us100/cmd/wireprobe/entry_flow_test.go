@@ -119,3 +119,24 @@ func TestCompleteEntryPreflight(t *testing.T) {
 		}
 	}
 }
+
+func TestEntryPayloadsRestoresQuestsBeforeEnterGameworldComplete(t *testing.T) {
+	pkts := (entryPayloads{
+		CompletedQuests: []byte{0, 0, 0, 0},
+		AvailableQuests: []byte{0, 0},
+		Complete:        protocol.EnterGameworldComplete(),
+	}).packets()
+	idx := map[string]int{}
+	for i, p := range pkts {
+		idx[p.Name] = i
+	}
+	doneIdx, okDone := idx["completed_quests_restored"]
+	availIdx, okAvail := idx["available_quests_restored"]
+	completeIdx, okComplete := idx["enter_gameworld_complete_sent"]
+	if !okDone || !okAvail || !okComplete {
+		t.Fatalf("missing expected packets: done=%v avail=%v complete=%v", okDone, okAvail, okComplete)
+	}
+	if doneIdx >= completeIdx || availIdx >= completeIdx {
+		t.Fatalf("expected quest restore before NOTI 124: done=%d avail=%d complete=%d", doneIdx, availIdx, completeIdx)
+	}
+}

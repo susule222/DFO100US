@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"dfolan/internal/catalog"
@@ -285,7 +286,23 @@ func itoa(n int) string {
 	return string(buf[i:])
 }
 
-func TestSeekAndMeetNPCQuest3610AndParent3249(t *testing.T) {
+func hasQuestTrigger(payload []byte, qid uint16, want uint32) bool {
+	if len(payload) < 2 {
+		return false
+	}
+	n := int(binary.LittleEndian.Uint16(payload[:2]))
+	for i := 0; i < n; i++ {
+		off := 2 + 6*i
+		if off+6 <= len(payload) && binary.LittleEndian.Uint16(payload[off:off+2]) == qid &&
+			binary.LittleEndian.Uint32(payload[off+2:off+6]) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func newMayaQuestSession(t *testing.T, q3610Progress int) (*worldSession, *storage.Store, storage.Character) {
+	t.Helper()
 	ctx := context.Background()
 	dir := filepath.Join("..", "..", "configs", "us100")
 	qc, err := catalog.LoadQuests(filepath.Join(dir, "quests.generated.json"))
@@ -321,7 +338,7 @@ func TestSeekAndMeetNPCQuest3610AndParent3249(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	t.Cleanup(store.Close)
 	if err = store.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -374,18 +391,19 @@ func TestSeekAndMeetNPCQuest3610AndParent3249(t *testing.T) {
 			}
 		}
 		for _, aq := range []struct {
-			id    int
-			model string
+			id       int
+			model    string
+			progress int
 		}{
-			{3249, quest.ClearNamedQuest},
-			{3610, quest.SeekAndMeetNPC},
+			{3249, quest.ClearNamedQuest, 1},
+			{3610, quest.SeekAndMeetNPC, q3610Progress},
 		} {
 			if err := tx.Put("character_quests", fmt.Sprintf("%d/%d", role.ID, aq.id), map[string]any{
 				"character_id":   role.ID,
 				"quest_id":       aq.id,
 				"config_version": qc.Source.Checksum,
 				"status":         "accepted",
-				"progress":       1,
+				"progress":       aq.progress,
 				"progress_model": aq.model,
 			}); err != nil {
 				return err
@@ -408,6 +426,12 @@ func TestSeekAndMeetNPCQuest3610AndParent3249(t *testing.T) {
 		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
 		quests:     questSvc,
 	}
+	return w, store, role
+}
+
+func TestSeekAndMeetNPCQuest3610AndParent3249(t *testing.T) {
+	w, _, _ := newMayaQuestSession(t, 1)
+
 	// NPC 303 (Queen Maya) is in Town 42 Area 2 (royal_palace.map), not Area 1.
 	w.state.Position = storage.WorldPosition{Town: 42, Area: 1, X: 395, Y: 231}
 	if _, err := w.questInteraction([]byte{0x21, 0x00, 0x1a, 0x0e, 0x10, 0x00, 0x00, 0x00}); err == nil {
@@ -437,33 +461,52 @@ func TestSeekAndMeetNPCQuest3610AndParent3249(t *testing.T) {
 	}
 
 	// Exact live-captured CMD 33 payload for Q3610: 21001a0e10000000.
+	// Settling final sub-quest Q3610 must immediately settle sequential parent Q3249 to progress=0
+	// in the same NOTI 291 so the native client can complete Q3249 first.
 	live33 := []byte{0x21, 0x00, 0x1a, 0x0e, 0x10, 0x00, 0x00, 0x00}
 	pkts33, err := w.questInteraction(live33)
 	if err != nil || len(pkts33) != 1 || pkts33[0].ID != 291 {
 		t.Fatalf("Q3610 live CMD 33 failed: pkts=%+v err=%v", pkts33, err)
 	}
-	hasTrigger := func(payload []byte, qid uint16, want uint32) bool {
-		if len(payload) < 2 {
-			return false
-		}
-		n := int(binary.LittleEndian.Uint16(payload[:2]))
-		for i := 0; i < n; i++ {
-			off := 2 + 6*i
-			if off+6 <= len(payload) && binary.LittleEndian.Uint16(payload[off:off+2]) == qid &&
-				binary.LittleEndian.Uint32(payload[off+2:off+6]) == want {
-				return true
+	if !hasQuestTrigger(pkts33[0].Payload, 3610, 0) || !hasQuestTrigger(pkts33[0].Payload, 3249, 0) {
+		t.Fatalf("expected NOTI 291 with both (3610, 0) and (3249, 0), got %x", pkts33[0].Payload)
+	}
+
+	// Native client completion order: DFO_unpacked.exe (0x1431b3867..0x1431b38ab) submits parent
+	// Q3249 FIRST, then (0x14318bfba..0x14318bfe6) automatically submits final sub-quest Q3610.
+	fin3249, err := w.finishQuest(protocol.QuestSubmitRequest{ID: 3249, Option: 1, RewardSelection: 65535})
+	if err != nil {
+		t.Fatalf("finishQuest(3249) failed: %v", err)
+	}
+	hasDone := func(pkts []outboundPacket, qid uint16) bool {
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == 342 {
+				for i := 0; i+1 < len(p.Payload); i += 2 {
+					if binary.LittleEndian.Uint16(p.Payload[i:i+2]) == qid {
+						return true
+					}
+				}
 			}
 		}
 		return false
 	}
-	if !hasTrigger(pkts33[0].Payload, 3610, 0) {
-		t.Fatalf("expected NOTI 291 (3610, 0), got %x", pkts33[0].Payload)
+	var saw3249Ack, kept3610Ready bool
+	for _, p := range fin3249 {
+		if p.Kind == 1 && p.ID == 34 {
+			saw3249Ack = true
+		}
+		if p.Kind == 0 && p.ID == 291 && hasQuestTrigger(p.Payload, 3610, 0) {
+			kept3610Ready = true
+		}
+	}
+	if !saw3249Ack || !hasDone(fin3249, 3249) || !kept3610Ready {
+		t.Fatalf("expected Q3249 ACK 34 + NOTI 342 + active Q3610=0 in NOTI 291, got ack=%v done=%v kept3610=%v", saw3249Ack, hasDone(fin3249, 3249), kept3610Ready)
 	}
 
-	// Finish Q3610: consumes item 10164786 and advances parent main quest Q3249 to progress=0.
+	// Now finish child Q3610 while parent Q3249 is already completed: must succeed and consume 10164786.
 	fin3610, err := w.finishQuest(protocol.QuestSubmitRequest{ID: 3610, Option: 1, RewardSelection: 65535})
 	if err != nil {
-		t.Fatalf("finishQuest(3610) failed: %v", err)
+		t.Fatalf("finishQuest(3610) after parent Q3249 completion failed: %v", err)
 	}
 	bagAfter, err := inventory.ReadBag(w.role.State)
 	if err != nil {
@@ -474,35 +517,101 @@ func TestSeekAndMeetNPCQuest3610AndParent3249(t *testing.T) {
 			t.Fatalf("expected quest item 10164786 consumed by Q3610 finish, remaining=%+v", it)
 		}
 	}
-	var parentReady bool
+	var saw3610Ack, removed3610From291 bool
 	for _, p := range fin3610 {
-		if p.Kind == 0 && p.ID == 291 && hasTrigger(p.Payload, 3249, 0) {
-			parentReady = true
-		}
-	}
-	if !parentReady {
-		t.Fatalf("expected NOTI 291 with parent Q3249 settled to 0 after Q3610 finish, got %+v", fin3610)
-	}
-
-	// Finish parent main quest Q3249 cleanly and confirm NOTI 342 completed list includes 3249.
-	fin3249, err := w.finishQuest(protocol.QuestSubmitRequest{ID: 3249, Option: 1, RewardSelection: 65535})
-	if err != nil {
-		t.Fatalf("finishQuest(3249) failed: %v", err)
-	}
-	var saw3249Ack, saw3249Done bool
-	for _, p := range fin3249 {
 		if p.Kind == 1 && p.ID == 34 {
-			saw3249Ack = true
+			saw3610Ack = true
 		}
-		if p.Kind == 0 && p.ID == 342 {
-			for i := 0; i+1 < len(p.Payload); i += 2 {
-				if binary.LittleEndian.Uint16(p.Payload[i:i+2]) == 3249 {
-					saw3249Done = true
-				}
+		if p.Kind == 0 && p.ID == 291 && !hasQuestTrigger(p.Payload, 3610, 0) {
+			removed3610From291 = true
+		}
+	}
+	if !saw3610Ack || !hasDone(fin3610, 3610) || !removed3610From291 {
+		t.Fatalf("expected Q3610 ACK 34 + NOTI 342 + removed from NOTI 291, got ack=%v done=%v removed=%v", saw3610Ack, hasDone(fin3610, 3610), removed3610From291)
+	}
+}
+
+func TestProximityAndLoginRefreshForSequentialSubQuest3610And3249(t *testing.T) {
+	ctx := context.Background()
+
+	// Case A: walking up to Queen Maya in Town 42 Area 2 settles BOTH 3610 and 3249 in one NOTI 291.
+	w1, _, _ := newMayaQuestSession(t, 1)
+	w1.state.Position = storage.WorldPosition{Town: 42, Area: 2, X: 715, Y: 212}
+	var sent291 []byte
+	var proxQuests []uint16
+	err := w1.settleProximityObjectives(ctx, func(kind byte, id uint16, body []byte) error {
+		if kind == 0 && id == 291 {
+			sent291 = body
+		}
+		return nil
+	}, func(ev map[string]any) {
+		if ev["kind"] == "quest_proximity_advanced" {
+			if q, ok := ev["quests"].([]uint16); ok {
+				proxQuests = q
 			}
 		}
+	})
+	if err != nil {
+		t.Fatalf("settleProximityObjectives failed: %v", err)
 	}
-	if !saw3249Ack || !saw3249Done {
-		t.Fatalf("expected Q3249 ACK 34 + NOTI 342 completion, got ack=%v done=%v pkts=%+v", saw3249Ack, saw3249Done, fin3249)
+	if !slices.Contains(proxQuests, 3610) || !slices.Contains(proxQuests, 3249) {
+		t.Fatalf("expected proximity to advance both 3610 and 3249, got %v", proxQuests)
+	}
+	if !hasQuestTrigger(sent291, 3610, 0) || !hasQuestTrigger(sent291, 3249, 0) {
+		t.Fatalf("expected proximity NOTI 291 with both (3610, 0) and (3249, 0), got %x", sent291)
+	}
+
+	// Case B: live saved DB state where Q3610 is already (accepted, progress=0) and parent Q3249
+	// is still (accepted, progress=1); RefreshLedger on login must settle Q3249 to progress=0.
+	w2, _, role2 := newMayaQuestSession(t, 0)
+	advanced, err := w2.quests.RefreshLedger(ctx, role2)
+	if err != nil {
+		t.Fatalf("RefreshLedger failed: %v", err)
+	}
+	if !slices.Contains(advanced, 3249) {
+		t.Fatalf("expected RefreshLedger to advance parent Q3249 when final child Q3610 has progress=0, got %v", advanced)
+	}
+	active, err := w2.quests.Active(ctx, role2)
+	if err != nil {
+		t.Fatalf("Active failed: %v", err)
+	}
+	ready := map[uint16]uint32{}
+	for _, a := range active {
+		ready[a.ID] = a.Progress
+	}
+	if p3249, ok := ready[3249]; !ok || p3249 != 0 {
+		t.Fatalf("expected active Q3249 at progress=0, got %+v", active)
+	}
+	if p3610, ok := ready[3610]; !ok || p3610 != 0 {
+		t.Fatalf("expected active Q3610 at progress=0, got %+v", active)
+	}
+}
+
+func TestRecordQuestInteractionRefusalThrottle(t *testing.T) {
+	counts := map[questRefusalKey]int{}
+	keyA1 := questRefusalKey{Quest: 3610, Town: 42, Area: 1, Reason: "quest NPC is absent from current source area"}
+	var emitted []int
+	for i := 1; i <= 105; i++ {
+		total, emit := recordQuestInteractionRefusal(counts, keyA1)
+		if total != i {
+			t.Fatalf("iteration %d: got total=%d", i, total)
+		}
+		if emit {
+			emitted = append(emitted, total)
+		}
+	}
+	if !slices.Equal(emitted, []int{1, 50, 100}) {
+		t.Fatalf("emitted counts = %v, want [1 50 100]", emitted)
+	}
+	// Changing area, quest, or reason emits immediately.
+	for _, nextKey := range []questRefusalKey{
+		{Quest: 3610, Town: 42, Area: 2, Reason: keyA1.Reason},
+		{Quest: 3611, Town: 42, Area: 1, Reason: keyA1.Reason},
+		{Quest: 3610, Town: 42, Area: 1, Reason: "other error"},
+	} {
+		total, emit := recordQuestInteractionRefusal(counts, nextKey)
+		if total != 1 || !emit {
+			t.Fatalf("expected immediate emit for distinct key %+v, got total=%d emit=%v", nextKey, total, emit)
+		}
 	}
 }

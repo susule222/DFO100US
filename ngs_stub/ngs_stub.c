@@ -2279,6 +2279,31 @@ static void patch_ev500_soul_anvil_ui(void)
     }
 }
 
+static void patch_ev802_blitz_pass_select(void)
+{
+    // Event 802 (合金通行证) 选角界面两处原生限制修复：
+    // 1) 0x1410a5f43 (je skip if !ev851) 与 0x1410a5f59 (jne skip if ev802) 构成死代码，
+    //    导致在选角界面点击「指定角色」按钮永远无法打开确认弹窗 0x68a (setpasscharconfirm.xui)。
+    // 2) 0x1410a5a5e/7c 与 0x1410a5d2b/3a 仅放行男枪手·合金战士 (Job=2, GrowType=5)，
+    //    NOP 后允许账号内任意角色通过「指定角色」绑定 Event 802（仍保留已绑定拦截）。
+    static const BYTE nop2[] = { 0x90, 0x90 };
+    static const BYTE nop6[] = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+
+    static const BYTE click_je_ev851[] = { 0x74, 0x6B };
+    static const BYTE click_jne_ev802[] = { 0x75, 0x55 };
+    patch_game_bytes(0x10A5F43, click_je_ev851, nop2, 2);
+    patch_game_bytes(0x10A5F59, click_jne_ev802, nop2, 2);
+
+    static const BYTE norm_job_jne[]  = { 0x0F, 0x85, 0xD3, 0x00, 0x00, 0x00 };
+    static const BYTE norm_grow_jne[] = { 0x0F, 0x85, 0xB5, 0x00, 0x00, 0x00 };
+    static const BYTE page_job_jne[]  = { 0x0F, 0x85, 0xC4, 0x00, 0x00, 0x00 };
+    static const BYTE page_grow_jne[] = { 0x0F, 0x85, 0xB5, 0x00, 0x00, 0x00 };
+    patch_game_bytes(0x10A5A5E, norm_job_jne, nop6, 6);
+    patch_game_bytes(0x10A5A7C, norm_grow_jne, nop6, 6);
+    patch_game_bytes(0x10A5D2B, page_job_jne, nop6, 6);
+    patch_game_bytes(0x10A5D3A, page_grow_jne, nop6, 6);
+}
+
 static int __fastcall should_emit_level_gap_chat_notice(void)
 {
     static ULONGLONG g_last_level_gap_chat_ms = 0;
@@ -2511,6 +2536,7 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_game_bytes(0x4EC40B7, ngs_expected, ngs_replacement, 2);
 
     patch_ev500_soul_anvil_ui();
+    patch_ev802_blitz_pass_select();
     patch_level_gap_chat_dedup();
     patch_equip_sell_price_fallback();
 

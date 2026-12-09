@@ -42,9 +42,12 @@ type QuestLinks struct {
 	Repeatable         string
 }
 
-func (l QuestLinks) Allows(status func(uint16) string) bool {
-	if l.Parent != 0 && status(l.Parent) != "accepted" {
-		return false
+func (l QuestLinks) allows(status func(uint16) string, allowCompletedParent bool) bool {
+	if l.Parent != 0 {
+		st := status(l.Parent)
+		if st != "accepted" && (!allowCompletedParent || st != "completed") {
+			return false
+		}
 	}
 	for _, conflict := range l.Conflicts {
 		if status(conflict) != "" {
@@ -59,10 +62,20 @@ func (l QuestLinks) Allows(status func(uint16) string) bool {
 	return true
 }
 
-func checkQuestLinks(tx *db100.Tx, char int64, version string, links []QuestLinks) error {
+func (l QuestLinks) Allows(status func(uint16) string) bool {
+	return l.allows(status, false)
+}
+
+// AllowsFinish permits submitting an already-accepted child quest after its
+// sequential parent epic quest ([quest clear] [sub type] 2) finished first.
+func (l QuestLinks) AllowsFinish(status func(uint16) string) bool {
+	return l.allows(status, true)
+}
+
+func checkQuestLinksWith(tx *db100.Tx, char int64, version string, links []QuestLinks, allowCompletedParent bool) error {
 	for _, l := range links {
 		var lookupErr error
-		ok := l.Allows(func(id uint16) string {
+		ok := l.allows(func(id uint16) string {
 			var q questRow
 			found, e := tx.Get("character_quests", questKey(char, id), &q)
 			if e != nil {
@@ -75,7 +88,7 @@ func checkQuestLinks(tx *db100.Tx, char int64, version string, links []QuestLink
 				lookupErr = fmt.Errorf("linked quest requires migration")
 			}
 			return q.Status
-		})
+		}, allowCompletedParent)
 		if lookupErr != nil {
 			return lookupErr
 		}
@@ -84,6 +97,14 @@ func checkQuestLinks(tx *db100.Tx, char int64, version string, links []QuestLink
 		}
 	}
 	return nil
+}
+
+func checkQuestLinks(tx *db100.Tx, char int64, version string, links []QuestLinks) error {
+	return checkQuestLinksWith(tx, char, version, links, false)
+}
+
+func checkQuestLinksForFinish(tx *db100.Tx, char int64, version string, links []QuestLinks) error {
+	return checkQuestLinksWith(tx, char, version, links, true)
 }
 
 func (s *Store) AcceptQuest(ctx context.Context, account, characterID int64, qid uint16, version string, minLevel, maxLevel uint32, prerequisites []uint32, initial uint32, model string, links ...QuestLinks) (QuestState, error) {

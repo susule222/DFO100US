@@ -17,9 +17,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2549,5 +2553,119 @@ func TestRefreshLedgerSkipsHiddenEventQuest(t *testing.T) {
 	}
 	if len(active) != 0 {
 		t.Fatalf("expected Active() to hide [event] quest %d, got %+v", evQuestID, active)
+	}
+}
+
+func TestMainDispatchCommandsAlwaysRetainBody(t *testing.T) {
+	protoConsts := map[string]uint16{}
+	protoFiles, err := filepath.Glob(filepath.Join("..", "..", "internal", "game", "protocol", "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, pf := range protoFiles {
+		file, err := parser.ParseFile(fset, pf, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", pf, err)
+		}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 {
+					continue
+				}
+				if bl, ok := vs.Values[0].(*ast.BasicLit); ok && bl.Kind == token.INT {
+					if v, perr := strconv.ParseUint(bl.Value, 0, 16); perr == nil {
+						protoConsts[vs.Names[0].Name] = uint16(v)
+					}
+				}
+			}
+		}
+	}
+
+	mainFile, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolveCmd := func(expr ast.Expr) (uint16, bool) {
+		switch e := expr.(type) {
+		case *ast.BasicLit:
+			if e.Kind == token.INT {
+				v, err := strconv.ParseUint(e.Value, 0, 16)
+				return uint16(v), err == nil
+			}
+		case *ast.SelectorExpr:
+			if x, ok := e.X.(*ast.Ident); ok && x.Name == "protocol" {
+				v, ok := protoConsts[e.Sel.Name]
+				return v, ok
+			}
+		}
+		return 0, false
+	}
+	isFrameID := func(expr ast.Expr) bool {
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "ID" {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == "frame"
+	}
+
+	handled := map[uint16]string{}
+	ast.Inspect(mainFile, func(n ast.Node) bool {
+		switch stmt := n.(type) {
+		case *ast.BinaryExpr:
+			if stmt.Op != token.EQL {
+				return true
+			}
+			var valExpr ast.Expr
+			if isFrameID(stmt.X) {
+				valExpr = stmt.Y
+			} else if isFrameID(stmt.Y) {
+				valExpr = stmt.X
+			}
+			if valExpr != nil {
+				if id, ok := resolveCmd(valExpr); ok {
+					handled[id] = fmt.Sprintf("line %d", fset.Position(stmt.Pos()).Line)
+				}
+			}
+		case *ast.SwitchStmt:
+			if !isFrameID(stmt.Tag) || stmt.Body == nil {
+				return true
+			}
+			for _, bs := range stmt.Body.List {
+				cc, ok := bs.(*ast.CaseClause)
+				if !ok {
+					continue
+				}
+				for _, expr := range cc.List {
+					if id, ok := resolveCmd(expr); ok {
+						handled[id] = fmt.Sprintf("switch line %d", fset.Position(expr.Pos()).Line)
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	if len(handled) == 0 {
+		t.Fatal("failed to extract any dispatched frame.ID commands from main.go")
+	}
+	retainDirect := func(id uint16) bool {
+		switch id {
+		case 439, 2065, 160, 27, 510, 64, 197, 2052, 20,
+			protocol.CmdDeleteItem, protocol.CmdExpandInventory, protocol.CmdUseLevelUpTicket:
+			return true
+		}
+		return isAdventureCommand(id) || protocol.IsAuctionCommand(id) || townAuctionMailboxCommand(id)
+	}
+	for id, where := range handled {
+		if !observedGameRequest(id) && !retainDirect(id) {
+			t.Errorf("command %d handled in main.go (%s) is missing from request_scope.go / shouldRetain", id, where)
+		}
 	}
 }

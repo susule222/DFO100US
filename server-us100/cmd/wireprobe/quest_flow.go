@@ -302,6 +302,11 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		// also emit CMD 33 as a client sync probe; ignore quietly without error.
 		return nil, nil
 	}
+	if en.Model != quest.ClearNamedQuest {
+		if _, err := w.quests.RefreshLedger(ctx, w.role); err != nil {
+			return nil, err
+		}
+	}
 	active, e := w.quests.Active(ctx, w.role)
 	if e != nil {
 		return nil, e
@@ -332,4 +337,20 @@ func (w *worldSession) refreshInventoryQuestTriggers(ctx context.Context) ([]byt
 		return nil, err
 	}
 	return w.mergedQuestTriggers(active)
+}
+
+type questRefusalKey struct {
+	Quest  uint16
+	Town   uint32
+	Area   uint32
+	Reason string
+}
+
+func recordQuestInteractionRefusal(counts map[questRefusalKey]int, key questRefusalKey) (int, bool) {
+	if counts == nil {
+		return 1, true
+	}
+	counts[key]++
+	total := counts[key]
+	return total, total == 1 || total%50 == 0
 }

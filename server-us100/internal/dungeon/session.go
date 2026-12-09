@@ -105,10 +105,10 @@ func Select(c catalog.DungeonCatalog, r protocol.DungeonSelection, level byte, a
 	if d.Tutorial || r.Difficulty > 5 {
 		return nil, fmt.Errorf("unsupported dungeon option")
 	}
-	// Only the plain solo page has been recovered for the expanded catalog.
-	// Never reinterpret a practice/special selection as an ordinary run.
-	if _, expanded := c.Expanded[r.ID]; expanded && (r.EntryOption != 0 || r.Mode2 != 0 || r.SSO != 0 || r.Difficulty != 0) {
-		return nil, fmt.Errorf("special mode or difficulty not verified for dungeon %d", r.ID)
+	// Never reinterpret a practice/special selection as an ordinary run;
+	// ordinary difficulty tiers (0..5) remain permitted on expanded routes.
+	if _, expanded := c.Expanded[r.ID]; expanded && (r.EntryOption != 0 || r.Mode2 != 0 || r.SSO != 0) {
+		return nil, fmt.Errorf("special mode not verified for dungeon %d", r.ID)
 	}
 	// The Stage3 body carries no quest id, so the maze is the one a currently
 	// accepted quest connects to; the reference's start-room resolver does the

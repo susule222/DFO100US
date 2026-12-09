@@ -94,3 +94,15 @@ func TestGuideFlagsPersistAndRestoreOnEntry(t *testing.T) {
 		t.Fatalf("expected NOTI 1362 (%d) before NOTI 124 (%d)", guideIdx, completeIdx)
 	}
 }
+
+func TestGuideFlagUpdateRetainedPastBodySampleLimit(t *testing.T) {
+	if !observedGameRequest(protocol.CmdGuideFlagUpdate) {
+		t.Fatalf("expected observedGameRequest(CmdGuideFlagUpdate=%d) == true", protocol.CmdGuideFlagUpdate)
+	}
+	seen := map[uint16]int{}
+	for i := 0; i < BodySampleLimit*3; i++ {
+		if !retainRequestBody(protocol.CmdGuideFlagUpdate, seen) {
+			t.Fatalf("retainRequestBody(CmdGuideFlagUpdate) stopped retaining at occurrence %d", i+1)
+		}
+	}
+}
