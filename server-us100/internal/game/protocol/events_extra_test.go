@@ -127,4 +127,26 @@ func TestExtendedEventNotiLayouts(t *testing.T) {
 		p878[8+16*8] != 1 {
 		t.Fatalf("unexpected NOTI 2270 len/bytes: %d", len(p878))
 	}
+
+	n1871Ok := Ev500UpgradeNotice(true, 0x1234, 13)
+	if len(n1871Ok) != 5 || n1871Ok[0] != 1 ||
+		binary.LittleEndian.Uint16(n1871Ok[1:3]) != 0x1234 ||
+		binary.LittleEndian.Uint16(n1871Ok[3:5]) != 13 {
+		t.Fatalf("unexpected NOTI 1871 success bytes: %x", n1871Ok)
+	}
+	n1871Fail := Ev500UpgradeNotice(false, 0x1234, 12)
+	if len(n1871Fail) != 5 || n1871Fail[0] != 0 ||
+		binary.LittleEndian.Uint16(n1871Fail[1:3]) != 0x1234 ||
+		binary.LittleEndian.Uint16(n1871Fail[3:5]) != 12 {
+		t.Fatalf("unexpected NOTI 1871 fail bytes: %x", n1871Fail)
+	}
+
+	n2253On := Ev500AuraEffect(true, 0x1234)
+	if len(n2253On) != 3 || n2253On[0] != 1 || binary.LittleEndian.Uint16(n2253On[1:3]) != 0x1234 {
+		t.Fatalf("unexpected NOTI 2253 on bytes: %x", n2253On)
+	}
+	n2253Off := Ev500AuraEffect(false, 0x1234)
+	if len(n2253Off) != 3 || n2253Off[0] != 0 || binary.LittleEndian.Uint16(n2253Off[1:3]) != 0x1234 {
+		t.Fatalf("unexpected NOTI 2253 off bytes: %x", n2253Off)
+	}
 }

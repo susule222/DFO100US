@@ -221,23 +221,25 @@ var (
 	ev500GiftBaseID   uint16 = 77       // 0x4d: starter gift flag (dismissed on calendar.xui)
 	ev500GiftDailyID  uint16 = 78       // 0x4e: daily Kiri's Soul Reinforcement Box
 
-	// targetLevel (1..15) -> {rateOutOf10000, materialCost}
-	ev500UpgradeSteps = map[uint32][2]uint32{
-		1:  {10000, 35},
-		2:  {10000, 35},
-		3:  {10000, 35},
-		4:  {10000, 36},
-		5:  {8000, 71},
-		6:  {7000, 78},
-		7:  {6000, 85},
-		8:  {5000, 93},
-		9:  {4000, 100},
-		10: {3000, 107},
-		11: {2500, 107},
-		12: {1500, 178},
-		13: {1400, 286},
-		14: {1300, 427},
-		15: {1200, 605},
+	// targetLevel (1..15) -> {Rate out of 10000, Cost (50060799), FailPayback (50060799)}
+	// Matches UpgradableStoneEventScript.evt [upgrade stone upgrade info],
+	// except keeping single-player friendly zero-downgrade on failure.
+	ev500UpgradeSteps = map[uint32]ev500UpgradeStep{
+		1:  {Rate: 10000, Cost: 35, Payback: 0},
+		2:  {Rate: 10000, Cost: 35, Payback: 0},
+		3:  {Rate: 10000, Cost: 35, Payback: 0},
+		4:  {Rate: 10000, Cost: 36, Payback: 0},
+		5:  {Rate: 8000, Cost: 71, Payback: 7},
+		6:  {Rate: 7000, Cost: 78, Payback: 8},
+		7:  {Rate: 6000, Cost: 85, Payback: 9},
+		8:  {Rate: 5000, Cost: 93, Payback: 9},
+		9:  {Rate: 4000, Cost: 100, Payback: 10},
+		10: {Rate: 3000, Cost: 107, Payback: 11},
+		11: {Rate: 2500, Cost: 107, Payback: 11},
+		12: {Rate: 1500, Cost: 178, Payback: 18},
+		13: {Rate: 1400, Cost: 286, Payback: 300},
+		14: {Rate: 1300, Cost: 427, Payback: 500},
+		15: {Rate: 1200, Cost: 605, Payback: 700},
 	}
 
 	// Cumulative reinforcement milestone rewards (UpgradableStoneEventScript.evt)
@@ -594,6 +596,72 @@ func ev388MissionRows(st persistedEventUIState) []protocol.Ev388MissionRow {
 	}
 }
 
+type ev500UpgradeStep struct {
+	Rate    uint32
+	Cost    uint32
+	Payback uint32
+}
+
+func ev500UpgradeVariousBuff(lv uint32) uint32 {
+	if lv > 15 {
+		lv = 15
+	}
+	return 319 + lv
+}
+
+func ev500SmeltingVariousBuff(lv uint32) uint32 {
+	if lv <= 6 {
+		return 335
+	}
+	if lv <= 11 {
+		return 335 + (lv - 6)
+	}
+	return 341
+}
+
+func ev500ResonanceBuffIDs(lv uint32) []uint32 {
+	if lv == 0 {
+		return nil
+	}
+	return []uint32{ev500UpgradeVariousBuff(lv), ev500SmeltingVariousBuff(lv)}
+}
+
+func ev500ApplyResonancePackets(prevBuffIDs []uint32, newLv uint32, actorServerID uint16) []outboundPacket {
+	var pkts []outboundPacket
+	if len(prevBuffIDs) > 0 {
+		pkts = append(pkts, outboundPacket{
+			"event_500_resonance_buff_remove", 0, protocol.NotiVariousBuffRemove,
+			protocol.VariousBuffRemove(prevBuffIDs),
+		})
+	}
+	if newLv > 0 {
+		entries := []protocol.VariousBuffEntry{
+			{BuffIndex: ev500UpgradeVariousBuff(newLv)},
+			{BuffIndex: ev500SmeltingVariousBuff(newLv)},
+		}
+		pkts = append(pkts,
+			outboundPacket{"event_500_resonance_buff_add", 0, protocol.NotiVariousBuffAdd, protocol.VariousBuffAdd(entries)},
+			outboundPacket{"event_500_aura_on", 0, protocol.NotiEv500AuraEffect, protocol.Ev500AuraEffect(true, actorServerID)},
+		)
+	}
+	return pkts
+}
+
+func ev500ClearResonancePackets(prevBuffIDs []uint32, actorServerID uint16) []outboundPacket {
+	var pkts []outboundPacket
+	if len(prevBuffIDs) > 0 {
+		pkts = append(pkts, outboundPacket{
+			"event_500_resonance_buff_remove", 0, protocol.NotiVariousBuffRemove,
+			protocol.VariousBuffRemove(prevBuffIDs),
+		})
+	}
+	pkts = append(pkts, outboundPacket{
+		"event_500_aura_off", 0, protocol.NotiEv500AuraEffect,
+		protocol.Ev500AuraEffect(false, actorServerID),
+	})
+	return pkts
+}
+
 func ev500StatusPacket(st persistedEventUIState) outboundPacket {
 	return outboundPacket{
 		"event_500_soul_anvil_status", 0, protocol.NotiEv500SoulAnvil,
@@ -752,6 +820,11 @@ func (w *worldSession) interactiveEventInitPackets(pol events.Policy, now time.T
 				}),
 			},
 		)
+		if st.Ev500Resonance.Active == 1 && st.Ev500Resonance.Slot < 3 && st.Ev500Resonance.CharName == w.role.Name {
+			if lv := st.Ev500Slots[st.Ev500Resonance.Slot].Upgrade; lv > 0 {
+				out = append(out, ev500ApplyResonancePackets(nil, lv, w.role.WireID)...)
+			}
+		}
 	}
 	if pol.DailyChallenge.Enabled {
 		out = append(out, ev392StatusPacket(st))
@@ -1530,6 +1603,11 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 						return nil, err
 					}
 				}
+				wasResonatedHere := st.Ev500Resonance.Active == 1 && st.Ev500Resonance.Slot == byte(slot)
+				wasResonatedChar := wasResonatedHere && st.Ev500Resonance.CharName == w.role.Name
+				if wasResonatedHere {
+					st.Ev500Resonance.Active = 0
+				}
 				st.Ev500Slots[slot].Extracted = 1
 				_ = w.saveEventUIState(st)
 				var ackParams [10]uint32
@@ -1540,6 +1618,9 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 					outboundPacket{"event_500_extract_ack", 1, protocol.CmdEventQuery, protocol.EventActionSuccess(req.EventID, ackParams)},
 					ev500StatusPacket(st),
 				)
+				if wasResonatedChar {
+					out = append(out, ev500ClearResonancePackets(ev500ResonanceBuffIDs(sl.Upgrade), w.role.WireID)...)
+				}
 				return out, nil
 
 			case 1:
@@ -1567,6 +1648,10 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 					}
 					out = append(out, matPkts...)
 				}
+				var prevBuffs []uint32
+				if st.Ev500Resonance.Active == 1 && st.Ev500Resonance.Slot < 3 && st.Ev500Resonance.CharName == w.role.Name {
+					prevBuffs = ev500ResonanceBuffIDs(st.Ev500Slots[st.Ev500Resonance.Slot].Upgrade)
+				}
 				st.Ev500Resonance = protocol.Ev500ResonanceState{
 					Active:   1,
 					Count:    st.Ev500Resonance.Count + 1,
@@ -1582,12 +1667,19 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 					outboundPacket{"event_500_sync_ack", 1, protocol.CmdEventQuery, protocol.EventActionSuccess(req.EventID, ackParams)},
 					ev500StatusPacket(st),
 				)
+				out = append(out, ev500ApplyResonancePackets(prevBuffs, sl.Upgrade, w.role.WireID)...)
 				return out, nil
 
 			default:
 				// CMD 681 (0x140d1e0d0): args = [0, 0, slotIdx(0..2)] -> reinforce Soul Stone
 				if st.Ev500Slots[slot].Extracted != 0 {
 					return []outboundPacket{{"event_500_already_extracted", 1, cmdID, protocol.EventCommandRefused(cmdID, 0x64, req.EventID)}}, nil
+				}
+				if slot > 0 && st.Ev500Slots[slot].Unlocked == 0 {
+					return []outboundPacket{
+						{"event_500_slot_locked", 1, cmdID, protocol.EventCommandRefused(cmdID, 0x64, req.EventID)},
+						ev500StatusPacket(st),
+					}, nil
 				}
 				curLv := st.Ev500Slots[slot].Upgrade
 				if curLv >= 15 {
@@ -1598,7 +1690,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 				if !ok {
 					return []outboundPacket{{"event_500_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
 				}
-				rate, cost := step[0], step[1]
+				rate, cost := step.Rate, step.Cost
 				key := fmt.Sprintf("ev500_forge:%d:%d", slot, st.Ev500AccumCount+1)
 				matPkts, paid, cerr := w.consumeBagMaterial(ctx, key, "us100-ev500-forge-v1", ev500MaterialItem, cost)
 				if cerr != nil {
@@ -1626,6 +1718,11 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 					if nextLv >= 10 && slot+1 < 3 {
 						st.Ev500Slots[slot+1].Unlocked = 1
 					}
+				} else if step.Payback > 0 {
+					paybackKey := fmt.Sprintf("ev500_payback:%d:%d", slot, st.Ev500AccumCount)
+					if err := grantItem(paybackKey, "us100-ev500-payback-v1", eventRewardItem{Template: ev500MaterialItem, Count: step.Payback}); err != nil {
+						return nil, err
+					}
 				}
 				_ = w.saveEventUIState(st)
 				var ackParams [10]uint32
@@ -1636,6 +1733,19 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 					outboundPacket{"event_500_forge_ack", 1, protocol.CmdEventQuery, protocol.EventActionSuccess(req.EventID, ackParams)},
 					ev500StatusPacket(st),
 				)
+				if nextLv >= 13 {
+					noticeLv := uint16(curLv)
+					if success == 1 {
+						noticeLv = uint16(nextLv)
+					}
+					out = append(out, outboundPacket{
+						"event_500_upgrade_notice", 0, protocol.NotiEv500UpgradeNotice,
+						protocol.Ev500UpgradeNotice(success == 1, w.role.WireID, noticeLv),
+					})
+				}
+				if success == 1 && st.Ev500Resonance.Active == 1 && st.Ev500Resonance.Slot == byte(slot) && st.Ev500Resonance.CharName == w.role.Name {
+					out = append(out, ev500ApplyResonancePackets(ev500ResonanceBuffIDs(curLv), nextLv, w.role.WireID)...)
+				}
 				return out, nil
 			}
 		}

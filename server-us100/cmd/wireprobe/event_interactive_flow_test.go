@@ -602,3 +602,227 @@ func TestInteractiveEventStepByStepProgressionAndClaims(t *testing.T) {
 		t.Fatalf("Ev392 mission 3 claim after equip upgrade failed: %+v err=%v", claim3, err)
 	}
 }
+
+func TestEv500LockedPaybackAndResonanceBuffs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev500.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev500-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "AnvilTester",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 0x1234
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}, "[waste]": {65, 120}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	evPath := filepath.Join(dir, "events.json")
+	pol := events.DefaultActive()
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
+
+	// Seed Soul Stones (50060799).
+	if _, err := w.grantActivityReward(ctx, "ev500_seed", "us100-test-v1", 0, ev500MaterialItem, 500, 0, w.activityDay(now), 0); err != nil {
+		t.Fatalf("seed Soul Stones failed: %v", err)
+	}
+
+	// 1. Locked slot 1 must be refused when Unlocked == 0.
+	lockedPkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(500, 0, 0, 1), now)
+	if err != nil || len(lockedPkts) == 0 || lockedPkts[0].Name != "event_500_slot_locked" {
+		t.Fatalf("locked slot 1 reinforce must be refused with event_500_slot_locked, got %+v err=%v", lockedPkts, err)
+	}
+
+	// 2. Reinforce slot 0 to +1 (guaranteed 100% -> 319+1=320, 335).
+	if _, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(500, 0, 0, 0), now); err != nil {
+		t.Fatalf("reinforce +1 failed: %v", err)
+	}
+
+	hasBuffAdd := func(pkts []outboundPacket, wantIDs ...uint32) bool {
+		for _, p := range pkts {
+			if p.ID != protocol.NotiVariousBuffAdd || len(p.Payload) < 1 {
+				continue
+			}
+			got := map[uint32]bool{}
+			cnt := int(p.Payload[0])
+			for i := 0; i < cnt && 1+(i+1)*16 <= len(p.Payload); i++ {
+				id := binary.LittleEndian.Uint32(p.Payload[1+i*16 : 5+i*16])
+				got[id] = true
+			}
+			ok := true
+			for _, wID := range wantIDs {
+				if !got[wID] {
+					ok = false
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+		return false
+	}
+	hasBuffRemove := func(pkts []outboundPacket, wantIDs ...uint32) bool {
+		for _, p := range pkts {
+			if p.ID != protocol.NotiVariousBuffRemove || len(p.Payload) < 1 {
+				continue
+			}
+			got := map[uint32]bool{}
+			cnt := int(p.Payload[0])
+			for i := 0; i < cnt && 1+(i+1)*4 <= len(p.Payload); i++ {
+				id := binary.LittleEndian.Uint32(p.Payload[1+i*4 : 5+i*4])
+				got[id] = true
+			}
+			ok := true
+			for _, wID := range wantIDs {
+				if !got[wID] {
+					ok = false
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+		return false
+	}
+	hasAura := func(pkts []outboundPacket, active byte) bool {
+		for _, p := range pkts {
+			if p.ID == protocol.NotiEv500AuraEffect && len(p.Payload) == 3 &&
+				p.Payload[0] == active &&
+				binary.LittleEndian.Uint16(p.Payload[1:3]) == role.WireID {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 3. Resonance on +1 slot 0 emits NOTI 473 (320, 335) and NOTI 2253 (active=1).
+	syncPkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(500, 1, 0, 0), now)
+	if err != nil {
+		t.Fatalf("resonance failed: %v", err)
+	}
+	if !hasBuffAdd(syncPkts, 320, 335) || !hasAura(syncPkts, 1) {
+		t.Fatalf("resonance expected NOTI 473(320,335) + NOTI 2253(active=1), got %+v", syncPkts)
+	}
+
+	// 4. Relog world-entry init re-emits NOTI 473 (320, 335) + NOTI 2253 (active=1).
+	initPkts := w.interactiveEventInitPackets(pol, now)
+	if !hasBuffAdd(initPkts, 320, 335) || !hasAura(initPkts, 1) {
+		t.Fatalf("world init expected NOTI 473(320,335) + NOTI 2253(active=1), got %+v", initPkts)
+	}
+
+	// 5. Reinforce resonated slot 0 from +1 -> +2 removes (320,335) and adds (321,335).
+	upPkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(500, 0, 0, 0), now)
+	if err != nil {
+		t.Fatalf("reinforce +2 failed: %v", err)
+	}
+	if !hasBuffRemove(upPkts, 320, 335) || !hasBuffAdd(upPkts, 321, 335) || !hasAura(upPkts, 1) {
+		t.Fatalf("upgrade while resonated expected NOTI 474(320,335) + NOTI 473(321,335) + NOTI 2253(active=1), got %+v", upPkts)
+	}
+
+	// 6. Extract resonated slot 0 emits NOTI 474(321,335), NOTI 2253(active=0), and sets NOTI 1870 active=0.
+	extPkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(500, 2, 1, 0), now)
+	if err != nil {
+		t.Fatalf("extract failed: %v", err)
+	}
+	var gotInactive1870 bool
+	for _, p := range extPkts {
+		if p.ID == protocol.NotiEv500SoulAnvil && len(p.Payload) >= 48 && p.Payload[44] == 0 {
+			gotInactive1870 = true
+		}
+	}
+	if !hasBuffRemove(extPkts, 321, 335) || !hasAura(extPkts, 0) || !gotInactive1870 {
+		t.Fatalf("extract resonated slot expected NOTI 474(321,335) + NOTI 2253(active=0) + NOTI 1870(active=0), got %+v", extPkts)
+	}
+
+	// 7. Verify +12 -> +13 emits NOTI 1871 upgrade notice and grants 300 Soul Stones on failure.
+	if st := w.loadEventUIState(now); true {
+		st.Ev500Slots[0].Extracted = 0
+		st.Ev500Slots[0].Upgrade = 12
+		if err := w.saveEventUIState(st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	countStones := func() uint32 {
+		bag, rerr := inventory.ReadBag(w.role.State)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		var total uint32
+		for _, it := range bag.Items {
+			if it.Template == ev500MaterialItem {
+				total += it.Amount
+			}
+		}
+		return total
+	}
+	stonesBefore := countStones()
+	p13, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(500, 0, 0, 0), now)
+	if err != nil {
+		t.Fatalf("reinforce +13 failed: %v", err)
+	}
+	var gotNotice1871, gotForgeSuccess bool
+	for _, p := range p13 {
+		if p.ID == protocol.CmdEventQuery && len(p.Payload) == 45 && binary.LittleEndian.Uint32(p.Payload[9:13]) == 1 {
+			gotForgeSuccess = true
+		}
+		if p.ID == protocol.NotiEv500UpgradeNotice && len(p.Payload) == 5 &&
+			binary.LittleEndian.Uint16(p.Payload[1:3]) == role.WireID {
+			lv := binary.LittleEndian.Uint16(p.Payload[3:5])
+			if (p.Payload[0] == 1 && lv == 13) || (p.Payload[0] == 0 && lv == 12) {
+				gotNotice1871 = true
+			}
+		}
+	}
+	if !gotNotice1871 {
+		t.Fatalf("+13 attempt must emit NOTI 1871 with level=13 on success or level=12 on failure, got %+v", p13)
+	}
+	stonesAfter := countStones()
+	if gotForgeSuccess {
+		if stonesAfter != stonesBefore-ev500UpgradeSteps[13].Cost {
+			t.Fatalf("+13 success stones mismatch: before=%d after=%d cost=%d", stonesBefore, stonesAfter, ev500UpgradeSteps[13].Cost)
+		}
+	} else {
+		if stonesAfter != stonesBefore-ev500UpgradeSteps[13].Cost+ev500UpgradeSteps[13].Payback {
+			t.Fatalf("+13 failure payback stones mismatch: before=%d after=%d cost=%d payback=%d",
+				stonesBefore, stonesAfter, ev500UpgradeSteps[13].Cost, ev500UpgradeSteps[13].Payback)
+		}
+	}
+}
