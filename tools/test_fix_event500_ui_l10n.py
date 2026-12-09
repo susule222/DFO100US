@@ -64,6 +64,19 @@ class TestEvent500UIL10n(unittest.TestCase):
         header_end = 20 + len(orig_entries) * 264 + 32
         self.assertEqual(patched[:header_end], orig[:header_end])
 
+        # Verify lockImage (frame 2) and completeImage (frame 7) in 0618_elfampify.img were localized
+        main_name = 'sprite/live/event/kor/2022/0707_elfamplify/0618_elfampify.img'
+        orig_main = dict((n.lower(), b) for n, b in orig_entries)[main_name]
+        new_main = dict((n.lower(), b) for n, b in new_entries)[main_name]
+        _, _, orig_frames = mod._decode_img_v2_frames(orig_main)
+        _, _, new_frames = mod._decode_img_v2_frames(new_main)
+        for idx in (2, 7):
+            o_im = mod._frame_to_pil(orig_frames[idx])
+            n_im = mod._frame_to_pil(new_frames[idx])
+            self.assertEqual(o_im.size, (364, 170))
+            self.assertEqual(n_im.size, (364, 170))
+            self.assertNotEqual(o_im.tobytes(), n_im.tobytes())
+
 
 if __name__ == '__main__':
     unittest.main()

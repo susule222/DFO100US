@@ -3,8 +3,9 @@ r"""Complete Chinese localization for Event 500 (灵魂之铁砧 / ElfAmplify) U
 
 Fixes all three client layers cleanly and reversibly:
   1. ImagePacks2/sprite_live_event_kor_2022_0707_elfamplify.NPK:
-     Replaces all baked-in Korean/English UI artwork across 10 IMG v2 frames
-     (main forge window banner/headers/stamps/footer, calendar popup banner/
+     Replaces all baked-in Korean/English UI artwork across 13 IMG v2 frames
+     (main forge window banner/headers/stamps/footer, lockImage empty-state
+     guide, completeImage extracted-state banner, calendar popup banner/
      date/speech bubble, extract popup banner/headers, Complete badges, 4-state
      go-to button, and success/fail banners) with matching Chinese typography.
   2. Script.pvf:
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -46,6 +48,7 @@ import live_resources as lr  # noqa: E402
 from mod_workshop import _ensure_merger_binary, rewrap_inner_to_client_pvf  # noqa: E402
 import us100_dstr_ui as dstr_ui  # noqa: E402
 from us100_localize_events_ui import verify_npk_header_sha256  # noqa: E402
+from us100_ui_atlas import _pixels  # noqa: E402
 
 NPK_NAME = 'sprite_live_event_kor_2022_0707_elfamplify.NPK'
 NPK_KEY = (b'puchikon@neople dungeon and fighter ' + b'DNF' * 73)[:255] + b'\x00'
@@ -345,6 +348,77 @@ def _patch_elfampify_main_bg(im: Image.Image) -> Image.Image:
     return out
 
 
+def _darken_bg(bg_im: Image.Image, factor: float) -> Image.Image:
+    """Darken `0618_elfampify.img[1]` uniformly while keeping opaque alpha."""
+    src = bg_im.convert('RGBA')
+    out = Image.new('RGBA', src.size, (0, 0, 0, 255))
+    sp = src.load()
+    op = out.load()
+    w, h = src.size
+    for y in range(h):
+        for x in range(w):
+            r, g, b, _ = sp[x, y]
+            op[x, y] = (int(r * factor), int(g * factor), int(b * factor), 255)
+    return out
+
+
+def _patch_elfampify_lock_image(im: Image.Image, bg_im: Image.Image) -> Image.Image:
+    """Patch 0618_elfampify.img[2] (364x170): empty-state lockImage guide with inline anvil icon."""
+    anvil_icon = im.convert('RGBA').crop((197, 59, 215, 77))
+    out = _darken_bg(bg_im, 0.075)
+
+    _draw_gradient_title(
+        out, (20, 26, 344, 52), '没有已登记的灵魂之石。',
+        _load_font(19, heavy=False),
+        top_rgb=(210, 178, 112), bot_rgb=(142, 110, 56),
+        outline_px=1, glow_rgba=(180, 145, 80, 70),
+    )
+
+    f_body = _load_font(13, heavy=False)
+    draw = ImageDraw.Draw(out)
+    left_text = '点击疲劳值上方的'
+    right_text = '图标，'
+    gap = 3
+    lw = int(round(draw.textlength(left_text, font=f_body)))
+    rw = int(round(draw.textlength(right_text, font=f_body)))
+    total_w = lw + gap + anvil_icon.width + gap + rw
+    start_x = (out.width - total_w) // 2
+
+    bb_ref = draw.textbbox((0, 0), '点击图标', font=f_body)
+    th = bb_ref[3] - bb_ref[1]
+    ty = 60 + (18 - th) // 2 - bb_ref[1]
+    icon_y = 60 + (18 - anvil_icon.height) // 2
+
+    orange = (255, 123, 0, 255)
+    shadow = (0, 0, 0, 220)
+    draw.text((start_x + 1, ty + 1), left_text, font=f_body, fill=shadow)
+    draw.text((start_x, ty), left_text, font=f_body, fill=orange)
+    out.paste(anvil_icon, (start_x + lw + gap, icon_y))
+    rx = start_x + lw + gap + anvil_icon.width + gap
+    draw.text((rx + 1, ty + 1), right_text, font=f_body, fill=shadow)
+    draw.text((rx, ty), right_text, font=f_body, fill=orange)
+
+    for box, line in (
+        ((12, 81, 352, 99), '获取并登记灵魂之石。'),
+        ((12, 102, 352, 120), '右键点击消耗品栏中的灵魂之石道具，'),
+        ((12, 123, 352, 141), '即可登记至灵魂之铁砧。'),
+    ):
+        _draw_centered_text(out, box, line, f_body, fill=orange, shadow=(1, 1, shadow))
+    return out
+
+
+def _patch_elfampify_complete_image(im: Image.Image, bg_im: Image.Image) -> Image.Image:
+    """Patch 0618_elfampify.img[7] (364x170): completeImage extracted-state overlay."""
+    out = _darken_bg(bg_im, 0.10)
+    _draw_gradient_title(
+        out, (20, 68, 344, 102), '所有灵魂之石提取已完成。',
+        _load_font(19, heavy=False),
+        top_rgb=(210, 178, 112), bot_rgb=(142, 110, 56),
+        outline_px=1, glow_rgba=(180, 145, 80, 70),
+    )
+    return out
+
+
 def _patch_elfampify_cal_0(im: Image.Image) -> Image.Image:
     """Patch 0618_elfampify_cal.img[0] (287x370): calendar popup banner, date, speech bubble."""
     out = im.copy().convert('RGBA')
@@ -505,11 +579,13 @@ def _decode_img_v2_frames(buf: bytes) -> tuple[int, int, list[dict]]:
 
 
 def _frame_to_pil(f: dict) -> Image.Image:
-    raw = zlib.decompress(f['data']) if f['comp'] == 6 else f['data']
-    w, h, fmt = f['w'], f['h'], f['fmt']
+    fmt = f['fmt']
     if fmt == 0x10:
-        return Image.frombytes('RGBA', (w, h), raw, 'raw', 'BGRA')
-    raise ValueError(f'expected ARGB8888 (0x10) frame, got {fmt:#x}')
+        raw = zlib.decompress(f['data']) if f['comp'] == 6 else f['data']
+        return Image.frombytes('RGBA', (f['w'], f['h']), raw, 'raw', 'BGRA')
+    if fmt in (0x0E, 0x0F):
+        return _pixels(fmt, f['comp'], f['w'], f['h'], f['data']).convert('RGBA')
+    raise ValueError(f'unsupported IMG v2 frame format: {fmt:#x}')
 
 
 def _pil_to_frame(f: dict, im: Image.Image, level: int = 9) -> dict:
@@ -581,6 +657,8 @@ def _elfamplify_img_specs() -> dict[str, dict[int, object]]:
     return {
         'sprite/live/event/kor/2022/0707_elfamplify/0618_elfampify.img': {
             0: _patch_elfampify_main_bg,
+            2: lambda im, frames: _patch_elfampify_lock_image(im, _frame_to_pil(frames[1])),
+            7: lambda im, frames: _patch_elfampify_complete_image(im, _frame_to_pil(frames[1])),
         },
         'sprite/live/event/kor/2022/0707_elfamplify/0618_elfampify_cal.img': {
             0: _patch_elfampify_cal_0,
@@ -664,7 +742,7 @@ def _fit_img_member_exact_size(
 
 
 def patch_elfamplify_npk_in_place(src_path: Path, preview_dir: Path | None = None) -> bytes:
-    """Patch all 11 localized Event 500 frames while keeping EVERY NPK member offset/size byte-identical.
+    """Patch all 13 localized Event 500 frames while keeping EVERY NPK member offset/size byte-identical.
 
     Preserves 100% of NPK file size, directory table, 32-byte SHA-256, and NpkIndex.etc
     member offsets/lengths so DFO.exe loads 0618_ElfAmpify_UI_Ani.img and sibling animation
@@ -694,7 +772,11 @@ def patch_elfamplify_npk_in_place(src_path: Path, preview_dir: Path | None = Non
         kz, ver, frames = _decode_img_v2_frames(img_raw)
         patched_imgs: dict[int, Image.Image] = {}
         for idx, fn in frame_patchers.items():
-            im = fn(_frame_to_pil(frames[idx]))
+            pil_in = _frame_to_pil(frames[idx])
+            if len(inspect.signature(fn).parameters) == 2:
+                im = fn(pil_in, frames)
+            else:
+                im = fn(pil_in)
             patched_imgs[idx] = im
             frames[idx] = _pil_to_frame(frames[idx], im, level=9)
             if preview_dir is not None:
@@ -704,8 +786,8 @@ def patch_elfamplify_npk_in_place(src_path: Path, preview_dir: Path | None = Non
         buf[off:off + sz] = fitted
 
     patched = bytes(buf)
-    if patched_count != 11:
-        raise RuntimeError(f'expected 11 patched frames in {NPK_NAME}, got {patched_count}')
+    if patched_count != 13:
+        raise RuntimeError(f'expected 13 patched frames in {NPK_NAME}, got {patched_count}')
     if len(patched) != len(orig_bytes):
         raise RuntimeError(f'in-place NPK size drift: {len(patched)} != {len(orig_bytes)}')
     if not verify_npk_header_sha256(patched):
