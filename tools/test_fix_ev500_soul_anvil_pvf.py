@@ -33,9 +33,79 @@ class TestFixEv500SoulAnvilPVF(unittest.TestCase):
         self.assertEqual(out_text.count('[upgrade base item index]'), 3)
         self.assertEqual(out_text.count('[/upgrade base item index]'), 3)
         self.assertEqual(out_text.count('[item index list]'), 3)
+        self.assertEqual(out_text.count('[/item index list]'), 3)
         for sid in (0, 1, 2):
             self.assertIn(f'[id]\r\n{sid}\r\n[item index list]', out_text)
         self.assertIn('<23::event_500_question_msg>', out_text)
+
+        # Simulate DFO.exe UpgradableStoneEventScript::Load ReadInt(bAdvanceOnFail=True) loop
+        import re as _re
+        parsed_tokens = []
+        for tok_s in _re.findall(r'\[[^\]]+\]|`[^`]*`|<[^>]+>|-?\d+', out_text):
+            if tok_s.startswith('[') and tok_s.endswith(']'):
+                parsed_tokens.append(('tag', tok_s))
+            elif tok_s.startswith('`') and tok_s.endswith('`'):
+                parsed_tokens.append(('str', tok_s[1:-1]))
+            elif tok_s.startswith('<') and tok_s.endswith('>'):
+                parsed_tokens.append(('ref', tok_s))
+            else:
+                parsed_tokens.append(('int', int(tok_s)))
+
+        idx = 0
+        slot_map: dict[int, list[int]] = {}
+        seen_question = False
+        while idx < len(parsed_tokens):
+            kind, val = parsed_tokens[idx]
+            idx += 1
+            if kind == 'tag' and val == '[question icon tooltip]':
+                seen_question = True
+            elif kind == 'tag' and val == '[upgrade base item index]':
+                cur_id = None
+                cur_items: list[int] = []
+                while idx < len(parsed_tokens):
+                    tk, tv = parsed_tokens[idx]
+                    idx += 1
+                    if tk == 'tag' and tv == '[/upgrade base item index]':
+                        if cur_id is not None:
+                            slot_map[cur_id] = cur_items
+                        break
+                    if tk == 'tag' and tv == '[id]':
+                        if idx < len(parsed_tokens) and parsed_tokens[idx][0] == 'int':
+                            cur_id = parsed_tokens[idx][1]
+                            idx += 1
+                    elif tk == 'tag' and tv == '[item index list]':
+                        while idx < len(parsed_tokens):
+                            ntk, ntv = parsed_tokens[idx]
+                            idx += 1  # bAdvanceOnFail=True consumes terminator token!
+                            if ntk != 'int':
+                                break
+                            cur_items.append(ntv)
+        self.assertTrue(seen_question)
+        self.assertEqual(sorted(slot_map.keys()), [0, 1, 2])
+        for sid in (0, 1, 2):
+            self.assertEqual(slot_map[sid], list(range(50060800, 50060816)))
+
+        # Old 3-slot tokens missing [/item index list] must be detected as needing patch
+        legacy_broken_tokens = [
+            {'type': 3, 'text': '[db table name]'},
+            {'type': 6, 'text': 'event_2007_upgradable_stone'},
+            {'type': 3, 'text': '[event period]'},
+            {'type': 6, 'text': mod.EXPECTED_PERIOD_START},
+            {'type': 6, 'text': mod.EXPECTED_PERIOD_END},
+            {'type': 3, 'text': '[/event period]'},
+        ]
+        for sid in (0, 1, 2):
+            legacy_broken_tokens.extend([
+                {'type': 3, 'text': '[upgrade base item index]'},
+                {'type': 3, 'text': '[id]'},
+                {'type': 0, 'value': sid},
+                {'type': 3, 'text': '[item index list]'},
+                *[{'type': 0, 'value': tid} for tid in range(50060800, 50060816)],
+                {'type': 3, 'text': '[/upgrade base item index]'},
+            ])
+        legacy_out, legacy_res = mod.rebuild_ev500_evt_text(legacy_broken_tokens)
+        self.assertTrue(legacy_res['changed'])
+        self.assertEqual(legacy_out.count('[/item index list]'), 3)
 
         # Build tokens representing already-patched script and confirm idempotency
         patched_tokens = [
@@ -53,6 +123,7 @@ class TestFixEv500SoulAnvilPVF(unittest.TestCase):
                 {'type': 0, 'value': sid},
                 {'type': 3, 'text': '[item index list]'},
                 *[{'type': 0, 'value': tid} for tid in range(50060800, 50060816)],
+                {'type': 3, 'text': '[/item index list]'},
                 {'type': 3, 'text': '[/upgrade base item index]'},
             ])
         _, res2 = mod.rebuild_ev500_evt_text(patched_tokens)

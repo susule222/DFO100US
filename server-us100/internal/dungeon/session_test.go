@@ -2,7 +2,9 @@ package dungeon
 
 import (
 	"dfolan/internal/catalog"
+	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/game/protocol"
+	"strings"
 	"testing"
 )
 
@@ -197,5 +199,48 @@ func TestCompleteSourceRoutePreservesCinematicActors(t *testing.T) {
 	}
 	if s.Monsters[2].Template != 75099 || s.Monsters[2].Rank != 3 || !s.Monsters[2].NonCombat {
 		t.Fatal("source display dummy must remain spawned but not block clear")
+	}
+}
+
+func TestFixedMonstersArbitraryNonNegativeTeams(t *testing.T) {
+	makeRow := func(template int32) []pvf.Token {
+		return []pvf.Token{
+			{Type: 0, Value: template}, {Type: 0, Value: 1}, {Type: 0, Value: 0},
+			{Type: 0, Value: 400}, {Type: 0, Value: 250}, {Type: 0, Value: 0},
+			{Type: 0, Value: 1}, {Type: 0, Value: 1},
+			{Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+		}
+	}
+	cells := []pvf.Token{{Type: 3, Text: "[monster]"}}
+	for _, tmpl := range []int32{63515, 68002, 68003, 68004} {
+		cells = append(cells, makeRow(tmpl)...)
+	}
+	cells = append(cells,
+		pvf.Token{Type: 3, Text: "[monster team]"},
+		pvf.Token{Type: 0, Value: 100},
+		pvf.Token{Type: 0, Value: 120},
+		pvf.Token{Type: 0, Value: 0},
+		pvf.Token{Type: 0, Value: 130},
+	)
+	monsters, err := fixedMonsters(catalog.ScriptRecord{Cells: cells}, 39)
+	if err != nil {
+		t.Fatalf("fixedMonsters failed on valid non-negative teams: %v", err)
+	}
+	wantTeams := []uint32{100, 120, 0, 130}
+	wantNonCombat := []bool{false, false, true, false}
+	if len(monsters) != len(wantTeams) {
+		t.Fatalf("len(monsters) = %d, want %d", len(monsters), len(wantTeams))
+	}
+	for i, m := range monsters {
+		if m.Team != wantTeams[i] || m.NonCombat != wantNonCombat[i] {
+			t.Fatalf("monster[%d] = {Team:%d NonCombat:%t}, want {Team:%d NonCombat:%t}", i, m.Team, m.NonCombat, wantTeams[i], wantNonCombat[i])
+		}
+	}
+
+	negCells := []pvf.Token{{Type: 3, Text: "[monster]"}}
+	negCells = append(negCells, makeRow(63515)...)
+	negCells = append(negCells, pvf.Token{Type: 3, Text: "[monster team]"}, pvf.Token{Type: 0, Value: -1})
+	if _, err := fixedMonsters(catalog.ScriptRecord{Cells: negCells}, 39); err == nil || !strings.Contains(err.Error(), "unresolved monster team") {
+		t.Fatalf("negative monster team err = %v, want unresolved monster team", err)
 	}
 }

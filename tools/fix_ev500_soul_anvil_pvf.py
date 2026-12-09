@@ -114,15 +114,17 @@ def _is_evt_already_patched(tokens: list[dict]) -> bool:
                 j += 1
             block = tokens[i + 1 : j]
             if (
-                len(block) == 3 + len(BASE_STONE_IDS)
+                len(block) == 4 + len(BASE_STONE_IDS)
                 and block[0].get('type') == 3
                 and block[0].get('text') == '[id]'
                 and block[1].get('type') == 0
                 and block[2].get('type') == 3
                 and block[2].get('text') == '[item index list]'
+                and block[-1].get('type') == 3
+                and block[-1].get('text') == '[/item index list]'
             ):
                 sid = int(block[1]['value'])
-                items = [int(b['value']) for b in block[3:] if b.get('type') == 0]
+                items = [int(b['value']) for b in block[3:-1] if b.get('type') == 0]
                 if len(items) == len(BASE_STONE_IDS):
                     slot_lists[sid] = items
             i = j
@@ -192,6 +194,7 @@ def rebuild_ev500_evt_text(tokens: list[dict]) -> tuple[str, dict]:
                     out_tokens.append({'type': 3, 'text': '[item index list]'})
                     for item_id in BASE_STONE_IDS:
                         out_tokens.append({'type': 0, 'value': item_id})
+                    out_tokens.append({'type': 3, 'text': '[/item index list]'})
                     out_tokens.append({'type': 3, 'text': '[/upgrade base item index]'})
                 base_blocks_replaced = True
             i = j + 1

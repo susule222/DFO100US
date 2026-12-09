@@ -38,6 +38,7 @@ import xml.etree.ElementTree as ET
 import zlib
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+import numpy as np
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -51,6 +52,8 @@ from us100_localize_events_ui import verify_npk_header_sha256  # noqa: E402
 from us100_ui_atlas import _pixels  # noqa: E402
 
 NPK_NAME = 'sprite_live_event_kor_2022_0707_elfamplify.NPK'
+FORGE_NPK_NAME = 'sprite_interface2_event_20200709_forgeofsouls.NPK'
+FORGE_CLEAN_FALLBACK = Path(r'D:\DNF\client\115US\DFO261006.zip\ImagePacks2') / FORGE_NPK_NAME
 NPK_KEY = (b'puchikon@neople dungeon and fighter ' + b'DNF' * 73)[:255] + b'\x00'
 
 MAIN_XUI = 'ui/event/20200709_forgeofsouls/upgrade_and_spec.xui'
@@ -157,46 +160,135 @@ def _load_font(size: int, heavy: bool = False) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
-def _fill_horizontal_from_edges(im: Image.Image, box: tuple[int, int, int, int], pad: int = 3) -> None:
-    """Cleanly erase text on horizontal-banded UI chrome by interpolating from left/right samples."""
-    x0, y0, x1, y1 = box
-    w, h = im.size
-    px = im.load()
-    lx = max(0, x0 - pad)
-    rx = min(w - 1, x1 + pad)
-    span = max(1, x1 - x0)
-    for y in range(max(0, y0), min(h, y1)):
-        c_l = px[lx, y]
-        c_r = px[rx, y]
-        for x in range(max(0, x0), min(w, x1)):
-            t = (x - x0) / span
-            px[x, y] = (
-                int(c_l[0] * (1 - t) + c_r[0] * t),
-                int(c_l[1] * (1 - t) + c_r[1] * t),
-                int(c_l[2] * (1 - t) + c_r[2] * t),
-                int(c_l[3] * (1 - t) + c_r[3] * t),
-            )
+def _dilate_mask(mask: np.ndarray, radius: int = 1) -> np.ndarray:
+    """Dilate a 2D boolean mask by `radius` Chebyshev pixels using pure NumPy."""
+    if radius <= 0 or not np.any(mask):
+        return mask.copy()
+    out = mask.copy()
+    for _ in range(radius):
+        p = np.pad(out, 1, mode='constant', constant_values=False)
+        out = (
+            p[1:-1, 1:-1]
+            | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+            | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
+        )
+    return out
 
 
-def _fill_vertical_from_edges(im: Image.Image, box: tuple[int, int, int, int], pad: int = 2) -> None:
-    """Cleanly erase text on top/bottom-symmetric gradients (e.g. banners/buttons)."""
-    x0, y0, x1, y1 = box
+def _harmonic_inpaint(
+    im: Image.Image,
+    roi: tuple[int, int, int, int],
+    mask: np.ndarray,
+    iters: int = 180,
+    margin: int = 8,
+) -> None:
+    """Smoothly reconstruct ONLY `mask == True` pixels inside `roi` from untouched neighbors.
+
+    100% of pixels where `mask == False` remain byte-identical to the source artwork
+    (borders, wings, starry sky, cosmic glow, translucent room, portraits).
+    Uses multi-scale pyramid initialization + Red-Black Gauss-Seidel Laplace relaxation.
+    """
+    if not np.any(mask):
+        return
+    x0, y0, x1, y1 = roi
     w, h = im.size
-    px = im.load()
-    ty = max(0, y0 - pad)
-    by = min(h - 1, y1 + pad)
-    span = max(1, y1 - y0)
-    for x in range(max(0, x0), min(w, x1)):
-        c_t = px[x, ty]
-        c_b = px[x, by]
-        for y in range(max(0, y0), min(h, y1)):
-            t = (y - y0) / span
-            px[x, y] = (
-                int(c_t[0] * (1 - t) + c_b[0] * t),
-                int(c_t[1] * (1 - t) + c_b[1] * t),
-                int(c_t[2] * (1 - t) + c_b[2] * t),
-                int(c_t[3] * (1 - t) + c_b[3] * t),
-            )
+    px0, py0 = max(0, x0 - margin), max(0, y0 - margin)
+    px1, py1 = min(w, x1 + margin), min(h, y1 + margin)
+    arr = np.asarray(im, dtype=np.uint8).copy()
+    sub = arr[py0:py1, px0:px1].astype(np.float32)
+
+    full_mask = np.zeros((py1 - py0, px1 - px0), dtype=bool)
+    ox, oy = x0 - px0, y0 - py0
+    full_mask[oy:oy + (y1 - y0), ox:ox + (x1 - x0)] = mask
+
+    # Multi-scale pull-push initializer on RGB so thick glyph centers start near local background
+    valid = ~full_mask
+    if not np.any(valid):
+        return
+    rgb = sub[:, :, :3].copy()
+
+    def _pull_push(vals: np.ndarray, m_valid: np.ndarray) -> np.ndarray:
+        mh, mw = m_valid.shape
+        if mh <= 2 or mw <= 2 or np.all(m_valid):
+            return vals
+        # Pad to even dimensions for clean 2x2 averaging
+        ph, pw = mh + (mh & 1), mw + (mw & 1)
+        v_pad = np.pad(vals, ((0, ph - mh), (0, pw - mw), (0, 0)), mode='edge')
+        m_pad = np.pad(m_valid, ((0, ph - mh), (0, pw - mw)), mode='edge')
+        w_f = m_pad.astype(np.float32)
+        w2 = w_f[0::2, 0::2] + w_f[1::2, 0::2] + w_f[0::2, 1::2] + w_f[1::2, 1::2]
+        v2 = (
+            v_pad[0::2, 0::2] * w_f[0::2, 0::2, None]
+            + v_pad[1::2, 0::2] * w_f[1::2, 0::2, None]
+            + v_pad[0::2, 1::2] * w_f[0::2, 1::2, None]
+            + v_pad[1::2, 1::2] * w_f[1::2, 1::2, None]
+        )
+        m2 = w2 > 0
+        coarse = np.zeros_like(v2)
+        coarse[m2] = v2[m2] / w2[m2, None]
+        coarse_filled = _pull_push(coarse, m2)
+        up = np.repeat(np.repeat(coarse_filled, 2, axis=0), 2, axis=1)[:mh, :mw]
+        out = vals.copy()
+        out[~m_valid] = up[~m_valid]
+        return out
+
+    u = _pull_push(rgb, valid)
+    known = rgb.copy()
+    sh, sw = full_mask.shape
+    yy, xx = np.ogrid[:sh, :sw]
+    red = full_mask & (((yy + xx) & 1) == 0)
+    blk = full_mask & (((yy + xx) & 1) == 1)
+    omega = 1.65  # SOR over-relaxation for fast harmonic convergence
+
+    for _ in range(iters):
+        p = np.pad(u, ((1, 1), (1, 1), (0, 0)), mode='edge')
+        nb = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
+        u[red] = (1.0 - omega) * u[red] + omega * nb[red]
+        u[valid] = known[valid]
+        p = np.pad(u, ((1, 1), (1, 1), (0, 0)), mode='edge')
+        nb = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
+        u[blk] = (1.0 - omega) * u[blk] + omega * nb[blk]
+        u[valid] = known[valid]
+
+    out_roi = arr[y0:y1, x0:x1]
+    out_rgb = np.clip(np.rint(u[oy:oy + (y1 - y0), ox:ox + (x1 - x0)]), 0, 255).astype(np.uint8)
+    out_roi[mask, :3] = out_rgb[mask]
+    arr[y0:y1, x0:x1] = out_roi
+    im.paste(Image.fromarray(arr, 'RGBA'))
+
+
+def _mask_by_pred(
+    im: Image.Image,
+    roi: tuple[int, int, int, int],
+    pred,
+    dilate: int = 1,
+    outline_lum_below: int | None = None,
+    outline_radius: int = 2,
+) -> np.ndarray:
+    """Compute boolean text mask inside `roi` and optionally capture adjacent dark glyph outlines."""
+    x0, y0, x1, y1 = roi
+    sub = np.asarray(im.convert('RGBA'))[y0:y1, x0:x1]
+    fg = pred(sub)
+    if outline_lum_below is not None and np.any(fg):
+        lum = 0.299 * sub[:, :, 0] + 0.587 * sub[:, :, 1] + 0.114 * sub[:, :, 2]
+        near = _dilate_mask(fg, outline_radius)
+        fg = fg | (near & (lum < outline_lum_below))
+    return _dilate_mask(fg, dilate)
+
+
+def _inpaint_light_text(
+    im: Image.Image,
+    roi: tuple[int, int, int, int],
+    lum_thresh: float = 85.0,
+    dilate: int = 1,
+    iters: int = 180,
+) -> None:
+    mask = _mask_by_pred(
+        im, roi,
+        lambda s: (0.299 * s[:, :, 0] + 0.587 * s[:, :, 1] + 0.114 * s[:, :, 2]) > lum_thresh,
+        dilate=dilate,
+    )
+    _harmonic_inpaint(im, roi, mask, iters=iters)
 
 
 def _draw_centered_text(
@@ -229,7 +321,8 @@ def _draw_gradient_title(
     top_rgb: tuple[int, int, int],
     bot_rgb: tuple[int, int, int],
     outline_px: int = 2,
-    glow_rgba: tuple[int, int, int, int] | None = (200, 245, 180, 140),
+    outline_rgba: tuple[int, int, int, int] = (10, 18, 15, 255),
+    glow_rgba: tuple[int, int, int, int] | None = (200, 245, 180, 110),
 ) -> None:
     """Render DNF-style metallic gradient title text with soft outer glow and crisp dark outline."""
     x0, y0, x1, y1 = box
@@ -248,14 +341,13 @@ def _draw_gradient_title(
         glow = glow.filter(ImageFilter.GaussianBlur(radius=3))
         im.alpha_composite(glow, (x0, y0))
 
-    # Crisp outline + drop shadow
     outline_layer = Image.new('RGBA', (w, h), (0, 0, 0, 0))
     od = ImageDraw.Draw(outline_layer)
-    od.text((tx, ty + 1), text, font=font, fill=(6, 12, 10, 235), stroke_width=outline_px + 1, stroke_fill=(6, 12, 10, 235))
-    od.text((tx, ty), text, font=font, fill=(10, 18, 15, 255), stroke_width=outline_px, stroke_fill=(10, 18, 15, 255))
+    shadow_col = (max(0, outline_rgba[0] // 2), max(0, outline_rgba[1] // 2), max(0, outline_rgba[2] // 2), 235)
+    od.text((tx, ty + 1), text, font=font, fill=shadow_col, stroke_width=outline_px + 1, stroke_fill=shadow_col)
+    od.text((tx, ty), text, font=font, fill=outline_rgba, stroke_width=outline_px, stroke_fill=outline_rgba)
     im.alpha_composite(outline_layer, (x0, y0))
 
-    # Gradient fill masked by text glyphs
     mask = Image.new('L', (w, h), 0)
     md = ImageDraw.Draw(mask)
     md.text((tx, ty), text, font=font, fill=255)
@@ -275,71 +367,50 @@ def _draw_gradient_title(
     im.alpha_composite(grad, (x0, y0))
 
 
-def _paint_emerald_banner_bg(im: Image.Image, box: tuple[int, int, int, int], feather: int = 18) -> None:
-    """Paint a smooth emerald-teal atmospheric gradient feathered cleanly into the existing banner edges."""
-    x0, y0, x1, y1 = box
-    w, h = x1 - x0, y1 - y0
-    patch = Image.new('RGBA', (w, h), (0, 0, 0, 0))
-    px = patch.load()
-    for y in range(h):
-        ty = y / max(1, h - 1)
-        # Top deep forest -> middle emerald -> lower warm teal
-        r_base = int(8 + 26 * ty)
-        g_base = int(38 + 48 * ty)
-        b_base = int(34 + 34 * ty)
-        for x in range(w):
-            # Radial warm-emerald glow toward center
-            dx = (x - w * 0.5) / max(1.0, w * 0.5)
-            dy = (y - h * 0.58) / max(1.0, h * 0.6)
-            glow = max(0.0, 1.0 - (dx * dx * 0.85 + dy * dy))
-            r = min(255, int(r_base + 54 * glow))
-            g = min(255, int(g_base + 72 * glow))
-            b = min(255, int(b_base + 34 * glow))
-            # Soft horizontal feathering at left/right edges so wings blend seamlessly
-            edge = min(x, w - 1 - x)
-            a = 255 if edge >= feather else int(255 * (edge / max(1, feather)))
-            px[x, y] = (r, g, b, a)
-    im.alpha_composite(patch, (x0, y0))
-
-
 def _patch_elfampify_main_bg(im: Image.Image) -> Image.Image:
-    """Patch 0618_elfampify.img[0] (380x507): banner, headers, 6x done stamps, footer."""
+    """Patch 0618_elfampify.img[0] (380x507): text-only localization preserving wings, glow & stone grain."""
     out = im.copy().convert('RGBA')
 
-    # 1. Top banner (preserve left/right wings; full-opaque cover over old glyphs)
-    _paint_emerald_banner_bg(out, (50, 8, 330, 56), feather=1)
+    # 1. Top banner strictly between left/right wings (wings <= 52 and >= 329; text spans 54..325)
+    b_roi = (53, 8, 327, 52)
+    b_mask = _mask_by_pred(
+        out, b_roi,
+        lambda s: (0.299 * s[:, :, 0] + 0.587 * s[:, :, 1] + 0.114 * s[:, :, 2]) > 118,
+        dilate=1, outline_lum_below=62, outline_radius=2,
+    )
+    _harmonic_inpaint(out, b_roi, b_mask, iters=220)
     _draw_gradient_title(
-        out, (52, 8, 328, 55), '强化！灵魂之铁砧',
+        out, (54, 7, 326, 51), '强化！灵魂之铁砧',
         _load_font(27, heavy=True),
         top_rgb=(255, 252, 220), bot_rgb=(172, 238, 198),
-        outline_px=2, glow_rgba=(215, 250, 175, 130),
+        outline_px=2, glow_rgba=(215, 250, 175, 65),
     )
 
-    # 2. Section header 1: 필요 재료 -> 所需材料 (bar spans y=254..277)
-    _fill_horizontal_from_edges(out, (130, 257, 250, 275), pad=6)
+    # 2. Section header 1: 필요 재료 -> 所需材料
+    _inpaint_light_text(out, (158, 258, 222, 274), lum_thresh=78.0, dilate=2)
     _draw_centered_text(
         out, (120, 255, 260, 276), '所需材料',
         _load_font(13, heavy=False),
         fill=(224, 196, 132, 255), stroke_width=1, stroke_fill=(14, 12, 10, 255),
     )
 
-    # 3. Section header 2: 누적 계정 미션 -> 累计账号任务 (bar spans y=341..362)
-    _fill_horizontal_from_edges(out, (115, 343, 265, 360), pad=6)
+    # 3. Section header 2: 누적 계정 미션 -> 累计账号任务
+    _inpaint_light_text(out, (148, 343, 232, 359), lum_thresh=78.0, dilate=2)
     _draw_centered_text(
         out, (110, 341, 270, 362), '累计账号任务',
         _load_font(13, heavy=False),
         fill=(224, 196, 132, 255), stroke_width=1, stroke_fill=(14, 12, 10, 255),
     )
 
-    # 4. 6 completed card labels: 완료 -> 已完成 (y=428..446 inside the 6 mission cards)
+    # 4. 6 completed card labels: 완료 -> 已完成
     f_done = _load_font(12, heavy=False)
     for idx in range(6):
         cx = 40 + idx * 60
-        _fill_horizontal_from_edges(out, (cx - 20, 428, cx + 20, 446), pad=2)
+        _inpaint_light_text(out, (cx - 18, 430, cx + 18, 444), lum_thresh=66.0, dilate=2)
         _draw_centered_text(out, (cx - 24, 427, cx + 24, 447), '已完成', f_done, fill=(104, 106, 108, 255))
 
-    # 5. Bottom footer: preserve envelope icon at x=82..98, paint solid dark footer & clean Chinese text
-    ImageDraw.Draw(out).rectangle((100, 483, 330, 500), fill=(6, 7, 7, 255))
+    # 5. Bottom footer: preserve envelope icon at x<=97
+    _inpaint_light_text(out, (100, 484, 326, 502), lum_thresh=42.0, dilate=2)
     _draw_centered_text(
         out, (100, 482, 314, 501), '账号任务奖励将直接发放至角色背包。',
         _load_font(11, heavy=False),
@@ -348,30 +419,36 @@ def _patch_elfampify_main_bg(im: Image.Image) -> Image.Image:
     return out
 
 
-def _darken_bg(bg_im: Image.Image, factor: float) -> Image.Image:
-    """Darken `0618_elfampify.img[1]` uniformly while keeping opaque alpha."""
-    src = bg_im.convert('RGBA')
-    out = Image.new('RGBA', src.size, (0, 0, 0, 255))
-    sp = src.load()
-    op = out.load()
-    w, h = src.size
-    for y in range(h):
-        for x in range(w):
-            r, g, b, _ = sp[x, y]
-            op[x, y] = (int(r * factor), int(g * factor), int(b * factor), 255)
-    return out
+def _patch_elfampify_lock_image(im: Image.Image) -> Image.Image:
+    """Patch 0618_elfampify.img[2] (364x170): preserve dark anvil-room background, replace text only."""
+    out = im.copy().convert('RGBA')
+    anvil_icon = out.crop((197, 59, 215, 77))
 
+    # Erase golden Korean heading
+    h_roi = (50, 30, 312, 58)
+    h_mask = _mask_by_pred(
+        out, h_roi,
+        lambda s: (s[:, :, 0] > 42) & (s[:, :, 1] > 32),
+        dilate=2,
+    )
+    _harmonic_inpaint(out, h_roi, h_mask, iters=180)
 
-def _patch_elfampify_lock_image(im: Image.Image, bg_im: Image.Image) -> Image.Image:
-    """Patch 0618_elfampify.img[2] (364x170): empty-state lockImage guide with inline anvil icon."""
-    anvil_icon = im.convert('RGBA').crop((197, 59, 215, 77))
-    out = _darken_bg(bg_im, 0.075)
+    # Erase orange Korean body lines + old inline anvil icon while preserving dark green/brown room silhouette
+    b_roi = (38, 56, 326, 146)
+    def _body_pred(s: np.ndarray) -> np.ndarray:
+        is_orange_or_gold = (s[:, :, 0] > 48) & (s[:, :, 0] > s[:, :, 2] + 12)
+        # Include old inline anvil icon rectangle at relative x=196..216, y=58..78
+        yy, xx = np.ogrid[:s.shape[0], :s.shape[1]]
+        icon_box = (xx >= (195 - b_roi[0])) & (xx <= (217 - b_roi[0])) & (yy >= (57 - b_roi[1])) & (yy <= (79 - b_roi[1]))
+        return is_orange_or_gold | icon_box
+    b_mask = _mask_by_pred(out, b_roi, _body_pred, dilate=2)
+    _harmonic_inpaint(out, b_roi, b_mask, iters=180)
 
     _draw_gradient_title(
         out, (20, 26, 344, 52), '没有已登记的灵魂之石。',
         _load_font(19, heavy=False),
         top_rgb=(210, 178, 112), bot_rgb=(142, 110, 56),
-        outline_px=1, glow_rgba=(180, 145, 80, 70),
+        outline_px=1, glow_rgba=None,
     )
 
     f_body = _load_font(13, heavy=False)
@@ -407,42 +484,62 @@ def _patch_elfampify_lock_image(im: Image.Image, bg_im: Image.Image) -> Image.Im
     return out
 
 
-def _patch_elfampify_complete_image(im: Image.Image, bg_im: Image.Image) -> Image.Image:
-    """Patch 0618_elfampify.img[7] (364x170): completeImage extracted-state overlay."""
-    out = _darken_bg(bg_im, 0.10)
+def _patch_elfampify_complete_image(im: Image.Image) -> Image.Image:
+    """Patch 0618_elfampify.img[7] (364x170): preserve dark anvil-room background, replace text only."""
+    out = im.copy().convert('RGBA')
+    roi = (56, 68, 308, 102)
+    mask = _mask_by_pred(
+        out, roi,
+        lambda s: (s[:, :, 0] > 42) & (s[:, :, 1] > 32),
+        dilate=2,
+    )
+    _harmonic_inpaint(out, roi, mask, iters=180)
     _draw_gradient_title(
         out, (20, 68, 344, 102), '所有灵魂之石提取已完成。',
         _load_font(19, heavy=False),
         top_rgb=(210, 178, 112), bot_rgb=(142, 110, 56),
-        outline_px=1, glow_rgba=(180, 145, 80, 70),
+        outline_px=1, glow_rgba=None,
     )
     return out
 
 
 def _patch_elfampify_cal_0(im: Image.Image) -> Image.Image:
-    """Patch 0618_elfampify_cal.img[0] (287x370): calendar popup banner, date, speech bubble."""
+    """Patch 0618_elfampify_cal.img[0] (287x370): preserve wings, glow, bubble border & gradient."""
     out = im.copy().convert('RGBA')
 
-    # 1. Top banner (preserve wings at x<22 and x>265)
-    _paint_emerald_banner_bg(out, (22, 3, 265, 39), feather=1)
+    # 1. Top banner strictly between wings (wings <= 22 and >= 263; text spans 26..258)
+    b_roi = (24, 3, 261, 36)
+    b_mask = _mask_by_pred(
+        out, b_roi,
+        lambda s: (0.299 * s[:, :, 0] + 0.587 * s[:, :, 1] + 0.114 * s[:, :, 2]) > 118,
+        dilate=1, outline_lum_below=60, outline_radius=2,
+    )
+    _harmonic_inpaint(out, b_roi, b_mask, iters=200)
     _draw_gradient_title(
-        out, (22, 3, 265, 39), '强化！灵魂之铁砧',
+        out, (24, 2, 262, 37), '强化！灵魂之铁砧',
         _load_font(22, heavy=True),
         top_rgb=(255, 252, 220), bot_rgb=(172, 238, 198),
-        outline_px=2, glow_rgba=(215, 250, 175, 120),
+        outline_px=2, glow_rgba=(215, 250, 175, 65),
     )
 
-    # 2. Date ribbon (y=39..54)
-    _fill_horizontal_from_edges(out, (28, 39, 259, 54), pad=4)
+    # 2. Date ribbon (strictly text inside ribbon)
+    _inpaint_light_text(out, (36, 38, 252, 53), lum_thresh=105.0, dilate=1)
     _draw_centered_text(
-        out, (24, 38, 263, 55), '活动时间：长期开放',
+        out, (24, 38, 263, 54), '活动时间：长期开放',
         _load_font(11, heavy=False),
         fill=(145, 232, 188, 255), stroke_width=1, stroke_fill=(12, 32, 26, 220),
     )
 
-    # 3. Speech bubble interior (x=14..157, y=75..165) — warm parchment fill
+    # 3. Speech bubble interior (border is outside x=12..161, y=73..169) — preserve smooth parchment gradient
+    bub_roi = (13, 75, 160, 167)
+    bub_mask = _mask_by_pred(
+        out, bub_roi,
+        lambda s: ((0.299 * s[:, :, 0] + 0.587 * s[:, :, 1] + 0.114 * s[:, :, 2]) < 168)
+        | (s[:, :, 0].astype(np.int16) - s[:, :, 2].astype(np.int16) > 25),
+        dilate=1,
+    )
+    _harmonic_inpaint(out, bub_roi, bub_mask, iters=180)
     draw = ImageDraw.Draw(out)
-    draw.rectangle((14, 75, 157, 165), fill=(217, 209, 193, 255))
     f_bub = _load_font(11, heavy=False)
     lines = [
         ('灵魂之石中蕴含着', (38, 32, 26, 255)),
@@ -459,30 +556,42 @@ def _patch_elfampify_cal_0(im: Image.Image) -> Image.Image:
 
 
 def _patch_elfampify_cal_1(im: Image.Image) -> Image.Image:
-    """Patch 0618_elfampify_cal.img[1] (284x299): extract popup banner, subtitle, date, 3 headers."""
+    """Patch 0618_elfampify_cal.img[1] (284x299): preserve wings, neon brackets, glow & card stripes."""
     out = im.copy().convert('RGBA')
 
-    # 1. Top banner (preserve wings at x<21 and x>263)
-    _paint_emerald_banner_bg(out, (21, 1, 263, 36), feather=1)
+    # 1. Top banner strictly between wings
+    b_roi = (24, 2, 260, 35)
+    b_mask = _mask_by_pred(
+        out, b_roi,
+        lambda s: (0.299 * s[:, :, 0] + 0.587 * s[:, :, 1] + 0.114 * s[:, :, 2]) > 118,
+        dilate=1, outline_lum_below=60, outline_radius=2,
+    )
+    _harmonic_inpaint(out, b_roi, b_mask, iters=200)
     _draw_gradient_title(
-        out, (20, 1, 264, 36), '强化！灵魂之铁砧',
+        out, (23, 1, 261, 35), '强化！灵魂之铁砧',
         _load_font(21, heavy=True),
         top_rgb=(255, 252, 220), bot_rgb=(172, 238, 198),
-        outline_px=2, glow_rgba=(215, 250, 175, 120),
+        outline_px=2, glow_rgba=(215, 250, 175, 65),
     )
 
-    # 2. Sub-banner: 세계수의 기운 추출 -> 灵魂之石提取 (keep neon brackets at x~75 and x~209)
-    _paint_emerald_banner_bg(out, (84, 36, 200, 54), feather=3)
+    # 2. Sub-banner strictly between neon brackets (brackets sit at x=62..78 and x=205..227)
+    s_roi = (86, 39, 197, 51)
+    s_mask = _mask_by_pred(
+        out, s_roi,
+        lambda s: (0.299 * s[:, :, 0] + 0.587 * s[:, :, 1] + 0.114 * s[:, :, 2]) > 165,
+        dilate=1, outline_lum_below=45, outline_radius=1,
+    )
+    _harmonic_inpaint(out, s_roi, s_mask, iters=180)
     _draw_centered_text(
-        out, (82, 35, 202, 54), '灵魂之石提取',
+        out, (80, 36, 202, 54), '灵魂之石提取',
         _load_font(13, heavy=False),
         fill=(242, 252, 246, 255), stroke_width=1, stroke_fill=(12, 36, 28, 240),
     )
 
-    # 3. Date bar (y=55..70)
-    _fill_horizontal_from_edges(out, (26, 55, 258, 70), pad=4)
+    # 3. Date bar
+    _inpaint_light_text(out, (32, 54, 252, 69), lum_thresh=105.0, dilate=1)
     _draw_centered_text(
-        out, (22, 54, 262, 71), '活动时间：长期开放',
+        out, (22, 54, 262, 70), '活动时间：长期开放',
         _load_font(11, heavy=False),
         fill=(145, 232, 188, 255), stroke_width=1, stroke_fill=(12, 32, 26, 220),
     )
@@ -490,12 +599,12 @@ def _patch_elfampify_cal_1(im: Image.Image) -> Image.Image:
     # 4. Three extraction row headers
     f_row = _load_font(12, heavy=False)
     rows = [
-        ((34, 80, 250, 99), '第一颗灵魂之石提取', (198, 176, 118, 255)),
-        ((34, 152, 250, 171), '第二颗灵魂之石提取', (130, 178, 194, 255)),
-        ((34, 224, 250, 243), '第三颗灵魂之石提取', (196, 112, 112, 255)),
+        ((34, 80, 250, 99), '第一颗灵魂之石提取', (198, 176, 118, 255), 62.0),
+        ((34, 152, 250, 171), '第二颗灵魂之石提取', (130, 178, 194, 255), 62.0),
+        ((34, 224, 250, 243), '第三颗灵魂之石提取', (196, 112, 112, 255), 62.0),
     ]
-    for box, label, color in rows:
-        _fill_horizontal_from_edges(out, box, pad=4)
+    for box, label, color, thr in rows:
+        _inpaint_light_text(out, (box[0] + 8, box[1] + 2, box[2] - 8, box[3] - 2), lum_thresh=thr, dilate=2)
         _draw_centered_text(out, box, label, f_row, fill=color, stroke_width=1, stroke_fill=(8, 8, 8, 255))
     return out
 
@@ -504,27 +613,32 @@ def _patch_complete_badge(im: Image.Image, text: str, font_size: int) -> Image.I
     """Replace English Complete! badge with matching golden glowing Chinese text."""
     w, h = im.size
     if w < 120:
-        # Transparent badge (0618_elfampify_cal.img[2], 79x30)
         out = Image.new('RGBA', (w, h), (0, 0, 0, 0))
     else:
-        # Framed dark badge (0618_elfampify_cal.img[3], 262x43) — preserve border, clear interior
         out = im.copy().convert('RGBA')
-        draw = ImageDraw.Draw(out)
-        draw.rectangle((4, 4, w - 5, h - 5), fill=(36, 36, 36, 255))
+        roi = (40, 6, w - 40, h - 6)
+        mask = _mask_by_pred(
+            out, roi,
+            lambda s: (0.299 * s[:, :, 0] + 0.587 * s[:, :, 1] + 0.114 * s[:, :, 2]) > 55,
+            dilate=2,
+        )
+        _harmonic_inpaint(out, roi, mask, iters=180)
     _draw_gradient_title(
         out, (2, 1, w - 2, h - 1), text,
         _load_font(font_size, heavy=False),
         top_rgb=(255, 238, 128), bot_rgb=(245, 196, 78),
-        outline_px=1, glow_rgba=(245, 148, 72, 165),
+        outline_px=1, glow_rgba=None,
     )
     return out
 
 
 def _patch_goto_button(im: Image.Image, disabled: bool = False) -> Image.Image:
-    """Replace Korean button label (210x23) while preserving exact button chrome & chevron."""
+    """Replace Korean button label (210x23) while preserving exact vertical chrome & bevel."""
     out = im.copy().convert('RGBA')
-    # Sample inner button vertical gradient cleanly across x=22..188, y=3..20
-    _fill_horizontal_from_edges(out, (22, 3, 188, 20), pad=6)
+    # Button interior x=22..188 is a pure 1D vertical gradient; replicate clean edge column x=18 row-by-row
+    arr = np.asarray(out, dtype=np.uint8).copy()
+    arr[4:19, 22:188] = arr[4:19, 18:19]
+    out = Image.fromarray(arr, 'RGBA')
     fill = (160, 160, 160, 255) if disabled else (238, 224, 174, 255)
     _draw_centered_text(
         out, (12, 1, 198, 22), '前往凯丽的强化铁砧 >',
@@ -543,6 +657,189 @@ def _patch_result_banner(im: Image.Image, text: str, top_rgb: tuple[int, int, in
         _load_font(16, heavy=True),
         top_rgb=top_rgb, bot_rgb=bot_rgb,
         outline_px=2, glow_rgba=None,
+    )
+    return out
+
+
+def _forge_banner_pred(s: np.ndarray) -> np.ndarray:
+    """Detect fiery gold/orange 'Anvil of Souls' glyphs strictly without touching cool Kiri colors."""
+    r = s[:, :, 0].astype(np.int16)
+    g = s[:, :, 1].astype(np.int16)
+    b = s[:, :, 2].astype(np.int16)
+    return (r > 125) & (g > 45) & (r - b > 55)
+
+
+def patch_forge_cal_0(im: Image.Image) -> Image.Image:
+    """Text-only Chinese localization for 20200709_forgeofsouls_calendar.img[0] (332x473)."""
+    out = im.copy().convert('RGBA')
+
+    # 1. Fiery banner title 'Anvil of Souls' (preserve starry nebula & sparks)
+    t_roi = (38, 10, 298, 56)
+    t_mask = _mask_by_pred(out, t_roi, _forge_banner_pred, dilate=1, outline_lum_below=58, outline_radius=3)
+    _harmonic_inpaint(out, t_roi, t_mask, iters=220)
+    _draw_gradient_title(
+        out, (38, 10, 294, 54), '灵魂之铁砧',
+        _load_font(28, heavy=True),
+        top_rgb=(255, 232, 92), bot_rgb=(245, 118, 12),
+        outline_px=2, outline_rgba=(68, 18, 4, 255), glow_rgba=(255, 148, 24, 65),
+    )
+
+    # 2. Date 'JUL 13 - AUG 10' -> '长期开放'
+    _inpaint_light_text(out, (92, 51, 244, 70), lum_thresh=88.0, dilate=2)
+    _draw_centered_text(
+        out, (92, 51, 240, 70), '长期开放',
+        _load_font(12, heavy=False),
+        fill=(252, 224, 152, 255), stroke_width=1, stroke_fill=(32, 12, 6, 255),
+    )
+
+    # 3. Speech bubble interior strictly inside 1px grey border (border at x=147..320, y=90..202)
+    _inpaint_light_text(out, (152, 96, 314, 197), lum_thresh=82.0, dilate=1)
+    draw = ImageDraw.Draw(out)
+    f_bub = _load_font(12, heavy=False)
+    lines = [
+        '听说从天而降的巨大',
+        '灵魂之铁砧了吗？',
+        '伴随铁砧降落的灵魂石',
+        '能让武器变得更强！',
+        '要不要来试试看？',
+    ]
+    ty = 104
+    for line in lines:
+        draw.text((158 + 1, ty + 1), line, font=f_bub, fill=(0, 0, 0, 200))
+        draw.text((158, ty), line, font=f_bub, fill=(236, 202, 174, 255))
+        ty += 17
+
+    # 4. Box header 'Kiri's Box of Soul Reinforcement' & footer 'Obtainable once per day'
+    _inpaint_light_text(out, (153, 229, 306, 258), lum_thresh=82.0, dilate=1)
+    _draw_centered_text(
+        out, (153, 228, 307, 259), '凯丽的灵魂强化礼盒',
+        _load_font(13, heavy=False),
+        fill=(238, 198, 108, 255), stroke_width=1, stroke_fill=(12, 10, 8, 255),
+    )
+    _inpaint_light_text(out, (151, 320, 306, 338), lum_thresh=82.0, dilate=1)
+    _draw_centered_text(
+        out, (152, 320, 306, 338), '每日限领 1 次',
+        _load_font(12, heavy=False),
+        fill=(228, 212, 192, 255), stroke_width=1, stroke_fill=(12, 10, 8, 255),
+    )
+
+    # 5. Bottom green line 'Extract Soul Stones...'
+    g_roi = (30, 427, 302, 462)
+    g_mask = _mask_by_pred(
+        out, g_roi,
+        lambda s: (s[:, :, 1].astype(np.int16) - s[:, :, 0].astype(np.int16) > 15) & (s[:, :, 1] > 70),
+        dilate=2,
+    )
+    _harmonic_inpaint(out, g_roi, g_mask, iters=180)
+    _draw_centered_text(
+        out, (20, 430, 312, 460), '提取灵魂之石并应用于武器！',
+        _load_font(13, heavy=False),
+        fill=(124, 228, 114, 255), stroke_width=1, stroke_fill=(10, 18, 10, 255),
+    )
+    return out
+
+
+def patch_forge_cal_1(im: Image.Image) -> Image.Image:
+    """Text-only Chinese localization for 20200709_forgeofsouls_calendar.img[1] (333x380)."""
+    out = im.copy().convert('RGBA')
+
+    t_roi = (38, 10, 298, 56)
+    t_mask = _mask_by_pred(out, t_roi, _forge_banner_pred, dilate=1, outline_lum_below=58, outline_radius=3)
+    _harmonic_inpaint(out, t_roi, t_mask, iters=220)
+    _draw_gradient_title(
+        out, (38, 10, 295, 54), '灵魂之铁砧',
+        _load_font(28, heavy=True),
+        top_rgb=(255, 232, 92), bot_rgb=(245, 118, 12),
+        outline_px=2, outline_rgba=(68, 18, 4, 255), glow_rgba=(255, 148, 24, 65),
+    )
+
+    _inpaint_light_text(out, (92, 51, 244, 70), lum_thresh=88.0, dilate=2)
+    _draw_centered_text(
+        out, (92, 51, 241, 70), '长期开放',
+        _load_font(12, heavy=False),
+        fill=(252, 224, 152, 255), stroke_width=1, stroke_fill=(32, 12, 6, 255),
+    )
+
+    # Speech bubble strictly inside left/top/right borders (left border ~x=84)
+    _inpaint_light_text(out, (86, 97, 316, 185), lum_thresh=82.0, dilate=1)
+    draw = ImageDraw.Draw(out)
+    f_bub = _load_font(12, heavy=False)
+    lines = [
+        '通过不断锻造灵魂之石，',
+        '可随时提取变化之灵魂石；',
+        '请自由选择【强化】或【锻造】',
+        '作为您的提取方式。',
+    ]
+    ty = 102
+    for line in lines:
+        draw.text((94 + 1, ty + 1), line, font=f_bub, fill=(0, 0, 0, 200))
+        draw.text((94, ty), line, font=f_bub, fill=(236, 202, 174, 255))
+        ty += 17
+    return out
+
+
+def patch_forge_main_0(im: Image.Image) -> Image.Image:
+    """Text-only Chinese localization for 20200709_forgeofsouls.img[0] (382x441)."""
+    out = im.copy().convert('RGBA')
+
+    # Keep Kiri portrait untouched at left; detect fiery banner text cleanly across x=64..332
+    t_roi = (64, 12, 332, 57)
+    def _main_banner_pred(s: np.ndarray) -> np.ndarray:
+        gold = _forge_banner_pred(s)
+        # Avoid Kiri's warm orange hair ribbon/chin at x < 72
+        yy, xx = np.ogrid[:s.shape[0], :s.shape[1]]
+        return gold & ((xx + 64) >= 66) & ~(((xx + 64) < 74) & ((yy + 12) > 40))
+    t_mask = _mask_by_pred(out, t_roi, _main_banner_pred, dilate=1, outline_lum_below=52, outline_radius=2)
+    _harmonic_inpaint(out, t_roi, t_mask, iters=220)
+    _draw_gradient_title(
+        out, (76, 10, 332, 54), '灵魂之铁砧',
+        _load_font(28, heavy=True),
+        top_rgb=(255, 232, 92), bot_rgb=(245, 118, 12),
+        outline_px=2, outline_rgba=(68, 18, 4, 255), glow_rgba=(255, 148, 24, 65),
+    )
+
+    # 'Combine Souls' -> '合成灵魂' on stone bar
+    _inpaint_light_text(out, (140, 358, 242, 374), lum_thresh=78.0, dilate=2)
+    _draw_centered_text(
+        out, (100, 355, 282, 375), '合成灵魂',
+        _load_font(13, heavy=False),
+        fill=(232, 214, 184, 255), stroke_width=1, stroke_fill=(14, 12, 10, 255),
+    )
+    return out
+
+
+def patch_forge_main_2(im: Image.Image) -> Image.Image:
+    """Text-only Chinese localization for 20200709_forgeofsouls.img[2] (382x530)."""
+    out = im.copy().convert('RGBA')
+
+    t_roi = (64, 12, 332, 57)
+    def _main_banner_pred(s: np.ndarray) -> np.ndarray:
+        gold = _forge_banner_pred(s)
+        yy, xx = np.ogrid[:s.shape[0], :s.shape[1]]
+        return gold & ((xx + 64) >= 66) & ~(((xx + 64) < 74) & ((yy + 12) > 40))
+    t_mask = _mask_by_pred(out, t_roi, _main_banner_pred, dilate=1, outline_lum_below=52, outline_radius=2)
+    _harmonic_inpaint(out, t_roi, t_mask, iters=220)
+    _draw_gradient_title(
+        out, (76, 10, 332, 54), '灵魂之铁砧',
+        _load_font(28, heavy=True),
+        top_rgb=(255, 232, 92), bot_rgb=(245, 118, 12),
+        outline_px=2, outline_rgba=(68, 18, 4, 255), glow_rgba=(255, 148, 24, 65),
+    )
+
+    f_hdr = _load_font(13, heavy=False)
+    for roi, box, label in (
+        ((158, 252, 224, 269), (100, 250, 282, 270), '所需材料'),
+        ((158, 312, 224, 329), (100, 310, 282, 330), '活动任务'),
+        ((82, 425, 300, 444), (62, 424, 320, 444), '重复任务（强化）'),
+    ):
+        _inpaint_light_text(out, roi, lum_thresh=78.0, dilate=2)
+        _draw_centered_text(out, box, label, f_hdr, fill=(232, 214, 184, 255), stroke_width=1, stroke_fill=(14, 12, 10, 255))
+
+    _inpaint_light_text(out, (18, 502, 364, 522), lum_thresh=76.0, dilate=2)
+    _draw_centered_text(
+        out, (18, 502, 364, 524), '完成重复任务后，奖励将通过邮件发放。',
+        _load_font(11, heavy=False),
+        fill=(216, 198, 174, 255), stroke_width=1, stroke_fill=(12, 10, 10, 255),
     )
     return out
 
@@ -588,13 +885,39 @@ def _frame_to_pil(f: dict) -> Image.Image:
     raise ValueError(f'unsupported IMG v2 frame format: {fmt:#x}')
 
 
-def _pil_to_frame(f: dict, im: Image.Image, level: int = 9) -> dict:
+def _encode_pixels_native(im: Image.Image, fmt: int) -> bytes:
+    """Encode PIL RGBA image into the frame's exact native Neople pixel layout (0x0E/0x0F/0x10)."""
+    rgba = im.convert('RGBA')
+    if fmt == 0x10:
+        return rgba.tobytes('raw', 'BGRA')
+    arr = np.asarray(rgba, dtype=np.uint16)
+    if fmt == 0x0F:
+        val = (
+            ((arr[:, :, 3] >> 4) << 12)
+            | ((arr[:, :, 0] >> 4) << 8)
+            | ((arr[:, :, 1] >> 4) << 4)
+            | (arr[:, :, 2] >> 4)
+        )
+        return val.astype('<u2').tobytes()
+    if fmt == 0x0E:
+        val = (
+            ((arr[:, :, 3] >= 128).astype(np.uint16) << 15)
+            | ((arr[:, :, 0] >> 3) << 10)
+            | ((arr[:, :, 1] >> 3) << 5)
+            | (arr[:, :, 2] >> 3)
+        )
+        return val.astype('<u2').tobytes()
+    raise ValueError(f'unsupported IMG v2 frame format: {fmt:#x}')
+
+
+def _pil_to_frame(f: dict, im: Image.Image, level: int = 9, preserve_fmt: bool = True) -> dict:
     rgba = im.convert('RGBA')
     w, h = rgba.size
-    bgra = rgba.tobytes('raw', 'BGRA')
-    comp_data = zlib.compress(bgra, level=level)
+    fmt = f['fmt'] if (preserve_fmt and f.get('fmt') in (0x0E, 0x0F, 0x10)) else 0x10
+    raw = _encode_pixels_native(rgba, fmt)
+    comp_data = zlib.compress(raw, level=level)
     nf = dict(f)
-    nf['fmt'] = 0x10
+    nf['fmt'] = fmt
     nf['comp'] = 6
     nf['w'] = w
     nf['h'] = h
@@ -657,8 +980,8 @@ def _elfamplify_img_specs() -> dict[str, dict[int, object]]:
     return {
         'sprite/live/event/kor/2022/0707_elfamplify/0618_elfampify.img': {
             0: _patch_elfampify_main_bg,
-            2: lambda im, frames: _patch_elfampify_lock_image(im, _frame_to_pil(frames[1])),
-            7: lambda im, frames: _patch_elfampify_complete_image(im, _frame_to_pil(frames[1])),
+            2: _patch_elfampify_lock_image,
+            7: _patch_elfampify_complete_image,
         },
         'sprite/live/event/kor/2022/0707_elfamplify/0618_elfampify_cal.img': {
             0: _patch_elfampify_cal_0,
@@ -677,6 +1000,19 @@ def _elfamplify_img_specs() -> dict[str, dict[int, object]]:
     }
 
 
+def _forgeofsouls_img_specs() -> dict[str, dict[int, object]]:
+    return {
+        'sprite/interface2/event/20200709_forgeofsouls/20200709_forgeofsouls_calendar.img': {
+            0: patch_forge_cal_0,
+            1: patch_forge_cal_1,
+        },
+        'sprite/interface2/event/20200709_forgeofsouls/20200709_forgeofsouls.img': {
+            0: patch_forge_main_0,
+            2: patch_forge_main_2,
+        },
+    }
+
+
 def _fit_img_member_exact_size(
     kz: int,
     ver: int,
@@ -684,16 +1020,27 @@ def _fit_img_member_exact_size(
     target_size: int,
     patched_images: dict[int, Image.Image] | None = None,
 ) -> bytes:
-    """Encode IMG v2 into exact `target_size` bytes so NPK member offsets/sizes stay identical for NpkIndex.etc.
+    """Losslessly encode IMG v2 into exact `target_size` bytes so NPK member offsets/sizes stay identical.
 
-    First tries lossless zlib level-9 on already-patched frames; if still slightly above
-    `target_size`, losslessly recompresses untouched zlib frames at level 9 (descending size),
-    then applies gentle bit-rounding (step 2/4/8) strictly to patched frames if needed,
-    before finally zero-padding any remaining slack after the last frame.
+    Preserves each frame's native pixel format (0x0E/0x0F/0x10) and compresses losslessly
+    with zlib level 9. Zeroes RGB only on fully transparent (alpha==0) pixels if extra slack
+    is needed, then recompresses untouched comp==6 frames at level 9. Never applies lossy
+    color quantization that causes mosaic/banding artifacts.
     """
     blob = _encode_img_v2(kz, ver, frames)
+    if len(blob) > target_size and patched_images:
+        for idx, im in sorted(patched_images.items(), key=lambda kv: kv[1].width * kv[1].height, reverse=True):
+            arr = np.asarray(im.convert('RGBA')).copy()
+            zero_alpha = arr[:, :, 3] == 0
+            if np.any(zero_alpha):
+                arr[zero_alpha] = 0
+                cand = _pil_to_frame(frames[idx], Image.fromarray(arr, 'RGBA'), level=9, preserve_fmt=True)
+                if cand['sz'] < frames[idx]['sz']:
+                    frames[idx] = cand
+                    blob = _encode_img_v2(kz, ver, frames)
+                    if len(blob) <= target_size:
+                        break
     if len(blob) > target_size:
-        # Losslessly recompress existing comp==6 frames at level 9 (largest first) to reclaim space.
         order = sorted(
             (i for i, f in enumerate(frames) if f.get('fmt') != 0x11 and f.get('comp') == 6),
             key=lambda i: len(frames[i]['data']),
@@ -707,58 +1054,50 @@ def _fit_img_member_exact_size(
                 blob = _encode_img_v2(kz, ver, frames)
                 if len(blob) <= target_size:
                     break
-    if len(blob) > target_size and patched_images:
-        for step in (2, 4, 8, 16):
-            for idx, im in sorted(patched_images.items(), key=lambda kv: kv[1].width * kv[1].height, reverse=True):
-                q = im.convert('RGBA')
-                px = q.load()
-                w, h = q.size
-                half = step // 2
-                for y in range(h):
-                    for x in range(w):
-                        r, g, b, a = px[x, y]
-                        if a == 0:
-                            px[x, y] = (0, 0, 0, 0)
-                        else:
-                            px[x, y] = (
-                                min(255, ((r + half) // step) * step),
-                                min(255, ((g + half) // step) * step),
-                                min(255, ((b + half) // step) * step),
-                                a,
-                            )
-                cand = _pil_to_frame(frames[idx], q, level=9)
-                if cand['sz'] < frames[idx]['sz']:
-                    frames[idx] = cand
+    if len(blob) > target_size:
+        try:
+            import zopfli.zlib as zopfli_zlib
+        except ImportError:
+            zopfli_zlib = None
+        if zopfli_zlib is not None:
+            order = sorted(
+                (i for i, f in enumerate(frames) if f.get('fmt') != 0x11 and f.get('comp') == 6),
+                key=lambda i: len(frames[i]['data']),
+                reverse=True,
+            )
+            for i in order:
+                raw = zlib.decompress(frames[i]['data'])
+                recomp = zopfli_zlib.compress(raw, numiterations=5)
+                if len(recomp) < len(frames[i]['data']):
+                    frames[i] = dict(frames[i], data=recomp, sz=len(recomp))
                     blob = _encode_img_v2(kz, ver, frames)
                     if len(blob) <= target_size:
                         break
-            if len(blob) <= target_size:
-                break
     if len(blob) > target_size:
-        raise RuntimeError(f'IMG member still exceeds original byte span: {len(blob)} > {target_size}')
+        raise RuntimeError(f'lossless IMG member exceeds original byte span: {len(blob)} > {target_size}')
     if len(blob) < target_size:
         blob += b'\x00' * (target_size - len(blob))
     return blob
 
 
-def patch_elfamplify_npk_in_place(src_path: Path, preview_dir: Path | None = None) -> bytes:
-    """Patch all 13 localized Event 500 frames while keeping EVERY NPK member offset/size byte-identical.
-
-    Preserves 100% of NPK file size, directory table, 32-byte SHA-256, and NpkIndex.etc
-    member offsets/lengths so DFO.exe loads 0618_ElfAmpify_UI_Ani.img and sibling animation
-    IMGs cleanly without missing-sprite red X artifacts.
-    """
+def _patch_npk_in_place(
+    src_path: Path,
+    specs: dict[str, dict[int, object]],
+    expected_count: int,
+    preview_dir: Path | None = None,
+) -> bytes:
+    """Patch localized IMG frames while keeping EVERY NPK member offset/size byte-identical."""
     orig_bytes = src_path.read_bytes()
     if not orig_bytes.startswith(b'NeoplePack_Bill\x00'):
-        raise ValueError('invalid NPK header')
+        raise ValueError(f'invalid NPK header: {src_path}')
     count = struct.unpack_from('<I', orig_bytes, 16)[0]
     buf = bytearray(orig_bytes)
     if preview_dir is not None:
         preview_dir.mkdir(parents=True, exist_ok=True)
 
-    specs = _elfamplify_img_specs()
     pos = 20
     patched_count = 0
+    seen_spans: set[tuple[int, int]] = set()
     for _ in range(count):
         off, sz = struct.unpack_from('<II', orig_bytes, pos)
         enc = orig_bytes[pos + 8:pos + 264]
@@ -768,6 +1107,9 @@ def patch_elfamplify_npk_in_place(src_path: Path, preview_dir: Path | None = Non
         frame_patchers = specs.get(low)
         if not frame_patchers:
             continue
+        if (off, sz) in seen_spans:
+            raise RuntimeError(f'unexpected shared NPK span for {name}: {(off, sz)}')
+        seen_spans.add((off, sz))
         img_raw = orig_bytes[off:off + sz]
         kz, ver, frames = _decode_img_v2_frames(img_raw)
         patched_imgs: dict[int, Image.Image] = {}
@@ -778,7 +1120,7 @@ def patch_elfamplify_npk_in_place(src_path: Path, preview_dir: Path | None = Non
             else:
                 im = fn(pil_in)
             patched_imgs[idx] = im
-            frames[idx] = _pil_to_frame(frames[idx], im, level=9)
+            frames[idx] = _pil_to_frame(frames[idx], im, level=9, preserve_fmt=True)
             if preview_dir is not None:
                 im.save(preview_dir / f'{Path(low).stem}_{idx:02d}.png')
             patched_count += 1
@@ -786,8 +1128,8 @@ def patch_elfamplify_npk_in_place(src_path: Path, preview_dir: Path | None = Non
         buf[off:off + sz] = fitted
 
     patched = bytes(buf)
-    if patched_count != 13:
-        raise RuntimeError(f'expected 13 patched frames in {NPK_NAME}, got {patched_count}')
+    if patched_count != expected_count:
+        raise RuntimeError(f'expected {expected_count} patched frames in {src_path.name}, got {patched_count}')
     if len(patched) != len(orig_bytes):
         raise RuntimeError(f'in-place NPK size drift: {len(patched)} != {len(orig_bytes)}')
     if not verify_npk_header_sha256(patched):
@@ -795,11 +1137,28 @@ def patch_elfamplify_npk_in_place(src_path: Path, preview_dir: Path | None = Non
     return patched
 
 
+def patch_elfamplify_npk_in_place(src_path: Path, preview_dir: Path | None = None) -> bytes:
+    """Patch all 13 localized Event 500 frames in `sprite_live_event_kor_2022_0707_elfamplify.NPK`."""
+    return _patch_npk_in_place(src_path, _elfamplify_img_specs(), expected_count=13, preview_dir=preview_dir)
+
+
+def patch_forgeofsouls_npk_in_place(src_path: Path, preview_dir: Path | None = None) -> bytes:
+    """Patch all 4 localized Event 500 frames in `sprite_interface2_event_20200709_forgeofsouls.NPK`."""
+    return _patch_npk_in_place(src_path, _forgeofsouls_img_specs(), expected_count=4, preview_dir=preview_dir)
+
+
 def patch_elfamplify_npk_bytes(raw: bytes, preview_dir: Path | None = None) -> bytes:
     with tempfile.TemporaryDirectory(prefix='ev500-npk-') as td:
         tmp_src = Path(td) / NPK_NAME
         tmp_src.write_bytes(raw)
         return patch_elfamplify_npk_in_place(tmp_src, preview_dir=preview_dir)
+
+
+def patch_forgeofsouls_npk_bytes(raw: bytes, preview_dir: Path | None = None) -> bytes:
+    with tempfile.TemporaryDirectory(prefix='ev500-forge-npk-') as td:
+        tmp_src = Path(td) / FORGE_NPK_NAME
+        tmp_src.write_bytes(raw)
+        return patch_forgeofsouls_npk_in_place(tmp_src, preview_dir=preview_dir)
 
 
 def patch_upgrade_and_spec_xui(text: str) -> tuple[str, bool]:
@@ -869,18 +1228,27 @@ def _extract_pvf_targets(inner_pvf: Path, out_dir: Path) -> dict[str, bytes]:
 def apply_all(preview_only: bool = False, npk_only: bool = False) -> dict:
     client_dir = core.pre.client_exe().parent
     npk_path = client_dir / 'ImagePacks2' / NPK_NAME
+    forge_npk_path = client_dir / 'ImagePacks2' / FORGE_NPK_NAME
     pvf_path = client_dir / 'Script.pvf'
     dstr_path = client_dir / 'dstr.dat'
     exe_path = client_dir / 'DFO.exe'
 
-    # Always derive the in-place NPK from the clean backup when present so
-    # NpkIndex.etc member offsets/lengths are restored even after a prior non-in-place patch.
+    # Always derive both in-place NPKs from clean untouched backups so
+    # prior solid-box edits or NpkIndex.etc offset drifts never pollute results.
     clean_npk_src = (BACKUP_DIR / NPK_NAME) if (BACKUP_DIR / NPK_NAME).exists() else npk_path
     orig_npk = clean_npk_src.read_bytes()
     new_npk = patch_elfamplify_npk_in_place(clean_npk_src, preview_dir=PREVIEW_DIR)
-    rt_entries = parse_npk(new_npk)
-    if len(rt_entries) != len(parse_npk(orig_npk)):
+    if len(parse_npk(new_npk)) != len(parse_npk(orig_npk)):
         raise RuntimeError('NPK entry count mismatch after in-place patch')
+
+    clean_forge_src = (
+        (BACKUP_DIR / FORGE_NPK_NAME) if (BACKUP_DIR / FORGE_NPK_NAME).exists()
+        else (FORGE_CLEAN_FALLBACK if FORGE_CLEAN_FALLBACK.exists() else forge_npk_path)
+    )
+    orig_forge_npk = clean_forge_src.read_bytes()
+    new_forge_npk = patch_forgeofsouls_npk_in_place(clean_forge_src, preview_dir=PREVIEW_DIR)
+    if len(parse_npk(new_forge_npk)) != len(parse_npk(orig_forge_npk)):
+        raise RuntimeError('Forge NPK entry count mismatch after in-place patch')
 
     if preview_only:
         return {
@@ -889,22 +1257,34 @@ def apply_all(preview_only: bool = False, npk_only: bool = False) -> dict:
             'npk_before_sha': _sha256(orig_npk),
             'npk_after_sha': _sha256(new_npk),
             'npk_size': len(new_npk),
+            'forge_npk_before_sha': _sha256(orig_forge_npk),
+            'forge_npk_after_sha': _sha256(new_forge_npk),
+            'forge_npk_size': len(new_forge_npk),
         }
 
     if npk_only:
+        if core.client_up():
+            raise RuntimeError('DFO.exe is currently running; close game before replacing NPKs')
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        b_npk = BACKUP_DIR / NPK_NAME
-        if not b_npk.exists():
-            shutil.copy2(npk_path, b_npk)
-        tmp_out = npk_path.with_suffix(npk_path.suffix + '.tmp')
-        tmp_out.write_bytes(new_npk)
-        os.replace(tmp_out, npk_path)
+        if not (BACKUP_DIR / NPK_NAME).exists():
+            shutil.copy2(npk_path, BACKUP_DIR / NPK_NAME)
+        if not (BACKUP_DIR / FORGE_NPK_NAME).exists():
+            src_bak = FORGE_CLEAN_FALLBACK if FORGE_CLEAN_FALLBACK.exists() else forge_npk_path
+            shutil.copy2(src_bak, BACKUP_DIR / FORGE_NPK_NAME)
+        for target, data in ((npk_path, new_npk), (forge_npk_path, new_forge_npk)):
+            tmp_out = target.with_suffix(target.suffix + '.tmp')
+            tmp_out.write_bytes(data)
+            os.replace(tmp_out, target)
         return {
             'npk_only': True,
             'npk_path': str(npk_path),
             'npk_size': len(new_npk),
             'npk_before_sha': _sha256(orig_npk),
             'npk_after_sha': _sha256(new_npk),
+            'forge_npk_path': str(forge_npk_path),
+            'forge_npk_size': len(new_forge_npk),
+            'forge_npk_before_sha': _sha256(orig_forge_npk),
+            'forge_npk_after_sha': _sha256(new_forge_npk),
         }
 
     if core.client_up():
@@ -912,7 +1292,12 @@ def apply_all(preview_only: bool = False, npk_only: bool = False) -> dict:
 
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     # Back up originals once (never overwrite first clean backup)
-    for src, bname in ((npk_path, NPK_NAME), (dstr_path, 'dstr.dat'), (pvf_path, 'Script.pvf')):
+    for src, bname in (
+        (npk_path, NPK_NAME),
+        (FORGE_CLEAN_FALLBACK if FORGE_CLEAN_FALLBACK.exists() else forge_npk_path, FORGE_NPK_NAME),
+        (dstr_path, 'dstr.dat'),
+        (pvf_path, 'Script.pvf'),
+    ):
         dst = BACKUP_DIR / bname
         if not dst.exists():
             shutil.copy2(src, dst)
@@ -992,8 +1377,8 @@ def apply_all(preview_only: bool = False, npk_only: bool = False) -> dict:
         else:
             rewrap_inner_to_client_pvf(merged_inner, wrapped_pvf, client_dir)
 
-        # Atomic swaps for NPK, dstr.dat, and Script.pvf
-        for target, src_bytes in ((npk_path, new_npk), (dstr_path, new_dstr)):
+        # Atomic swaps for NPKs, dstr.dat, and Script.pvf
+        for target, src_bytes in ((npk_path, new_npk), (forge_npk_path, new_forge_npk), (dstr_path, new_dstr)):
             tmp_out = target.with_suffix(target.suffix + '.tmp')
             tmp_out.write_bytes(src_bytes)
             os.replace(tmp_out, target)
@@ -1008,6 +1393,7 @@ def apply_all(preview_only: bool = False, npk_only: bool = False) -> dict:
 
     manifest = {
         'npk': {'path': str(npk_path), 'before': _sha256(orig_npk), 'after': _sha256(new_npk)},
+        'forge_npk': {'path': str(forge_npk_path), 'before': _sha256(orig_forge_npk), 'after': _sha256(new_forge_npk)},
         'dstr': {'path': str(dstr_path), 'before': _sha256(orig_dstr), 'after': _sha256(new_dstr), 'changed_rows': dstr_changed},
         'pvf': {'path': str(pvf_path), 'after': core.digest(pvf_path), 'xui_changed': xui_changed},
     }
@@ -1017,8 +1403,10 @@ def apply_all(preview_only: bool = False, npk_only: bool = False) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description='Localize Event 500 (灵魂之铁砧 / ElfAmplify) UI assets')
-    ap.add_argument('--preview-only', action='store_true', help='Only render NPK sprite previews without touching live client files')
-    ap.add_argument('--npk-only', action='store_true', help='Rebuild and install only the in-place Event 500 NPK')
+    ap.add_argument('--preview-only', '--preview', action='store_true', dest='preview_only',
+                    help='Only render NPK sprite previews without touching live client files')
+    ap.add_argument('--npk-only', action='store_true', help='Rebuild and install only the in-place Event 500 NPKs')
+    ap.add_argument('--apply', action='store_true', help='Rebuild and install Event 500 NPKs, dstr.dat, and Script.pvf UI assets')
     args = ap.parse_args()
     result = apply_all(preview_only=args.preview_only, npk_only=args.npk_only)
     print(json.dumps(result, indent=2, ensure_ascii=False))

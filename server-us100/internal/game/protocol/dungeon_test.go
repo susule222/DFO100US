@@ -287,3 +287,30 @@ func TestDungeonInfoEventObjects(t *testing.T) {
 		}
 	}
 }
+
+func TestStartMapUS100ArbitraryTeams(t *testing.T) {
+	body, err := StartMapUS100(StartMapState{
+		Position: [2]byte{1, 1},
+		Seed:     12345,
+		Map:      70094,
+		Monsters: []DungeonMonster{
+			{SourceIndex: 0, Entity: 0x1000, Template: 63515, Level: 39, Rank: 0, Team: 120},
+			{SourceIndex: 1, Entity: 0x1001, Template: 68002, Level: 39, Rank: 0, Team: 130},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartMapUS100 with Team 120/130 failed: %v", err)
+	}
+	// Header 18 bytes + count (1) + 2*25 bytes + trailer 4 bytes = 73 bytes.
+	if len(body) != 73 {
+		t.Fatalf("StartMapUS100 len = %d, want 73", len(body))
+	}
+	// Row 0 Team at offset 19 + 20 = 39..43 -> 120 (0x78000000).
+	// Row 1 Team at offset 19 + 25 + 20 = 64..68 -> 130 (0x82000000).
+	if got := hex.EncodeToString(body[39:43]); got != "78000000" {
+		t.Fatalf("row 0 team bytes = %s, want 78000000", got)
+	}
+	if got := hex.EncodeToString(body[64:68]); got != "82000000" {
+		t.Fatalf("row 1 team bytes = %s, want 82000000", got)
+	}
+}

@@ -65,17 +65,50 @@ class TestEvent500UIL10n(unittest.TestCase):
         self.assertEqual(patched[:header_end], orig[:header_end])
 
         # Verify lockImage (frame 2) and completeImage (frame 7) in 0618_elfampify.img were localized
+        # and kept their native frame formats (0x0e / 0x10)
         main_name = 'sprite/live/event/kor/2022/0707_elfamplify/0618_elfampify.img'
         orig_main = dict((n.lower(), b) for n, b in orig_entries)[main_name]
         new_main = dict((n.lower(), b) for n, b in new_entries)[main_name]
         _, _, orig_frames = mod._decode_img_v2_frames(orig_main)
         _, _, new_frames = mod._decode_img_v2_frames(new_main)
-        for idx in (2, 7):
+        for idx in (0, 2, 7):
+            self.assertEqual(new_frames[idx]['fmt'], orig_frames[idx]['fmt'])
             o_im = mod._frame_to_pil(orig_frames[idx])
             n_im = mod._frame_to_pil(new_frames[idx])
-            self.assertEqual(o_im.size, (364, 170))
-            self.assertEqual(n_im.size, (364, 170))
+            self.assertEqual(o_im.size, n_im.size)
             self.assertNotEqual(o_im.tobytes(), n_im.tobytes())
+
+    def test_in_place_forge_npk_preserves_exact_offsets_and_size(self):
+        backup = mod.BACKUP_DIR / mod.FORGE_NPK_NAME
+        if not backup.exists():
+            self.skipTest(f'{backup} not present in workspace')
+        orig = backup.read_bytes()
+        patched = mod.patch_forgeofsouls_npk_in_place(backup)
+        self.assertEqual(len(patched), len(orig))
+        self.assertTrue(mod.verify_npk_header_sha256(patched))
+        orig_entries = mod.parse_npk(orig)
+        new_entries = mod.parse_npk(patched)
+        self.assertEqual(len(new_entries), len(orig_entries))
+        for (oname, ob), (nname, nb) in zip(orig_entries, new_entries):
+            self.assertEqual(oname, nname)
+            self.assertEqual(len(ob), len(nb))
+        header_end = 20 + len(orig_entries) * 264 + 32
+        self.assertEqual(patched[:header_end], orig[:header_end])
+
+        for img_name, idxs in (
+            ('sprite/interface2/event/20200709_forgeofsouls/20200709_forgeofsouls_calendar.img', (0, 1)),
+            ('sprite/interface2/event/20200709_forgeofsouls/20200709_forgeofsouls.img', (0, 2)),
+        ):
+            orig_blob = dict((n.lower(), b) for n, b in orig_entries)[img_name]
+            new_blob = dict((n.lower(), b) for n, b in new_entries)[img_name]
+            _, _, orig_frames = mod._decode_img_v2_frames(orig_blob)
+            _, _, new_frames = mod._decode_img_v2_frames(new_blob)
+            for idx in idxs:
+                self.assertEqual(new_frames[idx]['fmt'], orig_frames[idx]['fmt'])
+                o_im = mod._frame_to_pil(orig_frames[idx])
+                n_im = mod._frame_to_pil(new_frames[idx])
+                self.assertEqual(o_im.size, n_im.size)
+                self.assertNotEqual(o_im.tobytes(), n_im.tobytes())
 
 
 if __name__ == '__main__':

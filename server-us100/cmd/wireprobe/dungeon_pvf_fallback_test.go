@@ -457,3 +457,106 @@ func TestPVFDungeonFallbackSettlementRetryPropagatesOverlay(t *testing.T) {
 		}
 	}
 }
+
+func TestGoldCavePVFFallbackTeam120RoomMove(t *testing.T) {
+	pvfPath := discoverInnerPVF(filepath.Join("..", "..", "configs", "us100", "dungeons.generated.json"))
+	if pvfPath == "" {
+		t.Skip("local inner PVF archive not present; skipping Gold Cave fallback test")
+	}
+
+	w, _ := setupScenarioTestWorld(t, 40, []uint16{3248, 3258}, 3259)
+	dir := filepath.Join("..", "..", "configs", "us100")
+	wc, err := catalog.LoadWorld(filepath.Join(dir, "world.generated.json"))
+	if err != nil {
+		t.Fatalf("load world: %v", err)
+	}
+	w.service = &world.Service{Store: w.quests.Store, Catalog: wc}
+	resolver := newPVFDungeonResolver(pvfPath)
+	if resolver == nil {
+		t.Fatalf("expected non-nil resolver for %s", pvfPath)
+	}
+	w.dungeonPVF = resolver
+
+	// Place character at a gate whose worldmap allows dungeon 153 (Gold Cave).
+	var foundArea *catalog.WorldArea
+	for _, area := range wc.Areas {
+		if area.Kind != "[dungeon gate]" || area.Worldmap == 0 || len(area.Walkable) == 0 {
+			continue
+		}
+		for _, node := range w.dungeons.Gates[area.Worldmap] {
+			if node.Dungeon == 153 {
+				a := area
+				foundArea = &a
+				break
+			}
+		}
+		if foundArea != nil {
+			break
+		}
+	}
+	if foundArea == nil {
+		t.Skip("no gate node for dungeon 153 found in world catalog")
+	}
+	w.state.Position.Town = foundArea.Town
+	w.state.Position.Area = foundArea.Area
+	w.state.Position.X = uint16(foundArea.Walkable[0][0])
+	w.state.Position.Y = uint16(foundArea.Walkable[0][1])
+
+	// Verify CheckEntryRoute passes on both Gold Cave maze 0 (free, nil) and maze 1 (Q3259: 70093..70100 with team 120).
+	ovFree, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, 153, nil)
+	if err != nil {
+		t.Fatalf("ResolveForSelection(153, free) failed: %v", err)
+	}
+	defFree := ovFree.Dungeons[153]
+	mazeFree, err := dungeon.EntryMaze(defFree, func(uint16) bool { return false })
+	if err != nil {
+		t.Fatalf("EntryMaze(153, free) failed: %v", err)
+	}
+	if err := dungeon.CheckEntryRoute(*ovFree, defFree, *mazeFree); err != nil {
+		t.Fatalf("Gold Cave maze 0 CheckEntryRoute failed: %v", err)
+	}
+
+	ovQ, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, 153, map[uint16]bool{3259: true})
+	if err != nil {
+		t.Fatalf("ResolveForSelection(153, Q3259) failed: %v", err)
+	}
+	defQ := ovQ.Dungeons[153]
+	mazeQ, err := dungeon.EntryMaze(defQ, func(q uint16) bool { return q == 3259 })
+	if err != nil {
+		t.Fatalf("EntryMaze(153, Q3259) failed: %v", err)
+	}
+	if err := dungeon.CheckEntryRoute(*ovQ, defQ, *mazeQ); err != nil {
+		t.Fatalf("Gold Cave maze %d (quest=%d) CheckEntryRoute failed: %v", mazeQ.Index, mazeQ.Quest, err)
+	}
+
+	// With quest 3259 accepted, selectDungeonAt selects maze 1 (start 0,1 -> 70093);
+	// clear (0,1) and move to (1,1) = map 70094 (which contains [monster team] 120).
+	sess, _, err := w.selectDungeonAt(makeSelectDungeonPayload(153), time.Now())
+	if err != nil {
+		t.Fatalf("selectDungeonAt(153) failed: %v", err)
+	}
+	if sess.Room.Map != 70093 {
+		t.Fatalf("unexpected Gold Cave Q3259 start map = %d, want 70093", sess.Room.Map)
+	}
+	sess.Loaded = true
+	w.activeDungeon = sess
+	for _, m := range sess.Monsters {
+		if !m.NonCombat {
+			if _, err := sess.ConfirmDeath(uint32(m.Entity), w.role.WireID, w.role.WireID); err != nil {
+				t.Fatalf("ConfirmDeath(%d) failed: %v", m.Entity, err)
+			}
+		}
+	}
+	moveBody := make([]byte, 144)
+	moveBody[0], moveBody[1] = 1, 1
+	moved, plan, err := w.moveDungeonRoom(moveBody)
+	if err != nil {
+		t.Fatalf("moveDungeonRoom(70093 -> 70094 team=120) failed: %v", err)
+	}
+	if moved.Room.Map != 70094 {
+		t.Fatalf("moved room map = %d, want 70094", moved.Room.Map)
+	}
+	if !hasPacket(plan, 1, 45) || !hasPacket(plan, 0, 29) {
+		t.Fatalf("expected ACK 45 + NOTI 29, got %+v", plan)
+	}
+}

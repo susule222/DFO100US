@@ -575,9 +575,10 @@ func fixedMonsters(script catalog.ScriptRecord, basis uint32) ([]protocol.Dungeo
 		}
 		out = append(out, protocol.DungeonMonster{Entity: uint16(4096 + len(out)), SourceIndex: uint32(len(out)), Level: byte(level), Template: uint32(v[0]), Rank: rank, Team: 100, NonCombat: nonCombat, SourceTail: [2]int32{v[6], v[7]}, SpawnX: v[3]})
 	}
-	// Source teams are parallel to monster rows. Team0 supplies friendly
-	// cinematic actors in this route; team100 supplies enemies. Never remove
-	// either from the spawn list: client scripts address their source index.
+	// Source teams are parallel to monster rows. DNF maps use arbitrary
+	// non-negative faction IDs (e.g. 0 for friendly allies, 100/110/120/150/
+	// 151/200 for hostile or rival monster factions). Team 0 is NonCombat; any
+	// positive team ID is hostile to team 0 and passed through verbatim to NOTI 29.
 	var teams []int32
 	active = false
 	for _, cell := range c {
@@ -588,7 +589,7 @@ func fixedMonsters(script catalog.ScriptRecord, basis uint32) ([]protocol.Dungeo
 		if !active {
 			continue
 		}
-		if cell.Type != 0 || (cell.Value != 0 && cell.Value != 50 && cell.Value != 100 && cell.Value != 110 && cell.Value != 150 && cell.Value != 151 && cell.Value != 200) {
+		if cell.Type != 0 || cell.Value < 0 {
 			return nil, fmt.Errorf("unresolved monster team")
 		}
 		teams = append(teams, cell.Value)
