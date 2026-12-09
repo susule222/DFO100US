@@ -346,13 +346,136 @@ type persistedAradMerc struct {
 	Name        string `json:"name,omitempty"`
 }
 
-// Exact US100 Script.pvf aradadventure/aradadvinfo.evt [mercenary] constants.
+// Exact US100 Script.pvf aradadventure/aradadvinfo.evt [mercenary] and [grow capsule] constants.
 const (
 	aradMercWeeklyGoldLimit    uint32 = 1
 	aradMercGoldSummonCost     uint32 = 100000
 	aradMercGrowCapsuleCap     uint32 = 10000
 	aradMercGrowCapsuleBlockAt uint32 = 9869 // 0x268d client guard @ 0x141222abd
+
+	aradAdvMaxLevel       uint32 = 50
+	aradAdvGrowCapsuleExp uint32 = 50_000 // PVF aradadventure/aradadvinfo.evt [grow capsule] [exp]
+	aradAdvLevelAntievil  uint32 = 10     // PVF aradadventure/aradadvinfo.evt [level antievil]
+	aradAdvGradeAdventure uint32 = 4      // PVF aradadventure/etc/exp_table.etc [adventure]
 )
+
+// Exact cumulative EXP table from US100 Script.pvf aradadventure/etc/exp_table.etc.
+// DFO.exe Window 0x7f6 (0x14010c130) indexes table[Grade][Level-1] with max level 50:
+// Grade 0=[one star], 1=[two star], 2=[three star], 3=[special], 4=[adventure].
+var aradAdventureExpTable = [5][50]uint32{
+	{
+		0, 11560, 27434, 47621, 72122, 100936, 134064, 171505, 213260, 259328,
+		308006, 359295, 413194, 469704, 528823, 590553, 654893, 721844, 791404, 863575,
+		938356, 1015748, 1095749, 1178361, 1263584, 1351416, 1441859, 1534912, 1630575, 1728848,
+		1834228, 1946713, 2066304, 2193001, 2326804, 2467712, 2615727, 2770847, 2933073, 3102405,
+		3278842, 3462386, 3653036, 3850791, 4055652, 4267619, 4486691, 4712870, 4946154, 5186544,
+	},
+	{
+		0, 20230, 48009, 83337, 126213, 176638, 234611, 300133, 373204, 453823,
+		539011, 628766, 723089, 821981, 925440, 1033467, 1146063, 1263226, 1384957, 1511256,
+		1642123, 1777558, 1917561, 2062132, 2211271, 2364978, 2523253, 2686095, 2853506, 3025484,
+		3209899, 3406748, 3616032, 3837752, 4071907, 4318496, 4577522, 4848982, 5132878, 5429208,
+		5737974, 6059175, 6392812, 6738884, 7097390, 7468333, 7851709, 8247522, 8655770, 9076452,
+	},
+	{
+		0, 28900, 68584, 119052, 180303, 252339, 335158, 428761, 533148, 648318,
+		770015, 898237, 1032984, 1174258, 1322057, 1476381, 1637232, 1804608, 1978509, 2158936,
+		2345889, 2539368, 2739372, 2945902, 3158958, 3378539, 3604646, 3837278, 4076437, 4322120,
+		4585569, 4866782, 5165760, 5482502, 5817009, 6169280, 6539316, 6927116, 7332682, 7756011,
+		8197105, 8655964, 9132588, 9626976, 10139128, 10669046, 11216727, 11782174, 12365385, 12966360,
+	},
+	{
+		0, 34680, 82301, 142863, 216364, 302807, 402190, 514514, 639778, 777982,
+		924018, 1077885, 1239581, 1409110, 1586469, 1771658, 1964679, 2165530, 2374211, 2590724,
+		2815067, 3047242, 3287247, 3535083, 3790750, 4054247, 4325576, 4604734, 4891725, 5186544,
+		5502683, 5840139, 6198912, 6579003, 6980411, 7403136, 7847180, 8312540, 8799219, 9307214,
+		9836526, 10387157, 10959106, 11552372, 12166954, 12802856, 13460073, 14138609, 14838462, 15559632,
+	},
+	{
+		0, 28900, 68584, 119052, 180303, 252339, 335158, 428761, 533148, 648318,
+		770015, 898237, 1032984, 1174258, 1322057, 1476381, 1637232, 1804608, 1978509, 2158936,
+		2345889, 2539368, 2739372, 2945902, 3158958, 3378539, 3604646, 3837278, 4076437, 4322120,
+		4585569, 4866782, 5165760, 5482502, 5817009, 6169280, 6539316, 6927116, 7332682, 7756011,
+		8197105, 8655964, 9132588, 9626976, 10139128, 10669046, 11216727, 11782174, 12365385, 12966360,
+	},
+}
+
+func aradClampGrade(grade uint32) uint32 {
+	if grade >= uint32(len(aradAdventureExpTable)) {
+		return aradAdvGradeAdventure
+	}
+	return grade
+}
+
+func aradClampLevel(lv uint32) uint32 {
+	if lv < 1 {
+		return 1
+	}
+	if lv > aradAdvMaxLevel {
+		return aradAdvMaxLevel
+	}
+	return lv
+}
+
+func aradExpForLevel(grade, lv uint32) uint32 {
+	return aradAdventureExpTable[aradClampGrade(grade)][aradClampLevel(lv)-1]
+}
+
+func aradLevelForExp(grade, exp uint32) uint32 {
+	row := aradAdventureExpTable[aradClampGrade(grade)]
+	lv := uint32(1)
+	for i := 1; i < len(row); i++ {
+		if exp < row[i] {
+			break
+		}
+		lv = uint32(i + 1)
+	}
+	return lv
+}
+
+func aradNormalizeLevelExp(grade, lv, exp uint32) (uint32, uint32) {
+	lv = aradClampLevel(lv)
+	minExp := aradExpForLevel(grade, lv)
+	maxExp := aradExpForLevel(grade, aradAdvMaxLevel)
+	if exp < minExp {
+		exp = minExp
+	} else if exp > maxExp {
+		exp = maxExp
+	}
+	lv = aradLevelForExp(grade, exp)
+	return lv, exp
+}
+
+func aradApplyGrowCapsules(grade, lv, exp, requested, available uint32) (newLv, newExp, used, gainedLevels uint32) {
+	lv, exp = aradNormalizeLevelExp(grade, lv, exp)
+	maxExp := aradExpForLevel(grade, aradAdvMaxLevel)
+	if lv >= aradAdvMaxLevel || exp >= maxExp || requested == 0 || available == 0 {
+		return lv, exp, 0, 0
+	}
+	rem := maxExp - exp
+	need := (rem + aradAdvGrowCapsuleExp - 1) / aradAdvGrowCapsuleExp
+	used = requested
+	if available < used {
+		used = available
+	}
+	if need < used {
+		used = need
+	}
+	if used == 0 {
+		return lv, exp, 0, 0
+	}
+	sum := uint64(exp) + uint64(used)*uint64(aradAdvGrowCapsuleExp)
+	if sum > uint64(maxExp) {
+		newExp = maxExp
+	} else {
+		newExp = uint32(sum)
+	}
+	newLv = aradLevelForExp(grade, newExp)
+	if newLv > lv {
+		gainedLevels = newLv - lv
+	}
+	return newLv, newExp, used, gainedLevels
+}
 
 var (
 	aradMercGradeRates        = [4]uint32{8100, 1720, 150, 30}
@@ -830,10 +953,7 @@ func buildAradAdventureMercListRecords(st persistedAdventureClub) []protocol.Ara
 		if power == 0 {
 			power = aradMercGradeAntievil[grade]
 		}
-		lvl := m.Level
-		if lvl == 0 {
-			lvl = 1
-		}
+		lvl, exp := aradNormalizeLevelExp(grade, m.Level, m.Exp)
 		name := m.Name
 		if st.AradMercRecruits != nil {
 			if renamed, ok := st.AradMercRecruits[m.UID]; ok && renamed != "" {
@@ -849,7 +969,7 @@ func buildAradAdventureMercListRecords(st persistedAdventureClub) []protocol.Ara
 			Job:         m.Job,
 			GrowType:    m.GrowType,
 			Level:       lvl,
-			Exp:         m.Exp,
+			Exp:         exp,
 			CombatPower: power,
 			PromoteTier: m.PromoteTier,
 		})
@@ -958,45 +1078,47 @@ func buildAradAdventureCharListRecords(ctx context.Context, store *storage.Store
 		if grow < 1 || grow > 5 {
 			continue
 		}
-		lv := uint32(cs.Level)
-		if lv == 0 {
-			lv = 1
+		rawLv := uint32(cs.Level)
+		if rawLv == 0 {
+			rawLv = 1
 		}
-		var grade uint32
+		var powerGrade uint32
 		switch {
-		case lv >= 95 || cs.Awakening >= 2:
-			grade = 3
-		case lv >= 75:
-			grade = 2
-		case lv >= 50:
-			grade = 1
+		case rawLv >= 95 || cs.Awakening >= 2:
+			powerGrade = 3
+		case rawLv >= 75:
+			powerGrade = 2
+		case rawLv >= 50:
+			powerGrade = 1
 		default:
-			grade = 0
+			powerGrade = 0
 		}
-		power := aradMercGradeAntievil[grade]
-		if lv*150 > power {
-			power = lv * 150
+		power := aradMercGradeAntievil[powerGrade]
+		if rawLv*150 > power {
+			power = rawLv * 150
 		}
 		if eq != nil {
 			if fame := eq.AdventurerFame(ch.State); fame > power {
 				power = fame
 			}
 		}
+		lv := aradClampLevel(rawLv)
 		var exp, promoteTier uint32
 		if ov, ok := st.AradCharOverrides[uint32(ch.ID)]; ok {
-			if ov.Level > lv {
-				lv = ov.Level
+			if clampedOvLv := aradClampLevel(ov.Level); ov.Level > 0 && clampedOvLv > lv {
+				lv = clampedOvLv
 			}
 			exp = ov.Exp
 			power += ov.BonusPower
 			promoteTier = ov.PromoteTier
 		}
+		lv, exp = aradNormalizeLevelExp(aradAdvGradeAdventure, lv, exp)
 		out = append(out, protocol.AradMercRecord{
 			ServerFlag:  serverID,
 			CharID:      uint32(ch.ID),
 			MercUID:     0,
 			Name:        ch.Name,
-			Grade:       grade,
+			Grade:       aradAdvGradeAdventure,
 			Job:         int8(ch.Profession),
 			GrowType:    grow,
 			Level:       lv,
@@ -2250,12 +2372,12 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			for i := range st.AradMercs {
 				if st.AradMercs[i].UID == mercUID {
 					st.AradMercs[i].PromoteTier++
-					st.AradMercs[i].Exp += 10
+					grade := st.AradMercs[i].Grade
+					if grade >= uint32(len(aradMercGradeAntievil)) {
+						grade = uint32(len(aradMercGradeAntievil) - 1)
+					}
+					st.AradMercs[i].Level, st.AradMercs[i].Exp = aradNormalizeLevelExp(grade, st.AradMercs[i].Level, st.AradMercs[i].Exp)
 					if st.AradMercs[i].Power == 0 {
-						grade := st.AradMercs[i].Grade
-						if grade >= uint32(len(aradMercGradeAntievil)) {
-							grade = uint32(len(aradMercGradeAntievil) - 1)
-						}
 						st.AradMercs[i].Power = aradMercGradeAntievil[grade]
 					}
 					st.AradMercs[i].Power += 250
@@ -2278,7 +2400,6 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			}
 			ov := st.AradCharOverrides[charID]
 			ov.PromoteTier++
-			ov.Exp += 10
 			ov.BonusPower += 250
 			st.AradCharOverrides[charID] = ov
 			if err := saveAdventureClub(store, w.account, st); err != nil {
@@ -2795,46 +2916,71 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 		fed := uint32(0)
 		fedChar := false
 		if derr == nil && count > 0 && st.AradGrowCapsules > 0 {
-			use := count
-			if use > st.AradGrowCapsules {
-				use = st.AradGrowCapsules
-			}
 			if mercUID > 0 {
 				for i := range st.AradMercs {
 					if st.AradMercs[i].UID == mercUID {
-						st.AradGrowCapsules -= use
-						st.AradMercs[i].Exp += use * 10
-						if st.AradMercs[i].Level < 100 {
-							st.AradMercs[i].Level += use
-							if st.AradMercs[i].Level > 100 {
-								st.AradMercs[i].Level = 100
-							}
+						grade := st.AradMercs[i].Grade
+						if grade >= uint32(len(aradMercGradeAntievil)) {
+							grade = uint32(len(aradMercGradeAntievil) - 1)
 						}
-						if st.AradMercs[i].Power == 0 {
-							grade := st.AradMercs[i].Grade
-							if grade >= uint32(len(aradMercGradeAntievil)) {
-								grade = uint32(len(aradMercGradeAntievil) - 1)
+						newLv, newExp, used, gained := aradApplyGrowCapsules(
+							grade,
+							st.AradMercs[i].Level,
+							st.AradMercs[i].Exp,
+							count,
+							st.AradGrowCapsules,
+						)
+						if used > 0 {
+							st.AradGrowCapsules -= used
+							st.AradMercs[i].Level = newLv
+							st.AradMercs[i].Exp = newExp
+							if st.AradMercs[i].Power == 0 {
+								st.AradMercs[i].Power = aradMercGradeAntievil[grade]
 							}
-							st.AradMercs[i].Power = aradMercGradeAntievil[grade]
+							st.AradMercs[i].Power += gained * aradAdvLevelAntievil
+							fed = used
+							_ = saveAdventureClub(store, w.account, st)
 						}
-						st.AradMercs[i].Power += use * 50
-						fed = use
-						_ = saveAdventureClub(store, w.account, st)
 						break
 					}
 				}
-			} else if charID > 0 {
-				st.AradGrowCapsules -= use
-				if st.AradCharOverrides == nil {
-					st.AradCharOverrides = map[uint32]persistedAradCharOverride{}
+			} else if charID > 0 && store != nil {
+				chars, cerr := store.Characters(ctx, w.account)
+				if cerr == nil {
+					for _, ch := range chars {
+						if uint32(ch.ID) != charID {
+							continue
+						}
+						var cs character.State
+						_ = json.Unmarshal(ch.State, &cs)
+						curLv := aradClampLevel(uint32(cs.Level))
+						if st.AradCharOverrides == nil {
+							st.AradCharOverrides = map[uint32]persistedAradCharOverride{}
+						}
+						ov := st.AradCharOverrides[charID]
+						if ovLv := aradClampLevel(ov.Level); ov.Level > 0 && ovLv > curLv {
+							curLv = ovLv
+						}
+						newLv, newExp, used, gained := aradApplyGrowCapsules(
+							aradAdvGradeAdventure,
+							curLv,
+							ov.Exp,
+							count,
+							st.AradGrowCapsules,
+						)
+						if used > 0 {
+							st.AradGrowCapsules -= used
+							ov.Level = newLv
+							ov.Exp = newExp
+							ov.BonusPower += gained * aradAdvLevelAntievil
+							st.AradCharOverrides[charID] = ov
+							fed = used
+							fedChar = true
+							_ = saveAdventureClub(store, w.account, st)
+						}
+						break
+					}
 				}
-				ov := st.AradCharOverrides[charID]
-				ov.Exp += use * 10
-				ov.BonusPower += use * 50
-				st.AradCharOverrides[charID] = ov
-				fed = use
-				fedChar = true
-				_ = saveAdventureClub(store, w.account, st)
 			}
 		}
 		if fed > 0 && fedChar {

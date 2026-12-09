@@ -1175,10 +1175,10 @@ func TestAradAdventureMyCharsAbilitiesPresetsAndManageFlows(t *testing.T) {
 		t.Fatalf("expected merc PromoteTier=1 in NOTI 1882, got ok=%v len=%d", ok, len(mercPkt.Payload))
 	}
 
-	// Feed character HeroOne via CMD 1802.
+	// Feed character DarkKnightZero (Lv.10, below Lv.50 cap) via CMD 1802.
 	feedChar := make([]byte, 13)
 	feedChar[0] = 1
-	binary.LittleEndian.PutUint32(feedChar[1:5], uint32(ws.role.ID))
+	binary.LittleEndian.PutUint32(feedChar[1:5], uint32(dkRole.ID))
 	binary.LittleEndian.PutUint32(feedChar[5:9], 0)
 	binary.LittleEndian.PutUint32(feedChar[9:13], 2)
 	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureAction2, feedChar, now)
@@ -1189,9 +1189,16 @@ func TestAradAdventureMyCharsAbilitiesPresetsAndManageFlows(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected NOTI 1880 on CMD 1802 char feed")
 	}
-	heroRec := feedCharPkt.Payload[8 : 8+protocol.AradAdventureMercRecordSize]
-	if binary.LittleEndian.Uint32(heroRec[0x31:0x35]) != 20 {
-		t.Fatalf("expected HeroOne exp=20 after feeding 2 capsules, got %d", binary.LittleEndian.Uint32(heroRec[0x31:0x35]))
+	dkRec := feedCharPkt.Payload[8+protocol.AradAdventureMercRecordSize : 8+2*protocol.AradAdventureMercRecordSize]
+	wantDKExp := aradExpForLevel(aradAdvGradeAdventure, 10) + 2*aradAdvGrowCapsuleExp
+	if binary.LittleEndian.Uint32(dkRec[0x27:0x2b]) != aradAdvGradeAdventure ||
+		binary.LittleEndian.Uint32(dkRec[0x2d:0x31]) != 10 ||
+		binary.LittleEndian.Uint32(dkRec[0x31:0x35]) != wantDKExp {
+		t.Fatalf("expected DarkKnightZero grade=%d lv=10 exp=%d after feeding 2 capsules, got grade=%d lv=%d exp=%d",
+			aradAdvGradeAdventure, wantDKExp,
+			binary.LittleEndian.Uint32(dkRec[0x27:0x2b]),
+			binary.LittleEndian.Uint32(dkRec[0x2d:0x31]),
+			binary.LittleEndian.Uint32(dkRec[0x31:0x35]))
 	}
 	infoAfterFeed, ok := findPkt(plan, 0, protocol.NotiAradAdventureSummonInfo)
 	if !ok || binary.LittleEndian.Uint32(infoAfterFeed.Payload[0:4]) != 3 {
@@ -1611,5 +1618,143 @@ func TestAradSubjugationRegionSelectionUnlockAndSwitch(t *testing.T) {
 	repairedEntry := adventurePacketsOnEntry(store, acctID, ws.role.WireID, doneAt.Add(3*time.Second))
 	if got := readBoardActiveTab(repairedEntry); got != 0 {
 		t.Fatalf("repaired entry activeTab=%d want 0", got)
+	}
+}
+
+func TestAradAdventureGrowthCapsuleExpAndMaxLevel(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 46, 1)
+	ctx := context.Background()
+	now := time.Unix(1700000000, 0).UTC()
+
+	// Create a Lv.100 character to verify Lv.50 cap and 0 capsule consumption at cap.
+	state100, err := json.Marshal(map[string]any{"level": 100, "advancement": 1, "awakening": 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch100, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "MaxHero",
+		Profession:    0,
+		ConfigVersion: ws.role.ConfigVersion,
+		State:         state100,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed stale legacy override (exp=430 for Lv.46) + Grade 1 Lv.1 merc + 20 capsules.
+	st, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.AradGrowCapsules = 20
+	st.AradCharOverrides = map[uint32]persistedAradCharOverride{
+		uint32(ws.role.ID): {Exp: 430, PromoteTier: 3, BonusPower: 2750},
+	}
+	st.AradMercs = []persistedAradMerc{
+		{UID: 99, Job: 0, GrowType: 1, Grade: 1, Level: 1, Power: aradMercGradeAntievil[1]},
+		{UID: 100, Job: 0, GrowType: 1, Grade: 1, Level: 49, Exp: aradExpForLevel(1, 50) - 30_000, Power: aradMercGradeAntievil[1]},
+	}
+	if err := saveAdventureClub(store, acctID, st); err != nil {
+		t.Fatal(err)
+	}
+
+	findCharRec := func(pkts []outboundPacket, id uint32) []byte {
+		for _, p := range pkts {
+			if p.Kind != 0 || p.ID != protocol.NotiAradAdventureCharList || len(p.Payload) < 8 {
+				continue
+			}
+			cnt := int(binary.LittleEndian.Uint32(p.Payload[4:8]))
+			for i := 0; i < cnt; i++ {
+				off := 8 + i*protocol.AradAdventureMercRecordSize
+				rec := p.Payload[off : off+protocol.AradAdventureMercRecordSize]
+				if binary.LittleEndian.Uint32(rec[1:5]) == id {
+					return rec
+				}
+			}
+		}
+		return nil
+	}
+	findMercRec := func(pkts []outboundPacket, uid uint32) []byte {
+		for _, p := range pkts {
+			if p.Kind != 0 || p.ID != protocol.NotiAradAdventureMercList || len(p.Payload) < 8 {
+				continue
+			}
+			cnt := int(binary.LittleEndian.Uint32(p.Payload[4:8]))
+			for i := 0; i < cnt; i++ {
+				off := 8 + i*protocol.AradAdventureMercRecordSize
+				rec := p.Payload[off : off+protocol.AradAdventureMercRecordSize]
+				if binary.LittleEndian.Uint32(rec[5:9]) == uid {
+					return rec
+				}
+			}
+		}
+		return nil
+	}
+
+	// 1. Entry normalizes stale Lv.46 exp=430 -> 10,669,046 (0%) and Lv.100 -> Lv.50 exp=12,966,360.
+	entry := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
+	r46 := findCharRec(entry, uint32(ws.role.ID))
+	if r46 == nil || binary.LittleEndian.Uint32(r46[0x27:0x2b]) != aradAdvGradeAdventure ||
+		binary.LittleEndian.Uint32(r46[0x2d:0x31]) != 46 ||
+		binary.LittleEndian.Uint32(r46[0x31:0x35]) != 10669046 {
+		t.Fatalf("stale Lv.46 record not normalized cleanly: %x", r46)
+	}
+	r100 := findCharRec(entry, uint32(ch100.ID))
+	if r100 == nil || binary.LittleEndian.Uint32(r100[0x27:0x2b]) != aradAdvGradeAdventure ||
+		binary.LittleEndian.Uint32(r100[0x2d:0x31]) != 50 ||
+		binary.LittleEndian.Uint32(r100[0x31:0x35]) != 12966360 {
+		t.Fatalf("Lv.100 record not clamped to Lv.50 maxExp=12966360: %x", r100)
+	}
+
+	// 2. Feeding 1 capsule to Lv.46 adds +50,000 EXP -> 10,719,046 (stays Lv.46); feeding 10 more -> 11,219,046 (Lv.47).
+	feed := func(cid, muid, cnt uint32) []outboundPacket {
+		req := make([]byte, 13)
+		req[0] = 1
+		binary.LittleEndian.PutUint32(req[1:5], cid)
+		binary.LittleEndian.PutUint32(req[5:9], muid)
+		binary.LittleEndian.PutUint32(req[9:13], cnt)
+		plan, _, ferr := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureAction2, req, now)
+		if ferr != nil {
+			t.Fatalf("CMD 1802 err: %v", ferr)
+		}
+		return plan
+	}
+	p1 := feed(uint32(ws.role.ID), 0, 1)
+	r46a := findCharRec(p1, uint32(ws.role.ID))
+	if binary.LittleEndian.Uint32(r46a[0x2d:0x31]) != 46 || binary.LittleEndian.Uint32(r46a[0x31:0x35]) != 10719046 {
+		t.Fatalf("after 1 capsule expected Lv.46 exp=10719046, got lv=%d exp=%d",
+			binary.LittleEndian.Uint32(r46a[0x2d:0x31]), binary.LittleEndian.Uint32(r46a[0x31:0x35]))
+	}
+	p10 := feed(uint32(ws.role.ID), 0, 10)
+	r47 := findCharRec(p10, uint32(ws.role.ID))
+	if binary.LittleEndian.Uint32(r47[0x2d:0x31]) != 47 || binary.LittleEndian.Uint32(r47[0x31:0x35]) != 11219046 {
+		t.Fatalf("after +10 capsules expected Lv.47 exp=11219046, got lv=%d exp=%d",
+			binary.LittleEndian.Uint32(r47[0x2d:0x31]), binary.LittleEndian.Uint32(r47[0x31:0x35]))
+	}
+
+	// 3. Feeding Lv.50 capped MaxHero consumes 0 capsules (remaining still 9).
+	feed(uint32(ch100.ID), 0, 5)
+	stAfter100, _, _ := loadAdventureClub(ctx, store, acctID, now)
+	if stAfter100.AradGrowCapsules != 9 {
+		t.Fatalf("feeding Lv.50 capped character must consume 0 capsules, got remaining=%d", stAfter100.AradGrowCapsules)
+	}
+
+	// 4. Feeding Grade 1 Lv.1 merc 1 capsule -> Lv.3 (exp=50,000; Grade 1 thresholds 0, 20230, 48009, 83337).
+	pm1 := feed(0, 99, 1)
+	rm1 := findMercRec(pm1, 99)
+	if rm1 == nil || binary.LittleEndian.Uint32(rm1[0x2d:0x31]) != 3 || binary.LittleEndian.Uint32(rm1[0x31:0x35]) != 50000 {
+		t.Fatalf("Grade 1 Lv.1 merc +1 capsule expected Lv.3 exp=50000, got rec=%x", rm1)
+	}
+
+	// 5. Feeding 5 capsules to Grade 1 merc 30,000 EXP away from Lv.50 consumes only 1 capsule and caps at Lv.50 exp=9,076,452.
+	pmCap := feed(0, 100, 5)
+	rmCap := findMercRec(pmCap, 100)
+	if rmCap == nil || binary.LittleEndian.Uint32(rmCap[0x2d:0x31]) != 50 || binary.LittleEndian.Uint32(rmCap[0x31:0x35]) != 9076452 {
+		t.Fatalf("Grade 1 near-cap merc expected Lv.50 exp=9076452, got rec=%x", rmCap)
+	}
+	stEnd, _, _ := loadAdventureClub(ctx, store, acctID, now)
+	if stEnd.AradGrowCapsules != 7 {
+		t.Fatalf("near-cap merc must consume 1 capsule (remaining 7), got %d", stEnd.AradGrowCapsules)
 	}
 }
