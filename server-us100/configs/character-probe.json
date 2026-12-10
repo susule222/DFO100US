@@ -1,5 +1,5 @@
 {
-  "max_characters": 8,
+  "max_characters": 23,
   "initial_level": 1,
-  "note": "Local bootstrap settings. These two values are server policy, not values claimed to be recovered from the PVF. Character attributes and initial skills are imported from the supplied PVF."
+  "note": "Base character slots = 23 verified from US100 DFO_unpacked.exe (0x1410a9c3e / 0x1410a9dac), expandable +77 to 100 via account_character_slots / NOTI 66 subType 8. Character attributes and initial skills are imported from the supplied PVF."
 }

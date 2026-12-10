@@ -826,3 +826,194 @@ func TestEv500LockedPaybackAndResonanceBuffs(t *testing.T) {
 		}
 	}
 }
+
+func TestEv392DailyClaimWithClientDayIdxPayload(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev392_dayidx.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev392-dayidx-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":48,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Ev392Client",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}, "[waste]": {65, 120}, "[booster]": {65, 120}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+
+	evPath := filepath.Join(dir, "events.json")
+	pol := events.DefaultActive()
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+
+	countTpl := func(tpl uint32) uint32 {
+		bag, rerr := inventory.ReadBag(w.role.State)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		var n uint32
+		for _, it := range bag.Items {
+			if it.Template == tpl {
+				n += it.Amount
+			}
+		}
+		return n
+	}
+	findNoti1789 := func(pkts []outboundPacket) ([]byte, bool) {
+		for _, p := range pkts {
+			if p.ID == protocol.NotiEv392OneDayPlan && len(p.Payload) == 14 {
+				return p.Payload, true
+			}
+		}
+		return nil, false
+	}
+	hasPkt := func(pkts []outboundPacket, name string) bool {
+		for _, p := range pkts {
+			if p.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	day1 := time.Date(2026, 12, 10, 14, 0, 0, 0, time.Local)
+	_ = w.interactiveEventInitPackets(pol, day1)
+
+	// Claiming before any mission is selected must return event_392_daily_not_ready.
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(392, 1, 1), day1); err != nil || len(pkts) == 0 || pkts[0].Name != "event_392_daily_not_ready" {
+		t.Fatalf("claim before selection must return event_392_daily_not_ready, got %+v err=%v", pkts, err)
+	}
+
+	// 1. Select Mission 2, clear 4 optimal dungeons, and claim with real DFO.exe payload [392, 1, 1] (dayIdx=1).
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(392, 1, 2), day1); err != nil || len(pkts) == 0 || pkts[0].Name != "event_392_select_ack" {
+		t.Fatalf("select mission 2 failed: %+v err=%v", pkts, err)
+	}
+	for i := 0; i < 4; i++ {
+		w.onInteractiveEventClear(day1)
+	}
+	// Mismatched / out-of-range arg(1) must be refused while sel==2.
+	for _, badArg := range []uint32{0, 3, 5} {
+		if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(392, 1, badArg), day1); err != nil || len(pkts) == 0 || pkts[0].Name != "event_392_refused" {
+			t.Fatalf("expected event_392_refused for invalid arg(1)=%d while sel=2, got %+v err=%v", badArg, pkts, err)
+		}
+	}
+	claim2, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(392, 1, 1), day1)
+	if err != nil || !hasPkt(claim2, "event_392_daily_ack") {
+		t.Fatalf("mission 2 claim via DFO.exe dayIdx=1 payload failed: %+v err=%v", claim2, err)
+	}
+	noti2, ok := findNoti1789(claim2)
+	if !ok || noti2[1] != 2 || noti2[3] != 1 || noti2[6] != 0 || noti2[8] != 1 {
+		t.Fatalf("expected NOTI 1789 selected=2 dailyClaimed=1 step[0]=0 step[1]=1, got %v (ok=%v)", noti2, ok)
+	}
+	if countTpl(50031683) != 1 || countTpl(50031682) != 0 {
+		t.Fatalf("expected Mission 2 reward 50031683=1 and Mission 1 reward 50031682=0, got 50031683=%d 50031682=%d", countTpl(50031683), countTpl(50031682))
+	}
+	// Duplicate claim on the same day must be refused.
+	if dup, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(392, 1, 1), day1); err != nil || len(dup) == 0 || dup[0].Name != "event_392_daily_not_ready" {
+		t.Fatalf("duplicate daily claim must be refused, got %+v err=%v", dup, err)
+	}
+
+	// 2. Mission 3 (equip option growth) with client dayIdx=1 payload grants 50031684 and increments step[2].completed.
+	day2 := day1.Add(24 * time.Hour)
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(392, 1, 3), day2); err != nil || pkts[0].Name != "event_392_select_ack" {
+		t.Fatalf("select mission 3 failed: %+v err=%v", pkts, err)
+	}
+	if up := w.onInteractiveEventEquipUpgrade(day2); len(up) != 1 || up[0].Payload[2] != 1 {
+		t.Fatalf("expected equip upgrade hook progress=1, got %+v", up)
+	}
+	claim3, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(392, 1, 1), day2)
+	if err != nil || !hasPkt(claim3, "event_392_daily_ack") {
+		t.Fatalf("mission 3 claim via dayIdx=1 failed: %+v err=%v", claim3, err)
+	}
+	noti3, ok := findNoti1789(claim3)
+	if !ok || noti3[1] != 3 || noti3[3] != 1 || noti3[10] != 1 {
+		t.Fatalf("expected NOTI 1789 selected=3 dailyClaimed=1 step[2]=1, got %v (ok=%v)", noti3, ok)
+	}
+	if countTpl(50031684) != 1 {
+		t.Fatalf("expected Mission 3 reward 50031684=1, got %d", countTpl(50031684))
+	}
+
+	// 3. Mission 4 (limited mission) with client dayIdx=1 payload grants 50031685 and increments step[3].completed.
+	day3 := day2.Add(24 * time.Hour)
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(392, 1, 4), day3); err != nil || pkts[0].Name != "event_392_select_ack" {
+		t.Fatalf("select mission 4 failed: %+v err=%v", pkts, err)
+	}
+	if q := w.onInteractiveEventQuestFinish(day3); len(q) != 1 || q[0].Payload[2] != 1 {
+		t.Fatalf("expected quest finish hook progress=1, got %+v", q)
+	}
+	claim4, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(392, 1, 1), day3)
+	if err != nil || !hasPkt(claim4, "event_392_daily_ack") {
+		t.Fatalf("mission 4 claim via dayIdx=1 failed: %+v err=%v", claim4, err)
+	}
+	noti4, ok := findNoti1789(claim4)
+	if !ok || noti4[1] != 4 || noti4[3] != 1 || noti4[12] != 1 {
+		t.Fatalf("expected NOTI 1789 selected=4 dailyClaimed=1 step[3]=1, got %v (ok=%v)", noti4, ok)
+	}
+	if countTpl(50031685) != 1 {
+		t.Fatalf("expected Mission 4 reward 50031685=1, got %d", countTpl(50031685))
+	}
+
+	// 4. Completing 3 additional days of Mission 2 via client dayIdx=1 (4 total) unlocks repeatable step bonus [392, 4, 1].
+	curDay := day3
+	for d := 2; d <= 4; d++ {
+		curDay = curDay.Add(24 * time.Hour)
+		if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(392, 1, 2), curDay); err != nil || pkts[0].Name != "event_392_select_ack" {
+			t.Fatalf("day %d select mission 2 failed: %+v err=%v", d, pkts, err)
+		}
+		for i := 0; i < 4; i++ {
+			w.onInteractiveEventClear(curDay)
+		}
+		if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(392, 1, 1), curDay); err != nil || !hasPkt(pkts, "event_392_daily_ack") {
+			t.Fatalf("day %d mission 2 claim via dayIdx=1 failed: %+v err=%v", d, pkts, err)
+		}
+	}
+	step2Claim, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(392, 4, 1), curDay)
+	if err != nil || !hasPkt(step2Claim, "event_392_step_ack") {
+		t.Fatalf("step bonus claim [392, 4, 1] after 4 Mission 2 clears failed: %+v err=%v", step2Claim, err)
+	}
+	notiStep, ok := findNoti1789(step2Claim)
+	if !ok || notiStep[8] != 4 || notiStep[9] != 1 {
+		t.Fatalf("expected NOTI 1789 step[1] completed=4 claimed=1, got %v (ok=%v)", notiStep, ok)
+	}
+	if countTpl(50031687) != 1 {
+		t.Fatalf("expected Mission 2 cumulative step reward 50031687=1, got %d", countTpl(50031687))
+	}
+}

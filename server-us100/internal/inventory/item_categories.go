@@ -331,3 +331,33 @@ func IsKnownOrdinaryEquipment(id uint32) bool {
 	}
 	return fn(id)
 }
+
+// UnwrapMileageShopWrapper maps the 9 Mileage Shop [cera booster] / [cera]-wrapped
+// boxes in etc/mileageshop.etc to their inner openable [booster] /
+// [booster selection] template ID and stack multiplier.
+// Delivering the inner template directly is required because US100 DFO.exe
+// does not open [cera booster] checkout wrappers from the bag with CMD 160.
+func UnwrapMileageShopWrapper(template uint32) (inner uint32, mult uint32, ok bool) {
+	switch template {
+	case 590704678: // [M] 忠实材料袋 (x1) -> [M] 忠实材料袋
+		return 590701345, 1, true
+	case 590704679: // [M] 忠实材料袋 (10) -> [M] 忠实材料袋 x10
+		return 590701345, 10, true
+	case 590704680: // [M] 忠实材料袋 (100) -> [M] 忠实材料袋 x100
+		return 590701345, 100, true
+	case 590704706: // [M] 独特符文选择箱
+		return 590704684, 1, true
+	case 590704707: // [M] 卡佩拉的污点护符选择箱
+		return 590704701, 1, true
+	case 10326026: // [M] 深渊之鳞装备选择箱
+		return 10325991, 1, true
+	case 10326027: // [M] 胜·深渊之鳞武器自选礼盒
+		return 10325997, 1, true
+	case 10316413: // [M] 冒险宝石兑换券 (1)
+		return 10316617, 1, true
+	case 10316414: // [M] 冒险宝石兑换券 (10个)
+		return 10316618, 1, true
+	default:
+		return 0, 0, false
+	}
+}

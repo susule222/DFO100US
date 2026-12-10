@@ -1994,6 +1994,7 @@ func main() {
 					event(map[string]any{"kind": "magic_seal_unseal_refused", "character_id": selectedCharacterID, "reason": err.Error()})
 					continue
 				}
+				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
 				for _, p := range plan {
 					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
 						return
@@ -3008,6 +3009,21 @@ func main() {
 						}
 					}
 				}
+				hasCharSlotExpand := false
+				for _, l := range lines {
+					if _, ok := characterSlotExpandStep(l.Template); ok {
+						hasCharSlotExpand = true
+						break
+					}
+				}
+				if hasCharSlotExpand {
+					if totalSlots, capErr := characters.AccountMaxCharacters(developmentAccount); capErr == nil {
+						if sendPayload(0, 66, protocol.CharacterSlotExpandNoti(byte(totalSlots))) != nil {
+							return
+						}
+						event(map[string]any{"kind": "character_slots_expanded", "id": 66, "character_id": selectedCharacterID, "total_slots": totalSlots})
+					}
+				}
 				for i, l := range lines {
 					if sendPayload(1, 64, cartAckMode(l.Product, 0, i, len(lines), checkoutMode)) != nil {
 						return
@@ -3343,6 +3359,7 @@ func main() {
 					}
 					continue
 				}
+				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
 				for _, packet := range plan {
 					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
 						return
@@ -3364,6 +3381,7 @@ func main() {
 					}
 					continue
 				}
+				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
 				for _, packet := range plan {
 					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
 						return
@@ -3427,6 +3445,7 @@ func main() {
 					}
 					continue
 				}
+				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
 				for _, packet := range plan {
 					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
 						return
@@ -4381,9 +4400,21 @@ func main() {
 						continue
 					}
 				}
+				var entryRedeemedCharSlots bool
+				var entryCharSlotTotal int
 				if lootService != nil {
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					role = lootService.ConsolidateMaterialStacksOnEntry(ctx, role)
+					if characters != nil {
+						if rSaved, newTotal, redeemed, rErr := redeemStuckCharacterSlotKits(ctx, characters, developmentAccount, role); rErr != nil {
+							event(map[string]any{"kind": "entry_charslot_redeem_error", "error": rErr.Error(), "character_id": role.ID})
+						} else if redeemed {
+							role = rSaved
+							entryRedeemedCharSlots = true
+							entryCharSlotTotal = newTotal
+							event(map[string]any{"kind": "entry_charslot_redeemed", "character_id": role.ID, "total_slots": newTotal})
+						}
+					}
 					cancel()
 					if worldState != nil {
 						worldState.role = role
@@ -4534,6 +4565,17 @@ func main() {
 				packets := plan.packets()
 				if entryBag, berr := inventory.ReadBag(role.State); berr == nil && entryBag.ExpandedAvatarSlots > 0 {
 					packets = append(packets, outboundPacket{"avatar_inventory_expanded_restored", 0, 66, protocol.AvatarInventoryExpandNoti(entryBag.AvatarNotiExpandedSlots())})
+				}
+				if characters != nil {
+					if expandedSlots, expErr := characters.Store.AccountExpandedCharacterSlots(developmentAccount); expErr == nil && (expandedSlots > 0 || entryRedeemedCharSlots) {
+						totalSlots := entryCharSlotTotal
+						if totalSlots == 0 {
+							totalSlots, _ = characters.AccountMaxCharacters(developmentAccount)
+						}
+						if totalSlots > 0 {
+							packets = append(packets, outboundPacket{"character_slots_expanded_restored", 0, 66, protocol.CharacterSlotExpandNoti(byte(totalSlots))})
+						}
+					}
 				}
 				var entryBoosters *catalog.BoosterCatalog
 				if lootService != nil {

@@ -105,6 +105,15 @@ func cartAck(id uint32, reason uint16, index, total int) []byte {
 	return cartAckMode(id, reason, index, total, 0)
 }
 
+// characterSlotExpandStep returns (+1, true) when template is a Character
+// Slot Extension Kit grant token (2660239 or 590701111).
+func characterSlotExpandStep(template uint32) (int, bool) {
+	if storage.IsCharacterSlotExpandTemplate(template) {
+		return 1, true
+	}
+	return 0, false
+}
+
 // inventoryExpandTarget maps inventory expansion ticket templates to the
 // target expanded slot count (8 = Stage 1/+1 row, 16 = Stage 2/+2 rows,
 // 0 = next-stage +8 slots up to 16).
@@ -247,21 +256,32 @@ func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.Cart
 			if _, _, ok := vaultUpgradeTarget(l.Template); ok {
 				continue
 			}
+			if _, ok := characterSlotExpandStep(l.Template); ok {
+				continue
+			}
+			deliverTpl := l.Template
 			qty := l.Quantity
 			if qty == 0 {
 				qty = 1
+			}
+			if inner, mult, ok := inventory.UnwrapMileageShopWrapper(deliverTpl); ok {
+				deliverTpl = inner
+				qty *= mult
 			}
 			limit := uint32(1000)
 			if qty > limit {
 				limit = qty
 			}
-			if existing, ok := src.Items[l.Template]; ok && existing.Kind == "stackable" {
+			if prev, ok := local.Items[deliverTpl]; ok && prev.StackLimit > limit {
+				limit = prev.StackLimit
+			}
+			if existing, ok := src.Items[deliverTpl]; ok && existing.Kind == "stackable" {
 				if existing.StackLimit < limit {
 					existing.StackLimit = limit
 				}
-				local.Items[l.Template] = existing
+				local.Items[deliverTpl] = existing
 			} else {
-				local.Items[l.Template] = catalog.LootItem{ID: l.Template, Kind: "stackable", StackableType: stackableSlotType(src, l.Template), StackLimit: limit}
+				local.Items[deliverTpl] = catalog.LootItem{ID: deliverTpl, Kind: "stackable", StackableType: stackableSlotType(src, deliverTpl), StackLimit: limit}
 			}
 		}
 		if total > uint64(b.Gold) {
@@ -294,6 +314,14 @@ func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.Cart
 			}
 			if vkind, vtarget, ok := vaultUpgradeTarget(l.Template); ok {
 				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "vault_upgrade_kind": vkind, "vault_target_slots": vtarget})
+				continue
+			}
+			if step, ok := characterSlotExpandStep(l.Template); ok {
+				qty := int(l.Quantity)
+				if qty < 1 {
+					qty = 1
+				}
+				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "character_slot_expand": step * qty})
 				continue
 			}
 			if l.Kind == "avatar" {
@@ -367,12 +395,18 @@ func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.Cart
 				}
 				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "rune_slot": slots[0]})
 			default:
+				deliverTpl := l.Template
+				deliverQty := qty
+				if inner, mult, ok := inventory.UnwrapMileageShopWrapper(deliverTpl); ok {
+					deliverTpl = inner
+					deliverQty *= mult
+				}
 				var slots uint16
-				b, slots, e = b.Add(local, r, l.Template, qty)
+				b, slots, e = b.Add(local, r, deliverTpl, deliverQty)
 				if e != nil {
 					return nil, nil, e
 				}
-				del = append(del, map[string]any{"product": l.Product, "template": l.Template, "quantity": qty, "slot": slots})
+				del = append(del, map[string]any{"product": l.Product, "template": deliverTpl, "quantity": deliverQty, "slot": slots})
 			}
 		}
 		if hasActivity {

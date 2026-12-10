@@ -165,6 +165,21 @@ func (s *Store) CompletePremiumCart(ctx context.Context, account, role int64, ke
 		if !json.Valid(state) || !json.Valid(del) || string(del) == "null" {
 			return fmt.Errorf("missing cart delivery")
 		}
+		var slotDelta int
+		for _, l := range lines {
+			if IsCharacterSlotExpandTemplate(l.Template) {
+				qty := int(l.Quantity)
+				if qty < 1 {
+					qty = 1
+				}
+				slotDelta += qty
+			}
+		}
+		if slotDelta > 0 {
+			if _, _, e = expandAccountCharacterSlotsTx(tx, account, DefaultBaseCharacterSlots, slotDelta); e != nil {
+				return e
+			}
+		}
 		if e = extendCartContracts(tx, account, lines); e != nil {
 			return e
 		}

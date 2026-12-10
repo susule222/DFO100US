@@ -82,6 +82,18 @@ func (s *Service) CheckName(ctx context.Context, p []byte) ([]byte, error) {
 	}
 	return []byte{1}, nil
 }
+// AccountMaxCharacters returns the effective character slot cap for account:
+// base Rules.MaxCharacters plus any persisted per-account expansion slots.
+func (s *Service) AccountMaxCharacters(account int64) (int, error) {
+	if s == nil {
+		return 0, errors.New("nil character service")
+	}
+	if s.Store == nil {
+		return s.Rules.MaxCharacters, nil
+	}
+	return s.Store.AccountCharacterCapacity(account, s.Rules.MaxCharacters)
+}
+
 func (s *Service) Create(ctx context.Context, account int64, p []byte) (storage.Character, error) {
 	req, e := protocol.DecodeCreateRequest(p)
 	if e != nil {
@@ -110,7 +122,11 @@ func (s *Service) Create(ctx context.Context, account int64, p []byte) (storage.
 	if e != nil {
 		return storage.Character{}, e
 	}
-	return s.Store.CreateCharacter(ctx, storage.Character{AccountID: account, Name: req.Name, Profession: req.Profession, Request: append([]byte(nil), p...), ConfigVersion: s.Catalog.Source.Checksum, State: state}, s.Rules.MaxCharacters)
+	maxChars, e := s.AccountMaxCharacters(account)
+	if e != nil {
+		return storage.Character{}, e
+	}
+	return s.Store.CreateCharacter(ctx, storage.Character{AccountID: account, Name: req.Name, Profession: req.Profession, Request: append([]byte(nil), p...), ConfigVersion: s.Catalog.Source.Checksum, State: state}, maxChars)
 }
 func (s *Service) List(ctx context.Context, account int64) ([]byte, error) {
 	return s.ListWithFatigue(ctx, account, nil, time.Time{})
@@ -154,16 +170,20 @@ func (s *Service) ListWithFatigue(ctx context.Context, account int64, fatigue *F
 		}
 		rows = append(rows, row)
 	}
+	maxChars, e := s.AccountMaxCharacters(account)
+	if e != nil {
+		return nil, e
+	}
 	if s.RosterLayoutProbe {
-		return protocol.CharacterListV224LayoutProbe(uint16(s.Rules.MaxCharacters), probeRows(rows))
+		return protocol.CharacterListV224LayoutProbe(uint16(maxChars), probeRows(rows))
 	}
 	if s.RosterMarkers {
-		return protocol.CharacterListV224Markers(uint16(s.Rules.MaxCharacters), rows)
+		return protocol.CharacterListV224Markers(uint16(maxChars), rows)
 	}
 	if s.V224 {
-		return protocol.CharacterListV224(uint16(s.Rules.MaxCharacters), rows)
+		return protocol.CharacterListV224(uint16(maxChars), rows)
 	}
-	return protocol.CharacterList(uint16(s.Rules.MaxCharacters), rows)
+	return protocol.CharacterList(uint16(maxChars), rows)
 }
 
 // probeRows maps the first four roster slots onto the profession-byte

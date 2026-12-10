@@ -138,6 +138,19 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 	var didExpand bool
 	var expandedAvatarSlots uint16
 	var didExpandAvatar bool
+	var charSlotStep int
+	if curCap, capErr := w.characters.AccountMaxCharacters(w.account); capErr == nil {
+		if bNow, bErr := inventory.ReadBag(w.role.State); bErr == nil {
+			for _, it := range bNow.Items {
+				if it.Slot == r.Slot && it.Amount > 0 && storage.IsCharacterSlotExpandTemplate(it.Template) {
+					if curCap+1 > storage.MaxTotalCharacterSlots {
+						return nil, fmt.Errorf("character slots already at maximum")
+					}
+					break
+				}
+			}
+		}
+	}
 	saved, applied, e := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, "us100-consume-507-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		b, err := inventory.ReadBag(current.State)
 		if err != nil {
@@ -177,6 +190,9 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 			}
 			expandedAvatarSlots = nextAvExpanded
 			didExpandAvatar = true
+		}
+		if step, ok := characterSlotExpandStep(usedTemplate); ok {
+			charSlotStep = step
 		}
 		if b.Items[idx].Amount > 1 {
 			b.Items[idx].Amount--
@@ -258,7 +274,102 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 			plan = append(plan, vpkts...)
 		}
 	}
+	if charSlotStep > 0 {
+		if applied {
+			if _, _, expErr := w.characters.Store.ExpandAccountCharacterSlots(ctx, w.account, w.characters.Rules.MaxCharacters, charSlotStep); expErr != nil {
+				return nil, expErr
+			}
+		}
+		if totalSlots, capErr := w.characters.AccountMaxCharacters(w.account); capErr == nil {
+			plan = append(plan, outboundPacket{"character_slots_expanded", 0, 66, protocol.CharacterSlotExpandNoti(byte(totalSlots))})
+		}
+	}
 	return plan, nil
+}
+
+// redeemStuckCharacterSlotKits automatically redeems any Character Slot Extension
+// Kits (2660239 / 590701111) sitting unused in the entering character's bag and
+// converts them into unlocked account character slots up to the 100-slot cap.
+func redeemStuckCharacterSlotKits(ctx context.Context, characters *character.Service, account int64, role storage.Character) (storage.Character, int, bool, error) {
+	if characters == nil || characters.Store == nil || account <= 0 || role.ID <= 0 {
+		return role, 0, false, nil
+	}
+	b, err := inventory.ReadBag(role.State)
+	if err != nil {
+		return role, 0, false, nil
+	}
+	curTotal, err := characters.AccountMaxCharacters(account)
+	if err != nil {
+		return role, 0, false, err
+	}
+	room := storage.MaxTotalCharacterSlots - curTotal
+	if room <= 0 {
+		return role, curTotal, false, nil
+	}
+	type kitConsume struct {
+		slot uint16
+		tpl  uint32
+		take uint32
+	}
+	var picks []kitConsume
+	planned := 0
+	for _, it := range b.Items {
+		if !storage.IsCharacterSlotExpandTemplate(it.Template) || it.Amount == 0 || planned >= room {
+			continue
+		}
+		take := min(int(it.Amount), room-planned)
+		if take > 0 {
+			picks = append(picks, kitConsume{slot: it.Slot, tpl: it.Template, take: uint32(take)})
+			planned += take
+		}
+	}
+	if planned == 0 {
+		return role, curTotal, false, nil
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d/%d/%v", role.ID, curTotal, picks)))
+	key := fmt.Sprintf("entry-charslot-redeem/%d/%x", role.ID, sum[:8])
+	saved, applied, err := characters.Store.CommitCharacterEvent(ctx, account, role.ID, role.ConfigVersion, key, "us100-charslot-bag-redeem-v1", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		bagCur, e := inventory.ReadBag(cur.State)
+		if e != nil {
+			return nil, nil, e
+		}
+		delta := 0
+		for _, pk := range picks {
+			for i := range bagCur.Items {
+				if bagCur.Items[i].Slot == pk.slot && bagCur.Items[i].Template == pk.tpl && bagCur.Items[i].Amount >= pk.take {
+					if bagCur.Items[i].Amount == pk.take {
+						bagCur.Items = append(bagCur.Items[:i], bagCur.Items[i+1:]...)
+					} else {
+						bagCur.Items[i].Amount -= pk.take
+					}
+					delta += int(pk.take)
+					break
+				}
+			}
+		}
+		if delta == 0 {
+			return nil, nil, fmt.Errorf("no matching character slot kit in bag")
+		}
+		updated, e := inventory.SaveBag(cur.State, bagCur)
+		if e != nil {
+			return nil, nil, e
+		}
+		receipt, e := json.Marshal(map[string]any{"redeemed": delta, "picks": picks})
+		return updated, receipt, e
+	})
+	if err != nil {
+		return role, curTotal, false, err
+	}
+	if !applied {
+		total, capErr := characters.AccountMaxCharacters(account)
+		return saved, total, false, capErr
+	}
+	newTotal, _, err := characters.Store.ExpandAccountCharacterSlots(ctx, account, characters.Rules.MaxCharacters, planned)
+	if err != nil {
+		return role, curTotal, false, err
+	}
+	saved.WireID = role.WireID
+	return saved, newTotal, true, nil
 }
 
 // applyVaultUpgrade persists a Personal Safe I/II or Account Vault upgrade

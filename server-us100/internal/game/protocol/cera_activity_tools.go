@@ -21,12 +21,30 @@ const (
 	RandomTitleEnchantRowOffset = 0x56
 )
 
+const (
+	// US100 client character slot bounds verified from DFO_unpacked.exe:
+	//   - Base slots = 23 (0x1410a9c3e / 0x1410a9dac)
+	//   - Max purchasable slots = 77 (0x143a735b0)
+	//   - Max total character slots = 100
+	DefaultUS100BaseCharacterSlots     = 23
+	MaxUS100PurchasableCharacterSlots = 77
+	MaxUS100TotalCharacterSlots       = 100
+)
+
 // AvatarInventoryExpandNoti encodes NOTI 66 (0x42) subType 15 (0x000f), verified at
 // DFO_unpacked.exe 0x1434efac2 -> 0x14398b010:
 //
 //	u16 subType=15, u16 expandedAvatarSlots (client capacity = 120 + expandedAvatarSlots).
 func AvatarInventoryExpandNoti(expandedAvatarSlots uint16) []byte {
 	return add16(add16(nil, 15), expandedAvatarSlots)
+}
+
+// CharacterSlotExpandNoti encodes NOTI 66 (0x42) subType 8 (0x0008), verified at
+// DFO_unpacked.exe 0x1434ef2f5 -> 0x1434ef948 -> 0x1410a9bb0:
+//
+//	u16 subType=8, u8 totalCharacterSlots (clamped <= 255; max 100 on US100).
+func CharacterSlotExpandNoti(totalSlots byte) []byte {
+	return append(add16(nil, 8), totalSlots)
 }
 
 // UseLimitCubeRequest is CMD 338 (0x152, sender 0x1449d8be6..0x1449d8cb5):

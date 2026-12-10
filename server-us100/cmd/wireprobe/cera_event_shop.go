@@ -112,12 +112,13 @@ func addCeraEventStack(b inventory.Bag, r inventory.BagRules, id, count uint32) 
 }
 
 type ceraEventOpenReceipt struct {
-	Slot       uint16
-	Command    uint16
-	Box        uint32
-	Awards     []boosterAward
-	Contracts  map[byte]int64
-	SyncAvatar bool
+	Slot          uint16
+	Command       uint16
+	Box           uint32
+	Awards        []boosterAward
+	Contracts     map[byte]int64
+	CharSlotDelta int `json:"char_slot_delta,omitempty"`
+	SyncAvatar    bool
 }
 
 func activityBoxAwards(def catalog.BoosterBox, count uint32, category uint32, chosen []uint32, random func(uint32) uint32) ([]boosterAward, error) {
@@ -269,6 +270,12 @@ func tryCeraEventOpen(ctx context.Context, store *storage.Store, fatigue *charac
 		for _, a := range awards {
 			if term, ok := ceraEvent.Contracts[a.Template]; ok {
 				days[byte(term[0])] += term[1] * int64(a.Quantity)
+			} else if step, ok := characterSlotExpandStep(a.Template); ok {
+				qty := int(a.Quantity)
+				if qty < 1 {
+					qty = 1
+				}
+				out.CharSlotDelta += step * qty
 			} else if a.Template == ceraPlatinumTitleEquipTemplate {
 				bag, e = addEquipmentSlots(bag, svc.BagRules.EquipmentSlots, a.Template, a.Quantity)
 			} else if a.Avatar {
@@ -315,11 +322,19 @@ func tryCeraEventOpen(ctx context.Context, store *storage.Store, fatigue *charac
 			return refuse(e)
 		}
 	}
+	if applied && out.CharSlotDelta > 0 {
+		if _, _, expErr := store.ExpandAccountCharacterSlots(ctx, account, storage.DefaultBaseCharacterSlots, out.CharSlotDelta); expErr != nil {
+			return refuse(expErr)
+		}
+	}
 	changed := map[byte]bool{}
 	for kind := range out.Contracts {
 		changed[kind] = true
 	}
 	saved, plan, _, _, _, _, err := finalizeBoosterPackets(ctx, store, fatigue, account, saved, out.Box, slot, out.Awards, applied, changed, out.SyncAvatar, false, false, false)
+	if err == nil && out.CharSlotDelta > 0 {
+		plan = appendCharacterSlotExpandPacket(plan, store, account)
+	}
 	if cmd == 510 && applied && len(plan) != 0 && plan[0].ID == 160 {
 		plan[0] = outboundPacket{"activity_package_open_ack", 1, 510, binary.LittleEndian.AppendUint16([]byte{1}, slot)}
 	}

@@ -685,6 +685,38 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 			case IsKnownOrdinaryEquipment(it.Template):
 				migOrdEq = append(migOrdEq, it)
 			default:
+				if inner, mult, ok := UnwrapMileageShopWrapper(it.Template); ok {
+					count := uint64(it.Amount)
+					if count == 0 {
+						count = 1
+					}
+					amt64 := count * uint64(mult)
+					if amt64 > math.MaxUint32 {
+						amt64 = math.MaxUint32
+					}
+					it.Template = inner
+					it.Amount = uint32(amt64)
+					merged := false
+					for ki := range keptItems {
+						cur := &keptItems[ki]
+						if cur.Template == inner && cur.Slot >= 65 && cur.Slot <= 120 && uint64(cur.Amount)+amt64 <= 1000 {
+							cur.Amount += uint32(amt64)
+							merged = true
+							break
+						}
+					}
+					if merged {
+						continue
+					}
+					if it.Slot < 65 || it.Slot > 120 || occupiedSpace0[it.Slot] {
+						for slot := uint16(65); slot <= 120; slot++ {
+							if !occupiedSpace0[slot] {
+								it.Slot = slot
+								break
+							}
+						}
+					}
+				}
 				keptItems = append(keptItems, it)
 				occupiedSpace0[it.Slot] = true
 			}

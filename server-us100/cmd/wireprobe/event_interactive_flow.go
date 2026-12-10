@@ -281,6 +281,9 @@ var (
 	ev500SyncCosts = []uint32{0, 10, 20, 30, 60, 120, 240, 480, 960, 2000}
 
 	// Event 392 (event/dailyselectmissionevent.evt):
+	// Client NOTI 1789 byte[0] carries dayIdx ([obj+0x100]=1), and DFO.exe
+	// CMD 680 daily reward click (0x1414444c1) echoes dayIdx as arg(1), not selectedMission.
+	ev392DayIdx = byte(1)
 	// [daily mission info] 1..4: level up (1), proper dungeon clear (4), equip growth (1), daily limit mission (1)
 	ev392DailyTargets = [4]byte{1, 4, 1, 1}
 	ev392DailyRewards = [4]eventRewardItem{
@@ -679,7 +682,7 @@ func ev392StatusPacket(st persistedEventUIState) outboundPacket {
 	}
 	return outboundPacket{
 		"event_392_onedayplan_status", 0, protocol.NotiEv392OneDayPlan,
-		protocol.Ev392OneDayPlanStatus(1, int8(st.Ev392SelectedMission), int8(st.Ev392Progress), st.Ev392DailyClaimed, steps),
+		protocol.Ev392OneDayPlanStatus(int8(ev392DayIdx), int8(st.Ev392SelectedMission), int8(st.Ev392Progress), st.Ev392DailyClaimed, steps),
 	}
 }
 
@@ -1807,17 +1810,29 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 		//   action=4 (0x141444616) / action=2 (0x141444586): args = [4, stepIdx0 (0..3)] -> claim repeatable step bonus
 		switch action {
 		case 1:
-			if targetIdx < 1 || targetIdx > 4 {
-				return []outboundPacket{{"event_392_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)}}, nil
-			}
-			mIdx := targetIdx - 1
-			if st.Ev392SelectedMission != byte(targetIdx) || st.Ev392DailyClaimed || st.Ev392Progress < ev392DailyTargets[mIdx] {
+			sel := st.Ev392SelectedMission
+			if sel < 1 || sel > 4 {
 				return []outboundPacket{
 					{"event_392_daily_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 					ev392StatusPacket(st),
 				}, nil
 			}
-			key := fmt.Sprintf("ev392_daily:%s:%d", day, targetIdx)
+			// Real DFO.exe UI (0x1414444c1) sends arg(1)=dayIdx (=1) for all selected
+			// missions 1..4, while debug/test callers (0x141444e80) may pass arg(1)=sel.
+			if targetIdx != uint32(ev392DayIdx) && targetIdx != uint32(sel) {
+				return []outboundPacket{
+					{"event_392_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
+					ev392StatusPacket(st),
+				}, nil
+			}
+			mIdx := sel - 1
+			if st.Ev392DailyClaimed || st.Ev392Progress < ev392DailyTargets[mIdx] {
+				return []outboundPacket{
+					{"event_392_daily_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
+					ev392StatusPacket(st),
+				}, nil
+			}
+			key := fmt.Sprintf("ev392_daily:%s:%d", day, sel)
 			if err := grantItem(key, "us100-ev392-daily-v1", ev392DailyRewards[mIdx]); err != nil {
 				return nil, err
 			}
