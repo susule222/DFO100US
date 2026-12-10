@@ -1175,10 +1175,11 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	if w.wisdomTerminalSettled() {
 		return nil, nil, fmt.Errorf("settled Wisdom terminal must exit to town, not reopen a room")
 	}
-	xy, e := protocol.DecodeMoveDungeonRoom(p)
+	moveReq, e := protocol.DecodeMoveDungeonRoomRequest(p)
 	if e != nil {
 		return nil, nil, e
 	}
+	xy := moveReq.Target
 	wisdomMove := w.nativeWisdomEntryRun()
 	source := w.dungeons
 	if w.nativeHalloweenRun() {
@@ -1193,7 +1194,22 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	} else if w.activeDungeonCatalog != nil && w.activeDungeonCatalog.Dungeons[w.activeDungeon.Definition.ID].ID != 0 {
 		source = w.activeDungeonCatalog
 	}
-	next, e := w.activeDungeon.Move(*source, xy)
+	if moveReq.Layered && xy == [2]byte{w.activeDungeon.Room.X, w.activeDungeon.Room.Y} && w.activeDungeon.LayerStep < len(w.activeDungeon.Room.LayeredMaps) {
+		nextMapID := w.activeDungeon.Room.LayeredMaps[w.activeDungeon.LayerStep]
+		if _, ok := source.Maps[nextMapID]; !ok && w.dungeonPVF != nil {
+			if rec, err := w.dungeonPVF.lookupMap(nextMapID); err == nil {
+				cloned := *source
+				mapsCopy := make(map[uint32]catalog.ScriptRecord, len(source.Maps)+1)
+				for k, v := range source.Maps {
+					mapsCopy[k] = v
+				}
+				mapsCopy[nextMapID] = rec
+				cloned.Maps = mapsCopy
+				source = &cloned
+			}
+		}
+	}
+	next, e := w.activeDungeon.MoveWithMode(*source, xy, moveReq.Layered)
 	if e != nil {
 		return nil, nil, e
 	}
@@ -1223,7 +1239,11 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	// takes that branch, and a body shorter than the reader expects aborts the
 	// entry. Until the revisit path is measured, every room is sent as a first
 	// load, which is the shape the first room already uses.
-	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, Seed: seed, Map: next.Room.Map, Monsters: next.LivingMonsters()})
+	var layerMode byte
+	if next.LayerStep > w.activeDungeon.LayerStep {
+		layerMode = 1
+	}
+	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Seed: seed, Map: next.Room.Map, Monsters: next.LivingMonsters()})
 	if e != nil {
 		return nil, nil, e
 	}

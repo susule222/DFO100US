@@ -170,6 +170,7 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 				m.Quest = uint16(q[1].Value)
 			}
 		}
+		hasBoss := false
 		for _, p := range []struct {
 			name string
 			dst  *[2]byte
@@ -179,6 +180,9 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 				m.Pending = append(m.Pending, p.name+": "+e.Error())
 			} else {
 				*p.dst = v
+				if p.name == "[boss map]" {
+					hasBoss = true
+				}
 			}
 		}
 		nodes := sectionCells(c, "[map specification]")
@@ -218,7 +222,7 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 				if label.Text == "layered" {
 					layeredByXY[xy] = append(layeredByXY[xy], mapIDs...)
 				} else {
-					m.Rooms = append(m.Rooms, DungeonRoom{X: xy[0], Y: xy[1], Map: mapIDs[0], Boss: label.Text == "boss"})
+					m.Rooms = append(m.Rooms, DungeonRoom{X: xy[0], Y: xy[1], Map: mapIDs[0], Boss: label.Text == "boss" || (hasBoss && xy == m.Boss)})
 				}
 				j = k
 			}
@@ -283,18 +287,26 @@ func importDungeons(a *pvf.Archive, ids []uint32, parse func(uint32, ScriptRecor
 		out.Dungeons[id] = d
 		for _, m := range d.Mazes {
 			for _, r := range m.Rooms {
-				if _, ok := out.Maps[r.Map]; ok {
-					continue
+				mapIDs := make([]uint32, 0, 1+len(r.LayeredMaps))
+				mapIDs = append(mapIDs, r.Map)
+				mapIDs = append(mapIDs, r.LayeredMaps...)
+				for _, mapID := range mapIDs {
+					if mapID == 0 {
+						continue
+					}
+					if _, ok := out.Maps[mapID]; ok {
+						continue
+					}
+					name, ok := indices[1][mapID]
+					if !ok {
+						return out, fmt.Errorf("unknown map %d", mapID)
+					}
+					s, e := ResolveScript(a, name)
+					if e != nil {
+						return out, e
+					}
+					out.Maps[mapID] = s
 				}
-				name, ok := indices[1][r.Map]
-				if !ok {
-					return out, fmt.Errorf("unknown map %d", r.Map)
-				}
-				s, e := ResolveScript(a, name)
-				if e != nil {
-					return out, e
-				}
-				out.Maps[r.Map] = s
 			}
 		}
 	}

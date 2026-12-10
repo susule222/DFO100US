@@ -24,6 +24,20 @@ func TestDecodeMoveDungeonRoom(t *testing.T) {
 		if xy, err := DecodeMoveDungeonRoom(p); err != nil || xy != [2]byte{1, 1} {
 			t.Fatalf("move with %d bytes: xy=%v err=%v", len(p), xy, err)
 		}
+		if req, err := DecodeMoveDungeonRoomRequest(p); err != nil || req.Target != [2]byte{1, 1} || req.Layered {
+			t.Fatalf("DecodeMoveDungeonRoomRequest(%d bytes p[10]=0) = %+v err=%v", len(p), req, err)
+		}
+	}
+	layered := append([]byte(nil), body...)
+	layered[10] = 1
+	if req, err := DecodeMoveDungeonRoomRequest(layered); err != nil || req.Target != [2]byte{1, 1} || !req.Layered {
+		t.Fatalf("DecodeMoveDungeonRoomRequest(p[10]=1) = %+v err=%v", req, err)
+	}
+	if pkt, err := StartMapUS100(StartMapState{Position: [2]byte{1, 0}, LayerMode: 1, Map: 70172}); err != nil || len(pkt) < 3 || pkt[2] != 1 {
+		t.Fatalf("StartMapUS100(LayerMode=1) failed: len=%d p[2]=%v err=%v", len(pkt), pkt[2], err)
+	}
+	if _, err := StartMapUS100(StartMapState{Position: [2]byte{1, 0}, LayerMode: 3, Map: 70172}); err == nil {
+		t.Fatalf("StartMapUS100(LayerMode=3) unexpectedly succeeded")
 	}
 	body[10] = 2
 	legacy[155] = 1

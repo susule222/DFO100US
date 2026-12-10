@@ -17,6 +17,7 @@ type Session struct {
 	Definition catalog.DungeonDefinition
 	Maze       catalog.DungeonMaze
 	Room       catalog.DungeonRoom
+	LayerStep  int
 	Monsters   []protocol.DungeonMonster
 	Loaded     bool
 	Dead       map[uint16]bool
@@ -401,37 +402,55 @@ func (s *Session) RoomCleared() bool {
 	return true
 }
 func (s *Session) Move(c catalog.DungeonCatalog, target [2]byte) (*Session, error) {
+	return s.MoveWithMode(c, target, false)
+}
+
+func (s *Session) MoveWithMode(c catalog.DungeonCatalog, target [2]byte, layered bool) (*Session, error) {
 	if s.Completed() || s.completionTarget != 0 {
 		return nil, fmt.Errorf("boss completion is pending or already accepted")
 	}
-	if !s.Loaded || (!s.Definition.MoveEvenEnemy && !s.RoomCleared()) {
+	if !s.Loaded {
 		return nil, fmt.Errorf("current room not loaded or still has live enemies")
 	}
-	dx, dy := int(target[0])-int(s.Room.X), int(target[1])-int(s.Room.Y)
-	if dx*dx+dy*dy != 1 && !s.Definition.AllowsWarp([2]byte{s.Room.X, s.Room.Y}, target) {
-		return nil, fmt.Errorf("target is not adjacent")
-	}
-	var room *catalog.DungeonRoom
-	for _, r := range s.Maze.Rooms {
-		if [2]byte{r.X, r.Y} == target {
-			v := r
-			room = &v
-			break
-		}
-	}
-	if room == nil {
-		return nil, fmt.Errorf("target absent from source maze")
-	}
 	next := *s
-	next.Room = *room
+	if layered && target == [2]byte{s.Room.X, s.Room.Y} {
+		// Flashback/event [CHANGE MAP] layered transitions advance even while
+		// scenery combat monsters remain alive in the previous layer.
+		if s.LayerStep >= len(s.Room.LayeredMaps) {
+			return nil, fmt.Errorf("no remaining layered map for room")
+		}
+		next.LayerStep = s.LayerStep + 1
+		next.Room.Map = s.Room.LayeredMaps[s.LayerStep]
+	} else {
+		if !s.Definition.MoveEvenEnemy && !s.RoomCleared() {
+			return nil, fmt.Errorf("current room not loaded or still has live enemies")
+		}
+		dx, dy := int(target[0])-int(s.Room.X), int(target[1])-int(s.Room.Y)
+		if dx*dx+dy*dy != 1 && !s.Definition.AllowsWarp([2]byte{s.Room.X, s.Room.Y}, target) {
+			return nil, fmt.Errorf("target is not adjacent")
+		}
+		var room *catalog.DungeonRoom
+		for _, r := range s.Maze.Rooms {
+			if [2]byte{r.X, r.Y} == target {
+				v := r
+				room = &v
+				break
+			}
+		}
+		if room == nil {
+			return nil, fmt.Errorf("target absent from source maze")
+		}
+		next.Room = *room
+		next.LayerStep = 0
+	}
 	next.Loaded = false
 	next.Visited = map[uint32][]protocol.DungeonMonster{}
 	for id, m := range s.Visited {
 		next.Visited[id] = m
 	}
-	monsters, seen := next.Visited[room.Map]
+	monsters, seen := next.Visited[next.Room.Map]
 	if !seen {
-		script, ok := c.Maps[room.Map]
+		script, ok := c.Maps[next.Room.Map]
 		if !ok {
 			return nil, fmt.Errorf("target map not imported")
 		}
@@ -447,10 +466,10 @@ func (s *Session) Move(c catalog.DungeonCatalog, target [2]byte) (*Session, erro
 			monsters[i].Entity = next.NextEntity
 			next.NextEntity++
 		}
-		next.Visited[room.Map] = monsters
+		next.Visited[next.Room.Map] = monsters
 	}
 	next.Monsters = monsters
-	if script, ok := c.Maps[room.Map]; ok {
+	if script, ok := c.Maps[next.Room.Map]; ok {
 		next.applyRoomMeta(script)
 	} else {
 		next.PassiveObjects = nil

@@ -315,6 +315,7 @@ type DungeonMonster struct {
 }
 type StartMapState struct {
 	Position  [2]byte
+	LayerMode byte
 	Seed, Map uint32
 	Monsters  []DungeonMonster
 }
@@ -327,7 +328,10 @@ func StartMapUS100(s StartMapState) ([]byte, error) {
 	if s.Map == 0 {
 		return nil, fmt.Errorf("invalid start map")
 	}
-	p := []byte{s.Position[0], s.Position[1], 0}
+	if s.LayerMode > 2 {
+		return nil, fmt.Errorf("invalid layer mode %d", s.LayerMode)
+	}
+	p := []byte{s.Position[0], s.Position[1], s.LayerMode}
 	p = add32(p, s.Seed)
 	p = append(p, 0, 0)
 	p = add32(p, 1)
@@ -433,20 +437,33 @@ func MonsterDeathConfirmed(entity uint16) []byte {
 	return append(add16(add16(nil, entity), 0), 0, 0, 255, 0)
 }
 
-func DecodeMoveDungeonRoom(p []byte) ([2]byte, error) {
+type MoveDungeonRoomRequest struct {
+	Target  [2]byte
+	Layered bool
+}
+
+func DecodeMoveDungeonRoomRequest(p []byte) (MoveDungeonRoomRequest, error) {
 	// Both clients put the target maze coordinates and transition flag in
-	// the same prefix. Only the target is used by the room traversal rules.
+	// the same prefix.
 	switch len(p) {
 	case 144: // US 2.24.0.124, observed on the Mirkwood (0,1) -> (1,1) exit
 	case 160: // 2.38 writes 155 bytes before block padding
 		if err := padding(p[155:], 16); err != nil {
-			return [2]byte{}, err
+			return MoveDungeonRoomRequest{}, err
 		}
 	default:
-		return [2]byte{}, fmt.Errorf("unexpected room move length %d", len(p))
+		return MoveDungeonRoomRequest{}, fmt.Errorf("unexpected room move length %d", len(p))
 	}
 	if p[10] > 1 {
-		return [2]byte{}, fmt.Errorf("invalid room transition flag")
+		return MoveDungeonRoomRequest{}, fmt.Errorf("invalid room transition flag")
 	}
-	return [2]byte{p[0], p[1]}, nil
+	return MoveDungeonRoomRequest{
+		Target:  [2]byte{p[0], p[1]},
+		Layered: p[10] == 1,
+	}, nil
+}
+
+func DecodeMoveDungeonRoom(p []byte) ([2]byte, error) {
+	req, err := DecodeMoveDungeonRoomRequest(p)
+	return req.Target, err
 }
