@@ -55,7 +55,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	bagRules := inventory.BagRules{
 		Source:            checksum,
 		EquipmentSlots:    [2]uint16{9, 64},
-		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
 		MissingStackLimit: 1000,
 	}
 	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
@@ -909,7 +909,7 @@ func TestEv511MusicFestivalTier2AndEncoreFlow(t *testing.T) {
 	bagRules := inventory.BagRules{
 		Source:            checksum,
 		EquipmentSlots:    [2]uint16{9, 64},
-		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
 		MissingStackLimit: 1000,
 	}
 	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
@@ -1217,5 +1217,192 @@ func TestAradPassMileageExpPurchaseAndStatusFields(t *testing.T) {
 	}
 	if lv, xp := sCap.LevelProgress(); lv != 50 || xp != 50000 || sCap.BuyableMileageEXP() != 0 {
 		t.Fatalf("at max EXP expected (lv=50, xp=50000, buyable=0), got (%d, %d, %d)", lv, xp, sCap.BuyableMileageEXP())
+	}
+}
+
+func TestEvent502NewbiePartyCountersAndClaims(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev502.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev502-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Ev502Hero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{
+		ev502WeeklyRewardItem: {ID: ev502WeeklyRewardItem, Kind: "stackable", StackableType: "[booster]", StackLimit: 100},
+	}}
+	lootCat.Source.Checksum = checksum
+
+	pol := events.DefaultActive()
+	rawPol, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evPath := filepath.Join(dir, "events.json")
+	if err := os.WriteFile(evPath, rawPol, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Catalog: lootCat, BagRules: bagRules, Store: store},
+		eventsPath: evPath,
+	}
+
+	// 1. Initial login emits NOTI 1872 (19 bytes) with userFlag=0, coin0=0, coin1=0, weeklyLogin=1.
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
+	initPkts := w.interactiveEventInitPackets(events.DefaultActive(), t0)
+	var init1872 []byte
+	for _, p := range initPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiEv502NewbieParty {
+			init1872 = p.Payload
+		}
+	}
+	if len(init1872) != 19 || init1872[0] != 0 ||
+		binary.LittleEndian.Uint32(init1872[1:5]) != 0 ||
+		binary.LittleEndian.Uint32(init1872[5:9]) != 0 ||
+		binary.LittleEndian.Uint32(init1872[9:13]) != 1 ||
+		binary.LittleEndian.Uint32(init1872[13:17]) != 0 {
+		t.Fatalf("unexpected initial NOTI 1872: %x", init1872)
+	}
+
+	// 2. Dungeon clear increments coin0 (+2 -> 50009127), coin1 (+2 -> 50009126), weeklyDungeon (+1),
+	//    stores both currencies exclusively in Space 0x2a, and emits NOTI 1872.
+	clearPkts := w.onInteractiveEventClear(t0.Add(time.Minute))
+	var clear1872 []byte
+	for _, p := range clearPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiEv502NewbieParty {
+			clear1872 = p.Payload
+		}
+	}
+	if len(clear1872) != 19 ||
+		binary.LittleEndian.Uint32(clear1872[1:5]) != 2 ||
+		binary.LittleEndian.Uint32(clear1872[5:9]) != 2 ||
+		binary.LittleEndian.Uint32(clear1872[13:17]) != 1 {
+		t.Fatalf("unexpected clear NOTI 1872: %x", clear1872)
+	}
+	liveRole, err := store.LiveCharacter(acctID, role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagAfterClear, err := inventory.ReadBag(liveRole.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bagAfterClear.Space2A[ev502WarmGreetingItem] != 2 || bagAfterClear.Space2A[ev502BuddingSproutItem] != 2 {
+		t.Fatalf("expected 50009127=2 and 50009126=2 in Space2A, got Space2A=%+v", bagAfterClear.Space2A)
+	}
+	for _, it := range bagAfterClear.Items {
+		if it.Template == ev502WarmGreetingItem || it.Template == ev502BuddingSproutItem {
+			t.Fatalf("expected Event 502 coins in Space2A only, found %+v in Space 0 Items", it)
+		}
+	}
+
+	// 3. Weekly cap at 300 stops adding beyond 300.
+	stCap := w.loadEventUIState(t0)
+	stCap.Ext.Ev502Coin0 = 299
+	stCap.Ext.Ev502Coin1 = 300
+	stCap.Ext.Ev502DungeonClears = 29
+	stCap.Ext.Ev502LoginDays = 3
+	if err := w.saveEventUIState(stCap); err != nil {
+		t.Fatal(err)
+	}
+	capPkts := w.onInteractiveEventClear(t0.Add(2 * time.Minute))
+	var cap1872 []byte
+	for _, p := range capPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiEv502NewbieParty {
+			cap1872 = p.Payload
+		}
+	}
+	if binary.LittleEndian.Uint32(cap1872[1:5]) != 300 ||
+		binary.LittleEndian.Uint32(cap1872[5:9]) != 300 ||
+		binary.LittleEndian.Uint32(cap1872[13:17]) != 30 {
+		t.Fatalf("expected capped NOTI 1872 (300, 300, 30), got %x", cap1872)
+	}
+
+	// 4. CMD 680 [502, 0] and [502, 1] grant 50009128 idempotently once targets are reached.
+	make502Cmd := func(missionIdx uint32) []byte {
+		b := make([]byte, 44)
+		binary.LittleEndian.PutUint32(b[0:4], uint32(protocol.EventIDNewbieParty))
+		binary.LittleEndian.PutUint32(b[4:8], missionIdx)
+		return b
+	}
+	for _, idx := range []uint32{0, 1} {
+		pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, make502Cmd(idx), t0)
+		if err != nil {
+			t.Fatalf("CMD 680 [502, %d] err: %v", idx, err)
+		}
+		var sawNoti14 bool
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == 14 {
+				sawNoti14 = true
+			}
+		}
+		if !sawNoti14 {
+			t.Fatalf("expected CMD 680 [502, %d] to emit NOTI 14", idx)
+		}
+		dupPkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, make502Cmd(idx), t0)
+		if err != nil {
+			t.Fatalf("duplicate CMD 680 [502, %d] err: %v", idx, err)
+		}
+		for _, p := range dupPkts {
+			if p.Kind == 0 && p.ID == 14 {
+				t.Fatalf("duplicate CMD 680 [502, %d] unexpectedly emitted NOTI 14", idx)
+			}
+		}
+	}
+	stFinal := w.loadEventUIState(t0)
+	if !stFinal.Ext.Ev502LoginClaimed || !stFinal.Ext.Ev502DungeonClaimed {
+		t.Fatalf("expected both weekly claim flags set, got login=%v dungeon=%v", stFinal.Ext.Ev502LoginClaimed, stFinal.Ext.Ev502DungeonClaimed)
+	}
+
+	// 5. Weekly rollover resets coin0, coin1, loginDays (to 1 for new day), clears, and claim flags.
+	nextWeek := t0.AddDate(0, 0, 7)
+	rollPkts := w.interactiveEventInitPackets(events.DefaultActive(), nextWeek)
+	var roll1872 []byte
+	for _, p := range rollPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiEv502NewbieParty {
+			roll1872 = p.Payload
+		}
+	}
+	if len(roll1872) != 19 ||
+		binary.LittleEndian.Uint32(roll1872[1:5]) != 0 ||
+		binary.LittleEndian.Uint32(roll1872[5:9]) != 0 ||
+		binary.LittleEndian.Uint32(roll1872[9:13]) != 1 ||
+		binary.LittleEndian.Uint32(roll1872[13:17]) != 0 ||
+		roll1872[17] != 0 || roll1872[18] != 0 {
+		t.Fatalf("unexpected weekly reset NOTI 1872: %x", roll1872)
 	}
 }

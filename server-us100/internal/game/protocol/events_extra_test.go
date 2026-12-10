@@ -149,4 +149,15 @@ func TestExtendedEventNotiLayouts(t *testing.T) {
 	if len(n2253Off) != 3 || n2253Off[0] != 0 || binary.LittleEndian.Uint16(n2253Off[1:3]) != 0x1234 {
 		t.Fatalf("unexpected NOTI 2253 off bytes: %x", n2253Off)
 	}
+
+	n1872 := Ev502NewbiePartyStatus(0, 12, 34, 2, 15, true, false)
+	if len(n1872) != 19 ||
+		n1872[0] != 0 ||
+		binary.LittleEndian.Uint32(n1872[1:5]) != 12 ||
+		binary.LittleEndian.Uint32(n1872[5:9]) != 34 ||
+		binary.LittleEndian.Uint32(n1872[9:13]) != 2 ||
+		binary.LittleEndian.Uint32(n1872[13:17]) != 15 ||
+		n1872[17] != 1 || n1872[18] != 0 {
+		t.Fatalf("unexpected NOTI 1872 bytes: %x", n1872)
+	}
 }

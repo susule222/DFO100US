@@ -30,9 +30,10 @@ const (
 	CmdEv514Valentine   uint16 = 1964 // 0x7ac
 	CmdEv599AttendanceWar uint16 = 1970 // 0x7b2
 
-	NotiVariousBuffAdd     uint16 = 473 // 0x1d9 (0x14300f9d0)
-	NotiVariousBuffRemove  uint16 = 474 // 0x1da (0x1430102e0)
+	NotiVariousBuffAdd     uint16 = 473  // 0x1d9 (0x14300f9d0)
+	NotiVariousBuffRemove  uint16 = 474  // 0x1da (0x1430102e0)
 	NotiEv320DailyGift     uint16 = 1340 // 0x53c
+	NotiEv502NewbieParty   uint16 = 1872 // 0x750 (0x140c5e8b0)
 	NotiEv511MusicStatus   uint16 = 2132
 	NotiEv511MusicSchedule uint16 = 2133
 	NotiEv615JarShop       uint16 = 2151
@@ -239,6 +240,31 @@ func Ev878Birthday17thStatus(header uint32, progress [20]uint32, claimed [20]boo
 		if claimed[i] {
 			p[off+4] = 1
 		}
+	}
+	return p
+}
+
+// Ev502NewbiePartyStatus encodes NOTI 1872 (19 bytes, 0x750, handler 0x140c5e8b0):
+//
+//	[0]     uint8  userFlag (0/2 -> both coins get weekly limit 300; 1 -> newbie/old split)
+//	[1:5]   uint32 coin0 (Warm Greetings 50009127, weekly acquired count 0..300)
+//	[5:9]   uint32 coin1 (Budding Sprout 50009126, weekly acquired count 0..300)
+//	[9:13]  uint32 weeklyLogin (days logged in this week, target 3)
+//	[13:17] uint32 weeklyDungeon (proper dungeon clears this week, target 30)
+//	[17]    uint8  loginClaimed (0/1)
+//	[18]    uint8  dungeonClaimed (0/1)
+func Ev502NewbiePartyStatus(userFlag byte, coin0, coin1, weeklyLogin, weeklyDungeon uint32, loginClaimed, dungeonClaimed bool) []byte {
+	p := make([]byte, 19)
+	p[0] = userFlag
+	binary.LittleEndian.PutUint32(p[1:5], coin0)
+	binary.LittleEndian.PutUint32(p[5:9], coin1)
+	binary.LittleEndian.PutUint32(p[9:13], weeklyLogin)
+	binary.LittleEndian.PutUint32(p[13:17], weeklyDungeon)
+	if loginClaimed {
+		p[17] = 1
+	}
+	if dungeonClaimed {
+		p[18] = 1
 	}
 	return p
 }

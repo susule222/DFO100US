@@ -23,6 +23,8 @@ var AradAdventureSpace2ATemplates = []uint32{
 	50061226, // slot 9: Event 615 Danjin Coin / 丹锦硬币 ([stack in account inventory] 1)
 	50009379, // slot 10: Event 519 Warm Heart / 温暖心灵 ([stack in account inventory] 1)
 	50061818, // slot 11: Event 511 16th Anniversary Music Festival Ticket ([stack in account inventory] 1)
+	50009127, // slot 12: Event 502 Warm Greetings / 热情问候 ([stack in account inventory] 1)
+	50009126, // slot 13: Event 502 Budding Sprout / 萌芽嫩芽 ([stack in account inventory] 1)
 }
 
 // AradAdventureSpace2ASlot returns the fixed Space 0x2a slot (2..7) for an Arad

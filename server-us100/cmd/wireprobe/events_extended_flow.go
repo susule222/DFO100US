@@ -107,6 +107,17 @@ type extendedEventState struct {
 	Ev620ClaimedWeeks   byte   `json:"ev620_claimed_weeks,omitempty"`
 	Ev620ClaimedMask    byte   `json:"ev620_claimed_mask,omitempty"`
 	Ev620ClaimedWeekKey string `json:"ev620_claimed_week_key,omitempty"`
+
+	// Event 502: Newbie Party / Always Welcome! Season 5 (NewbiePartyEventScript.evt)
+	Ev502WeekKey        string `json:"ev502_week_key,omitempty"`
+	Ev502LastLoginDay   string `json:"ev502_last_login_day,omitempty"`
+	Ev502Coin0          uint32 `json:"ev502_coin0,omitempty"`          // 50009127 热情问候 (cap 300/week)
+	Ev502Coin1          uint32 `json:"ev502_coin1,omitempty"`          // 50009126 萌芽嫩芽 (cap 300/week)
+	Ev502LoginDays      uint32 `json:"ev502_login_days,omitempty"`     // weekly login mission (target 3)
+	Ev502DungeonClears  uint32 `json:"ev502_dungeon_clears,omitempty"` // weekly proper dungeon mission (target 30)
+	Ev502LoginClaimed   bool   `json:"ev502_login_claimed,omitempty"`
+	Ev502DungeonClaimed bool   `json:"ev502_dungeon_claimed,omitempty"`
+	Ev502DropSeq        uint32 `json:"ev502_drop_seq,omitempty"`
 }
 
 type ev615JarEntry struct {
@@ -140,6 +151,13 @@ const (
 	ev518CoinItem         uint32 = 10335315
 	ev519MaterialItem     uint32 = 50009379
 	ev320GiftItem         uint32 = 590004319
+	ev502WarmGreetingItem uint32 = 50009127
+	ev502BuddingSproutItem uint32 = 50009126
+	ev502WeeklyRewardItem uint32 = 50009128
+	ev502WeeklyCoinLimit  uint32 = 300
+	ev502ClearCoinGrant   uint32 = 2
+	ev502LoginTarget      uint32 = 3
+	ev502DungeonTarget    uint32 = 30
 )
 
 // ev511VariousBuffBySlot maps Event 511 UI buff slots 1..14 to etc/variousbufflist.etc IDs (351..364).
@@ -498,6 +516,22 @@ func (w *worldSession) initExtendedEventState(st *persistedEventUIState, day, we
 	if st.Ext.Ev620WeekKey != week {
 		st.Ext.Ev620WeekKey = week
 		st.Ext.Ev620OnlineSec = 0
+	}
+	if st.Ext.Ev502WeekKey != week {
+		st.Ext.Ev502WeekKey = week
+		st.Ext.Ev502LastLoginDay = ""
+		st.Ext.Ev502Coin0 = 0
+		st.Ext.Ev502Coin1 = 0
+		st.Ext.Ev502LoginDays = 0
+		st.Ext.Ev502DungeonClears = 0
+		st.Ext.Ev502LoginClaimed = false
+		st.Ext.Ev502DungeonClaimed = false
+	}
+	if st.Ext.Ev502LastLoginDay != day {
+		st.Ext.Ev502LastLoginDay = day
+		if st.Ext.Ev502LoginDays < ev502LoginTarget {
+			st.Ext.Ev502LoginDays++
+		}
 	}
 	if st.Ext.Ev802LastDay != day {
 		st.Ext.Ev802LastDay = day
@@ -929,6 +963,21 @@ func ev615StatusPacket(ext extendedEventState) outboundPacket {
 	}
 }
 
+func ev502StatusPacket(ext extendedEventState) outboundPacket {
+	return outboundPacket{
+		"event_502_newbie_party_status", 0, protocol.NotiEv502NewbieParty,
+		protocol.Ev502NewbiePartyStatus(
+			0,
+			ext.Ev502Coin0,
+			ext.Ev502Coin1,
+			ext.Ev502LoginDays,
+			ext.Ev502DungeonClears,
+			ext.Ev502LoginClaimed,
+			ext.Ev502DungeonClaimed,
+		),
+	}
+}
+
 func pickEv615Entry(pool []ev615JarEntry, drawnMask uint32, limited bool) (int, ev615JarEntry, bool) {
 	var totalWeight uint64
 	var eligible []int
@@ -990,6 +1039,7 @@ func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedE
 		ev599StatusPacket(st.Ext),
 		ev615StatusPacket(st.Ext),
 		ev620StatusPacket(st.Ext),
+		ev502StatusPacket(st.Ext),
 		outboundPacket{"event_878_17th_birthday_status", 0, protocol.NotiEv878Birthday17th, protocol.Ev878Birthday17thStatus(1, st.Ext.Ev878Progress, st.Ext.Ev878Claimed)},
 		ev516StatusPacket(st.Ext),
 		ev516AuxPacket(st.Ext),
@@ -1102,6 +1152,45 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState) []ou
 		st.Ext.Ev802WeeklyCounts[1]++
 	}
 	out = append(out, ev802StatusPacket(st.Ext))
+	// 502 Newbie Party (Always Welcome! Season 5): advance weekly proper dungeon clears,
+	// award Warm Greetings (50009127) & Budding Sprout (50009126) up to 300/week each,
+	// and push NOTI 1872 so both HUD badges refresh immediately.
+	if st.Ext.Ev502DungeonClears < ev502DungeonTarget {
+		st.Ext.Ev502DungeonClears++
+	}
+	var addCoin0, addCoin1 uint32
+	if st.Ext.Ev502Coin0 < ev502WeeklyCoinLimit {
+		addCoin0 = ev502ClearCoinGrant
+		if rem := ev502WeeklyCoinLimit - st.Ext.Ev502Coin0; addCoin0 > rem {
+			addCoin0 = rem
+		}
+		st.Ext.Ev502Coin0 += addCoin0
+	}
+	if st.Ext.Ev502Coin1 < ev502WeeklyCoinLimit {
+		addCoin1 = ev502ClearCoinGrant
+		if rem := ev502WeeklyCoinLimit - st.Ext.Ev502Coin1; addCoin1 > rem {
+			addCoin1 = rem
+		}
+		st.Ext.Ev502Coin1 += addCoin1
+	}
+	if (addCoin0 > 0 || addCoin1 > 0) && w != nil && w.characters != nil && w.loot != nil && w.role.ID != 0 {
+		now := time.Now()
+		day := w.activityDay(now)
+		ctx := context.Background()
+		seq := st.Ext.Ev502DropSeq + 1
+		st.Ext.Ev502DropSeq = seq
+		if addCoin0 > 0 {
+			if pkts, err := w.grantActivityReward(ctx, fmt.Sprintf("ev502_clear_coin0:%s:%d", st.Ext.Ev502WeekKey, seq), "us100-ev502-coin-v1", 0, ev502WarmGreetingItem, addCoin0, 0, day, 0); err == nil {
+				out = append(out, pkts...)
+			}
+		}
+		if addCoin1 > 0 {
+			if pkts, err := w.grantActivityReward(ctx, fmt.Sprintf("ev502_clear_coin1:%s:%d", st.Ext.Ev502WeekKey, seq), "us100-ev502-coin-v1", 0, ev502BuddingSproutItem, addCoin1, 0, day, 0); err == nil {
+				out = append(out, pkts...)
+			}
+		}
+	}
+	out = append(out, ev502StatusPacket(st.Ext))
 	return out
 }
 
@@ -1856,6 +1945,35 @@ func (w *worldSession) handleExtendedEventCommand(
 			{"event_802_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{arg(0), arg(1)})},
 			ev802StatusPacket(st.Ext),
 		}, true, nil
+
+	case uint32(protocol.EventIDNewbieParty): // 502
+		missionIdx := arg(0)
+		switch missionIdx {
+		case 0:
+			if st.Ext.Ev502LoginDays >= ev502LoginTarget && !st.Ext.Ev502LoginClaimed {
+				pkts, err := grantItem(fmt.Sprintf("ev502_weekly_login:%s", st.Ext.Ev502WeekKey), "us100-ev502-weekly-v1", eventRewardItem{ev502WeeklyRewardItem, 1})
+				if err != nil {
+					return nil, true, err
+				}
+				out = append(out, pkts...)
+				st.Ext.Ev502LoginClaimed = true
+			}
+		case 1:
+			if st.Ext.Ev502DungeonClears >= ev502DungeonTarget && !st.Ext.Ev502DungeonClaimed {
+				pkts, err := grantItem(fmt.Sprintf("ev502_weekly_dungeon:%s", st.Ext.Ev502WeekKey), "us100-ev502-weekly-v1", eventRewardItem{ev502WeeklyRewardItem, 1})
+				if err != nil {
+					return nil, true, err
+				}
+				out = append(out, pkts...)
+				st.Ext.Ev502DungeonClaimed = true
+			}
+		}
+		_ = w.saveEventUIState(*st)
+		out = append([]outboundPacket{
+			{"event_502_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{missionIdx})},
+			ev502StatusPacket(st.Ext),
+		}, out...)
+		return out, true, nil
 	}
 
 	return nil, false, nil
