@@ -763,3 +763,187 @@ func TestQuest355AlbertStealSkillSoloPvE(t *testing.T) {
 		t.Fatalf("non-PvP ClearNamedQuest Q3146 must not auto-settle without children completed")
 	}
 }
+
+func TestLettersFromUnknownScenarioAndNormalClearNoDoubleCount(t *testing.T) {
+	ctx := context.Background()
+	store, svc, prof, progSvc, qc := setupNonEpicQuestHarness(t)
+	accID, err := store.DevelopmentAccount(ctx, "letters_unknown_tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0 := prof.Professions[0]
+	newLv47 := func(name string, slot int) storage.Character {
+		st := character.State{
+			Level:         47,
+			Experience:    progSvc.Catalog.Thresholds[45],
+			Advancement:   5,
+			SourceSHA256:  p0.RawSHA256,
+			Attributes:    p0.InitialAttributes,
+			InitialSkills: p0.InitialSkills,
+		}
+		raw, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err = inventory.SaveBag(raw, inventory.Bag{Version: "ordinary-bag-v1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := store.CreateCharacter(ctx, storage.Character{
+			AccountID:     accID,
+			Name:          name,
+			Profession:    0,
+			ConfigVersion: qc.Source.Checksum,
+			State:         raw,
+		}, slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	role := newLv47("ScenarioGhost47", 17)
+	qs3921, err := svc.Accept(ctx, role, 3921)
+	if err != nil {
+		t.Fatalf("Accept 3921: %v", err)
+	}
+	if qs3921.Progress != 2 || qs3921.ProgressModel != HuntMonster {
+		t.Fatalf("Accept 3921 unexpected state: %+v", qs3921)
+	}
+	qs2948, err := svc.Accept(ctx, role, 2948)
+	if err != nil {
+		t.Fatalf("Accept 2948: %v", err)
+	}
+	if qs2948.Progress != 2 || qs2948.ProgressModel != HuntMonster {
+		t.Fatalf("Accept 2948 unexpected state: %+v", qs2948)
+	}
+
+	findProgress := func(active []protocol.ActiveQuest, id uint16) uint32 {
+		for _, q := range active {
+			if q.ID == id {
+				return q.Progress
+			}
+		}
+		t.Fatalf("quest Q%d missing from active list %+v", id, active)
+		return 0
+	}
+
+	// Scenario clear #1 in Golden Mine (Q3259): spawns boss 66417 instead of 65026.
+	scenRun1 := &dungeon.Session{
+		RunID:      "00000000000000000000000000000c01",
+		Loaded:     true,
+		Definition: catalog.DungeonDefinition{ID: 153},
+		Maze:       catalog.DungeonMaze{Quest: 3259},
+		Room:       catalog.DungeonRoom{Map: 70100, Boss: true},
+		Monsters:   []protocol.DungeonMonster{{Entity: 4096, Template: 66417, Rank: 3}},
+		Dead:       map[uint16]bool{4096: true},
+	}
+	if err := scenRun1.BossCheck(protocol.BossCheckRequest{Actor: role.WireID, Target: 4096}, role.WireID); err != nil {
+		t.Fatalf("BossCheck scenRun1: %v", err)
+	}
+	if changed, err := svc.MonsterKilled(ctx, role, scenRun1, 4096); err != nil || changed {
+		t.Fatalf("MonsterKilled 66417 unexpected changed=%v err=%v", changed, err)
+	}
+	active, err := svc.MapClear(ctx, role, scenRun1, qc.Source.Checksum)
+	if err != nil {
+		t.Fatalf("MapClear scenRun1: %v", err)
+	}
+	if got := findProgress(active, 3921); got != 1 {
+		t.Fatalf("Q3921 progress after scenRun1 = %d, want 1", got)
+	}
+	// Duplicate MapClear on the same RunID must remain idempotent.
+	active, err = svc.MapClear(ctx, role, scenRun1, qc.Source.Checksum)
+	if err != nil {
+		t.Fatalf("duplicate MapClear scenRun1: %v", err)
+	}
+	if got := findProgress(active, 3921); got != 1 {
+		t.Fatalf("Q3921 progress after duplicate scenRun1 = %d, want 1", got)
+	}
+
+	// Scenario clear #2 in Golden Mine (Q3260): clears via passive object without killing 65026.
+	scenRun2 := &dungeon.Session{
+		RunID:      "00000000000000000000000000000c02",
+		Loaded:     true,
+		Definition: catalog.DungeonDefinition{ID: 153},
+		Maze:       catalog.DungeonMaze{Quest: 3260},
+		Room:       catalog.DungeonRoom{Map: 70107, Boss: true},
+	}
+	if !scenRun2.CompletePassiveBossRoom() {
+		t.Fatalf("CompletePassiveBossRoom scenRun2 failed")
+	}
+	active, err = svc.MapClear(ctx, role, scenRun2, qc.Source.Checksum)
+	if err != nil {
+		t.Fatalf("MapClear scenRun2: %v", err)
+	}
+	if got := findProgress(active, 3921); got != 0 {
+		t.Fatalf("Q3921 progress after scenRun2 = %d, want 0", got)
+	}
+	fin3921, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: 3921, Option: 1, RewardSelection: 0})
+	if err != nil || !fin3921.Applied {
+		t.Fatalf("Finish 3921 failed: err=%v applied=%v", err, fin3921.Applied)
+	}
+	var gotHalidom bool
+	for _, it := range fin3921.Receipt.Items {
+		if it.Template == 101010775 {
+			gotHalidom = true
+		}
+	}
+	if !gotHalidom {
+		t.Fatalf("expected Q3921 Swordman Halidom reward 101010775, got %+v", fin3921.Receipt.Items)
+	}
+	role = fin3921.Role
+
+	// Scenario clear in Charnak Ridge (D40, Q3283) must decrement Q2948 even if
+	// RecordQuestDungeonClear was already recorded on the same RunID.
+	scenRun3 := &dungeon.Session{
+		RunID:      "00000000000000000000000000000c03",
+		Loaded:     true,
+		Definition: catalog.DungeonDefinition{ID: 40},
+		Maze:       catalog.DungeonMaze{Quest: 3283},
+		Room:       catalog.DungeonRoom{Map: 92010, Boss: true},
+		Monsters:   []protocol.DungeonMonster{{Entity: 4096, Template: 50085, Rank: 3}},
+		Dead:       map[uint16]bool{4096: true},
+	}
+	if err := scenRun3.BossCheck(protocol.BossCheckRequest{Actor: role.WireID, Target: 4096}, role.WireID); err != nil {
+		t.Fatalf("BossCheck scenRun3: %v", err)
+	}
+	if _, err := store.RecordQuestDungeonClear(ctx, role.AccountID, role.ID, scenRun3.RunID, scenRun3.Definition.ID, qc.Source.Checksum, ClearDungeon, nil); err != nil {
+		t.Fatalf("pre-record ClearDungeon ledger: %v", err)
+	}
+	active, err = svc.MapClear(ctx, role, scenRun3, qc.Source.Checksum)
+	if err != nil {
+		t.Fatalf("MapClear scenRun3: %v", err)
+	}
+	if got := findProgress(active, 2948); got != 1 {
+		t.Fatalf("Q2948 progress after scenRun3 = %d, want 1", got)
+	}
+
+	// Normal clear in Golden Mine killing exact boss 65026 must decrement only once
+	// (MonsterKilled credits 2 -> 1; MapClear skips fallback via HasKilledTemplate).
+	roleB := newLv47("NormalGhost47", 18)
+	if _, err := svc.Accept(ctx, roleB, 3921); err != nil {
+		t.Fatalf("Accept 3921 roleB: %v", err)
+	}
+	normalRun := &dungeon.Session{
+		RunID:      "00000000000000000000000000000c04",
+		Loaded:     true,
+		Definition: catalog.DungeonDefinition{ID: 153},
+		Maze:       catalog.DungeonMaze{Quest: 0},
+		Room:       catalog.DungeonRoom{Map: 58863, Boss: true},
+		Monsters:   []protocol.DungeonMonster{{Entity: 4096, Template: 65026, Rank: 3}},
+		Dead:       map[uint16]bool{4096: true},
+	}
+	if err := normalRun.BossCheck(protocol.BossCheckRequest{Actor: roleB.WireID, Target: 4096}, roleB.WireID); err != nil {
+		t.Fatalf("BossCheck normalRun: %v", err)
+	}
+	if changed, err := svc.MonsterKilled(ctx, roleB, normalRun, 4096); err != nil || !changed {
+		t.Fatalf("MonsterKilled 65026 roleB failed: changed=%v err=%v", changed, err)
+	}
+	activeB, err := svc.MapClear(ctx, roleB, normalRun, qc.Source.Checksum)
+	if err != nil {
+		t.Fatalf("MapClear normalRun roleB: %v", err)
+	}
+	if got := findProgress(activeB, 3921); got != 1 {
+		t.Fatalf("Q3921 normal clear double-counted: progress=%d, want 1", got)
+	}
+}

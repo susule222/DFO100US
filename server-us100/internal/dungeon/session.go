@@ -277,6 +277,27 @@ func (s *Session) HasMonster(entity uint16) bool {
 	return false
 }
 
+// HasKilledTemplate reports whether any monster with the given template ID was
+// confirmed dead during this dungeon run.
+func (s *Session) HasKilledTemplate(template uint32) bool {
+	if s == nil || template == 0 {
+		return false
+	}
+	for _, monsters := range s.Visited {
+		for _, m := range monsters {
+			if m.Template == template && s.Dead[m.Entity] {
+				return true
+			}
+		}
+	}
+	for _, m := range s.Monsters {
+		if m.Template == template && s.Dead[m.Entity] {
+			return true
+		}
+	}
+	return false
+}
+
 // HasPassiveObject reports whether template appears in the current room's
 // source [passive object] / [special passive object] lists.
 func (s *Session) HasPassiveObject(template uint32) bool {

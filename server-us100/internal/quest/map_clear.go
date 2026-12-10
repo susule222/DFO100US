@@ -84,6 +84,38 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 			}
 		}
 	}
+	// [hunt monster] quests bound to a dungeon boss (e.g. Halidom weapon letters
+	// with [-1, -1, bossID, N] + [dungeon info], or boss-scale scenario swaps)
+	// cannot match by monster template when Scenario Mode replaces the room/boss
+	// or clears via passive object. Fall back to 1 credit per run clear only when
+	// targetMob was not already killed directly in this run.
+	if huntDuns := x.ByMonsterDungeon[run.Definition.ID]; len(huntDuns) > 0 {
+		var matching []uint16
+		for _, id := range huntDuns {
+			d := s.Catalog.Quests[uint32(id)]
+			c := d.ObjectiveCells
+			if len(c) < 4 {
+				continue
+			}
+			minDiff := c[1].Value
+			targetMob := c[2].Value
+			if int32(run.Difficulty) < minDiff {
+				continue
+			}
+			if targetMob > 0 && run.HasKilledTemplate(uint32(targetMob)) {
+				continue
+			}
+			if c[0].Value > 0 && uint32(c[0].Value) == run.Definition.ID && run.Maze.Quest == 0 {
+				continue
+			}
+			matching = append(matching, id)
+		}
+		if len(matching) > 0 {
+			if _, err := s.Store.RecordQuestHuntDungeonClear(ctx, role.AccountID, role.ID, run.RunID, run.Definition.ID, source, HuntMonster, matching); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for _, mapID := range run.ClearedMaps() {
 		var eligible []uint16
 		for _, id := range x.ByClearMap[mapID] {

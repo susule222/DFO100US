@@ -321,6 +321,14 @@ func (s *Store) RecordQuestDungeonClear(ctx context.Context, account, characterI
 	return s.recordClear(account, characterID, run, dungeonID, version, model, matching, "character_dungeon_clears")
 }
 
+// RecordQuestHuntDungeonClear decrements accepted [hunt monster] quests bound to
+// dungeonID once per (character, run, dungeon) when a scenario clear did not kill
+// the normal boss template directly. It uses a separate ledger table so it does not
+// collide with [clear a dungeon] clears on the same run.
+func (s *Store) RecordQuestHuntDungeonClear(ctx context.Context, account, characterID int64, run string, dungeonID uint32, version, model string, matching []uint16) (bool, error) {
+	return s.recordClear(account, characterID, run, dungeonID, version, model, matching, "character_hunt_dungeon_clears")
+}
+
 // A distinct ledger: a scene object's removal is not a monster kill or a
 // clear of the whole room. One instance of this object per authored run.
 func (s *Store) RecordMirkwoodScene(ctx context.Context, role Character, run, model string) (bool, error) {
