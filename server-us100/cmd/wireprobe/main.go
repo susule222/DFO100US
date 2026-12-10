@@ -1939,6 +1939,50 @@ func main() {
 				}
 				continue
 			}
+			if frame.Type == 1 && frame.ID == protocol.CmdRepairEquipment {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, code, err := worldState.handleRepairEquipment(ctx, wearService, frame.Raw, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "repair_equipment_refused", "character_id": selectedCharacterID, "code": code, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdRepairEquipment, protocol.RepairEquipmentRefused(code)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdDecreaseDurability {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleDecreaseDurability(ctx, frame.Raw, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "decrease_durability_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdDecreaseDurability, protocol.DecreaseDurabilityRefused()) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
 			if frame.Type == 1 && frame.ID == protocol.CmdUnsealMagicSeal {
 				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
 					continue

@@ -156,7 +156,7 @@ func TestQ3229QuestItemDropsStackInQuestTabSettleAndFinish(t *testing.T) {
 		binary.LittleEndian.PutUint16(p[4:6], w.role.WireID)
 		return p
 	}
-	rowBytes := 12 + len(protocol.SceneDrop{}.Item)
+	rowBytes := protocol.US224SceneDropRecordSize
 
 	// Walk adjacent rooms across Maze 3 killing all monsters (30 spiders 400/401 + non-spider mobs):
 	// - Quest item 10164820 must NOT spawn on the ground (NOTI 38);

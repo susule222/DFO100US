@@ -520,7 +520,10 @@ func MonsterDeathDrops(entity uint16, drops []SceneDrop) ([]byte, error) {
 			return nil, fmt.Errorf("duplicate scene drop")
 		}
 		seen[d.Object] = true
-		v, e := OrdinarySceneDropRecord(d)
+		// DFO.exe NOTI 38 (0x1434e68b0 -> 0x1434e6e6d) consumes u32 Object,
+		// 0xb1-byte item row, u16 Sentinel, and u16 Owner (185 bytes total for
+		// non-avatar drops).
+		v, e := US224SceneDropRecord(d)
 		if e != nil {
 			return nil, e
 		}

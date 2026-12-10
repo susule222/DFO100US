@@ -333,7 +333,7 @@ func TestSpacetimeNativeFinaleRouteAndRealBoxGrant(t *testing.T) {
 			terminalCheck = func(plan []outboundPacket) {
 				var dropObj uint32
 				for _, packet := range plan {
-					if packet.ID == 38 && len(packet.Payload) == 4+4+protocol.CurrentItemRecordSize+8+4 &&
+					if packet.ID == 38 && len(packet.Payload) == 4+protocol.US224SceneDropRecordSize+4 &&
 						binary.LittleEndian.Uint16(packet.Payload[2:]) == 1 {
 						dropObj = binary.LittleEndian.Uint32(packet.Payload[4:])
 					}
