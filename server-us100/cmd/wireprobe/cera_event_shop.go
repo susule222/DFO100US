@@ -251,6 +251,7 @@ func tryCeraEventOpen(ctx context.Context, store *storage.Store, fatigue *charac
 		random = cryptoRandUint32
 	}
 	days := map[byte]int64{}
+	curCharCap, capErr := store.AccountCharacterCapacity(account, storage.DefaultBaseCharacterSlots)
 	saved, applied, err := store.CommitCharacterEventWithContracts(ctx, account, role.ID, ceraEvent.Source, key, "us224-cera-activity-box-v1", days, func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
 		bag, e := inventory.ReadBag(cur.State)
 		if e != nil {
@@ -293,6 +294,14 @@ func tryCeraEventOpen(ctx context.Context, store *storage.Store, fatigue *charac
 			}
 			if e != nil {
 				return nil, nil, e
+			}
+		}
+		if out.CharSlotDelta > 0 {
+			if capErr != nil {
+				return nil, nil, capErr
+			}
+			if curCharCap+out.CharSlotDelta > storage.MaxTotalCharacterSlots {
+				return nil, nil, fmt.Errorf("character slots already at maximum")
 			}
 		}
 		if _, e = protocol.US224InventoryRestoreWithExpansion(bag.ExpandedSlots, bag.Rows()); e != nil {

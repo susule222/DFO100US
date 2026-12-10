@@ -649,7 +649,7 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 	if len(b.Items) > 0 {
 		var keptItems []BagItem
 		var migAv, migTal, migCre, migArt, migIns, migOrdEq []BagItem
-		var migCreStk, migGems, migRunes, migratedEmblems []BagItem
+		var migCreStk, migGems, migRunes, migratedEmblems, migMileage []BagItem
 		occupiedSpace0 := make(map[uint16]bool, len(b.Items)+len(b.Equipment))
 		for _, eq := range b.Equipment {
 			occupiedSpace0[eq.Slot] = true
@@ -696,24 +696,33 @@ func ReadBag(state json.RawMessage) (Bag, error) {
 					}
 					it.Template = inner
 					it.Amount = uint32(amt64)
-					merged := false
-					for ki := range keptItems {
-						cur := &keptItems[ki]
-						if cur.Template == inner && cur.Slot >= 65 && cur.Slot <= 120 && uint64(cur.Amount)+amt64 <= 1000 {
-							cur.Amount += uint32(amt64)
-							merged = true
+					migMileage = append(migMileage, it)
+					continue
+				}
+				keptItems = append(keptItems, it)
+				occupiedSpace0[it.Slot] = true
+			}
+		}
+		if len(migMileage) > 0 {
+			sort.Slice(migMileage, func(i, j int) bool { return migMileage[i].Slot < migMileage[j].Slot })
+			for _, it := range migMileage {
+				merged := false
+				for ki := range keptItems {
+					cur := &keptItems[ki]
+					if cur.Template == it.Template && cur.Slot >= 65 && cur.Slot <= 120 && uint64(cur.Amount)+uint64(it.Amount) <= 1000 {
+						cur.Amount += it.Amount
+						merged = true
+						break
+					}
+				}
+				if merged {
+					continue
+				}
+				if it.Slot < 65 || it.Slot > 120 || occupiedSpace0[it.Slot] {
+					for slot := uint16(65); slot <= 120; slot++ {
+						if !occupiedSpace0[slot] {
+							it.Slot = slot
 							break
-						}
-					}
-					if merged {
-						continue
-					}
-					if it.Slot < 65 || it.Slot > 120 || occupiedSpace0[it.Slot] {
-						for slot := uint16(65); slot <= 120; slot++ {
-							if !occupiedSpace0[slot] {
-								it.Slot = slot
-								break
-							}
 						}
 					}
 				}

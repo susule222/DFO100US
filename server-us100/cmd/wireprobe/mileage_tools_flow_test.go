@@ -827,3 +827,48 @@ func TestMileageShopAllBoxesOpenClassifyAndUsable(t *testing.T) {
 
 	_ = fmt.Sprint(0)
 }
+
+func TestReadBagUnwrapMileageWrapperUnsortedNoCollision(t *testing.T) {
+	raw, err := json.Marshal(map[string]any{"inventory": inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Items: []inventory.BagItem{
+			{Slot: 121, Template: 10326026, Amount: 1},  // wrapper outside 65..120 -> 10325991, appears BEFORE slot 65
+			{Slot: 122, Template: 590704679, Amount: 1}, // wrapper x10 outside 65..120 -> 590701345, appears BEFORE slot 66
+			{Slot: 65, Template: 999000001, Amount: 1},
+			{Slot: 66, Template: 590701345, Amount: 2},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bag, err := inventory.ReadBag(raw)
+	if err != nil {
+		t.Fatalf("ReadBag failed: %v", err)
+	}
+	seenSlots := map[uint16]bool{}
+	var slot65, slot66, unwrappedBox inventory.BagItem
+	for _, it := range bag.Items {
+		if seenSlots[it.Slot] {
+			t.Fatalf("duplicate Space 0 slot %d after ReadBag unwrap: %+v", it.Slot, bag.Items)
+		}
+		seenSlots[it.Slot] = true
+		if it.Slot == 65 {
+			slot65 = it
+		}
+		if it.Slot == 66 {
+			slot66 = it
+		}
+		if it.Template == 10325991 {
+			unwrappedBox = it
+		}
+	}
+	if slot65.Template != 999000001 || slot65.Amount != 1 {
+		t.Fatalf("slot 65 clobbered: %+v", slot65)
+	}
+	if slot66.Template != 590701345 || slot66.Amount != 12 {
+		t.Fatalf("slot 66 merged amount = (%d, %d), want (590701345, 12)", slot66.Template, slot66.Amount)
+	}
+	if unwrappedBox.Slot != 67 || unwrappedBox.Amount != 1 {
+		t.Fatalf("unwrapped 10325991 placed at %+v, want slot 67 amount 1", unwrappedBox)
+	}
+}

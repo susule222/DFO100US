@@ -221,3 +221,37 @@ func TestBooster10335742AndEntryAutoRedeemCharacterSlots(t *testing.T) {
 		t.Fatalf("expected second redeemStuckCharacterSlotKits call to no-op, got redeemed=%v err=%v", didRedeem2, err)
 	}
 }
+
+func TestCeraEventOpenRefusesCharacterSlotAtCapWithoutConsumingBox(t *testing.T) {
+	const testBoxTpl uint32 = 999000101
+	ceraEvent.Boxes[testBoxTpl] = catalog.BoosterBox{
+		Mode:   "bst",
+		Groups: [][]catalog.BoosterAward{{{Template: 2660239, Quantity: 1, Weight: 100000}}},
+	}
+	t.Cleanup(func() { delete(ceraEvent.Boxes, testBoxTpl) })
+
+	ctx := context.Background()
+	store, svc, role := setupBoosterTestStore(t, []inventory.BagItem{
+		{Slot: 65, Template: testBoxTpl, Amount: 1},
+	})
+	if total, _, err := store.ExpandAccountCharacterSlots(ctx, role.AccountID, storage.DefaultBaseCharacterSlots, storage.MaxPurchasableCharacterSlots); err != nil || total != storage.MaxTotalCharacterSlots {
+		t.Fatalf("ExpandAccountCharacterSlots to cap failed: total=%d err=%v", total, err)
+	}
+
+	_, _, _, applied, handled, err := tryCeraEventOpen(ctx, store, nil, svc, role.AccountID, role, 160, []byte("ev-slot-cap"), activityOpenRequest(65, 160, 0, 0), func(uint32) uint32 { return 0 })
+	if !handled || err == nil || applied {
+		t.Fatalf("expected refused event open at 100-slot cap, got handled=%v applied=%v err=%v", handled, applied, err)
+	}
+
+	reloaded, err := store.LiveCharacter(role.AccountID, role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bag, err := inventory.ReadBag(reloaded.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bag.Items) != 1 || bag.Items[0].Slot != 65 || bag.Items[0].Template != testBoxTpl || bag.Items[0].Amount != 1 {
+		t.Fatalf("event box consumed despite char-slot cap refusal: %+v", bag.Items)
+	}
+}

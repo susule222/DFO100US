@@ -328,6 +328,7 @@ func redeemStuckCharacterSlotKits(ctx context.Context, characters *character.Ser
 	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d/%d/%v", role.ID, curTotal, picks)))
 	key := fmt.Sprintf("entry-charslot-redeem/%d/%x", role.ID, sum[:8])
+	var redeemedDelta int
 	saved, applied, err := characters.Store.CommitCharacterEvent(ctx, account, role.ID, role.ConfigVersion, key, "us100-charslot-bag-redeem-v1", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
 		bagCur, e := inventory.ReadBag(cur.State)
 		if e != nil {
@@ -354,6 +355,7 @@ func redeemStuckCharacterSlotKits(ctx context.Context, characters *character.Ser
 		if e != nil {
 			return nil, nil, e
 		}
+		redeemedDelta = delta
 		receipt, e := json.Marshal(map[string]any{"redeemed": delta, "picks": picks})
 		return updated, receipt, e
 	})
@@ -364,7 +366,10 @@ func redeemStuckCharacterSlotKits(ctx context.Context, characters *character.Ser
 		total, capErr := characters.AccountMaxCharacters(account)
 		return saved, total, false, capErr
 	}
-	newTotal, _, err := characters.Store.ExpandAccountCharacterSlots(ctx, account, characters.Rules.MaxCharacters, planned)
+	if redeemedDelta <= 0 {
+		return saved, curTotal, false, nil
+	}
+	newTotal, _, err := characters.Store.ExpandAccountCharacterSlots(ctx, account, characters.Rules.MaxCharacters, redeemedDelta)
 	if err != nil {
 		return role, curTotal, false, err
 	}
