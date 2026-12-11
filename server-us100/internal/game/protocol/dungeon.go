@@ -150,20 +150,6 @@ func EnterDungeonSelectionUS100(dungeonIDs []uint16) ([]byte, error) {
 // the padded tail is unchanged from the runs that reached the transition.
 const enterSelectUS100BodyLength = 48
 
-// EnterDungeonSelectionReferenceUS is the 90 US reference's NOTI27 body, kept for
-// reference only — it is NOT what this client reads (see
-// EnterDungeonSelectionUS100 above for the shape this client's reader takes).
-func EnterDungeonSelectionReferenceUS() []byte {
-	p := add32(add32(nil, 1), 0) // mode 1, reserved 0
-	p = append(p, 0)             // no blocked hell-quest members
-	p = append(p, 0, 0)          // list2 count, list3 count
-	p = add32(p, 0)              // field_a
-	p = add16(add16(p, 0), 0)    // field_b, field_c
-	p = add32(p, 0)              // field_d
-	p = append(p, 0, 0)          // flag_e, n4 (must stay < 4)
-	return add16(p, 0)           // field_f
-}
-
 // EnterDungeonSelection is the zero-filled NOTI27 body that opens this client's
 // dungeon selection screen. Its shape is the 2.38 one and its content is
 // deliberately empty: every count the client's reader consumes is zero, so the

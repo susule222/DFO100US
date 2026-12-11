@@ -434,7 +434,7 @@ func TestSeekAndMeetNPCQuest3610AndParent3249(t *testing.T) {
 
 	// NPC 303 (Queen Maya) is in Town 42 Area 2 (royal_palace.map), not Area 1.
 	w.state.Position = storage.WorldPosition{Town: 42, Area: 1, X: 395, Y: 231}
-	if _, err := w.questInteraction([]byte{0x21, 0x00, 0x1a, 0x0e, 0x10, 0x00, 0x00, 0x00}); err == nil {
+	if _, err := w.questInteraction([]byte{0x21, 0x00, 0x1a, 0x0e, 0x00, 0x00, 0x00, 0x00}); err == nil {
 		t.Fatal("accepted Q3610 CMD 33 from wrong area 42/1")
 	}
 	w.state.Position = storage.WorldPosition{Town: 42, Area: 2, X: 704, Y: 222}
@@ -614,4 +614,109 @@ func TestRecordQuestInteractionRefusalThrottle(t *testing.T) {
 			t.Fatalf("expected immediate emit for distinct key %+v, got total=%d emit=%v", nextKey, total, emit)
 		}
 	}
+}
+
+func TestSeekAndMeetNPCQuest3269ItemFlagFromAnyArea(t *testing.T) {
+	ctx := context.Background()
+	qc, err := catalog.LoadQuests("../../configs/us100/quests.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wc, err := catalog.LoadWorld("../../configs/us100/world.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setup := func(t *testing.T, withItem bool) worldSession {
+		t.Helper()
+		store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "q3269.db")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(store.Close)
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		accID, err := store.DevelopmentAccount(ctx, "q3269-tester")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var items []inventory.BagItem
+		if withItem {
+			items = []inventory.BagItem{{Slot: 177, Template: 10164765, Amount: 1}}
+		}
+		bag := inventory.Bag{Version: "ordinary-bag-v1", Items: items}
+		err = store.Database().Mutate(func(tx *db100.Tx) error {
+			if err := tx.Put("characters", "48", map[string]any{
+				"id":             48,
+				"account_id":     accID,
+				"wire_id":        1,
+				"config_version": qc.Source.Checksum,
+				"state":          map[string]any{"inventory": bag},
+			}); err != nil {
+				return err
+			}
+			return tx.Put("character_quests", "48/3269", map[string]any{
+				"character_id":   48,
+				"quest_id":       3269,
+				"status":         "accepted",
+				"progress":       1,
+				"config_version": qc.Source.Checksum,
+				"progress_model": quest.SeekAndMeetNPC,
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		role, err := store.LiveCharacter(accID, 48)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := worldSession{
+			role:    role,
+			service: &world.Service{Store: store, Catalog: wc},
+			quests:  &quest.Service{Store: store, Catalog: qc},
+		}
+		w.state.Position = storage.WorldPosition{Town: 41, Area: 1, X: 842, Y: 175}
+		return w
+	}
+
+	t.Run("with required item in another town area", func(t *testing.T) {
+		w := setup(t, true)
+		// Flagless CMD 33 (p[4] == 0) still requires standing in NPC 13's town area.
+		if _, err := w.questInteraction([]byte{0x21, 0x00, 0xc5, 0x0c, 0x00, 0x00, 0x00, 0x00}); err == nil {
+			t.Fatal("accepted flagless Q3269 CMD 33 from Town 41/1 without NPC 13")
+		}
+		// Live captured flagged CMD 33 (2100c50c10000000) settles remaining=0 when item is held.
+		pkts, err := w.questInteraction([]byte{0x21, 0x00, 0xc5, 0x0c, 0x10, 0x00, 0x00, 0x00})
+		if err != nil {
+			t.Fatalf("flagged Q3269 CMD 33 failed: %v", err)
+		}
+		if len(pkts) != 1 || pkts[0].Kind != 0 || pkts[0].ID != 291 || !hasQuestTrigger(pkts[0].Payload, 3269, 0) {
+			t.Fatalf("unexpected packets for Q3269 CMD 33: %+v", pkts)
+		}
+		active, err := w.quests.Active(ctx, w.role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found bool
+		for _, q := range active {
+			if q.ID == 3269 {
+				found = true
+				if q.Progress != 0 {
+					t.Fatalf("Q3269 progress = %d, want 0", q.Progress)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("Q3269 missing from active ledger: %+v", active)
+		}
+	})
+
+	t.Run("without required item", func(t *testing.T) {
+		w := setup(t, false)
+		if _, err := w.questInteraction([]byte{0x21, 0x00, 0xc5, 0x0c, 0x10, 0x00, 0x00, 0x00}); err == nil {
+			t.Fatal("settled Q3269 CMD 33 without required item 10164765")
+		}
+	})
 }

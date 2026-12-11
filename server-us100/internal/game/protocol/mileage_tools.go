@@ -108,11 +108,17 @@ func EquipmentTextureChangeSuccess() []byte {
 }
 
 // AvatarOptionChangeRequest decodes CMD 451 (0x1c3, 13 bytes padded to 16).
+// Live wire layout (verified from 0x143b22b10..0x143b22c25 & events.jsonl):
+//   [0..1]  u16 TicketSlot (Space 0 bag slot)
+//   [2..5]  u32 TicketTemplate
+//   [6..7]  u16 AvatarSlot (Space 1 avatar inventory slot)
+//   [8..11] u32 AvatarTemplate
+//   [12]    u8  SelectedOption
 type AvatarOptionChangeRequest struct {
-	AvatarSlot     uint16
-	AvatarTemplate uint32
 	TicketSlot     uint16
 	TicketTemplate uint32
+	AvatarSlot     uint16
+	AvatarTemplate uint32
 	SelectedOption byte
 }
 
@@ -123,10 +129,10 @@ func DecodeAvatarOptionChange(p []byte) (AvatarOptionChangeRequest, error) {
 		return r, fmt.Errorf("avatar option change packet too short: %d", len(p))
 	}
 	r = AvatarOptionChangeRequest{
-		AvatarSlot:     binary.LittleEndian.Uint16(p[0:]),
-		AvatarTemplate: binary.LittleEndian.Uint32(p[2:]),
-		TicketSlot:     binary.LittleEndian.Uint16(p[6:]),
-		TicketTemplate: binary.LittleEndian.Uint32(p[8:]),
+		TicketSlot:     binary.LittleEndian.Uint16(p[0:]),
+		TicketTemplate: binary.LittleEndian.Uint32(p[2:]),
+		AvatarSlot:     binary.LittleEndian.Uint16(p[6:]),
+		AvatarTemplate: binary.LittleEndian.Uint32(p[8:]),
 		SelectedOption: p[12],
 	}
 	if r.AvatarTemplate == 0 || r.TicketTemplate == 0 {

@@ -7,16 +7,13 @@ import (
 
 // CMD44 uses one stackable item from a bag slot.
 //
-// Recovered from this build, not ported: the client's own sender writes
-// u16, u8, u32, u32, u32 through the calibrated field writers (u8 146d75cc0,
-// u16 146d76180, u32 146d75ce0) after begin-command 146d746e0 with edx=44,
-// giving a 15-byte body padded to 16. Its registered class1 handler
-// 14529fd70 takes the success flag as an argument (test dl,dl) and then reads
-// u16, u8, u32, u32 on the success path and u8, u32, u32 on the failure path.
-//
-// The same shape is documented in the supplied 90 reference as
-// "i16 slot | u8 list | i32 instance | i32 item | u32 reserved", which is how
-// the field names below are assigned; the widths and order are this client's.
+// Recovered from DFO_unpacked.exe: the ACK 44 handler 0x1434cd300 (registered
+// at 0x1434cf267 via 0x143a4e910 with id 0x2c) branches on the leading result
+// byte (test dl, dl):
+//   - success (0x1434cd35d..0x1434cd3a8): u16 slot, u8 list, u32 instance, u32 template
+//   - failure (0x1434cd804..0x1434cd846): u8 list, u32 instance, u32 template
+// Both paths pass the (instance, template) pair to the same lookup/validator
+// 0x14386f500(instance, template).
 type UseStackableRequest struct {
 	Slot     uint16
 	List     byte
@@ -44,10 +41,9 @@ func DecodeUseStackable(p []byte) (UseStackableRequest, error) {
 	return r, nil
 }
 
-// UseStackableSuccess echoes the consumed slot back. Handler 14529fd70's
-// success path reads u16 slot, u8 list, u32 instance, u32 item after the
-// framework has consumed the success flag, so the body is that flag plus
-// eleven bytes.
+// UseStackableSuccess echoes the consumed slot back. ACK 44 handler 0x1434cd300
+// (registered at 0x1434cf267) reads u16 slot, u8 list, u32 instance, u32 template
+// at 0x1434cd35d..0x1434cd3a8 and verifies the pair via 0x14386f500(instance, template).
 //
 // The recovery effect itself is applied by the client: the native success path
 // carries no amount or restored value, so the server owns the durable
@@ -61,13 +57,11 @@ func UseStackableSuccess(r UseStackableRequest) ([]byte, error) {
 	return add32(p, r.Template), nil
 }
 
-// UseStackableRefused is the failure shape: handler 14529fd70's failure path
-// reads u8 then two u32 after the flag. The reference names that order as
-// list, item, instance — the client's read sequence alone cannot distinguish
-// the two u32 fields, so this follows the reference and is the one field
-// ordering here that a capture should still confirm.
+// UseStackableRefused is the failure shape: ACK 44 handler 0x1434cd300's failure
+// branch (0x1434cd804..0x1434cd846) reads u8 list, u32 instance, u32 template
+// and calls the same 0x14386f500(instance, template) check as the success path.
 func UseStackableRefused(r UseStackableRequest) []byte {
 	p := append([]byte{0}, r.List)
-	p = add32(p, r.Template)
-	return add32(p, r.Instance)
+	p = add32(p, r.Instance)
+	return add32(p, r.Template)
 }

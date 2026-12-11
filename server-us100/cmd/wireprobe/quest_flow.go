@@ -277,7 +277,10 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		if w.activeDungeon != nil {
 			return nil, fmt.Errorf("NPC interaction requires an owned town character")
 		}
-		if !npcPresentInArea(en.NPC) {
+		// Client fn 0x1431aad37 sends sub-slot flag 0x10/0x20/0x40 (live Q3269 capture
+		// 2100c50c10000000 at Town 41/1) as soon as required quest items are held, without
+		// standing in the target NPC's area; SettleSeekAndMeetNPC still verifies bag items.
+		if p[4] == 0 && !npcPresentInArea(en.NPC) {
 			return nil, fmt.Errorf("quest NPC is absent from current source area")
 		}
 		if e := w.quests.SettleSeekAndMeetNPC(ctx, w.role, id); e != nil {

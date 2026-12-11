@@ -316,10 +316,10 @@ func TestAvatarOptionChangeHandler(t *testing.T) {
 		},
 	})
 	req := make([]byte, 16)
-	binary.LittleEndian.PutUint16(req[0:], 3)
-	binary.LittleEndian.PutUint32(req[2:], 501550001)
-	binary.LittleEndian.PutUint16(req[6:], 72)
-	binary.LittleEndian.PutUint32(req[8:], 10307650)
+	binary.LittleEndian.PutUint16(req[0:], 72)
+	binary.LittleEndian.PutUint32(req[2:], 10307650)
+	binary.LittleEndian.PutUint16(req[6:], 3)
+	binary.LittleEndian.PutUint32(req[8:], 501550001)
 	req[12] = 7
 
 	plan, code, err := ws.handleAvatarOptionChange(req, append([]byte{0x01, 0xc3, 0x01, 0x01}, req...))
@@ -332,6 +332,26 @@ func TestAvatarOptionChangeHandler(t *testing.T) {
 	}
 	if !bytes.Equal(plan[1].Payload, []byte{1, 3, 0, 7}) {
 		t.Fatalf("expected ACK 451 01030007, got %x", plan[1].Payload)
+	}
+
+	// Live capture regression: 2660452 (Rare Avatar Option Change Cube) x8 at slot 80 -> avatar 42603 at slot 48 -> option 4.
+	wsLive, _ := newMileageToolTestSession(t, inventory.Bag{
+		Items: []inventory.BagItem{{Slot: 80, Template: 2660452, Amount: 8}},
+		Avatars: []inventory.BagEquipment{
+			{Slot: 48, Template: 42603, Durability: 0},
+		},
+	})
+	reqLive := []byte{0x50, 0x00, 0x64, 0x98, 0x28, 0x00, 0x30, 0x00, 0x6b, 0xa6, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00}
+	planLive, codeLive, errLive := wsLive.handleAvatarOptionChange(reqLive, append([]byte{0x01, 0xc3, 0x01, 0x02}, reqLive...))
+	if errLive != nil || codeLive != 0 || len(planLive) != 3 {
+		t.Fatalf("handleAvatarOptionChange(live) failed: code=0x%x err=%v plan=%d", codeLive, errLive, len(planLive))
+	}
+	bagLive, _ := inventory.ReadBag(wsLive.role.State)
+	if len(bagLive.Items) != 1 || bagLive.Items[0].Amount != 7 || bagLive.Avatars[0].Durability != 4 {
+		t.Fatalf("unexpected live avatar option change state: items=%+v av=%+v", bagLive.Items, bagLive.Avatars)
+	}
+	if !bytes.Equal(planLive[1].Payload, []byte{1, 0x30, 0x00, 0x04}) {
+		t.Fatalf("expected ACK 451 01300004, got %x", planLive[1].Payload)
 	}
 }
 
