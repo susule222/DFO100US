@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"dfolan/internal/catalog"
 	"dfolan/internal/character"
@@ -12,6 +13,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -311,9 +313,49 @@ func TestSelectDungeonAtFailureLeavesActiveDungeonCatalogUntouched(t *testing.T)
 
 	if _, _, err := w.selectDungeonAt(makeSelectDungeonPayload(targetID), now); !errors.Is(err, storage.ErrFatigueExhausted) {
 		t.Fatalf("expected ErrFatigueExhausted, got %v", err)
+	} else {
+		plan := w.dungeonSelectRefusalPlan(err)
+		if len(plan) != 2 || plan[0].Kind != 0 || plan[0].ID != 9 || plan[1].Kind != 1 || plan[1].ID != 16 ||
+			!bytes.Equal(plan[1].Payload, []byte{0x00, 0x16, 0x00, 0x00}) {
+			t.Fatalf("fatigue refusal plan mismatch: %+v", plan)
+		}
 	}
 	if w.activeDungeonCatalog != sentinel {
 		t.Fatalf("selectDungeonAt failure modified activeDungeonCatalog: got %p, want sentinel %p", w.activeDungeonCatalog, sentinel)
+	}
+}
+
+func TestDungeonSelectRefusalCodeAndFatiguePlan(t *testing.T) {
+	w, _ := setupScenarioTestWorld(t, 100, nil, 0)
+
+	cases := []struct {
+		name string
+		err  error
+		want uint16
+	}{
+		{"fatigue", storage.ErrFatigueExhausted, protocol.DungeonSelectErrFatigue},
+		{"daily", fmt.Errorf("daily entry limit reached"), protocol.DungeonSelectErrDailyLimit},
+		{"ticket", fmt.Errorf("missing admission ticket"), protocol.DungeonSelectErrMaterial},
+		{"stones", fmt.Errorf("insufficient wisdom stones"), protocol.DungeonSelectErrMaterial},
+		{"level", fmt.Errorf("character level too low"), protocol.DungeonSelectErrLevelTooLow},
+		{"other", fmt.Errorf("dungeon not eligible"), protocol.DungeonSelectErrIneligible},
+	}
+	for _, tc := range cases {
+		if got := dungeonSelectRefusalCode(tc.err); got != tc.want {
+			t.Fatalf("%s: dungeonSelectRefusalCode = %#x, want %#x", tc.name, got, tc.want)
+		}
+	}
+
+	fatiguePlan := w.dungeonSelectRefusalPlan(storage.ErrFatigueExhausted)
+	if len(fatiguePlan) != 2 || fatiguePlan[0].ID != 9 || fatiguePlan[1].ID != 16 ||
+		!bytes.Equal(fatiguePlan[1].Payload, []byte{0x00, 0x16, 0x00, 0x00}) {
+		t.Fatalf("fatigue refusal plan = %+v, want [NOTI 9, ACK 16 (00160000)]", fatiguePlan)
+	}
+
+	otherPlan := w.dungeonSelectRefusalPlan(fmt.Errorf("dungeon not eligible"))
+	if len(otherPlan) != 1 || otherPlan[0].ID != 16 ||
+		!bytes.Equal(otherPlan[0].Payload, []byte{0x00, 0x13, 0x00, 0x00}) {
+		t.Fatalf("non-fatigue refusal plan = %+v, want [ACK 16 (00130000)]", otherPlan)
 	}
 }
 
@@ -671,9 +713,9 @@ func TestDungeon154Q3265LayeredBossChainCompletes(t *testing.T) {
 
 	// Layered [CHANGE MAP] chain: 70138 -> 70172 -> 70173 -> 70174 (even with live scenery monsters).
 	wantLayers := []struct {
-		mapID      uint32
-		minMobs    int
-		dummyBoss  uint32
+		mapID     uint32
+		minMobs   int
+		dummyBoss uint32
 	}{
 		{mapID: 70172, minMobs: 8},
 		{mapID: 70173, minMobs: 6},

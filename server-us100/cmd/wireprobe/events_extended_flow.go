@@ -72,16 +72,16 @@ type extendedEventState struct {
 	Ev852Purchased [32]uint32 `json:"ev852_purchased,omitempty"`
 
 	// Event 516: New Arad Pass
-	Ev516XP            uint32    `json:"ev516_xp,omitempty"`
-	Ev516TierSet       bool      `json:"ev516_tier_set,omitempty"`
-	Ev516Tier          uint8     `json:"ev516_tier,omitempty"` // 0=Free, 1=Plus, 2=Royal
-	Ev516RoyalSelector uint32    `json:"ev516_royal_selector,omitempty"`
-	Ev516RoyalSelected bool      `json:"ev516_royal_selected,omitempty"`
-	Ev516RoyalChanged  bool      `json:"ev516_royal_changed,omitempty"`
-	Ev516DailyDay      string    `json:"ev516_daily_day,omitempty"`
-	Ev516DailyClaimed  bool      `json:"ev516_daily_claimed,omitempty"`
-	Ev516RentalClaimed bool      `json:"ev516_rental_claimed,omitempty"`
-	Ev516RentalCount   uint8     `json:"ev516_rental_count,omitempty"` // 0=unclaimed, 1=initial claimed (1 repeat left), 2=exhausted
+	Ev516XP                 uint32    `json:"ev516_xp,omitempty"`
+	Ev516TierSet            bool      `json:"ev516_tier_set,omitempty"`
+	Ev516Tier               uint8     `json:"ev516_tier,omitempty"` // 0=Free, 1=Plus, 2=Royal
+	Ev516RoyalSelector      uint32    `json:"ev516_royal_selector,omitempty"`
+	Ev516RoyalSelected      bool      `json:"ev516_royal_selected,omitempty"`
+	Ev516RoyalChanged       bool      `json:"ev516_royal_changed,omitempty"`
+	Ev516DailyDay           string    `json:"ev516_daily_day,omitempty"`
+	Ev516DailyClaimed       bool      `json:"ev516_daily_claimed,omitempty"`
+	Ev516RentalClaimed      bool      `json:"ev516_rental_claimed,omitempty"`
+	Ev516RentalCount        uint8     `json:"ev516_rental_count,omitempty"` // 0=unclaimed, 1=initial claimed (1 repeat left), 2=exhausted
 	Ev516FreeMask           uint64    `json:"ev516_free_mask,omitempty"`
 	Ev516PlusMask           uint64    `json:"ev516_plus_mask,omitempty"`
 	Ev516RoyalMask          uint64    `json:"ev516_royal_mask,omitempty"`
@@ -142,25 +142,25 @@ type ev519TierReward struct {
 }
 
 const (
-	ev599DailyTargetSec   uint32 = 1800
-	ev599WeekdayTargetSec uint32 = 3600
-	ev620WeeklyTargetSec  uint32 = 7200
-	ev511FlyerItem        uint32 = 50061837
-	ev511TicketItem       uint32 = 50061818
-	ev511EncoreFlyerCost  uint32 = 4
-	ev511MaxProgress      int16  = 20
-	ev511Tier2Threshold   int16  = 15
-	ev511CooldownMaxUses  int16  = 30
-	ev518CoinItem         uint32 = 10335315
-	ev519MaterialItem     uint32 = 50009379
-	ev320GiftItem         uint32 = 590004319
-	ev502WarmGreetingItem uint32 = 50009127
+	ev599DailyTargetSec    uint32 = 1800
+	ev599WeekdayTargetSec  uint32 = 3600
+	ev620WeeklyTargetSec   uint32 = 7200
+	ev511FlyerItem         uint32 = 50061837
+	ev511TicketItem        uint32 = 50061818
+	ev511EncoreFlyerCost   uint32 = 4
+	ev511MaxProgress       int16  = 20
+	ev511Tier2Threshold    int16  = 15
+	ev511CooldownMaxUses   int16  = 30
+	ev518CoinItem          uint32 = 10335315
+	ev519MaterialItem      uint32 = 50009379
+	ev320GiftItem          uint32 = 590004319
+	ev502WarmGreetingItem  uint32 = 50009127
 	ev502BuddingSproutItem uint32 = 50009126
-	ev502WeeklyRewardItem uint32 = 50009128
-	ev502WeeklyCoinLimit  uint32 = 300
-	ev502ClearCoinGrant   uint32 = 2
-	ev502LoginTarget      uint32 = 3
-	ev502DungeonTarget    uint32 = 30
+	ev502WeeklyRewardItem  uint32 = 50009128
+	ev502WeeklyCoinLimit   uint32 = 300
+	ev502ClearCoinGrant    uint32 = 2
+	ev502LoginTarget       uint32 = 3
+	ev502DungeonTarget     uint32 = 30
 )
 
 // ev511VariousBuffBySlot maps Event 511 UI buff slots 1..14 to etc/variousbufflist.etc IDs (351..364).
@@ -199,7 +199,7 @@ const (
 
 var (
 	// Event 514 (ValentineAndWhiteDay.evt): 8 lottery rewards & 8 cumulative rewards (6 pts each)
-	ev514LotteryPool = []uint32{50062056, 50062057, 50062058, 50062059, 50062060, 50062061, 50062062, 50062063}
+	ev514LotteryPool  = []uint32{50062056, 50062057, 50062058, 50062059, 50062060, 50062061, 50062062, 50062063}
 	ev514AccumRewards = []uint32{50062077, 50062078, 50062079, 50062080, 50062081, 50062082, 50062084, 50062083}
 
 	// Event 518 (HimanStellaNewSong.evt): exact 32-node costs, limits, prerequisites, and rewards
@@ -252,8 +252,8 @@ var (
 	}
 
 	// Event 599 (AttendanceWarEvent.evt): weekday index 0=Sun..6=Sat -> reward template
-	ev599DailyReward     = eventRewardItem{Template: 10331880, Count: 1}
-	ev599WeekdayRewards  = [7]uint32{10331884, 10331885, 10331886, 10331887, 10331881, 10331882, 10331883}
+	ev599DailyReward    = eventRewardItem{Template: 10331880, Count: 1}
+	ev599WeekdayRewards = [7]uint32{10331884, 10331885, 10331886, 10331887, 10331881, 10331882, 10331883}
 
 	// Event 615 (JarShopEvent.evt): coin + weighted pools (0..3) + draw count milestones (5/15/30/45/60)
 	ev615CoinItem uint32 = 50061226
@@ -2043,7 +2043,7 @@ func (w *worldSession) handleExtendedEventCommand(
 					}
 					for slot := uint32(1); slot <= 5; slot++ {
 						reqLv := slot * 10
-						if uint32(lv) >= reqLv && (st.Ext.Ev516RoyalMask&(uint64(1)<<slot)) == 0 {
+						if (targetLv == 0 || reqLv == targetLv) && uint32(lv) >= reqLv && (st.Ext.Ev516RoyalMask&(uint64(1)<<slot)) == 0 {
 							pkts, err := grantItem(fmt.Sprintf("ev516_claim:2:%d", slot), "us100-ev516-reward-v1", ev516RoyalRewards[slot-1])
 							if err != nil {
 								return err

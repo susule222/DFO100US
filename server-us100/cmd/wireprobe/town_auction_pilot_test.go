@@ -188,7 +188,9 @@ func TestAuctionPilotNativeSettlementAndPersistence(t *testing.T) {
 	id := own[0].ID
 	encoded := auctionExpectAck(t, auctionNative(t, buyer, 186, 2, auctionFixtureSearch(item)), 186, true)
 	if len(encoded) != 7+protocol.AuctionRowSize || binary.LittleEndian.Uint64(encoded[7:]) != id ||
+		binary.LittleEndian.Uint32(encoded[7+0x0c:]) != 0xffffffff ||
 		binary.LittleEndian.Uint32(encoded[7+0x10:]) != 200 || binary.LittleEndian.Uint32(encoded[7+0x14:]) != 20 ||
+		encoded[7+0x18] == 0 ||
 		binary.LittleEndian.Uint32(encoded[7+0x1b:]) != item {
 		t.Fatalf("incorrect native result row: %x", encoded)
 	}
@@ -198,8 +200,14 @@ func TestAuctionPilotNativeSettlementAndPersistence(t *testing.T) {
 	if wrong := auctionExpectAck(t, auctionNative(t, buyer, 186, 3, auctionFixtureSearch(3167)), 186, true); len(wrong) != 7 {
 		t.Fatal("wrong template included in native results")
 	}
-	if own := auctionExpectAck(t, auctionNative(t, seller, 188, 4, nil), 188, true); len(own) != 3+protocol.AuctionRowSize || own[2] != 1 {
-		t.Fatal("missing seller row")
+	ownAck := auctionExpectAck(t, auctionNative(t, seller, 188, 4, nil), 188, true)
+	if len(ownAck) != 3+protocol.AuctionRowSize || ownAck[2] != 1 ||
+		binary.LittleEndian.Uint32(ownAck[3+0x08:]) != 0xffffffff ||
+		binary.LittleEndian.Uint32(ownAck[3+0x0c:]) != 200 ||
+		ownAck[3+0x1d] == 0 ||
+		binary.LittleEndian.Uint32(ownAck[3+0x20:]) != item ||
+		binary.LittleEndian.Uint32(ownAck[3+0x108:]) != 20 {
+		t.Fatalf("invalid seller row layout: %x", ownAck)
 	}
 	if _, err := store.DeleteCharacter(ctx, a, 0, "Seller"); err == nil {
 		t.Fatal("could delete role with escrowed items")
@@ -566,5 +574,94 @@ func TestAuctionPilotSupportsLargeMaterialStack(t *testing.T) {
 	bb := auctionFixtureBag(t, buyer)
 	if len(bb.Items) != 1 || bb.Items[0].Amount != 3700 {
 		t.Fatalf("buyer merged material stack = %+v, want single stack of 3700", bb.Items)
+	}
+}
+
+func TestAuctionSellerListLayoutAndTradeHistoryCMD1839(t *testing.T) {
+	const item = 3166
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "history_seller.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	a := auctionFixtureAccount(t, store, "test_history")
+	seller := auctionFixtureActor(t, store, a, "Seller", inventory.Bag{
+		Gold:  1000,
+		Items: []inventory.BagItem{{Slot: 121, Template: item, Amount: 10}},
+	})
+	buyer := auctionFixtureActor(t, store, a, "Buyer", inventory.Bag{Gold: 200000})
+
+	// List 5 units at 11133 each (55665 total) — mirrors user's live screenshot scenario.
+	auctionExpectAck(t, auctionNative(t, seller, 183, 1, auctionFixtureList(item, 5, 11133)), 183, true)
+	own := auctionExpectAck(t, auctionNative(t, seller, 188, 2, nil), 188, true)
+	if len(own) != 3+protocol.AuctionRowSize || own[2] != 1 {
+		t.Fatalf("ACK 188 length mismatch: %x", own)
+	}
+	row := own[3:]
+	if gotBid := binary.LittleEndian.Uint32(row[0x08:]); gotBid != 0xffffffff {
+		t.Fatalf("ACK 188 BidPrice = %#x, want 0xffffffff", gotBid)
+	}
+	if gotBuyout := binary.LittleEndian.Uint32(row[0x0c:]); gotBuyout != 55665 {
+		t.Fatalf("ACK 188 BuyoutPrice = %d, want 55665", gotBuyout)
+	}
+	if row[0x1d] == 0 {
+		t.Fatalf("ACK 188 RemainingHours = 0, want > 0")
+	}
+	if gotTmpl := binary.LittleEndian.Uint32(row[0x20:]); gotTmpl != item {
+		t.Fatalf("ACK 188 Item template = %d, want %d", gotTmpl, item)
+	}
+	if gotCount := binary.LittleEndian.Uint32(row[0x108:]); gotCount != 5 {
+		t.Fatalf("ACK 188 Count at +0x108 = %d, want 5", gotCount)
+	}
+
+	offerID := binary.LittleEndian.Uint64(row[0:])
+	auctionExpectAck(t, auctionNative(t, buyer, 334, 3, auctionFixtureBuy(33399, 3, offerID, item)), 334, true)
+
+	// Verify Tab 3 History (CMD 1839 -> ACK 1839) on both seller (TradeKind=0) and buyer (TradeKind=1).
+	sHist := auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionHistoryList, 4, nil), protocol.CmdAuctionHistoryList, true)
+	if len(sHist) != 2+protocol.AuctionRowSize || sHist[1] != 1 {
+		t.Fatalf("seller ACK 1839 = %x", sHist)
+	}
+	shRow := sHist[2:]
+	if shRow[0x16] != 0 || binary.LittleEndian.Uint32(shRow[0x18:]) != 33399 ||
+		binary.LittleEndian.Uint32(shRow[0x1c:]) != 3 || binary.LittleEndian.Uint32(shRow[0x24:]) != 11133 ||
+		binary.LittleEndian.Uint32(shRow[0x2a:]) != item {
+		t.Fatalf("unexpected seller HistoryRow: %x", shRow[:0x40])
+	}
+
+	bHist := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionHistoryList, 5, nil), protocol.CmdAuctionHistoryList, true)
+	if len(bHist) != 2+protocol.AuctionRowSize || bHist[1] != 1 {
+		t.Fatalf("buyer ACK 1839 = %x", bHist)
+	}
+	bhRow := bHist[2:]
+	if bhRow[0x16] != 1 || binary.LittleEndian.Uint32(bhRow[0x18:]) != 33399 ||
+		binary.LittleEndian.Uint32(bhRow[0x1c:]) != 3 || binary.LittleEndian.Uint32(bhRow[0x24:]) != 11133 {
+		t.Fatalf("unexpected buyer HistoryRow: %x", bhRow[:0x40])
+	}
+
+	// Clicking a history row sends CMD 1840 with the history row ID -> ACK 1840 tuple [total, count, unitPrice].
+	histID := binary.LittleEndian.Uint64(bhRow[0:])
+	det := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionBulkBuy, 6, binary.LittleEndian.AppendUint64(nil, histID)), protocol.CmdAuctionBulkBuy, true)
+	if len(det) != 1+8+2+1+12 || det[11] != 1 ||
+		binary.LittleEndian.Uint32(det[12:]) != 33399 ||
+		binary.LittleEndian.Uint32(det[16:]) != 3 ||
+		binary.LittleEndian.Uint32(det[20:]) != 11133 {
+		t.Fatalf("CMD 1840 history detail ACK invalid: %x", det)
+	}
+
+	// Bookmarks CMD 1837 / CMD 1838.
+	bmReq := binary.LittleEndian.AppendUint32(nil, item)
+	bmReq = append(bmReq, 0, 0, 0, 0)
+	auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionBookmarkAdd, 7, bmReq), protocol.CmdAuctionBookmarkAdd, true)
+	marks, err := store.TownAuctionBookmarks(ctx, buyer.account, buyer.role.ID)
+	if err != nil || len(marks) != 1 || marks[0] != item {
+		t.Fatalf("bookmarks after add = (%+v, %v)", marks, err)
+	}
+	auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionBookmarkDel, 8, bmReq), protocol.CmdAuctionBookmarkDel, true)
+	marks, err = store.TownAuctionBookmarks(ctx, buyer.account, buyer.role.ID)
+	if err != nil || len(marks) != 0 {
+		t.Fatalf("bookmarks after delete = (%+v, %v)", marks, err)
 	}
 }

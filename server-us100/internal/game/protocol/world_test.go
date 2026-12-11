@@ -54,3 +54,17 @@ func TestAreaChangeLiveSeriaSameTownWarpTail6(t *testing.T) {
 		t.Fatalf("IsSeriaWarpTail mismatch")
 	}
 }
+
+func TestUserMove(t *testing.T) {
+	p, err := UserMove(20001, 450, 260, 1, 0)
+	if err != nil {
+		t.Fatalf("UserMove: %v", err)
+	}
+	// actor=20001 (0x4e21 -> 21 4e), x=450 (0x01c2 -> c2 01), y=260 (0x0104 -> 04 01), motion=1, default speed=100 (0x0064 -> 64 00)
+	if got := hex.EncodeToString(p); got != "214ec2010401016400" {
+		t.Fatalf("UserMove = %s, want 214ec2010401016400", got)
+	}
+	if _, err := UserMove(0, 100, 100, 1, 100); err == nil {
+		t.Fatal("expected error for actor 0")
+	}
+}

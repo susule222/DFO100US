@@ -160,7 +160,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		protocol.NotiEv519PresentMintai: 72,
 		protocol.NotiEv599AttendanceWar: 14,
 		protocol.NotiEv615JarShop:       28,
-		protocol.NotiEv620WeeklyTime:     8,
+		protocol.NotiEv620WeeklyTime:    8,
 		protocol.NotiEv878Birthday17th:  164,
 		protocol.NotiAradPassMain:       protocol.AradPassStatusBytes,
 		protocol.NotiAradPassExtra:      protocol.AradPassAuxBytes,
@@ -2011,5 +2011,166 @@ func TestAradAndBlitzPassAllMissionHooks(t *testing.T) {
 	}
 	if !sawLvl802 {
 		t.Fatalf("expected NOTI 2104 with Season[0]=1, Season[4]=1, Season[5]=1 on Lv30 levelup, got %+v", lvlPkts)
+	}
+}
+
+func TestEv516IndividualRoyalTrackClaim(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev516_royal_claim.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev516-royal-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "RoyalPassHero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+	now := time.Date(2026, 12, 11, 17, 0, 0, 0, time.Local)
+
+	st := w.loadEventUIState(now)
+	st.Ext.Ev516TierSet = true
+	st.Ext.Ev516Tier = 2
+	st.Ext.Ev516XP = ev516LevelXP[19] // Lv.20
+	if err := w.saveEventUIState(st); err != nil {
+		t.Fatalf("saveEventUIState: %v", err)
+	}
+
+	makeClaim16 := func(track, lv uint32) []byte {
+		var p [16]byte
+		binary.LittleEndian.PutUint32(p[0:4], protocol.EventIDAradPass)
+		binary.LittleEndian.PutUint32(p[4:8], track)
+		binary.LittleEndian.PutUint32(p[8:12], lv)
+		return p[:]
+	}
+	assertPackets := func(label string, pkts []outboundPacket) protocol.AradPassStatus {
+		t.Helper()
+		var hasAck, hasInv bool
+		var status *protocol.AradPassStatus
+		for _, p := range pkts {
+			if p.Kind == 1 && p.ID == protocol.CmdEventAction && p.Name == "event_516_claim_ack" {
+				hasAck = true
+			}
+			if p.Kind == 0 && p.ID == 14 && p.Name == "activity_reward_inventory" {
+				hasInv = true
+			}
+			if p.Kind == 0 && p.ID == protocol.NotiAradPassMain {
+				decoded, derr := protocol.DecodeAradPassStatus(p.Payload)
+				if derr != nil {
+					t.Fatalf("%s decode NOTI 2216: %v", label, derr)
+				}
+				status = &decoded
+			}
+		}
+		if !hasAck || !hasInv || status == nil {
+			t.Fatalf("%s missing expected packets (ack=%v inv=%v status=%v): %+v", label, hasAck, hasInv, status != nil, pkts)
+		}
+		return *status
+	}
+
+	// 1. Live 16-byte CMD 680 [516, 2, 10]: claims only Royal slot 1 (Lv.10: 10338325 x3).
+	pkts10, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeClaim16(2, 10), now)
+	if err != nil {
+		t.Fatalf("CMD 680 [516, 2, 10] err: %v", err)
+	}
+	s10 := assertPackets("royal Lv.10", pkts10)
+	if c1, err := s10.RewardClaimed(protocol.LegacyPassRewardSlot{Track: 2, Slot: 1}); err != nil || !c1 {
+		t.Fatalf("royal slot 1 expected claimed: c1=%v err=%v", c1, err)
+	}
+	if c2, err := s10.RewardClaimed(protocol.LegacyPassRewardSlot{Track: 2, Slot: 2}); err != nil || c2 {
+		t.Fatalf("royal slot 2 must remain unclaimed after Lv.10 claim: c2=%v err=%v", c2, err)
+	}
+	if got := w.loadEventUIState(now).Ext.Ev516RoyalMask; got != (uint64(1) << 1) {
+		t.Fatalf("expected Ev516RoyalMask=%#x, got %#x", uint64(1)<<1, got)
+	}
+
+	// 2. Claim Royal Lv.20 individually: CMD 680 [516, 2, 20] -> grants 10338249 x1 and sets slot 2.
+	pkts20, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeClaim16(2, 20), now)
+	if err != nil {
+		t.Fatalf("CMD 680 [516, 2, 20] err: %v", err)
+	}
+	s20 := assertPackets("royal Lv.20", pkts20)
+	if c2, err := s20.RewardClaimed(protocol.LegacyPassRewardSlot{Track: 2, Slot: 2}); err != nil || !c2 {
+		t.Fatalf("royal slot 2 expected claimed: c2=%v err=%v", c2, err)
+	}
+	if got, want := w.loadEventUIState(now).Ext.Ev516RoyalMask, uint64((1<<1)|(1<<2)); got != want {
+		t.Fatalf("expected Ev516RoyalMask=%#x, got %#x", want, got)
+	}
+
+	// 3. Bump XP to Lv.30 and send batch CMD 680 [516, 2, 0] -> claims Royal slot 3 (10338327 x1).
+	st30 := w.loadEventUIState(now)
+	st30.Ext.Ev516XP = ev516LevelXP[29]
+	if err := w.saveEventUIState(st30); err != nil {
+		t.Fatalf("saveEventUIState Lv.30: %v", err)
+	}
+	pktsBatch, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeClaim16(2, 0), now)
+	if err != nil {
+		t.Fatalf("CMD 680 [516, 2, 0] err: %v", err)
+	}
+	s30 := assertPackets("royal batch Lv.30", pktsBatch)
+	if c3, err := s30.RewardClaimed(protocol.LegacyPassRewardSlot{Track: 2, Slot: 3}); err != nil || !c3 {
+		t.Fatalf("royal slot 3 expected claimed: c3=%v err=%v", c3, err)
+	}
+	if got, want := w.loadEventUIState(now).Ext.Ev516RoyalMask, uint64((1<<1)|(1<<2)|(1<<3)); got != want {
+		t.Fatalf("expected Ev516RoyalMask=%#x, got %#x", want, got)
+	}
+
+	// Verify granted item quantities in character bag.
+	reloaded, err := store.LiveCharacter(acctID, role.ID)
+	if err != nil {
+		t.Fatalf("LiveCharacter: %v", err)
+	}
+	bag, err := inventory.ReadBag(reloaded.State)
+	if err != nil {
+		t.Fatalf("ReadBag: %v", err)
+	}
+	counts := map[uint32]uint32{}
+	for _, it := range bag.Items {
+		counts[it.Template] += it.Amount
+	}
+	if counts[10338325] != 3 || counts[10338249] != 1 || counts[10338327] != 1 {
+		t.Fatalf("unexpected Royal bag counts: got %+v, want {10338325:3 10338249:1 10338327:1}", counts)
 	}
 }

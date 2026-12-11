@@ -28,6 +28,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -1459,6 +1460,7 @@ func main() {
 		defer netMetrics.ConnectionsActive.Add(-1)
 
 		bootstrapped := false
+		var bootstrappedAtomic atomic.Bool
 		// Per-command body sample counters for this connection.
 		bodySamples := map[uint16]int{}
 		// Per-command counters for unimplemented high-frequency frames that
@@ -1477,7 +1479,7 @@ func main() {
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, ai: &worldAIState{}}
 			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
 			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
 				ov := legacyPreviewPolicy
@@ -1658,6 +1660,29 @@ func main() {
 			return
 		}
 		event(map[string]any{"kind": "server_frame", "peer": peer, "channel_id": chID, "hex": hex.EncodeToString(chRaw)})
+		if worldState != nil {
+			aiMoveStop := make(chan struct{})
+			defer close(aiMoveStop)
+			go func() {
+				ticker := time.NewTicker(1800 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-aiMoveStop:
+						return
+					case nowTick := <-ticker.C:
+						if !bootstrappedAtomic.Load() {
+							continue
+						}
+						for _, pkt := range worldState.tickTownAIMovement(nowTick) {
+							if err := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+								return
+							}
+						}
+					}
+				}
+			}()
+		}
 		var notice chan struct{}
 		var input <-chan gmInput
 		if *gmDir != "" {
@@ -3894,10 +3919,23 @@ func main() {
 						}
 						continue
 					}
+					if frame.ID == 16 {
+						for _, pkt := range worldState.dungeonSelectRefusalPlan(e) {
+							if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
+								return
+							}
+						}
+						continue
+					}
 					if frame.ID == 72 {
 						if request, err := protocol.DecodeSettlementExit(plaintext); err == nil {
 							if sendPayload(1, 72, protocol.SettlementExitRefused(request.Option)) != nil {
 								return
+							}
+							if errors.Is(e, storage.ErrFatigueExhausted) {
+								if sendPayload(1, 16, protocol.DungeonSelectRefused(protocol.DungeonSelectErrFatigue, 0)) != nil {
+									return
+								}
 							}
 						}
 						continue
@@ -4043,6 +4081,38 @@ func main() {
 				}
 				if e := worldState.handleSeriaReturnTown(sendPayload, event); e != nil {
 					event(map[string]any{"kind": "world_error", "id": frame.ID, "error": e.Error()})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == 10 || frame.ID == 11 || frame.ID == 12 || frame.ID == 13) {
+				if worldState.role.ID == 0 {
+					continue
+				}
+				if !verified {
+					event(map[string]any{"kind": "party_request_rejected", "id": frame.ID, "reason": "checksum failed"})
+					continue
+				}
+				var out []outboundPacket
+				var err error
+				switch frame.ID {
+				case 10:
+					out, err = worldState.handlePeerRequest(plaintext)
+				case 11:
+					out, err = worldState.handlePeerResponse(plaintext)
+				case 12:
+					out, err = worldState.handlePartyCreate(plaintext)
+				case 13:
+					out, err = worldState.handlePartyLeaveOrKick(plaintext)
+				}
+				if err != nil {
+					event(map[string]any{"kind": "party_request_error", "id": frame.ID, "error": err.Error()})
+					continue
+				}
+				for _, pkt := range out {
+					if sendErr := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); sendErr != nil {
+						event(map[string]any{"kind": "party_response_error", "id": frame.ID, "error": sendErr.Error()})
+						break
+					}
 				}
 				continue
 			}
@@ -4718,6 +4788,23 @@ func main() {
 					plan.ItemLocks = locksBody
 				}
 				packets := plan.packets()
+				if worldState != nil {
+					if aiInfos, aiErr := worldState.townAIUserInfoPackets(); aiErr == nil && len(aiInfos) > 0 {
+						spliced := make([]outboundPacket, 0, len(packets)+len(aiInfos))
+						inserted := false
+						for _, pkt := range packets {
+							if !inserted && pkt.Kind == 0 && pkt.ID == 24 {
+								spliced = append(spliced, aiInfos...)
+								inserted = true
+							}
+							spliced = append(spliced, pkt)
+						}
+						if !inserted {
+							spliced = append(spliced, aiInfos...)
+						}
+						packets = spliced
+					}
+				}
 				if entryBag, berr := inventory.ReadBag(role.State); berr == nil && entryBag.ExpandedAvatarSlots > 0 {
 					packets = append(packets, outboundPacket{"avatar_inventory_expanded_restored", 0, 66, protocol.AvatarInventoryExpandNoti(entryBag.AvatarNotiExpandedSlots())})
 				}
@@ -5119,6 +5206,7 @@ func main() {
 				event(map[string]any{"kind": "server_response", "peer": peer, "id": frame.ID, "hex": hex.EncodeToString(response)})
 				if frame.ID == dnfpb.CmdLogin {
 					bootstrapped = true
+					bootstrappedAtomic.Store(true)
 				}
 			} else if frame.Type == wire.PacketKindCmd && handshakeRouter.HasRoute(wire.PacketKindCmd, frame.ID) {
 				pkt := network.Packet{
@@ -5137,6 +5225,7 @@ func main() {
 				event(map[string]any{"kind": "server_response", "peer": peer, "id": frame.ID, "dynamic": true})
 				if frame.ID == dnfpb.CmdLogin {
 					bootstrapped = true
+					bootstrappedAtomic.Store(true)
 				}
 			}
 		}

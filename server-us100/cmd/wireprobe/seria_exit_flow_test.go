@@ -94,7 +94,14 @@ func TestSeriaBottomExitFlow(t *testing.T) {
 	if ws.state.Position.Town != 40 || ws.state.Position.Area != 0 || ws.state.Position.Return != nil {
 		t.Fatalf("unexpected post-exit position: %+v", ws.state.Position)
 	}
-	if len(sent) < 3 || sent[0].ID != 36 || sent[0].Payload[0] != 1 || sent[1].Kind != 0 || sent[1].ID != 23 || sent[2].Kind != 0 || sent[2].ID != 24 {
-		t.Fatalf("expected ACK 36 success + NOTI 23 + NOTI 24, got: %+v", sent)
+	if len(sent) < 3 || sent[0].ID != 36 || sent[0].Payload[0] != 1 || sent[1].Kind != 0 || sent[1].ID != 23 {
+		t.Fatalf("expected ACK 36 success + NOTI 23, got: %+v", sent)
+	}
+	i := 2
+	for i < len(sent) && sent[i].Kind == 0 && sent[i].ID == 2 { // Town AI NOTI 2 user info
+		i++
+	}
+	if i >= len(sent) || sent[i].Kind != 0 || sent[i].ID != 24 {
+		t.Fatalf("expected ACK 36 + NOTI 23 + [Town AI NOTI 2...] + NOTI 24, got: %+v", sent)
 	}
 }

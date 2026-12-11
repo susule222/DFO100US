@@ -78,7 +78,7 @@ func TestAradPassClaimIntentRejectsNonClaimActions(t *testing.T) {
 		{"royal-all", 680, 516, 2, 0, 16, false, true},
 		{"free-level", 680, 516, 0, 3, 12, false, true},
 		{"plus-level", 680, 516, 1, 4, 16, false, true},
-		{"unknown-individual-royal", 680, 516, 2, 1, 12, false, false},
+		{"royal-level", 680, 516, 2, 10, 16, false, true},
 		{"unknown-action", 680, 516, 3, 0, 12, false, false},
 		{"wrong-packet-family", 681, 516, 1, 4, 12, false, false},
 		{"wrong-event", 680, 802, 0, 0, 12, false, false},

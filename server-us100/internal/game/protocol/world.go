@@ -114,3 +114,23 @@ func SeriaReturnTownSuccess(town uint32) []byte {
 func SeriaReturnTownRefused(code uint16) []byte {
 	return Refusal(code)
 }
+
+const NotiUserMove uint16 = 22
+
+// UserMove encodes NOTI 22 (0x143528ec0):
+// u16 actorID + u16 x + u16 y + u8 motion + u16 speed (defaults to 100).
+func UserMove(actor, x, y uint16, motion byte, speed uint16) ([]byte, error) {
+	if actor == 0 || actor == 65535 {
+		return nil, fmt.Errorf("invalid move actor")
+	}
+	if speed == 0 {
+		speed = 100
+	}
+	p := make([]byte, 9)
+	binary.LittleEndian.PutUint16(p[0:2], actor)
+	binary.LittleEndian.PutUint16(p[2:4], x)
+	binary.LittleEndian.PutUint16(p[4:6], y)
+	p[6] = motion
+	binary.LittleEndian.PutUint16(p[7:9], speed)
+	return p, nil
+}

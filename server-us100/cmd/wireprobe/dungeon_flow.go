@@ -13,6 +13,7 @@ import (
 	"dfolan/internal/storage"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -602,9 +603,9 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	if e := w.checkTownGate(); e != nil {
 		return nil, nil, e
 	}
-	if w.soloPartyReady && r.Party == 1 {
-		// This connection owns the single-member bootstrap party. The dungeon
-		// domain remains solo; never normalize arbitrary party IDs.
+	if (w.soloPartyReady || w.hasAIParty()) && r.Party == 1 {
+		// This connection owns the bootstrap/AI party. The dungeon engine
+		// domain runs solo with local CAICharacter allies; never normalize arbitrary party IDs.
 		r.Party = 65535
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -665,13 +666,14 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	}
 	w.addHalloweenWisp(s, now)
 	campfirePackets := w.addCampfireEmber(s, now)
+	w.setTownAIView(false, 0, 0)
 	w.dungeonStatusSynced = false
-	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: s.Monsters})
+	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: w.appendAIAlliesForRoom(s.Monsters)})
 	if e != nil {
 		return nil, nil, e
 	}
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
-	if w.soloPartyBootstrap {
+	if w.soloPartyBootstrap || w.hasAIParty() {
 		party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
 		if e != nil {
 			return nil, nil, e
@@ -793,6 +795,17 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	if e != nil {
 		return nil, e
 	}
+	pos := w.state.Position
+	st := w.aiState()
+	st.mu.Lock()
+	st.allies = nil
+	st.viewActive = true
+	st.viewTown, st.viewArea = pos.Town, pos.Area
+	st.mu.Unlock()
+	aiInfos, e := w.townAIUserInfoPackets()
+	if e != nil {
+		return nil, e
+	}
 	area, e := w.areaPayload()
 	if e != nil {
 		return nil, e
@@ -809,7 +822,14 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	w.stopWisdomNativeArcadeTap()
 	w.wisdomEntryPermit, w.wisdomEntryRun = wisdomEntryPermit{}, ""
 	w.wisdomTerminalPickup, w.wisdomTerminalArcade = nil, nil
-	plan := []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}, {"dungeon_return_users", 0, 24, area}}
+	plan := []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}}
+	plan = append(plan, aiInfos...)
+	plan = append(plan, outboundPacket{"dungeon_return_users", 0, 24, area})
+	if partyPkt, hasParty, perr := w.townPartyRestorePacket(); perr != nil {
+		return nil, perr
+	} else if hasParty {
+		plan = append(plan, partyPkt)
+	}
 	if w.activeDungeon != nil && w.activeDungeon.CampfireSpawned {
 		plan = append(plan, w.halloweenDailySync(time.Now())...)
 	}
@@ -902,6 +922,17 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 	if e != nil {
 		return nil, e
 	}
+	st := w.aiState()
+	st.mu.Lock()
+	if _, isAlly := st.allies[uint16(r.Entity)]; isAlly {
+		delete(st.allies, uint16(r.Entity))
+		st.mu.Unlock()
+		return nil, nil
+	}
+	if _, isAllyKiller := st.allies[r.Killer]; isAllyKiller {
+		r.Killer = w.role.WireID
+	}
+	st.mu.Unlock()
 	// v2.24 reports the authored self-destructing passive object by template
 	// (13099), killer FFFF. It is not a spawned monster entity and pays no
 	// monster XP, drops, or room-clear credit.
@@ -1280,7 +1311,7 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	if next.LayerStep > w.activeDungeon.LayerStep {
 		layerMode = 1
 	}
-	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Seed: seed, Map: next.Room.Map, Monsters: next.LivingMonsters()})
+	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Seed: seed, Map: next.Room.Map, Monsters: w.appendAIAlliesForRoom(next.LivingMonsters())})
 	if e != nil {
 		return nil, nil, e
 	}
@@ -1308,4 +1339,48 @@ func (w *worldSession) toggleFatigueExpress(ctx context.Context, p []byte, now t
 		{"fatigue_express_ack", 1, protocol.CmdFatigueExpress, protocol.FatigueExpressAck(true, 0)},
 		{"fatigue_express_updated", 0, protocol.NotiFatigueExpress, protocol.FatigueExpressStatus(fp.Express, 100)},
 	}, fp.Express, nil
+}
+
+func dungeonSelectRefusalCode(err error) uint16 {
+	if errors.Is(err, storage.ErrFatigueExhausted) {
+		return protocol.DungeonSelectErrFatigue
+	}
+	if err == nil {
+		return protocol.DungeonSelectErrIneligible
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "daily"):
+		return protocol.DungeonSelectErrDailyLimit
+	case strings.Contains(lower, "ticket") || strings.Contains(lower, "material") || strings.Contains(lower, "stone"):
+		return protocol.DungeonSelectErrMaterial
+	case strings.Contains(lower, "level"):
+		return protocol.DungeonSelectErrLevelTooLow
+	default:
+		return protocol.DungeonSelectErrIneligible
+	}
+}
+
+func (w *worldSession) dungeonSelectRefusalPlan(err error) []outboundPacket {
+	code := dungeonSelectRefusalCode(err)
+	var plan []outboundPacket
+	if code == protocol.DungeonSelectErrFatigue && w != nil && w.role.WireID != 0 && w.role.WireID != 65535 {
+		// MinimalGate omits NOTI 9 during CMD 15, leaving client party slot 0 NULL
+		// on fresh logins; send SoloPartyInfoContext first so ACK 16 (0x16, slot 0)
+		// resolves the local character and displays DSTR 49061.
+		if party, perr := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx); perr == nil {
+			plan = append(plan, outboundPacket{
+				Name:    "dungeon_fatigue_party_bootstrap",
+				Kind:    0,
+				ID:      9,
+				Payload: party,
+			})
+		}
+	}
+	return append(plan, outboundPacket{
+		Name:    "dungeon_select_refused",
+		Kind:    1,
+		ID:      16,
+		Payload: protocol.DungeonSelectRefused(code, 0),
+	})
 }

@@ -328,3 +328,16 @@ func TestStartMapUS100ArbitraryTeams(t *testing.T) {
 		t.Fatalf("row 1 team bytes = %s, want 82000000", got)
 	}
 }
+
+func TestDungeonSelectRefusedUS100(t *testing.T) {
+	got := DungeonSelectRefused(DungeonSelectErrFatigue, 0)
+	want := []byte{0x00, 0x16, 0x00, 0x00}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("DungeonSelectRefused(fatigue, 0) = %x, want %x", got, want)
+	}
+	daily := DungeonSelectRefused(DungeonSelectErrDailyLimit, 2)
+	wantDaily := []byte{0x00, 0xf6, 0x00, 0x02}
+	if !bytes.Equal(daily, wantDaily) {
+		t.Fatalf("DungeonSelectRefused(daily, 2) = %x, want %x", daily, wantDaily)
+	}
+}

@@ -14,6 +14,8 @@ import (
 	"dfolan/internal/world"
 	"encoding/json"
 	"errors"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -107,6 +109,27 @@ type worldSession struct {
 	legacyBatchPreview        bool
 	legacyScheduleOverlay     *events.Policy
 	legacyNativeTraceCount    uint16 // per connection; does not reset on role switch
+
+	ai *worldAIState
+}
+
+// worldAIState is held by pointer so worldSession value copies (card_flow
+// preflight, tests) never copy a sync.Mutex and share one AI roster/party.
+type worldAIState struct {
+	mu         sync.Mutex
+	townAI     *townAIManager
+	party      []uint16
+	allies     map[uint16]uint16
+	viewActive bool
+	viewTown   uint32
+	viewArea   uint32
+}
+
+func (w *worldSession) aiState() *worldAIState {
+	if w.ai == nil {
+		w.ai = &worldAIState{}
+	}
+	return w.ai
 }
 
 func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition) error {
@@ -153,14 +176,114 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 	w.answeredQuests = nil
 	w.drops = nil
 	w.deathSent = nil
+	st := w.aiState()
+	st.mu.Lock()
+	st.party = nil
+	st.allies = nil
+	st.viewActive = true
+	st.viewTown = saved.Position.Town
+	st.viewArea = saved.Position.Area
+	w.ensureTownAILocked()
+	st.mu.Unlock()
+	w.refreshTownAIForCurrentArea()
 	return nil
+}
+
+func (w *worldSession) ensureTownAILocked() *townAIManager {
+	st := w.aiState()
+	if st.townAI != nil {
+		return st.townAI
+	}
+	var eqCat *inventory.EquipmentCatalog
+	if w.characters != nil {
+		eqCat = w.characters.Equipment
+	}
+	st.townAI = newTownAIManager(eqCat, w.professions, time.Now().UnixNano())
+	return st.townAI
+}
+
+func (w *worldSession) currentAreaWalkableAndSeria(town, area uint32) ([][4]int32, bool) {
+	if w == nil || w.service == nil {
+		return nil, false
+	}
+	a, ok := w.service.Catalog.Areas[catalog.AreaKey(town, area)]
+	if !ok {
+		return nil, false
+	}
+	isSeria := a.SeriaReturnWarp || strings.Contains(strings.ToLower(a.MapPath), "seria")
+	return a.Walkable, isSeria
+}
+
+func (w *worldSession) setTownAIView(active bool, town, area uint32) {
+	if w == nil {
+		return
+	}
+	st := w.aiState()
+	st.mu.Lock()
+	st.viewActive = active
+	st.viewTown = town
+	st.viewArea = area
+	st.mu.Unlock()
+}
+
+func (w *worldSession) refreshTownAIForCurrentArea() []*townAIPlayer {
+	if w == nil {
+		return nil
+	}
+	p := w.state.Position
+	walkable, isSeria := w.currentAreaWalkableAndSeria(p.Town, p.Area)
+	st := w.aiState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.viewActive = true
+	st.viewTown, st.viewArea = p.Town, p.Area
+	mgr := w.ensureTownAILocked()
+	return mgr.EnsureAreaPopulation(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party)
+}
+
+func (w *worldSession) townAIUserInfoPackets() ([]outboundPacket, error) {
+	if w == nil {
+		return nil, nil
+	}
+	p := w.state.Position
+	walkable, isSeria := w.currentAreaWalkableAndSeria(p.Town, p.Area)
+	st := w.aiState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	mgr := w.ensureTownAILocked()
+	visible := mgr.EnsureAreaPopulation(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party)
+	return mgr.UserInfoPackets(visible, w.channelCtx)
+}
+
+func (w *worldSession) tickTownAIMovement(now time.Time) []outboundPacket {
+	if w == nil {
+		return nil
+	}
+	st := w.ai
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.viewActive || st.townAI == nil {
+		return nil
+	}
+	walkable, isSeria := w.currentAreaWalkableAndSeria(st.viewTown, st.viewArea)
+	return st.townAI.TickMovement(st.viewTown, st.viewArea, walkable, isSeria, st.party, now)
 }
 func (w *worldSession) questAccess() world.QuestAccess {
 	return world.QuestAccess{Account: w.account, Character: w.role.ID}
 }
 func (w *worldSession) areaPayload() ([]byte, error) {
 	p := w.state.Position
-	return protocol.AreaUsers(p.Town, p.Area, []protocol.AreaUser{{ActorServerID: w.role.WireID, X: p.X, Y: p.Y, Flags: w.flags}})
+	player := protocol.AreaUser{ActorServerID: w.role.WireID, X: p.X, Y: p.Y, Flags: w.flags}
+	walkable, isSeria := w.currentAreaWalkableAndSeria(p.Town, p.Area)
+	st := w.aiState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	mgr := w.ensureTownAILocked()
+	visible := mgr.EnsureAreaPopulation(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party)
+	return mgr.AreaUsers(player, visible, p.Town, p.Area)
 }
 func (w *worldSession) userAreaPayload() ([]byte, error) {
 	p := w.state.Position
@@ -214,6 +337,7 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		return e
 	}
 	w.state = saved
+	w.setTownAIView(w.activeDungeon == nil && !w.selectingDungeon, saved.Position.Town, saved.Position.Area)
 	event(map[string]any{"kind": "world_position_saved", "character_id": w.role.ID, "position": next, "revision": saved.Revision, "request": id})
 	if id == 36 {
 		if e = send(1, 36, protocol.AreaChangeSuccess()); e != nil {
@@ -228,6 +352,15 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		}
 		if e = send(0, 23, userArea); e != nil {
 			return e
+		}
+		aiInfos, e := w.townAIUserInfoPackets()
+		if e != nil {
+			return e
+		}
+		for _, pkt := range aiInfos {
+			if e = send(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+				return e
+			}
 		}
 		payload, e := w.areaPayload()
 		if e != nil {

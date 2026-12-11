@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"dfolan/internal/catalog"
+	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/character"
 	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
@@ -723,6 +724,7 @@ func TestAuctionAIBotToBotTurnoverAndMarketLimits(t *testing.T) {
 	if len(active) > storage.TownAuctionMarketLimit {
 		t.Fatalf("market exceeded limit: %d > %d", len(active), storage.TownAuctionMarketLimit)
 	}
+	// Check per-bot limits
 	perBot := make(map[int64]int)
 	for _, o := range active {
 		if o.IsBot {
@@ -731,5 +733,155 @@ func TestAuctionAIBotToBotTurnoverAndMarketLimits(t *testing.T) {
 				t.Fatalf("bot %d exceeded seller limit: %d", o.Seller, perBot[o.Seller])
 			}
 		}
+	}
+}
+
+func TestAuctionCategoryBrowseCMD187AndNativeBulkBuyCMD1843(t *testing.T) {
+	_, _, buyer, _ := newAuctionAIFixture(t)
+
+	// 1. Live-captured CMD 187 body from runtime/interactive/events.jsonl (Category=10102 Weapon, all filters default)
+	liveHex := []byte{
+		0x00, 0x00, 0x00, 0x00, 0x76, 0x27, 0x08, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x7f, 0x02, 0x00, 0x02, 0x00,
+		0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00,
+	}
+	body := make([]byte, 80)
+	copy(body, liveHex)
+
+	plan := auctionNative(t, buyer, protocol.CmdAuctionCategoryBrowse, 1, body)
+	// Native client expects ACK 186 (CmdAuctionSearch), never ACK 187!
+	sAck := auctionExpectAck(t, plan, protocol.CmdAuctionSearch, true)
+	total := binary.LittleEndian.Uint32(sAck[1:5])
+	count := binary.LittleEndian.Uint16(sAck[5:7])
+	if total == 0 || count == 0 {
+		t.Fatalf("CMD 187 weapon category browse returned empty ACK 186: total=%d count=%d", total, count)
+	}
+	row := sAck[7:]
+	if bid := binary.LittleEndian.Uint32(row[0x0c:]); bid != 0xffffffff {
+		t.Fatalf("ACK 186 row BidPrice = %#x, want 0xffffffff", bid)
+	}
+	if row[0x18] == 0 {
+		t.Fatalf("ACK 186 row RemainingHours = 0, want > 0")
+	}
+
+	// 2. Native CMD 1843 bulk-buy confirmation format (u32 tmpl + u8 flag + u32 unit + u32 count + u8 n + n*u64 ids)
+	qReq := binary.LittleEndian.AppendUint32(nil, 3166)
+	qReq = binary.LittleEndian.AppendUint32(qReq, 20)
+	qAck := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionBulkQuote, 2, qReq), protocol.CmdAuctionBulkQuote, true)
+	firstID := binary.LittleEndian.Uint64(qAck[6:14])
+	unitPrice := binary.LittleEndian.Uint32(qAck[14:18])
+
+	nativeConfirm := make([]byte, 14+8)
+	binary.LittleEndian.PutUint32(nativeConfirm[0:4], 3166)
+	nativeConfirm[4] = 0
+	binary.LittleEndian.PutUint32(nativeConfirm[5:9], unitPrice)
+	binary.LittleEndian.PutUint32(nativeConfirm[9:13], 5)
+	nativeConfirm[13] = 1
+	binary.LittleEndian.PutUint64(nativeConfirm[14:22], firstID)
+	buyPlan := auctionNative(t, buyer, protocol.CmdAuctionBulkQuote, 3, nativeConfirm)
+	bAck := auctionExpectAck(t, buyPlan, protocol.CmdAuctionBulkQuote, true)
+	if bAck[5] != 1 || binary.LittleEndian.Uint64(bAck[6:14]) != firstID || binary.LittleEndian.Uint32(bAck[18:22]) != 5 {
+		t.Fatalf("CMD 1843 native bulk buy ACK unexpected: %x", bAck)
+	}
+	if len(buyPlan) < 2 || buyPlan[1].ID != 14 {
+		t.Fatalf("expected NOTI 14 gold update on CMD 1843 bulk buy, got %+v", buyPlan)
+	}
+}
+
+func TestTownAuctionAIRandomizedNamesAndExpandedInventory(t *testing.T) {
+	if storage.TownAuctionMarketLimit != 1200 {
+		t.Fatalf("TownAuctionMarketLimit = %d, want 1200", storage.TownAuctionMarketLimit)
+	}
+	namesA := generateRandomAINames(101, auctionBotSellerCount)
+	namesB := generateRandomAINames(202, auctionBotSellerCount)
+	if len(namesA) != auctionBotSellerCount || len(namesB) != auctionBotSellerCount {
+		t.Fatalf("unexpected generated name counts: %d, %d", len(namesA), len(namesB))
+	}
+	seenA := make(map[string]bool, len(namesA))
+	for _, n := range namesA {
+		if !isValidAIName(n) || seenA[n] {
+			t.Fatalf("invalid or duplicate AI name %q", n)
+		}
+		seenA[n] = true
+		if n == "SeriaMarket" || n == "Alton" {
+			t.Fatalf("found legacy hardcoded English seller name %q", n)
+		}
+	}
+	if namesA[0] == namesB[0] && namesA[1] == namesB[1] {
+		t.Fatalf("expected randomized seller orderings across distinct seeds")
+	}
+
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "auction_expanded.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	makeEq := func(id uint32, eqType, path string, lv int32, rar int32) inventory.EquipmentDefinition {
+		return inventory.EquipmentDefinition{
+			ID: id, Path: path,
+			Fields: map[string][]pvf.Token{
+				"[attach type]":    {{Type: 6, Text: "[free]"}},
+				"[equipment type]": {{Type: 6, Text: eqType}},
+				"[minimum level]":  {{Type: 0, Value: lv}},
+				"[rarity]":         {{Type: 0, Value: rar}},
+				"[durability]":     {{Type: 0, Value: 40}},
+			},
+		}
+	}
+	eqCat := &inventory.EquipmentCatalog{
+		Rows: []inventory.EquipmentDefinition{
+			makeEq(90001, "[weapon]", "equipment/character/swordman/weapon/ssword/low.equ", 15, 1),
+			makeEq(90002, "[weapon]", "equipment/character/swordman/weapon/katana/mid.equ", 45, 2),
+			makeEq(90003, "[weapon]", "equipment/character/gunner/weapon/revolver/hi.equ", 95, 3),
+			makeEq(90011, "[coat]", "equipment/character/common/coat/c1.equ", 20, 1),
+			makeEq(90012, "[shoulder]", "equipment/character/common/shoulder/s1.equ", 40, 2),
+			makeEq(90013, "[pants]", "equipment/character/common/pants/p1.equ", 65, 2),
+			makeEq(90014, "[shoes]", "equipment/character/common/shoes/sh1.equ", 85, 3),
+			makeEq(90015, "[waist]", "equipment/character/common/waist/w1.equ", 100, 3),
+			makeEq(90021, "[ring]", "equipment/character/common/ring/r1.equ", 30, 2),
+			makeEq(90022, "[amulet]", "equipment/character/common/amulet/a1.equ", 60, 2),
+			makeEq(90023, "[wrist]", "equipment/character/common/wrist/wr1.equ", 95, 3),
+			makeEq(90031, "[support]", "equipment/character/common/support/su1.equ", 60, 2),
+			makeEq(90032, "[magic stone]", "equipment/character/common/mstone/ms1.equ", 75, 2),
+			makeEq(90033, "[earring]", "equipment/character/common/earring/er1.equ", 95, 3),
+		},
+	}
+
+	market := newTownAuctionAIMarket(store, nil, eqCat)
+	added, err := market.Tick(ctx, time.Now())
+	if err != nil {
+		t.Fatalf("market.Tick: %v", err)
+	}
+	if added == 0 {
+		t.Fatal("expected expanded AI offers to be stocked")
+	}
+	offers, err := store.ListAllActiveAuctionOffers(ctx, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	catSeen := make(map[uint16]int)
+	sellerCounts := make(map[int64]int)
+	tmplSeen := make(map[uint32]bool)
+	for _, o := range offers {
+		catSeen[o.Category]++
+		sellerCounts[o.Seller]++
+		tmplSeen[o.Template] = true
+		if sellerCounts[o.Seller] > storage.TownAuctionSellerLimit {
+			t.Fatalf("seller %d exceeded TownAuctionSellerLimit (%d > %d)", o.Seller, sellerCounts[o.Seller], storage.TownAuctionSellerLimit)
+		}
+		if o.IsBot && !isValidAIName(o.BotName) {
+			t.Fatalf("invalid AI bot seller name %q", o.BotName)
+		}
+	}
+	for _, cat := range []uint16{14000, 13000, 15000, 17000, 33000, 31000, 10000, 11000, 12000, 12500} {
+		if catSeen[cat] == 0 {
+			t.Fatalf("expected AI listings in category %d, counts=%v", cat, catSeen)
+		}
+	}
+	if !tmplSeen[90001] || !tmplSeen[90011] || !tmplSeen[90014] || !tmplSeen[90021] || !tmplSeen[90033] {
+		t.Fatalf("expected low/mid/high subslot equipment diversity in market, seen low=%v coat=%v shoes=%v ring=%v earring=%v",
+			tmplSeen[90001], tmplSeen[90011], tmplSeen[90014], tmplSeen[90021], tmplSeen[90033])
 	}
 }

@@ -424,8 +424,13 @@ func TestAuctionPilotGatewayTCP(t *testing.T) {
 	seller = connectAuctionTCPPeer(t, second.addr, 0)
 	seller.send(t, 188, nil)
 	r := seller.ack(t, 188, true)
-	if len(r) < 3+protocol.AuctionRowSize || r[2] != 1 || binary.LittleEndian.Uint32(r[3+0x14:]) != 13 {
-		t.Fatalf("partial purchase did not leave 13 in escrow: %x", r)
+	if len(r) < 3+protocol.AuctionRowSize || r[2] != 1 ||
+		binary.LittleEndian.Uint32(r[3+0x08:]) != 0xffffffff ||
+		binary.LittleEndian.Uint32(r[3+0x0c:]) != 130 ||
+		r[3+0x1d] == 0 ||
+		binary.LittleEndian.Uint32(r[3+0x20:]) != 3166 ||
+		binary.LittleEndian.Uint32(r[3+0x108:]) != 13 {
+		t.Fatalf("partial purchase did not leave 13 in native SellerRow: %x", r)
 	}
 	seller.send(t, 184, binary.LittleEndian.AppendUint64(nil, id))
 	seller.ack(t, 184, true)

@@ -228,6 +228,24 @@ func DecodeDungeonSelection(p []byte) (r DungeonSelection, e error) {
 // is the separate CANCEL_ITEMTRADE message.
 func DungeonSelectAckUS100() []byte { return []byte{1} }
 
+// Verified from DFO_unpacked.exe ACK 16 failure switch (0x1434832a0, table 0x143486998 / 0x143486b84).
+const (
+	DungeonSelectErrLevelTooLow uint16 = 0x000e // 14: DSTR 46710 (level too low)
+	DungeonSelectErrMaterial    uint16 = 0x0011 // 17: DSTR 31363 (insufficient material/gold)
+	DungeonSelectErrIneligible  uint16 = 0x0013 // 19: DSTR 727 (ineligible to select dungeon)
+	DungeonSelectErrFatigue     uint16 = 0x0016 // 22: DSTR 49061 ("%s的疲劳度不足 (%d)，无法进入地下城。")
+	DungeonSelectErrDailyLimit  uint16 = 0x00f6 // 246: DSTR 40110 (daily entry limit reached)
+)
+
+// DungeonSelectRefused encodes ACK 16 failure for US v2.24 (0x143481810 -> 0x1434832a0):
+//
+//	u8  0 (fail)
+//	u16 errorCode
+//	u8  partySlot (consumed at 0x143483338..0x143483347; 0 = solo/leader slot)
+func DungeonSelectRefused(code uint16, partySlot byte) []byte {
+	return append(Refusal(code), partySlot)
+}
+
 // NotiDungeonDailyEnterCount is S0/0219 (537, 0x1434f2e40): updates per-dungeon
 // remaining character and account daily entry counts shown in the selection
 // tooltip (GlobalString 0xbb8a) and checked before CMD 16.
