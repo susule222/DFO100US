@@ -677,7 +677,27 @@ func (w *worldSession) onActivityKill(ctx context.Context) []outboundPacket {
 	return pkts
 }
 
+const (
+	dungeonRankA   byte = 60
+	dungeonRankS   byte = 80
+	dungeonRankSS  byte = 90
+	dungeonRankSSS byte = 99
+)
+
+type dungeonClearSummary struct {
+	DungeonID  uint32
+	Difficulty byte
+	Rank       byte
+	Grade      byte
+	ElapsedMS  uint32
+	AllClear   bool
+}
+
 func (w *worldSession) onActivityClear(ctx context.Context) []outboundPacket {
+	return w.onActivityClearWithResult(ctx, dungeonClearSummary{})
+}
+
+func (w *worldSession) onActivityClearWithResult(ctx context.Context, clear dungeonClearSummary) []outboundPacket {
 	if w == nil || w.characters == nil || w.role.ID == 0 || w.activeDungeon == nil {
 		return nil
 	}
@@ -811,8 +831,8 @@ func (w *worldSession) onActivityClear(ctx context.Context) []outboundPacket {
 		}
 	}
 
-	// 4. Advance interactive event progress counters (Mining 388/512, Melody 614, Cube Lab 602).
-	out = append(out, w.onInteractiveEventClear(now)...)
+	// 4. Advance interactive event progress counters (Mining 388/512, Melody 614, Cube Lab 602, Passes 516/802).
+	out = append(out, w.onInteractiveEventClearWithResult(now, clear)...)
 
 	return out
 }

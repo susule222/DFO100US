@@ -7,6 +7,7 @@ import (
 	"dfolan/internal/character"
 	"dfolan/internal/db100"
 	"dfolan/internal/dungeon"
+	"dfolan/internal/game/protocol"
 	"dfolan/internal/game/wire"
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
@@ -105,10 +106,7 @@ func TestDungeonCreatureGrowthPersistsAndSynchronizes(t *testing.T) {
 		t.Fatal(err)
 	}
 	load(104, []byte{2, 0, 3, 0, 0, 0})
-	w.activeDungeon.Room.Map = 105
-	if _, err := w.finishDungeonLoading(make([]byte, 16)); !errors.Is(err, storage.ErrFatigueExhausted) {
-		t.Fatalf("expected exhausted fatigue, got %v", err)
-	}
+	load(105, nil)
 	if !bytes.Contains(w.role.State, []byte(`"creature_exp":3`)) || !bytes.Contains(w.role.State, []byte(`"untouched":{"field":"keep"}`)) {
 		t.Fatalf("session state lost committed pet EXP or unrelated state: %s", w.role.State)
 	}
@@ -171,5 +169,100 @@ func TestRoomFatigueRollsBackWhenCreatureSaveFails(t *testing.T) {
 	after, charged, err := store.ConsumeRoomFatigueAt(ctx, 42, 48, day, 3, run, 101, 1, now)
 	if err != nil || !charged || after.Used != 1 {
 		t.Fatalf("failed update poisoned room retry: %+v, charged=%v err=%v", after, charged, err)
+	}
+}
+
+func TestFinishDungeonLoadingAtZeroFatigueCompletesRoom(t *testing.T) {
+	const account, roleID = 42, 48
+	const run = "0123456789abcdef0123456789abcdef"
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "zero-fp-room.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	err = store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put("characters", "48", map[string]any{
+			"id": roleID, "account_id": account, "wire_id": 55, "name": "Hero",
+			"profession": 0, "config_version": "test", "state": json.RawMessage(`{"level":55}`),
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.LiveCharacter(account, roleID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fatigue := &character.FatigueService{Store: store, Rules: character.FatigueRules{DailyLimit: 1, RoomCost: 1, Timezone: "UTC", ResetHour: 0, Source: "test"}, Location: time.UTC}
+	w := &worldSession{
+		account: account, role: role, fatigue: fatigue,
+		activeDungeon: &dungeon.Session{RunID: run, Room: catalog.DungeonRoom{Map: 92130}},
+	}
+
+	hasPacket := func(plan []outboundPacket, kind byte, id uint16) (outboundPacket, bool) {
+		for _, p := range plan {
+			if p.Kind == kind && p.ID == id {
+				return p, true
+			}
+		}
+		return outboundPacket{}, false
+	}
+
+	// Room 1 (92130): consumes the final 1 FP (Used=1, Limit=1).
+	plan1, err := w.finishDungeonLoading(make([]byte, 16))
+	if err != nil {
+		t.Fatalf("room 92130 failed: %v", err)
+	}
+	if _, ok := hasPacket(plan1, 1, 37); !ok {
+		t.Fatalf("room 92130 missing ACK 37")
+	}
+	if _, ok := hasPacket(plan1, 0, 30); !ok {
+		t.Fatalf("room 92130 missing NOTI 30")
+	}
+	if pkt36, ok := hasPacket(plan1, 0, 36); !ok || len(pkt36.Payload) < 6 || binary.LittleEndian.Uint16(pkt36.Payload[0:2]) != 1 || binary.LittleEndian.Uint16(pkt36.Payload[2:4]) != 1 {
+		t.Fatalf("room 92130 unexpected NOTI 36: ok=%v pkt=%+v", ok, pkt36)
+	}
+
+	// Room 2 (92131): entered with 0 FP remaining; must complete cleanly without error or NOTI 102.
+	w.activeDungeon.Room.Map = 92131
+	plan2, err := w.finishDungeonLoading(make([]byte, 16))
+	if err != nil {
+		t.Fatalf("room 92131 failed at 0 FP: %v", err)
+	}
+	if _, ok := hasPacket(plan2, 1, 37); !ok {
+		t.Fatalf("room 92131 missing ACK 37")
+	}
+	if _, ok := hasPacket(plan2, 0, 30); !ok {
+		t.Fatalf("room 92131 missing NOTI 30 dungeon_loading_complete")
+	}
+	if pkt36, ok := hasPacket(plan2, 0, 36); !ok || len(pkt36.Payload) < 6 || binary.LittleEndian.Uint16(pkt36.Payload[0:2]) != 1 || binary.LittleEndian.Uint16(pkt36.Payload[2:4]) != 1 {
+		t.Fatalf("room 92131 unexpected NOTI 36: ok=%v pkt=%+v", ok, pkt36)
+	}
+	if _, ok := hasPacket(plan2, 0, protocol.NotiCreatureGrowth); ok {
+		t.Fatalf("room 92131 unexpectedly emitted NOTI 102 at 0 FP")
+	}
+
+	// Mid-run fatigue potion restores 1 FP (Used=0, Limit=1).
+	now := time.Now()
+	if fpRestored, err := fatigue.Restore(ctx, account, roleID, 1, now); err != nil || fpRestored.Used != 0 {
+		t.Fatalf("fatigue restore failed: fp=%+v err=%v", fpRestored, err)
+	}
+
+	// Backtracking into Room 92131 stays 0-cost because it was already recorded in the ledger.
+	if _, err := w.finishDungeonLoading(make([]byte, 16)); err != nil {
+		t.Fatalf("revisit room 92131 failed: %v", err)
+	}
+	if fpAfterRevisit, err := fatigue.State(ctx, account, roleID, now); err != nil || fpAfterRevisit.Used != 0 {
+		t.Fatalf("revisit room 92131 retroactively charged fatigue: %+v, %v", fpAfterRevisit, err)
+	}
+
+	// Entering fresh Room 92132 consumes 1 FP.
+	w.activeDungeon.Room.Map = 92132
+	if _, err := w.finishDungeonLoading(make([]byte, 16)); err != nil {
+		t.Fatalf("fresh room 92132 failed: %v", err)
+	}
+	if fpAfterFresh, err := fatigue.State(ctx, account, roleID, now); err != nil || fpAfterFresh.Used != 1 {
+		t.Fatalf("fresh room 92132 did not charge fatigue: %+v, %v", fpAfterFresh, err)
 	}
 }

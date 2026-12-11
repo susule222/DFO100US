@@ -310,3 +310,42 @@ func TestTitleBookTakeAndInsertEmitAdventurerFame(t *testing.T) {
 		t.Fatalf("expected NOTI 2264 with 0 fame on title insert, got ok=%v fame=%d pkts=%+v", ok, fameOnRemove, insPkts)
 	}
 }
+
+func TestTitleBookConditionUnderClearAfterDungeonResult(t *testing.T) {
+	w, _, store := setupTitleBookTestSession(t)
+	w.role.WireID = 12
+	w.level = 100
+
+	// 1. Over time limit (> 600s) must NOT complete Q6558 (dungeon=64, sub_type=0, limit=600s).
+	slowPkts := w.checkTitleBookAfterDungeonResult(dungeonClearSummary{
+		DungeonID: 64,
+		ElapsedMS: 650_000,
+		Rank:      99,
+	})
+	st := loadTitleBook(store, w.account, w.role.ID)
+	if st.CompletedQuests[6558] || len(slowPkts) != 0 {
+		t.Fatalf("slow clear unexpectedly progressed/unlocked Q6558: completed=%v pkts=%+v", st.CompletedQuests[6558], slowPkts)
+	}
+
+	// 2. Within time limit (<= 600s) completes Q6558 and sub_type=6 dungeon clear completes Q6559 (dungeon=63).
+	fastPkts := w.checkTitleBookAfterDungeonResult(dungeonClearSummary{
+		DungeonID: 64,
+		ElapsedMS: 120_000,
+		Rank:      80,
+	})
+	st = loadTitleBook(store, w.account, w.role.ID)
+	if !st.CompletedQuests[6558] || len(fastPkts) == 0 {
+		t.Fatalf("expected Q6558 unlocked on <=600s clear, completed=%v pkts=%+v", st.CompletedQuests[6558], fastPkts)
+	}
+
+	_ = w.checkTitleBookAfterDungeonResult(dungeonClearSummary{
+		DungeonID: 63,
+		ElapsedMS: 120_000,
+		Rank:      80,
+	})
+	st = loadTitleBook(store, w.account, w.role.ID)
+	if st.QuestRemaining[6559][0] == 0 {
+		// Q6559 target is 50 clears; after 1 clear remaining must be 49.
+		t.Fatalf("expected Q6559 QuestRemaining decremented after clear, got %+v completed=%v", st.QuestRemaining[6559], st.CompletedQuests[6559])
+	}
+}

@@ -81,10 +81,11 @@ type extendedEventState struct {
 	Ev516DailyClaimed  bool      `json:"ev516_daily_claimed,omitempty"`
 	Ev516RentalClaimed bool      `json:"ev516_rental_claimed,omitempty"`
 	Ev516RentalCount   uint8     `json:"ev516_rental_count,omitempty"` // 0=unclaimed, 1=initial claimed (1 repeat left), 2=exhausted
-	Ev516FreeMask      uint64    `json:"ev516_free_mask,omitempty"`
-	Ev516PlusMask      uint64    `json:"ev516_plus_mask,omitempty"`
-	Ev516RoyalMask     uint64    `json:"ev516_royal_mask,omitempty"`
-	Ev516MissionCounts [8]uint16 `json:"ev516_mission_counts,omitempty"`
+	Ev516FreeMask           uint64    `json:"ev516_free_mask,omitempty"`
+	Ev516PlusMask           uint64    `json:"ev516_plus_mask,omitempty"`
+	Ev516RoyalMask          uint64    `json:"ev516_royal_mask,omitempty"`
+	Ev516MissionCounts      [8]uint16 `json:"ev516_mission_counts,omitempty"`
+	Ev516RoyalMissionCounts [4]uint16 `json:"ev516_royal_mission_counts,omitempty"`
 
 	// Event 802: New Character / Blitz Pass
 	Ev802XP           uint32     `json:"ev802_xp,omitempty"`
@@ -683,8 +684,16 @@ func ev516StatusPacket(ext extendedEventState) outboundPacket {
 	s.SetWeeklyEXP(weeklyGained, protocol.AradPassWeeklyGainableXP)
 	s.SetBuyableMileageEXP(ev516BuyableMileageXP(ext.Ev516XP))
 	royalIDs := [4]byte{1, 3, 9, 10}
+	royalGoals := [4]uint16{100, 100, 20, 20}
+	royalXPs := [4]uint32{600, 600, 600, 600}
 	for i, id := range royalIDs {
 		s.Second[i][0] = id
+		cnt := ext.Ev516RoyalMissionCounts[i]
+		binary.LittleEndian.PutUint16(s.Second[i][1:3], cnt)
+		clears := cnt / royalGoals[i]
+		accumXP := uint32(clears) * royalXPs[i]
+		binary.LittleEndian.PutUint16(s.Second[i][3:5], uint16(accumXP/10))
+		binary.LittleEndian.PutUint16(s.Second[i][5:7], clears)
 	}
 	for slot := byte(1); slot <= 25; slot++ {
 		if (ext.Ev516FreeMask & (uint64(1) << slot)) != 0 {
@@ -1062,7 +1071,7 @@ func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedE
 	return out
 }
 
-func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState) []outboundPacket {
+func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState, clear dungeonClearSummary) []outboundPacket {
 	var out []outboundPacket
 	// 511 Music Festival: preparation progress (+1 per clear up to 20), milestone rewards, flyers & cooldown run counter
 	emit511Status := false
@@ -1140,16 +1149,40 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState) []ou
 		"event_878_17th_birthday_status", 0, protocol.NotiEv878Birthday17th,
 		protocol.Ev878Birthday17thStatus(1, st.Ext.Ev878Progress, st.Ext.Ev878Claimed),
 	})
-	// 516 Arad Pass (+100 EXP & mission count)
-	if st.Ext.Ev516XP < 50000 {
-		st.Ext.Ev516XP += 100
-		if st.Ext.Ev516XP > 50000 {
-			st.Ext.Ev516XP = 50000
+	// 516 Arad Pass (+100 EXP & normal/royal mission counts)
+	add516XP := func(delta uint32) {
+		if delta == 0 || st.Ext.Ev516XP >= protocol.AradPassMaxXP {
+			return
 		}
-		st.Ext.Ev516MissionCounts[0]++
-		out = append(out, ev516StatusPacket(st.Ext))
+		st.Ext.Ev516XP += delta
+		if st.Ext.Ev516XP > protocol.AradPassMaxXP {
+			st.Ext.Ev516XP = protocol.AradPassMaxXP
+		}
 	}
-	// 802 Blitz Pass (+100 EXP & daily/weekly dungeon counts)
+	add516XP(100)
+	st.Ext.Ev516MissionCounts[0]++
+	if clear.Rank >= dungeonRankS {
+		st.Ext.Ev516MissionCounts[1]++
+		if st.Ext.Ev516MissionCounts[1]%3 == 0 {
+			add516XP(100)
+		}
+	}
+	st.Ext.Ev516MissionCounts[2]++
+	if st.Ext.Ev516MissionCounts[2]%3 == 0 {
+		add516XP(50)
+	}
+	st.Ext.Ev516RoyalMissionCounts[0]++
+	if st.Ext.Ev516RoyalMissionCounts[0]%100 == 0 {
+		add516XP(600)
+	}
+	if clear.Rank >= dungeonRankSSS {
+		st.Ext.Ev516RoyalMissionCounts[2]++
+		if st.Ext.Ev516RoyalMissionCounts[2]%20 == 0 {
+			add516XP(600)
+		}
+	}
+	out = append(out, ev516StatusPacket(st.Ext))
+	// 802 Blitz Pass (+100 EXP & daily/weekly/season dungeon counts)
 	if st.Ext.Ev802XP < 20700 {
 		st.Ext.Ev802XP += 100
 		if st.Ext.Ev802XP > 20700 {
@@ -1159,11 +1192,23 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState) []ou
 	if st.Ext.Ev802DailyCounts[0] < 2 {
 		st.Ext.Ev802DailyCounts[0]++
 	}
+	if clear.Rank >= dungeonRankS && st.Ext.Ev802DailyCounts[1] < 2 {
+		st.Ext.Ev802DailyCounts[1]++
+	}
 	if st.Ext.Ev802DailyCounts[2] < 2 {
 		st.Ext.Ev802DailyCounts[2]++
 	}
 	if st.Ext.Ev802WeeklyCounts[1] < 10 {
 		st.Ext.Ev802WeeklyCounts[1]++
+	}
+	if st.Ext.Ev802WeeklyCounts[3] < 10 {
+		st.Ext.Ev802WeeklyCounts[3]++
+	}
+	if st.Ext.Ev802SeasonCounts[2] < 10 {
+		st.Ext.Ev802SeasonCounts[2]++
+	}
+	if clear.Rank >= dungeonRankS && st.Ext.Ev802SeasonCounts[3] < 3 {
+		st.Ext.Ev802SeasonCounts[3]++
 	}
 	out = append(out, ev802StatusPacket(st.Ext))
 	// 502 Newbie Party (Always Welcome! Season 5): advance weekly proper dungeon clears,

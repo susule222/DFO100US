@@ -144,7 +144,24 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	}
 	plan = append(plan, w.onSummerDungeonClear(ctx, time.Now(), previousLevel)...)
 	w.onLotusProperClear(ctx, time.Now(), previousLevel)
-	plan = append(plan, w.onActivityClear(ctx)...)
+	clearSummary := dungeonClearSummary{
+		DungeonID:  w.activeDungeon.Definition.ID,
+		Difficulty: w.activeDungeon.Difficulty,
+		Rank:       receipt.Rank,
+		Grade:      receipt.Grade,
+		ElapsedMS:  receipt.Elapsed,
+		AllClear:   receipt.AllClear,
+	}
+	if receipt.UnlockedDifficultyState > 1 && w.dungeons != nil {
+		if permBody, err := protocol.DungeonPermissionUS([]protocol.DungeonPermissionRow{{
+			ID:    clearSummary.DungeonID,
+			State: receipt.UnlockedDifficultyState,
+		}}); err == nil {
+			plan = append(plan, outboundPacket{"dungeon_permission_updated", 0, 5, permBody})
+		}
+	}
+	plan = append(plan, w.onActivityClearWithResult(ctx, clearSummary)...)
+	plan = append(plan, w.checkTitleBookAfterDungeonResult(clearSummary)...)
 	clearExp := uint64(receipt.Base) + uint64(receipt.Score) + uint64(receipt.NeoExperience) + uint64(receipt.GrowthExperience) + uint64(receipt.MonsterExperience)
 	plan = append(plan, w.onAdventureDungeonClear(ctx, clearExp, time.Now())...)
 	return plan, nil

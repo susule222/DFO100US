@@ -1645,3 +1645,147 @@ func TestEv514ValentineCountersAndDailyRollover(t *testing.T) {
 		t.Fatalf("day2_after_draw2: bag chocolates=%d, want 7 (draw seq key collided?)", got)
 	}
 }
+
+func TestPassSRankAndSSSRankClearProgressAndGateStates(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "srank_pass.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "srank-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0,"dungeon_clear_states":{"22":4}}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "SRankHero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+	now := time.Date(2026, 12, 11, 15, 0, 0, 0, time.Local)
+	_ = w.interactiveEventInitPackets(pol, now)
+
+	// 1. Sub-S clear (Rank=60): must increment general clears but NOT S+ (516 Normal[1], 802 Daily[1], 802 Season[3]) or SSS (516 Royal[2]).
+	_ = w.onInteractiveEventClearWithResult(now.Add(time.Minute), dungeonClearSummary{DungeonID: 22, Rank: 60})
+	stA := w.loadEventUIState(now.Add(time.Minute))
+	if stA.Ext.Ev516MissionCounts[0] != 1 || stA.Ext.Ev516MissionCounts[1] != 0 || stA.Ext.Ev516MissionCounts[2] != 1 {
+		t.Fatalf("sub-S Ev516MissionCounts=%v, want [1 0 1 ...]", stA.Ext.Ev516MissionCounts)
+	}
+	if stA.Ext.Ev516RoyalMissionCounts[0] != 1 || stA.Ext.Ev516RoyalMissionCounts[2] != 0 {
+		t.Fatalf("sub-S Ev516RoyalMissionCounts=%v, want [1 0 0 0]", stA.Ext.Ev516RoyalMissionCounts)
+	}
+	if stA.Ext.Ev802DailyCounts[1] != 0 || stA.Ext.Ev802SeasonCounts[3] != 0 {
+		t.Fatalf("sub-S Ev802 S+ counts=%d/%d, want 0/0", stA.Ext.Ev802DailyCounts[1], stA.Ext.Ev802SeasonCounts[3])
+	}
+
+	// 2. Three S-rank clears (Rank=80): completes 516 Normal ID 2 (3/3 -> clears=1, accumXP/10=10), 802 Daily[1]=2/2 (claimable state=1), 802 Season[3]=3/3, while Royal[2] stays 0.
+	var last516, last802 []byte
+	for i := 0; i < 3; i++ {
+		pkts := w.onInteractiveEventClearWithResult(now.Add(time.Duration(2+i)*time.Minute), dungeonClearSummary{DungeonID: 22, Rank: 80})
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == protocol.NotiAradPassMain {
+				last516 = p.Payload
+			}
+			if p.Kind == 0 && p.ID == protocol.NotiNewCharacterPass {
+				last802 = p.Payload
+			}
+		}
+	}
+	s516, err := protocol.DecodeAradPassStatus(last516)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cnt := binary.LittleEndian.Uint16(s516.First[1][1:3]); cnt != 3 {
+		t.Fatalf("516 Normal[1] (S+ mission) count=%d, want 3", cnt)
+	}
+	if xp10 := binary.LittleEndian.Uint16(s516.First[1][3:5]); xp10 != 10 {
+		t.Fatalf("516 Normal[1] accumXP/10=%d, want 10 (100 XP)", xp10)
+	}
+	if clears := binary.LittleEndian.Uint16(s516.First[1][5:7]); clears != 1 {
+		t.Fatalf("516 Normal[1] clears=%d, want 1", clears)
+	}
+	if rCnt := binary.LittleEndian.Uint16(s516.Second[2][1:3]); rCnt != 0 {
+		t.Fatalf("516 Royal[2] (sss_rank_clear) count=%d after S clears, want 0", rCnt)
+	}
+	s802, err := protocol.DecodeNewCharacterPassStatus(last802)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cnt := binary.LittleEndian.Uint32(s802.First[1][4:8]); cnt != 2 {
+		t.Fatalf("802 Daily[1] (DungeonClear_rankS) count=%d, want 2", cnt)
+	}
+	if state := binary.LittleEndian.Uint32(s802.First[1][8:12]); state != 1 {
+		t.Fatalf("802 Daily[1] (DungeonClear_rankS) state=%d, want 1 (claimable)", state)
+	}
+	if scnt := binary.LittleEndian.Uint32(s802.Third[3][4:8]); scnt != 3 {
+		t.Fatalf("802 Season[3] (DungeonClear_rankS) count=%d, want 3", scnt)
+	}
+
+	// 3. Maxed Ev516XP (50000) + SSS clear (Rank=99): must still increment Normal[1] and Royal[2] and emit NOTI 2216.
+	stMax := w.loadEventUIState(now.Add(10 * time.Minute))
+	stMax.Ext.Ev516XP = protocol.AradPassMaxXP
+	if err := w.saveEventUIState(stMax); err != nil {
+		t.Fatal(err)
+	}
+	pktsSSS := w.onInteractiveEventClearWithResult(now.Add(11*time.Minute), dungeonClearSummary{DungeonID: 22, Rank: 99})
+	var saw516AfterSSS []byte
+	for _, p := range pktsSSS {
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain {
+			saw516AfterSSS = p.Payload
+		}
+	}
+	if len(saw516AfterSSS) != protocol.AradPassStatusBytes {
+		t.Fatalf("expected NOTI 2216 emitted even when Ev516XP==50000")
+	}
+	sSSS, err := protocol.DecodeAradPassStatus(saw516AfterSSS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binary.LittleEndian.Uint16(sSSS.First[1][1:3]) != 4 || binary.LittleEndian.Uint16(sSSS.Second[2][1:3]) != 1 {
+		t.Fatalf("unexpected counts after SSS clear at max XP: First[1]=%x Second[2]=%x", sSSS.First[1], sSSS.Second[2])
+	}
+
+	// 4. Persisted dungeon_clear_states is decoded by characterDungeonClearStates.
+	states := characterDungeonClearStates(w.role.State)
+	if states[22] != 4 {
+		t.Fatalf("characterDungeonClearStates[22]=%d, want 4", states[22])
+	}
+}

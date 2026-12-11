@@ -897,6 +897,50 @@ func (w *worldSession) checkTitleBookAfterDungeonClear(dungeonID uint32) []outbo
 	return out
 }
 
+func (w *worldSession) checkTitleBookAfterDungeonResult(clear dungeonClearSummary) []outboundPacket {
+	if w == nil || w.titleBook == nil || w.role.ID == 0 || clear.DungeonID == 0 {
+		return nil
+	}
+	var out []outboundPacket
+	for _, qid := range w.titleBook.QuestOrder {
+		entry := w.titleBook.ByQuest[qid]
+		if entry == nil || entry.Kind != "[condition under clear]" {
+			continue
+		}
+		if entry.MinLevel > 0 && uint16(w.level) < entry.MinLevel {
+			continue
+		}
+		if len(entry.ObjectiveInts) < 2 {
+			continue
+		}
+		if entry.ObjectiveInts[0] != -1 && entry.ObjectiveInts[0] != int32(clear.DungeonID) {
+			continue
+		}
+		if int32(clear.Difficulty) < entry.ObjectiveInts[1] {
+			continue
+		}
+		matched := false
+		switch entry.SubType {
+		case 0:
+			// [condition under clear] sub_type=0 checks clear elapsed time <= ObjectiveInts[2] seconds.
+			if len(entry.ObjectiveInts) >= 3 && entry.ObjectiveInts[2] > 0 &&
+				clear.ElapsedMS > 0 && clear.ElapsedMS <= uint32(entry.ObjectiveInts[2])*1000 {
+				matched = true
+			}
+		case 6:
+			if entry.ObjectiveInts[0] > 0 {
+				matched = true
+			}
+		}
+		if matched {
+			if pkts, err := w.applyTitleBookQuestDelta(qid, [3]uint16{1, 0, 0}, false); err == nil {
+				out = append(out, pkts...)
+			}
+		}
+	}
+	return out
+}
+
 func (w *worldSession) checkTitleBookAfterDisjoint(itemCount uint16, rewards []protocol.DisjointReward) []outboundPacket {
 	if w == nil || w.titleBook == nil || w.role.ID == 0 || itemCount == 0 {
 		return nil

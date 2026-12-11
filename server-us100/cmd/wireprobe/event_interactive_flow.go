@@ -925,6 +925,10 @@ func (w *worldSession) onInteractiveEventFatigue(now time.Time, spent uint16) []
 
 // onInteractiveEventClear increments real dungeon-clear counters across active events.
 func (w *worldSession) onInteractiveEventClear(now time.Time) []outboundPacket {
+	return w.onInteractiveEventClearWithResult(now, dungeonClearSummary{})
+}
+
+func (w *worldSession) onInteractiveEventClearWithResult(now time.Time, clear dungeonClearSummary) []outboundPacket {
 	if w == nil || w.account == 0 {
 		return nil
 	}
@@ -1041,7 +1045,7 @@ func (w *worldSession) onInteractiveEventClear(now time.Time) []outboundPacket {
 		}
 	}
 	if pol.Extra.ExtendedEventsEnabled {
-		out = append(out, w.advanceExtendedEventClear(&st)...)
+		out = append(out, w.advanceExtendedEventClear(&st, clear)...)
 		changed = true
 	}
 	if changed {

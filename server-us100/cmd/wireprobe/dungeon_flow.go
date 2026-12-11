@@ -12,6 +12,7 @@ import (
 	"dfolan/internal/quest"
 	"dfolan/internal/storage"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"log"
 	"slices"
@@ -228,13 +229,18 @@ func (w *worldSession) gatePackets() gatePacketParts {
 	// keeps the highest state per dungeon — so the rows are sorted before they
 	// are encoded, which is also why the sort below is not a bug.
 	rows := make([]protocol.DungeonPermissionRow, 0, 64)
+	states := characterDungeonClearStates(w.role.State)
 	seen := map[uint32]bool{}
 	add := func(id uint32) {
 		if id == 0 || seen[id] {
 			return
 		}
 		seen[id] = true
-		rows = append(rows, protocol.DungeonPermissionRow{ID: id, State: 1})
+		state := byte(1)
+		if unlocked := states[id]; unlocked > state && unlocked <= 5 {
+			state = unlocked
+		}
+		rows = append(rows, protocol.DungeonPermissionRow{ID: id, State: state})
 	}
 	worldmap := w.selectWorldmapDungeons()
 	for _, id := range worldmap {
@@ -359,12 +365,41 @@ func (w *worldSession) sourceGateRows() []protocol.DungeonPermissionRow {
 		}
 	}
 	rows := gateRowsWithResolver(w.dungeons, w.dungeonPVF, w.gateWorldmap(), w.level, status)
+	states := characterDungeonClearStates(w.role.State)
+	for i := range rows {
+		if unlocked := states[rows[i].ID]; unlocked > rows[i].State && unlocked <= 5 {
+			rows[i].State = unlocked
+		}
+	}
 	if w.wisdomEntryOffered() && status[catalog.WisdomDungeonQuest] == "completed" &&
 		!slices.ContainsFunc(rows, func(r protocol.DungeonPermissionRow) bool { return r.ID == catalog.WisdomDungeonID }) {
-		rows = append(rows, protocol.DungeonPermissionRow{ID: catalog.WisdomDungeonID, State: 1})
+		state := byte(1)
+		if unlocked := states[catalog.WisdomDungeonID]; unlocked > state && unlocked <= 5 {
+			state = unlocked
+		}
+		rows = append(rows, protocol.DungeonPermissionRow{ID: catalog.WisdomDungeonID, State: state})
 		sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
 	}
 	return rows
+}
+
+func characterDungeonClearStates(raw json.RawMessage) map[uint32]byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	var payload struct {
+		DungeonClearStates map[string]byte `json:"dungeon_clear_states"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil || len(payload.DungeonClearStates) == 0 {
+		return nil
+	}
+	out := make(map[uint32]byte, len(payload.DungeonClearStates))
+	for k, v := range payload.DungeonClearStates {
+		if id, err := strconv.ParseUint(k, 10, 32); err == nil && id > 0 && v > 1 {
+			out[uint32(id)] = v
+		}
+	}
+	return out
 }
 
 func (w *worldSession) sourceGatePermissions() []outboundPacket {
@@ -729,12 +764,8 @@ func (w *worldSession) finishDungeonLoading(p []byte) ([]outboundPacket, error) 
 		if creatureUpdate != nil {
 			plan = append(plan, *creatureUpdate)
 		}
-		if charged {
-			spent := fp.LastCharged
-			if spent == 0 {
-				spent = 1
-			}
-			plan = append(plan, w.onInteractiveEventFatigue(time.Now(), spent)...)
+		if charged && fp.LastCharged > 0 {
+			plan = append(plan, w.onInteractiveEventFatigue(time.Now(), fp.LastCharged)...)
 		}
 	}
 	w.activeDungeon.MarkLoaded()
