@@ -1154,25 +1154,49 @@ func TestAradAdventureMyCharsAbilitiesPresetsAndManageFlows(t *testing.T) {
 		t.Fatalf("preset 1 mismatch after second save: name=%q partyByte=%d", gotName, entry1[0x1a])
 	}
 
-	// 4. CMD 1836 & CMD 1802 work for both Mercenaries (NOTI 1882) and My Characters (NOTI 1880).
+	// 4. CMD 1836 (10-level milestone reward claim) & CMD 1802 work for both Mercenaries (NOTI 1882) and My Characters (NOTI 1880).
 	stMut, _, _ := loadAdventureClub(ctx, store, acctID, now)
 	stMut.AradGrowCapsules = 5
 	stMut.AradMercs = []persistedAradMerc{{UID: 77, Job: 0, GrowType: 1, Grade: 1, Level: 1, Power: 8918}}
 	if err := saveAdventureClub(store, acctID, stMut); err != nil {
 		t.Fatal(err)
 	}
-	// Promote merc 77 via CMD 1836.
+	// Merc 77 at Lv.1 has no unclaimed 10-level milestone yet -> refused with code 3.
 	promMerc := make([]byte, 9)
 	promMerc[0] = 0
 	binary.LittleEndian.PutUint32(promMerc[1:5], 0)
 	binary.LittleEndian.PutUint32(promMerc[5:9], 77)
 	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugStart, promMerc, now)
 	if err != nil {
+		t.Fatalf("CMD 1836 Lv.1 failed unexpectedly: %v", err)
+	}
+	if refPkt, ok := findPkt(plan, 1, protocol.CmdAradAdventureSubjugStart); !ok || len(refPkt.Payload) != 3 || refPkt.Payload[0] != 0 || binary.LittleEndian.Uint16(refPkt.Payload[1:3]) != 3 {
+		t.Fatalf("expected adventureRefusal(3) for Lv.1 merc, got ok=%v payload=%x", ok, refPkt.Payload)
+	}
+	// Promote merc 77 to Lv.10, then claim 10-level milestone via CMD 1836 -> RewardedLevel=10, +100 coins, NOTI 1882 before ACK 1836.
+	stMut, _, _ = loadAdventureClub(ctx, store, acctID, now)
+	stMut.AradMercs[0].Level = 10
+	if err := saveAdventureClub(store, acctID, stMut); err != nil {
+		t.Fatal(err)
+	}
+	coinsBefore := stMut.AdventureCoins
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugStart, promMerc, now)
+	if err != nil {
 		t.Fatalf("CMD 1836 merc failed: %v", err)
 	}
 	mercPkt, ok := findPkt(plan, 0, protocol.NotiAradAdventureMercList)
-	if !ok || len(mercPkt.Payload) != 8+protocol.AradAdventureMercRecordSize || binary.LittleEndian.Uint32(mercPkt.Payload[8+0x3d:8+0x41]) != 1 {
-		t.Fatalf("expected merc PromoteTier=1 in NOTI 1882, got ok=%v len=%d", ok, len(mercPkt.Payload))
+	if !ok || len(mercPkt.Payload) != 8+protocol.AradAdventureMercRecordSize || binary.LittleEndian.Uint32(mercPkt.Payload[8+0x3d:8+0x41]) != 10 {
+		t.Fatalf("expected merc RewardedLevel=10 in NOTI 1882, got ok=%v len=%d", ok, len(mercPkt.Payload))
+	}
+	if _, ok := findPkt(plan, 0, protocol.NotiAdventureShopToast); !ok {
+		t.Fatalf("expected NotiAdventureShopToast after claiming Lv.10 reward")
+	}
+	if _, ok := findPkt(plan, 0, protocol.NotiAdventureOverview); !ok {
+		t.Fatalf("expected NotiAdventureOverview after claiming Lv.10 reward")
+	}
+	stAfterClaim, _, _ := loadAdventureClub(ctx, store, acctID, now)
+	if stAfterClaim.AdventureCoins != coinsBefore+100 {
+		t.Fatalf("expected +100 Adventure Coins for Grade 1 Lv.10 claim, got %d -> %d", coinsBefore, stAfterClaim.AdventureCoins)
 	}
 
 	// Feed character DarkKnightZero (Lv.10, below Lv.50 cap) via CMD 1802.
@@ -1756,5 +1780,184 @@ func TestAradAdventureGrowthCapsuleExpAndMaxLevel(t *testing.T) {
 	stEnd, _, _ := loadAdventureClub(ctx, store, acctID, now)
 	if stEnd.AradGrowCapsules != 7 {
 		t.Fatalf("near-cap merc must consume 1 capsule (remaining 7), got %d", stEnd.AradGrowCapsules)
+	}
+}
+
+func TestAradAdventureLevelUpRewardMilestonesAndCoins(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 46, 1)
+	ctx := context.Background()
+	now := time.Now()
+
+	// Create a Lv.50 character (Grade 4) with advancement=1 so it appears in NOTI 1880.
+	st50, err := json.Marshal(character.State{Level: 50, Advancement: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch50, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "AradChamp",
+		Profession:    0,
+		ConfigVersion: ws.role.ConfigVersion,
+		State:         json.RawMessage(st50),
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a Grade 1 Lv.25 merc with legacy corrupted PromoteTier=2 and one merc per Grade 0..3 at Lv.10.
+	st, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.AdventureCoins = 0
+	st.AradMercs = []persistedAradMerc{
+		{UID: 200, Job: 0, GrowType: 1, Grade: 1, Level: 25, PromoteTier: 2, Power: aradMercGradeAntievil[1]},
+		{UID: 201, Job: 0, GrowType: 1, Grade: 0, Level: 10, Power: aradMercGradeAntievil[0]},
+		{UID: 202, Job: 0, GrowType: 1, Grade: 1, Level: 10, Power: aradMercGradeAntievil[1]},
+		{UID: 203, Job: 0, GrowType: 1, Grade: 2, Level: 10, Power: aradMercGradeAntievil[2]},
+		{UID: 204, Job: 0, GrowType: 1, Grade: 3, Level: 10, Power: aradMercGradeAntievil[3]},
+	}
+	if err := saveAdventureClub(store, acctID, st); err != nil {
+		t.Fatal(err)
+	}
+
+	findMercRec := func(pkts []outboundPacket, uid uint32) []byte {
+		for _, p := range pkts {
+			if p.Kind != 0 || p.ID != protocol.NotiAradAdventureMercList || len(p.Payload) < 8 {
+				continue
+			}
+			cnt := int(binary.LittleEndian.Uint32(p.Payload[4:8]))
+			for i := 0; i < cnt; i++ {
+				off := 8 + i*protocol.AradAdventureMercRecordSize
+				rec := p.Payload[off : off+protocol.AradAdventureMercRecordSize]
+				if binary.LittleEndian.Uint32(rec[5:9]) == uid {
+					return rec
+				}
+			}
+		}
+		return nil
+	}
+	findCharRec := func(pkts []outboundPacket, cid uint32) []byte {
+		for _, p := range pkts {
+			if p.Kind != 0 || p.ID != protocol.NotiAradAdventureCharList || len(p.Payload) < 8 {
+				continue
+			}
+			cnt := int(binary.LittleEndian.Uint32(p.Payload[4:8]))
+			for i := 0; i < cnt; i++ {
+				off := 8 + i*protocol.AradAdventureMercRecordSize
+				rec := p.Payload[off : off+protocol.AradAdventureMercRecordSize]
+				if binary.LittleEndian.Uint32(rec[1:5]) == cid {
+					return rec
+				}
+			}
+		}
+		return nil
+	}
+	pktIdx := func(pkts []outboundPacket, kind byte, id uint16) int {
+		for i, p := range pkts {
+			if p.Kind == kind && p.ID == id {
+				return i
+			}
+		}
+		return -1
+	}
+	claim := func(cid, muid uint32) []outboundPacket {
+		req := make([]byte, 9)
+		req[0] = 1
+		binary.LittleEndian.PutUint32(req[1:5], cid)
+		binary.LittleEndian.PutUint32(req[5:9], muid)
+		plan, _, cerr := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugStart, req, now)
+		if cerr != nil {
+			t.Fatalf("CMD 1836(cid=%d, muid=%d) error: %v", cid, muid, cerr)
+		}
+		return plan
+	}
+
+	// 1. Entry sanitizes stale PromoteTier=2 -> RewardedLevel=0 on NOTI 1882.
+	entry := adventurePacketsOnEntry(store, acctID, ws.role.WireID, now)
+	r200 := findMercRec(entry, 200)
+	if r200 == nil || binary.LittleEndian.Uint32(r200[0x3d:0x41]) != 0 {
+		t.Fatalf("stale PromoteTier=2 did not normalize to RewardedLevel=0: %x", r200)
+	}
+
+	// 2. Grade 1 Lv.25 merc: 1st claim -> milestone 10 (+100 coins), NOTI 1882 precedes ACK 1836, Toast + Overview emitted.
+	p1 := claim(0, 200)
+	if listIdx, toastIdx, overIdx, ackIdx := pktIdx(p1, 0, protocol.NotiAradAdventureMercList), pktIdx(p1, 0, protocol.NotiAdventureShopToast), pktIdx(p1, 0, protocol.NotiAdventureOverview), pktIdx(p1, 1, protocol.CmdAradAdventureSubjugStart); listIdx < 0 || toastIdx < 0 || overIdx < 0 || ackIdx < 0 || listIdx > ackIdx {
+		t.Fatalf("unexpected packet order/presence: list=%d toast=%d overview=%d ack=%d", listIdx, toastIdx, overIdx, ackIdx)
+	}
+	if rec := findMercRec(p1, 200); binary.LittleEndian.Uint32(rec[0x3d:0x41]) != 10 {
+		t.Fatalf("1st claim expected RewardedLevel=10, got %d", binary.LittleEndian.Uint32(rec[0x3d:0x41]))
+	}
+	// 2nd claim -> milestone 20 (+100 coins); 3rd claim at Lv.25 -> refused with code 3.
+	p2 := claim(0, 200)
+	if rec := findMercRec(p2, 200); binary.LittleEndian.Uint32(rec[0x3d:0x41]) != 20 {
+		t.Fatalf("2nd claim expected RewardedLevel=20, got %d", binary.LittleEndian.Uint32(rec[0x3d:0x41]))
+	}
+	p3 := claim(0, 200)
+	if ackIdx := pktIdx(p3, 1, protocol.CmdAradAdventureSubjugStart); ackIdx < 0 || binary.LittleEndian.Uint16(p3[ackIdx].Payload[1:3]) != 3 {
+		t.Fatalf("expected refusal(3) on 3rd claim at Lv.25, got %+v", p3)
+	}
+	stMid, _, _ := loadAdventureClub(ctx, store, acctID, now)
+	if stMid.AdventureCoins != 200 {
+		t.Fatalf("expected 200 coins after 2 claims, got %d", stMid.AdventureCoins)
+	}
+
+	// 3. Verify grade 0..3 coin awards at Lv.10: 50, 100, 150, 200.
+	wantGradeCoins := []struct {
+		uid   uint32
+		coins uint32
+	}{
+		{201, 50},
+		{202, 100},
+		{203, 150},
+		{204, 200},
+	}
+	runningCoins := stMid.AdventureCoins
+	for _, tc := range wantGradeCoins {
+		plan := claim(0, tc.uid)
+		if ackIdx := pktIdx(plan, 1, protocol.CmdAradAdventureSubjugStart); ackIdx < 0 || len(plan[ackIdx].Payload) != 1 || plan[ackIdx].Payload[0] != 1 {
+			t.Fatalf("grade uid=%d claim failed: %+v", tc.uid, plan)
+		}
+		runningCoins += tc.coins
+		cur, _, _ := loadAdventureClub(ctx, store, acctID, now)
+		if cur.AdventureCoins != runningCoins {
+			t.Fatalf("uid=%d expected total coins=%d, got %d", tc.uid, runningCoins, cur.AdventureCoins)
+		}
+	}
+
+	// 4. Account character Lv.50 (Grade 4): claims 10 -> 20 -> 30 -> 40 -> 50 (+200 each = +1000), 6th refused(3).
+	for step := uint32(10); step <= 50; step += 10 {
+		plan := claim(uint32(ch50.ID), 0)
+		listIdx := pktIdx(plan, 0, protocol.NotiAradAdventureCharList)
+		ackIdx := pktIdx(plan, 1, protocol.CmdAradAdventureSubjugStart)
+		if listIdx < 0 || ackIdx < 0 || listIdx > ackIdx {
+			t.Fatalf("char step %d missing/misordered packets: list=%d ack=%d", step, listIdx, ackIdx)
+		}
+		if rec := findCharRec(plan, uint32(ch50.ID)); rec == nil || binary.LittleEndian.Uint32(rec[0x3d:0x41]) != step {
+			t.Fatalf("char step %d expected RewardedLevel=%d, got rec=%x", step, step, rec)
+		}
+	}
+	pOver := claim(uint32(ch50.ID), 0)
+	if ackIdx := pktIdx(pOver, 1, protocol.CmdAradAdventureSubjugStart); ackIdx < 0 || len(pOver[ackIdx].Payload) != 3 || pOver[ackIdx].Payload[0] != 0 || binary.LittleEndian.Uint16(pOver[ackIdx].Payload[1:3]) != 3 {
+		t.Fatalf("expected refusal(3) on 6th claim for Lv.50 char, got %+v", pOver)
+	}
+	stCharDone, _, _ := loadAdventureClub(ctx, store, acctID, now)
+	if wantTotal := runningCoins + 1000; stCharDone.AdventureCoins != wantTotal {
+		t.Fatalf("expected %d total coins after Lv.50 character claims, got %d", wantTotal, stCharDone.AdventureCoins)
+	}
+
+	// 5. Coin cap check: AdventureCoins == adventureCoinMaxPoints refuses with code 0x111 and preserves milestone.
+	stCharDone.AdventureCoins = adventureCoinMaxPoints
+	stCharDone.AradMercs = append(stCharDone.AradMercs, persistedAradMerc{UID: 205, Job: 0, GrowType: 1, Grade: 0, Level: 10, Power: aradMercGradeAntievil[0]})
+	if err := saveAdventureClub(store, acctID, stCharDone); err != nil {
+		t.Fatal(err)
+	}
+	pCap := claim(0, 205)
+	if ackIdx := pktIdx(pCap, 1, protocol.CmdAradAdventureSubjugStart); ackIdx < 0 || len(pCap[ackIdx].Payload) != 3 || pCap[ackIdx].Payload[0] != 0 || binary.LittleEndian.Uint16(pCap[ackIdx].Payload[1:3]) != 0x111 {
+		t.Fatalf("expected refusal(0x111) at coin cap, got %+v", pCap)
+	}
+	stAfterCap, _, _ := loadAdventureClub(ctx, store, acctID, now)
+	if stAfterCap.AradMercs[len(stAfterCap.AradMercs)-1].PromoteTier != 0 {
+		t.Fatalf("expected RewardedLevel to stay 0 on coin-cap refusal, got %d", stAfterCap.AradMercs[len(stAfterCap.AradMercs)-1].PromoteTier)
 	}
 }

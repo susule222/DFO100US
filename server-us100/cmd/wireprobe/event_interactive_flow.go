@@ -1061,16 +1061,24 @@ func (w *worldSession) onInteractiveEventLevelUp(now time.Time) []outboundPacket
 	if w == nil || w.account == 0 {
 		return out
 	}
-	if !w.eventPolicy().DailyChallenge.Enabled {
-		return out
+	pol := w.eventPolicy()
+	if pol.DailyChallenge.Enabled {
+		st := w.loadEventUIState(now)
+		if st.Ev392SelectedMission == 1 && !st.Ev392DailyClaimed && st.Ev392Progress < ev392DailyTargets[0] {
+			st.Ev392Progress++
+			_ = w.saveEventUIState(st)
+			out = append(out, ev392StatusPacket(st))
+		}
 	}
-	st := w.loadEventUIState(now)
-	if st.Ev392SelectedMission != 1 || st.Ev392DailyClaimed || st.Ev392Progress >= ev392DailyTargets[0] {
-		return out
+	if pol.Extra.ExtendedEventsEnabled && w.level >= 30 && w.characters != nil {
+		st := w.loadEventUIState(now)
+		if st.Ext.Ev802SeasonCounts[5] == 0 {
+			st.Ext.Ev802SeasonCounts[5] = 1
+			_ = w.saveEventUIState(st)
+			out = append(out, ev802StatusPacket(st.Ext))
+		}
 	}
-	st.Ev392Progress++
-	_ = w.saveEventUIState(st)
-	return append(out, ev392StatusPacket(st))
+	return out
 }
 
 // onInteractiveEventQuestFinish advances Event 392 Mission 4 ("完成有限任务!", target=1)

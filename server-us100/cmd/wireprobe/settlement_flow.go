@@ -25,7 +25,12 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		}
 		// The staged material remains on the ground until picked up. Never
 		// pay ordinary clear EXP, FP, cards, quest credit or simulator coins.
-		return w.legacyDungeonResult("wisdom")
+		plan, err := w.legacyDungeonResult("wisdom")
+		if err != nil {
+			return nil, err
+		}
+		plan = append(plan, w.onPassWisdomClear(time.Now())...)
+		return plan, nil
 	}
 	if w == nil || w.activeDungeon == nil || !w.activeDungeon.Completed() || !w.completionSent {
 		return nil, fmt.Errorf("result before committed boss completion")

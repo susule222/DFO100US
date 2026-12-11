@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"dfolan/internal/catalog"
 	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
@@ -557,11 +558,23 @@ func (w *worldSession) initExtendedEventState(st *persistedEventUIState, day, we
 	}
 	if w != nil && len(w.role.State) > 0 {
 		var rs struct {
-			Level int `json:"level"`
+			Level       int  `json:"level"`
+			Advancement byte `json:"advancement"`
 		}
-		if json.Unmarshal(w.role.State, &rs) == nil && rs.Level >= 17 && st.Ext.Ev878Progress[1] == 0 {
-			st.Ext.Ev878Progress[1] = 1
+		if json.Unmarshal(w.role.State, &rs) == nil {
+			if rs.Level >= 17 && st.Ext.Ev878Progress[1] == 0 {
+				st.Ext.Ev878Progress[1] = 1
+			}
+			if rs.Level >= 30 && st.Ext.Ev802SeasonCounts[5] == 0 {
+				st.Ext.Ev802SeasonCounts[5] = 1
+			}
+			if rs.Advancement > 0 && st.Ext.Ev802SeasonCounts[4] == 0 {
+				st.Ext.Ev802SeasonCounts[4] = 1
+			}
 		}
+	}
+	if st.Ext.Ev802RoleSelected && st.Ext.Ev802SeasonCounts[0] == 0 {
+		st.Ext.Ev802SeasonCounts[0] = 1
 	}
 }
 
@@ -784,6 +797,9 @@ func (w *worldSession) applyBlitzCharacterSelection(st *persistedEventUIState, c
 	}
 	st.Ext.Ev802SelectedNode = sel
 	st.Ext.Ev802RoleSelected = true
+	if st.Ext.Ev802SeasonCounts[0] == 0 {
+		st.Ext.Ev802SeasonCounts[0] = 1
+	}
 	_ = w.saveEventUIState(*st)
 	return []outboundPacket{
 		{"event_802_select_ack", 1, cmdID, protocol.EventActionSuccess(protocol.EventIDNewCharacterPass, [10]uint32{1, sel})},
@@ -1150,36 +1166,45 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState, clea
 		protocol.Ev878Birthday17thStatus(1, st.Ext.Ev878Progress, st.Ext.Ev878Claimed),
 	})
 	// 516 Arad Pass (+100 EXP & normal/royal mission counts)
-	add516XP := func(delta uint32) {
-		if delta == 0 || st.Ext.Ev516XP >= protocol.AradPassMaxXP {
-			return
-		}
-		st.Ext.Ev516XP += delta
-		if st.Ext.Ev516XP > protocol.AradPassMaxXP {
-			st.Ext.Ev516XP = protocol.AradPassMaxXP
-		}
-	}
-	add516XP(100)
+	addEv516PassXP(&st.Ext, 100)
 	st.Ext.Ev516MissionCounts[0]++
 	if clear.Rank >= dungeonRankS {
 		st.Ext.Ev516MissionCounts[1]++
 		if st.Ext.Ev516MissionCounts[1]%3 == 0 {
-			add516XP(100)
+			addEv516PassXP(&st.Ext, 100)
 		}
 	}
 	st.Ext.Ev516MissionCounts[2]++
 	if st.Ext.Ev516MissionCounts[2]%3 == 0 {
-		add516XP(50)
+		addEv516PassXP(&st.Ext, 50)
+	}
+	if clear.DungeonID == catalog.WisdomDungeonID || (w != nil && w.activeDungeon != nil && w.activeDungeon.HasHellRoom) {
+		st.Ext.Ev516MissionCounts[3]++
+		if st.Ext.Ev516MissionCounts[3]%3 == 0 {
+			addEv516PassXP(&st.Ext, 50)
+		}
+	}
+	st.Ext.Ev516MissionCounts[6]++
+	if st.Ext.Ev516MissionCounts[6]%3 == 0 {
+		addEv516PassXP(&st.Ext, 100)
+	}
+	st.Ext.Ev516MissionCounts[7]++
+	if st.Ext.Ev516MissionCounts[7]%3 == 0 {
+		addEv516PassXP(&st.Ext, 100)
 	}
 	st.Ext.Ev516RoyalMissionCounts[0]++
 	if st.Ext.Ev516RoyalMissionCounts[0]%100 == 0 {
-		add516XP(600)
+		addEv516PassXP(&st.Ext, 600)
 	}
 	if clear.Rank >= dungeonRankSSS {
 		st.Ext.Ev516RoyalMissionCounts[2]++
 		if st.Ext.Ev516RoyalMissionCounts[2]%20 == 0 {
-			add516XP(600)
+			addEv516PassXP(&st.Ext, 600)
 		}
+	}
+	st.Ext.Ev516RoyalMissionCounts[3]++
+	if st.Ext.Ev516RoyalMissionCounts[3]%20 == 0 {
+		addEv516PassXP(&st.Ext, 600)
 	}
 	out = append(out, ev516StatusPacket(st.Ext))
 	// 802 Blitz Pass (+100 EXP & daily/weekly/season dungeon counts)
@@ -1209,6 +1234,9 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState, clea
 	}
 	if clear.Rank >= dungeonRankS && st.Ext.Ev802SeasonCounts[3] < 3 {
 		st.Ext.Ev802SeasonCounts[3]++
+	}
+	if st.Ext.Ev802SeasonCounts[6] < 1 {
+		st.Ext.Ev802SeasonCounts[6] = 1
 	}
 	out = append(out, ev802StatusPacket(st.Ext))
 	// 502 Newbie Party (Always Welcome! Season 5): advance weekly proper dungeon clears,
@@ -1251,6 +1279,107 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState, clea
 	}
 	out = append(out, ev502StatusPacket(st.Ext))
 	return out
+}
+
+func addEv516PassXP(ext *extendedEventState, delta uint32) {
+	if ext == nil || delta == 0 || ext.Ev516XP >= protocol.AradPassMaxXP {
+		return
+	}
+	ext.Ev516XP += delta
+	if ext.Ev516XP > protocol.AradPassMaxXP {
+		ext.Ev516XP = protocol.AradPassMaxXP
+	}
+}
+
+func (w *worldSession) extendedEventsActive() bool {
+	return w != nil && w.account != 0 && w.characters != nil && w.eventPolicy().Extra.ExtendedEventsEnabled
+}
+
+func (w *worldSession) onPassWisdomClear(now time.Time) []outboundPacket {
+	if !w.extendedEventsActive() {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	st.Ext.Ev516MissionCounts[3]++
+	if st.Ext.Ev516MissionCounts[3]%3 == 0 {
+		addEv516PassXP(&st.Ext, 50)
+	}
+	st.Ext.Ev516RoyalMissionCounts[0]++
+	if st.Ext.Ev516RoyalMissionCounts[0]%100 == 0 {
+		addEv516PassXP(&st.Ext, 600)
+	}
+	_ = w.saveEventUIState(st)
+	return []outboundPacket{ev516StatusPacket(st.Ext)}
+}
+
+func (w *worldSession) onPassSeriaPortalWarp(now time.Time) []outboundPacket {
+	if !w.extendedEventsActive() {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	st.Ext.Ev516MissionCounts[4]++
+	addEv516PassXP(&st.Ext, 50)
+	_ = w.saveEventUIState(st)
+	return []outboundPacket{ev516StatusPacket(st.Ext)}
+}
+
+func (w *worldSession) onPassGoldCardFlip(now time.Time) []outboundPacket {
+	if !w.extendedEventsActive() {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	st.Ext.Ev516MissionCounts[5]++
+	if st.Ext.Ev516MissionCounts[5]%3 == 0 {
+		addEv516PassXP(&st.Ext, 50)
+	}
+	if st.Ext.Ev802WeeklyCounts[4] < 3 {
+		st.Ext.Ev802WeeklyCounts[4]++
+	}
+	_ = w.saveEventUIState(st)
+	return []outboundPacket{ev516StatusPacket(st.Ext), ev802StatusPacket(st.Ext)}
+}
+
+func (w *worldSession) onPassDisjoint(itemCount uint16, now time.Time) []outboundPacket {
+	if itemCount == 0 || !w.extendedEventsActive() {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	prevClears := st.Ext.Ev516RoyalMissionCounts[1] / 100
+	if uint32(st.Ext.Ev516RoyalMissionCounts[1])+uint32(itemCount) > 0xffff {
+		st.Ext.Ev516RoyalMissionCounts[1] = 0xffff
+	} else {
+		st.Ext.Ev516RoyalMissionCounts[1] += itemCount
+	}
+	newClears := st.Ext.Ev516RoyalMissionCounts[1] / 100
+	if newClears > prevClears {
+		addEv516PassXP(&st.Ext, uint32(newClears-prevClears)*600)
+	}
+	out := []outboundPacket{ev516StatusPacket(st.Ext)}
+	if st.Ext.Ev878Progress[11] < ev878MissionGoals[11] {
+		st.Ext.Ev878Progress[11] = ev878MissionGoals[11]
+		out = append(out, outboundPacket{
+			"event_878_17th_birthday_status", 0, protocol.NotiEv878Birthday17th,
+			protocol.Ev878Birthday17thStatus(1, st.Ext.Ev878Progress, st.Ext.Ev878Claimed),
+		})
+	}
+	_ = w.saveEventUIState(st)
+	return out
+}
+
+func (w *worldSession) onPassMonsterKill(now time.Time) []outboundPacket {
+	if !w.extendedEventsActive() {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	if st.Ext.Ev802WeeklyCounts[2] >= 150 {
+		return nil
+	}
+	st.Ext.Ev802WeeklyCounts[2]++
+	_ = w.saveEventUIState(st)
+	if st.Ext.Ev802WeeklyCounts[2] == 150 {
+		return []outboundPacket{ev802StatusPacket(st.Ext)}
+	}
+	return nil
 }
 
 func (w *worldSession) handleEv514ValentineCommand(ctx context.Context, plaintext []byte, now time.Time) ([]outboundPacket, error) {

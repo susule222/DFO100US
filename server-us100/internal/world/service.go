@@ -124,7 +124,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	// valid catalog destination whose level and quest requirements are satisfied. Bottom-exit
 	// return warps triggered by ACK 1418 also carry Flag == 5 (with TailFlags[0] == 0), so
 	// distinguish them via TailFlags[0] and return-warp proximity.
-	if isSeriaRoomArea(src) && (protocol.IsSeriaWarpTail(r.TailFlags[0]) || (r.Flag == protocol.AreaChangeFlagSeriaWarp && !atReturnWarp)) {
+	if isSeriaRightPortalRequest(src, old, r, atReturnWarp) {
 		if !s.Rules.RequirePortalProximity || nearSeriaWarpGate(src, old.X, old.Y, s.Rules.PortalMargin) {
 			adjacent = true
 			seriaWarp = true
@@ -189,6 +189,24 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 		next.Return = &storage.WorldReturn{Town: old.Town, Area: old.Area, X: old.X, Y: old.Y}
 	}
 	return next, nil
+}
+
+func isSeriaRightPortalRequest(src catalog.WorldArea, old storage.WorldPosition, r protocol.AreaChangeRequest, atReturnWarp bool) bool {
+	return isSeriaRoomArea(src) && (protocol.IsSeriaWarpTail(r.TailFlags[0]) || (r.Flag == protocol.AreaChangeFlagSeriaWarp && !atReturnWarp))
+}
+
+// IsSeriaRightPortalWarp reports whether CMD 36 is leaving Seria's Room via the
+// right-side warp portal ("传送阵"), distinguishing it from bottom-door return warps.
+func (s *Service) IsSeriaRightPortalWarp(old storage.WorldPosition, r protocol.AreaChangeRequest) bool {
+	if s == nil {
+		return false
+	}
+	src, ok := s.Catalog.Areas[catalog.AreaKey(old.Town, old.Area)]
+	if !ok {
+		return false
+	}
+	atReturnWarp := src.SeriaReturnWarp && inReturnWarpBoundsWithMargin(src, old.X, old.Y, s.Rules.PortalMargin)
+	return isSeriaRightPortalRequest(src, old, r, atReturnWarp)
 }
 func (s *Service) Enter(ctx context.Context, account, id int64, level byte, spawn storage.WorldPosition) (storage.WorldState, error) {
 	if e := s.ValidatePosition(level, spawn, QuestAccess{account, id}); e != nil {

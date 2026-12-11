@@ -869,7 +869,7 @@ type AradMercRecord struct {
 	Level         uint32
 	Exp           uint32
 	CombatPower   uint32
-	PromoteTier   uint32
+	PromoteTier   uint32 // offset +0x3d: highest claimed 10-level reward milestone (RewardedLevel: 0,10,20,30,40,50) read by 0x141207360 & 0x141207e80
 	CooldownUntil uint32
 }
 

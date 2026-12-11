@@ -120,6 +120,7 @@ func (s *disjointSession) handle(service *inventory.WearService, w *worldSession
 	if applied {
 		plan = append(plan, w.checkTitleBookAfterDisjoint(uint16(len(req.Items)), rewards)...)
 		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
+		plan = append(plan, w.onPassDisjoint(uint16(len(req.Items)), time.Now())...)
 	}
 	return plan, nil
 }

@@ -17,6 +17,7 @@ import (
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
 	"dfolan/internal/storage"
+	"dfolan/internal/world"
 )
 
 func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
@@ -1787,5 +1788,228 @@ func TestPassSRankAndSSSRankClearProgressAndGateStates(t *testing.T) {
 	states := characterDungeonClearStates(w.role.State)
 	if states[22] != 4 {
 		t.Fatalf("characterDungeonClearStates[22]=%d, want 4", states[22])
+	}
+}
+
+func TestAradAndBlitzPassAllMissionHooks(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "all_pass_hooks.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "all-pass-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":25,"experience":0,"advancement":1}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "PassAllHero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		level:      25,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+	now := time.Date(2026, 12, 11, 16, 0, 0, 0, time.Local)
+	_ = w.interactiveEventInitPackets(pol, now)
+
+	// 1. Wisdom clear x3 -> Ev516MissionCounts[3] == 3 (clears=1, accumXP/10=5) & Ev516RoyalMissionCounts[0] == 3.
+	var last516 []byte
+	for i := 0; i < 3; i++ {
+		pkts := w.onPassWisdomClear(now.Add(time.Duration(i+1) * time.Minute))
+		if len(pkts) != 1 || pkts[0].ID != protocol.NotiAradPassMain {
+			t.Fatalf("wisdom clear %d unexpected packets: %+v", i+1, pkts)
+		}
+		last516 = pkts[0].Payload
+	}
+	s516, err := protocol.DecodeAradPassStatus(last516)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cnt := binary.LittleEndian.Uint16(s516.First[3][1:3]); cnt != 3 {
+		t.Fatalf("516 Normal[3] (Wisdom) count=%d, want 3", cnt)
+	}
+	if xp10 := binary.LittleEndian.Uint16(s516.First[3][3:5]); xp10 != 5 {
+		t.Fatalf("516 Normal[3] accumXP/10=%d, want 5", xp10)
+	}
+	if clears := binary.LittleEndian.Uint16(s516.First[3][5:7]); clears != 1 {
+		t.Fatalf("516 Normal[3] clears=%d, want 1", clears)
+	}
+	if r0 := binary.LittleEndian.Uint16(s516.Second[0][1:3]); r0 != 3 {
+		t.Fatalf("516 Royal[0] count=%d after 3 wisdom clears, want 3", r0)
+	}
+
+	// 2. Seria right portal warp predicate + onPassSeriaPortalWarp -> Ev516MissionCounts[4] == 1 (clears=1, accumXP/10=5).
+	wsSvc := &world.Service{
+		Catalog: catalog.WorldCatalog{Areas: map[string]catalog.WorldArea{
+			catalog.AreaKey(38, 1): {
+				Town:             38,
+				Area:             1,
+				SeriaReturnWarp:  true,
+				Walkable:         [][4]int32{{400, 100, 1000, 400}},
+				ReturnWarpBounds: [][4]int32{{470, 320, 150, 40}},
+			},
+		}},
+	}
+	seriaPos := storage.WorldPosition{Town: 38, Area: 1, X: 900, Y: 200}
+	if !wsSvc.IsSeriaRightPortalWarp(seriaPos, protocol.AreaChangeRequest{Town: 40, Area: 0, Flag: protocol.AreaChangeFlagSeriaWarp, TailFlags: [2]byte{5, 0}}) {
+		t.Fatal("expected IsSeriaRightPortalWarp true for right portal warp")
+	}
+	bottomPos := storage.WorldPosition{Town: 38, Area: 1, X: 500, Y: 330}
+	if wsSvc.IsSeriaRightPortalWarp(bottomPos, protocol.AreaChangeRequest{Town: 40, Area: 0, Flag: protocol.AreaChangeFlagSeriaWarp, TailFlags: [2]byte{0, 0}}) {
+		t.Fatal("expected IsSeriaRightPortalWarp false for bottom-door exit")
+	}
+	pktsWarp := w.onPassSeriaPortalWarp(now.Add(4 * time.Minute))
+	s516Warp, err := protocol.DecodeAradPassStatus(pktsWarp[0].Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binary.LittleEndian.Uint16(s516Warp.First[4][1:3]) != 1 ||
+		binary.LittleEndian.Uint16(s516Warp.First[4][3:5]) != 5 ||
+		binary.LittleEndian.Uint16(s516Warp.First[4][5:7]) != 1 {
+		t.Fatalf("unexpected 516 Normal[4] (Seria portal) row: %x", s516Warp.First[4])
+	}
+
+	// 3. Gold card flip x3 -> 516 Normal[5] count=3 clears=1 accumXP/10=5 AND 802 Weekly[4] count=3 state=1.
+	var last516GC, last802GC []byte
+	for i := 0; i < 3; i++ {
+		pkts := w.onPassGoldCardFlip(now.Add(time.Duration(5+i) * time.Minute))
+		if len(pkts) != 2 {
+			t.Fatalf("gold card %d expected 2 packets (516+802), got %d", i+1, len(pkts))
+		}
+		last516GC = pkts[0].Payload
+		last802GC = pkts[1].Payload
+	}
+	s516GC, _ := protocol.DecodeAradPassStatus(last516GC)
+	if binary.LittleEndian.Uint16(s516GC.First[5][1:3]) != 3 ||
+		binary.LittleEndian.Uint16(s516GC.First[5][3:5]) != 5 ||
+		binary.LittleEndian.Uint16(s516GC.First[5][5:7]) != 1 {
+		t.Fatalf("unexpected 516 Normal[5] (Gold Card) row: %x", s516GC.First[5])
+	}
+	s802GC, _ := protocol.DecodeNewCharacterPassStatus(last802GC)
+	if binary.LittleEndian.Uint32(s802GC.Second[4][4:8]) != 3 || binary.LittleEndian.Uint32(s802GC.Second[4][8:12]) != 1 {
+		t.Fatalf("unexpected 802 Weekly[4] (Gold Card) row: %x", s802GC.Second[4])
+	}
+
+	// 4. Dungeon clears x3 -> 516 Normal[6] (UseSkill), Normal[7] (KillMonster), Royal[3] (Awakening), 802 Season[6] (UseSkill).
+	var last516Clr, last802Clr []byte
+	for i := 0; i < 3; i++ {
+		pkts := w.onInteractiveEventClearWithResult(now.Add(time.Duration(10+i)*time.Minute), dungeonClearSummary{DungeonID: 22, Rank: 90})
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == protocol.NotiAradPassMain {
+				last516Clr = p.Payload
+			}
+			if p.Kind == 0 && p.ID == protocol.NotiNewCharacterPass {
+				last802Clr = p.Payload
+			}
+		}
+	}
+	s516Clr, _ := protocol.DecodeAradPassStatus(last516Clr)
+	for _, slot := range []int{6, 7} {
+		if binary.LittleEndian.Uint16(s516Clr.First[slot][1:3]) != 3 ||
+			binary.LittleEndian.Uint16(s516Clr.First[slot][3:5]) != 10 ||
+			binary.LittleEndian.Uint16(s516Clr.First[slot][5:7]) != 1 {
+			t.Fatalf("unexpected 516 Normal[%d] row: %x", slot, s516Clr.First[slot])
+		}
+	}
+	if binary.LittleEndian.Uint16(s516Clr.Second[3][1:3]) != 3 {
+		t.Fatalf("expected 516 Royal[3] count=3, got %x", s516Clr.Second[3])
+	}
+	s802Clr, _ := protocol.DecodeNewCharacterPassStatus(last802Clr)
+	if binary.LittleEndian.Uint32(s802Clr.Third[6][4:8]) != 1 {
+		t.Fatalf("expected 802 Season[6] count=1, got %x", s802Clr.Third[6])
+	}
+
+	// 5. Disassembly of 100 items -> 516 Royal[1] count=100 accumXP/10=60 clears=1 (+600 XP) & Ev878Progress[11]==1.
+	xpBeforeDJ := w.loadEventUIState(now).Ext.Ev516XP
+	pktsDJ := w.onPassDisjoint(100, now.Add(15*time.Minute))
+	if len(pktsDJ) != 2 || pktsDJ[0].ID != protocol.NotiAradPassMain || pktsDJ[1].ID != protocol.NotiEv878Birthday17th {
+		t.Fatalf("unexpected disjoint pass packets: %+v", pktsDJ)
+	}
+	s516DJ, _ := protocol.DecodeAradPassStatus(pktsDJ[0].Payload)
+	if binary.LittleEndian.Uint16(s516DJ.Second[1][1:3]) != 100 ||
+		binary.LittleEndian.Uint16(s516DJ.Second[1][3:5]) != 60 ||
+		binary.LittleEndian.Uint16(s516DJ.Second[1][5:7]) != 1 {
+		t.Fatalf("unexpected 516 Royal[1] (disjoint) row: %x", s516DJ.Second[1])
+	}
+	stDJ := w.loadEventUIState(now.Add(15 * time.Minute))
+	if stDJ.Ext.Ev516XP != xpBeforeDJ+600 || stDJ.Ext.Ev878Progress[11] != 1 {
+		t.Fatalf("unexpected post-disjoint state xp=%d (want %d) ev878[11]=%d", stDJ.Ext.Ev516XP, xpBeforeDJ+600, stDJ.Ext.Ev878Progress[11])
+	}
+
+	// 6. Monster kill x150 -> emits NOTI 2104 only on the 150th kill, Weekly[2] count=150 state=1.
+	var emittedOn150 []byte
+	for i := 1; i <= 150; i++ {
+		pkts := w.onPassMonsterKill(now.Add(16 * time.Minute))
+		if i < 150 && len(pkts) != 0 {
+			t.Fatalf("kill %d unexpectedly emitted packet before 150", i)
+		}
+		if i == 150 {
+			if len(pkts) != 1 || pkts[0].ID != protocol.NotiNewCharacterPass {
+				t.Fatalf("kill 150 unexpected packets: %+v", pkts)
+			}
+			emittedOn150 = pkts[0].Payload
+		}
+	}
+	s802Kill, _ := protocol.DecodeNewCharacterPassStatus(emittedOn150)
+	if binary.LittleEndian.Uint32(s802Kill.Second[2][4:8]) != 150 || binary.LittleEndian.Uint32(s802Kill.Second[2][8:12]) != 1 {
+		t.Fatalf("unexpected 802 Weekly[2] (Kill_Monster) row: %x", s802Kill.Second[2])
+	}
+
+	// 7. Blitz Pass Season milestones: character selection (Season[0]==1) and Lv>=30 (Season[5]==1).
+	if _, _, err := w.handleCharacterSelectEventCommand(protocol.CmdEventQuery, makeEventCMD(protocol.EventIDNewCharacterPass, 1, 7), now.Add(17*time.Minute)); err != nil {
+		t.Fatalf("blitz char select failed: %v", err)
+	}
+	w.level = 30
+	lvlPkts := w.onInteractiveEventLevelUp(now.Add(18 * time.Minute))
+	var sawLvl802 bool
+	for _, p := range lvlPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiNewCharacterPass {
+			s802Lvl, _ := protocol.DecodeNewCharacterPassStatus(p.Payload)
+			if binary.LittleEndian.Uint32(s802Lvl.Third[0][4:8]) == 1 &&
+				binary.LittleEndian.Uint32(s802Lvl.Third[4][4:8]) == 1 &&
+				binary.LittleEndian.Uint32(s802Lvl.Third[5][4:8]) == 1 {
+				sawLvl802 = true
+			}
+		}
+	}
+	if !sawLvl802 {
+		t.Fatalf("expected NOTI 2104 with Season[0]=1, Season[4]=1, Season[5]=1 on Lv30 levelup, got %+v", lvlPkts)
 	}
 }

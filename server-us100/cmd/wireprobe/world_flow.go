@@ -172,6 +172,7 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 	}
 	old := w.state
 	next := old.Position
+	var isSeriaWarp bool
 	switch id {
 	case 35:
 		r, e := protocol.DecodePositionRequest(p)
@@ -187,6 +188,7 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		if e != nil {
 			return e
 		}
+		isSeriaWarp = w.service.IsSeriaRightPortalWarp(old.Position, r)
 		next, e = w.service.Transition(w.level, old.Position, r, w.questAccess())
 		if e != nil {
 			event(map[string]any{"kind": "area_refused", "town": r.Town, "area": r.Area, "x": r.X, "y": r.Y, "reason": e.Error()})
@@ -236,6 +238,13 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		}
 		a := w.service.Catalog.Areas[catalog.AreaKey(next.Town, next.Area)]
 		event(map[string]any{"kind": "area_change_sent", "town": next.Town, "area": next.Area, "map": a.Map.Path, "sha256": a.Map.SHA256, "client_acceptance": "pending"})
+		if isSeriaWarp {
+			for _, pkt := range w.onPassSeriaPortalWarp(time.Now()) {
+				if e = send(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+					return e
+				}
+			}
+		}
 	}
 	if err := w.settleProximityObjectives(ctx, send, event); err != nil {
 		return err
