@@ -158,6 +158,63 @@ func LevelUpTicketRefused(code uint16) []byte {
 	return add16([]byte{0}, code)
 }
 
+// CmdUseIncreaseStatus is CMD 30 (0x1e), sent by DFO_unpacked.exe (0x143b36c20)
+// when using an [increase status type] stackable (e.g. 50062068 EXP bottle):
+//   u16 slot (Space 0 bag slot), u8 count (1..100 for Shift+Right-Click auto-open).
+const (
+	CmdUseIncreaseStatus  uint16 = 30
+	IncreaseStatusTypeSP  byte   = 0
+	IncreaseStatusTypeExp byte   = 1
+	IncreaseStatusTypeTP  byte   = 0x12
+)
+
+type IncreaseStatusRequest struct {
+	Slot  uint16
+	Count byte
+}
+
+// DecodeIncreaseStatus decodes CMD 30 (u16 slot, u8 count + zero padding).
+func DecodeIncreaseStatus(p []byte) (IncreaseStatusRequest, error) {
+	if len(p) != 3 && len(p) != 8 && len(p) != 16 {
+		return IncreaseStatusRequest{}, fmt.Errorf("increase status request requires 3, 8, or 16 bytes, got %d", len(p))
+	}
+	for _, b := range p[3:] {
+		if b != 0 {
+			return IncreaseStatusRequest{}, fmt.Errorf("unexpected increase status padding")
+		}
+	}
+	count := p[2]
+	if count == 0 || count > 100 {
+		return IncreaseStatusRequest{}, fmt.Errorf("invalid increase status count %d", count)
+	}
+	return IncreaseStatusRequest{
+		Slot:  binary.LittleEndian.Uint16(p[:2]),
+		Count: count,
+	}, nil
+}
+
+// IncreaseStatusExpSuccess encodes ACK 30 (0x1e) for statusType=1 (EXP),
+// verified at DFO_unpacked.exe 0x1434b11f0..0x1434b1857 (exact 24 bytes):
+//   u8 result=1, u16 slot, u8 statusType=1, u32 expGain, u16 spGain, u16 tpGain,
+//   u32 newLevel, u64 newTotalExp.
+func IncreaseStatusExpSuccess(slot uint16, expGain uint32, spGain, tpGain uint16, newLevel uint32, newTotalExp uint64) []byte {
+	out := make([]byte, 24)
+	out[0] = 1
+	binary.LittleEndian.PutUint16(out[1:3], slot)
+	out[3] = IncreaseStatusTypeExp
+	binary.LittleEndian.PutUint32(out[4:8], expGain)
+	binary.LittleEndian.PutUint16(out[8:10], spGain)
+	binary.LittleEndian.PutUint16(out[10:12], tpGain)
+	binary.LittleEndian.PutUint32(out[12:16], newLevel)
+	binary.LittleEndian.PutUint64(out[16:24], newTotalExp)
+	return out
+}
+
+// IncreaseStatusRefused encodes ACK 30 failure (u8 0, u16 errorCode).
+func IncreaseStatusRefused(code uint16) []byte {
+	return add16([]byte{0}, code)
+}
+
 // us224AvatarList encodes US224 space 1 (Avatar Inventory) rows.
 // Native readers NOTI13 (0x1434fc9c5/0x1434fc9e7) and NOTI14 (0x1435109e5/0x143510a08)
 // both call 0x143a4cd70 and 0x143a4cdb0 -> 0x144e6eda0 after every 0xb1-byte row:

@@ -117,15 +117,16 @@ func Ev511MusicFestivalSchedule(musicState byte, arg1, arg2 uint32) []byte {
 }
 
 // Ev514ValentineStatus encodes NOTI 2168 (38 bytes, 0x14048c820 / 0x14067d170).
-// p[4] holds remainingDaily (0 shows "All gifts received for today!"), p[5]
-// holds dungeonProgress, p[6:22] holds drawn reward indices (0xff = unused),
-// and p[22:30] marks claimed emoticons (1 byte per slot) expanded from accumClaimMask.
-func Ev514ValentineStatus(dailyDraws, points uint16, remainingDaily, dungeonProgress byte, lastRewards [8]byte, accumClaimMask uint8) []byte {
+// p[4] holds remainingDaily (5..0; 0 shows "All gifts received for today!"),
+// p[5] holds remainingClears (2..1, or 0 when remainingDaily == 0), p[6:22]
+// holds drawn reward indices (0xff = unused), and p[22:30] marks claimed
+// emoticons (1 byte per slot) expanded from accumClaimMask.
+func Ev514ValentineStatus(dailyDraws, points uint16, remainingDaily, remainingClears byte, lastRewards [8]byte, accumClaimMask uint8) []byte {
 	p := make([]byte, 38)
 	binary.LittleEndian.PutUint16(p[0:2], dailyDraws)
 	binary.LittleEndian.PutUint16(p[2:4], points)
 	p[4] = remainingDaily
-	p[5] = dungeonProgress
+	p[5] = remainingClears
 	for i := 6; i < 22; i++ {
 		p[i] = 0xff
 	}

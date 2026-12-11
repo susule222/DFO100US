@@ -88,16 +88,36 @@ type RuneSystemCatalog struct {
 	Pools map[string][]RuneJobPool `json:"pools"` // key: "<category>:<grade>"
 }
 
+// StatusIncreaseRange represents one (minLevel, maxLevel, value) triple in
+// [expUpByTable] or [levelUpByTable].
+type StatusIncreaseRange struct {
+	MinLevel byte   `json:"a"`
+	MaxLevel byte   `json:"b"`
+	Value    uint64 `json:"v"`
+}
+
+// StatusIncreaseItem maps a stackable with [increase status type] to its
+// EXP/level effect and optional [minimum level] / [maximum level] bounds.
+type StatusIncreaseItem struct {
+	Mode     string                `json:"m"`           // "exp_pct", "exp_table", "lv_table", "exp_flat"
+	MinLevel byte                  `json:"min,omitempty"`
+	MaxLevel byte                  `json:"max,omitempty"`
+	Value    uint64                `json:"v,omitempty"` // percent for exp_pct, flat EXP for exp_flat
+	Ranges   []StatusIncreaseRange `json:"r,omitempty"` // for exp_table / lv_table
+}
+
 // BoosterCatalog holds all openable box definitions extracted from a US100 PVF.
 type BoosterCatalog struct {
-	Source          pvf.ArchiveSnapshot        `json:"source"`
-	Boxes           map[uint32]BoosterBox      `json:"boxes"`
-	SkinItems       map[uint32]SkinStorageItem `json:"skin_items,omitempty"`
-	CreatureEggs    map[uint32]uint32          `json:"creature_eggs,omitempty"`
+	Source          pvf.ArchiveSnapshot          `json:"source"`
+	Boxes           map[uint32]BoosterBox        `json:"boxes"`
+	SkinItems       map[uint32]SkinStorageItem   `json:"skin_items,omitempty"`
+	CreatureEggs    map[uint32]uint32            `json:"creature_eggs,omitempty"`
 	RuneRandomBoxes map[uint32]RuneRandomBoxSpec `json:"rune_random_boxes,omitempty"`
-	RuneSystem      *RuneSystemCatalog         `json:"rune_system,omitempty"`
-	TypeCounts      map[string]int             `json:"type_counts,omitempty"`
-	BoxTagStats     map[string]int             `json:"box_tag_stats,omitempty"`
+	RuneSystem      *RuneSystemCatalog           `json:"rune_system,omitempty"`
+	StatusItems     map[uint32]StatusIncreaseItem `json:"status_items,omitempty"`
+	FatiguePotions  map[uint32]uint16            `json:"fatigue_potions,omitempty"`
+	TypeCounts      map[string]int               `json:"type_counts,omitempty"`
+	BoxTagStats     map[string]int               `json:"box_tag_stats,omitempty"`
 }
 
 func LoadBoosters(filePath string) (*BoosterCatalog, error) {
@@ -130,6 +150,12 @@ func LoadBoosters(filePath string) (*BoosterCatalog, error) {
 	}
 	if c.RuneRandomBoxes == nil {
 		c.RuneRandomBoxes = map[uint32]RuneRandomBoxSpec{}
+	}
+	if c.StatusItems == nil {
+		c.StatusItems = map[uint32]StatusIncreaseItem{}
+	}
+	if c.FatiguePotions == nil {
+		c.FatiguePotions = map[uint32]uint16{}
 	}
 	return &c, nil
 }
@@ -164,6 +190,8 @@ func ImportBoosters(a *pvf.Archive) (*BoosterCatalog, error) {
 		SkinItems:       map[uint32]SkinStorageItem{},
 		CreatureEggs:    map[uint32]uint32{},
 		RuneRandomBoxes: map[uint32]RuneRandomBoxSpec{},
+		StatusItems:     map[uint32]StatusIncreaseItem{},
+		FatiguePotions:  map[uint32]uint16{},
 		TypeCounts:      map[string]int{},
 		BoxTagStats:     map[string]int{},
 	}
@@ -366,7 +394,20 @@ func ImportBoosters(a *pvf.Archive) (*BoosterCatalog, error) {
 					}
 					break
 				}
+				if actCells[i].Type == 6 && strings.EqualFold(actCells[i].Text, "[add fatigue]") &&
+					i+1 < len(actCells) && actCells[i+1].Type == 0 && actCells[i+1].Value > 0 {
+					v := actCells[i+1].Value
+					if v > 65535 {
+						v = 65535
+					}
+					cat.FatiguePotions[id] = uint16(v)
+					break
+				}
 			}
+		}
+
+		if stItem, ok := parseStatusIncreaseItem(s.Cells, cat.BoxTagStats); ok {
+			cat.StatusItems[id] = stItem
 		}
 
 		// Detect box sections regardless of [stackable type] spelling.
@@ -443,6 +484,104 @@ func hasSection(cells []pvf.Token, tag string) bool {
 		}
 	}
 	return false
+}
+
+func clampByteLevel(v int32) byte {
+	if v <= 0 {
+		return 0
+	}
+	if v > 255 {
+		return 255
+	}
+	return byte(v)
+}
+
+func parseStatusIncreaseItem(cells []pvf.Token, tagStats map[string]int) (StatusIncreaseItem, bool) {
+	var body []pvf.Token
+	if blks := extractSubBlocks(cells, "[increase status type]"); len(blks) > 0 {
+		body = blks[0]
+	} else {
+		body = sectionCells(cells, "[increase status type]")
+	}
+	if len(body) == 0 {
+		return StatusIncreaseItem{}, false
+	}
+
+	tagIdx := -1
+	var tag string
+	for i, c := range body {
+		if c.Type == 6 && c.Text != "" {
+			tagIdx = i
+			tag = c.Text
+			break
+		}
+	}
+	if tagIdx < 0 {
+		return StatusIncreaseItem{}, false
+	}
+	if tagStats != nil {
+		tagStats["inc:"+strings.ToLower(tag)]++
+	}
+
+	var nums []int64
+	for _, c := range body[tagIdx+1:] {
+		if c.Type == 0 {
+			nums = append(nums, int64(c.Value))
+		}
+	}
+
+	var minLv, maxLv byte
+	if mc := sectionCells(cells, "[minimum level]"); len(mc) > 0 && mc[0].Type == 0 && mc[0].Value > 0 {
+		minLv = clampByteLevel(mc[0].Value)
+	}
+	if mc := sectionCells(cells, "[maximum level]"); len(mc) > 0 && mc[0].Type == 0 && mc[0].Value > 0 {
+		maxLv = clampByteLevel(mc[0].Value)
+	}
+
+	item := StatusIncreaseItem{MinLevel: minLv, MaxLevel: maxLv}
+	switch {
+	case strings.EqualFold(tag, "[expUpByPercent]"):
+		if len(nums) >= 1 && nums[0] > 0 {
+			item.Mode = "exp_pct"
+			item.Value = uint64(nums[0])
+			return item, true
+		}
+	case strings.EqualFold(tag, "[expUpByTable]"):
+		for i := 0; i+2 < len(nums); i += 3 {
+			if nums[i] > 0 && nums[i+1] >= nums[i] && nums[i+2] > 0 {
+				item.Ranges = append(item.Ranges, StatusIncreaseRange{
+					MinLevel: clampByteLevel(int32(nums[i])),
+					MaxLevel: clampByteLevel(int32(nums[i+1])),
+					Value:    uint64(nums[i+2]),
+				})
+			}
+		}
+		if len(item.Ranges) > 0 {
+			item.Mode = "exp_table"
+			return item, true
+		}
+	case strings.EqualFold(tag, "[levelUpByTable]"):
+		for i := 0; i+2 < len(nums); i += 3 {
+			if nums[i] > 0 && nums[i+1] >= nums[i] && nums[i+2] > 0 {
+				item.Ranges = append(item.Ranges, StatusIncreaseRange{
+					MinLevel: clampByteLevel(int32(nums[i])),
+					MaxLevel: clampByteLevel(int32(nums[i+1])),
+					Value:    uint64(nums[i+2]),
+				})
+			}
+		}
+		if len(item.Ranges) > 0 {
+			item.Mode = "lv_table"
+			return item, true
+		}
+	case strings.EqualFold(tag, "[exp]") || strings.EqualFold(tag, "[expUp]") || strings.EqualFold(tag, "[expUpByValue]") || strings.EqualFold(tag, "[expUpByAmount]"):
+		if len(nums) >= 1 && nums[0] > 0 {
+			item.Mode = "exp_flat"
+			item.Value = uint64(nums[0])
+			return item, true
+		}
+	}
+	return StatusIncreaseItem{}, false
 }
 
 // extractSubBlocks returns the token slice inside each <openTag>...</closeTag> pair.

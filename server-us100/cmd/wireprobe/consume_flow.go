@@ -7,10 +7,12 @@ import (
 	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
+	"dfolan/internal/progression"
 	"dfolan/internal/storage"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 )
@@ -94,6 +96,9 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 			buffed.WireID = w.role.WireID
 			w.role = buffed
 		}
+	}
+	if fpPkts := fatigueRestorePackets(ctx, w.loot.Boosters, w.fatigue, w.account, w.role.ID, r.Template, applied, time.Now()); len(fpPkts) > 0 {
+		plan = append(plan, fpPkts...)
 	}
 	return plan, nil
 }
@@ -211,6 +216,18 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 	if e != nil {
 		return nil, e
 	}
+	if !applied && usedTemplate == 0 {
+		if rawRec, recErr := w.characters.Store.CharacterEventReceipt(ctx, w.account, w.role.ID, key); recErr == nil {
+			var prior struct {
+				Template  uint32 `json:"template"`
+				Remaining uint32 `json:"remaining"`
+			}
+			if json.Unmarshal(rawRec, &prior) == nil {
+				usedTemplate = prior.Template
+				remaining = prior.Remaining
+			}
+		}
+	}
 	saved.WireID = w.role.WireID
 	w.role = saved
 
@@ -284,7 +301,50 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 			plan = append(plan, outboundPacket{"character_slots_expanded", 0, 66, protocol.CharacterSlotExpandNoti(byte(totalSlots))})
 		}
 	}
+	if fpPkts := fatigueRestorePackets(ctx, w.loot.Boosters, w.fatigue, w.account, w.role.ID, usedTemplate, applied, now); len(fpPkts) > 0 {
+		plan = append(plan, fpPkts...)
+	}
 	return plan, nil
+}
+
+func fatiguePotionAmount(boosters *catalog.BoosterCatalog, tpl uint32) (uint16, bool) {
+	if boosters == nil || tpl == 0 || len(boosters.FatiguePotions) == 0 {
+		return 0, false
+	}
+	amt, ok := boosters.FatiguePotions[tpl]
+	return amt, ok && amt > 0
+}
+
+func fatigueRestorePackets(
+	ctx context.Context,
+	boosters *catalog.BoosterCatalog,
+	fatigue *character.FatigueService,
+	account, charID int64,
+	usedTemplate uint32,
+	applied bool,
+	now time.Time,
+) []outboundPacket {
+	amount, ok := fatiguePotionAmount(boosters, usedTemplate)
+	if !ok || fatigue == nil || charID <= 0 {
+		return nil
+	}
+	var (
+		fp   storage.FatigueState
+		ferr error
+	)
+	if applied {
+		fp, ferr = fatigue.Restore(ctx, account, charID, amount, now)
+	} else {
+		fp, ferr = fatigue.State(ctx, account, charID, now)
+	}
+	if ferr != nil {
+		return nil
+	}
+	fpBody, perr := protocol.Fatigue(fp.Used, fp.Limit, fp.UsedMax)
+	if perr != nil {
+		return nil
+	}
+	return []outboundPacket{{"fatigue_potion_updated", 0, 36, fpBody}}
 }
 
 // redeemStuckCharacterSlotKits automatically redeems any Character Slot Extension
@@ -719,6 +779,239 @@ func (w *worldSession) useLevelUpTicket(p, rawFrame []byte) ([]outboundPacket, e
 		}
 	}
 	if w.level > prevLevel || rec.NewLevel > rec.OldLevel {
+		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
+	}
+	return plan, nil
+}
+
+type increaseStatusReceipt struct {
+	Slot        uint16 `json:"slot"`
+	Template    uint32 `json:"template"`
+	UsedCount   uint32 `json:"used_count"`
+	Remaining   uint32 `json:"remaining"`
+	OldLevel    byte   `json:"old_level"`
+	NewLevel    byte   `json:"new_level"`
+	ExpGain     uint64 `json:"exp_gain"`
+	NewTotalExp uint64 `json:"new_total_exp"`
+	SPGain      uint16 `json:"sp_gain"`
+	TPGain      uint16 `json:"tp_gain"`
+}
+
+func lookupStatusIncreaseSpec(boosters *catalog.BoosterCatalog, tpl uint32) (catalog.StatusIncreaseItem, bool) {
+	if boosters != nil && len(boosters.StatusItems) > 0 {
+		if spec, ok := boosters.StatusItems[tpl]; ok {
+			return spec, true
+		}
+	}
+	return catalog.StatusIncreaseItem{}, false
+}
+
+func computeStatusExpUnitGain(spec catalog.StatusIncreaseItem, lv byte, curExp uint64, capLv byte, thresholds []uint64) (uint64, bool) {
+	if lv == 0 || lv >= capLv || int(lv)-1 >= len(thresholds) {
+		return 0, false
+	}
+	if spec.MinLevel > 0 && lv < spec.MinLevel {
+		return 0, false
+	}
+	if spec.MaxLevel > 0 && lv > spec.MaxLevel {
+		return 0, false
+	}
+	switch spec.Mode {
+	case "exp_pct":
+		var base uint64
+		if lv >= 2 {
+			base = thresholds[int(lv)-2]
+		}
+		next := thresholds[int(lv)-1]
+		if next <= base {
+			return 0, false
+		}
+		span := next - base
+		gain := (span * spec.Value) / 100
+		if gain == 0 && spec.Value > 0 {
+			gain = 1
+		}
+		return gain, true
+	case "exp_table":
+		for _, r := range spec.Ranges {
+			if lv >= r.MinLevel && lv <= r.MaxLevel && r.Value > 0 {
+				return r.Value, true
+			}
+		}
+	case "lv_table":
+		for _, r := range spec.Ranges {
+			if lv >= r.MinLevel && lv <= r.MaxLevel && r.Value > uint64(lv) {
+				target := byte(min(r.Value, uint64(capLv)))
+				if target <= lv || int(target)-2 >= len(thresholds) {
+					return 0, false
+				}
+				targetExp := thresholds[int(target)-2]
+				if targetExp <= curExp {
+					return 0, false
+				}
+				return targetExp - curExp, true
+			}
+		}
+	case "exp_flat":
+		if spec.Value > 0 {
+			return spec.Value, true
+		}
+	}
+	return 0, false
+}
+
+// useIncreaseStatusItem answers CMD 30 (0x1e, CMDPACKET_INCREASE_STATUS), sent when
+// right-clicking or Shift+Right-Clicking [increase status type] EXP/level consumables
+// (e.g. 50062068 甜美特制经验药瓶 +10% EXP).
+func (w *worldSession) useIncreaseStatusItem(p, rawFrame []byte) ([]outboundPacket, error) {
+	if w == nil || w.role.ID == 0 || w.characters == nil || w.progression == nil || w.loot == nil {
+		return nil, fmt.Errorf("increase status item requires selected character, loot, and progression service")
+	}
+	r, e := protocol.DecodeIncreaseStatus(p)
+	if e != nil {
+		return nil, e
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	key := fmt.Sprintf("incstat30/%d/%d/%d/%x", w.role.ID, r.Slot, r.Count, sha256.Sum256(rawFrame))
+
+	var rec increaseStatusReceipt
+	saved, applied, e := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, "us100-increase-status-30-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, err
+		}
+		idx := -1
+		for i, it := range b.Items {
+			if it.Slot == r.Slot && it.Amount > 0 {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return nil, nil, fmt.Errorf("no stackable at slot %d", r.Slot)
+		}
+		tpl := b.Items[idx].Template
+		spec, ok := lookupStatusIncreaseSpec(w.loot.Boosters, tpl)
+		if !ok {
+			return nil, nil, fmt.Errorf("template %d is not a status-increase item", tpl)
+		}
+		var st character.State
+		if err := json.Unmarshal(current.State, &st); err != nil {
+			return nil, nil, err
+		}
+		capLv := w.progression.Rules.LevelCap
+		maxUse := min(uint32(r.Count), b.Items[idx].Amount)
+
+		simLv := st.Level
+		simExp := st.Experience
+		var totalGain uint64
+		var usedCount uint32
+		for i := uint32(0); i < maxUse; i++ {
+			unitGain, ok := computeStatusExpUnitGain(spec, simLv, simExp, capLv, w.progression.Catalog.Thresholds)
+			if !ok || unitGain == 0 {
+				break
+			}
+			advStep, aerr := progression.AddExperience(w.progression.Catalog, w.progression.Rules, simLv, simExp, unitGain)
+			if aerr != nil {
+				break
+			}
+			simLv, simExp = advStep.Level, advStep.Experience
+			totalGain += unitGain
+			usedCount++
+		}
+		if usedCount == 0 {
+			return nil, nil, fmt.Errorf("character cannot gain experience from item %d at level %d", tpl, st.Level)
+		}
+
+		var remaining uint32
+		if b.Items[idx].Amount > usedCount {
+			b.Items[idx].Amount -= usedCount
+			remaining = b.Items[idx].Amount
+		} else {
+			b.Items = append(b.Items[:idx], b.Items[idx+1:]...)
+			remaining = 0
+		}
+		withBag, err := inventory.SaveBag(current.State, b)
+		if err != nil {
+			return nil, nil, err
+		}
+		current.State = withBag
+		updated, adv, err := w.progression.ApplyGain(current, totalGain)
+		if err != nil {
+			return nil, nil, err
+		}
+		var tpGain uint16
+		for lv := int(st.Level) + 1; lv <= int(adv.Level); lv++ {
+			if lv >= 50 && lv <= 100 {
+				tpGain++
+			}
+		}
+		spGain := uint16(min(adv.SkillPointGain, 65535))
+		rec = increaseStatusReceipt{
+			Slot:        r.Slot,
+			Template:    tpl,
+			UsedCount:   usedCount,
+			Remaining:   remaining,
+			OldLevel:    st.Level,
+			NewLevel:    adv.Level,
+			ExpGain:     totalGain,
+			NewTotalExp: adv.Experience,
+			SPGain:      spGain,
+			TPGain:      tpGain,
+		}
+		rawRec, err := json.Marshal(rec)
+		return updated.State, rawRec, err
+	})
+	if e != nil {
+		return nil, e
+	}
+	if !applied {
+		if rawRec, recErr := w.characters.Store.CharacterEventReceipt(ctx, w.account, w.role.ID, key); recErr == nil {
+			_ = json.Unmarshal(rawRec, &rec)
+		}
+	}
+	saved.WireID = w.role.WireID
+	prevLevel := w.level
+	w.role = saved
+	expNoti, e := character.ExperiencePayload(saved)
+	if e != nil {
+		return nil, e
+	}
+	w.level = expNoti[0]
+
+	b, e := inventory.ReadBag(saved.State)
+	if e != nil {
+		return nil, e
+	}
+	rows := b.Rows()
+	if rec.Remaining == 0 {
+		rows = append(rows, protocol.EmptySlotItem(r.Slot))
+		sort.Slice(rows, func(i, j int) bool {
+			return binary.LittleEndian.Uint16(rows[i][:]) < binary.LittleEndian.Uint16(rows[j][:])
+		})
+	}
+	update, e := protocol.US224InventoryUpdate(rows)
+	if e != nil {
+		return nil, e
+	}
+
+	ackExpGain := uint32(min(rec.ExpGain, uint64(math.MaxUint32)))
+	plan := []outboundPacket{
+		{"increase_status_ack", 1, protocol.CmdUseIncreaseStatus, protocol.IncreaseStatusExpSuccess(r.Slot, ackExpGain, rec.SPGain, rec.TPGain, uint32(rec.NewLevel), rec.NewTotalExp)},
+		{"increase_status_inventory_updated", 0, 14, update},
+		{"increase_status_experience", 0, 37, expNoti},
+	}
+	if w.level > prevLevel || rec.NewLevel > rec.OldLevel {
+		if skillsBody, serr := w.characters.EntrySkills(saved); serr == nil {
+			plan = append(plan, outboundPacket{"increase_status_skills_updated", 0, 19, skillsBody})
+		}
+		if w.quests != nil {
+			if availBody, qerr := w.availableQuestPayload(ctx); qerr == nil {
+				plan = append(plan, outboundPacket{"increase_status_available_quests", 0, 21, availBody})
+			}
+		}
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
 		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	}

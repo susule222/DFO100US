@@ -2658,7 +2658,7 @@ func TestMainDispatchCommandsAlwaysRetainBody(t *testing.T) {
 	retainDirect := func(id uint16) bool {
 		switch id {
 		case 439, 2065, 160, 27, 510, 64, 197, 2052, 20,
-			protocol.CmdDeleteItem, protocol.CmdExpandInventory, protocol.CmdUseLevelUpTicket:
+			protocol.CmdDeleteItem, protocol.CmdExpandInventory, protocol.CmdUseLevelUpTicket, protocol.CmdUseIncreaseStatus:
 			return true
 		}
 		return isAdventureCommand(id) || protocol.IsAuctionCommand(id) || townAuctionMailboxCommand(id)

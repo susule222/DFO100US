@@ -1729,7 +1729,8 @@ func main() {
 			deleteItems := frame.Type == 1 && frame.ID == protocol.CmdDeleteItem
 			expandInven := frame.Type == 1 && frame.ID == protocol.CmdExpandInventory
 			useLevelUpTicket := frame.Type == 1 && frame.ID == protocol.CmdUseLevelUpTicket
-			shouldRetain := openChild || openRuneBox || openPackage || shopBuy || adventureCmd || auctionCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || useLevelUpTicket || retainRequestBody(frame.ID, bodySamples)
+			useIncreaseStatus := frame.Type == 1 && frame.ID == protocol.CmdUseIncreaseStatus
+			shouldRetain := openChild || openRuneBox || openPackage || shopBuy || adventureCmd || auctionCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || useLevelUpTicket || useIncreaseStatus || retainRequestBody(frame.ID, bodySamples)
 			wantPluginDecrypt := pluginHost != nil && pluginHost.HasClientPacketHooks()
 			if len(frame.Raw) >= wire.ClientHeaderSize && (shouldRetain || wantPluginDecrypt) {
 				if shouldRetain {
@@ -1745,7 +1746,7 @@ func main() {
 					if shouldRetain {
 						entry["plain_hex"] = hex.EncodeToString(p)
 						entry["checksum_ok"] = verified
-						if !openChild && !openRuneBox && !openPackage && !shopBuy && !adventureCmd && !auctionCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !useLevelUpTicket && !observedGameRequest(frame.ID) {
+						if !openChild && !openRuneBox && !openPackage && !shopBuy && !adventureCmd && !auctionCmd && !targetPreference && !characterPreference && !generalPreference && !openDanji && !sortItems && !deleteItems && !expandInven && !useLevelUpTicket && !useIncreaseStatus && !observedGameRequest(frame.ID) {
 							entry["unimplemented_sample"] = true
 						}
 					}
@@ -1844,6 +1845,26 @@ func main() {
 				if err != nil {
 					event(map[string]any{"kind": "levelup_ticket_refused", "character_id": selectedCharacterID, "reason": err.Error()})
 					if sendPayload(1, protocol.CmdUseLevelUpTicket, protocol.LevelUpTicketRefused(3)) != nil {
+						return
+					}
+					continue
+				}
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}
+				continue
+			}
+			if useIncreaseStatus {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				plan, err := worldState.useIncreaseStatusItem(plaintext, frame.Raw)
+				if err != nil {
+					event(map[string]any{"kind": "increase_status_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdUseIncreaseStatus, protocol.IncreaseStatusRefused(3)) != nil {
 						return
 					}
 					continue
@@ -2716,6 +2737,29 @@ func main() {
 						}
 					}
 					event(map[string]any{"kind": "activity_shop_package_opened", "character_id": selectedCharacterID, "box": result.Box, "slot": slot, "applied": applied})
+					continue
+				}
+				if saved, plan, box, applied, handled, err := openPackageBox510(context.Background(), characters.Store, fatigueService,
+					lootService, developmentAccount, worldState.role, frame.Raw, slot, nil); handled {
+					if err != nil {
+						event(map[string]any{"kind": "package_open_refused", "character_id": selectedCharacterID, "slot": slot, "box": box, "reason": err.Error()})
+						code := uint16(4)
+						if err.Error() == "bag category is full" || err.Error() == "avatar bag is full" {
+							code = 22
+						}
+						if sendPayload(1, 510, protocol.Refusal(code)) != nil {
+							return
+						}
+						continue
+					}
+					saved.WireID = worldState.role.WireID
+					worldState.role = saved
+					for _, pkt := range plan {
+						if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
+							return
+						}
+					}
+					event(map[string]any{"kind": "package_open_settled", "character_id": selectedCharacterID, "box": box, "slot": slot, "applied": applied})
 					continue
 				}
 				key := fmt.Sprintf("open510/%x", sha256.Sum256(frame.Raw))
@@ -3595,6 +3639,36 @@ func main() {
 					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID})
 				}); e != nil {
 					event(map[string]any{"kind": "titlebook_write_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && (frame.ID == protocol.CmdNPCFavorAction || frame.ID == protocol.CmdNPCFavorBookmark) {
+				if !verified {
+					event(map[string]any{"kind": "npc_favor_rejected", "id": frame.ID, "reason": "checksum failed"})
+					continue
+				}
+				var plan []outboundPacket
+				var e error
+				switch frame.ID {
+				case protocol.CmdNPCFavorAction:
+					plan, e = worldState.handleNPCFavorAction(plaintext, frame.Raw)
+				case protocol.CmdNPCFavorBookmark:
+					plan, e = worldState.handleNPCFavorBookmark(plaintext)
+				}
+				if e != nil {
+					event(map[string]any{"kind": "npc_favor_error", "character_id": worldState.role.ID, "id": frame.ID, "reason": e.Error()})
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "npc_favor_encode_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID})
+				}); e != nil {
+					event(map[string]any{"kind": "npc_favor_write_error", "id": frame.ID, "error": e.Error()})
 					return
 				}
 				continue
@@ -4586,6 +4660,9 @@ func main() {
 					packets = append(packets, outboundPacket{"titlebook_skin_restored", 1, protocol.CmdTitleBookSkin, entryTitleBookSkin})
 				}
 				packets = append(packets, adventurePacketsOnEntryWithContext(characters.Store, developmentAccount, role.WireID, byte(serverID), characters.Equipment, time.Now())...)
+				if characters != nil && characters.Store != nil {
+					packets = append(packets, npcFavorPacketsOnEntry(characters.Store, developmentAccount, role.ID, time.Now())...)
+				}
 				if body, ke := basicKeysOnEntry(characters.Store, developmentAccount); ke != nil {
 					event(map[string]any{"kind": "basic_keys_read_error", "error": ke.Error()})
 				} else if body != nil {

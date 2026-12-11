@@ -332,6 +332,77 @@ func buildContractRefreshPackets(ctx context.Context, store *storage.Store, fati
 	return out, nil
 }
 
+// openPackageBox510 handles CMD 510 (0x1fe) for all non-selection PVF
+// [cera booster] / [cera package] / [usable cera package] items in BoosterCatalog
+// as well as bagged directContractItem packages, reusing openBoosterBox and
+// translating the leading ACK 160 into exact 3-byte ACK 510 on first application.
+func openPackageBox510(
+	ctx context.Context,
+	store *storage.Store,
+	fatigue *character.FatigueService,
+	lootSvc *loot.Service,
+	account int64,
+	role storage.Character,
+	rawFrame []byte,
+	slot uint16,
+	nextRand func(uint32) uint32,
+) (storage.Character, []outboundPacket, uint32, bool, bool, error) {
+	if store == nil || lootSvc == nil {
+		return role, nil, 0, false, false, nil
+	}
+	key := fmt.Sprintf("booster160/%x", sha256.Sum256(rawFrame))
+	if rawRec, rerr := store.CharacterEventReceipt(ctx, account, role.ID, key); rerr == nil {
+		var rec struct {
+			Slot   uint16         `json:"slot"`
+			Box    uint32         `json:"box"`
+			Awards []boosterAward `json:"awards"`
+		}
+		if json.Unmarshal(rawRec, &rec) == nil && rec.Box != 0 {
+			saved, lerr := store.LiveCharacter(account, role.ID)
+			if lerr != nil {
+				return role, nil, rec.Box, false, true, lerr
+			}
+			saved, plan, outBox, _, _, applied, ferr := finalizeBoosterPackets(ctx, store, fatigue, account, saved, rec.Box, slot, rec.Awards, false, nil, false, false, false, false)
+			return saved, plan, outBox, applied, true, ferr
+		}
+	}
+	bag, err := inventory.ReadBag(role.State)
+	if err != nil {
+		return role, nil, 0, false, false, nil
+	}
+	var box uint32
+	for _, it := range bag.Items {
+		if it.Slot == slot && it.Amount > 0 {
+			box = it.Template
+			break
+		}
+	}
+	if box == 0 || box == neoShopSale.Template {
+		return role, nil, 0, false, false, nil
+	}
+	_, _, isContract := directContractItem(box)
+	inCatalog := false
+	if lootSvc.Boosters != nil {
+		if cbox, ok := lootSvc.Boosters.Boxes[box]; ok && cbox.Mode != "sel" {
+			inCatalog = true
+		}
+	}
+	if !isContract && !inCatalog {
+		return role, nil, 0, false, false, nil
+	}
+	synth160 := make([]byte, 8)
+	binary.LittleEndian.PutUint16(synth160[0:2], slot)
+	synth160[2] = 1
+	saved, plan, outBox, _, _, applied, err := openBoosterBox(ctx, store, fatigue, lootSvc, account, role, rawFrame, synth160, nextRand)
+	if err != nil {
+		return role, nil, outBox, false, true, err
+	}
+	if applied && len(plan) > 0 && plan[0].Kind == 1 && plan[0].ID == 160 {
+		plan[0] = outboundPacket{"package_open_ack", 1, 510, binary.LittleEndian.AppendUint16([]byte{1}, slot)}
+	}
+	return saved, plan, outBox, applied, true, nil
+}
+
 // openBoosterBox handles CMD 160 for Neo boxes (590005791, 590005785, 50002547),
 // all DANJI [booster] and [booster selection] boxes, and bagged contract boosters.
 func openBoosterBox(

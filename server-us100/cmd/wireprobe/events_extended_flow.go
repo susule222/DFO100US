@@ -37,6 +37,7 @@ type extendedEventState struct {
 	Ev514Points      uint16 `json:"ev514_points,omitempty"`
 	Ev514DungeonProg byte   `json:"ev514_dungeon_prog,omitempty"`
 	Ev514AccumMask   uint8  `json:"ev514_accum_mask,omitempty"`
+	Ev514DrawSeq     uint32 `json:"ev514_draw_seq,omitempty"`
 
 	// Event 518: Himan Stella New Song Growth Roadmap
 	Ev518Purchased [32]uint32 `json:"ev518_purchased,omitempty"`
@@ -187,6 +188,12 @@ func ev511NormalizeBuffSlot(raw int16) int16 {
 	}
 	return 0
 }
+
+const (
+	// Event 514 (ValentineAndWhiteDay.evt): 2 clears per draw, max 5 daily draws
+	ev514DailyLimit    byte = 5
+	ev514ClearsPerGift byte = 2
+)
 
 var (
 	// Event 514 (ValentineAndWhiteDay.evt): 8 lottery rewards & 8 cumulative rewards (6 pts each)
@@ -499,8 +506,7 @@ func (w *worldSession) initExtendedEventState(st *persistedEventUIState, day, we
 	}
 	if st.Ext.Ev514LastDay != day {
 		st.Ext.Ev514LastDay = day
-		st.Ext.Ev514DailyDraws = 1
-		st.Ext.Ev514DailyEarned = 1
+		st.Ext.Ev514DailyEarned = 0
 		st.Ext.Ev514DungeonProg = 0
 	}
 	if st.Ext.Ev599LastDay != day {
@@ -904,12 +910,20 @@ func ev511VariousBuffRemovePacket(buffSlot int16) (outboundPacket, bool) {
 
 func ev514StatusPacket(ext extendedEventState, lastRewards [8]byte) outboundPacket {
 	remainingDaily := byte(0)
-	if ext.Ev514DailyEarned < 5 {
-		remainingDaily = 5 - ext.Ev514DailyEarned
+	if ext.Ev514DailyEarned < ev514DailyLimit {
+		remainingDaily = ev514DailyLimit - ext.Ev514DailyEarned
+	}
+	remainingClears := byte(0)
+	if remainingDaily > 0 {
+		if ext.Ev514DungeonProg < ev514ClearsPerGift {
+			remainingClears = ev514ClearsPerGift - ext.Ev514DungeonProg
+		} else {
+			remainingClears = ev514ClearsPerGift
+		}
 	}
 	return outboundPacket{
 		"event_514_valentine_status", 0, protocol.NotiEv514Valentine,
-		protocol.Ev514ValentineStatus(ext.Ev514DailyDraws, ext.Ev514Points, remainingDaily, ext.Ev514DungeonProg, lastRewards, ext.Ev514AccumMask),
+		protocol.Ev514ValentineStatus(ext.Ev514DailyDraws, ext.Ev514Points, remainingDaily, remainingClears, lastRewards, ext.Ev514AccumMask),
 	}
 }
 
@@ -1087,9 +1101,9 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState) []ou
 		}
 	}
 	// 514 Valentine: 2 clears -> +1 daily draw (cap 5 earned/day)
-	if st.Ext.Ev514DailyEarned < 5 {
+	if st.Ext.Ev514DailyEarned < ev514DailyLimit {
 		st.Ext.Ev514DungeonProg++
-		if st.Ext.Ev514DungeonProg >= 2 {
+		if st.Ext.Ev514DungeonProg >= ev514ClearsPerGift {
 			st.Ext.Ev514DungeonProg = 0
 			st.Ext.Ev514DailyEarned++
 			st.Ext.Ev514DailyDraws++
@@ -1229,7 +1243,8 @@ func (w *worldSession) handleEv514ValentineCommand(ctx context.Context, plaintex
 			last[i] = byte(slotIdx)
 			st.Ext.Ev514DailyDraws--
 			st.Ext.Ev514Points++
-			key := fmt.Sprintf("ev514_lotto:%s:%d:%d", day, st.Ext.Ev514Points, i)
+			st.Ext.Ev514DrawSeq++
+			key := fmt.Sprintf("ev514_lotto:seq:%d", st.Ext.Ev514DrawSeq)
 			pkts, gerr := w.grantActivityReward(ctx, key, "us100-ev514-lotto-v1", 0, ev514LotteryPool[slotIdx], 1, 0, day, 0)
 			if gerr != nil {
 				return nil, gerr

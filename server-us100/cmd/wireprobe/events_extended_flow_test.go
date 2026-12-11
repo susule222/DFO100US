@@ -171,8 +171,8 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 			gotNotis[p.ID] = len(p.Payload)
 		}
 		if p.Kind == 0 && p.ID == protocol.NotiEv514Valentine && len(p.Payload) == 38 {
-			if p.Payload[4] != 4 || p.Payload[5] != 0 || p.Payload[6] != 0xff {
-				t.Fatalf("unexpected initial NOTI 2168 bytes: rem=%d prog=%d last0=%#x", p.Payload[4], p.Payload[5], p.Payload[6])
+			if binary.LittleEndian.Uint16(p.Payload[0:2]) != 0 || p.Payload[4] != 5 || p.Payload[5] != 2 || p.Payload[6] != 0xff {
+				t.Fatalf("unexpected initial NOTI 2168 bytes: has=%d rem=%d clears=%d last0=%#x", binary.LittleEndian.Uint16(p.Payload[0:2]), p.Payload[4], p.Payload[5], p.Payload[6])
 			}
 		}
 		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) > 0 && p.Payload[0] != 2 {
@@ -1404,5 +1404,244 @@ func TestEvent502NewbiePartyCountersAndClaims(t *testing.T) {
 		binary.LittleEndian.Uint32(roll1872[13:17]) != 0 ||
 		roll1872[17] != 0 || roll1872[18] != 0 {
 		t.Fatalf("unexpected weekly reset NOTI 1872: %x", roll1872)
+	}
+}
+
+func TestEv514ValentineCountersAndDailyRollover(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev514.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev514-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Ev514Hero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	items := map[uint32]catalog.LootItem{}
+	for _, id := range ev514LotteryPool {
+		items[id] = catalog.LootItem{ID: id, Kind: "stackable", StackableType: "[booster]", StackLimit: 100}
+	}
+	for _, id := range ev514AccumRewards {
+		items[id] = catalog.LootItem{ID: id, Kind: "stackable", StackableType: "[booster]", StackLimit: 100}
+	}
+	lootCat := catalog.LootCatalog{Items: items}
+	lootCat.Source.Checksum = checksum
+
+	pol := events.DefaultActive()
+	rawPol, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evPath := filepath.Join(dir, "events.json")
+	if err := os.WriteFile(evPath, rawPol, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Catalog: lootCat, BagRules: bagRules, Store: store},
+		eventsPath: evPath,
+	}
+
+	findNoti2168 := func(pkts []outboundPacket) ([]byte, bool) {
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == protocol.NotiEv514Valentine && len(p.Payload) == 38 {
+				return p.Payload, true
+			}
+		}
+		return nil, false
+	}
+	assert2168 := func(label string, p []byte, wantDraws, wantPts uint16, wantRemDaily, wantRemClears byte) {
+		t.Helper()
+		if len(p) != 38 {
+			t.Fatalf("%s: NOTI 2168 len=%d, want 38", label, len(p))
+		}
+		gotDraws := binary.LittleEndian.Uint16(p[0:2])
+		gotPts := binary.LittleEndian.Uint16(p[2:4])
+		if gotDraws != wantDraws || gotPts != wantPts || p[4] != wantRemDaily || p[5] != wantRemClears {
+			t.Fatalf("%s: NOTI 2168 draws=%d pts=%d remDaily=%d remClears=%d, want (%d,%d,%d,%d)",
+				label, gotDraws, gotPts, p[4], p[5], wantDraws, wantPts, wantRemDaily, wantRemClears)
+		}
+	}
+	countBagItems := func(tpls []uint32) uint32 {
+		t.Helper()
+		set := make(map[uint32]bool, len(tpls))
+		for _, id := range tpls {
+			set[id] = true
+		}
+		curBag, berr := inventory.ReadBag(w.role.State)
+		if berr != nil {
+			t.Fatal(berr)
+		}
+		var n uint32
+		for _, it := range curBag.Items {
+			if set[it.Template] {
+				n += it.Amount
+			}
+		}
+		return n
+	}
+
+	// 1. Fresh day init emits NOTI 2168 with hasCount=0, points=0, remDaily=5 (5/5), remClears=2 (2/2), lastRewards=0xff.
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.Local)
+	initPkts := w.interactiveEventInitPackets(pol, t0)
+	pInit, ok := findNoti2168(initPkts)
+	if !ok {
+		t.Fatalf("missing initial NOTI 2168")
+	}
+	assert2168("fresh_day_init", pInit, 0, 0, 5, 2)
+	if pInit[6] != 0xff {
+		t.Fatalf("fresh_day_init: p[6]=%#x, want 0xff", pInit[6])
+	}
+
+	// 2. Clears 1..10 count down remainingClears 2->1->2 per 2 clears until daily limit 5 is reached.
+	p1, ok := findNoti2168(w.onInteractiveEventClear(t0.Add(time.Minute)))
+	if !ok {
+		t.Fatalf("clear 1 missing NOTI 2168")
+	}
+	assert2168("clear_1", p1, 0, 0, 5, 1)
+
+	p2, ok := findNoti2168(w.onInteractiveEventClear(t0.Add(2 * time.Minute)))
+	if !ok {
+		t.Fatalf("clear 2 missing NOTI 2168")
+	}
+	assert2168("clear_2", p2, 1, 0, 4, 2)
+
+	var p9 []byte
+	for i := 3; i <= 9; i++ {
+		var found bool
+		p9, found = findNoti2168(w.onInteractiveEventClear(t0.Add(time.Duration(i) * time.Minute)))
+		if !found {
+			t.Fatalf("clear %d missing NOTI 2168", i)
+		}
+	}
+	assert2168("clear_9", p9, 4, 0, 1, 1)
+
+	p10, ok := findNoti2168(w.onInteractiveEventClear(t0.Add(10 * time.Minute)))
+	if !ok {
+		t.Fatalf("clear 10 missing NOTI 2168")
+	}
+	assert2168("clear_10", p10, 5, 0, 0, 0)
+
+	// 3. Clear 11 past daily cap does not grant a 6th draw or wrap p[4]/p[5].
+	if _, found := findNoti2168(w.onInteractiveEventClear(t0.Add(11 * time.Minute))); found {
+		t.Fatalf("clear 11 past daily cap should not emit NOTI 2168 update")
+	}
+	pCheckCap, ok := findNoti2168(w.interactiveEventInitPackets(pol, t0.Add(12*time.Minute)))
+	if !ok {
+		t.Fatalf("re-init after clear 11 missing NOTI 2168")
+	}
+	assert2168("after_clear_11_cap", pCheckCap, 5, 0, 0, 0)
+
+	// 4. 5x draw (CMD 1964 action=0, arg=5) returns 5 valid reward slots <8, 0xff padding, and 5 chocolate boxes.
+	make514Cmd := func(action uint32, arg byte) []byte {
+		b := make([]byte, 18)
+		binary.LittleEndian.PutUint32(b[13:17], action)
+		b[17] = arg
+		return b
+	}
+	draw5Pkts, err := w.handleEv514ValentineCommand(ctx, make514Cmd(0, 5), t0.Add(13*time.Minute))
+	if err != nil {
+		t.Fatalf("5x draw failed: %v", err)
+	}
+	pDraw5, ok := findNoti2168(draw5Pkts)
+	if !ok {
+		t.Fatalf("5x draw missing NOTI 2168")
+	}
+	assert2168("after_5x_draw", pDraw5, 0, 5, 0, 0)
+	for i := 0; i < 5; i++ {
+		if pDraw5[6+i] >= 8 {
+			t.Fatalf("after_5x_draw: p[%d]=%d, want <8", 6+i, pDraw5[6+i])
+		}
+	}
+	for i := 5; i < 16; i++ {
+		if pDraw5[6+i] != 0xff {
+			t.Fatalf("after_5x_draw: p[%d]=%#x, want 0xff", 6+i, pDraw5[6+i])
+		}
+	}
+	if got := countBagItems(ev514LotteryPool); got != 5 {
+		t.Fatalf("after_5x_draw: bag chocolates=%d, want 5", got)
+	}
+
+	// 5. Day rollover preserves unspent draws earned on day+1 into day+2.
+	t1 := t0.AddDate(0, 0, 1)
+	for i := 0; i < 4; i++ {
+		_ = w.onInteractiveEventClear(t1.Add(time.Duration(i) * time.Minute))
+	}
+	t2 := t0.AddDate(0, 0, 2)
+	pRoll, ok := findNoti2168(w.interactiveEventInitPackets(pol, t2))
+	if !ok {
+		t.Fatalf("day+2 rollover missing NOTI 2168")
+	}
+	assert2168("day2_rollover_preserves_draws", pRoll, 2, 5, 5, 2)
+
+	// 6. Draw 1 -> claim 6-point emoticon -> draw 1 more same day: draw key sequence avoids collision after points drop.
+	d1Pkts, err := w.handleEv514ValentineCommand(ctx, make514Cmd(0, 1), t2.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("day+2 draw 1 failed: %v", err)
+	}
+	pD1, ok := findNoti2168(d1Pkts)
+	if !ok {
+		t.Fatalf("day+2 draw 1 missing NOTI 2168")
+	}
+	assert2168("day2_after_draw1", pD1, 1, 6, 5, 2)
+	if got := countBagItems(ev514LotteryPool); got != 6 {
+		t.Fatalf("day2_after_draw1: bag chocolates=%d, want 6", got)
+	}
+
+	claimPkts, err := w.handleEv514ValentineCommand(ctx, make514Cmd(1, 0), t2.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("day+2 emoticon claim failed: %v", err)
+	}
+	pClaim, ok := findNoti2168(claimPkts)
+	if !ok || pClaim[22] != 1 {
+		t.Fatalf("day+2 emoticon claim missing NOTI 2168 with p[22]==1")
+	}
+	assert2168("day2_after_emoticon_claim", pClaim, 1, 0, 5, 2)
+	if got := countBagItems(ev514AccumRewards[:1]); got != 1 {
+		t.Fatalf("day2_after_emoticon_claim: bag emoticon=%d, want 1", got)
+	}
+
+	d2Pkts, err := w.handleEv514ValentineCommand(ctx, make514Cmd(0, 1), t2.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("day+2 draw 2 failed: %v", err)
+	}
+	pD2, ok := findNoti2168(d2Pkts)
+	if !ok {
+		t.Fatalf("day+2 draw 2 missing NOTI 2168")
+	}
+	assert2168("day2_after_draw2", pD2, 0, 1, 5, 2)
+	if got := countBagItems(ev514LotteryPool); got != 7 {
+		t.Fatalf("day2_after_draw2: bag chocolates=%d, want 7 (draw seq key collided?)", got)
 	}
 }
