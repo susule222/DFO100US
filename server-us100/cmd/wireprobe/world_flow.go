@@ -59,6 +59,7 @@ type worldSession struct {
 	channelCtx                [2]byte
 	gateSet                   gateSetOptions
 	eventsPath                string
+	aiPolicyPath              string
 	lastSyncedCera            uint64
 	lastSyncedMileage         uint64
 	lastSyncedFatigue         [3]uint16
@@ -66,6 +67,7 @@ type worldSession struct {
 	lastSyncedPremiumInit     bool
 	lastSyncedEvents          string
 	lastSyncedPassSig         string
+	lastSyncedAISig           string
 	lastSyncedCompletedQuests int
 	lastSyncedCompletedInit   bool
 	eventLastTickAt           time.Time
@@ -116,13 +118,19 @@ type worldSession struct {
 // worldAIState is held by pointer so worldSession value copies (card_flow
 // preflight, tests) never copy a sync.Mutex and share one AI roster/party.
 type worldAIState struct {
-	mu         sync.Mutex
-	townAI     *townAIManager
-	party      []uint16
-	allies     map[uint16]uint16
-	viewActive bool
-	viewTown   uint32
-	viewArea   uint32
+	mu          sync.Mutex
+	townAI      *townAIManager
+	party       []uint16
+	leaderActor uint16
+	allies      map[uint16]uint16
+	friends     map[uint16]string
+	clubFriends map[uint16]string
+	blacklist   map[string]byte
+	viewActive  bool
+	viewTown    uint32
+	viewArea    uint32
+	playerX     uint16 // last town position mirrored under mu for the movement ticker goroutine
+	playerY     uint16
 }
 
 func (w *worldSession) aiState() *worldAIState {
@@ -183,6 +191,7 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 	st.viewActive = true
 	st.viewTown = saved.Position.Town
 	st.viewArea = saved.Position.Area
+	st.playerX, st.playerY = saved.Position.X, saved.Position.Y
 	w.ensureTownAILocked()
 	st.mu.Unlock()
 	w.refreshTownAIForCurrentArea()
@@ -223,7 +232,15 @@ func (w *worldSession) setTownAIView(active bool, town, area uint32) {
 	st.viewActive = active
 	st.viewTown = town
 	st.viewArea = area
+	st.playerX, st.playerY = w.state.Position.X, w.state.Position.Y
 	st.mu.Unlock()
+}
+
+func (w *worldSession) aiPolicy() events.AIPolicy {
+	if w == nil || w.aiPolicyPath == "" {
+		return events.DefaultAIPolicy()
+	}
+	return events.LoadAIPolicyBestEffort(w.aiPolicyPath)
 }
 
 func (w *worldSession) refreshTownAIForCurrentArea() []*townAIPlayer {
@@ -232,13 +249,15 @@ func (w *worldSession) refreshTownAIForCurrentArea() []*townAIPlayer {
 	}
 	p := w.state.Position
 	walkable, isSeria := w.currentAreaWalkableAndSeria(p.Town, p.Area)
+	townCfg := w.aiPolicy().Town
 	st := w.aiState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.viewActive = true
 	st.viewTown, st.viewArea = p.Town, p.Area
+	st.playerX, st.playerY = p.X, p.Y
 	mgr := w.ensureTownAILocked()
-	return mgr.EnsureAreaPopulation(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party)
+	return mgr.EnsureAreaPopulationWithConfig(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party, townCfg)
 }
 
 func (w *worldSession) townAIUserInfoPackets() ([]outboundPacket, error) {
@@ -247,11 +266,12 @@ func (w *worldSession) townAIUserInfoPackets() ([]outboundPacket, error) {
 	}
 	p := w.state.Position
 	walkable, isSeria := w.currentAreaWalkableAndSeria(p.Town, p.Area)
+	townCfg := w.aiPolicy().Town
 	st := w.aiState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	mgr := w.ensureTownAILocked()
-	visible := mgr.EnsureAreaPopulation(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party)
+	visible := mgr.EnsureAreaPopulationWithConfig(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party, townCfg)
 	return mgr.UserInfoPackets(visible, w.channelCtx)
 }
 
@@ -263,13 +283,33 @@ func (w *worldSession) tickTownAIMovement(now time.Time) []outboundPacket {
 	if st == nil {
 		return nil
 	}
+	townCfg := w.aiPolicy().Town
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if !st.viewActive || st.townAI == nil {
 		return nil
 	}
 	walkable, isSeria := w.currentAreaWalkableAndSeria(st.viewTown, st.viewArea)
-	return st.townAI.TickMovement(st.viewTown, st.viewArea, walkable, isSeria, st.party, now)
+	return st.townAI.TickMovementWithPlayer(st.viewTown, st.viewArea, walkable, isSeria, st.party, true, st.playerX, st.playerY, now, townCfg)
+}
+
+func (w *worldSession) tickPartyAIFollowOnMove(now time.Time) []outboundPacket {
+	if w == nil {
+		return nil
+	}
+	st := w.ai
+	if st == nil {
+		return nil
+	}
+	townCfg := w.aiPolicy().Town
+	px, py := w.state.Position.X, w.state.Position.Y
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.viewActive || st.townAI == nil || len(st.party) == 0 {
+		return nil
+	}
+	walkable, _ := w.currentAreaWalkableAndSeria(st.viewTown, st.viewArea)
+	return st.townAI.TickPartyFollow(st.viewTown, st.viewArea, walkable, st.party, px, py, now, townCfg)
 }
 func (w *worldSession) questAccess() world.QuestAccess {
 	return world.QuestAccess{Account: w.account, Character: w.role.ID}
@@ -278,11 +318,12 @@ func (w *worldSession) areaPayload() ([]byte, error) {
 	p := w.state.Position
 	player := protocol.AreaUser{ActorServerID: w.role.WireID, X: p.X, Y: p.Y, Flags: w.flags}
 	walkable, isSeria := w.currentAreaWalkableAndSeria(p.Town, p.Area)
+	townCfg := w.aiPolicy().Town
 	st := w.aiState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	mgr := w.ensureTownAILocked()
-	visible := mgr.EnsureAreaPopulation(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party)
+	visible := mgr.EnsureAreaPopulationWithConfig(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party, townCfg)
 	return mgr.AreaUsers(player, visible, p.Town, p.Area)
 }
 func (w *worldSession) userAreaPayload() ([]byte, error) {
@@ -383,6 +424,13 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		return err
 	}
 	if id == 35 {
+		if w.activeDungeon == nil && !w.selectingDungeon {
+			for _, pkt := range w.tickPartyAIFollowOnMove(time.Now()) {
+				if e = send(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+					return e
+				}
+			}
+		}
 		return w.refreshWornAfterPosition(send, event)
 	}
 	return nil

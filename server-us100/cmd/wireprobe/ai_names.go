@@ -4,49 +4,50 @@ import (
 	"fmt"
 	"math/rand"
 	"strings"
-	"unicode/utf8"
 )
 
 var (
 	aiNamePrefixes = []string{
-		"剑影", "残月", "孤城", "浮生", "清风", "夜雨", "星辰", "寒冰", "赤焰", "沧澜",
-		"凌云", "追风", "逐日", "破晓", "暮雪", "惊蛰", "青衫", "白衣", "墨染", "浅笑",
-		"听雨", "观海", "踏雪", "寻梦", "落花", "流年", "倾城", "断水", "苍穹", "玄霜",
-		"鬼泣", "狂战", "漫游", "柔道", "散打", "弹药", "机械", "驱魔", "圣骑", "元素",
-		"召唤", "战法", "魔道", "刺客", "死灵", "蓝拳", "修罗", "剑魂", "气功", "街霸",
+		"Shadow", "Crimson", "Frost", "Silver", "Storm", "Iron", "Dawn", "Dusk",
+		"Astral", "Solar", "Lunar", "Azure", "Scarlet", "Silent", "Phantom", "Ember",
+		"Glacier", "Thunder", "Tempest", "Golden", "Obsidian", "Velvet", "Cobalt", "Apex",
+		"Void", "Blood", "Holy", "Dark", "Neon", "Rapid", "Noble", "Wild",
 	}
 	aiNameSuffixes = []string{
-		"如风", "无痕", "倾心", "未央", "之翼", "行者", "剑客", "枪手", "法师", "小生",
-		"先生", "少年", "姑娘", "大佬", "萌新", "老哥", "欧皇", "非酋", "同学", "勇士",
-		"战神", "归来", "独行", "不败", "之光", "之影", "零式", "七号", "九叔", "十三",
-		"一剑", "半夏", "初晴", "微凉", "长安", "洛阳", "赫顿", "艾尔", "西海岸", "格兰",
+		"Blade", "Arc", "Nova", "Gun", "Walker", "Fist", "Dancer", "Breaker",
+		"Guard", "Gazer", "Reaper", "Ranger", "Slayer", "Striker", "Sura", "Templar",
+		"Monk", "Witch", "Knight", "Lancer", "Agent", "Soul", "Hunter", "Valkyrie",
+		"Edge", "Spark", "Pulse", "Crest", "Fang", "Wing", "Heart", "Flare",
 	}
 	aiStandaloneNames = []string{
-		"风起赫顿玛尔", "西海岸旧梦", "天空之城旅人", "洛兰小剑神", "格兰之森夜风",
-		"阿修罗瞎眼了", "红眼今天零蛋", "漫游左轮卡壳", "鬼泣阵下乘凉", "元素今天放烟花",
-		"白手光剑断了", "大枪激光没歪", "奶爸荣誉满级", "召唤宝宝迷路", "剑宗今天拔刀",
-		"剑豪樱花落尽", "暗帝影子掉了", "帕拉丁拍地板", "关羽长枪如龙", "四叔变身超时",
-		"乌鸡闪电一脚", "战法炫纹满地", "毒王砖头管够", "柔道抱摔空了", "蓝拳拳风带电",
-		"男弹药手雷管饱", "女大枪量子制导", "冰结破冰飞刃", "风法真空风暴", "血法蝙蝠满屏",
-		"剑魔蛇腹剑长", "暗刃双枪华尔兹", "特工月影秘步", "团长烤肉大会", "巫女符咒乱飞",
-		"诱魔七宗罪满", "征战戟破苍穹", "决战枪魂觉醒", "龙神龙息吐满", "精灵骑士炫舞",
-		"搬砖小能手", "深渊闪光侠", "神话今天出了", "增幅十二连败", "凯丽今天闭门",
-		"克伦特好朋友", "赛丽亚守护者", "土罐今天开空", "风振大弟子", "诺顿炼金学徒",
 		"ShadowBlade", "CrimsonArc", "FrostNova", "SilverGun", "AradWalker",
 		"StormFist", "MoonDancer", "DawnBreaker", "IronGuard", "StarGazer",
+		"HendonTraveler", "WestCoastWind", "LorienMaster", "ElvengardHero", "SkyTowerKnight",
+		"AsuraFlash", "BerserkFury", "RavenBullet", "SoulBender", "OvermindRay",
+		"OmniDraw", "LauncherLaser", "CrusaderBuff", "SummonerPet", "SwordMajesty",
+		"VagabondPetal", "DarkTemplar", "Lightbringer", "VanguardPike", "MistressSin",
+		"StrikerKick", "BellatrixStar", "BrawlerBrick", "GrapplerSlam", "InfigherPunch",
+		"SpitfireGrenade", "GlacialShards", "SwiftTempest", "BloodBatLord", "DemonSlayer",
+		"HitmanWaltz", "SecretAgent", "Troubleshooter", "MikoTalisman", "Skirmisher",
+		"DragonKnight", "ElvenKnight", "ChaosSovereign", "DarkKnightX", "CreatorRune",
+		"AbyssSeeker", "EpicHunter", "CubeCraft", "KiriLover", "KlonterFriend",
+		"SeriaGuardian", "GrandisBlade", "NortonAlchemist", "WindFeng", "DanjiLucky",
 	}
 )
 
+// isValidAIName validates player names for US100's CP437 ReadString decoder
+// (0x144f1d8a0 / global CodePage=437): only printable ASCII bytes render cleanly
+// without mojibake, and length is kept within US100 UI bounds.
 func isValidAIName(name string) bool {
-	if name == "" || strings.TrimSpace(name) != name || !utf8.ValidString(name) {
+	if name == "" || strings.TrimSpace(name) != name {
 		return false
 	}
-	n := len([]byte(name))
+	n := len(name)
 	if n == 0 || n > 18 {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
-		if name[i] < 0x20 || name[i] == 0x7f {
+	for i := 0; i < n; i++ {
+		if name[i] < 0x20 || name[i] > 0x7e {
 			return false
 		}
 	}
@@ -138,7 +139,7 @@ func randomAIPlayerName(rng *rand.Rand, used map[string]bool) string {
 		return cand
 	}
 	for seq := 100; seq < 99999; seq++ {
-		cand := fmt.Sprintf("勇士%d", seq)
+		cand := fmt.Sprintf("AradHero%d", seq)
 		if !isValidAIName(cand) {
 			continue
 		}
@@ -150,5 +151,5 @@ func randomAIPlayerName(rng *rand.Rand, used map[string]bool) string {
 		}
 		return cand
 	}
-	return "冒险家01"
+	return "AradHero01"
 }

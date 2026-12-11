@@ -1410,10 +1410,15 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Println(string(ready))
+	var aiPolicyPath string
+	if *gmDir != "" {
+		aiPolicyPath = filepath.Join(*gmDir, "ai_policy.json")
+	}
 	townAuctionAIEnabled := *townAuctionPilot && (*townAuctionAI || (*legacyLiveEnable && !explicitFlags["town-auction-ai"]))
 	var auctionAIMarket *townAuctionAIMarket
 	if townAuctionAIEnabled && characters != nil && characters.Store != nil {
 		auctionAIMarket = newTownAuctionAIMarket(characters.Store, lootService, characters.Equipment)
+		auctionAIMarket.SetPolicyPath(aiPolicyPath)
 		aiCtx, aiCancel := context.WithCancel(context.Background())
 		defer aiCancel()
 		startTownAuctionAIWorker(aiCtx, auctionAIMarket)
@@ -1479,7 +1484,7 @@ func main() {
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, ai: &worldAIState{}}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, aiPolicyPath: aiPolicyPath, lastSyncedAISig: events.LoadAIPolicyBestEffort(aiPolicyPath).Signature(), halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, ai: &worldAIState{}}
 			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
 			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
 				ov := legacyPreviewPolicy
@@ -1516,6 +1521,7 @@ func main() {
 			worldState.summerMailboxCandidate = worldState.legacyBatchPreview && legacyPreviewPolicy.SummerAttendance.Enabled
 			worldState.legacyPassMailFlows = legacyPassMailFlows
 			defer func() {
+				globalPartyP2P().RemoveSession(worldState)
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
 				if err := worldState.stopWisdom(ctx); err != nil {
@@ -1664,7 +1670,7 @@ func main() {
 			aiMoveStop := make(chan struct{})
 			defer close(aiMoveStop)
 			go func() {
-				ticker := time.NewTicker(1800 * time.Millisecond)
+				ticker := time.NewTicker(650 * time.Millisecond)
 				defer ticker.Stop()
 				for {
 					select {
@@ -4084,7 +4090,7 @@ func main() {
 				}
 				continue
 			}
-			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == 10 || frame.ID == 11 || frame.ID == 12 || frame.ID == 13) {
+			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == 10 || frame.ID == 11 || frame.ID == 12 || frame.ID == 13 || frame.ID == 14 || frame.ID == 121 || frame.ID == 166) {
 				if worldState.role.ID == 0 {
 					continue
 				}
@@ -4103,6 +4109,12 @@ func main() {
 					out, err = worldState.handlePartyCreate(plaintext)
 				case 13:
 					out, err = worldState.handlePartyLeaveOrKick(plaintext)
+				case 14:
+					out, err = worldState.handlePartyKick(plaintext)
+				case 121:
+					out, err = worldState.handlePartyPromoteLeader(plaintext)
+				case 166:
+					out, err = worldState.handlePartyP2PRefresh(plaintext)
 				}
 				if err != nil {
 					event(map[string]any{"kind": "party_request_error", "id": frame.ID, "error": err.Error()})
@@ -4111,6 +4123,44 @@ func main() {
 				for _, pkt := range out {
 					if sendErr := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); sendErr != nil {
 						event(map[string]any{"kind": "party_response_error", "id": frame.ID, "error": sendErr.Error()})
+						break
+					}
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdChat || frame.ID == protocol.CmdSocialOp || frame.ID == protocol.CmdBlacklistAdd || frame.ID == protocol.CmdMailSend || frame.ID == protocol.CmdPvPRecord || frame.ID == protocol.CmdFriendAdd || frame.ID == protocol.CmdClubFriendAdd) {
+				if worldState.role.ID == 0 {
+					continue
+				}
+				if !verified {
+					event(map[string]any{"kind": "social_request_rejected", "id": frame.ID, "reason": "checksum failed"})
+					continue
+				}
+				var out []outboundPacket
+				var err error
+				switch frame.ID {
+				case protocol.CmdChat:
+					out, err = worldState.handleChat(plaintext)
+				case protocol.CmdSocialOp:
+					out, err = worldState.handleSocialOp(plaintext)
+				case protocol.CmdBlacklistAdd:
+					out, err = worldState.handleBlacklistAdd(plaintext)
+				case protocol.CmdMailSend:
+					out, err = worldState.handleMailSend(plaintext)
+				case protocol.CmdPvPRecord:
+					out, err = worldState.handlePvPRecord(plaintext)
+				case protocol.CmdFriendAdd:
+					out, err = worldState.handleFriendAdd(plaintext)
+				case protocol.CmdClubFriendAdd:
+					out, err = worldState.handleClubFriendAdd(plaintext)
+				}
+				if err != nil {
+					event(map[string]any{"kind": "social_request_error", "id": frame.ID, "error": err.Error()})
+					continue
+				}
+				for _, pkt := range out {
+					if sendErr := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); sendErr != nil {
+						event(map[string]any{"kind": "social_response_error", "id": frame.ID, "error": sendErr.Error()})
 						break
 					}
 				}
@@ -5014,7 +5064,8 @@ func main() {
 					userInfoMode = mode
 					userInfoUID = uid
 					nameHistoryOK := mode == 5 && worldState != nil && worldState.role.ID == selectedCharacterID && selectedCharacterID != 0 && (uid == worldState.role.WireID || uid == 0xffff)
-					if !((mode == 2 && uid == 0xffff) || (mode == 0 && uid == 0xffff && len(selectedBasic) > 0) || (mode == 1 && uid == 0xffff && len(selectedAddition) > 0) || nameHistoryOK) {
+					extraInspectOK := mode == 3 && worldState != nil && worldState.role.ID == selectedCharacterID && selectedCharacterID != 0
+					if !((mode == 2 && uid == 0xffff) || (mode == 0 && uid == 0xffff && len(selectedBasic) > 0) || (mode == 1 && uid == 0xffff && len(selectedAddition) > 0) || nameHistoryOK || extraInspectOK) {
 						event(map[string]any{"kind": "userinfo_mode_pending", "mode": mode, "uid": uid, "selected_character_id": selectedCharacterID})
 						continue
 					}
@@ -5105,6 +5156,8 @@ func main() {
 								payload, err = characters.EntryAddition(worldState.role)
 							}
 						}
+					} else if userInfoMode == 3 {
+						payload = []byte{3, 0, 0}
 					} else if userInfoMode == 5 && worldState != nil && worldState.role.ID == selectedCharacterID {
 						roleForHistory := worldState.role
 						if userInfoUID != 0 && userInfoUID != 0xffff {

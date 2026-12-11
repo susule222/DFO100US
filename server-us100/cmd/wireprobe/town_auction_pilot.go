@@ -576,6 +576,9 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 
 	switch id {
 	case protocol.CmdAuctionQuickSearch, protocol.CmdAuctionCategorySearch:
+		if w.townAuctionAI != nil {
+			_, _ = w.townAuctionAI.PulseIfStale(ctx, time.Unix(nowSec, 0), 5*time.Second)
+		}
 		var filter map[uint32]bool
 		var catCode uint16
 		if id == protocol.CmdAuctionQuickSearch {
@@ -795,6 +798,9 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 
 	case protocol.CmdAuctionSearch, protocol.CmdAuctionCategoryBrowse, protocol.CmdAuctionSellerList:
 		own := id == protocol.CmdAuctionSellerList
+		if !own && w.townAuctionAI != nil {
+			_, _ = w.townAuctionAI.PulseIfStale(ctx, time.Unix(nowSec, 0), 5*time.Second)
+		}
 		ackID := id
 		if id == protocol.CmdAuctionCategoryBrowse {
 			ackID = protocol.CmdAuctionSearch

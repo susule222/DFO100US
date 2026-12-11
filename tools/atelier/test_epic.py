@@ -32,7 +32,7 @@ class EpicChecks(unittest.TestCase):
 
     def test_original_cards_pagination_and_real_filter(self):
         w=self.w
-        self.assertEqual(w.stack.count(),7)
+        self.assertEqual(w.stack.count(),8)
         self.assertEqual(w.grid_layout.count(),12)
         w.next_btn.click();self.assertEqual(w.current_page,2)
         item=next(i for i in w.items if i.category=='武器' and '鬼剑士(男)' in i.jobs)
@@ -424,6 +424,49 @@ class EpicChecks(unittest.TestCase):
         self.assertEqual((mile_job['mileage_mode'],mile_job['mileage']),('add',500))
         exp_job=next(d for d in jobs if d['action']=='bag')
         self.assertEqual((exp_job['op'],exp_job['expanded_slots']),('expand',16))
+
+    def test_custom_ai_page_config_and_sync(self):
+        w=self.w
+        orig_submit=core.submit_op
+        with patch.object(core,'submit_op',side_effect=lambda a,p,reason='':orig_submit(a,p,reason=reason,directory=self.data)), \
+             patch.object(core,'gateway',return_value={'pid':1,'address':'127.0.0.1:7001'}), \
+             patch.object(core,'auction_market_stats',return_value={'total':1510,'bot':1500,'player':10,'categories':{14000:220,13000:210}}):
+            w.switch_page(7)
+            aip=w.ai_page
+            self.assertIn('1,500',aip.badge_auction_ai.text())
+            self.assertIn('1,510',aip.badge_auction_total.text())
+            aip.apply_max_preset()
+            saved_max=core.read(self.data/'ai_policy.json')
+            self.assertEqual((saved_max['auction']['target_listings'],saved_max['auction']['max_per_template']),(20000,10))
+            aip.apply_lively_preset()
+            saved=core.read(self.data/'ai_policy.json')
+            self.assertEqual(saved['auction']['target_listings'],2000)
+            self.assertEqual(saved['town']['area_population'],15)
+            aip.auc_target_spin.setValue(20000)
+            aip.auc_per_tmpl_spin.setValue(50)
+            aip.auc_buy_pct_spin.setValue(140)
+            aip.town_pop_spin.setValue(22)
+            aip.town_move_spin.setValue(5)
+            aip.town_min_lv_spin.setValue(60)
+            aip.town_max_lv_spin.setValue(100)
+            aip.save_policy()
+            saved2,exists=core.load_ai_policy(self.data)
+            self.assertTrue(exists)
+            self.assertEqual((saved2['auction']['target_listings'],saved2['auction']['max_per_template'],saved2['auction']['buy_max_price_pct']),(20000,50,140))
+            self.assertEqual((saved2['town']['area_population'],saved2['town']['max_moving_per_tick'],saved2['town']['min_level'],saved2['town']['max_level']),(22,5,60,100))
+            self.assertEqual(aip.badge_town_ai.text(),'22 名/区')
+            # Invalid level bounds raise clear validation error
+            aip.town_min_lv_spin.setValue(90)
+            aip.town_max_lv_spin.setValue(50)
+            with self.assertRaises(ValueError):
+                core.save_ai_policy(aip.collect_policy(),directory=self.data)
+            # Reset restores defaults cleanly
+            aip.reset_to_default()
+            reset_pol=core.read(self.data/'ai_policy.json')
+            self.assertEqual((reset_pol['auction']['target_listings'],reset_pol['town']['area_population']),(520,5))
+        jobs=[core.read(p) for p in (self.data/'pending').glob('*.json')]
+        self.assertGreaterEqual(len(jobs),3)
+        self.assertTrue(all(j['action']=='refresh_sync' for j in jobs))
 
 
 if __name__=='__main__':unittest.main()

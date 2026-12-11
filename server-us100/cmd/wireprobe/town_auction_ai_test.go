@@ -802,6 +802,11 @@ func TestTownAuctionAIRandomizedNamesAndExpandedInventory(t *testing.T) {
 		if !isValidAIName(n) || seenA[n] {
 			t.Fatalf("invalid or duplicate AI name %q", n)
 		}
+		for i := 0; i < len(n); i++ {
+			if n[i] < 0x20 || n[i] > 0x7e {
+				t.Fatalf("AI seller name %q contains non-ASCII byte %#x", n, n[i])
+			}
+		}
 		seenA[n] = true
 		if n == "SeriaMarket" || n == "Alton" {
 			t.Fatalf("found legacy hardcoded English seller name %q", n)
@@ -883,5 +888,166 @@ func TestTownAuctionAIRandomizedNamesAndExpandedInventory(t *testing.T) {
 	if !tmplSeen[90001] || !tmplSeen[90011] || !tmplSeen[90014] || !tmplSeen[90021] || !tmplSeen[90033] {
 		t.Fatalf("expected low/mid/high subslot equipment diversity in market, seen low=%v coat=%v shoes=%v ring=%v earring=%v",
 			tmplSeen[90001], tmplSeen[90011], tmplSeen[90014], tmplSeen[90021], tmplSeen[90033])
+	}
+}
+
+func TestTownAuctionAIPolicyScalingAndToggle(t *testing.T) {
+	ctx := context.Background()
+	store, _, buyer, seller := newAuctionAIFixture(t)
+
+	polPath := filepath.Join(t.TempDir(), "ai_policy.json")
+	writePolicy := func(pol events.AIPolicy) {
+		b, merr := json.Marshal(pol)
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		if werr := os.WriteFile(polPath, b, 0600); werr != nil {
+			t.Fatal(werr)
+		}
+	}
+
+	market := newTownAuctionAIMarket(store, nil, nil)
+	market.SetPolicyPath(polPath)
+
+	// 1. Scale far above legacy TownAuctionMarketLimit (1200) -> e.g. 5000 bot listings (and verify max 20000 policy clamp)
+	hi := events.DefaultAIPolicy()
+	hi.Auction.TargetListings = 5000
+	hi.Auction.MaxPerTemplate = 50
+	writePolicy(hi)
+	if _, err := market.Tick(ctx, time.Now()); err != nil {
+		t.Fatalf("scale up Tick: %v", err)
+	}
+	activeUp, err := store.ListAllActiveAuctionOffers(ctx, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(activeUp) != 5000 {
+		t.Fatalf("scaled-up bot listings = %d, want 5000", len(activeUp))
+	}
+
+	// 1b. Verify real player can STILL list an item on Auction Hall even when bot count (5000) >> TownAuctionMarketLimit (1200)
+	listReq := make([]byte, 32)
+	binary.LittleEndian.PutUint16(listReq[1:], 121)
+	binary.LittleEndian.PutUint32(listReq[3:], 3166)
+	binary.LittleEndian.PutUint32(listReq[7:], 10)
+	binary.LittleEndian.PutUint32(listReq[11:], 0xffffffff)
+	binary.LittleEndian.PutUint32(listReq[15:], 5000)
+	binary.LittleEndian.PutUint32(listReq[19:], 500)
+	listAck := auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionListItem, 1, listReq), protocol.CmdAuctionListItem, true)
+	if len(listAck) == 0 || listAck[0] != 1 {
+		t.Fatalf("expected player auction list to succeed with 5000 bot offers present, got %x", listAck)
+	}
+	buyerOffers, err := store.TownAuctionOffersAt(ctx, buyer.account, buyer.role.ID, false, nil, time.Now().Unix())
+	if err != nil || len(buyerOffers) != 5001 {
+		t.Fatalf("TownAuctionOffersAt = (%d, %v), want 5001", len(buyerOffers), err)
+	}
+
+	// 2. Scale down -> e.g. 120 bot listings immediately trims excess (while leaving real player listing intact)
+	lo := hi
+	lo.Auction.TargetListings = 120
+	lo.Auction.BuyPlayerOffers = false
+	writePolicy(lo)
+	if _, err := market.Tick(ctx, time.Now()); err != nil {
+		t.Fatalf("scale down Tick: %v", err)
+	}
+	activeDown, err := store.ListAllActiveAuctionOffers(ctx, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	botDown := 0
+	playerDown := 0
+	for _, o := range activeDown {
+		if o.IsBot {
+			botDown++
+		} else {
+			playerDown++
+		}
+	}
+	if botDown != 120 || playerDown != 1 {
+		t.Fatalf("scaled-down offers = (bot=%d, player=%d), want (120, 1)", botDown, playerDown)
+	}
+
+	// 3. Disable Auction AI -> clears all bot listings cleanly while keeping real player listing intact
+	off := lo
+	off.Auction.Enabled = false
+	writePolicy(off)
+	if _, err := market.Tick(ctx, time.Now()); err != nil {
+		t.Fatalf("disable Tick: %v", err)
+	}
+	activeOff, err := store.ListAllActiveAuctionOffers(ctx, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(activeOff) != 1 || activeOff[0].IsBot {
+		t.Fatalf("disabled offers = %+v, want only 1 player listing", activeOff)
+	}
+}
+
+func TestTownAuctionAIDynamicRealtimeChurnAndPriceWaves(t *testing.T) {
+	ctx := context.Background()
+	store, market, _, _ := newAuctionAIFixture(t)
+
+	snapAt := func(sec int64) (map[uint64]uint32, int) {
+		offers, err := store.ListAllActiveAuctionOffers(ctx, sec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := make(map[uint64]uint32, len(offers))
+		for _, o := range offers {
+			if o.IsBot {
+				m[o.ID] = o.UnitPrice
+			}
+		}
+		hist, err := store.AllAuctionTradeHistory(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hCount := 0
+		for _, rows := range hist {
+			hCount += len(rows)
+		}
+		return m, hCount
+	}
+
+	t0 := time.Now().Add(20 * time.Second)
+	beforeIDs, histBefore := snapAt(t0.Unix())
+
+	// Sub-5s PulseIfStale should skip to keep paginated search consistent.
+	if _, err := market.PulseIfStale(ctx, t0.Add(-15*time.Second), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	sameIDs, _ := snapAt(t0.Unix())
+	if len(sameIDs) != len(beforeIDs) {
+		t.Fatalf("sub-window PulseIfStale unexpectedly changed count: %d -> %d", len(beforeIDs), len(sameIDs))
+	}
+
+	// Advancing >= 20s triggers dynamic bot turnover, listing rotation, and trend drift.
+	t1 := t0.Add(25 * time.Second)
+	if _, err := market.PulseIfStale(ctx, t1, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	t2 := t1.Add(25 * time.Second)
+	if _, err := market.PulseIfStale(ctx, t2, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	afterIDs, histAfter := snapAt(t2.Unix())
+	if histAfter <= histBefore {
+		t.Fatalf("expected active bot trades to append trade history: before=%d after=%d", histBefore, histAfter)
+	}
+	removed := 0
+	for id := range beforeIDs {
+		if _, ok := afterIDs[id]; !ok {
+			removed++
+		}
+	}
+	added := 0
+	for id := range afterIDs {
+		if _, ok := beforeIDs[id]; !ok {
+			added++
+		}
+	}
+	if removed < 6 || added < 6 {
+		t.Fatalf("expected lively real-time churn over 2 pulses, got removed=%d added=%d", removed, added)
 	}
 }

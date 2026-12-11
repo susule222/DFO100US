@@ -1,0 +1,268 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"dfolan/internal/game/protocol"
+)
+
+func (w *worldSession) socialServerID() byte {
+	if w != nil && w.channelCtx[0] != 0 && w.channelCtx[0] < 0x66 {
+		return w.channelCtx[0]
+	}
+	return 1
+}
+
+func (w *worldSession) socialChannelID() uint16 {
+	if w != nil && w.channelCtx[1] != 0 {
+		return uint16(w.channelCtx[1])
+	}
+	return 1
+}
+
+func (w *worldSession) lookupTownAI(actorID uint16) (*townAIPlayer, bool) {
+	if w == nil || actorID == 0 || actorID == 0xffff {
+		return nil, false
+	}
+	st := w.aiState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.townAI.Lookup(actorID)
+}
+
+func (w *worldSession) lookupTownAIByName(name string) (*townAIPlayer, bool) {
+	if w == nil {
+		return nil, false
+	}
+	st := w.aiState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.townAI.LookupByName(name)
+}
+
+func aiReplyText(ai *townAIPlayer, incoming string) string {
+	lower := strings.ToLower(strings.TrimSpace(incoming))
+	switch {
+	case strings.Contains(lower, "hi") || strings.Contains(lower, "hello") || strings.Contains(lower, "hey"):
+		return fmt.Sprintf("Hey! Lv.%d ready to run dungeons anytime.", ai.Level)
+	case strings.Contains(lower, "party") || strings.Contains(lower, "team") || strings.Contains(lower, "go"):
+		return "Sure, invite me whenever you want to run!"
+	default:
+		return fmt.Sprintf("Roger that! (%s Lv.%d)", ai.Name, ai.Level)
+	}
+}
+
+// handleChat handles CMD 17 (0x11): echoes general/party/whisper/1vs1 chat via NOTI 12
+// and generates pure-ASCII AI replies when messaging Town AI players or party AI allies.
+func (w *worldSession) handleChat(p []byte) ([]outboundPacket, error) {
+	req, err := protocol.DecodeChatRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	out := []outboundPacket{{Name: "chat_ack", Kind: 1, ID: protocol.CmdChat, Payload: []byte{1}}}
+	if w == nil || w.role.WireID == 0 {
+		return out, nil
+	}
+	srvID := req.ServerID
+	if srvID == 0 || srvID >= 0x66 {
+		srvID = w.socialServerID()
+	}
+	chatType := req.Type
+	if chatType >= 0x51 {
+		chatType = protocol.ChatTypeGeneral
+	}
+	if echo, err := protocol.EncodeChatNoti(chatType, w.role.WireID, srvID, req.Message, w.role.Name); err == nil {
+		out = append(out, outboundPacket{Name: "chat_echo_noti", Kind: 0, ID: protocol.NotiChat, Payload: echo})
+	}
+
+	var targetAI *townAIPlayer
+	if req.TargetActor != 0 && req.TargetActor != w.role.WireID {
+		targetAI, _ = w.lookupTownAI(req.TargetActor)
+	}
+	if targetAI == nil && req.TargetName != "" {
+		targetAI, _ = w.lookupTownAIByName(req.TargetName)
+	}
+	if targetAI != nil {
+		replyType := chatType
+		if replyType == protocol.ChatTypeGeneral {
+			replyType = protocol.ChatTypeWhisper
+		}
+		if reply, err := protocol.EncodeChatNoti(replyType, targetAI.ActorID, srvID, aiReplyText(targetAI, req.Message), targetAI.Name); err == nil {
+			out = append(out, outboundPacket{Name: "chat_ai_reply", Kind: 0, ID: protocol.NotiChat, Payload: reply})
+		}
+		return out, nil
+	}
+
+	if chatType == protocol.ChatTypeParty {
+		st := w.aiState()
+		st.mu.Lock()
+		var partyAI *townAIPlayer
+		if st.townAI != nil && len(st.party) > 0 {
+			partyAI, _ = st.townAI.Lookup(st.party[0])
+		}
+		st.mu.Unlock()
+		if partyAI != nil {
+			if reply, err := protocol.EncodeChatNoti(protocol.ChatTypeParty, partyAI.ActorID, srvID, aiReplyText(partyAI, req.Message), partyAI.Name); err == nil {
+				out = append(out, outboundPacket{Name: "chat_ai_party_reply", Kind: 0, ID: protocol.NotiChat, Payload: reply})
+			}
+		}
+	}
+	return out, nil
+}
+
+// handleFriendAdd handles CMD 290 (0x122): adds AI (or target name) to character friends
+// and pushes NOTI 273 subType=1 so the friend appears online in Community (L).
+func (w *worldSession) handleFriendAdd(p []byte) ([]outboundPacket, error) {
+	req, err := protocol.DecodeFriendAddRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	out := []outboundPacket{{Name: "friend_add_ack", Kind: 1, ID: protocol.CmdFriendAdd, Payload: []byte{1}}}
+	if w == nil || w.role.ID == 0 {
+		return out, nil
+	}
+	st := w.aiState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.friends == nil {
+		st.friends = make(map[uint16]string)
+	}
+	var ai *townAIPlayer
+	if st.townAI != nil {
+		if req.TargetActor != 0 {
+			ai, _ = st.townAI.Lookup(req.TargetActor)
+		}
+		if ai == nil && req.CharName != "" {
+			ai, _ = st.townAI.LookupByName(req.CharName)
+		}
+	}
+	srv := req.ServerID
+	if srv == 0 || srv >= 0x66 {
+		srv = w.socialServerID()
+	}
+	row := protocol.FriendRow{
+		ServerID:  srv,
+		ChannelID: w.socialChannelID(),
+		CharName:  protocol.SanitizeWireASCII(req.CharName, 32),
+		Level:     1,
+		Online:    1,
+	}
+	if ai != nil {
+		st.friends[ai.ActorID] = ai.Name
+		row.CharName = ai.Name
+		row.Level = ai.Level
+		row.Job = uint32(ai.Profession)
+		row.GrowType = ai.Advancement
+	} else if req.TargetActor != 0 && row.CharName != "" {
+		st.friends[req.TargetActor] = row.CharName
+	}
+	if row.CharName != "" {
+		if noti, err := protocol.EncodeFriendAddNoti([]protocol.FriendRow{row}); err == nil {
+			out = append(out, outboundPacket{Name: "friend_add_noti", Kind: 0, ID: protocol.NotiFriendList, Payload: noti})
+		}
+	}
+	return out, nil
+}
+
+// handleClubFriendAdd handles CMD 1667 (0x683): records Explorer Club friendship
+// and returns ACK 1667 + friendly AI whisper (never Kind=0 ID=1667, which is unrelated NOTI 1667).
+func (w *worldSession) handleClubFriendAdd(p []byte) ([]outboundPacket, error) {
+	targetActor, err := protocol.DecodeClubFriendAddRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	out := []outboundPacket{{Name: "club_friend_add_ack", Kind: 1, ID: protocol.CmdClubFriendAdd, Payload: []byte{1}}}
+	if w == nil || w.role.ID == 0 {
+		return out, nil
+	}
+	st := w.aiState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.clubFriends == nil {
+		st.clubFriends = make(map[uint16]string)
+	}
+	if st.townAI != nil {
+		if ai, ok := st.townAI.Lookup(targetActor); ok && ai != nil {
+			st.clubFriends[ai.ActorID] = ai.Name
+			if msg, err := protocol.EncodeChatNoti(protocol.ChatTypeWhisper, ai.ActorID, w.socialServerID(), "Added you as Explorer Club friend!", ai.Name); err == nil {
+				out = append(out, outboundPacket{Name: "club_friend_ai_whisper", Kind: 0, ID: protocol.NotiChat, Payload: msg})
+			}
+		}
+	}
+	return out, nil
+}
+
+// handleBlacklistAdd handles CMD 118 (0x76): adds target to Community (L) blacklist
+// using exact ACK 118 wire format (0x1434b8da0).
+func (w *worldSession) handleBlacklistAdd(p []byte) ([]outboundPacket, error) {
+	req, err := protocol.DecodeBlacklistAddRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	if w == nil || w.role.ID == 0 {
+		return []outboundPacket{{Name: "blacklist_add_ack", Kind: 1, ID: protocol.CmdBlacklistAdd, Payload: []byte{0}}}, nil
+	}
+	st := w.aiState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.blacklist == nil {
+		st.blacklist = make(map[string]byte)
+	}
+	name := protocol.SanitizeWireASCII(req.CharName, 32)
+	var job, level byte = 0, 1
+	srv := req.ServerID
+	if srv == 0 || srv >= 0x66 {
+		srv = w.socialServerID()
+	}
+	if st.townAI != nil {
+		if ai, ok := st.townAI.LookupByName(req.CharName); ok && ai != nil {
+			name = ai.Name
+			job = ai.Profession
+			level = ai.Level
+		}
+	}
+	st.blacklist[name] = srv
+	clubName := protocol.SanitizeWireASCII(name+"Club", 16)
+	memo := protocol.SanitizeWireASCII(req.Memo, 200)
+	ack := protocol.EncodeBlacklistAddAck(name, job, level, srv, clubName, memo)
+	return []outboundPacket{{Name: "blacklist_add_ack", Kind: 1, ID: protocol.CmdBlacklistAdd, Payload: ack}}, nil
+}
+
+// handleSocialOp handles CMD 62 (0x3e) social remove/blacklist sync queries cleanly.
+func (w *worldSession) handleSocialOp(_ []byte) ([]outboundPacket, error) {
+	return []outboundPacket{{Name: "social_op_ack", Kind: 1, ID: protocol.CmdSocialOp, Payload: []byte{1, 0}}}, nil
+}
+
+// handlePvPRecord handles CMD 151 (0x97): acknowledges query and pushes an AI arena summary whisper.
+func (w *worldSession) handlePvPRecord(p []byte) ([]outboundPacket, error) {
+	req, err := protocol.DecodePvPRecordRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	out := []outboundPacket{{Name: "pvp_record_ack", Kind: 1, ID: protocol.CmdPvPRecord, Payload: []byte{1}}}
+	if ai, ok := w.lookupTownAIByName(req.CharName); ok && ai != nil {
+		rp := 1100 + int(ai.Level)*5
+		wins := 8 + int(ai.Level)/4
+		losses := 3 + int(ai.Level)%5
+		summary := fmt.Sprintf("Arena record: RP %d | %dW %dL", rp, wins, losses)
+		if msg, err := protocol.EncodeChatNoti(protocol.ChatTypeWhisper, ai.ActorID, w.socialServerID(), summary, ai.Name); err == nil {
+			out = append(out, outboundPacket{Name: "pvp_record_ai_whisper", Kind: 0, ID: protocol.NotiChat, Payload: msg})
+		}
+	}
+	return out, nil
+}
+
+// handleMailSend handles CMD 135 (0x87): cleanly acknowledges compose-mail submission
+// and emits a thank-you AI whisper if sent to a Town AI player.
+func (w *worldSession) handleMailSend(p []byte) ([]outboundPacket, error) {
+	out := []outboundPacket{{Name: "mail_send_ack", Kind: 1, ID: protocol.CmdMailSend, Payload: []byte{1}}}
+	if recipient := protocol.DecodeMailSendRecipient(p); recipient != "" {
+		if ai, ok := w.lookupTownAIByName(recipient); ok && ai != nil {
+			if msg, err := protocol.EncodeChatNoti(protocol.ChatTypeWhisper, ai.ActorID, w.socialServerID(), "Got your mail, thanks!", ai.Name); err == nil {
+				out = append(out, outboundPacket{Name: "mail_send_ai_whisper", Kind: 0, ID: protocol.NotiChat, Payload: msg})
+			}
+		}
+	}
+	return out, nil
+}

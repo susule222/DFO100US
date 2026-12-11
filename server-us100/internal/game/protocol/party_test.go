@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"bytes"
 	"encoding/binary"
 	"testing"
 )
@@ -31,29 +30,55 @@ func TestSoloPartyUsesCurrentNativeRoster(t *testing.T) {
 }
 
 func TestPartyMultiMemberAndDecoders(t *testing.T) {
-	solo, err := SoloPartyInfoContext(42, [2]byte{1, 20})
-	if err != nil {
-		t.Fatal(err)
-	}
 	one, err := PartyInfoContext(1, []uint16{42}, 1, [2]byte{1, 20})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(solo, one) {
-		t.Fatalf("1-member PartyInfoContext mismatches SoloPartyInfoContext")
+	if want := 52 + 9*1 + 15; len(one) != want {
+		t.Fatalf("1-member PartyInfoContext len = %d, want %d", len(one), want)
+	}
+	if binary.LittleEndian.Uint16(one[0:2]) != 1 || binary.LittleEndian.Uint16(one[4:6]) != 1 ||
+		one[6] != 1 || one[7] != 20 || binary.LittleEndian.Uint32(one[13:17]) != 0 ||
+		one[51] != 1 || one[52] != 0 || binary.LittleEndian.Uint16(one[53:55]) != 42 {
+		t.Fatalf("1-member PartyInfoContext unexpected layout: %x", one)
 	}
 	four, err := PartyInfoContext(1, []uint16{42, 20001, 20002, 20003}, 4, [2]byte{1, 20})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := 47 + 1 + 9*4 + 15; len(four) != want {
+	if want := 52 + 9*4 + 15; len(four) != want {
 		t.Fatalf("4-member PartyInfoContext len = %d, want %d", len(four), want)
 	}
-	if four[15] != 4 || four[47] != 4 {
-		t.Fatalf("capacity=%d members=%d, want 4/4", four[15], four[47])
+	if binary.LittleEndian.Uint32(four[13:17]) != 0 || four[51] != 4 {
+		t.Fatalf("titleLen=%d members=%d, want 0/4", binary.LittleEndian.Uint32(four[13:17]), four[51])
 	}
-	if got := binary.LittleEndian.Uint16(four[48+3*9+1 : 48+3*9+3]); got != 20003 {
-		t.Fatalf("slot 3 actor = %d, want 20003", got)
+	for i, wantActor := range []uint16{42, 20001, 20002, 20003} {
+		row := 52 + i*9
+		if four[row] != byte(i) {
+			t.Fatalf("slot %d marker = %d, want %d", i, four[row], i)
+		}
+		if got := binary.LittleEndian.Uint16(four[row+1 : row+3]); got != wantActor {
+			t.Fatalf("slot %d actor = %d, want %d", i, got, wantActor)
+		}
+	}
+
+	inspectNoti, err := PeerRequestInspectReady(20002, 48)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inspectNoti) != 11 ||
+		binary.LittleEndian.Uint16(inspectNoti[0:2]) != 20002 ||
+		inspectNoti[2] != PeerReqInspect ||
+		binary.LittleEndian.Uint32(inspectNoti[3:7]) != 0 ||
+		binary.LittleEndian.Uint16(inspectNoti[7:9]) != 0xffff ||
+		binary.LittleEndian.Uint16(inspectNoti[9:11]) != 48 {
+		t.Fatalf("PeerRequestInspectReady unexpected layout: %x", inspectNoti)
+	}
+	if _, err := PeerRequestInspectReady(0, 48); err == nil {
+		t.Fatal("expected error on targetActor=0")
+	}
+	if _, err := PeerRequestInspectReady(20002, 0xffff); err == nil {
+		t.Fatal("expected error on requesterActor=0xffff")
 	}
 
 	jn, err := PartyJoinNotice(20001)
@@ -78,5 +103,51 @@ func TestPartyMultiMemberAndDecoders(t *testing.T) {
 	}
 	if target, err := DecodePartyLeaveOrKick([]byte{0x21, 0x4e, 0, 0}); err != nil || target != 0x4e21 {
 		t.Fatalf("DecodePartyLeaveOrKick(target) = %d err=%v", target, err)
+	}
+	slot, err := DecodePartySlotArg([]byte{2})
+	if err != nil || slot != 2 {
+		t.Fatalf("DecodePartySlotArg = %d err=%v", slot, err)
+	}
+	if _, err := DecodePartySlotArg(nil); err == nil {
+		t.Fatal("expected error on empty DecodePartySlotArg")
+	}
+
+	p2p, err := PartyP2PInfo([]PartyP2PPeer{
+		{
+			ActorID:    42,
+			ExternalIP: [4]byte{127, 0, 0, 1},
+			InternalIP: [4]byte{127, 0, 0, 1},
+			UDPPort:    5063,
+			CipherKey:  0x12345678,
+			NATFlag:    0,
+			Bandwidth:  512,
+			QualityPct: 100,
+		},
+		{
+			ActorID:    20001,
+			ExternalIP: [4]byte{127, 0, 0, 1},
+			InternalIP: [4]byte{127, 0, 0, 1},
+			UDPPort:    5063,
+			CipherKey:  0xabcdef01,
+			QualityPct: 100,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := 1 + 22*2; len(p2p) != want {
+		t.Fatalf("PartyP2PInfo len=%d want=%d", len(p2p), want)
+	}
+	if p2p[0] != 2 {
+		t.Fatalf("PartyP2PInfo count=%d want=2", p2p[0])
+	}
+	row := p2p[1+22 : 1+44]
+	if binary.LittleEndian.Uint16(row[0:2]) != 20001 ||
+		row[2] != 127 || row[5] != 1 ||
+		binary.BigEndian.Uint16(row[10:12]) != 5063 ||
+		binary.LittleEndian.Uint32(row[12:16]) != 0xabcdef01 ||
+		binary.LittleEndian.Uint32(row[17:21]) != 512 ||
+		row[21] != 100 {
+		t.Fatalf("PartyP2PInfo row 1 unexpected: %x", row)
 	}
 }

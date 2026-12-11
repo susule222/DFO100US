@@ -171,9 +171,10 @@ const aradSubjugRewardRubyID uint32 = 10316361
 
 // Exact US100 PVF subjugation reward specs from aradadventure/conquer/oculus.con
 // and aradadventure/conquer/mtrangeofexile.con [dungeon info] columns 3..7:
-//   BaseIDs[0]/BaseCounts[0]: guaranteed dungeon box
-//   BaseIDs[1]/BaseCounts[1]: Adventure Ruby (10316361) x3/5/7/10
-//   SpecialID/SpecialCount:   special subjugation reward box (rendered with SPECIAL frame at slot+0xa8/+0xac)
+//
+//	BaseIDs[0]/BaseCounts[0]: guaranteed dungeon box
+//	BaseIDs[1]/BaseCounts[1]: Adventure Ruby (10316361) x3/5/7/10
+//	SpecialID/SpecialCount:   special subjugation reward box (rendered with SPECIAL frame at slot+0xa8/+0xac)
 type aradSubjugRewardSpec struct {
 	BaseIDs      [2]uint32
 	BaseCounts   [2]uint32
@@ -1981,6 +1982,48 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 
 	switch cmdID {
 	case protocol.CmdAdventureOverview:
+		if len(plaintext) >= 2 {
+			targetActor := binary.LittleEndian.Uint16(plaintext[0:2])
+			if targetActor != 0 && targetActor != w.role.WireID {
+				if ai, ok := w.lookupTownAI(targetActor); ok && ai != nil {
+					srvID := aradAdventureServerID(w)
+					clubLv := uint32(ai.Level)/3 + 5
+					if clubLv < 1 {
+						clubLv = 1
+					} else if clubLv > 40 {
+						clubLv = 40
+					}
+					overview := protocol.AdventureOverview{
+						ActorID:              ai.ActorID,
+						CreatedDate:          accountCreatedDateYYYYMMDD(store, w.account, now),
+						ClubName:             protocol.SanitizeWireASCII(ai.Name+"Club", 16),
+						ClubLevel:            clubLv,
+						ClubExp:              uint64(clubLv) * 25000,
+						ConsecutiveLoginDays: uint32(ai.Level)%20 + 1,
+						CollectionServer:     srvID,
+						Collection: []protocol.AdventureCollectionEntry{{
+							Job:       int8(ai.Profession),
+							GrowType:  int8(ai.Advancement),
+							Level:     uint32(ai.Level),
+							CharID:    uint32(ai.ActorID),
+							Name:      ai.Name,
+							Awakening: ai.Awakening,
+						}},
+						HonorRankID: 1,
+					}
+					ack := protocol.AdventureOverviewAck(overview)
+					return []outboundPacket{
+							{Name: "adventure_overview_ai_ack", Kind: 1, ID: protocol.CmdAdventureOverview, Payload: ack},
+						}, map[string]any{
+							"target_actor": ai.ActorID,
+							"ai_name":      ai.Name,
+							"club_name":    overview.ClubName,
+							"club_level":   overview.ClubLevel,
+							"bytes":        len(ack),
+						}, nil
+				}
+			}
+		}
 		overview := buildAdventureOverviewPayload(store, w.account, w.role.WireID, aradAdventureServerID(w), st, collection, now)
 		overview.Achievements = w.explorerAchievementSnapshot(ctx, st.MainChallengeID)
 		ack := protocol.AdventureOverviewAck(overview)

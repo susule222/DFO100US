@@ -801,6 +801,7 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	st.allies = nil
 	st.viewActive = true
 	st.viewTown, st.viewArea = pos.Town, pos.Area
+	st.playerX, st.playerY = pos.X, pos.Y
 	st.mu.Unlock()
 	aiInfos, e := w.townAIUserInfoPackets()
 	if e != nil {
@@ -825,10 +826,10 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	plan := []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}}
 	plan = append(plan, aiInfos...)
 	plan = append(plan, outboundPacket{"dungeon_return_users", 0, 24, area})
-	if partyPkt, hasParty, perr := w.townPartyRestorePacket(); perr != nil {
+	if partyPkts, perr := w.townPartyRestorePackets(); perr != nil {
 		return nil, perr
-	} else if hasParty {
-		plan = append(plan, partyPkt)
+	} else if len(partyPkts) > 0 {
+		plan = append(plan, partyPkts...)
 	}
 	if w.activeDungeon != nil && w.activeDungeon.CampfireSpawned {
 		plan = append(plan, w.halloweenDailySync(time.Now())...)

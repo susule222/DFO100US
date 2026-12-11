@@ -12,6 +12,7 @@ import (
 	"dfolan/internal/catalog"
 	"dfolan/internal/character"
 	"dfolan/internal/dungeon"
+	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
@@ -51,6 +52,11 @@ func TestTownAIRosterAppearanceMovementAndSeriaRoom(t *testing.T) {
 		if !isValidAIName(ai.Name) {
 			t.Fatalf("invalid AI player name %q", ai.Name)
 		}
+		for bIdx := 0; bIdx < len(ai.Name); bIdx++ {
+			if ai.Name[bIdx] < 0x20 || ai.Name[bIdx] > 0x7e {
+				t.Fatalf("AI player name %q contains non-ASCII byte %#x", ai.Name, ai.Name[bIdx])
+			}
+		}
 		if ai.Level < 20 || ai.Level > 100 {
 			t.Fatalf("AI level out of range: %d", ai.Level)
 		}
@@ -65,6 +71,19 @@ func TestTownAIRosterAppearanceMovementAndSeriaRoom(t *testing.T) {
 			if slotMap[avSlot] == 0 {
 				t.Fatalf("AI player %s (prof=%d) missing avatar at slot %d", ai.Name, ai.Profession, avSlot)
 			}
+		}
+		wornMap := make(map[uint16]protocol.ActorWornUS224, len(ai.Worn))
+		for _, w := range ai.Worn {
+			wornMap[w.Slot] = w
+		}
+		for _, reqSlot := range []uint16{1, 3, 4, 5, 7, 12, 14, 15, 16, 17, 18, 19, 20, 21} {
+			if wornMap[reqSlot].Template == 0 {
+				t.Fatalf("AI player %s (prof=%d, lv=%d) missing worn inspect item at slot %d", ai.Name, ai.Profession, ai.Level, reqSlot)
+			}
+		}
+		addPkt, aerr := mgr.AdditionPacket(ai, [2]byte{1, 20})
+		if aerr != nil || addPkt.Kind != 0 || addPkt.ID != 2 || len(addPkt.Payload) < 120 || addPkt.Payload[0] != 1 {
+			t.Fatalf("AI AdditionPacket invalid: pkt=%+v err=%v", addPkt, aerr)
 		}
 		if ai.AICTemplate == 0 {
 			t.Fatalf("AI player %s missing combat AICTemplate", ai.Name)
@@ -243,28 +262,69 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 		t.Fatalf("expected >=4 Town AI actors in gate area, got %d", len(pop))
 	}
 
+	// 0. CMD 10 reqType=0x0f (Left-click Inspect Character Info): must NOT add to party,
+	//    and must return ACK 10 + NOTI 2 Mode 1 (worn gear & stats) + 11-byte NOTI 7.
+	inspectReq := make([]byte, 13)
+	binary.LittleEndian.PutUint16(inspectReq[0:2], pop[0].ActorID)
+	inspectReq[2] = protocol.PeerReqInspect
+	inspectPkts, err := w.handlePeerRequest(inspectReq)
+	if err != nil {
+		t.Fatalf("CMD 10 inspect failed: %v", err)
+	}
+	if len(inspectPkts) != 3 ||
+		inspectPkts[0].Kind != 1 || inspectPkts[0].ID != 10 ||
+		inspectPkts[1].Kind != 0 || inspectPkts[1].ID != 2 || inspectPkts[1].Payload[0] != 1 ||
+		inspectPkts[2].Kind != 0 || inspectPkts[2].ID != protocol.NotiPeerRequest {
+		t.Fatalf("CMD 10 inspect unexpected packets: %+v", inspectPkts)
+	}
+	noti7 := inspectPkts[2].Payload
+	if len(noti7) != 11 ||
+		binary.LittleEndian.Uint16(noti7[0:2]) != pop[0].ActorID ||
+		noti7[2] != protocol.PeerReqInspect ||
+		binary.LittleEndian.Uint16(noti7[7:9]) != 0xffff ||
+		binary.LittleEndian.Uint16(noti7[9:11]) != w.role.WireID {
+		t.Fatalf("NOTI 7 inspect ready payload unexpected: %x", noti7)
+	}
+	if w.hasAIParty() {
+		t.Fatal("left-click inspect (reqType=0x0f) must not add AI to party")
+	}
+
 	// 1. CMD 12: Create Party.
 	createPkts, err := w.handlePartyCreate([]byte{0})
 	if err != nil || len(createPkts) != 2 || createPkts[0].ID != 12 || createPkts[1].ID != 9 {
 		t.Fatalf("CMD 12 create unexpected: %+v err=%v", createPkts, err)
 	}
 
-	// 2. CMD 10: Invite 3 AI teammates (reaches max 4 members) + verify 4th invite does not exceed 4.
+	// 2. CMD 10: Invite 3 AI teammates (reaches max 4 members, testing both reqType 0 and 2)
+	//    + verify 4th invite does not exceed 4 and verify exact NOTI 9 67+9*N layout.
+	reqTypes := []byte{protocol.PeerReqPartyInvite0, protocol.PeerReqPartyInvite2, protocol.PeerReqPartyInvite0, protocol.PeerReqPartyInvite2}
 	for i := 0; i < 4; i++ {
 		req := make([]byte, 7)
 		binary.LittleEndian.PutUint16(req[0:2], pop[i].ActorID)
-		req[2] = 2
+		req[2] = reqTypes[i]
 		pkts, err := w.handlePeerRequest(req)
 		if err != nil {
 			t.Fatalf("CMD 10 invite #%d failed: %v", i, err)
 		}
 		if i < 3 {
-			if len(pkts) != 3 || pkts[0].ID != 10 || pkts[1].ID != 9 || pkts[2].ID != 8 {
+			if len(pkts) != 4 || pkts[0].ID != 10 || pkts[1].ID != 9 || pkts[2].ID != 8 || pkts[3].Kind != 0 || pkts[3].ID != protocol.NotiPartyP2PInfo {
 				t.Fatalf("invite #%d unexpected packets: %+v", i, pkts)
 			}
 			wantMembers := byte(i + 2)
-			if pkts[1].Payload[47] != wantMembers || pkts[1].Payload[15] != 4 {
-				t.Fatalf("invite #%d NOTI 9 members=%d cap=%d", i, pkts[1].Payload[47], pkts[1].Payload[15])
+			noti11 := pkts[3].Payload
+			if len(noti11) != 1+22*int(wantMembers) || noti11[0] != wantMembers {
+				t.Fatalf("invite #%d NOTI 11 len=%d peers=%d want=%d", i, len(noti11), noti11[0], wantMembers)
+			}
+			noti9 := pkts[1].Payload
+			if len(noti9) != 52+9*int(wantMembers)+15 {
+				t.Fatalf("invite #%d NOTI 9 len=%d want=%d", i, len(noti9), 52+9*int(wantMembers)+15)
+			}
+			if binary.LittleEndian.Uint32(noti9[13:17]) != 0 || noti9[51] != wantMembers {
+				t.Fatalf("invite #%d NOTI 9 titleLen=%d members=%d", i, binary.LittleEndian.Uint32(noti9[13:17]), noti9[51])
+			}
+			lastRow := 52 + int(wantMembers-1)*9
+			if gotActor := binary.LittleEndian.Uint16(noti9[lastRow+1 : lastRow+3]); gotActor != pop[i].ActorID {
+				t.Fatalf("invite #%d NOTI 9 last slot actor=%d want=%d", i, gotActor, pop[i].ActorID)
 			}
 		} else {
 			// Full at 4 members -> returns ACK 10 only.
@@ -392,7 +452,7 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 		t.Fatalf("next room NOTI 29 monster count = %d, want %d", next29[18], len(nextRun.LivingMonsters())+3)
 	}
 
-	// 7. Leaving dungeon restores Town AI (NOTI 2 before NOTI 24) and multi-member Party HUD (NOTI 9).
+	// 7. Leaving dungeon restores Town AI (NOTI 2 before NOTI 24), NOTI 9, and NOTI 11.
 	leavePlan, err := w.leaveDungeon()
 	if err != nil {
 		t.Fatalf("leaveDungeon: %v", err)
@@ -401,6 +461,7 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 	seenAIUserInfo := 0
 	noti24Idx := -1
 	var restoredParty []byte
+	var restoredP2P []byte
 	for idx, pkt := range leavePlan {
 		if pkt.Name == "town_ai_user_info" && pkt.ID == 2 {
 			seenAIUserInfo++
@@ -411,19 +472,49 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 		if pkt.Kind == 0 && pkt.ID == 9 {
 			restoredParty = pkt.Payload
 		}
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiPartyP2PInfo {
+			restoredP2P = pkt.Payload
+		}
 	}
 	if seenAIUserInfo == 0 || noti24Idx < 0 {
 		t.Fatalf("expected town_ai_user_info before NOTI 24 on leaveDungeon, seen=%d noti24=%d", seenAIUserInfo, noti24Idx)
 	}
-	if len(restoredParty) == 0 || restoredParty[47] != 4 {
-		t.Fatalf("expected 4-member party restored on leaveDungeon, got len=%d members=%d", len(restoredParty), restoredParty[47])
+	if len(restoredParty) != 52+9*4+15 || restoredParty[51] != 4 {
+		t.Fatalf("expected 4-member party restored on leaveDungeon, got len=%d members=%d", len(restoredParty), restoredParty[51])
+	}
+	if len(restoredP2P) != 1+22*4 || restoredP2P[0] != 4 {
+		t.Fatalf("expected 4-member NOTI 11 restored on leaveDungeon, got len=%d peers=%d", len(restoredP2P), restoredP2P[0])
 	}
 
-	// 8. CMD 13: Kick 2nd teammate then self-leave disband.
+	// 8. CMD 166 P2P refresh, CMD 121 promote leader, CMD 14 kick by slot, CMD 13 kick + self-leave.
+	p2pRefresh, err := w.handlePartyP2PRefresh(nil)
+	if err != nil || len(p2pRefresh) != 1 || p2pRefresh[0].ID != protocol.NotiPartyP2PInfo || p2pRefresh[0].Payload[0] != 4 {
+		t.Fatalf("CMD 166 refresh unexpected: %+v err=%v", p2pRefresh, err)
+	}
+	promotePlan, err := w.handlePartyPromoteLeader([]byte{1})
+	if err != nil || len(promotePlan) < 3 || promotePlan[0].ID != protocol.CmdPartyLeaderChange || promotePlan[1].ID != 9 || promotePlan[2].ID != protocol.NotiPartyP2PInfo {
+		t.Fatalf("CMD 121 promote unexpected: %+v err=%v", promotePlan, err)
+	}
+	if gotSlot0 := binary.LittleEndian.Uint16(promotePlan[1].Payload[53:55]); gotSlot0 != pop[0].ActorID {
+		t.Fatalf("after promote slot 1, leader actor=%d want=%d", gotSlot0, pop[0].ActorID)
+	}
+	// Promote player back to slot 0 (player moved to slot 1).
+	promoteBack, err := w.handlePartyPromoteLeader([]byte{1})
+	if err != nil || binary.LittleEndian.Uint16(promoteBack[1].Payload[53:55]) != w.role.WireID {
+		t.Fatalf("promote player back failed: %+v err=%v", promoteBack, err)
+	}
+
+	// CMD 14: kick slot 2 (pop[1]).
+	kickSlotPlan, err := w.handlePartyKick([]byte{2})
+	if err != nil || len(kickSlotPlan) != 4 || kickSlotPlan[0].ID != protocol.CmdPartyKick || kickSlotPlan[1].ID != 10 || kickSlotPlan[1].Payload[0] != 2 || kickSlotPlan[1].Payload[1] != 1 || kickSlotPlan[2].ID != 9 || kickSlotPlan[2].Payload[51] != 3 || kickSlotPlan[3].ID != protocol.NotiPartyP2PInfo {
+		t.Fatalf("CMD 14 kick unexpected: %+v err=%v", kickSlotPlan, err)
+	}
+
+	// CMD 13: kick remaining pop[2] then self-leave disband.
 	kickReq := make([]byte, 4)
-	binary.LittleEndian.PutUint32(kickReq, uint32(pop[1].ActorID))
+	binary.LittleEndian.PutUint32(kickReq, uint32(pop[2].ActorID))
 	kickPlan, err := w.handlePartyLeaveOrKick(kickReq)
-	if err != nil || len(kickPlan) != 3 || kickPlan[1].ID != 10 || kickPlan[1].Payload[1] != 1 || kickPlan[2].ID != 9 || kickPlan[2].Payload[47] != 3 {
+	if err != nil || len(kickPlan) != 4 || kickPlan[1].ID != 10 || kickPlan[1].Payload[1] != 1 || kickPlan[2].ID != 9 || kickPlan[2].Payload[51] != 2 || kickPlan[3].ID != protocol.NotiPartyP2PInfo {
 		t.Fatalf("CMD 13 kick unexpected: %+v err=%v", kickPlan, err)
 	}
 	leaveReq := make([]byte, 4)
@@ -433,5 +524,161 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 	}
 	if w.hasAIParty() {
 		t.Fatal("expected empty AI party after self leave")
+	}
+}
+
+func TestTownAIPopulationScalingTrimAndMovementConfig(t *testing.T) {
+	conf := filepath.Join("..", "..", "configs", "us100")
+	charsCat, err := catalog.LoadCharacters(filepath.Join(conf, "characters.generated.json"))
+	if err != nil {
+		t.Fatalf("load characters: %v", err)
+	}
+	walkable := [][4]int32{{40, 100, 600, 120}}
+	mgr := newTownAIManager(nil, charsCat, 999)
+
+	// 1. Scale up to 14 AI players with narrowed level bounds [70..90]
+	cfg := events.TownAIPolicy{
+		Enabled:          true,
+		AreaPopulation:   14,
+		MovementEnabled:  true,
+		MaxMovingPerTick: 4,
+		MinLevel:         70,
+		MaxLevel:         90,
+	}
+	pop := mgr.EnsureAreaPopulationWithConfig(1, 1, 300, 160, walkable, false, nil, cfg)
+	if len(pop) != 14 {
+		t.Fatalf("population = %d, want 14", len(pop))
+	}
+	for _, ai := range pop {
+		if ai.Level < 70 || ai.Level > 90 {
+			t.Fatalf("AI %s level %d outside [70..90]", ai.Name, ai.Level)
+		}
+	}
+
+	// 2. Movement respects MovementEnabled=false and MaxMovingPerTick
+	if mvOff := mgr.TickMovementWithConfig(1, 1, walkable, false, nil, time.Now().Add(time.Minute), events.TownAIPolicy{Enabled: true, MovementEnabled: false, MaxMovingPerTick: 4}); len(mvOff) != 0 {
+		t.Fatalf("expected 0 move packets when disabled, got %d", len(mvOff))
+	}
+	mvOn := mgr.TickMovementWithConfig(1, 1, walkable, false, nil, time.Now().Add(time.Minute), cfg)
+	if len(mvOn) == 0 || len(mvOn) > 4 {
+		t.Fatalf("expected 1..4 move packets, got %d", len(mvOn))
+	}
+
+	// 3. Lowering target to 2 preserves a recruited AI party member while trimming strangers cleanly
+	partyMember := pop[10].ActorID
+	cfgLow := cfg
+	cfgLow.AreaPopulation = 2
+	trimmed := mgr.EnsureAreaPopulationWithConfig(1, 1, 300, 160, walkable, false, []uint16{partyMember}, cfgLow)
+	if len(trimmed) != 2 || trimmed[0].ActorID != partyMember {
+		t.Fatalf("trimmed pop = %+v, want len=2 with party member %d first", trimmed, partyMember)
+	}
+
+	// 4. Disabling Town AI clears non-party strangers but keeps party member
+	cfgOff := cfgLow
+	cfgOff.Enabled = false
+	onlyParty := mgr.EnsureAreaPopulationWithConfig(1, 1, 300, 160, walkable, false, []uint16{partyMember}, cfgOff)
+	if len(onlyParty) != 1 || onlyParty[0].ActorID != partyMember {
+		t.Fatalf("disabled Town AI pop = %+v, want only party member %d", onlyParty, partyMember)
+	}
+}
+
+func TestTownAIPlayerLikeMovementAndDungeonAllies(t *testing.T) {
+	if got := townMoveMotion(-40, 0); got != 2 {
+		t.Fatalf("left motion = %d, want 2", got)
+	}
+	if got := townMoveMotion(40, 0); got != 3 {
+		t.Fatalf("right motion = %d, want 3", got)
+	}
+	if got := townMoveMotion(0, -20); got != 4 {
+		t.Fatalf("up motion = %d, want 4", got)
+	}
+	if got := townMoveMotion(40, 20); got != 9 {
+		t.Fatalf("down-right motion = %d, want 9", got)
+	}
+	if got := townMoveMotion(0, 0); got != 1 {
+		t.Fatalf("stop motion = %d, want 1", got)
+	}
+
+	conf := filepath.Join("..", "..", "configs", "us100")
+	charsCat, err := catalog.LoadCharacters(filepath.Join(conf, "characters.generated.json"))
+	if err != nil {
+		t.Fatalf("load characters: %v", err)
+	}
+	walkable := [][4]int32{{40, 100, 800, 160}}
+	mgr := newTownAIManager(nil, charsCat, 4242)
+
+	// Verify Master/agile template assignment covers professions and subclasses.
+	if got := pickAICombatTemplate(0, 3, nil); got != 1211 {
+		t.Fatalf("swordman adv=3 template = %d, want 1211 (swordmanAI_02[Master])", got)
+	}
+	if got := pickAICombatTemplate(9, 0, nil); got != 805 {
+		t.Fatalf("darkknight template = %d, want 805 (auto_darkswordman)", got)
+	}
+
+	cfg := events.TownAIPolicy{
+		Enabled:          true,
+		AreaPopulation:   6,
+		MovementEnabled:  true,
+		MaxMovingPerTick: 4,
+		MinLevel:         50,
+		MaxLevel:         100,
+	}
+	pop := mgr.EnsureAreaPopulationWithConfig(1, 2, 200, 180, walkable, false, nil, cfg)
+	if len(pop) != 6 {
+		t.Fatalf("pop = %d, want 6", len(pop))
+	}
+	p0, p1 := pop[0], pop[1]
+	p0.X, p0.Y, p0.TargetX, p0.TargetY, p0.NextMoveAt = 120, 160, 120, 160, 0
+	p1.X, p1.Y, p1.TargetX, p1.TargetY, p1.NextMoveAt = 140, 190, 140, 190, 0
+
+	// Moving player far away triggers immediate party follow NOTI 22 with directional motion 2..9 & speed >= 120.
+	baseTime := time.Now().Add(time.Minute)
+	followPkts := mgr.TickPartyFollow(1, 2, walkable, []uint16{p0.ActorID, p1.ActorID}, 620, 180, baseTime, cfg)
+	if len(followPkts) != 2 {
+		t.Fatalf("expected 2 party follow packets, got %d", len(followPkts))
+	}
+	for _, pkt := range followPkts {
+		motion := pkt.Payload[6]
+		speed := binary.LittleEndian.Uint16(pkt.Payload[7:9])
+		if motion < 2 || motion > 9 {
+			t.Fatalf("party follow motion = %d, want 2..9", motion)
+		}
+		if speed < 140 {
+			t.Fatalf("party follow speed = %d, want >= 140", speed)
+		}
+	}
+
+	// Keep stepping until party reaches formation and emits stop frame (motion=1).
+	sawStop := false
+	for step := 1; step <= 12; step++ {
+		pkts := mgr.TickPartyFollow(1, 2, walkable, []uint16{p0.ActorID}, 620, 180, baseTime.Add(time.Duration(step)*time.Second), cfg)
+		for _, pkt := range pkts {
+			if pkt.Payload[6] == 1 {
+				sawStop = true
+			}
+		}
+	}
+	if !sawStop {
+		t.Fatal("expected party AI to emit clean stop frame (motion=1) upon reaching player formation")
+	}
+
+	// Verify appendAIAlliesForRoom distributes SourceIndex near entry side sorted by SpawnX.
+	w := &worldSession{}
+	st := w.aiState()
+	st.townAI = mgr
+	st.party = []uint16{p0.ActorID, p1.ActorID}
+	roomMonsters := w.appendAIAlliesForRoom([]protocol.DungeonMonster{
+		{Entity: 100, SourceIndex: 7, SpawnX: 640},
+		{Entity: 101, SourceIndex: 3, SpawnX: 180},
+		{Entity: 102, SourceIndex: 1, SpawnX: 90},
+	})
+	if len(roomMonsters) != 5 {
+		t.Fatalf("roomMonsters len = %d, want 5", len(roomMonsters))
+	}
+	if roomMonsters[3].SourceIndex != 1 || roomMonsters[4].SourceIndex != 3 {
+		t.Fatalf("unexpected ally SourceIndices: [%d, %d], want [1, 3]", roomMonsters[3].SourceIndex, roomMonsters[4].SourceIndex)
+	}
+	if roomMonsters[3].Template == 418 || roomMonsters[4].Template == 418 {
+		t.Fatalf("expected upgraded Master/agile AIC template instead of 418, got %d / %d", roomMonsters[3].Template, roomMonsters[4].Template)
 	}
 }

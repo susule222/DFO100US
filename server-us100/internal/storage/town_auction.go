@@ -368,18 +368,22 @@ func (s *Store) ApplyTownAuction(ctx context.Context, account, actor int64, a To
 				sellerLimit = TownAuctionSellerMaxLimit
 			}
 			keys := tx.Keys(townAuctionOffers)
-			if len(keys) >= TownAuctionMarketLimit {
-				return ErrAuctionFull
-			}
+			playerOffers := 0
 			own := 0
 			for _, k := range keys {
 				var o TownAuctionOffer
 				if _, err := tx.Get(townAuctionOffers, k, &o); err != nil {
 					return err
 				}
+				if !o.IsBot {
+					playerOffers++
+				}
 				if o.Seller == actor {
 					own++
 				}
+			}
+			if playerOffers >= TownAuctionMarketLimit {
+				return ErrAuctionFull
 			}
 			if own >= sellerLimit {
 				return ErrAuctionFull
@@ -592,54 +596,92 @@ func (s *Store) ApplyTownAuction(ctx context.Context, account, actor int64, a To
 	return
 }
 
+func validAuctionOffer(o TownAuctionOffer, id uint64) bool {
+	_, valid := auctionTotal(o.Count, o.UnitPrice)
+	return id != 0 && o.ID == id && o.Template != 0 && valid
+}
+
+func (s *Store) auctionCharacterLive(account, actor int64) error {
+	var r characterRow
+	ok, err := s.db.Get("characters", idKey(actor), &r)
+	if err != nil {
+		return err
+	}
+	if !ok || r.AccountID != account || r.DeletedAt != nil {
+		return ErrAuctionOwner
+	}
+	return nil
+}
+
 func (s *Store) TownAuctionOffers(ctx context.Context, account, actor int64, own bool, templates map[uint32]bool) (out []TownAuctionOffer, err error) {
 	return s.TownAuctionOffersAt(ctx, account, actor, own, templates, time.Now().Unix())
 }
 
 func (s *Store) TownAuctionOffersAt(ctx context.Context, account, actor int64, own bool, templates map[uint32]bool, now int64) (out []TownAuctionOffer, err error) {
-	err = s.db.Mutate(func(tx *db100.Tx) error {
-		if _, _, err := auctionCharacter(tx, account, actor); err != nil {
-			return err
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err = s.auctionCharacterLive(account, actor); err != nil {
+		return nil, err
+	}
+	var loopErr error
+	sellerValid := make(map[int64]bool)
+	s.db.Each(townAuctionOffers, func(k string, raw json.RawMessage) bool {
+		if err := ctx.Err(); err != nil {
+			loopErr = err
+			return false
 		}
-		for _, k := range tx.Keys(townAuctionOffers) {
-			if err := ctx.Err(); err != nil {
-				return err
+		id, perr := strconv.ParseUint(k, 10, 64)
+		if perr != nil {
+			loopErr = perr
+			return false
+		}
+		var o TownAuctionOffer
+		if uerr := json.Unmarshal(raw, &o); uerr != nil {
+			loopErr = uerr
+			return false
+		}
+		if !validAuctionOffer(o, id) {
+			loopErr = ErrAuctionOffer
+			return false
+		}
+		if isOfferExpired(o, now) {
+			return true
+		}
+		if own {
+			if o.IsBot || o.Seller != actor || o.SellerAccount != account {
+				return true
 			}
-			id, err := strconv.ParseUint(k, 10, 64)
-			if err != nil {
-				return err
+		} else {
+			if !o.IsBot && o.Seller == actor {
+				return true
 			}
-			o, err := loadTownAuctionOffer(tx, id)
-			if err != nil {
-				return err
-			}
-			if isOfferExpired(o, now) {
-				continue
-			}
-			if own {
-				if o.IsBot || o.Seller != actor || o.SellerAccount != account {
-					continue
-				}
-			} else {
-				if !o.IsBot && o.Seller == actor {
-					continue
-				}
-				if templates != nil && !templates[o.Template] {
-					continue
-				}
-			}
-			if o.IsBot {
-				out = append(out, o)
-				continue
-			}
-			if _, _, err := auctionCharacter(tx, o.SellerAccount, o.Seller); err == nil {
-				out = append(out, o)
-			} else if !errors.Is(err, ErrAuctionOwner) {
-				return err
+			if templates != nil && !templates[o.Template] {
+				return true
 			}
 		}
-		return nil
+		if o.IsBot {
+			out = append(out, o)
+			return true
+		}
+		okSeller, cached := sellerValid[o.Seller]
+		if !cached {
+			serr := s.auctionCharacterLive(o.SellerAccount, o.Seller)
+			if serr != nil && !errors.Is(serr, ErrAuctionOwner) {
+				loopErr = serr
+				return false
+			}
+			okSeller = serr == nil
+			sellerValid[o.Seller] = okSeller
+		}
+		if okSeller {
+			out = append(out, o)
+		}
+		return true
 	})
+	if loopErr != nil {
+		return nil, loopErr
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if !own && out[i].UnitPrice != out[j].UnitPrice {
 			return out[i].UnitPrice < out[j].UnitPrice
@@ -650,33 +692,55 @@ func (s *Store) TownAuctionOffersAt(ctx context.Context, account, actor int64, o
 }
 
 func (s *Store) ListAllActiveAuctionOffers(ctx context.Context, now int64) (out []TownAuctionOffer, err error) {
-	err = s.db.Mutate(func(tx *db100.Tx) error {
-		for _, k := range tx.Keys(townAuctionOffers) {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			id, err := strconv.ParseUint(k, 10, 64)
-			if err != nil {
-				return err
-			}
-			o, err := loadTownAuctionOffer(tx, id)
-			if err != nil {
-				return err
-			}
-			if isOfferExpired(o, now) {
-				continue
-			}
-			out = append(out, o)
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	var loopErr error
+	s.db.Each(townAuctionOffers, func(k string, raw json.RawMessage) bool {
+		if err := ctx.Err(); err != nil {
+			loopErr = err
+			return false
 		}
-		return nil
+		id, perr := strconv.ParseUint(k, 10, 64)
+		if perr != nil {
+			loopErr = perr
+			return false
+		}
+		var o TownAuctionOffer
+		if uerr := json.Unmarshal(raw, &o); uerr != nil {
+			loopErr = uerr
+			return false
+		}
+		if !validAuctionOffer(o, id) {
+			loopErr = ErrAuctionOffer
+			return false
+		}
+		if isOfferExpired(o, now) {
+			return true
+		}
+		out = append(out, o)
+		return true
 	})
+	if loopErr != nil {
+		return nil, loopErr
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return
 }
 
 func (s *Store) PutBotAuctionOffers(ctx context.Context, offers []TownAuctionOffer) (added int, err error) {
+	return s.PutBotAuctionOffersWithLimit(ctx, offers, TownAuctionMarketLimit, TownAuctionSellerLimit)
+}
+
+func (s *Store) PutBotAuctionOffersWithLimit(ctx context.Context, offers []TownAuctionOffer, marketLimit, sellerLimit int) (added int, err error) {
 	if len(offers) == 0 {
 		return 0, nil
+	}
+	if marketLimit <= 0 {
+		marketLimit = TownAuctionMarketLimit
+	}
+	if sellerLimit <= 0 {
+		sellerLimit = TownAuctionSellerLimit
 	}
 	err = s.db.Mutate(func(tx *db100.Tx) error {
 		existingKeys := tx.Keys(townAuctionOffers)
@@ -692,7 +756,7 @@ func (s *Store) PutBotAuctionOffers(ctx context.Context, offers []TownAuctionOff
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if marketCount >= TownAuctionMarketLimit {
+			if marketCount >= marketLimit {
 				break
 			}
 			if !o.IsBot || o.Seller >= 0 || o.Template == 0 || o.Count == 0 || o.UnitPrice == 0 {
@@ -701,7 +765,7 @@ func (s *Store) PutBotAuctionOffers(ctx context.Context, offers []TownAuctionOff
 			if _, ok := auctionTotal(o.Count, o.UnitPrice); !ok {
 				continue
 			}
-			if botCounts[o.Seller] >= TownAuctionSellerLimit {
+			if botCounts[o.Seller] >= sellerLimit {
 				continue
 			}
 			id, serr := auctionSequence(tx)
@@ -858,20 +922,34 @@ func (s *Store) DeleteTownAuctionBotOffer(ctx context.Context, id uint64) (delet
 	if id == 0 {
 		return false, nil
 	}
+	n, err := s.DeleteTownAuctionBotOffers(ctx, []uint64{id})
+	return n > 0, err
+}
+
+// DeleteTownAuctionBotOffers removes all specified bot offers in a single transaction.
+func (s *Store) DeleteTownAuctionBotOffers(ctx context.Context, ids []uint64) (deleted int, err error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
 	err = s.db.Mutate(func(tx *db100.Tx) error {
-		if err := ctx.Err(); err != nil {
-			return err
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if id == 0 {
+				continue
+			}
+			var o TownAuctionOffer
+			ok, gerr := tx.Get(townAuctionOffers, auctionStoreKey(id), &o)
+			if gerr != nil {
+				return gerr
+			}
+			if !ok || !o.IsBot || o.SellerAccount >= 0 {
+				continue
+			}
+			tx.Delete(townAuctionOffers, auctionStoreKey(id))
+			deleted++
 		}
-		var o TownAuctionOffer
-		ok, gerr := tx.Get(townAuctionOffers, auctionStoreKey(id), &o)
-		if gerr != nil {
-			return gerr
-		}
-		if !ok || !o.IsBot || o.SellerAccount >= 0 {
-			return nil
-		}
-		tx.Delete(townAuctionOffers, auctionStoreKey(id))
-		deleted = true
 		return nil
 	})
 	return deleted, err

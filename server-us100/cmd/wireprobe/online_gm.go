@@ -572,5 +572,34 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
 		}
 	}
+	if w.aiPolicyPath != "" {
+		now := time.Now()
+		aiPol := w.aiPolicy()
+		aiSig := aiPol.Signature()
+		if aiSig != w.lastSyncedAISig {
+			if w.townAuctionAI != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_, _ = w.townAuctionAI.Tick(ctx, now)
+				cancel()
+			}
+			inTownView := w.activeDungeon == nil && !w.selectingDungeon && w.ai != nil && w.ai.viewActive && w.role.WireID != 0 && w.role.WireID != 0xffff
+			if inTownView {
+				if aiInfos, aerr := w.townAIUserInfoPackets(); aerr == nil {
+					for _, pkt := range aiInfos {
+						if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+							return err
+						}
+					}
+				}
+				if areaBody, aerr := w.areaPayload(); aerr == nil {
+					if err = send(0, 24, areaBody); err != nil {
+						return err
+					}
+				}
+			}
+			w.lastSyncedAISig = aiSig
+			event(map[string]any{"kind": "gm_ai_policy_synced", "character_id": id, "sig": aiSig})
+		}
+	}
 	return nil
 }

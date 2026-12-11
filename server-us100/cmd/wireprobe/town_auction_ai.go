@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"math/rand"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"dfolan/internal/catalog/pvf"
+	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
@@ -18,8 +20,8 @@ import (
 )
 
 const (
-	auctionAIWorkerInterval = 30 * time.Second
-	auctionAIBuyMinAgeSec   = 60
+	auctionAIWorkerInterval = 6 * time.Second
+	auctionAIBuyMinAgeSec   = 30
 	auctionAIBuyMaxPricePct = 120
 	auctionAICommissionBps  = 500
 	auctionAIDepositBps     = 100
@@ -673,8 +675,14 @@ type townAuctionAIMarket struct {
 	store       *storage.Store
 	catalog     *auctionCatalogIndex
 	rules       storage.TownAuctionRules
+	policyPath  string
 	sellerNames []string
 	seeded      bool
+	rng         *rand.Rand
+	lastTickAt  time.Time
+	tickSeq     int64
+	catTrends   map[uint16]int
+	tmplTrends  map[uint32]int
 }
 
 func newTownAuctionAIMarket(store *storage.Store, lootSvc *loot.Service, eqCat *inventory.EquipmentCatalog) *townAuctionAIMarket {
@@ -688,6 +696,102 @@ func newTownAuctionAIMarket(store *storage.Store, lootSvc *loot.Service, eqCat *
 			SellerLimit:   storage.TownAuctionSellerLimit,
 		},
 		sellerNames: generateRandomAINames(time.Now().UnixNano(), auctionBotSellerCount),
+		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
+		catTrends:   make(map[uint16]int),
+		tmplTrends:  make(map[uint32]int),
+	}
+}
+
+func (m *townAuctionAIMarket) ensureRuntimeLocked() {
+	if m.rng == nil {
+		m.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	if m.catTrends == nil {
+		m.catTrends = make(map[uint16]int)
+	}
+	if m.tmplTrends == nil {
+		m.tmplTrends = make(map[uint32]int)
+	}
+}
+
+func (m *townAuctionAIMarket) advanceMarketTrendsLocked() {
+	m.ensureRuntimeLocked()
+	m.tickSeq++
+	for _, qp := range aiCategoryQuotaPlan() {
+		delta := m.rng.Intn(5) - 2 // smooth random walk in -2%..+2%
+		cur := clampInt(m.catTrends[qp.Category]+delta, -12, 12)
+		m.catTrends[qp.Category] = cur
+	}
+	// Slowly drift any previously tracked per-template demand wave.
+	for tmpl, cur := range m.tmplTrends {
+		next := clampInt(cur+m.rng.Intn(5)-2, -10, 10)
+		m.tmplTrends[tmpl] = next
+	}
+}
+
+func (m *townAuctionAIMarket) templateTrendLocked(tmpl uint32) int {
+	if m.tmplTrends == nil {
+		return 0
+	}
+	t, ok := m.tmplTrends[tmpl]
+	if !ok && m.rng != nil {
+		t = m.rng.Intn(9) - 4
+		m.tmplTrends[tmpl] = t
+	}
+	return t
+}
+
+// PulseIfStale advances the AI market immediately when maxAge has elapsed since the
+// previous tick, keeping search results live while preserving short-window pagination.
+func (m *townAuctionAIMarket) PulseIfStale(ctx context.Context, now time.Time, maxAge time.Duration) (int, error) {
+	if m == nil {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	m.mu.Lock()
+	stale := m.lastTickAt.IsZero() || now.Sub(m.lastTickAt) >= maxAge
+	m.mu.Unlock()
+	if !stale {
+		return 0, nil
+	}
+	return m.Tick(ctx, now)
+}
+
+func (m *townAuctionAIMarket) SetPolicyPath(path string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.policyPath = path
+	m.mu.Unlock()
+}
+
+func (m *townAuctionAIMarket) currentPolicy() events.AIPolicy {
+	if m == nil || m.policyPath == "" {
+		return events.DefaultAIPolicy()
+	}
+	return events.LoadAIPolicyBestEffort(m.policyPath)
+}
+
+func (m *townAuctionAIMarket) ensureSellerNames(needed int) {
+	if m == nil || needed <= len(m.sellerNames) {
+		return
+	}
+	more := generateRandomAINames(time.Now().UnixNano()+int64(needed), needed)
+	seen := make(map[string]bool, len(m.sellerNames)+len(more))
+	for _, s := range m.sellerNames {
+		seen[s] = true
+	}
+	for _, s := range more {
+		if len(m.sellerNames) >= needed {
+			break
+		}
+		if !seen[s] {
+			seen[s] = true
+			m.sellerNames = append(m.sellerNames, s)
+		}
 	}
 }
 
@@ -746,6 +850,104 @@ func aiCategoryQuotaPlan() []struct {
 		{12000, 30}, // Accessories
 		{12500, 30}, // Special Equipment
 	}
+}
+
+func scaledCategoryQuotaPlan(targetTotal int) []struct {
+	Category uint16
+	Target   int
+} {
+	base := aiCategoryQuotaPlan()
+	if targetTotal <= 0 {
+		for i := range base {
+			base[i].Target = 0
+		}
+		return base
+	}
+	baseSum := 0
+	for _, qp := range base {
+		baseSum += qp.Target
+	}
+	if targetTotal == baseSum || baseSum <= 0 {
+		return base
+	}
+	allocated := 0
+	for i := range base {
+		scaled := (base[i].Target * targetTotal) / baseSum
+		base[i].Target = scaled
+		allocated += scaled
+	}
+	for i := 0; allocated < targetTotal; i = (i + 1) % len(base) {
+		base[i].Target++
+		allocated++
+	}
+	return base
+}
+
+func botSellerLimitForTarget(targetListings int) int {
+	if targetListings > storage.TownAuctionMarketLimit {
+		return storage.TownAuctionSellerMaxLimit
+	}
+	return storage.TownAuctionSellerLimit
+}
+
+func (m *townAuctionAIMarket) planCategoryQuotas(targetTotal, maxPerTmpl int) []struct {
+	Category uint16
+	Target   int
+} {
+	if targetTotal <= 520 {
+		return scaledCategoryQuotaPlan(targetTotal)
+	}
+	if maxPerTmpl < 1 {
+		maxPerTmpl = 1
+	}
+	plan := aiCategoryQuotaPlan()
+	baseSum := 0
+	var populated []int
+	totalCap := 0
+	for i, qp := range plan {
+		poolLen := len(m.catalog.lists[qp.Category])
+		if poolLen == 0 {
+			plan[i].Target = 0
+			continue
+		}
+		populated = append(populated, i)
+		capForCat := poolLen * maxPerTmpl
+		if capForCat < qp.Target {
+			capForCat = qp.Target
+		}
+		totalCap += poolLen
+		baseSum += qp.Target
+	}
+	if len(populated) == 0 {
+		return plan
+	}
+	if targetTotal <= baseSum {
+		return scaledCategoryQuotaPlan(targetTotal)
+	}
+	extra := targetTotal - baseSum
+	if totalCap > 0 {
+		distributed := 0
+		for _, idx := range populated {
+			poolLen := len(m.catalog.lists[plan[idx].Category])
+			share := (extra * poolLen) / totalCap
+			maxExtra := poolLen*maxPerTmpl - plan[idx].Target
+			if maxExtra < 0 {
+				maxExtra = 0
+			}
+			if share > maxExtra {
+				share = maxExtra
+			}
+			plan[idx].Target += share
+			distributed += share
+		}
+		extra -= distributed
+	}
+	for k := 0; extra > 0; k++ {
+		idx := populated[k%len(populated)]
+		plan[idx].Target++
+		extra--
+	}
+	return plan
 }
 
 func (m *townAuctionAIMarket) baselineUnitPrice(ctx context.Context, tmpl uint32) uint32 {
@@ -810,6 +1012,86 @@ func (m *townAuctionAIMarket) ensureSeededHistory(ctx context.Context, now int64
 	m.seeded = true
 }
 
+func buildDynamicBotAuctionOffer(rng *rand.Rand, sellerID int64, botName string, chosen auctionItemMeta, variant int, catTrend, tmplTrend int, nowSec, tickSeq int64) storage.TownAuctionOffer {
+	if rng == nil {
+		return buildBotAuctionOffer(sellerID, botName, chosen, variant, nowSec, tickSeq+nowSec)
+	}
+	var upgrade byte
+	priceBase := chosen.BasePrice
+	if (chosen.Category == 10000 || chosen.Category == 12500 || chosen.Category == 11000) && rng.Intn(4) == 0 {
+		upgrade = byte(4 + rng.Intn(9)) // +4 .. +12 enhancement variety
+		priceBase += uint32(upgrade) * 25000
+	}
+	base := priceBase
+	if base < 10 {
+		base = 10
+	}
+	pct := 100 + catTrend + tmplTrend + (rng.Intn(20) - 9) // -9% .. +10% individual listing variance
+	if rng.Intn(10) == 0 {
+		pct -= 10 + rng.Intn(9) // occasional flash bargain undercut
+	}
+	pct = clampInt(pct, 68, 138)
+	p := int64(base) * int64(pct) / 100
+	if p < 10 {
+		p = 10
+	}
+	if p > math.MaxInt32/200 {
+		p = int64(base)
+	}
+	if p >= 500 {
+		p = (p / 10) * 10
+	}
+	unitPrice := uint32(p)
+
+	stackCount := chosen.DefaultStack
+	if chosen.ItemKind == "equipment" || stackCount == 0 {
+		stackCount = 1
+	} else {
+		switch rng.Intn(5) {
+		case 1:
+			if stackCount >= 10 {
+				stackCount = stackCount / 2
+			}
+		case 2:
+			if stackCount >= 100 {
+				stackCount = stackCount / 5
+			}
+		case 3:
+			if stackCount >= 20 {
+				stackCount = stackCount / 4
+			}
+		case 4:
+			if stackCount <= 250 {
+				stackCount = stackCount * uint32(2+rng.Intn(3))
+			}
+		}
+		if stackCount == 0 {
+			stackCount = 1
+		}
+	}
+	for uint64(unitPrice)*uint64(stackCount) > math.MaxInt32/2 && stackCount > 1 {
+		stackCount = stackCount / 2
+	}
+	stagger := int64(4+rng.Intn(20)) * 3600
+	return storage.TownAuctionOffer{
+		SellerAccount: auctionBotAccountID,
+		Seller:        sellerID,
+		IsBot:         true,
+		BotName:       botName,
+		Template:      chosen.Template,
+		Category:      chosen.Category,
+		ItemKind:      chosen.ItemKind,
+		Count:         stackCount,
+		UnitPrice:     unitPrice,
+		Upgrade:       upgrade,
+		Durability:    chosen.Durability,
+		Rarity:        chosen.Rarity,
+		MinLevel:      chosen.MinLevel,
+		CreatedAt:     nowSec,
+		ExpiresAt:     nowSec + stagger,
+	}
+}
+
 func buildBotAuctionOffer(sellerID int64, botName string, chosen auctionItemMeta, variant int, nowSec, hourBucket int64) storage.TownAuctionOffer {
 	var upgrade byte
 	priceBase := chosen.BasePrice
@@ -851,7 +1133,8 @@ func buildBotAuctionOffer(sellerID int64, botName string, chosen auctionItemMeta
 
 // Tick advances the AI dummy market: expires old offers, cleans stale
 // untradeable bot rows, lets AI buyers buy fairly priced player offers &
-// rotate bot stock, guarantees curated staple supply, and fills category quotas.
+// rotate bot stock in real time, advances market price trends, guarantees
+// curated staple supply, and fills category quotas with fresh random items.
 func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, error) {
 	if m == nil || m.store == nil || m.catalog == nil {
 		return 0, nil
@@ -859,59 +1142,89 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if now.IsZero() {
+		now = time.Now()
+	}
 	nowSec := now.Unix()
 	if nowSec <= 0 {
 		nowSec = time.Now().Unix()
 	}
+	m.advanceMarketTrendsLocked()
 
 	m.ensureSeededHistory(ctx, nowSec)
+	pol := m.currentPolicy().Auction
+	targetListings := pol.TargetListings
+	if !pol.Enabled {
+		targetListings = 0
+	}
+	buyMaxPct := pol.BuyMaxPricePct
+	if buyMaxPct < 80 {
+		buyMaxPct = 80
+	}
+	maxPerTmpl := pol.MaxPerTemplate
+	if maxPerTmpl < 1 {
+		maxPerTmpl = 1
+	}
+
+	botSellerLimit := botSellerLimitForTarget(targetListings)
+	effectiveSellerCount := auctionBotSellerCount
+	if needSellers := (targetListings+botSellerLimit-1)/botSellerLimit + 16; needSellers > effectiveSellerCount {
+		effectiveSellerCount = needSellers
+	}
+	m.ensureSellerNames(effectiveSellerCount)
+	effectiveMarketLimit := storage.TownAuctionMarketLimit
+	if targetListings+storage.TownAuctionMarketLimit > effectiveMarketLimit {
+		effectiveMarketLimit = targetListings + storage.TownAuctionMarketLimit
+	}
 
 	// 1. Expire old player and AI offers strictly per auction rules (24h).
 	_, _, _ = m.store.ExpireTownAuctionOffers(ctx, nowSec)
 
-	// 2. Inspect active offers, prune untradeable legacy bot offers, evaluate player offers.
+	// 2. Inspect active offers, collect untradeable legacy bot offers, evaluate player offers.
 	rawActive, err := m.store.ListAllActiveAuctionOffers(ctx, nowSec)
 	if err != nil {
 		return 0, err
 	}
 
-	botSellerCounts := make(map[int64]int, auctionBotSellerCount)
+	botSellerCounts := make(map[int64]int, effectiveSellerCount)
 	botTemplates := make(map[uint32]int)
 	catCounts := make(map[uint16]int)
 	botOffers := make([]storage.TownAuctionOffer, 0, len(rawActive))
+	var toDelete []uint64
+	activeBotCount := 0
 	playerBuys := 0
 	totalOffers := 0
 
 	for _, o := range rawActive {
 		if o.IsBot {
 			if !m.catalog.IsTradeable(o.Template) {
-				if deleted, _ := m.store.DeleteTownAuctionBotOffer(ctx, o.ID); deleted {
-					continue
-				}
+				toDelete = append(toDelete, o.ID)
+				continue
 			}
 			botSellerCounts[o.Seller]++
 			botTemplates[o.Template]++
 			catCounts[o.Category]++
 			botOffers = append(botOffers, o)
+			activeBotCount++
 			totalOffers++
 			continue
 		}
 		totalOffers++
-		if playerBuys >= 4 {
+		if !pol.BuyPlayerOffers || playerBuys >= 6 {
 			continue
 		}
-		// AI buyer evaluates player offers at least 60s old (or 30s for deep bargains <= 85%)
-		// priced up to <= 120% baseline. Overpriced offers remain until expiry.
+		// AI buyer evaluates player offers at least 30s old (or 15s for deep bargains <= 85%)
+		// priced up to <= buyMaxPct% baseline. Overpriced offers remain until expiry.
 		age := int64(auctionAIBuyMinAgeSec)
 		if o.CreatedAt > 0 {
 			age = nowSec - o.CreatedAt
 		}
 		ref := m.baselineUnitPrice(ctx, o.Template)
 		isDeepBargain := uint64(o.UnitPrice)*100 <= uint64(ref)*85
-		if age < auctionAIBuyMinAgeSec && !(isDeepBargain && age >= 30) {
+		if age < auctionAIBuyMinAgeSec && !(isDeepBargain && age >= 15) {
 			continue
 		}
-		maxAcceptable := uint64(ref) * auctionAIBuyMaxPricePct / 100
+		maxAcceptable := uint64(ref) * uint64(buyMaxPct) / 100
 		if maxAcceptable == 0 {
 			maxAcceptable = uint64(ref)
 		}
@@ -929,30 +1242,43 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 		}
 	}
 
-	// 3. Organic bot-to-bot turnover: occasionally buy oldest/cheapest mature bot offers
-	// to generate dynamic reference pricing & keep inventory fresh.
-	if len(botOffers) > 0 {
-		candidates := make([]storage.TownAuctionOffer, 0, len(botOffers))
-		for _, o := range botOffers {
-			if o.CreatedAt > 0 && nowSec-o.CreatedAt >= 120 {
-				candidates = append(candidates, o)
+	// 3. Organic bot-to-bot turnover: buy 4-10 mature/bargain bot offers each tick
+	// so reference price graphs and listed stock update continuously.
+	if pol.BotTurnoverEnabled && targetListings > 0 && len(botOffers) > 0 {
+		type turnoverCand struct {
+			idx   int
+			offer storage.TownAuctionOffer
+			score int64
+		}
+		candidates := make([]turnoverCand, 0, len(botOffers))
+		for i, o := range botOffers {
+			if o.CreatedAt > 0 && nowSec-o.CreatedAt < 15 {
+				continue
 			}
+			// Favor bargains & older offers, plus random interest jitter.
+			score := (nowSec - o.CreatedAt) + int64(m.rng.Intn(90))
+			if meta, ok := m.catalog.Lookup(o.Template); ok && meta.BasePrice > 0 && o.UnitPrice < meta.BasePrice {
+				score += 120
+			}
+			candidates = append(candidates, turnoverCand{idx: i, offer: o, score: score})
 		}
 		sort.Slice(candidates, func(i, j int) bool {
-			if candidates[i].CreatedAt != candidates[j].CreatedAt {
-				return candidates[i].CreatedAt < candidates[j].CreatedAt
+			if candidates[i].score != candidates[j].score {
+				return candidates[i].score > candidates[j].score
 			}
-			return candidates[i].ID < candidates[j].ID
+			return candidates[i].offer.ID < candidates[j].offer.ID
 		})
+		maxTrades := 4 + m.rng.Intn(7)
 		trades := 0
-		for i, o := range candidates {
-			if trades >= 2 {
+		for _, cand := range candidates {
+			if trades >= maxTrades {
 				break
 			}
-			buyerIdx := (i + 7) % auctionBotSellerCount
+			o := cand.offer
+			buyerIdx := m.rng.Intn(effectiveSellerCount)
 			buyerBotID := auctionBotSellerBaseID - int64(buyerIdx)
 			if buyerBotID == o.Seller {
-				buyerIdx = (buyerIdx + 1) % auctionBotSellerCount
+				buyerIdx = (buyerIdx + 1) % effectiveSellerCount
 				buyerBotID = auctionBotSellerBaseID - int64(buyerIdx)
 			}
 			qty := o.Count
@@ -963,31 +1289,90 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 			if berr == nil && bought {
 				trades++
 				if rem == 0 {
+					botOffers[cand.idx].ID = 0
 					botSellerCounts[o.Seller]--
 					botTemplates[o.Template]--
 					catCounts[o.Category]--
+					activeBotCount--
 					totalOffers--
+				} else {
+					botOffers[cand.idx].Count = rem
 				}
 			}
 		}
 	}
 
 	var toAdd []storage.TownAuctionOffer
-	botCursor := int(nowSec % auctionBotSellerCount)
+	botCursor := m.rng.Intn(effectiveSellerCount)
 	pickBot := func() (int64, string, bool) {
-		for tried := 0; tried < auctionBotSellerCount; tried++ {
-			idx := (botCursor + tried) % auctionBotSellerCount
+		for tried := 0; tried < effectiveSellerCount; tried++ {
+			idx := (botCursor + tried) % effectiveSellerCount
 			sellerID := auctionBotSellerBaseID - int64(idx)
-			if botSellerCounts[sellerID] < storage.TownAuctionSellerLimit {
+			if botSellerCounts[sellerID] < botSellerLimit {
 				botSellerCounts[sellerID]++
-				botCursor = (idx + 1) % auctionBotSellerCount
+				botCursor = (idx + 1) % effectiveSellerCount
 				return sellerID, m.sellerName(idx), true
 			}
 		}
 		return 0, "", false
 	}
 
-	pruneExcessBotOffer := func() bool {
+	deleteBotOfferIdx := func(idx int) bool {
+		if idx < 0 || idx >= len(botOffers) || botOffers[idx].ID == 0 {
+			return false
+		}
+		target := botOffers[idx]
+		toDelete = append(toDelete, target.ID)
+		botOffers[idx].ID = 0
+		botSellerCounts[target.Seller]--
+		botTemplates[target.Template]--
+		catCounts[target.Category]--
+		activeBotCount--
+		totalOffers--
+		return true
+	}
+
+	// 3b. Active stock rotation: delist 3-7 stale/non-staple bot offers per tick so
+	// fresh random equipment/cards/materials rotate in at new trend prices even at cap.
+	if pol.BotTurnoverEnabled && targetListings > 0 && activeBotCount > 0 {
+		rotateQuota := 3 + m.rng.Intn(5)
+		type rotateCand struct {
+			idx   int
+			score int
+		}
+		rotCands := make([]rotateCand, 0, len(botOffers))
+		for i, o := range botOffers {
+			if o.ID == 0 || (o.CreatedAt > 0 && nowSec-o.CreatedAt < 10) {
+				continue
+			}
+			minKeep := curatedMinBotOffers(o.Template)
+			if minKeep > 0 && botTemplates[o.Template] <= minKeep {
+				continue
+			}
+			score := botTemplates[o.Template]*15 + m.rng.Intn(40)
+			if minKeep == 0 {
+				score += 50
+			}
+			rotCands = append(rotCands, rotateCand{idx: i, score: score})
+		}
+		sort.Slice(rotCands, func(i, j int) bool {
+			return rotCands[i].score > rotCands[j].score
+		})
+		rotated := 0
+		for _, rc := range rotCands {
+			if rotated >= rotateQuota {
+				break
+			}
+			if minKeep := curatedMinBotOffers(botOffers[rc.idx].Template); minKeep > 0 && botTemplates[botOffers[rc.idx].Template] <= minKeep {
+				continue
+			}
+			if deleteBotOfferIdx(rc.idx) {
+				rotated++
+			}
+		}
+	}
+
+	pruneExcessBotOffer := func(forceAny bool) bool {
 		// Prefer pruning excess non-curated offers or over-duplicated templates (> 2).
 		bestIdx := -1
 		bestScore := -1
@@ -997,7 +1382,7 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 			}
 			minKeep := curatedMinBotOffers(o.Template)
 			cnt := botTemplates[o.Template]
-			if minKeep > 0 && cnt <= minKeep {
+			if !forceAny && minKeep > 0 && cnt <= minKeep {
 				continue
 			}
 			score := cnt * 10
@@ -1009,26 +1394,42 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 				bestIdx = i
 			}
 		}
+		if bestIdx < 0 && forceAny {
+			for i := len(botOffers) - 1; i >= 0; i-- {
+				if botOffers[i].ID != 0 {
+					bestIdx = i
+					break
+				}
+			}
+		}
 		if bestIdx < 0 {
 			return false
 		}
-		target := botOffers[bestIdx]
-		deleted, err := m.store.DeleteTownAuctionBotOffer(ctx, target.ID)
-		if err != nil || !deleted {
-			return false
-		}
-		botOffers[bestIdx].ID = 0
-		botSellerCounts[target.Seller]--
-		botTemplates[target.Template]--
-		catCounts[target.Category]--
-		totalOffers--
-		return true
+		return deleteBotOfferIdx(bestIdx)
 	}
 
-	hourBucket := nowSec / 3600
+	// Trim down immediately when targetListings was lowered or Auction AI was disabled.
+	if targetListings == 0 {
+		for i := range botOffers {
+			deleteBotOfferIdx(i)
+		}
+	} else {
+		for activeBotCount > targetListings {
+			if !pruneExcessBotOffer(false) && !pruneExcessBotOffer(true) {
+				break
+			}
+		}
+	}
+	if targetListings == 0 {
+		if len(toDelete) > 0 {
+			_, _ = m.store.DeleteTownAuctionBotOffers(ctx, toDelete)
+		}
+		m.lastTickAt = now
+		return 0, nil
+	}
 
 	// 4. Guarantee curated staple items (all 6 cubes, Lv.100 mats, potions, cards, emblems, titles)
-	// are stocked even on pre-existing saturated DBs.
+	// are stocked even on pre-existing saturated DBs, up to targetListings.
 	curatedIDs := make([]uint32, 0, len(curatedAuctionStackables)+len(curatedAuctionEquipment))
 	for id := range curatedAuctionStackables {
 		curatedIDs = append(curatedIDs, id)
@@ -1045,14 +1446,17 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 			continue
 		}
 		for botTemplates[id] < needCount {
-			if totalOffers+len(toAdd) >= storage.TownAuctionMarketLimit-64 {
-				if !pruneExcessBotOffer() {
+			if activeBotCount+len(toAdd) >= targetListings {
+				break
+			}
+			if totalOffers+len(toAdd) >= effectiveMarketLimit-64 {
+				if !pruneExcessBotOffer(false) {
 					break
 				}
 			}
 			sellerID, botName, picked := pickBot()
 			if !picked {
-				if !pruneExcessBotOffer() {
+				if !pruneExcessBotOffer(false) {
 					break
 				}
 				sellerID, botName, picked = pickBot()
@@ -1061,14 +1465,47 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 				}
 			}
 			variant := botTemplates[id] + int(id%7)
-			toAdd = append(toAdd, buildBotAuctionOffer(sellerID, botName, meta, variant, nowSec, hourBucket))
+			toAdd = append(toAdd, buildDynamicBotAuctionOffer(
+				m.rng, sellerID, botName, meta, variant,
+				m.catTrends[meta.Category], m.templateTrendLocked(meta.Template), nowSec, m.tickSeq,
+			))
 			botTemplates[meta.Template]++
 			catCounts[meta.Category]++
 		}
 	}
 
-	// 5. Fill remaining category quotas while obeying 10-listing/bot and 512 global limits.
-	for _, qp := range aiCategoryQuotaPlan() {
+	// 5. Fill remaining category quotas up to targetListings and effectiveMarketLimit.
+	pickForCategory := func(cat uint16) (auctionItemMeta, bool) {
+		pool := m.catalog.lists[cat]
+		if len(pool) == 0 {
+			return auctionItemMeta{}, false
+		}
+		startOffset := m.rng.Intn(len(pool))
+		chosen := pool[startOffset]
+		foundUnderCap := false
+		for step := 0; step < len(pool); step++ {
+			cand := pool[(startOffset+step)%len(pool)]
+			if botTemplates[cand.Template] < maxPerTmpl {
+				chosen = cand
+				foundUnderCap = true
+				break
+			}
+		}
+		if !foundUnderCap {
+			bestCnt := botTemplates[chosen.Template]
+			for step := 0; step < len(pool); step++ {
+				cand := pool[(startOffset+step)%len(pool)]
+				if c := botTemplates[cand.Template]; c < bestCnt {
+					bestCnt = c
+					chosen = cand
+				}
+			}
+		}
+		return chosen, true
+	}
+
+	quotas := m.planCategoryQuotas(targetListings, maxPerTmpl)
+	for _, qp := range quotas {
 		pool := m.catalog.lists[qp.Category]
 		if len(pool) == 0 {
 			continue
@@ -1078,38 +1515,65 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 			continue
 		}
 		for n := 0; n < need; n++ {
-			if totalOffers+len(toAdd) >= storage.TownAuctionMarketLimit-64 {
+			if activeBotCount+len(toAdd) >= targetListings || totalOffers+len(toAdd) >= effectiveMarketLimit-64 {
 				break
 			}
 			sellerID, botName, ok := pickBot()
 			if !ok {
 				break
 			}
-			startOffset := (catCounts[qp.Category] + n + int(hourBucket%97)) % len(pool)
-			chosen := pool[startOffset]
-			for step := 0; step < len(pool); step++ {
-				cand := pool[(startOffset+step)%len(pool)]
-				if botTemplates[cand.Template] < 2 {
-					chosen = cand
-					break
-				}
+			chosen, has := pickForCategory(qp.Category)
+			if !has {
+				break
 			}
-			toAdd = append(toAdd, buildBotAuctionOffer(sellerID, botName, chosen, n, nowSec, hourBucket))
+			toAdd = append(toAdd, buildDynamicBotAuctionOffer(
+				m.rng, sellerID, botName, chosen, n,
+				m.catTrends[chosen.Category], m.templateTrendLocked(chosen.Template), nowSec, m.tickSeq,
+			))
 			botTemplates[chosen.Template]++
 			catCounts[qp.Category]++
 		}
 	}
 
+	// Top-up pass: if some categories had empty pools, distribute remaining target round-robin across populated categories.
+	var populatedCats []uint16
+	for _, qp := range quotas {
+		if len(m.catalog.lists[qp.Category]) > 0 {
+			populatedCats = append(populatedCats, qp.Category)
+		}
+	}
+	for rr := 0; len(populatedCats) > 0 && activeBotCount+len(toAdd) < targetListings && totalOffers+len(toAdd) < effectiveMarketLimit-64; rr++ {
+		cat := populatedCats[rr%len(populatedCats)]
+		sellerID, botName, ok := pickBot()
+		if !ok {
+			break
+		}
+		chosen, has := pickForCategory(cat)
+		if !has {
+			continue
+		}
+		toAdd = append(toAdd, buildDynamicBotAuctionOffer(
+			m.rng, sellerID, botName, chosen, rr,
+			m.catTrends[chosen.Category], m.templateTrendLocked(chosen.Template), nowSec, m.tickSeq,
+		))
+		botTemplates[chosen.Template]++
+		catCounts[chosen.Category]++
+	}
+
+	if len(toDelete) > 0 {
+		_, _ = m.store.DeleteTownAuctionBotOffers(ctx, toDelete)
+	}
+	m.lastTickAt = now
 	if len(toAdd) == 0 {
 		return 0, nil
 	}
-	return m.store.PutBotAuctionOffers(ctx, toAdd)
+	return m.store.PutBotAuctionOffersWithLimit(ctx, toAdd, effectiveMarketLimit, botSellerLimit)
 }
 
 func aiBotMerchantName(idx int) string {
 	names := generateRandomAINames(1, auctionBotSellerCount)
 	if len(names) == 0 {
-		return "冒险家01"
+		return "Adventurer01"
 	}
 	if idx < 0 {
 		idx = -idx
