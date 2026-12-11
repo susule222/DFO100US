@@ -260,6 +260,8 @@ type BagEquipment struct {
 	CreatureEXP             uint32                              `json:"creature_exp,omitempty"`
 	CreatureName            string                              `json:"creature_name,omitempty"`
 	Upgrade                 byte                                `json:"upgrade,omitempty"`
+	SeparateUpgrade         byte                                `json:"separate_upgrade,omitempty"`
+	SafeUpgradeBonus        uint32                              `json:"safe_upgrade_bonus,omitempty"`
 	EnchantCard             uint32                              `json:"enchant_card,omitempty"`
 	EnchantUpgrade          byte                                `json:"enchant_upgrade,omitempty"`
 	RandomTitleEnchantIndex uint16                              `json:"random_title_enchant_index,omitempty"`
@@ -305,6 +307,19 @@ func (c *EquipmentCatalog) IsTalisman(id uint32) bool {
 		}
 	}
 	return IsTalismanTemplate(id)
+}
+
+// IsWeapon reports whether template id is a weapon ([equipment type] == [weapon]).
+func (c *EquipmentCatalog) IsWeapon(id uint32) bool {
+	if c != nil {
+		if def, ok := c.index[id]; ok {
+			if k := def.Fields["[equipment type]"]; len(k) > 0 && k[0].Text == "[weapon]" {
+				return true
+			}
+			return false
+		}
+	}
+	return false
 }
 
 // AvatarEmblems returns the avatar's 5-slot emblem socket array (or zero when unset).
@@ -422,6 +437,9 @@ func EquipmentRow(i BagEquipment) [protocol.CurrentItemRecordSize]byte {
 	if i.AmplifyType != 0 {
 		r[19] = i.AmplifyType
 		binary.LittleEndian.PutUint16(r[20:], i.AmplifyValue)
+	}
+	if i.SeparateUpgrade != 0 {
+		r[protocol.SeparateUpgradeRowOffset] = i.SeparateUpgrade
 	}
 	if rawGems, hasGems := protocol.EncodeFlagGems(i.FlagGems); hasGems {
 		copy(r[protocol.FlagGemsRowOffset:protocol.FlagGemsRowOffset+len(rawGems)], rawGems[:])

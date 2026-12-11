@@ -83,8 +83,10 @@ func TestVaultItemPreservesEnchantAndFlagGems(t *testing.T) {
 		Slot:           14,
 		Template:       100331339,
 		Durability:     35,
-		Upgrade:        12,
-		EnchantCard:    10327792,
+		Upgrade:          12,
+		SeparateUpgrade:  8,
+		SafeUpgradeBonus: 5000,
+		EnchantCard:      10327792,
 		EnchantUpgrade: 2,
 		AmplifyType:    1,
 		AmplifyValue:   45,
@@ -121,5 +123,28 @@ func TestVaultItemPreservesEnchantAndFlagGems(t *testing.T) {
 	}
 	if restored.FlagGems != orig.FlagGems {
 		t.Fatalf("restored FlagGems = %v, want %v", restored.FlagGems, orig.FlagGems)
+	}
+	if got := vaultRow[protocol.SeparateUpgradeRowOffset]; got != 8 {
+		t.Fatalf("vault row SeparateUpgrade = %d, want 8", got)
+	}
+	if restored.SeparateUpgrade != 8 || restored.SafeUpgradeBonus != 5000 {
+		t.Fatalf("restored SeparateUpgrade/SafeUpgradeBonus = (%d, %d), want (8, 5000)", restored.SeparateUpgrade, restored.SafeUpgradeBonus)
+	}
+}
+
+func TestSeparateUpgradeRowAndFame(t *testing.T) {
+	eq := BagEquipment{
+		Slot:            12,
+		Template:        100050792,
+		SeparateUpgrade: 8,
+	}
+	row := EquipmentRow(eq)
+	if row[protocol.SeparateUpgradeRowOffset] != 8 {
+		t.Fatalf("EquipmentRow[0x%x] = %d, want 8", protocol.SeparateUpgradeRowOffset, row[protocol.SeparateUpgradeRowOffset])
+	}
+	fame0 := OrdinaryEquipmentFameEx(12, 100, 4, 0, false, 0)
+	fame8 := OrdinaryEquipmentFameEx(12, 100, 4, 0, false, 8)
+	if fame8 <= fame0 {
+		t.Fatalf("expected separate upgrade +8 to raise weapon fame: base=%d refine8=%d", fame0, fame8)
 	}
 }

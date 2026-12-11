@@ -25,10 +25,44 @@ type BoosterAward struct {
 
 // BoosterBox is a source-backed definition of one openable box stackable.
 type BoosterBox struct {
-	Mode       string                    `json:"m"`           // "sel"=booster selection, "bst"=booster groups, "pkg"=package data
-	SelectNum  int                       `json:"n,omitempty"` // for "sel": 0=all in category, >=1=pick N
-	Categories map[uint32][]BoosterAward `json:"c,omitempty"` // for "sel"
-	Groups     [][]BoosterAward          `json:"g,omitempty"` // for "bst"/"pkg": one weighted pick per group (len=1 => guaranteed)
+	Mode        string                    `json:"m"`            // "sel"=booster selection, "bst"=booster groups, "pkg"=package data
+	CeraWrapper bool                      `json:"cw,omitempty"` // true when PVF [stackable type] is [cera booster]
+	SelectNum   int                       `json:"n,omitempty"`  // for "sel": 0=all in category, >=1=pick N
+	Categories  map[uint32][]BoosterAward `json:"c,omitempty"`  // for "sel"
+	Groups      [][]BoosterAward          `json:"g,omitempty"`  // for "bst"/"pkg": one weighted pick per group (len=1 => guaranteed)
+}
+
+// UnwrapSingleCeraWrapper resolves a deterministic single-reward [cera booster]
+// checkout wrapper chain (up to 4 hops) into its inner reward entry.
+// US100 DFO.exe cannot right-click [cera booster] stackables from the bag.
+func (c *BoosterCatalog) UnwrapSingleCeraWrapper(tpl uint32) (BoosterAward, bool) {
+	if c == nil || tpl == 0 || len(c.Boxes) == 0 {
+		return BoosterAward{}, false
+	}
+	cur := tpl
+	mult := uint32(1)
+	var last BoosterAward
+	found := false
+	for hop := 0; hop < 4; hop++ {
+		box, ok := c.Boxes[cur]
+		if !ok || !box.CeraWrapper || box.Mode == "sel" || len(box.Groups) != 1 || len(box.Groups[0]) != 1 {
+			break
+		}
+		aw := box.Groups[0][0]
+		if aw.Template == 0 || aw.Template == cur {
+			break
+		}
+		q := aw.Quantity
+		if q == 0 {
+			q = 1
+		}
+		mult *= q
+		aw.Quantity = mult
+		last = aw
+		found = true
+		cur = aw.Template
+	}
+	return last, found
 }
 
 // SkinStorageItem maps a stackable item with [action type] `[add skin storage]`
@@ -424,9 +458,11 @@ func ImportBoosters(a *pvf.Archive) (*BoosterCatalog, error) {
 		}
 		cat.TypeCounts[stType]++
 
+		isCeraWrapper := strings.EqualFold(stType, "[cera booster]")
 		if hasSel {
 			box := parseBoosterSelection(s.Cells, eqPaths, stkPaths, classifyEquip)
 			if len(box.Categories) > 0 {
+				box.CeraWrapper = isCeraWrapper
 				cat.Boxes[id] = box
 				cat.BoxTagStats["sel"]++
 			}
@@ -435,6 +471,7 @@ func ImportBoosters(a *pvf.Archive) (*BoosterCatalog, error) {
 		if hasBst {
 			box := parseBoosterInfo(s.Cells, eqPaths, stkPaths, classifyEquip)
 			if len(box.Groups) > 0 {
+				box.CeraWrapper = isCeraWrapper
 				cat.Boxes[id] = box
 				cat.BoxTagStats["bst"]++
 			}
@@ -443,6 +480,7 @@ func ImportBoosters(a *pvf.Archive) (*BoosterCatalog, error) {
 		if hasPkg {
 			box := parsePackageData(s.Cells, eqPaths, stkPaths, classifyEquip)
 			if len(box.Groups) > 0 {
+				box.CeraWrapper = isCeraWrapper
 				cat.Boxes[id] = box
 				cat.BoxTagStats["pkg"]++
 			}

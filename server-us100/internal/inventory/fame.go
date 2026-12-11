@@ -340,10 +340,10 @@ func (c *EquipmentCatalog) wornEquipmentFame(item BagEquipment, charLevel int32)
 	}
 	var fame uint32
 	if v, found := lookupFameTable(meta.TableKind, meta.TableKey); found {
-		upg := ordinaryUpgradeBonus(item.Slot, effLv, meta.Rarity, item.EffectiveUpgrade(), item.AmplifyType != 0, 0)
+		upg := ordinaryUpgradeBonus(item.Slot, effLv, meta.Rarity, item.EffectiveUpgrade(), item.AmplifyType != 0, item.SeparateUpgrade)
 		fame = addSignedFame(v+upg, meta.AddFame)
 	} else {
-		fame = addSignedFame(OrdinaryEquipmentFameEx(item.Slot, effLv, meta.Rarity, item.EffectiveUpgrade(), item.AmplifyType != 0, 0), meta.AddFame)
+		fame = addSignedFame(OrdinaryEquipmentFameEx(item.Slot, effLv, meta.Rarity, item.EffectiveUpgrade(), item.AmplifyType != 0, item.SeparateUpgrade), meta.AddFame)
 	}
 	return fame
 }

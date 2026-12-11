@@ -437,6 +437,85 @@ func redeemStuckCharacterSlotKits(ctx context.Context, characters *character.Ser
 	return saved, newTotal, true, nil
 }
 
+// unwrapStuckCeraBoostersOnEntry unwraps deterministic single-reward
+// [cera booster] checkout wrappers (e.g. 50020674 -> 50020671, 50020675 -> 50020672,
+// 10088433 -> 110) sitting unused in the entering character's bag so they can
+// be opened/activated normally by US100 DFO.exe.
+func unwrapStuckCeraBoostersOnEntry(ctx context.Context, characters *character.Service, boosters *catalog.BoosterCatalog, account int64, role storage.Character) (storage.Character, int, error) {
+	if characters == nil || characters.Store == nil || boosters == nil || account <= 0 || role.ID <= 0 {
+		return role, 0, nil
+	}
+	b, err := inventory.ReadBag(role.State)
+	if err != nil {
+		return role, 0, nil
+	}
+	type unwrapSpec struct {
+		slot   uint16
+		oldTpl uint32
+		newTpl uint32
+		mult   uint32
+	}
+	var ops []unwrapSpec
+	for _, it := range b.Items {
+		if it.Amount == 0 || isCeraEventBox(it.Template) {
+			continue
+		}
+		if _, _, isContract := directContractItem(it.Template); isContract {
+			continue
+		}
+		aw, ok := boosters.UnwrapSingleCeraWrapper(it.Template)
+		if !ok || aw.Kind != "" || aw.Template == 0 || aw.Template == it.Template {
+			continue
+		}
+		q := aw.Quantity
+		if q == 0 {
+			q = 1
+		}
+		ops = append(ops, unwrapSpec{slot: it.Slot, oldTpl: it.Template, newTpl: aw.Template, mult: q})
+	}
+	if len(ops) == 0 {
+		return role, 0, nil
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d/%v", role.ID, ops)))
+	key := fmt.Sprintf("entry-cerabooster-unwrap/%d/%x", role.ID, sum[:8])
+	unwrapped := 0
+	saved, applied, err := characters.Store.CommitCharacterEvent(ctx, account, role.ID, role.ConfigVersion, key, "us100-cerabooster-entry-unwrap-v1", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		bagCur, e := inventory.ReadBag(cur.State)
+		if e != nil {
+			return nil, nil, e
+		}
+		count := 0
+		for _, op := range ops {
+			for i := range bagCur.Items {
+				if bagCur.Items[i].Slot == op.slot && bagCur.Items[i].Template == op.oldTpl && bagCur.Items[i].Amount > 0 {
+					bagCur.Items[i].Template = op.newTpl
+					bagCur.Items[i].Amount *= op.mult
+					count++
+					break
+				}
+			}
+		}
+		if count == 0 {
+			return nil, nil, fmt.Errorf("no matching cera booster wrapper in bag")
+		}
+		updated, e := inventory.SaveBag(cur.State, bagCur)
+		if e != nil {
+			return nil, nil, e
+		}
+		unwrapped = count
+		receipt, e := json.Marshal(map[string]any{"unwrapped": count, "ops": ops})
+		return updated, receipt, e
+	})
+	if err != nil {
+		return role, 0, err
+	}
+	if !applied {
+		return saved, 0, nil
+	}
+	saved.WireID = role.WireID
+	return saved, unwrapped, nil
+}
+
 // applyVaultUpgrade persists a Personal Safe I/II or Account Vault upgrade
 // and builds the live client notification packet(s):
 //   - Safe I:  NOTI 66 subType 1 (u16 1, u16 newSlots)

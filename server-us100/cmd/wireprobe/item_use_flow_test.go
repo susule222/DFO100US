@@ -4,6 +4,7 @@ import (
 	"context"
 	"dfolan/internal/catalog"
 	"dfolan/internal/character"
+	"dfolan/internal/db100"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
@@ -11,6 +12,7 @@ import (
 	"dfolan/internal/storage"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -300,45 +302,33 @@ func TestUseIncreaseStatusTableVariants(t *testing.T) {
 func TestOpenPackage510StarterAndIntermediateChain(t *testing.T) {
 	ctx := context.Background()
 	w := setupItemUseTestWorld(t, 48, []inventory.BagItem{
-		{Slot: 71, Template: 50020674, Amount: 1}, // DFO新手包 ([cera booster])
-		{Slot: 72, Template: 50020675, Amount: 1}, // DFO中间包 ([cera booster])
+		{Slot: 71, Template: 50020674, Amount: 1}, // DFO新手包 ([cera booster] checkout wrapper)
+		{Slot: 72, Template: 50020675, Amount: 1}, // DFO中间包 ([cera booster] checkout wrapper)
+		{Slot: 73, Template: 10000153, Amount: 1}, // real [usable cera package] (CMD 510)
 	})
 
-	// 1. Open 50020674 via CMD 510 -> grants 50020671.
-	rawStarter := []byte("cmd510-starter")
-	saved, plan, box, applied, handled, err := openPackageBox510(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, rawStarter, 71, nil)
-	if err != nil || !handled || !applied || box != 50020674 {
-		t.Fatalf("open 50020674 failed: box=%d applied=%v handled=%v err=%v", box, applied, handled, err)
-	}
-	if len(plan) < 2 || plan[0].Kind != 1 || plan[0].ID != 510 || len(plan[0].Payload) != 3 ||
-		plan[0].Payload[0] != 1 || binary.LittleEndian.Uint16(plan[0].Payload[1:3]) != 71 || plan[1].ID != 13 {
-		t.Fatalf("unexpected CMD 510 plan: %+v", plan)
+	// 1. Entry unwrap converts stuck [cera booster] checkout wrappers (50020674->50020671, 50020675->50020672)
+	// in-place in slots 71 and 72, and is a no-op on replay.
+	saved, count, err := unwrapStuckCeraBoostersOnEntry(ctx, w.characters, w.loot.Boosters, w.account, w.role)
+	if err != nil || count != 2 {
+		t.Fatalf("unwrapStuckCeraBoostersOnEntry count=%d err=%v", count, err)
 	}
 	w.role = saved
-
-	// Idempotent replay of CMD 510 must not duplicate items or emit ACK 510 again.
-	savedReplay, planReplay, _, appliedReplay, handledReplay, errReplay := openPackageBox510(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, rawStarter, 71, nil)
-	if errReplay != nil || !handledReplay || appliedReplay {
-		t.Fatalf("replay failed: applied=%v handled=%v err=%v", appliedReplay, handledReplay, errReplay)
+	_, count2, err := unwrapStuckCeraBoostersOnEntry(ctx, w.characters, w.loot.Boosters, w.account, w.role)
+	if err != nil || count2 != 0 {
+		t.Fatalf("second unwrapStuckCeraBoostersOnEntry count=%d err=%v", count2, err)
 	}
-	if len(planReplay) == 0 || planReplay[0].ID != 13 {
-		t.Fatalf("expected NOTI 13 only on replay, got %+v", planReplay)
-	}
-	w.role = savedReplay
-
-	// Find 50020671 in bag and open via CMD 160 -> yields 42x30, 8x50, 50020668x1.
 	bag, _ := inventory.ReadBag(w.role.State)
-	var starterInnerSlot uint16
+	slotTpl := map[uint16]uint32{}
 	for _, it := range bag.Items {
-		if it.Template == 50020671 {
-			starterInnerSlot = it.Slot
-			break
-		}
+		slotTpl[it.Slot] = it.Template
 	}
-	if starterInnerSlot == 0 {
-		t.Fatalf("missing 50020671 after opening 50020674: %+v", bag.Items)
+	if slotTpl[71] != 50020671 || slotTpl[72] != 50020672 {
+		t.Fatalf("expected slots 71->50020671 and 72->50020672, got %+v", bag.Items)
 	}
-	saved, _, _, _, _, _, err = openBoosterBox(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, []byte("cmd160-50020671"), cmd160Plain(starterInnerSlot, 1, 0), nil)
+
+	// 2. Open 50020671 via CMD 160 -> yields 42x30, 8x50, 50020668x1.
+	saved, _, _, _, _, _, err = openBoosterBox(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, []byte("cmd160-50020671"), cmd160Plain(71, 1, 0), nil)
 	if err != nil {
 		t.Fatalf("openBoosterBox 50020671 failed: %v", err)
 	}
@@ -352,26 +342,8 @@ func TestOpenPackage510StarterAndIntermediateChain(t *testing.T) {
 		t.Fatalf("unexpected 50020671 contents: have=%v bag=%+v", have, bag.Items)
 	}
 
-	// 2. Open 50020675 via CMD 510 -> grants 50020672.
-	saved, _, box2, applied2, handled2, err := openPackageBox510(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, []byte("cmd510-inter"), 72, nil)
-	if err != nil || !handled2 || !applied2 || box2 != 50020675 {
-		t.Fatalf("open 50020675 failed: box=%d applied=%v handled=%v err=%v", box2, applied2, handled2, err)
-	}
-	w.role = saved
-	bag, _ = inventory.ReadBag(w.role.State)
-	var interInnerSlot uint16
-	for _, it := range bag.Items {
-		if it.Template == 50020672 {
-			interInnerSlot = it.Slot
-			break
-		}
-	}
-	if interInnerSlot == 0 {
-		t.Fatalf("missing 50020672 after opening 50020675: %+v", bag.Items)
-	}
-
-	// Open 50020672 via CMD 160 -> grants 50002449x8, 2660298x1, 50020673x1, 500330060x1 (equip).
-	saved, _, _, _, _, _, err = openBoosterBox(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, []byte("cmd160-50020672"), cmd160Plain(interInnerSlot, 1, 0), nil)
+	// 3. Open 50020672 via CMD 160 -> grants 50002449x8, 2660298x1, 50020673x1, 500330060x1 (equip).
+	saved, _, _, _, _, _, err = openBoosterBox(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, []byte("cmd160-50020672"), cmd160Plain(72, 1, 0), nil)
 	if err != nil {
 		t.Fatalf("openBoosterBox 50020672 failed: %v", err)
 	}
@@ -389,38 +361,46 @@ func TestOpenPackage510StarterAndIntermediateChain(t *testing.T) {
 		t.Fatalf("unexpected 50020672 contents: have=%v equips=%+v", have, bag.Equipment)
 	}
 
-	// Open 50020673 -> 10088433, then open 10088433 via CMD 510 -> 110 (Silver Safe I Upgrade Kit).
+	// 4. Open 50020673 via CMD 160 -> automatically unwraps [cera booster] 10088433 into 110 (Silver Safe I Upgrade Kit).
 	saved, _, _, _, _, _, err = openBoosterBox(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, []byte("cmd160-50020673"), cmd160Plain(silverBoxSlot, 1, 0), nil)
 	if err != nil {
 		t.Fatalf("openBoosterBox 50020673 failed: %v", err)
 	}
 	w.role = saved
 	bag, _ = inventory.ReadBag(w.role.State)
-	var silverCeraSlot uint16
-	for _, it := range bag.Items {
-		if it.Template == 10088433 {
-			silverCeraSlot = it.Slot
-			break
-		}
-	}
-	if silverCeraSlot == 0 {
-		t.Fatalf("missing 10088433 after opening 50020673: %+v", bag.Items)
-	}
-	saved, _, box3, applied3, handled3, err := openPackageBox510(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, []byte("cmd510-10088433"), silverCeraSlot, nil)
-	if err != nil || !handled3 || !applied3 || box3 != 10088433 {
-		t.Fatalf("open 10088433 failed: box=%d applied=%v handled=%v err=%v", box3, applied3, handled3, err)
-	}
-	w.role = saved
-	bag, _ = inventory.ReadBag(w.role.State)
-	found110 := false
+	found110, found10088433 := false, false
 	for _, it := range bag.Items {
 		if it.Template == 110 && it.Amount == 1 {
 			found110 = true
 		}
+		if it.Template == 10088433 {
+			found10088433 = true
+		}
 	}
-	if !found110 {
-		t.Fatalf("missing 110 after opening 10088433: %+v", bag.Items)
+	if !found110 || found10088433 {
+		t.Fatalf("expected 50020673 to unwrap 10088433 directly to 110: bag=%+v", bag.Items)
 	}
+
+	// 5. Real [usable cera package] (10000153) opens via CMD 510 + idempotent replay.
+	rawPkg := []byte("cmd510-10000153")
+	saved, plan, box, applied, handled, err := openPackageBox510(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, rawPkg, 73, nil)
+	if err != nil || !handled || !applied || box != 10000153 {
+		t.Fatalf("open 10000153 failed: box=%d applied=%v handled=%v err=%v", box, applied, handled, err)
+	}
+	if len(plan) < 2 || plan[0].Kind != 1 || plan[0].ID != 510 || len(plan[0].Payload) != 3 ||
+		plan[0].Payload[0] != 1 || binary.LittleEndian.Uint16(plan[0].Payload[1:3]) != 73 || plan[1].ID != 13 {
+		t.Fatalf("unexpected CMD 510 plan: %+v", plan)
+	}
+	w.role = saved
+
+	savedReplay, planReplay, _, appliedReplay, handledReplay, errReplay := openPackageBox510(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, rawPkg, 73, nil)
+	if errReplay != nil || !handledReplay || appliedReplay {
+		t.Fatalf("replay failed: applied=%v handled=%v err=%v", appliedReplay, handledReplay, errReplay)
+	}
+	if len(planReplay) == 0 || planReplay[0].ID != 13 {
+		t.Fatalf("expected NOTI 13 only on replay, got %+v", planReplay)
+	}
+	w.role = savedReplay
 
 	// Empty slot and Neo sealed package (590005784) must return handled == false.
 	if _, _, _, _, hEmpty, _ := openPackageBox510(ctx, w.characters.Store, w.fatigue, w.loot, w.account, w.role, []byte("empty"), 99, nil); hEmpty {
@@ -429,6 +409,44 @@ func TestOpenPackage510StarterAndIntermediateChain(t *testing.T) {
 	wNeo := setupItemUseTestWorld(t, 48, []inventory.BagItem{{Slot: 65, Template: neoShopSale.Template, Amount: 1}})
 	if _, _, _, _, hNeo, _ := openPackageBox510(ctx, wNeo.characters.Store, wNeo.fatigue, wNeo.loot, wNeo.account, wNeo.role, []byte("neo"), 65, nil); hNeo {
 		t.Fatal("expected handled=false for Neo sealed package")
+	}
+}
+
+func TestUnwrapCeraBoosterEntryAndCashShop(t *testing.T) {
+	ctx := context.Background()
+	w := setupItemUseTestWorld(t, 48, nil)
+	if err := w.characters.Store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put("account_currency", fmt.Sprint(w.account), map[string]any{"account_id": w.account, "cera": 5000})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	starterLine, ok1 := ceraShopListings[3000706]
+	interLine, ok2 := ceraShopListings[3000707]
+	if !ok1 || starterLine.Template != 50020674 || !ok2 || interLine.Template != 50020675 {
+		t.Fatalf("missing shop listings: 3000706=%+v(%v) 3000707=%+v(%v)", starterLine, ok1, interLine, ok2)
+	}
+	_, applied, err := w.characters.Store.CompletePremiumCart(
+		ctx, w.account, w.role.ID, "buy-starter-inter",
+		[]storage.CartLine{starterLine, interLine},
+		premiumDeliveryWithBoosters(w.loot.Catalog, w.loot.BagRules, w.loot.Boosters),
+	)
+	if err != nil || !applied {
+		t.Fatalf("CompletePremiumCart failed: applied=%v err=%v", applied, err)
+	}
+	updated, err := w.characters.Store.LiveCharacter(w.account, w.role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bag, err := inventory.ReadBag(updated.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	have := map[uint32]uint32{}
+	for _, it := range bag.Items {
+		have[it.Template] += it.Amount
+	}
+	if have[50020671] != 1 || have[50020672] != 1 || have[50020674] != 0 || have[50020675] != 0 {
+		t.Fatalf("expected cash shop purchase to unwrap 50020674/50020675 -> 50020671/50020672, got bag=%+v", bag.Items)
 	}
 }
 

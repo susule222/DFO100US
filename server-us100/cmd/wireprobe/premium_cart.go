@@ -219,7 +219,31 @@ func vaultUpgradeTarget(template uint32) (byte, uint16, bool) {
 	return 0, 0, false
 }
 
+func unwrapShopCeraWrapper(boosters *catalog.BoosterCatalog, tpl uint32) (inner uint32, mult uint32, hintType string, ok bool) {
+	if inner, mult, ok := inventory.UnwrapMileageShopWrapper(tpl); ok {
+		return inner, mult, "", true
+	}
+	if boosters == nil || isCeraEventBox(tpl) {
+		return 0, 0, "", false
+	}
+	if _, _, isContract := directContractItem(tpl); isContract {
+		return 0, 0, "", false
+	}
+	if aw, ok := boosters.UnwrapSingleCeraWrapper(tpl); ok && aw.Kind == "" && aw.Template != 0 {
+		q := aw.Quantity
+		if q == 0 {
+			q = 1
+		}
+		return aw.Template, q, aw.StackableType, true
+	}
+	return 0, 0, "", false
+}
+
 func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.CartDeliver {
+	return premiumDeliveryWithBoosters(src, r, nil)
+}
+
+func premiumDeliveryWithBoosters(src catalog.LootCatalog, r inventory.BagRules, boosters *catalog.BoosterCatalog) storage.CartDeliver {
 	return func(c storage.Character, lines []storage.CartLine) (json.RawMessage, json.RawMessage, error) {
 		if c.ConfigVersion != "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69" || c.ConfigVersion != src.Source.Checksum || r.Source != c.ConfigVersion {
 			return nil, nil, fmt.Errorf("unsupported sale source")
@@ -264,9 +288,11 @@ func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.Cart
 			if qty == 0 {
 				qty = 1
 			}
-			if inner, mult, ok := inventory.UnwrapMileageShopWrapper(deliverTpl); ok {
+			hintType := ""
+			if inner, mult, hType, ok := unwrapShopCeraWrapper(boosters, deliverTpl); ok {
 				deliverTpl = inner
 				qty *= mult
+				hintType = hType
 			}
 			limit := uint32(1000)
 			if qty > limit {
@@ -280,6 +306,8 @@ func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.Cart
 					existing.StackLimit = limit
 				}
 				local.Items[deliverTpl] = existing
+			} else if hintType != "" {
+				local.Items[deliverTpl] = localCatalogEntryWithHint(src, r, deliverTpl, limit, hintType)
 			} else {
 				local.Items[deliverTpl] = catalog.LootItem{ID: deliverTpl, Kind: "stackable", StackableType: stackableSlotType(src, deliverTpl), StackLimit: limit}
 			}
@@ -397,7 +425,7 @@ func premiumDelivery(src catalog.LootCatalog, r inventory.BagRules) storage.Cart
 			default:
 				deliverTpl := l.Template
 				deliverQty := qty
-				if inner, mult, ok := inventory.UnwrapMileageShopWrapper(deliverTpl); ok {
+				if inner, mult, _, ok := unwrapShopCeraWrapper(boosters, deliverTpl); ok {
 					deliverTpl = inner
 					deliverQty *= mult
 				}

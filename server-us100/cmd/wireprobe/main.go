@@ -2473,6 +2473,48 @@ func main() {
 				}
 				continue
 			}
+			if frame.Type == 1 && frame.ID == protocol.CmdSeparateUpgrade && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				saved, plan, res, err := handleSeparateUpgrade(ctx, characters.Store, wearService, ticketCatalog, developmentAccount, worldState.role, frame.Raw, plaintext, nil)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "separate_upgrade_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdSeparateUpgrade, protocol.Refusal(4)) != nil {
+						return
+					}
+					continue
+				}
+				worldState.role = saved
+				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID, "old": res.OldLevel, "new": res.NewLevel, "outcome": res.Outcome})
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdRemodelItem && bootstrapped && verified && characters != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				saved, plan, res, err := handleRemodelItem(ctx, characters.Store, wearService, developmentAccount, worldState.role, frame.Raw, plaintext, nil)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "remodel_item_refused", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdRemodelItem, protocol.Refusal(4)) != nil {
+						return
+					}
+					continue
+				}
+				worldState.role = saved
+				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
+				for _, p := range plan {
+					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID, "old": res.OldLevel, "new": res.NewLevel, "outcome": res.Outcome})
+				}
+				continue
+			}
 			if frame.Type == 1 && (frame.ID == protocol.CmdOpenAccountVault || frame.ID == protocol.CmdUpgradeAccountVault) && bootstrapped && verified && characters != nil && vaultService != nil && worldState != nil && worldState.role.ID == selectedCharacterID {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				av, err := vaultService.UpgradeAccount(ctx, developmentAccount, 0)
@@ -2861,7 +2903,7 @@ func main() {
 					lines = []storage.CartLine{{Product: product}}
 				} else {
 					var receipt storage.CartReceipt
-					receipt, applied, e = characters.Store.CompletePremiumCart(context.Background(), developmentAccount, selectedCharacterID, order, lines, premiumDelivery(lootService.Catalog, lootService.BagRules))
+					receipt, applied, e = characters.Store.CompletePremiumCart(context.Background(), developmentAccount, selectedCharacterID, order, lines, premiumDeliveryWithBoosters(lootService.Catalog, lootService.BagRules, lootService.Boosters))
 					delivery = receipt.Delivery
 				}
 				if e != nil {
@@ -4487,6 +4529,12 @@ func main() {
 							entryRedeemedCharSlots = true
 							entryCharSlotTotal = newTotal
 							event(map[string]any{"kind": "entry_charslot_redeemed", "character_id": role.ID, "total_slots": newTotal})
+						}
+						if uSaved, uCount, uErr := unwrapStuckCeraBoostersOnEntry(ctx, characters, lootService.Boosters, developmentAccount, role); uErr != nil {
+							event(map[string]any{"kind": "entry_cerabooster_unwrap_error", "error": uErr.Error(), "character_id": role.ID})
+						} else if uCount > 0 {
+							role = uSaved
+							event(map[string]any{"kind": "entry_ceraboosters_unwrapped", "character_id": role.ID, "count": uCount})
 						}
 					}
 					cancel()

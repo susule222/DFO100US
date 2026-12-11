@@ -622,6 +622,24 @@ func openBoosterBox(
 		}
 	}
 
+	if lootSvc.Boosters != nil {
+		for i, a := range awards {
+			if isCeraEventBox(a.Template) {
+				continue
+			}
+			if _, _, isContract := directContractItem(a.Template); isContract {
+				continue
+			}
+			if inner, ok := lootSvc.Boosters.UnwrapSingleCeraWrapper(a.Template); ok {
+				q := a.Quantity
+				if q == 0 {
+					q = 1
+				}
+				awards[i] = catalogToBoosterAward(inner, q)
+			}
+		}
+	}
+
 	contractDays := map[byte]int64{}
 	charSlotDelta := 0
 	var avatarIDs []uint32

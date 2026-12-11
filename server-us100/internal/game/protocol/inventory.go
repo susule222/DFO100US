@@ -17,6 +17,11 @@ const ItemSortLockOffset = 0x55
 // and 0x141405d76 -> 0x14391db40 reads [decoded+0xe4+idx] for idx=0..2.
 const TalismanRuneSocketsOffset = 0x67
 
+// SeparateUpgradeRowOffset is the byte offset within the 0xb1-byte US224
+// item row that maps to genuineUpgrade (separate upgrade / refining level +0..+8).
+// Verified from DFO_unpacked.exe NOTI 13 logger at 0x1434fca44 and decoder 0x14391b5eb.
+const SeparateUpgradeRowOffset = 0x4c
+
 // Specialized US224 inventory spaces verified from DFO_unpacked.exe (0x143a88660..0x143a886fa):
 //   - CreatureSpace (0x07): cap 0x110 (272 slots: 0..159 creatures/eggs, 160..215 artifacts, 216..271 creature items)
 //   - InsigniaSpace (0x25): cap 0x70  (112 slots: 0..55 insignias [flag], 56..111 gems [flag gem])
