@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
+	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 )
 
@@ -265,4 +267,68 @@ func (w *worldSession) handleMailSend(p []byte) ([]outboundPacket, error) {
 		}
 	}
 	return out, nil
+}
+
+// handleExplorerClubInfo handles CMD 375 (0x177): responds with ACK 375 (0x144e52170)
+// for inspecting a Town AI player's or the local player's Explorer Club ("冒险团信息").
+func (w *worldSession) handleExplorerClubInfo(p []byte) ([]outboundPacket, error) {
+	req, err := protocol.DecodeExplorerClubInfoRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	ack := protocol.ExplorerClubInfoAck{
+		TargetActor: req.TargetActor,
+		ClubLevel:   10,
+		SubLevel:    1,
+		HonorExp:    12500,
+		TotalClears: 25,
+	}
+	if ai, ok := w.lookupTownAI(req.TargetActor); ok && ai != nil {
+		clubLv := int(ai.Level) / 3
+		if clubLv < 10 {
+			clubLv = 10
+		}
+		if clubLv > 40 {
+			clubLv = 40
+		}
+		ack.TargetActor = ai.ActorID
+		ack.ClubLevel = byte(clubLv)
+		ack.SubLevel = byte(1 + (int(ai.ActorID) % 5))
+		ack.HonorExp = uint32(ai.Level)*1250 + uint32(ai.Fame)
+		ack.TotalClears = uint32(ai.Level)*3 + uint32(ai.ActorID%17)
+		ack.Collection = []protocol.ExplorerClubEntry{{
+			Job:      ai.Profession,
+			GrowType: ai.Advancement,
+			Level:    uint32(ai.Level),
+			ValB:     1,
+		}}
+	} else if w != nil && w.role.ID != 0 {
+		var cs character.State
+		_ = json.Unmarshal(w.role.State, &cs)
+		lv := w.level
+		if lv <= 0 {
+			lv = cs.Level
+		}
+		if lv <= 0 {
+			lv = 1
+		}
+		if ack.TargetActor == 0 || ack.TargetActor == 0xffff {
+			ack.TargetActor = w.role.WireID
+		}
+		clubLv := int(lv) / 3
+		if clubLv < 1 {
+			clubLv = 1
+		}
+		ack.ClubLevel = byte(clubLv)
+		ack.HonorExp = uint32(lv) * 1000
+		ack.TotalClears = uint32(lv) * 2
+		ack.Collection = []protocol.ExplorerClubEntry{{
+			Job:      w.role.Profession,
+			GrowType: cs.Advancement,
+			Level:    uint32(lv),
+			ValB:     1,
+		}}
+	}
+	payload := protocol.EncodeExplorerClubInfoAck(ack)
+	return []outboundPacket{{Name: "explorer_club_info_ack", Kind: 1, ID: protocol.CmdExplorerClubInfo, Payload: payload}}, nil
 }

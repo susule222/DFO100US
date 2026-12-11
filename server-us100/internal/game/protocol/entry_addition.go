@@ -366,14 +366,14 @@ func UserInfoAdditionStatsWithSkillsUS100(actorID uint16, block EntryAdditionBlo
 	return UserInfoAdditionWithWornUS224(actorID, block, blob, skills, nil)
 }
 
-func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224) ([]byte, error) {
+func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, block EntryAdditionBlock, blob []byte, worn []ActorWornUS224) ([]byte, error) {
 	if actorID == 0 || actorID == 0xffff {
 		return nil, fmt.Errorf("invalid addition actor identity")
 	}
 	if len(blob) != EntryStatBlobUS100Size {
 		return nil, fmt.Errorf("stat record is %d bytes, want %d", len(blob), EntryStatBlobUS100Size)
 	}
-	p := append(add16([]byte{1}, 1), 0, 0)
+	p := append(add16([]byte{mode}, 1), 0, 0)
 	p = append(p, block.bytes()...)
 	p = add16(p, actorID)
 	// 143803970 consumes both halves of experience. The next field is the
@@ -382,12 +382,15 @@ func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blo
 	p = add32(p, uint32(len(blob)))
 	p = append(p, blob...)
 	p = append(p, 0) // actor status
-	var err error
-	p, err = appendActorWornUS224(p, worn)
+	return appendActorWornUS224(p, worn)
+}
+
+func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224) ([]byte, error) {
+	p, err := userInfoAdditionHeaderAndGearUS224(1, actorID, block, blob, worn)
 	if err != nil {
 		return nil, err
 	}
-	p = append(add16(p, 0), 0) // switching inventory ID and count
+	p = append(add16(p, 0), 0) // switching inventory ID and count (0x143805c40)
 	p = add32(add32(p, 0), 0)
 	p = append(p, 0xff) // unset selected skill tree
 	for _, tree := range skills {
@@ -400,6 +403,33 @@ func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blo
 	p = append(p, 0, 0, 0, 0)   // creature, extended skills and flags
 	p = add32(add32(p, 0), 0)   // empty u32 list and scalar
 	return append(p, 0, 0), nil // final empty list and option byte
+}
+
+// UserInfoInspectMode3US224 encodes NOTI 2 mode 3 (0x1438028b6 -> 0x14380a470)
+// used when inspecting a character ("角色信息") from the town/party popup menu (CMD 8 mode 3).
+// Unlike Mode 1, Mode 3 omits the 3-byte switching inventory header and appends the
+// 0x143803050 / 0x143804430 / 0x143803410 inspect sections before opening the inspect dialog.
+func UserInfoInspectMode3US224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, clubName string) ([]byte, error) {
+	p, err := userInfoAdditionHeaderAndGearUS224(3, actorID, block, blob, worn)
+	if err != nil {
+		return nil, err
+	}
+	p = add32(add32(p, 0), 0) // 0x14380a7c4, 0x14380a7fe
+	p = append(p, 0xff)       // unset selected skill tree (0x143806530)
+	for _, tree := range skills {
+		p, err = appendEntrySkillTree(p, tree)
+		if err != nil {
+			return nil, err
+		}
+	}
+	p = append(p, 0)                    // creature flag (0x14380a880)
+	p = append(p, make([]byte, 17)...)  // 0x143803050: 3*u32 + 4*u8 + u8(0)
+	p = add32(p, 0)                     // 0x14380a8f6
+	p = append(add16(p, 0), 0, 0, 0, 0) // 0x143804430: u16(0) + u32(0)
+	p = appendWireString(p, clubName, 31)
+	p = append(p, 0, 0)      // 0x143804498, 0x1438044a7
+	p = add32(p, 0)          // 0x14380a910 extra u32 list count
+	return append(p, 0), nil // 0x1438034c9 option byte (0 = open inspect UI)
 }
 
 // EntryStatBlobUS100None is a record whose fields are all zero except the base

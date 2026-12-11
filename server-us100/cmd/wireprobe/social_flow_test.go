@@ -121,4 +121,23 @@ func TestPopupSocialAndAIExplorerClubHandlers(t *testing.T) {
 	if !strings.HasSuffix(clubName, "Club") || binary.LittleEndian.Uint16(clubAckPkts[0].Payload[1:3]) != ai.ActorID {
 		t.Fatalf("CMD 1395 AI club overview mismatch: meta=%+v actor=%d", meta, binary.LittleEndian.Uint16(clubAckPkts[0].Payload[1:3]))
 	}
+
+	// 9. CMD 375 (Explorer Club Info "冒险团信息") targeting AI actor
+	cmd375Req := []byte{byte(ai.ActorID), byte(ai.ActorID >> 8), 0x01, 0x08, 0xff, 0xff, 0xff, 0xff}
+	ack375Pkts, err := w.handleExplorerClubInfo(cmd375Req)
+	if err != nil || len(ack375Pkts) != 1 || ack375Pkts[0].Kind != 1 || ack375Pkts[0].ID != protocol.CmdExplorerClubInfo {
+		t.Fatalf("CMD 375 AI explorer club unexpected: %+v err=%v", ack375Pkts, err)
+	}
+	if ack375Pkts[0].Payload[0] != 1 || binary.LittleEndian.Uint16(ack375Pkts[0].Payload[1:3]) != ai.ActorID || len(ack375Pkts[0].Payload) != 71+14 {
+		t.Fatalf("CMD 375 payload header/len mismatch: len=%d hdr=%x", len(ack375Pkts[0].Payload), ack375Pkts[0].Payload[:8])
+	}
+
+	// 10. Town AI InspectMode3Packet (popup "角色信息" via CMD 8 mode 3)
+	m3Pkt, err := mgr.InspectMode3Packet(ai, w.channelCtx)
+	if err != nil || m3Pkt.Kind != 0 || m3Pkt.ID != 2 || len(m3Pkt.Payload) < 150 {
+		t.Fatalf("InspectMode3Packet unexpected: %+v err=%v", m3Pkt, err)
+	}
+	if m3Pkt.Payload[0] != 3 || m3Pkt.Payload[3] != w.channelCtx[0] || m3Pkt.Payload[4] != w.channelCtx[1] || binary.LittleEndian.Uint16(m3Pkt.Payload[28:30]) != ai.ActorID {
+		t.Fatalf("InspectMode3Packet header/actor mismatch: hdr=%x actor=%d want=%d", m3Pkt.Payload[:5], binary.LittleEndian.Uint16(m3Pkt.Payload[28:30]), ai.ActorID)
+	}
 }

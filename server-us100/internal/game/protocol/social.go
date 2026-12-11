@@ -8,15 +8,16 @@ import (
 
 // Binary-verified US100 (v2.24.0.124) social / chat / popup-menu opcodes recovered from DFO_unpacked.exe.
 const (
-	CmdChat          uint16 = 17   // 0x11 (0x144a50fe6 / 0x143fc0af0)
-	NotiChat         uint16 = 12   // 0x0c (0x143522b40)
-	CmdSocialOp      uint16 = 62   // 0x3e (0x144b41570 / ACK 0x143480f00)
-	CmdBlacklistAdd  uint16 = 118  // 0x76 (0x143f77482 / ACK 0x1434b8da0)
-	CmdMailSend      uint16 = 135  // 0x87 (ACK 0x143488670)
-	CmdPvPRecord     uint16 = 151  // 0x97 (0x144b4f9a0 / ACK 0x14349f500)
-	CmdFriendAdd     uint16 = 290  // 0x122 (0x143f77690 / ACK 0x14349a190)
-	NotiFriendList   uint16 = 273  // 0x111 (0x143510570)
-	CmdClubFriendAdd uint16 = 1667 // 0x683 (0x144b40c40)
+	CmdChat             uint16 = 17   // 0x11 (0x144a50fe6 / 0x143fc0af0)
+	NotiChat            uint16 = 12   // 0x0c (0x143522b40)
+	CmdSocialOp         uint16 = 62   // 0x3e (0x144b41570 / ACK 0x143480f00)
+	CmdBlacklistAdd     uint16 = 118  // 0x76 (0x143f77482 / ACK 0x1434b8da0)
+	CmdMailSend         uint16 = 135  // 0x87 (ACK 0x143488670)
+	CmdPvPRecord        uint16 = 151  // 0x97 (0x144b4f9a0 / ACK 0x14349f500)
+	CmdFriendAdd        uint16 = 290  // 0x122 (0x143f77690 / ACK 0x14349a190)
+	NotiFriendList      uint16 = 273  // 0x111 (0x143510570)
+	CmdExplorerClubInfo uint16 = 375  // 0x177 (ACK 0x144e52170)
+	CmdClubFriendAdd    uint16 = 1667 // 0x683 (0x144b40c40)
 
 	ChatTypeGeneral  byte = 0x01
 	ChatTypeParty    byte = 0x02
@@ -265,4 +266,96 @@ func DecodeMailSendRecipient(p []byte) string {
 		}
 	}
 	return ""
+}
+
+// ExplorerClubInfoRequest holds decoded fields from CMD 375 (0x177).
+type ExplorerClubInfoRequest struct {
+	TargetActor uint16
+	QueryType   byte
+	ServerID    byte
+	Param       uint32
+}
+
+// DecodeExplorerClubInfoRequest decodes CMD 375:
+// u16 targetActor [+ u8 queryType + u8 serverID + u32 param].
+func DecodeExplorerClubInfoRequest(p []byte) (ExplorerClubInfoRequest, error) {
+	if len(p) < 2 {
+		return ExplorerClubInfoRequest{}, fmt.Errorf("explorer club info request too short: %d", len(p))
+	}
+	req := ExplorerClubInfoRequest{
+		TargetActor: binary.LittleEndian.Uint16(p[0:2]),
+	}
+	if len(p) >= 3 {
+		req.QueryType = p[2]
+	}
+	if len(p) >= 4 {
+		req.ServerID = p[3]
+	}
+	if len(p) >= 8 {
+		req.Param = binary.LittleEndian.Uint32(p[4:8])
+	}
+	return req, nil
+}
+
+// ExplorerClubEntry encodes one character entry inside ACK 375 (0x144e52170).
+type ExplorerClubEntry struct {
+	Job      byte
+	GrowType byte
+	Level    uint32
+	ValB     uint32
+	ValC     uint32
+}
+
+// ExplorerClubInfoAck encodes ACK 375 (0x144e52170) for "冒险团信息".
+type ExplorerClubInfoAck struct {
+	TargetActor   uint16
+	ClubLevel     byte
+	SubLevel      byte
+	HonorExp      uint32
+	TotalClears   uint32
+	Badge1        byte
+	Badge2        byte
+	Badge3        byte
+	SummaryStats  [4]uint32
+	DetailedStats [7]uint32
+	Collection    []ExplorerClubEntry
+	Tail          [2]uint32
+}
+
+// EncodeExplorerClubInfoAck encodes ACK 375 (0x144e52170):
+// u8(1) + u16LE targetActor + u8 clubMode(3) + u8 hasDetail(1) + u8 clubLevel +
+// u8 subLevel + u32LE honorExp + u32LE totalClears + 3*u8 badges + 4*u32LE summary +
+// 7*u32LE detailed + u8 count + entries*(u8 job + u8 growType + 3*u32LE) + 2*u32LE tail.
+func EncodeExplorerClubInfoAck(a ExplorerClubInfoAck) []byte {
+	clubLv := a.ClubLevel
+	if clubLv == 0 {
+		clubLv = 1
+	}
+	cnt := len(a.Collection)
+	if cnt > 255 {
+		cnt = 255
+	}
+	p := make([]byte, 0, 71+cnt*14)
+	p = append(p, 1)
+	p = add16(p, a.TargetActor)
+	p = append(p, 3, 1, clubLv, a.SubLevel)
+	p = add32(p, a.HonorExp)
+	p = add32(p, a.TotalClears)
+	p = append(p, a.Badge1, a.Badge2, a.Badge3)
+	for _, v := range a.SummaryStats {
+		p = add32(p, v)
+	}
+	for _, v := range a.DetailedStats {
+		p = add32(p, v)
+	}
+	p = append(p, byte(cnt))
+	for _, e := range a.Collection[:cnt] {
+		p = append(p, e.Job, e.GrowType)
+		p = add32(p, e.Level)
+		p = add32(p, e.ValB)
+		p = add32(p, e.ValC)
+	}
+	p = add32(p, a.Tail[0])
+	p = add32(p, a.Tail[1])
+	return p
 }

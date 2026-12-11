@@ -955,6 +955,44 @@ func (s *Store) DeleteTownAuctionBotOffers(ctx context.Context, ids []uint64) (d
 	return deleted, err
 }
 
+// UpdateBotAuctionOffers updates upgrade/equipment/unit_price fields on existing
+// bot offers in place without altering player offers or sequences.
+func (s *Store) UpdateBotAuctionOffers(ctx context.Context, updates []TownAuctionOffer) (updated int, err error) {
+	if len(updates) == 0 {
+		return 0, nil
+	}
+	err = s.db.Mutate(func(tx *db100.Tx) error {
+		for _, u := range updates {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if u.ID == 0 || !u.IsBot || u.SellerAccount >= 0 || u.UnitPrice == 0 {
+				continue
+			}
+			var cur TownAuctionOffer
+			ok, gerr := tx.Get(townAuctionOffers, auctionStoreKey(u.ID), &cur)
+			if gerr != nil {
+				return gerr
+			}
+			if !ok || !cur.IsBot || cur.SellerAccount >= 0 || cur.Count == 0 {
+				continue
+			}
+			if _, ok := auctionTotal(cur.Count, u.UnitPrice); !ok {
+				continue
+			}
+			cur.Upgrade = u.Upgrade
+			cur.UnitPrice = u.UnitPrice
+			cur.Equipment = u.Equipment
+			if err := tx.Put(townAuctionOffers, auctionStoreKey(u.ID), cur); err != nil {
+				return err
+			}
+			updated++
+		}
+		return nil
+	})
+	return updated, err
+}
+
 // BotBuyBotAuctionOffer lets one AI dummy buyer purchase part or all of
 // another AI dummy seller's listing, recording market trade history cleanly.
 func (s *Store) BotBuyBotAuctionOffer(ctx context.Context, offerID uint64, buyerBotID int64, qty uint32, now int64) (bought bool, remaining uint32, err error) {

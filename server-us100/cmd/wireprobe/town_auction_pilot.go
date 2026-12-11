@@ -441,7 +441,7 @@ func offerToMaterialRow(o storage.TownAuctionOffer, nowSec int64) protocol.Aucti
 		RemainingHours: hours,
 	}
 	if o.ItemKind == "equipment" {
-		row.ItemRecord = inventory.EquipmentRow(auctionEquipmentRecord(o.Template, o.Durability, o.Upgrade, o.Equipment))
+		row.ItemRecord = inventory.AuctionEquipmentRow(auctionEquipmentRecord(o.Template, o.Durability, o.Upgrade, o.Equipment))
 		row.HasItemRecord = true
 	}
 	return row
@@ -450,7 +450,7 @@ func offerToMaterialRow(o storage.TownAuctionOffer, nowSec int64) protocol.Aucti
 func offerToSummaryRow(o storage.TownAuctionOffer, ts uint32) protocol.AuctionSummaryRow {
 	var rec [protocol.CurrentItemRecordSize]byte
 	if o.ItemKind == "equipment" {
-		rec = inventory.EquipmentRow(auctionEquipmentRecord(o.Template, o.Durability, o.Upgrade, o.Equipment))
+		rec = inventory.AuctionEquipmentRow(auctionEquipmentRecord(o.Template, o.Durability, o.Upgrade, o.Equipment))
 	} else {
 		rec = protocol.OrdinaryItem(0, o.Template, o.Count)
 	}
@@ -798,9 +798,6 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 
 	case protocol.CmdAuctionSearch, protocol.CmdAuctionCategoryBrowse, protocol.CmdAuctionSellerList:
 		own := id == protocol.CmdAuctionSellerList
-		if !own && w.townAuctionAI != nil {
-			_, _ = w.townAuctionAI.PulseIfStale(ctx, time.Unix(nowSec, 0), 5*time.Second)
-		}
 		ackID := id
 		if id == protocol.CmdAuctionCategoryBrowse {
 			ackID = protocol.CmdAuctionSearch
@@ -837,6 +834,9 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 			} else {
 				filter = query.Templates
 			}
+		}
+		if !own && query.Page == 0 && w.townAuctionAI != nil {
+			_, _ = w.townAuctionAI.PulseIfStale(ctx, time.Unix(nowSec, 0), 5*time.Second)
 		}
 		offers, err := store.TownAuctionOffersAt(ctx, w.account, w.role.ID, own, filter, nowSec)
 		if err != nil {
@@ -926,13 +926,13 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		}
 		totalCount := uint32(len(filtered))
 		pageSlice := filtered
-		if !own && (w.townAuctionAI != nil || len(filtered) > 10 || query.Page > 0) {
-			const pageSize = 10
-			start := int(query.Page) * pageSize
+		const batchSize = 60
+		if !own && (w.townAuctionAI != nil || len(filtered) > batchSize || query.Page > 0) {
+			start := int(query.Page)
 			if start >= len(filtered) {
 				pageSlice = nil
 			} else {
-				end := start + pageSize
+				end := start + batchSize
 				if end > len(filtered) {
 					end = len(filtered)
 				}
@@ -961,7 +961,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		for _, e := range entries {
 			rec := protocol.OrdinaryItem(0, e.Template, e.Count)
 			if e.ItemKind == "equipment" {
-				rec = inventory.EquipmentRow(auctionEquipmentRecord(e.Template, e.Durability, e.Upgrade, e.Equipment))
+				rec = inventory.AuctionEquipmentRow(auctionEquipmentRecord(e.Template, e.Durability, e.Upgrade, e.Equipment))
 			}
 			at := e.At
 			if at <= 0 {

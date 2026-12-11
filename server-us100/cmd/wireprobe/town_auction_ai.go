@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -671,18 +672,19 @@ func (idx *auctionCatalogIndex) IsTradeable(template uint32) bool {
 // townAuctionAIMarket runs background AI dummy sellers and buyers that maintain
 // a diverse, rule-compliant Town Auction inventory without inflating player wallets.
 type townAuctionAIMarket struct {
-	mu          sync.Mutex
-	store       *storage.Store
-	catalog     *auctionCatalogIndex
-	rules       storage.TownAuctionRules
-	policyPath  string
-	sellerNames []string
-	seeded      bool
-	rng         *rand.Rand
-	lastTickAt  time.Time
-	tickSeq     int64
-	catTrends   map[uint16]int
-	tmplTrends  map[uint32]int
+	mu                 sync.Mutex
+	store              *storage.Store
+	catalog            *auctionCatalogIndex
+	rules              storage.TownAuctionRules
+	policyPath         string
+	sellerNames        []string
+	seeded             bool
+	upgradesBackfilled bool
+	rng                *rand.Rand
+	lastTickAt         time.Time
+	tickSeq            int64
+	catTrends          map[uint16]int
+	tmplTrends         map[uint32]int
 }
 
 func newTownAuctionAIMarket(store *storage.Store, lootSvc *loot.Service, eqCat *inventory.EquipmentCatalog) *townAuctionAIMarket {
@@ -1012,25 +1014,85 @@ func (m *townAuctionAIMarket) ensureSeededHistory(ctx context.Context, now int64
 	m.seeded = true
 }
 
-func buildDynamicBotAuctionOffer(rng *rand.Rand, sellerID int64, botName string, chosen auctionItemMeta, variant int, catTrend, tmplTrend int, nowSec, tickSeq int64) storage.TownAuctionOffer {
-	if rng == nil {
-		return buildBotAuctionOffer(sellerID, botName, chosen, variant, nowSec, tickSeq+nowSec)
+func isUpgradableAuctionCategory(cat uint16) bool {
+	switch auctionCategoryTop(cat) {
+	case 10000, 11000, 12000, 12500:
+		return true
+	default:
+		return false
 	}
-	var upgrade byte
-	priceBase := chosen.BasePrice
-	if (chosen.Category == 10000 || chosen.Category == 12500 || chosen.Category == 11000) && rng.Intn(4) == 0 {
-		upgrade = byte(4 + rng.Intn(9)) // +4 .. +12 enhancement variety
-		priceBase += uint32(upgrade) * 25000
+}
+
+func rollBotEquipmentUpgrade(rng *rand.Rand, category uint16, template uint32, durability uint16, allowZero bool) (upgrade byte, eqRaw json.RawMessage, priceMultPct int) {
+	if rng == nil || !isUpgradableAuctionCategory(category) {
+		return 0, nil, 100
 	}
-	base := priceBase
+	var pct int
+	if allowZero {
+		roll := rng.Intn(100)
+		switch {
+		case roll < 35:
+			upgrade = 0
+			pct = 100
+		case roll < 70:
+			upgrade = byte(4 + rng.Intn(6)) // +4..+9
+			pct = 100 + int(upgrade)*4
+		case roll < 92:
+			upgrade = byte(10 + rng.Intn(3)) // +10..+12
+			pct = 100 + int(upgrade)*7
+		default:
+			upgrade = byte(13 + rng.Intn(3)) // +13..+15
+			pct = 100 + int(upgrade)*12
+		}
+	} else {
+		roll := rng.Intn(65)
+		switch {
+		case roll < 35:
+			upgrade = byte(4 + rng.Intn(6))
+			pct = 100 + int(upgrade)*4
+		case roll < 57:
+			upgrade = byte(10 + rng.Intn(3))
+			pct = 100 + int(upgrade)*7
+		default:
+			upgrade = byte(13 + rng.Intn(3))
+			pct = 100 + int(upgrade)*12
+		}
+	}
+
+	var sepUpg byte
+	if auctionCategoryTop(category) == 10000 && rng.Intn(4) == 0 {
+		sepUpg = byte(3 + rng.Intn(6)) // +3..+8 refine on weapons
+	}
+	var ampType byte
+	var ampVal uint16
+	if upgrade >= 7 && rng.Intn(100) < 18 {
+		ampType = byte(1 + rng.Intn(4))
+		ampVal = uint16(12 + int(upgrade)*8)
+	}
+	if sepUpg > 0 || ampType > 0 {
+		dur := durability
+		if dur == 0 {
+			dur = 35
+		}
+		if raw, err := json.Marshal(inventory.BagEquipment{
+			Template:        template,
+			Durability:      dur,
+			Upgrade:         upgrade,
+			SeparateUpgrade: sepUpg,
+			AmplifyType:     ampType,
+			AmplifyValue:    ampVal,
+		}); err == nil {
+			eqRaw = raw
+		}
+	}
+	return upgrade, eqRaw, pct
+}
+
+func scaleOfferPrice(base uint32, pct int) uint32 {
 	if base < 10 {
 		base = 10
 	}
-	pct := 100 + catTrend + tmplTrend + (rng.Intn(20) - 9) // -9% .. +10% individual listing variance
-	if rng.Intn(10) == 0 {
-		pct -= 10 + rng.Intn(9) // occasional flash bargain undercut
-	}
-	pct = clampInt(pct, 68, 138)
+	pct = clampInt(pct, 68, 280)
 	p := int64(base) * int64(pct) / 100
 	if p < 10 {
 		p = 10
@@ -1041,7 +1103,19 @@ func buildDynamicBotAuctionOffer(rng *rand.Rand, sellerID int64, botName string,
 	if p >= 500 {
 		p = (p / 10) * 10
 	}
-	unitPrice := uint32(p)
+	return uint32(p)
+}
+
+func buildDynamicBotAuctionOffer(rng *rand.Rand, sellerID int64, botName string, chosen auctionItemMeta, variant int, catTrend, tmplTrend int, nowSec, tickSeq int64) storage.TownAuctionOffer {
+	if rng == nil {
+		return buildBotAuctionOffer(sellerID, botName, chosen, variant, nowSec, tickSeq+nowSec)
+	}
+	upgrade, eqRaw, upgPct := rollBotEquipmentUpgrade(rng, chosen.Category, chosen.Template, chosen.Durability, true)
+	pct := upgPct + catTrend + tmplTrend + (rng.Intn(20) - 9) // -9% .. +10% individual listing variance
+	if rng.Intn(10) == 0 {
+		pct -= 10 + rng.Intn(9) // occasional flash bargain undercut
+	}
+	unitPrice := scaleOfferPrice(chosen.BasePrice, pct)
 
 	stackCount := chosen.DefaultStack
 	if chosen.ItemKind == "equipment" || stackCount == 0 {
@@ -1085,6 +1159,7 @@ func buildDynamicBotAuctionOffer(rng *rand.Rand, sellerID int64, botName string,
 		UnitPrice:     unitPrice,
 		Upgrade:       upgrade,
 		Durability:    chosen.Durability,
+		Equipment:     eqRaw,
 		Rarity:        chosen.Rarity,
 		MinLevel:      chosen.MinLevel,
 		CreatedAt:     nowSec,
@@ -1240,6 +1315,48 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 				}
 			}
 		}
+	}
+
+	// 2b. One-time backfill on existing DBs where too many bot equipment offers have +0 upgrade.
+	if !m.upgradesBackfilled && targetListings > 0 && len(botOffers) > 0 {
+		eqTotal, eqUpgraded := 0, 0
+		for _, o := range botOffers {
+			if o.ItemKind == "equipment" && isUpgradableAuctionCategory(o.Category) {
+				eqTotal++
+				if o.Upgrade > 0 {
+					eqUpgraded++
+				}
+			}
+		}
+		if eqTotal > 0 && eqUpgraded*100/eqTotal < 45 {
+			var backfill []storage.TownAuctionOffer
+			for i := range botOffers {
+				o := botOffers[i]
+				if o.ItemKind != "equipment" || o.Upgrade > 0 || !isUpgradableAuctionCategory(o.Category) {
+					continue
+				}
+				if m.rng.Intn(100) >= 65 {
+					continue
+				}
+				upg, eqRaw, multPct := rollBotEquipmentUpgrade(m.rng, o.Category, o.Template, o.Durability, false)
+				if upg == 0 {
+					continue
+				}
+				basePrice := o.UnitPrice
+				if meta, ok := m.catalog.Lookup(o.Template); ok && meta.BasePrice > 0 {
+					basePrice = meta.BasePrice
+				}
+				newPrice := scaleOfferPrice(basePrice, multPct+(m.rng.Intn(16)-7))
+				botOffers[i].Upgrade = upg
+				botOffers[i].Equipment = eqRaw
+				botOffers[i].UnitPrice = newPrice
+				backfill = append(backfill, botOffers[i])
+			}
+			if len(backfill) > 0 {
+				_, _ = m.store.UpdateBotAuctionOffers(ctx, backfill)
+			}
+		}
+		m.upgradesBackfilled = true
 	}
 
 	// 3. Organic bot-to-bot turnover: buy 4-10 mature/bargain bot offers each tick

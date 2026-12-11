@@ -11,7 +11,7 @@ import (
 const (
 	dfoUDPCRC32Poly  uint32 = 0x4DB89129
 	dfoUDPDefaultKey uint32 = 0x04453eb5
-	dfoUDPPreferPort        = 5063
+	dfoUDPPreferPort        = 15063
 	dfoUDPKindAck    byte   = 0
 	dfoUDPKindRel    byte   = 1
 	dfoUDPKindUnrel  byte   = 2

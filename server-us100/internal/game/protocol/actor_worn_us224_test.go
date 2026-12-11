@@ -193,3 +193,34 @@ func TestActorWornCombatModifiersAndStatusRefreshUS224(t *testing.T) {
 		t.Fatalf("SortLocked byte=%d want=1", modRaw[sortLockOffset])
 	}
 }
+
+func TestUserInfoInspectMode3US224Layout(t *testing.T) {
+	var stats [EntryStatBlobUS100Size]byte
+	worn := []ActorWornUS224{
+		{Slot: 12, Template: 100350001, Durability: 35, Upgrade: 10},
+		{Slot: 7, Template: 42613, Avatar: true},
+	}
+	m3, err := UserInfoInspectMode3US224(20032, EntryAdditionBlock{Level: 100, Experience: 99999, Value19: 15420}, stats[:], [2][]EntrySkill{}, worn, "CrimsonGunClub")
+	if err != nil {
+		t.Fatalf("UserInfoInspectMode3US224: %v", err)
+	}
+	stamped := WithUserInfoContext(m3, [2]byte{1, 20})
+	if stamped[0] != 3 || binary.LittleEndian.Uint16(stamped[1:3]) != 1 || stamped[3] != 1 || stamped[4] != 20 {
+		t.Fatalf("Mode 3 header mismatch: %x", stamped[:5])
+	}
+	if binary.LittleEndian.Uint16(stamped[28:30]) != 20032 {
+		t.Fatalf("Mode 3 actorID=%d want=20032", binary.LittleEndian.Uint16(stamped[28:30]))
+	}
+	// Mode 3 omits Mode 1's 3-byte switching inventory header: verify delta against exact section sizes.
+	// Prefix up to end of statBlob + status(1) = 42 + 89 + 1 = 132.
+	// Worn: 1(count) + 99(weapon) + 107(avatar) + 13(appendActorWornUS224 shared tail) = 220.
+	// Tail: 8(2*u32) + 1(0xff) + 2(2*treeCount=0) + 1(creatureFlag) + 17(0x143803050) +
+	//       4(u32) + 6(0x143804430 hdr) + 4(strLen) + 14("CrimsonGunClub") + 2(u8+u8) + 4(u32) + 1(u8) = 64.
+	wantLen := 132 + 220 + 64
+	if len(stamped) != wantLen {
+		t.Fatalf("Mode 3 length=%d want=%d", len(stamped), wantLen)
+	}
+	if !bytes.Contains(stamped, []byte("CrimsonGunClub")) {
+		t.Fatalf("Mode 3 missing clubName string")
+	}
+}

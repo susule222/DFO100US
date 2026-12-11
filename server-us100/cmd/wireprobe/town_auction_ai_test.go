@@ -171,18 +171,18 @@ func TestAuctionAISearchCategoryPaginationQuickSearchAndPriceInfo(t *testing.T) 
 		t.Fatalf("CMD 1841 invalid quick search reply: cnt=%d len=%d", qAck[1], len(qAck))
 	}
 
-	// 3. CMD 186 Page 0 & Page 1 (10 rows/page pagination with full totalCount header).
+	// 3. CMD 186 Batch 0 (start=0, 60 rows) & Batch 1 (start=60, next rows) matching native 60-row client buffer.
 	p0 := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 3, makeCategorySearchBody(14000, 0)), protocol.CmdAuctionSearch, true)
 	total0 := binary.LittleEndian.Uint32(p0[1:5])
 	cnt0 := binary.LittleEndian.Uint16(p0[5:7])
-	if total0 < 20 || cnt0 != 10 || len(p0) != 7+10*protocol.AuctionRowSize {
-		t.Fatalf("CMD 186 page 0 pagination mismatch: total=%d cnt=%d len=%d", total0, cnt0, len(p0))
+	if total0 <= 60 || cnt0 != 60 || len(p0) != 7+60*protocol.AuctionRowSize {
+		t.Fatalf("CMD 186 batch 0 pagination mismatch: total=%d cnt=%d len=%d", total0, cnt0, len(p0))
 	}
-	p1 := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 4, makeCategorySearchBody(14000, 1)), protocol.CmdAuctionSearch, true)
+	p1 := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 4, makeCategorySearchBody(14000, 60)), protocol.CmdAuctionSearch, true)
 	total1 := binary.LittleEndian.Uint32(p1[1:5])
 	cnt1 := binary.LittleEndian.Uint16(p1[5:7])
-	if total1 != total0 || cnt1 != 10 || binary.LittleEndian.Uint64(p0[7:]) == binary.LittleEndian.Uint64(p1[7:]) {
-		t.Fatalf("CMD 186 page 1 pagination mismatch: total1=%d cnt1=%d", total1, cnt1)
+	if total1 != total0 || cnt1 == 0 || len(p1) != 7+int(cnt1)*protocol.AuctionRowSize || binary.LittleEndian.Uint64(p0[7:]) == binary.LittleEndian.Uint64(p1[7:]) {
+		t.Fatalf("CMD 186 batch 1 pagination mismatch: total1=%d cnt1=%d len=%d", total1, cnt1, len(p1))
 	}
 
 	// 4. CMD 182 PriceInfo returns seeded historical pricing + non-zero reference price.
@@ -1049,5 +1049,149 @@ func TestTownAuctionAIDynamicRealtimeChurnAndPriceWaves(t *testing.T) {
 	}
 	if removed < 6 || added < 6 {
 		t.Fatalf("expected lively real-time churn over 2 pulses, got removed=%d added=%d", removed, added)
+	}
+}
+
+func TestAuctionEquipmentRowWireOffsetsAndBackfill(t *testing.T) {
+	// 1. Verify AuctionEquipmentRow places fields at DFO_unpacked.exe stItemInfo offsets (0x14391a9e0).
+	rec := inventory.AuctionEquipmentRow(inventory.BagEquipment{
+		Slot:            12,
+		Template:        101030293,
+		CreatureID:      0x11223344,
+		Upgrade:         12,
+		Durability:      42,
+		EnchantCard:     10002345,
+		EnchantUpgrade:  3,
+		AmplifyType:     2,
+		AmplifyValue:    77,
+		SeparateUpgrade: 7,
+	})
+	if rec[6] != 12 {
+		t.Fatalf("AuctionEquipmentRow +0x06 upgrade = %d, want 12", rec[6])
+	}
+	if got := binary.LittleEndian.Uint32(rec[7:11]); got != 0x11223344 {
+		t.Fatalf("AuctionEquipmentRow +0x07 data = %#x, want 0x11223344", got)
+	}
+	if got := binary.LittleEndian.Uint16(rec[0x0b:0x0d]); got != 42 {
+		t.Fatalf("AuctionEquipmentRow +0x0b durability = %d, want 42", got)
+	}
+	if got := binary.LittleEndian.Uint32(rec[0x0d:0x11]); got != 10002345 {
+		t.Fatalf("AuctionEquipmentRow +0x0d enchantCard = %d, want 10002345", got)
+	}
+	if rec[0x11] != 2 || binary.LittleEndian.Uint16(rec[0x12:0x14]) != 77 {
+		t.Fatalf("AuctionEquipmentRow amplify = (%d,%d), want (2,77)", rec[0x11], binary.LittleEndian.Uint16(rec[0x12:0x14]))
+	}
+	if rec[0x41] != 3 || rec[0x43] != 7 {
+		t.Fatalf("AuctionEquipmentRow (+0x41,+0x43) = (%d,%d), want (3,7)", rec[0x41], rec[0x43])
+	}
+
+	// Verify ACK 186 search row preserves +0x06 (+0x1f in 0x110 row) & +0x43 (+0x5c in 0x110 row).
+	eqJSON, _ := json.Marshal(inventory.BagEquipment{
+		Template:        101030293,
+		Durability:      42,
+		Upgrade:         11,
+		SeparateUpgrade: 6,
+		AmplifyType:     1,
+		AmplifyValue:    55,
+	})
+	matRow := offerToMaterialRow(storage.TownAuctionOffer{
+		ID:         9991,
+		Template:   101030293,
+		Category:   10000,
+		ItemKind:   "equipment",
+		Count:      1,
+		UnitPrice:  50000,
+		Upgrade:    11,
+		Durability: 42,
+		Equipment:  eqJSON,
+		ExpiresAt:  time.Now().Add(8 * time.Hour).Unix(),
+	}, time.Now().Unix())
+	ack, err := protocol.AuctionPagedList(protocol.CmdAuctionSearch, 1, []protocol.AuctionMaterialRow{matRow})
+	if err != nil || len(ack) != 7+protocol.AuctionRowSize {
+		t.Fatalf("AuctionPagedList failed: len=%d err=%v", len(ack), err)
+	}
+	rowBytes := ack[7:]
+	if rowBytes[0x19+0x06] != 11 {
+		t.Fatalf("ACK 186 row[0x19+0x06] = %d, want 11", rowBytes[0x19+0x06])
+	}
+	if rowBytes[0x19+0x43] != 6 {
+		t.Fatalf("ACK 186 row[0x19+0x43] = %d, want 6", rowBytes[0x19+0x43])
+	}
+
+	// 2. Verify Tick backfills +0 bot equipment (including accessories 12000).
+	ctx := context.Background()
+	_, baseMarket, _, _ := newAuctionAIFixture(t)
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "backfill.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	market := &townAuctionAIMarket{
+		store:   store,
+		catalog: baseMarket.catalog,
+		rules:   baseMarket.rules,
+	}
+	now := time.Now().Unix()
+
+	var seedOffers []storage.TownAuctionOffer
+	cats := []uint16{10000, 11000, 12000, 12500}
+	for _, c := range cats {
+		pool := market.catalog.lists[c]
+		if len(pool) == 0 {
+			continue
+		}
+		for i := 0; i < 10; i++ {
+			m := pool[i%len(pool)]
+			seedOffers = append(seedOffers, storage.TownAuctionOffer{
+				SellerAccount: auctionBotAccountID,
+				Seller:        auctionBotSellerBaseID - int64(i%auctionBotSellerCount),
+				IsBot:         true,
+				BotName:       "BackfillBot",
+				Template:      m.Template,
+				Category:      m.Category,
+				ItemKind:      "equipment",
+				Count:         1,
+				UnitPrice:     m.BasePrice,
+				Upgrade:       0,
+				Durability:    m.Durability,
+				Rarity:        m.Rarity,
+				MinLevel:      m.MinLevel,
+				CreatedAt:     now - 30,
+				ExpiresAt:     now + 36000,
+			})
+		}
+	}
+	if len(seedOffers) < 20 {
+		t.Fatalf("expected seeded equipment categories, got %d", len(seedOffers))
+	}
+	if _, err := store.PutBotAuctionOffersWithLimit(ctx, seedOffers, storage.TownAuctionMarketLimit, storage.TownAuctionSellerLimit); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := market.Tick(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := store.ListAllActiveAuctionOffers(ctx, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqTot, eqUpg, accUpg := 0, 0, 0
+	for _, o := range after {
+		if o.IsBot && o.ItemKind == "equipment" && isUpgradableAuctionCategory(o.Category) {
+			eqTot++
+			if o.Upgrade > 0 {
+				eqUpg++
+				if auctionCategoryTop(o.Category) == 12000 {
+					accUpg++
+				}
+			}
+		}
+	}
+	if eqTot == 0 || eqUpg*100/eqTot < 45 {
+		t.Fatalf("expected backfill to upgrade >=45%% of bot equipment, got %d/%d", eqUpg, eqTot)
+	}
+	if accUpg == 0 {
+		t.Fatalf("expected accessory (12000) bot offers to receive non-zero upgrades, got 0")
 	}
 }

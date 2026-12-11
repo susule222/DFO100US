@@ -469,6 +469,32 @@ func EquipmentRow(i BagEquipment) [protocol.CurrentItemRecordSize]byte {
 	}
 	return r
 }
+
+// AuctionEquipmentRow encodes an equipment item record using the Auction Hall's
+// stItemInfo layout verified at 0x14391a9e0 in DFO_unpacked.exe (distinct from
+// NOTI 13 inventory rows):
+//
+//	+0x00 u16 0, +0x02 u32 template, +0x06 u8 upgrade (& 0x1f), +0x07 u32 data,
+//	+0x0b u16 durability, +0x0d u32 enchantCard, +0x11 u8 amplifyType,
+//	+0x12 u16 amplifyValue, +0x41 u8 enchantUpgrade, +0x43 u8 separateUpgrade.
+func AuctionEquipmentRow(i BagEquipment) [protocol.CurrentItemRecordSize]byte {
+	r := protocol.OrdinaryItem(0, i.Template, 0)
+	r[6] = i.EffectiveUpgrade() & 0x1f
+	binary.LittleEndian.PutUint32(r[7:11], i.CreatureID)
+	binary.LittleEndian.PutUint16(r[0x0b:0x0d], i.Durability)
+	if i.EnchantCard != 0 {
+		binary.LittleEndian.PutUint32(r[0x0d:0x11], i.EnchantCard)
+		r[0x41] = i.EnchantUpgrade
+	}
+	if i.AmplifyType != 0 {
+		r[0x11] = i.AmplifyType
+		binary.LittleEndian.PutUint16(r[0x12:0x14], i.AmplifyValue)
+	}
+	if i.SeparateUpgrade != 0 {
+		r[0x43] = i.SeparateUpgrade
+	}
+	return r
+}
 func (b Bag) AddEquipment(c *EquipmentCatalog, slots [2]uint16, id, count uint32) (Bag, []uint16, error) {
 	if c != nil && c.IsTalisman(id) {
 		if count == 0 || count > uint32(TalismanSlotCount) {

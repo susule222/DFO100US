@@ -94,4 +94,33 @@ func TestSocialCodecsAndASCIISanitizer(t *testing.T) {
 	if got := DecodeMailSendRecipient(mailPayload); got != "Silent92" {
 		t.Fatalf("DecodeMailSendRecipient = %q, want Silent92", got)
 	}
+
+	// CMD 375 (live capture 40 4e 01 08 ff ff ff ff) -> ACK 375
+	liveCmd375 := []byte{0x40, 0x4e, 0x01, 0x08, 0xff, 0xff, 0xff, 0xff}
+	clubReq, err := DecodeExplorerClubInfoRequest(liveCmd375)
+	if err != nil {
+		t.Fatalf("DecodeExplorerClubInfoRequest: %v", err)
+	}
+	if clubReq.TargetActor != 20032 || clubReq.QueryType != 1 || clubReq.ServerID != 8 || clubReq.Param != 0xffffffff {
+		t.Fatalf("DecodeExplorerClubInfoRequest = %+v", clubReq)
+	}
+	ack375 := EncodeExplorerClubInfoAck(ExplorerClubInfoAck{
+		TargetActor: 20032,
+		ClubLevel:   33,
+		SubLevel:    2,
+		HonorExp:    140420,
+		TotalClears: 305,
+		Collection: []ExplorerClubEntry{
+			{Job: 2, GrowType: 1, Level: 100, ValB: 1, ValC: 0},
+		},
+	})
+	if want := 71 + 14; len(ack375) != want {
+		t.Fatalf("ACK 375 len=%d want=%d", len(ack375), want)
+	}
+	if ack375[0] != 1 || binary.LittleEndian.Uint16(ack375[1:3]) != 20032 || ack375[3] != 3 || ack375[4] != 1 || ack375[5] != 33 {
+		t.Fatalf("ACK 375 header unexpected: %x", ack375[:16])
+	}
+	if ack375[62] != 1 || ack375[63] != 2 || ack375[64] != 1 || binary.LittleEndian.Uint32(ack375[65:69]) != 100 {
+		t.Fatalf("ACK 375 collection entry unexpected: %x", ack375[62:77])
+	}
 }

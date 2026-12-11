@@ -73,6 +73,21 @@ func dungeonPair(c []pvf.Token) (r [2]byte, e error) {
 	}
 	return r, nil
 }
+
+func dungeonPairs(c []pvf.Token) ([][2]byte, error) {
+	if len(c) < 2 || len(c)%2 != 0 {
+		return nil, fmt.Errorf("coordinate pair required")
+	}
+	out := make([][2]byte, 0, len(c)/2)
+	for i := 0; i < len(c); i += 2 {
+		p, err := dungeonPair(c[i : i+2])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
 func parseDungeonWarps(cells []pvf.Token) []DungeonWarp {
 	var warps []DungeonWarp
 	inBlock := false
@@ -171,24 +186,33 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 			}
 		}
 		hasBoss := false
-		for _, p := range []struct {
-			name string
-			dst  *[2]byte
-		}{{"[size]", &m.Size}, {"[start map]", &m.Start}, {"[boss map]", &m.Boss}} {
-			v, e := dungeonPair(sectionCells(c, p.name))
-			if e != nil {
-				m.Pending = append(m.Pending, p.name+": "+e.Error())
-			} else {
-				*p.dst = v
-				if p.name == "[boss map]" {
-					hasBoss = true
-				}
-			}
+		if v, e := dungeonPair(sectionCells(c, "[size]")); e != nil {
+			m.Pending = append(m.Pending, "[size]: "+e.Error())
+		} else {
+			m.Size = v
+		}
+		var startCandidates, bossCandidates [][2]byte
+		if v, e := dungeonPairs(sectionCells(c, "[start map]")); e != nil {
+			m.Pending = append(m.Pending, "[start map]: "+e.Error())
+		} else {
+			startCandidates = v
+			m.Start = v[0]
+		}
+		if v, e := dungeonPairs(sectionCells(c, "[boss map]")); e != nil {
+			m.Pending = append(m.Pending, "[boss map]: "+e.Error())
+		} else {
+			bossCandidates = v
+			m.Boss = v[0]
+			hasBoss = true
 		}
 		nodes := sectionCells(c, "[map specification]")
 		if len(nodes) == 0 {
 			m.Pending = append(m.Pending, "unsupported room specification")
 		} else {
+			var order [][2]byte
+			seenXY := map[[2]byte]bool{}
+			normalByXY := map[[2]byte]uint32{}
+			bossByXY := map[[2]byte]uint32{}
 			layeredByXY := map[[2]byte][]uint32{}
 			validSpec := true
 			for j := 0; j < len(nodes); {
@@ -219,12 +243,73 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 					validSpec = false
 					break
 				}
-				if label.Text == "layered" {
+				switch label.Text {
+				case "layered":
 					layeredByXY[xy] = append(layeredByXY[xy], mapIDs...)
-				} else {
-					m.Rooms = append(m.Rooms, DungeonRoom{X: xy[0], Y: xy[1], Map: mapIDs[0], Boss: label.Text == "boss" || (hasBoss && xy == m.Boss)})
+				case "map":
+					if !seenXY[xy] {
+						seenXY[xy] = true
+						order = append(order, xy)
+					}
+					if _, exists := normalByXY[xy]; !exists {
+						normalByXY[xy] = mapIDs[0]
+					}
+				case "boss":
+					if !seenXY[xy] {
+						seenXY[xy] = true
+						order = append(order, xy)
+					}
+					if _, exists := bossByXY[xy]; !exists {
+						bossByXY[xy] = mapIDs[0]
+					}
 				}
 				j = k
+			}
+			if validSpec {
+				if hasBoss && len(bossCandidates) > 1 {
+					picked := false
+					for _, cand := range bossCandidates {
+						if _, ok := bossByXY[cand]; ok {
+							m.Boss = cand
+							picked = true
+							break
+						}
+					}
+					if !picked {
+						for _, cand := range bossCandidates {
+							if seenXY[cand] {
+								m.Boss = cand
+								break
+							}
+						}
+					}
+				}
+				if len(startCandidates) > 1 {
+					for _, cand := range startCandidates {
+						if seenXY[cand] {
+							m.Start = cand
+							break
+						}
+					}
+				}
+				for _, xy := range order {
+					var mapID uint32
+					var isBoss bool
+					if hasBoss && xy == m.Boss {
+						isBoss = true
+						if id, ok := bossByXY[xy]; ok {
+							mapID = id
+						} else {
+							mapID = normalByXY[xy]
+						}
+					} else if id, ok := normalByXY[xy]; ok {
+						mapID = id
+					} else {
+						mapID = bossByXY[xy]
+						isBoss = true
+					}
+					m.Rooms = append(m.Rooms, DungeonRoom{X: xy[0], Y: xy[1], Map: mapID, Boss: isBoss})
+				}
 			}
 			if validSpec && len(layeredByXY) > 0 {
 				attached := map[[2]byte]bool{}
@@ -331,6 +416,19 @@ func LoadDungeons(path string) (DungeonCatalog, error) {
 		parsed, e := ParseDungeon(id, d.Script)
 		if e != nil {
 			return c, e
+		}
+		for i := range parsed.Mazes {
+			if len(parsed.Mazes[i].Pending) != 0 {
+				continue
+			}
+			for _, r := range parsed.Mazes[i].Rooms {
+				if r.Map != 0 {
+					if _, ok := c.Maps[r.Map]; !ok {
+						parsed.Mazes[i].Pending = append(parsed.Mazes[i].Pending, "missing imported map")
+						break
+					}
+				}
+			}
 		}
 		c.Dungeons[id] = parsed
 		if routes, ok := c.Expanded[id]; ok {

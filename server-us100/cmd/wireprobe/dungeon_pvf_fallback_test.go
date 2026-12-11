@@ -800,3 +800,61 @@ func TestDungeon154Q3265LayeredBossChainCompletes(t *testing.T) {
 		t.Fatalf("expected Q3265 progress=0 after clearing 70174, got %+v", active)
 	}
 }
+
+func TestDungeon51HamelinQ3344MultiBossMazeEntryAndClear(t *testing.T) {
+	pvfPath := discoverInnerPVF(filepath.Join("..", "..", "configs", "us100", "dungeons.generated.json"))
+	if pvfPath == "" {
+		t.Skip("local inner PVF archive not present; skipping Dungeon 51 live PVF test")
+	}
+
+	w, _ := setupScenarioTestWorld(t, 59, nil, 0)
+	resolver := newPVFDungeonResolver(pvfPath)
+	if resolver == nil {
+		t.Fatalf("expected non-nil resolver for %s", pvfPath)
+	}
+
+	// 1. Quest 3344 route (Maze 4, [boss map] 3 0 4 0 3 0).
+	overlay3344, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, 51, map[uint16]bool{3344: true})
+	if err != nil {
+		t.Fatalf("ResolveForSelection(D51, Q3344) failed: %v", err)
+	}
+	def51 := overlay3344.Dungeons[51]
+	chosen3344, err := dungeon.EntryMaze(def51, func(q uint16) bool { return q == 3344 })
+	if err != nil {
+		t.Fatalf("EntryMaze(D51, Q3344) failed: %v", err)
+	}
+	if len(chosen3344.Pending) != 0 || chosen3344.Index != 4 || chosen3344.Start != ([2]byte{0, 0}) || chosen3344.Boss != ([2]byte{3, 0}) {
+		t.Fatalf("unexpected D51 Q3344 maze: index=%d start=%v boss=%v pending=%v", chosen3344.Index, chosen3344.Start, chosen3344.Boss, chosen3344.Pending)
+	}
+	var bossMap uint32
+	for _, rm := range chosen3344.Rooms {
+		if rm.X == 3 && rm.Y == 0 {
+			bossMap = rm.Map
+			if !rm.Boss {
+				t.Fatalf("expected room (3,0) to have Boss=true: %+v", rm)
+			}
+		}
+	}
+	if bossMap != 76329 {
+		t.Fatalf("expected Q3344 boss room map 76329, got %d", bossMap)
+	}
+	if err := dungeon.CheckEntryRoute(*overlay3344, def51, *chosen3344); err != nil {
+		t.Fatalf("CheckEntryRoute(D51, Q3344) failed: %v", err)
+	}
+
+	// 2. Free route (Maze 0, [boss map] 1 0 1 1 2 0).
+	overlayFree, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, 51, map[uint16]bool{})
+	if err != nil {
+		t.Fatalf("ResolveForSelection(D51, free) failed: %v", err)
+	}
+	chosenFree, err := dungeon.EntryMaze(overlayFree.Dungeons[51], func(uint16) bool { return false })
+	if err != nil {
+		t.Fatalf("EntryMaze(D51, free) failed: %v", err)
+	}
+	if len(chosenFree.Pending) != 0 || chosenFree.Index != 0 {
+		t.Fatalf("unexpected D51 free maze: index=%d pending=%v", chosenFree.Index, chosenFree.Pending)
+	}
+	if err := dungeon.CheckEntryRoute(*overlayFree, overlayFree.Dungeons[51], *chosenFree); err != nil {
+		t.Fatalf("CheckEntryRoute(D51, free) failed: %v", err)
+	}
+}

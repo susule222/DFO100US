@@ -1,0 +1,189 @@
+package catalog
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"dfolan/internal/catalog/pvf"
+)
+
+func dungeonToken(v any) pvf.Token {
+	switch x := v.(type) {
+	case int:
+		return pvf.Token{Type: 0, Value: int32(x)}
+	case string:
+		if len(x) > 0 && x[0] == '[' {
+			return pvf.Token{Type: 3, Text: x}
+		}
+		return pvf.Token{Type: 6, Text: x}
+	default:
+		panic("unsupported token type")
+	}
+}
+
+func makeDungeonScriptRecord(items ...any) ScriptRecord {
+	cells := make([]pvf.Token, 0, len(items))
+	for _, it := range items {
+		cells = append(cells, dungeonToken(it))
+	}
+	return ScriptRecord{Path: "dungeon/test_hamelin.dgn", Cells: cells}
+}
+
+func TestParseDungeonMultiBossCandidatesDeduplicatesRooms(t *testing.T) {
+	rec := makeDungeonScriptRecord(
+		"[minimum required level]", 48,
+		"[basis level]", 50,
+
+		// Maze 0: free route matching VillageOfTemptation.dgn [boss map] 1 0 1 1 2 0
+		"[maze info]",
+		"[size]", 3, 2,
+		"[map specification]",
+		"map", 0, 0, 58901,
+		"map", 0, 1, 58902,
+		"map", 1, 1, 58952, 58908,
+		"map", 2, 0, 58953, 58909,
+		"map", 1, 0, 58954, 58910,
+		"boss", 1, 1, 58911,
+		"boss", 2, 0, 58912,
+		"boss", 1, 0, 58913,
+		"[/map specification]",
+		"[start map]", 0, 0, "[/start map]",
+		"[boss map]", 1, 0, 1, 1, 2, 0, "[/boss map]",
+
+		// Maze 1: Quest 3344 matching VillageOfTemptation.dgn [boss map] 3 0 4 0 3 0
+		"[maze info]",
+		"[quest connection]", 0, 3344, -1,
+		"[size]", 5, 2,
+		"[map specification]",
+		"map", 0, 0, 76320,
+		"map", 1, 0, 76321,
+		"map", 1, 1, 76322,
+		"map", 2, 1, 76323,
+		"map", 3, 1, 76324,
+		"map", 4, 1, 76325,
+		"map", 3, 0, 76327,
+		"map", 4, 0, 76328, 76326,
+		"boss", 3, 0, 76329,
+		"[/map specification]",
+		"[start map]", 0, 0, "[/start map]",
+		"[boss map]", 3, 0, 4, 0, 3, 0, "[/boss map]",
+
+		// Maze 2: odd-length [boss map] must still mark maze Pending.
+		"[maze info]",
+		"[size]", 2, 1,
+		"[map specification]",
+		"map", 0, 0, 90001,
+		"boss", 1, 0, 90002,
+		"[/map specification]",
+		"[start map]", 0, 0, "[/start map]",
+		"[boss map]", 1, 0, 1, "[/boss map]",
+	)
+
+	def, err := ParseDungeon(51, rec)
+	if err != nil {
+		t.Fatalf("ParseDungeon(51) unexpected error: %v", err)
+	}
+	if len(def.Mazes) != 3 {
+		t.Fatalf("expected 3 mazes, got %d", len(def.Mazes))
+	}
+
+	// Maze 0 checks
+	m0 := def.Mazes[0]
+	if len(m0.Pending) != 0 {
+		t.Fatalf("Maze 0 unexpected pending: %v", m0.Pending)
+	}
+	if m0.Boss != ([2]byte{1, 0}) {
+		t.Fatalf("Maze 0 Boss=%v, want [1 0]", m0.Boss)
+	}
+	if len(m0.Rooms) != 5 {
+		t.Fatalf("Maze 0 expected 5 deduplicated rooms, got %d (%+v)", len(m0.Rooms), m0.Rooms)
+	}
+	wantM0 := map[[2]byte]struct {
+		id   uint32
+		boss bool
+	}{
+		{0, 0}: {58901, false},
+		{0, 1}: {58902, false},
+		{1, 1}: {58952, false},
+		{2, 0}: {58953, false},
+		{1, 0}: {58913, true},
+	}
+	for _, rm := range m0.Rooms {
+		w, ok := wantM0[[2]byte{rm.X, rm.Y}]
+		if !ok || rm.Map != w.id || rm.Boss != w.boss {
+			t.Fatalf("Maze 0 room %+v mismatch want %+v", rm, w)
+		}
+	}
+
+	// Maze 1 (Q3344) checks
+	m1 := def.Mazes[1]
+	if len(m1.Pending) != 0 {
+		t.Fatalf("Maze 1 unexpected pending: %v", m1.Pending)
+	}
+	if m1.Quest != 3344 || m1.Boss != ([2]byte{3, 0}) {
+		t.Fatalf("Maze 1 Quest=%d Boss=%v, want Quest=3344 Boss=[3 0]", m1.Quest, m1.Boss)
+	}
+	if len(m1.Rooms) != 8 {
+		t.Fatalf("Maze 1 expected 8 deduplicated rooms, got %d (%+v)", len(m1.Rooms), m1.Rooms)
+	}
+	seenCoords := map[[2]byte]bool{}
+	for _, rm := range m1.Rooms {
+		xy := [2]byte{rm.X, rm.Y}
+		if seenCoords[xy] {
+			t.Fatalf("Maze 1 duplicate room coordinate %v", xy)
+		}
+		seenCoords[xy] = true
+		if xy == ([2]byte{3, 0}) && (rm.Map != 76329 || !rm.Boss) {
+			t.Fatalf("Maze 1 boss room (3,0) got %+v, want Map=76329 Boss=true", rm)
+		}
+		if xy == ([2]byte{4, 0}) && (rm.Map != 76328 || rm.Boss) {
+			t.Fatalf("Maze 1 room (4,0) got %+v, want Map=76328 Boss=false", rm)
+		}
+	}
+
+	// Maze 2 (odd [boss map]) must be Pending.
+	if len(def.Mazes[2].Pending) == 0 {
+		t.Fatalf("expected Maze 2 with odd-length [boss map] to be Pending")
+	}
+}
+
+func TestLoadDungeonsMarksMissingImportedMapPending(t *testing.T) {
+	rec := makeDungeonScriptRecord(
+		"[minimum required level]", 10,
+		"[basis level]", 10,
+		"[maze info]",
+		"[size]", 2, 1,
+		"[map specification]",
+		"map", 0, 0, 91001,
+		"boss", 1, 0, 91002,
+		"[/map specification]",
+		"[start map]", 0, 0, "[/start map]",
+		"[boss map]", 1, 0, "[/boss map]",
+	)
+	cat := DungeonCatalog{
+		Source: pvf.ArchiveSnapshot{Checksum: strings.Repeat("a", 64)},
+		Dungeons: map[uint32]DungeonDefinition{
+			4: {ID: 4, Script: rec},
+		},
+		Maps: map[uint32]ScriptRecord{},
+	}
+	b, err := json.Marshal(cat)
+	if err != nil {
+		t.Fatalf("marshal catalog: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "dungeons.json")
+	if err := os.WriteFile(path, b, 0600); err != nil {
+		t.Fatalf("write catalog: %v", err)
+	}
+	loaded, err := LoadDungeons(path)
+	if err != nil {
+		t.Fatalf("LoadDungeons unexpected error: %v", err)
+	}
+	d := loaded.Dungeons[4]
+	if len(d.Mazes) != 1 || len(d.Mazes[0].Pending) != 1 || d.Mazes[0].Pending[0] != "missing imported map" {
+		t.Fatalf("expected Maze 0 Pending=[missing imported map], got %+v", d.Mazes)
+	}
+}
