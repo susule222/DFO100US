@@ -315,6 +315,16 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 			if len(noti11) != 1+22*int(wantMembers) || noti11[0] != wantMembers {
 				t.Fatalf("invite #%d NOTI 11 len=%d peers=%d want=%d", i, len(noti11), noti11[0], wantMembers)
 			}
+			wantPort := globalPartyP2P().Port()
+			if wantPort == 0 {
+				wantPort = dfoUDPPreferPort
+			}
+			for pi := 0; pi < int(wantMembers); pi++ {
+				row := noti11[1+pi*22 : 1+(pi+1)*22]
+				if gotPort := binary.LittleEndian.Uint16(row[10:12]); gotPort != wantPort {
+					t.Fatalf("invite #%d NOTI 11 peer %d udpPort=%d (LE) want=%d", i, pi, gotPort, wantPort)
+				}
+			}
 			noti9 := pkts[1].Payload
 			if len(noti9) != 52+9*int(wantMembers)+15 {
 				t.Fatalf("invite #%d NOTI 9 len=%d want=%d", i, len(noti9), 52+9*int(wantMembers)+15)
@@ -680,5 +690,153 @@ func TestTownAIPlayerLikeMovementAndDungeonAllies(t *testing.T) {
 	}
 	if roomMonsters[3].Template == 418 || roomMonsters[4].Template == 418 {
 		t.Fatalf("expected upgraded Master/agile AIC template instead of 418, got %d / %d", roomMonsters[3].Template, roomMonsters[4].Template)
+	}
+}
+
+func TestTownAIPathfindingSpacingPOIsAndDirectionalAllies(t *testing.T) {
+	conf := filepath.Join("..", "..", "configs", "us100")
+	charsCat, err := catalog.LoadCharacters(filepath.Join(conf, "characters.generated.json"))
+	if err != nil {
+		t.Fatalf("load characters: %v", err)
+	}
+	worldCat, err := catalog.LoadWorld(filepath.Join(conf, "world.generated.json"))
+	if err != nil {
+		t.Fatalf("load world: %v", err)
+	}
+
+	// 1. Hendon Myre main street vs small alcove rect: nearest boundary must beat closer tiny rect center.
+	hendonWalkable := [][4]int32{
+		{16, 176, 3540, 280}, // main street (center x=1786)
+		{1252, 152, 145, 60}, // small doorway alcove (center x=1324, y<=212)
+	}
+	cx, cy := clampPointToWalkable(hendonWalkable, 1280, 310, nil)
+	if cx != 1280 || cy != 310 {
+		t.Fatalf("clampPointToWalkable snapped (1280, 310) into wrong rect: got (%d, %d)", cx, cy)
+	}
+
+	// 2. Multi-rect L-shaped walkable map: BFS plans a doorway waypoint inside overlap so every step stays inside walkable.
+	lWalkable := [][4]int32{
+		{50, 250, 400, 140},  // lower horizontal corridor
+		{350, 120, 120, 160}, // vertical connector (overlap x=[350..450], y=[250..280])
+		{350, 80, 400, 100},  // upper horizontal balcony (overlap y=[120..180])
+	}
+	path := planWalkablePath(lWalkable, 100, 320, 700, 120, nil)
+	if len(path) < 2 {
+		t.Fatalf("expected multi-segment BFS path across L-shaped rects, got %+v", path)
+	}
+	prevX, prevY := int32(100), int32(320)
+	for i, wp := range path {
+		if !segmentInsideWalkable(lWalkable, prevX, prevY, int32(wp[0]), int32(wp[1])) {
+			t.Fatalf("BFS segment %d (%d,%d)->(%d,%d) left walkable", i, prevX, prevY, wp[0], wp[1])
+		}
+		prevX, prevY = int32(wp[0]), int32(wp[1])
+	}
+
+	// 3. Anti-clumping spawn, POI extraction, zero start teleport, and moving AIs always finish cleanly.
+	mgr := newTownAIManager(nil, charsCat, 13579)
+	if hm, ok := worldCat.Areas[catalog.AreaKey(39, 0)]; ok {
+		pois := extractAreaPOIs(hm)
+		if len(pois) < 2 {
+			t.Fatalf("expected Hendon Myre NPC/portal POIs >= 2, got %d", len(pois))
+		}
+		mgr.SetAreaPOIs(39, 0, pois)
+	}
+	cfg := events.TownAIPolicy{
+		Enabled:          true,
+		AreaPopulation:   10,
+		MovementEnabled:  true,
+		MaxMovingPerTick: 3,
+		MinLevel:         30,
+		MaxLevel:         95,
+	}
+	pop := mgr.EnsureAreaPopulationWithConfig(39, 0, 1500, 300, hendonWalkable, false, nil, cfg)
+	if len(pop) != 10 {
+		t.Fatalf("pop = %d, want 10", len(pop))
+	}
+	for i := 0; i < len(pop); i++ {
+		for j := i + 1; j < len(pop); j++ {
+			dx := int32(pop[i].X) - int32(pop[j].X)
+			dy := int32(pop[i].Y) - int32(pop[j].Y)
+			if dx*dx+dy*dy < 24*24 {
+				t.Fatalf("AI spawn %d (%d,%d) and %d (%d,%d) clumped together", i, pop[i].X, pop[i].Y, j, pop[j].X, pop[j].Y)
+			}
+		}
+	}
+	now := time.Now().Add(time.Minute)
+	for _, ai := range pop {
+		ai.NextMoveAt = 0
+		ai.PauseUntil = 0
+	}
+	startSnap := make(map[uint16][2]uint16, len(pop))
+	for _, ai := range pop {
+		startSnap[ai.ActorID] = [2]uint16{ai.X, ai.Y}
+	}
+	firstTick := mgr.TickMovementWithPlayer(39, 0, hendonWalkable, false, nil, true, 1500, 300, now, cfg)
+	if len(firstTick) == 0 || len(firstTick) > cfg.MaxMovingPerTick {
+		t.Fatalf("firstTick packets = %d, want 1..%d", len(firstTick), cfg.MaxMovingPerTick)
+	}
+	var startedIDs []uint16
+	for _, pkt := range firstTick {
+		actor := binary.LittleEndian.Uint16(pkt.Payload[0:2])
+		wx := binary.LittleEndian.Uint16(pkt.Payload[2:4])
+		wy := binary.LittleEndian.Uint16(pkt.Payload[4:6])
+		orig := startSnap[actor]
+		if wx != orig[0] || wy != orig[1] {
+			t.Fatalf("AI %d jumped on start: emitted (%d,%d), expected current (%d,%d)", actor, wx, wy, orig[0], orig[1])
+		}
+		startedIDs = append(startedIDs, actor)
+	}
+	// Advance time with a tiny MaxMovingPerTick=1 to prove already-moving AIs still finish & emit stop frames cleanly.
+	cfgOne := cfg
+	cfgOne.MaxMovingPerTick = 1
+	stopped := make(map[uint16]bool)
+	for step := 1; step <= 45; step++ {
+		pkts := mgr.TickMovementWithPlayer(39, 0, hendonWalkable, false, nil, true, 1500, 300, now.Add(time.Duration(step)*300*time.Millisecond), cfgOne)
+		for _, pkt := range pkts {
+			if pkt.Payload[6] == 1 {
+				stopped[binary.LittleEndian.Uint16(pkt.Payload[0:2])] = true
+			}
+		}
+	}
+	for _, aid := range startedIDs {
+		if !stopped[aid] {
+			t.Fatalf("moving AI %d was stranded and never emitted stop packet", aid)
+		}
+	}
+
+	// 4. Heading-aware town party follow: walking left puts teammates to the right (+X).
+	follower := pop[0]
+	follower.X, follower.Y, follower.Moving, follower.NextMoveAt = 600, 300, false, 0
+	mgr.TickPartyFollow(39, 0, hendonWalkable, []uint16{follower.ActorID}, 600, 300, now.Add(20*time.Second), cfg)
+	followLeft := mgr.TickPartyFollow(39, 0, hendonWalkable, []uint16{follower.ActorID}, 520, 300, now.Add(21*time.Second), cfg)
+	if len(followLeft) == 0 || follower.TargetX <= 520 {
+		t.Fatalf("expected party follower to trail behind (+X) when player moves left, got TargetX=%d pkts=%d", follower.TargetX, len(followLeft))
+	}
+
+	// 5. Directional dungeon ally spawning: East entry picks highest non-negative non-boss SpawnX and applies BasisLevel floor.
+	lowAlly := pop[1]
+	lowAlly.Level = 20
+	w := &worldSession{}
+	st := w.aiState()
+	st.townAI = mgr
+	st.party = []uint16{lowAlly.ActorID, pop[2].ActorID}
+	roomMonsters := []protocol.DungeonMonster{
+		{Entity: 100, SourceIndex: 0, Rank: 3, SpawnX: -155}, // off-screen dummy boss (must be skipped)
+		{Entity: 101, SourceIndex: 1, Rank: 0, SpawnX: 120},
+		{Entity: 102, SourceIndex: 2, Rank: 0, SpawnX: 480},
+		{Entity: 103, SourceIndex: 3, Rank: 0, SpawnX: 620},
+		{Entity: 104, SourceIndex: 4, Rank: 3, SpawnX: 700}, // boss anchor (normal anchors preferred)
+	}
+	spawnedEast := w.appendAIAlliesForRoomWithContext(roomMonsters, -1, 55)
+	if len(spawnedEast) != len(roomMonsters)+2 {
+		t.Fatalf("spawnedEast len = %d, want %d", len(spawnedEast), len(roomMonsters)+2)
+	}
+	ally0 := spawnedEast[len(roomMonsters)]
+	ally1 := spawnedEast[len(roomMonsters)+1]
+	if ally0.SourceIndex != 3 || ally1.SourceIndex != 2 {
+		t.Fatalf("East-entry ally SourceIndices = [%d, %d], want [3 (x=620), 2 (x=480)]", ally0.SourceIndex, ally1.SourceIndex)
+	}
+	if ally0.Level != 55 {
+		t.Fatalf("Lv.20 ally scaled level = %d, want basisLevel 55", ally0.Level)
 	}
 }

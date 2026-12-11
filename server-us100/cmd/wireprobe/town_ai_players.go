@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"sort"
 	"strings"
@@ -269,6 +270,20 @@ var aiInspectSlotTags = []struct {
 	{25, "[earring]", []uint32{100390006, 100390026, 100390323}},
 }
 
+const (
+	aiBehaviorIdle uint8 = iota
+	aiBehaviorStroll
+	aiBehaviorVisitNPC
+	aiBehaviorGateApproach
+	aiBehaviorMicroShift
+)
+
+type townAreaPOI struct {
+	X    uint16
+	Y    uint16
+	Kind byte // 1=npc, 2=portal
+}
+
 type townAIPlayer struct {
 	ActorID     uint16
 	Name        string
@@ -286,23 +301,33 @@ type townAIPlayer struct {
 	Y           uint16
 	TargetX     uint16
 	TargetY     uint16
+	Waypoints   [][2]uint16
 	Moving      bool
+	Motion      byte
 	MoveSpeed   uint16
+	ActiveSpeed uint16
+	LastMoveMs  int64
+	LastSyncMs  int64
+	Behavior    byte
 	PauseUntil  int64
 	Flags       [3]byte
 	NextMoveAt  int64
 }
 
 type townAIManager struct {
-	rng        *rand.Rand
-	usedNames  map[string]bool
-	byID       map[uint16]*townAIPlayer
-	areaRoster map[uint64][]*townAIPlayer // aiAreaKey(town, area) -> roster
-	nextActor  uint16
-	weapons    map[byte][]aiWeaponCandidate
-	gearBySlot map[uint16][]aiWeaponCandidate
-	titles     []uint32
-	profCat    catalog.Characters
+	rng              *rand.Rand
+	usedNames        map[string]bool
+	byID             map[uint16]*townAIPlayer
+	areaRoster       map[uint64][]*townAIPlayer // aiAreaKey(town, area) -> roster
+	areaPOIs         map[uint64][]townAreaPOI
+	nextActor        uint16
+	weapons          map[byte][]aiWeaponCandidate
+	gearBySlot       map[uint16][]aiWeaponCandidate
+	titles           []uint32
+	profCat          catalog.Characters
+	playerDirX       int32
+	lastPlayerX      uint16
+	hasLastPlayerPos bool
 }
 
 func newTownAIManager(eqCat *inventory.EquipmentCatalog, profCat catalog.Characters, seed int64) *townAIManager {
@@ -314,13 +339,35 @@ func newTownAIManager(eqCat *inventory.EquipmentCatalog, profCat catalog.Charact
 		usedNames:  make(map[string]bool),
 		byID:       make(map[uint16]*townAIPlayer),
 		areaRoster: make(map[uint64][]*townAIPlayer),
+		areaPOIs:   make(map[uint64][]townAreaPOI),
 		nextActor:  townAIActorBase,
 		weapons:    make(map[byte][]aiWeaponCandidate, 16),
 		gearBySlot: make(map[uint16][]aiWeaponCandidate, len(aiInspectSlotTags)),
 		profCat:    profCat,
+		playerDirX: 1,
 	}
 	m.initEquipmentPools(eqCat)
 	return m
+}
+
+func (m *townAIManager) HasAreaPOIs(town, area uint32) bool {
+	if m == nil || m.areaPOIs == nil {
+		return false
+	}
+	_, ok := m.areaPOIs[aiAreaKey(town, area)]
+	return ok
+}
+
+func (m *townAIManager) SetAreaPOIs(town, area uint32, pois []townAreaPOI) {
+	if m == nil {
+		return
+	}
+	if m.areaPOIs == nil {
+		m.areaPOIs = make(map[uint64][]townAreaPOI)
+	}
+	cp := make([]townAreaPOI, len(pois))
+	copy(cp, pois)
+	m.areaPOIs[aiAreaKey(town, area)] = cp
 }
 
 func (m *townAIManager) initEquipmentPools(eqCat *inventory.EquipmentCatalog) {
@@ -563,7 +610,9 @@ func (m *townAIManager) spawnRandomAIWithLevelRange(town, area uint32, x, y uint
 		Y:           y,
 		TargetX:     x,
 		TargetY:     y,
+		Motion:      1,
 		MoveSpeed:   moveSpeed,
+		ActiveSpeed: moveSpeed,
 		Flags:       [3]byte{0, 1, 1},
 		NextMoveAt:  time.Now().UnixMilli() + int64(400+m.rng.Intn(1400)),
 	}
@@ -599,6 +648,137 @@ func aiAreaKey(town, area uint32) uint64 {
 	return uint64(town)<<32 | uint64(area)
 }
 
+func rectSafeBounds(r [4]int32) (minX, minY, maxX, maxY int32) {
+	minX = r[0] + 16
+	maxX = r[0] + r[2] - 16
+	if minX > maxX {
+		minX = r[0] + r[2]/2
+		maxX = minX
+	}
+	minY = r[1] + 10
+	maxY = r[1] + r[3] - 10
+	if minY > maxY {
+		minY = r[1] + r[3]/2
+		maxY = minY
+	}
+	if minX < 0 {
+		minX = 0
+	}
+	if maxX < minX {
+		maxX = minX
+	}
+	if minY < 0 {
+		minY = 0
+	}
+	if maxY < minY {
+		maxY = minY
+	}
+	return minX, minY, maxX, maxY
+}
+
+func pointDistSqToRect(r [4]int32, x, y int32) (int64, int32, int32) {
+	minX, minY, maxX, maxY := rectSafeBounds(r)
+	cx := x
+	if cx < minX {
+		cx = minX
+	} else if cx > maxX {
+		cx = maxX
+	}
+	cy := y
+	if cy < minY {
+		cy = minY
+	} else if cy > maxY {
+		cy = maxY
+	}
+	dx := int64(x - cx)
+	dy := int64(y - cy)
+	return dx*dx + dy*dy, cx, cy
+}
+
+func nearestWalkableRectIndex(walkable [][4]int32, x, y int32) (int, int32, int32) {
+	bestIdx := -1
+	bestDist := int64(1 << 62)
+	bestArea := int64(-1)
+	bestX, bestY := x, y
+	for i, r := range walkable {
+		if r[2] <= 0 || r[3] <= 0 {
+			continue
+		}
+		dist, cx, cy := pointDistSqToRect(r, x, y)
+		area := int64(r[2]) * int64(r[3])
+		if dist < bestDist || (dist == bestDist && area > bestArea) {
+			bestIdx = i
+			bestDist = dist
+			bestArea = area
+			bestX, bestY = cx, cy
+		}
+	}
+	return bestIdx, bestX, bestY
+}
+
+func pointInWalkable(walkable [][4]int32, x, y int32) bool {
+	if len(walkable) == 0 {
+		return true
+	}
+	for _, r := range walkable {
+		if r[2] <= 0 || r[3] <= 0 {
+			continue
+		}
+		if x >= r[0] && x <= r[0]+r[2] && y >= r[1] && y <= r[1]+r[3] {
+			return true
+		}
+	}
+	return false
+}
+
+func segmentInsideWalkable(walkable [][4]int32, x0, y0, x1, y1 int32) bool {
+	if len(walkable) == 0 {
+		return true
+	}
+	dx := float64(x1 - x0)
+	dy := float64(y1 - y0)
+	dist := math.Hypot(dx, dy)
+	steps := int(dist / 20.0)
+	if steps < 1 {
+		steps = 1
+	}
+	for s := 0; s <= steps; s++ {
+		t := float64(s) / float64(steps)
+		px := int32(math.Round(float64(x0) + dx*t))
+		py := int32(math.Round(float64(y0) + dy*t))
+		if !pointInWalkable(walkable, px, py) {
+			return false
+		}
+	}
+	return true
+}
+
+func rectsOverlapWithTol(a, b [4]int32, tol int32) (bool, int32, int32) {
+	if a[2] <= 0 || a[3] <= 0 || b[2] <= 0 || b[3] <= 0 {
+		return false, 0, 0
+	}
+	ax0, ay0, ax1, ay1 := a[0]-tol, a[1]-tol, a[0]+a[2]+tol, a[1]+a[3]+tol
+	bx0, by0, bx1, by1 := b[0]-tol, b[1]-tol, b[0]+b[2]+tol, b[1]+b[3]+tol
+	ox0, oy0 := ax0, ay0
+	if bx0 > ox0 {
+		ox0 = bx0
+	}
+	if by0 > oy0 {
+		oy0 = by0
+	}
+	ox1, oy1 := ax1, ay1
+	if bx1 < ox1 {
+		ox1 = bx1
+	}
+	if by1 < oy1 {
+		oy1 = by1
+	}
+	if ox0 > ox1 || oy0 > oy1 {
+		return false, 0, 0
+	}
+	return true, (ox0 + ox1) / 2, (oy0 + oy1) / 2
+}
+
 func clampPointToWalkable(walkable [][4]int32, x, y int32, rng *rand.Rand) (uint16, uint16) {
 	if len(walkable) == 0 {
 		if x < 60 {
@@ -609,52 +789,15 @@ func clampPointToWalkable(walkable [][4]int32, x, y int32, rng *rand.Rand) (uint
 		}
 		return uint16(x), uint16(y)
 	}
-	bestRect := walkable[0]
-	bestDist := int64(1 << 60)
-	for _, r := range walkable {
-		if r[2] <= 0 || r[3] <= 0 {
-			continue
+	idx, px, py := nearestWalkableRectIndex(walkable, x, y)
+	if idx < 0 {
+		if x < 60 {
+			x = 60
 		}
-		cx := int64(r[0]) + int64(r[2])/2
-		cy := int64(r[1]) + int64(r[3])/2
-		dx := int64(x) - cx
-		dy := int64(y) - cy
-		dist := dx*dx + dy*dy
-		if dist < bestDist {
-			bestDist = dist
-			bestRect = r
+		if y < 60 {
+			y = 60
 		}
-	}
-	minX := bestRect[0] + 12
-	maxX := bestRect[0] + bestRect[2] - 12
-	if minX > maxX {
-		minX = bestRect[0] + bestRect[2]/2
-		maxX = minX
-	}
-	minY := bestRect[1] + 6
-	maxY := bestRect[1] + bestRect[3] - 6
-	if minY > maxY {
-		minY = bestRect[1] + bestRect[3]/2
-		maxY = minY
-	}
-	px := x
-	if px < minX {
-		px = minX
-	} else if px > maxX {
-		px = maxX
-	}
-	py := y
-	if py < minY {
-		py = minY
-	} else if py > maxY {
-		py = maxY
-	}
-	if rng != nil && maxX > minX && x == px {
-		// Slight scatter if exact landing matched center
-		span := maxX - minX
-		if span > 120 {
-			px = minX + rng.Int31n(span)
-		}
+		return uint16(x), uint16(y)
 	}
 	if px < 0 {
 		px = 0
@@ -665,69 +808,218 @@ func clampPointToWalkable(walkable [][4]int32, x, y int32, rng *rand.Rand) (uint
 	return uint16(px), uint16(py)
 }
 
-func scatterPointAroundPlayer(walkable [][4]int32, playerX, playerY uint16, idx int, rng *rand.Rand) (uint16, uint16) {
-	if idx >= 6 && len(walkable) > 0 {
-		var valid [][4]int32
-		for _, r := range walkable {
-			if r[2] > 0 && r[3] > 0 {
-				valid = append(valid, r)
-			}
-		}
-		if len(valid) > 0 {
-			r := valid[idx%len(valid)]
-			minX := r[0] + 12
-			maxX := r[0] + r[2] - 12
-			if minX > maxX {
-				minX = r[0] + r[2]/2
-				maxX = minX
-			}
-			minY := r[1] + 6
-			maxY := r[1] + r[3] - 6
-			if minY > maxY {
-				minY = r[1] + r[3]/2
-				maxY = minY
-			}
-			var px, py int32
-			if rng != nil && maxX > minX {
-				px = minX + rng.Int31n(maxX-minX+1)
-			} else {
-				px = minX + (maxX-minX)*int32((idx%7)+1)/8
-			}
-			if rng != nil && maxY > minY {
-				py = minY + rng.Int31n(maxY-minY+1)
-			} else {
-				py = minY + (maxY-minY)*int32((idx%5)+1)/6
-			}
-			if px < 0 {
-				px = 0
-			}
-			if py < 0 {
-				py = 0
-			}
-			return uint16(px), uint16(py)
+func minSeparationScore(x, y uint16, others [][2]uint16) int64 {
+	if len(others) == 0 {
+		return 1 << 40
+	}
+	minDist := int64(1 << 60)
+	for _, o := range others {
+		dx := int64(x) - int64(o[0])
+		dy := (int64(y) - int64(o[1])) * 2
+		d := dx*dx + dy*dy
+		if d < minDist {
+			minDist = d
 		}
 	}
-	offsetsX := [...]int32{-160, -85, 85, 165, -220, 220}
-	offsetsY := [...]int32{-18, 22, -20, 18, 26, -24}
-	ox := offsetsX[idx%len(offsetsX)]
-	oy := offsetsY[idx%len(offsetsY)]
+	return minDist
+}
+
+func sampleAreaWeightedRectPoint(walkable [][4]int32, rng *rand.Rand) (int32, int32, bool) {
+	var valid [][4]int32
+	var totalArea int64
+	for _, r := range walkable {
+		if r[2] > 0 && r[3] > 0 {
+			valid = append(valid, r)
+			totalArea += int64(r[2]) * int64(r[3])
+		}
+	}
+	if len(valid) == 0 || totalArea <= 0 {
+		return 0, 0, false
+	}
+	chosen := valid[0]
+	if rng != nil && len(valid) > 1 {
+		pick := rng.Int63n(totalArea)
+		var acc int64
+		for _, r := range valid {
+			acc += int64(r[2]) * int64(r[3])
+			if pick < acc {
+				chosen = r
+				break
+			}
+		}
+	}
+	minX, minY, maxX, maxY := rectSafeBounds(chosen)
+	px := minX
+	py := minY
 	if rng != nil {
-		ox += rng.Int31n(41) - 20
-		oy += rng.Int31n(19) - 9
+		if maxX > minX {
+			px = minX + rng.Int31n(maxX-minX+1)
+		}
+		if maxY > minY {
+			py = minY + rng.Int31n(maxY-minY+1)
+		}
+	} else {
+		px = (minX + maxX) / 2
+		py = (minY + maxY) / 2
 	}
-	tx := int32(playerX) + ox
-	ty := int32(playerY) + oy
-	if len(walkable) > 0 {
-		// Only pick from walkable without extra rng scatter over our chosen offset
-		return clampPointToWalkable(walkable, tx, ty, nil)
+	return px, py, true
+}
+
+func pickSpacedSpawn(walkable [][4]int32, playerX, playerY uint16, occupied [][2]uint16, idx int, rng *rand.Rand) (uint16, uint16) {
+	var bestX, bestY uint16
+	bestScore := int64(-1)
+	for attempt := 0; attempt < 8; attempt++ {
+		var candX, candY int32
+		if idx < 4 && (attempt < 5 || len(walkable) == 0) {
+			angles := []int32{-220, -140, 140, 230, -310, 310}
+			ox := angles[(idx+attempt)%len(angles)]
+			oy := int32(((idx+attempt)%5)-2) * 18
+			if rng != nil {
+				ox += rng.Int31n(81) - 40
+				oy += rng.Int31n(31) - 15
+			}
+			candX = int32(playerX) + ox
+			candY = int32(playerY) + oy
+		} else if wx, wy, ok := sampleAreaWeightedRectPoint(walkable, rng); ok {
+			candX, candY = wx, wy
+		} else {
+			candX = int32(playerX) + int32(idx*45)
+			candY = int32(playerY)
+		}
+		ux, uy := clampPointToWalkable(walkable, candX, candY, nil)
+		score := minSeparationScore(ux, uy, occupied)
+		if idx < 4 {
+			dx := int64(ux) - int64(playerX)
+			if dx < 0 {
+				dx = -dx
+			}
+			if dx >= 100 && dx <= 380 {
+				score += 4000
+			}
+		}
+		if score > bestScore {
+			bestScore = score
+			bestX, bestY = ux, uy
+		}
+		if score >= 70*70 {
+			break
+		}
 	}
-	if tx < 80 {
-		tx = 80
+	return bestX, bestY
+}
+
+func scatterPointAroundPlayer(walkable [][4]int32, playerX, playerY uint16, idx int, rng *rand.Rand) (uint16, uint16) {
+	return pickSpacedSpawn(walkable, playerX, playerY, [][2]uint16{{playerX, playerY}}, idx, rng)
+}
+
+func planWalkablePath(walkable [][4]int32, sx, sy, tx, ty uint16, rng *rand.Rand) [][2]uint16 {
+	tx, ty = clampPointToWalkable(walkable, int32(tx), int32(ty), nil)
+	if sx == tx && sy == ty {
+		return nil
 	}
-	if ty < 120 {
-		ty = 120
+	dx := int32(tx) - int32(sx)
+	dy := int32(ty) - int32(sy)
+	absDX := dx
+	if absDX < 0 {
+		absDX = -absDX
 	}
-	return uint16(tx), uint16(ty)
+	absDY := dy
+	if absDY < 0 {
+		absDY = -absDY
+	}
+
+	if segmentInsideWalkable(walkable, int32(sx), int32(sy), int32(tx), int32(ty)) {
+		// Decompose longer off-axis walks into two human-like arrow-key segments
+		// (diagonal until Y/X aligns, or horizontal run then diagonal turn).
+		if absDX > 44 && absDY > 18 && absDX > 2*absDY+16 {
+			signX := int32(1)
+			if dx < 0 {
+				signX = -1
+			}
+			diagSpan := 2 * absDY
+			var bx, by int32
+			if rng != nil && rng.Intn(2) == 0 {
+				bx = int32(sx) + signX*diagSpan
+				by = int32(ty)
+			} else {
+				bx = int32(tx) - signX*diagSpan
+				by = int32(sy)
+			}
+			cbx, cby := clampPointToWalkable(walkable, bx, by, nil)
+			if (cbx != sx || cby != sy) && (cbx != tx || cby != ty) &&
+				segmentInsideWalkable(walkable, int32(sx), int32(sy), int32(cbx), int32(cby)) &&
+				segmentInsideWalkable(walkable, int32(cbx), int32(cby), int32(tx), int32(ty)) {
+				return [][2]uint16{{cbx, cby}, {tx, ty}}
+			}
+		}
+		return [][2]uint16{{tx, ty}}
+	}
+
+	startIdx, _, _ := nearestWalkableRectIndex(walkable, int32(sx), int32(sy))
+	endIdx, _, _ := nearestWalkableRectIndex(walkable, int32(tx), int32(ty))
+	if startIdx < 0 || endIdx < 0 || startIdx == endIdx {
+		return [][2]uint16{{tx, ty}}
+	}
+
+	n := len(walkable)
+	parent := make([]int, n)
+	for i := range parent {
+		parent[i] = -1
+	}
+	parent[startIdx] = startIdx
+	queue := []int{startIdx}
+	found := false
+	for len(queue) > 0 && !found {
+		u := queue[0]
+		queue = queue[1:]
+		for v := 0; v < n; v++ {
+			if parent[v] != -1 {
+				continue
+			}
+			if ok, _, _ := rectsOverlapWithTol(walkable[u], walkable[v], 6); ok {
+				parent[v] = u
+				if v == endIdx {
+					found = true
+					break
+				}
+				queue = append(queue, v)
+			}
+		}
+	}
+	if !found {
+		// Target sits on a disconnected island; clamp inside current rect.
+		_, cx, cy := pointDistSqToRect(walkable[startIdx], int32(tx), int32(ty))
+		if uint16(cx) == sx && uint16(cy) == sy {
+			return nil
+		}
+		return [][2]uint16{{uint16(cx), uint16(cy)}}
+	}
+
+	var chain []int
+	for cur := endIdx; cur != startIdx; cur = parent[cur] {
+		chain = append(chain, cur)
+	}
+	chain = append(chain, startIdx)
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+
+	var pts [][2]uint16
+	for i := 0; i+1 < len(chain); i++ {
+		_, mx, my := rectsOverlapWithTol(walkable[chain[i]], walkable[chain[i+1]], 6)
+		if rng != nil {
+			mx += rng.Int31n(17) - 8
+			my += rng.Int31n(9) - 4
+		}
+		wx, wy := clampPointToWalkable(walkable, mx, my, nil)
+		if (len(pts) == 0 || pts[len(pts)-1] != [2]uint16{wx, wy}) && (wx != sx || wy != sy) {
+			pts = append(pts, [2]uint16{wx, wy})
+		}
+	}
+	if len(pts) == 0 || pts[len(pts)-1] != [2]uint16{tx, ty} {
+		pts = append(pts, [2]uint16{tx, ty})
+	}
+	return pts
 }
 
 // EnsureAreaPopulation populates the current town area with AI party members
@@ -750,12 +1042,18 @@ func (m *townAIManager) EnsureAreaPopulationWithConfig(town, area uint32, player
 			continue
 		}
 		if ai.Town != town || ai.Area != area {
-			x, y := scatterPointAroundPlayer(walkable, playerX, playerY, i, m.rng)
+			occupied := [][2]uint16{{playerX, playerY}}
+			for _, v := range visible {
+				if v != nil {
+					occupied = append(occupied, [2]uint16{v.X, v.Y})
+				}
+			}
+			x, y := pickSpacedSpawn(walkable, playerX, playerY, occupied, i, m.rng)
 			ai.Town, ai.Area, ai.X, ai.Y = town, area, x, y
-			ai.TargetX, ai.TargetY, ai.Moving, ai.PauseUntil = x, y, false, 0
+			ai.TargetX, ai.TargetY, ai.Waypoints, ai.Moving, ai.Motion, ai.PauseUntil = x, y, nil, false, 1, 0
 		} else {
 			ai.X, ai.Y = clampPointToWalkable(walkable, int32(ai.X), int32(ai.Y), nil)
-			ai.TargetX, ai.TargetY, ai.Moving = ai.X, ai.Y, false
+			ai.TargetX, ai.TargetY, ai.Waypoints, ai.Moving, ai.Motion = ai.X, ai.Y, nil, false, 1
 		}
 		seen[aid] = true
 		visible = append(visible, ai)
@@ -797,7 +1095,14 @@ func (m *townAIManager) EnsureAreaPopulationWithConfig(town, area uint32, player
 		kept = append(kept, ai)
 	}
 	for len(visible) < target {
-		x, y := scatterPointAroundPlayer(walkable, playerX, playerY, len(visible), m.rng)
+		occupied := make([][2]uint16, 0, 1+len(visible))
+		occupied = append(occupied, [2]uint16{playerX, playerY})
+		for _, v := range visible {
+			if v != nil {
+				occupied = append(occupied, [2]uint16{v.X, v.Y})
+			}
+		}
+		x, y := pickSpacedSpawn(walkable, playerX, playerY, occupied, len(visible), m.rng)
 		ai := m.spawnRandomAIWithLevelRange(town, area, x, y, cfg.MinLevel, cfg.MaxLevel)
 		kept = append(kept, ai)
 		seen[ai.ActorID] = true
@@ -831,6 +1136,25 @@ func (m *townAIManager) VisibleInArea(town, area uint32, isSeriaRoom bool, party
 	return out
 }
 
+func (m *townAIManager) BasicPacket(ai *townAIPlayer, channelCtx [2]byte) ([]byte, error) {
+	if ai == nil || ai.ActorID == 0 || ai.ActorID == 0xffff {
+		return nil, fmt.Errorf("invalid town ai inspect target")
+	}
+	return protocol.UserInfoBasicProbe(protocol.EntryBasicProbe{
+		ActorServerID: ai.ActorID,
+		Context:       channelCtx,
+		Fame:          ai.Fame,
+		Character: protocol.CharacterRow{
+			Name:        ai.Name,
+			Profession:  ai.Profession,
+			Advancement: ai.Advancement,
+			Awakening:   ai.Awakening,
+			Level:       ai.Level,
+			Equipment:   ai.Equipment,
+		},
+	})
+}
+
 func (m *townAIManager) UserInfoPackets(players []*townAIPlayer, channelCtx [2]byte) ([]outboundPacket, error) {
 	if len(players) == 0 {
 		return nil, nil
@@ -840,19 +1164,7 @@ func (m *townAIManager) UserInfoPackets(players []*townAIPlayer, channelCtx [2]b
 		if ai == nil {
 			continue
 		}
-		payload, err := protocol.UserInfoBasicProbe(protocol.EntryBasicProbe{
-			ActorServerID: ai.ActorID,
-			Context:       channelCtx,
-			Fame:          ai.Fame,
-			Character: protocol.CharacterRow{
-				Name:        ai.Name,
-				Profession:  ai.Profession,
-				Advancement: ai.Advancement,
-				Awakening:   ai.Awakening,
-				Level:       ai.Level,
-				Equipment:   ai.Equipment,
-			},
-		})
+		payload, err := m.BasicPacket(ai, channelCtx)
 		if err != nil {
 			return nil, fmt.Errorf("town ai userinfo %d (%s): %w", ai.ActorID, ai.Name, err)
 		}
@@ -861,12 +1173,7 @@ func (m *townAIManager) UserInfoPackets(players []*townAIPlayer, channelCtx [2]b
 	return out, nil
 }
 
-// AdditionPacket encodes NOTI 2 Mode 1 (detailed stats + all worn gear slots)
-// so InspectUI::OnReady opens the full AI character info & equipment dialog.
-func (m *townAIManager) AdditionPacket(ai *townAIPlayer, channelCtx [2]byte) (outboundPacket, error) {
-	if ai == nil || ai.ActorID == 0 || ai.ActorID == 0xffff {
-		return outboundPacket{}, fmt.Errorf("invalid town ai inspect target")
-	}
+func aiInspectData(ai *townAIPlayer) (protocol.EntryAdditionBlock, []byte) {
 	lv := int(ai.Level)
 	if lv < 1 {
 		lv = 1
@@ -898,12 +1205,42 @@ func (m *townAIManager) AdditionPacket(ai *townAIPlayer, channelCtx [2]byte) (ou
 		Experience: uint64(lv) * 10000,
 		Value19:    ai.Fame,
 	}
-	payload, err := protocol.UserInfoAdditionWithWornUS224(ai.ActorID, block, blob.Bytes(), [2][]protocol.EntrySkill{}, ai.Worn)
+	return block, blob.Bytes()
+}
+
+// AdditionPacket encodes NOTI 2 Mode 1 (detailed stats + all worn gear slots)
+// so InspectUI::OnReady opens the full AI character info & equipment dialog.
+func (m *townAIManager) AdditionPacket(ai *townAIPlayer, channelCtx [2]byte) (outboundPacket, error) {
+	if ai == nil || ai.ActorID == 0 || ai.ActorID == 0xffff {
+		return outboundPacket{}, fmt.Errorf("invalid town ai inspect target")
+	}
+	block, blob := aiInspectData(ai)
+	payload, err := protocol.UserInfoAdditionWithWornUS224(ai.ActorID, block, blob, [2][]protocol.EntrySkill{}, ai.Worn)
 	if err != nil {
 		return outboundPacket{}, fmt.Errorf("town ai addition %d (%s): %w", ai.ActorID, ai.Name, err)
 	}
 	return outboundPacket{
 		Name:    "town_ai_addition",
+		Kind:    0,
+		ID:      2,
+		Payload: protocol.WithUserInfoContext(payload, channelCtx),
+	}, nil
+}
+
+// InspectMode3Packet encodes NOTI 2 Mode 3 (popup menu "角色信息" via CMD 8 mode 3)
+// with stats, worn equipment, and Explorer Club name for a Town AI player.
+func (m *townAIManager) InspectMode3Packet(ai *townAIPlayer, channelCtx [2]byte) (outboundPacket, error) {
+	if ai == nil || ai.ActorID == 0 || ai.ActorID == 0xffff {
+		return outboundPacket{}, fmt.Errorf("invalid town ai inspect target")
+	}
+	block, blob := aiInspectData(ai)
+	clubName := protocol.SanitizeWireASCII(ai.Name+"Club", 31)
+	payload, err := protocol.UserInfoInspectMode3US224(ai.ActorID, block, blob, [2][]protocol.EntrySkill{}, ai.Worn, clubName)
+	if err != nil {
+		return outboundPacket{}, fmt.Errorf("town ai inspect mode 3 %d (%s): %w", ai.ActorID, ai.Name, err)
+	}
+	return outboundPacket{
+		Name:    "town_ai_inspect_mode3",
 		Kind:    0,
 		ID:      2,
 		Payload: protocol.WithUserInfoContext(payload, channelCtx),
@@ -983,108 +1320,369 @@ func clampStepDelta(delta, maxAbs int32) int32 {
 
 func pickAmbientWaypoint(rng *rand.Rand, walkable [][4]int32, x, y uint16) (uint16, uint16) {
 	if rng == nil {
-		return x, y
+		return clampPointToWalkable(walkable, int32(x), int32(y), nil)
 	}
-	dx := int32(110 + rng.Intn(155))
+	if rng.Intn(2) == 0 {
+		if wx, wy, ok := sampleAreaWeightedRectPoint(walkable, rng); ok {
+			return uint16(wx), uint16(wy)
+		}
+	}
+	dx := int32(120 + rng.Intn(200))
 	if rng.Intn(2) == 0 {
 		dx = -dx
 	}
-	dy := int32(rng.Intn(96)) - 48
-	if len(walkable) > 0 && rng.Intn(3) == 0 {
-		rect := walkable[rng.Intn(len(walkable))]
-		if rect[2] > 0 && rect[3] > 0 {
-			tx := rect[0] + rng.Int31n(rect[2])
-			ty := rect[1] + rng.Int31n(rect[3])
-			return clampPointToWalkable(walkable, tx, ty, nil)
-		}
-	}
+	dy := int32(rng.Intn(110)) - 55
 	return clampPointToWalkable(walkable, int32(x)+dx, int32(y)+dy, nil)
 }
 
-func stepAITowardTarget(walkable [][4]int32, ai *townAIPlayer, maxStepX, maxStepY int32, speed uint16, nowMs int64, rng *rand.Rand) (outboundPacket, bool) {
+func ambientPauseDurationMs(behavior byte, rng *rand.Rand) int64 {
+	if rng == nil {
+		return 2000
+	}
+	switch behavior {
+	case aiBehaviorVisitNPC:
+		return int64(3800 + rng.Intn(4700))
+	case aiBehaviorGateApproach:
+		return int64(2800 + rng.Intn(3400))
+	case aiBehaviorMicroShift:
+		return int64(1600 + rng.Intn(2000))
+	default:
+		if rng.Intn(5) == 0 {
+			return int64(7500 + rng.Intn(5500))
+		}
+		return int64(1800 + rng.Intn(3000))
+	}
+}
+
+func pickAmbientDestination(rng *rand.Rand, walkable [][4]int32, pois []townAreaPOI, occupied [][2]uint16, ai *townAIPlayer) (uint16, uint16, uint16, byte) {
+	if rng == nil || ai == nil {
+		tx, ty := clampPointToWalkable(walkable, int32(ai.X), int32(ai.Y), nil)
+		return tx, ty, 130, aiBehaviorStroll
+	}
+	var npcPOIs, portalPOIs []townAreaPOI
+	for _, p := range pois {
+		if p.Kind == 1 {
+			npcPOIs = append(npcPOIs, p)
+		} else if p.Kind == 2 {
+			portalPOIs = append(portalPOIs, p)
+		}
+	}
+
+	roll := rng.Intn(100)
+	behavior := aiBehaviorStroll
+	switch {
+	case len(npcPOIs) > 0 && roll < 32:
+		behavior = aiBehaviorVisitNPC
+	case len(portalPOIs) > 0 && roll < 48:
+		behavior = aiBehaviorGateApproach
+	case roll >= 86:
+		behavior = aiBehaviorMicroShift
+	}
+
+	var nearbyNPC, nearbyPortal []townAreaPOI
+	for _, p := range npcPOIs {
+		if math.Hypot(float64(int32(p.X)-int32(ai.X)), float64(int32(p.Y)-int32(ai.Y))) <= 800 {
+			nearbyNPC = append(nearbyNPC, p)
+		}
+	}
+	for _, p := range portalPOIs {
+		if math.Hypot(float64(int32(p.X)-int32(ai.X)), float64(int32(p.Y)-int32(ai.Y))) <= 800 {
+			nearbyPortal = append(nearbyPortal, p)
+		}
+	}
+
+	var bestX, bestY uint16
+	bestScore := int64(-1)
+	for attempt := 0; attempt < 6; attempt++ {
+		var cx, cy int32
+		switch behavior {
+		case aiBehaviorVisitNPC:
+			pool := npcPOIs
+			if len(nearbyNPC) > 0 && rng.Intn(4) != 0 {
+				pool = nearbyNPC
+			}
+			p := pool[rng.Intn(len(pool))]
+			cx = int32(p.X) + rng.Int31n(61) - 30
+			cy = int32(p.Y) + rng.Int31n(17) - 8
+		case aiBehaviorGateApproach:
+			pool := portalPOIs
+			if len(nearbyPortal) > 0 && rng.Intn(4) != 0 {
+				pool = nearbyPortal
+			}
+			p := pool[rng.Intn(len(pool))]
+			cx = int32(p.X) + rng.Int31n(49) - 24
+			cy = int32(p.Y) + rng.Int31n(21) - 10
+		case aiBehaviorMicroShift:
+			dx := int32(45 + rng.Intn(66))
+			if rng.Intn(2) == 0 {
+				dx = -dx
+			}
+			dy := int32(rng.Intn(45)) - 22
+			cx = int32(ai.X) + dx
+			cy = int32(ai.Y) + dy
+		default:
+			if rng.Intn(3) == 0 {
+				if wx, wy, ok := sampleAreaWeightedRectPoint(walkable, rng); ok {
+					dx := wx - int32(ai.X)
+					if dx > 750 {
+						wx = int32(ai.X) + 550 + rng.Int31n(200)
+					} else if dx < -750 {
+						wx = int32(ai.X) - 550 - rng.Int31n(200)
+					}
+					cx, cy = wx, wy
+					break
+				}
+			}
+			dx := int32(140 + rng.Intn(340))
+			if rng.Intn(2) == 0 {
+				dx = -dx
+			}
+			dy := int32(rng.Intn(120)) - 60
+			cx = int32(ai.X) + dx
+			cy = int32(ai.Y) + dy
+		}
+		ux, uy := clampPointToWalkable(walkable, cx, cy, nil)
+		score := minSeparationScore(ux, uy, occupied)
+		dist := math.Hypot(float64(int32(ux)-int32(ai.X)), float64(int32(uy)-int32(ai.Y)))
+		if dist < 35 {
+			score /= 8
+		}
+		if score > bestScore {
+			bestScore = score
+			bestX, bestY = ux, uy
+		}
+	}
+
+	dist := math.Hypot(float64(int32(bestX)-int32(ai.X)), float64(int32(bestY)-int32(ai.Y)))
+	var speed uint16
+	switch {
+	case dist > 220 || behavior == aiBehaviorGateApproach:
+		speed = uint16(158 + rng.Intn(48))
+	case behavior == aiBehaviorMicroShift:
+		speed = uint16(105 + rng.Intn(26))
+	case behavior == aiBehaviorVisitNPC:
+		speed = uint16(112 + rng.Intn(30))
+	default:
+		speed = uint16(114 + rng.Intn(31))
+	}
+	return bestX, bestY, speed, behavior
+}
+
+// stepAIAlongPath integrates AI movement cleanly without start teleports or wall-clipping skips.
+func stepAIAlongPath(walkable [][4]int32, ai *townAIPlayer, speed uint16, nowMs int64, rng *rand.Rand) (outboundPacket, bool, bool) {
 	if ai == nil {
-		return outboundPacket{}, false
+		return outboundPacket{}, false, false
 	}
 	if speed < 100 {
 		speed = 135
 	}
-	dx := int32(ai.TargetX) - int32(ai.X)
-	dy := int32(ai.TargetY) - int32(ai.Y)
-	if dx == 0 && dy == 0 {
-		if ai.Moving {
-			ai.Moving = false
-			payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, 1, speed)
-			if err != nil {
-				return outboundPacket{}, false
-			}
-			if rng != nil {
-				ai.PauseUntil = nowMs + int64(1500+rng.Intn(2700))
-				ai.NextMoveAt = ai.PauseUntil
-			}
-			return outboundPacket{Name: "town_ai_user_stop", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}, true
-		}
-		return outboundPacket{}, false
-	}
 
-	stepX := clampStepDelta(dx, maxStepX)
-	stepY := clampStepDelta(dy, maxStepY)
-	nx, ny := clampPointToWalkable(walkable, int32(ai.X)+stepX, int32(ai.Y)+stepY, nil)
-	if nx == ai.X && ny == ai.Y {
-		ai.TargetX, ai.TargetY = ai.X, ai.Y
-		if ai.Moving {
-			ai.Moving = false
-			payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, 1, speed)
-			if err != nil {
-				return outboundPacket{}, false
-			}
-			if rng != nil {
-				ai.PauseUntil = nowMs + int64(1200+rng.Intn(2000))
-				ai.NextMoveAt = ai.PauseUntil
-			}
-			return outboundPacket{Name: "town_ai_user_stop", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}, true
+	if !ai.Moving {
+		pts := planWalkablePath(walkable, ai.X, ai.Y, ai.TargetX, ai.TargetY, rng)
+		if len(pts) == 0 {
+			ai.Waypoints = nil
+			ai.TargetX, ai.TargetY = ai.X, ai.Y
+			return outboundPacket{}, false, false
 		}
-		return outboundPacket{}, false
-	}
-
-	actualDX := int32(nx) - int32(ai.X)
-	actualDY := int32(ny) - int32(ai.Y)
-	ai.X, ai.Y = nx, ny
-	ai.Moving = true
-	if nx == ai.TargetX && ny == ai.TargetY {
+		ai.Waypoints = pts
+		ai.TargetX, ai.TargetY = pts[len(pts)-1][0], pts[len(pts)-1][1]
+		wp := ai.Waypoints[0]
+		motion := townMoveMotion(int32(wp[0])-int32(ai.X), int32(wp[1])-int32(ai.Y))
+		if motion == 1 {
+			ai.Waypoints = nil
+			ai.TargetX, ai.TargetY = ai.X, ai.Y
+			return outboundPacket{}, false, false
+		}
+		ai.Moving = true
+		ai.Motion = motion
+		ai.ActiveSpeed = speed
+		ai.LastMoveMs = nowMs
+		ai.LastSyncMs = nowMs
 		ai.NextMoveAt = nowMs + 280
+		payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, motion, speed)
+		if err != nil {
+			ai.Moving = false
+			ai.Motion = 1
+			return outboundPacket{}, false, false
+		}
+		return outboundPacket{Name: "town_ai_user_move", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}, true, true
+	}
+
+	if len(ai.Waypoints) == 0 {
+		if ai.TargetX == ai.X && ai.TargetY == ai.Y {
+			ai.Moving = false
+			ai.Motion = 1
+			ai.PauseUntil = nowMs + ambientPauseDurationMs(ai.Behavior, rng)
+			ai.NextMoveAt = ai.PauseUntil
+			if payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, 1, speed); err == nil {
+				return outboundPacket{Name: "town_ai_user_stop", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}, true, true
+			}
+			return outboundPacket{}, false, false
+		}
+		ai.Waypoints = planWalkablePath(walkable, ai.X, ai.Y, ai.TargetX, ai.TargetY, rng)
+		if len(ai.Waypoints) == 0 {
+			ai.Moving = false
+			ai.Motion = 1
+			ai.PauseUntil = nowMs + ambientPauseDurationMs(ai.Behavior, rng)
+			ai.NextMoveAt = ai.PauseUntil
+			if payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, 1, speed); err == nil {
+				return outboundPacket{Name: "town_ai_user_stop", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}, true, true
+			}
+			return outboundPacket{}, false, false
+		}
+	}
+
+	dtMs := nowMs - ai.LastMoveMs
+	if dtMs < 80 {
+		return outboundPacket{}, false, true
+	}
+	if dtMs > 1200 {
+		dtMs = 1200
+	}
+	ai.LastMoveMs = nowMs
+	if ai.ActiveSpeed >= 100 {
+		speed = ai.ActiveSpeed
+	}
+
+	wp := ai.Waypoints[0]
+	dx := int32(wp[0]) - int32(ai.X)
+	dy := int32(wp[1]) - int32(ai.Y)
+
+	dtSec := float64(dtMs) / 1000.0
+	vx := float64(speed) * 1.15
+	vy := float64(speed) * 0.56
+	if ai.Motion == 5 || ai.Motion == 6 || ai.Motion == 8 || ai.Motion == 9 {
+		vx *= 0.85
+		vy *= 0.85
+	}
+	maxStepX := int32(math.Round(vx * dtSec))
+	if maxStepX < 1 {
+		maxStepX = 1
+	}
+	maxStepY := int32(math.Round(vy * dtSec))
+	if maxStepY < 1 {
+		maxStepY = 1
+	}
+
+	absDX := dx
+	if absDX < 0 {
+		absDX = -absDX
+	}
+	absDY := dy
+	if absDY < 0 {
+		absDY = -absDY
+	}
+
+	var nx, ny uint16
+	if absDX <= maxStepX && absDY <= maxStepY {
+		nx, ny = wp[0], wp[1]
 	} else {
-		ai.NextMoveAt = nowMs + 520
+		stepX := clampStepDelta(dx, maxStepX)
+		stepY := clampStepDelta(dy, maxStepY)
+		nx, ny = clampPointToWalkable(walkable, int32(ai.X)+stepX, int32(ai.Y)+stepY, nil)
 	}
-	motion := townMoveMotion(actualDX, actualDY)
-	payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, motion, speed)
-	if err != nil {
-		return outboundPacket{}, false
+
+	stuck := nx == ai.X && ny == ai.Y
+	ai.X, ai.Y = nx, ny
+
+	remX := int32(wp[0]) - int32(ai.X)
+	remY := int32(wp[1]) - int32(ai.Y)
+	if remX < 0 {
+		remX = -remX
 	}
-	return outboundPacket{Name: "town_ai_user_move", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}, true
+	if remY < 0 {
+		remY = -remY
+	}
+	if remX <= 8 && remY <= 6 {
+		ai.X, ai.Y = wp[0], wp[1]
+		ai.Waypoints = ai.Waypoints[1:]
+	}
+
+	if len(ai.Waypoints) == 0 || stuck {
+		ai.Waypoints = nil
+		ai.TargetX, ai.TargetY = ai.X, ai.Y
+		ai.Moving = false
+		ai.Motion = 1
+		ai.PauseUntil = nowMs + ambientPauseDurationMs(ai.Behavior, rng)
+		ai.NextMoveAt = ai.PauseUntil
+		payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, 1, speed)
+		if err != nil {
+			return outboundPacket{}, false, false
+		}
+		return outboundPacket{Name: "town_ai_user_stop", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}, true, true
+	}
+
+	nextWP := ai.Waypoints[0]
+	newMotion := townMoveMotion(int32(nextWP[0])-int32(ai.X), int32(nextWP[1])-int32(ai.Y))
+	if newMotion == 1 {
+		ai.Waypoints = nil
+		ai.TargetX, ai.TargetY = ai.X, ai.Y
+		ai.Moving = false
+		ai.Motion = 1
+		ai.PauseUntil = nowMs + ambientPauseDurationMs(ai.Behavior, rng)
+		ai.NextMoveAt = ai.PauseUntil
+		payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, 1, speed)
+		if err != nil {
+			return outboundPacket{}, false, false
+		}
+		return outboundPacket{Name: "town_ai_user_stop", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}, true, true
+	}
+	if newMotion != ai.Motion || nowMs-ai.LastSyncMs >= 950 {
+		ai.Motion = newMotion
+		ai.LastSyncMs = nowMs
+		payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, newMotion, speed)
+		if err != nil {
+			return outboundPacket{}, false, false
+		}
+		return outboundPacket{Name: "town_ai_user_move", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}, true, true
+	}
+	return outboundPacket{}, false, true
 }
 
-func partyFormationTarget(walkable [][4]int32, playerX, playerY uint16, slot int) (uint16, uint16) {
+func partyFormationTargetWithHeading(walkable [][4]int32, playerX, playerY uint16, dirX int32, slot int) (uint16, uint16) {
+	if dirX >= 0 {
+		dirX = 1
+	} else {
+		dirX = -1
+	}
 	offsets := [][2]int32{
-		{-54, -12},
-		{-88, 14},
-		{-42, 24},
-		{-108, -18},
+		{-54, -16},
+		{-92, 18},
+		{-68, 32},
+		{-112, -24},
 	}
 	off := offsets[slot%len(offsets)]
-	return clampPointToWalkable(walkable, int32(playerX)+off[0], int32(playerY)+off[1], nil)
+	return clampPointToWalkable(walkable, int32(playerX)+off[0]*dirX, int32(playerY)+off[1], nil)
+}
+
+func (m *townAIManager) updatePlayerHeading(playerX uint16) {
+	if m.hasLastPlayerPos {
+		dx := int32(playerX) - int32(m.lastPlayerX)
+		if dx >= 12 {
+			m.playerDirX = 1
+		} else if dx <= -12 {
+			m.playerDirX = -1
+		}
+	}
+	m.lastPlayerX = playerX
+	m.hasLastPlayerPos = true
 }
 
 func (m *townAIManager) stepPartyMembersLocked(town, area uint32, walkable [][4]int32, partyMembers []uint16, playerX, playerY uint16, nowMs, minCooldownMs int64) []outboundPacket {
 	var pkts []outboundPacket
+	dirX := m.playerDirX
+	if dirX == 0 {
+		dirX = 1
+	}
 	for slot, aid := range partyMembers {
 		ai, ok := m.byID[aid]
 		if !ok || ai == nil || ai.Town != town || ai.Area != area {
 			continue
 		}
-		if nowMs < ai.NextMoveAt {
+		if !ai.Moving && nowMs < ai.NextMoveAt {
 			continue
 		}
-		tx, ty := partyFormationTarget(walkable, playerX, playerY, slot)
+		tx, ty := partyFormationTargetWithHeading(walkable, playerX, playerY, dirX, slot)
 		dx := int32(tx) - int32(ai.X)
 		dy := int32(ty) - int32(ai.Y)
 		absDX := dx
@@ -1096,13 +1694,14 @@ func (m *townAIManager) stepPartyMembersLocked(town, area uint32, walkable [][4]
 			absDY = -absDY
 		}
 		baseSpeed := ai.MoveSpeed
-		if baseSpeed < 120 {
-			baseSpeed = 145
+		if baseSpeed < 140 {
+			baseSpeed = 148
 		}
-		if absDX <= 14 && absDY <= 10 {
-			ai.TargetX, ai.TargetY = ai.X, ai.Y
+		if absDX <= 18 && absDY <= 12 {
+			ai.TargetX, ai.TargetY, ai.Waypoints = ai.X, ai.Y, nil
 			if ai.Moving {
 				ai.Moving = false
+				ai.Motion = 1
 				if payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, 1, baseSpeed); err == nil {
 					pkts = append(pkts, outboundPacket{Name: "town_ai_party_stop", Kind: 0, ID: protocol.NotiUserMove, Payload: payload})
 				}
@@ -1110,20 +1709,26 @@ func (m *townAIManager) stepPartyMembersLocked(town, area uint32, walkable [][4]
 			ai.NextMoveAt = nowMs + minCooldownMs
 			continue
 		}
-		ai.TargetX, ai.TargetY = tx, ty
 		speed := baseSpeed
-		maxX, maxY := int32(78), int32(32)
-		if absDX > 160 || absDY > 64 {
+		if absDX > 140 || absDY > 52 {
 			if speed < 175 {
-				speed += 40
+				speed += 35
 			}
 			if speed > 210 {
 				speed = 210
 			}
-			maxX, maxY = 120, 48
+		} else if speed < 145 {
+			speed = 145
 		}
-		if pkt, ok := stepAITowardTarget(walkable, ai, maxX, maxY, speed, nowMs, nil); ok {
-			ai.NextMoveAt = nowMs + minCooldownMs
+		if !ai.Moving || math.Abs(float64(int32(ai.TargetX)-int32(tx))) > 24 || math.Abs(float64(int32(ai.TargetY)-int32(ty))) > 14 {
+			ai.TargetX, ai.TargetY = tx, ty
+			ai.Waypoints = planWalkablePath(walkable, ai.X, ai.Y, tx, ty, nil)
+			ai.ActiveSpeed = speed
+		}
+		if pkt, emitted, _ := stepAIAlongPath(walkable, ai, speed, nowMs, nil); emitted {
+			if !ai.Moving {
+				ai.NextMoveAt = nowMs + minCooldownMs
+			}
 			pkts = append(pkts, pkt)
 		}
 	}
@@ -1136,6 +1741,7 @@ func (m *townAIManager) TickPartyFollow(town, area uint32, walkable [][4]int32, 
 	if m == nil || !cfg.MovementEnabled || len(partyMembers) == 0 {
 		return nil
 	}
+	m.updatePlayerHeading(playerX)
 	return m.stepPartyMembersLocked(town, area, walkable, partyMembers, playerX, playerY, now.UnixMilli(), 260)
 }
 
@@ -1170,29 +1776,69 @@ func (m *townAIManager) TickMovementWithPlayer(town, area uint32, walkable [][4]
 	for _, aid := range partyMembers {
 		partySet[aid] = true
 	}
-	if hasPlayerPos && len(partyMembers) > 0 {
-		pkts = append(pkts, m.stepPartyMembersLocked(town, area, walkable, partyMembers, playerX, playerY, nowMs, 350)...)
+	if hasPlayerPos {
+		m.updatePlayerHeading(playerX)
+		if len(partyMembers) > 0 {
+			pkts = append(pkts, m.stepPartyMembersLocked(town, area, walkable, partyMembers, playerX, playerY, nowMs, 350)...)
+		}
 	}
 
-	moved := 0
-	start := m.rng.Intn(len(visible))
-	for i := 0; i < len(visible) && moved < maxMove; i++ {
-		ai := visible[(start+i)%len(visible)]
-		if ai == nil || (hasPlayerPos && partySet[ai.ActorID]) || nowMs < ai.NextMoveAt {
+	pois := m.areaPOIs[aiAreaKey(town, area)]
+	occupied := make([][2]uint16, 0, len(visible)+1)
+	if hasPlayerPos {
+		occupied = append(occupied, [2]uint16{playerX, playerY})
+	}
+	for _, v := range visible {
+		if v != nil {
+			occupied = append(occupied, [2]uint16{v.X, v.Y})
+		}
+	}
+
+	// Pass 1: advance every currently moving ambient AI first so none ever
+	// gets stranded and drifts through walls on the client.
+	activeMoving := 0
+	ambientPkts := 0
+	for _, ai := range visible {
+		if ai == nil || (hasPlayerPos && partySet[ai.ActorID]) || !ai.Moving {
 			continue
 		}
-		if ai.MoveSpeed < 100 {
-			ai.MoveSpeed = uint16(125 + m.rng.Intn(50))
-		}
-		if !ai.Moving && ai.X == ai.TargetX && ai.Y == ai.TargetY {
-			if nowMs < ai.PauseUntil {
-				continue
-			}
-			ai.TargetX, ai.TargetY = pickAmbientWaypoint(m.rng, walkable, ai.X, ai.Y)
-		}
-		if pkt, ok := stepAITowardTarget(walkable, ai, 72, 28, ai.MoveSpeed, nowMs, m.rng); ok {
+		pkt, emitted, stillMoving := stepAIAlongPath(walkable, ai, ai.ActiveSpeed, nowMs, m.rng)
+		if emitted {
 			pkts = append(pkts, pkt)
-			moved++
+			ambientPkts++
+		}
+		if stillMoving {
+			activeMoving++
+		}
+	}
+
+	// Pass 2: start ready idle ambient AIs within MaxMovingPerTick concurrency.
+	start := m.rng.Intn(len(visible))
+	for i := 0; i < len(visible) && activeMoving < maxMove && ambientPkts < maxMove; i++ {
+		ai := visible[(start+i)%len(visible)]
+		if ai == nil || (hasPlayerPos && partySet[ai.ActorID]) || ai.Moving {
+			continue
+		}
+		if nowMs < ai.NextMoveAt || nowMs < ai.PauseUntil {
+			continue
+		}
+		others := make([][2]uint16, 0, len(occupied))
+		for _, o := range occupied {
+			if o != [2]uint16{ai.X, ai.Y} {
+				others = append(others, o)
+			}
+		}
+		tx, ty, speed, behavior := pickAmbientDestination(m.rng, walkable, pois, others, ai)
+		ai.TargetX, ai.TargetY = tx, ty
+		ai.ActiveSpeed = speed
+		ai.Behavior = behavior
+		pkt, emitted, stillMoving := stepAIAlongPath(walkable, ai, speed, nowMs, m.rng)
+		if emitted {
+			pkts = append(pkts, pkt)
+			ambientPkts++
+			if stillMoving {
+				activeMoving++
+			}
 		} else {
 			ai.PauseUntil = nowMs + int64(1400+m.rng.Intn(2200))
 			ai.NextMoveAt = ai.PauseUntil

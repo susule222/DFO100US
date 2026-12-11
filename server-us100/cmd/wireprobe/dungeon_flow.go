@@ -668,7 +668,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	campfirePackets := w.addCampfireEmber(s, now)
 	w.setTownAIView(false, 0, 0)
 	w.dungeonStatusSynced = false
-	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: w.appendAIAlliesForRoom(s.Monsters)})
+	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: w.appendAIAlliesForRoomWithContext(s.Monsters, 1, s.Definition.BasisLevel)})
 	if e != nil {
 		return nil, nil, e
 	}
@@ -1312,7 +1312,16 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	if next.LayerStep > w.activeDungeon.LayerStep {
 		layerMode = 1
 	}
-	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Seed: seed, Map: next.Room.Map, Monsters: w.appendAIAlliesForRoom(next.LivingMonsters())})
+	entryDir := 1
+	switch {
+	case next.Room.X > w.activeDungeon.Room.X:
+		entryDir = 1
+	case next.Room.X < w.activeDungeon.Room.X:
+		entryDir = -1
+	case next.Room.X == w.activeDungeon.Room.X && next.Room.Y != w.activeDungeon.Room.Y:
+		entryDir = 0
+	}
+	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Seed: seed, Map: next.Room.Map, Monsters: w.appendAIAlliesForRoomWithContext(next.LivingMonsters(), entryDir, next.Definition.BasisLevel)})
 	if e != nil {
 		return nil, nil, e
 	}

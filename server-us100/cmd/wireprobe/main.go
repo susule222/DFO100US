@@ -1670,7 +1670,7 @@ func main() {
 			aiMoveStop := make(chan struct{})
 			defer close(aiMoveStop)
 			go func() {
-				ticker := time.NewTicker(650 * time.Millisecond)
+				ticker := time.NewTicker(300 * time.Millisecond)
 				defer ticker.Stop()
 				for {
 					select {
@@ -4128,7 +4128,7 @@ func main() {
 				}
 				continue
 			}
-			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdChat || frame.ID == protocol.CmdSocialOp || frame.ID == protocol.CmdBlacklistAdd || frame.ID == protocol.CmdMailSend || frame.ID == protocol.CmdPvPRecord || frame.ID == protocol.CmdFriendAdd || frame.ID == protocol.CmdClubFriendAdd) {
+			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdChat || frame.ID == protocol.CmdSocialOp || frame.ID == protocol.CmdBlacklistAdd || frame.ID == protocol.CmdMailSend || frame.ID == protocol.CmdPvPRecord || frame.ID == protocol.CmdFriendAdd || frame.ID == protocol.CmdExplorerClubInfo || frame.ID == protocol.CmdClubFriendAdd) {
 				if worldState.role.ID == 0 {
 					continue
 				}
@@ -4151,6 +4151,8 @@ func main() {
 					out, err = worldState.handlePvPRecord(plaintext)
 				case protocol.CmdFriendAdd:
 					out, err = worldState.handleFriendAdd(plaintext)
+				case protocol.CmdExplorerClubInfo:
+					out, err = worldState.handleExplorerClubInfo(plaintext)
 				case protocol.CmdClubFriendAdd:
 					out, err = worldState.handleClubFriendAdd(plaintext)
 				}
@@ -5065,7 +5067,14 @@ func main() {
 					userInfoUID = uid
 					nameHistoryOK := mode == 5 && worldState != nil && worldState.role.ID == selectedCharacterID && selectedCharacterID != 0 && (uid == worldState.role.WireID || uid == 0xffff)
 					extraInspectOK := mode == 3 && worldState != nil && worldState.role.ID == selectedCharacterID && selectedCharacterID != 0
-					if !((mode == 2 && uid == 0xffff) || (mode == 0 && uid == 0xffff && len(selectedBasic) > 0) || (mode == 1 && uid == 0xffff && len(selectedAddition) > 0) || nameHistoryOK || extraInspectOK) {
+					var aiInspectTarget *townAIPlayer
+					if worldState != nil && worldState.role.ID == selectedCharacterID && selectedCharacterID != 0 && (mode == 0 || mode == 1 || mode == 3) {
+						if ai, ok := worldState.lookupTownAI(uid); ok && ai != nil {
+							aiInspectTarget = ai
+						}
+					}
+					aiInspectOK := aiInspectTarget != nil
+					if !((mode == 2 && uid == 0xffff) || (mode == 0 && uid == 0xffff && len(selectedBasic) > 0) || (mode == 1 && uid == 0xffff && len(selectedAddition) > 0) || nameHistoryOK || extraInspectOK || aiInspectOK) {
 						event(map[string]any{"kind": "userinfo_mode_pending", "mode": mode, "uid": uid, "selected_character_id": selectedCharacterID})
 						continue
 					}
@@ -5145,19 +5154,52 @@ func main() {
 					if userInfoMode == 0 {
 						payload = selectedBasic
 						if worldState != nil && worldState.role.ID == selectedCharacterID {
-							payload, err = characters.EntryBasicProbe(worldState.role, channelCtx)
+							if ai, ok := worldState.lookupTownAI(userInfoUID); ok && ai != nil {
+								payload, err = worldState.aiState().townAI.BasicPacket(ai, channelCtx)
+							} else {
+								payload, err = characters.EntryBasicProbe(worldState.role, channelCtx)
+							}
 						}
 					} else if userInfoMode == 1 {
 						payload = selectedAddition
 						if worldState != nil && worldState.role.ID == selectedCharacterID {
-							if *rosterV224 && *entryAdditionProbe && *entryAdditionStats {
+							if ai, ok := worldState.lookupTownAI(userInfoUID); ok && ai != nil {
+								var pkt outboundPacket
+								pkt, err = worldState.aiState().townAI.AdditionPacket(ai, channelCtx)
+								if err == nil {
+									payload = pkt.Payload
+								}
+							} else if *rosterV224 && *entryAdditionProbe && *entryAdditionStats {
 								payload, err = characters.EntryAdditionStatsUS100(worldState.role)
 							} else {
 								payload, err = characters.EntryAddition(worldState.role)
 							}
 						}
 					} else if userInfoMode == 3 {
-						payload = []byte{3, 0, 0}
+						if worldState != nil && worldState.role.ID == selectedCharacterID {
+							if ai, ok := worldState.lookupTownAI(userInfoUID); ok && ai != nil {
+								var pkt outboundPacket
+								pkt, err = worldState.aiState().townAI.InspectMode3Packet(ai, channelCtx)
+								if err == nil {
+									payload = pkt.Payload
+								}
+							} else {
+								lv := worldState.level
+								if lv <= 0 {
+									lv = 1
+								}
+								payload, err = protocol.UserInfoInspectMode3US224(
+									worldState.role.WireID,
+									protocol.EntryAdditionBlock{Level: uint32(lv)},
+									protocol.EntryStatBlobUS100None(),
+									[2][]protocol.EntrySkill{},
+									nil,
+									protocol.SanitizeWireASCII(worldState.role.Name+"Club", 31),
+								)
+							}
+						} else {
+							payload = []byte{3, 0, 0}
+						}
 					} else if userInfoMode == 5 && worldState != nil && worldState.role.ID == selectedCharacterID {
 						roleForHistory := worldState.role
 						if userInfoUID != 0 && userInfoUID != 0xffff {

@@ -243,6 +243,77 @@ func (w *worldSession) aiPolicy() events.AIPolicy {
 	return events.LoadAIPolicyBestEffort(w.aiPolicyPath)
 }
 
+func extractAreaPOIs(a catalog.WorldArea) []townAreaPOI {
+	var pois []townAreaPOI
+	addUnique := func(x, y uint16, kind byte) {
+		for _, existing := range pois {
+			dx := int32(existing.X) - int32(x)
+			dy := int32(existing.Y) - int32(y)
+			if dx*dx+dy*dy < 35*35 {
+				return
+			}
+		}
+		pois = append(pois, townAreaPOI{X: x, Y: y, Kind: kind})
+	}
+
+	cells := a.Map.Cells
+	inNPC := false
+	for i := 0; i < len(cells); i++ {
+		if cells[i].Type == 3 {
+			inNPC = cells[i].Text == "[NPC]"
+			continue
+		}
+		if !inNPC || i+4 >= len(cells) {
+			continue
+		}
+		if cells[i].Type == 0 && cells[i+1].Type == 6 && cells[i+2].Type == 0 && cells[i+3].Type == 0 && cells[i+4].Type == 0 {
+			nx, ny := clampPointToWalkable(a.Walkable, cells[i+2].Value, cells[i+3].Value+32, nil)
+			addUnique(nx, ny, 1)
+			i += 4
+		}
+	}
+
+	for _, portal := range a.Portals {
+		b := portal.Bounds
+		if b[2] <= 0 && b[3] <= 0 {
+			continue
+		}
+		px := b[0] + b[2]/2
+		py := b[1] + b[3]/2
+		cx, cy := clampPointToWalkable(a.Walkable, px, py, nil)
+		idx, ix, iy := nearestWalkableRectIndex(a.Walkable, int32(cx), int32(cy))
+		if idx >= 0 {
+			r := a.Walkable[idx]
+			midX := r[0] + r[2]/2
+			midY := r[1] + r[3]/2
+			dx := midX - ix
+			dy := midY - iy
+			if dx > 50 {
+				dx = 50
+			} else if dx < -50 {
+				dx = -50
+			}
+			if dy > 24 {
+				dy = 24
+			} else if dy < -24 {
+				dy = -24
+			}
+			cx, cy = clampPointToWalkable(a.Walkable, ix+dx, iy+dy, nil)
+		}
+		addUnique(cx, cy, 2)
+	}
+	return pois
+}
+
+func (w *worldSession) ensureAreaPOIsLocked(mgr *townAIManager, town, area uint32) {
+	if w == nil || mgr == nil || w.service == nil || mgr.HasAreaPOIs(town, area) {
+		return
+	}
+	if a, ok := w.service.Catalog.Areas[catalog.AreaKey(town, area)]; ok {
+		mgr.SetAreaPOIs(town, area, extractAreaPOIs(a))
+	}
+}
+
 func (w *worldSession) refreshTownAIForCurrentArea() []*townAIPlayer {
 	if w == nil {
 		return nil
@@ -257,6 +328,7 @@ func (w *worldSession) refreshTownAIForCurrentArea() []*townAIPlayer {
 	st.viewTown, st.viewArea = p.Town, p.Area
 	st.playerX, st.playerY = p.X, p.Y
 	mgr := w.ensureTownAILocked()
+	w.ensureAreaPOIsLocked(mgr, p.Town, p.Area)
 	return mgr.EnsureAreaPopulationWithConfig(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party, townCfg)
 }
 
@@ -271,6 +343,7 @@ func (w *worldSession) townAIUserInfoPackets() ([]outboundPacket, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	mgr := w.ensureTownAILocked()
+	w.ensureAreaPOIsLocked(mgr, p.Town, p.Area)
 	visible := mgr.EnsureAreaPopulationWithConfig(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party, townCfg)
 	return mgr.UserInfoPackets(visible, w.channelCtx)
 }
@@ -289,6 +362,7 @@ func (w *worldSession) tickTownAIMovement(now time.Time) []outboundPacket {
 	if !st.viewActive || st.townAI == nil {
 		return nil
 	}
+	w.ensureAreaPOIsLocked(st.townAI, st.viewTown, st.viewArea)
 	walkable, isSeria := w.currentAreaWalkableAndSeria(st.viewTown, st.viewArea)
 	return st.townAI.TickMovementWithPlayer(st.viewTown, st.viewArea, walkable, isSeria, st.party, true, st.playerX, st.playerY, now, townCfg)
 }
@@ -323,6 +397,7 @@ func (w *worldSession) areaPayload() ([]byte, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	mgr := w.ensureTownAILocked()
+	w.ensureAreaPOIsLocked(mgr, p.Town, p.Area)
 	visible := mgr.EnsureAreaPopulationWithConfig(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party, townCfg)
 	return mgr.AreaUsers(player, visible, p.Town, p.Area)
 }
