@@ -9,7 +9,9 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf16"
 )
 
 // BoosterAward describes one reward entry inside a PVF box ([booster],
@@ -140,18 +142,88 @@ type StatusIncreaseItem struct {
 	Ranges   []StatusIncreaseRange `json:"r,omitempty"` // for exp_table / lv_table
 }
 
+// DNLObstacleSpec describes one clearable obstacle from obstacleobject.cos.
+type DNLObstacleSpec struct {
+	Group       byte   `json:"g,omitempty"`
+	RewardItem  uint32 `json:"r,omitempty"`
+	RewardCount uint32 `json:"c,omitempty"`
+	RequireSeal uint32 `json:"s,omitempty"`
+}
+
+// DNLStorageTier describes one BB storage tier from storage.cos.
+type DNLStorageTier struct {
+	Slots uint32 `json:"slots"`
+	Cost  uint32 `json:"cost"`
+}
+
+// DNLClothesSpec maps an NPC clothes consumable to its target NPC ID and skin index.
+type DNLClothesSpec struct {
+	NPCID uint32 `json:"npc"`
+	Index byte   `json:"idx"`
+}
+
+// DNLCatalog holds static Dungeon & Life metadata extracted from US100 PVF .cos files.
+type DNLCatalog struct {
+	Items            map[uint32]string         `json:"items,omitempty"`
+	SeedCrops        map[uint32]uint32         `json:"seed_crops,omitempty"`
+	PlayPointAmounts map[uint32]uint32         `json:"play_point_amounts,omitempty"`
+	Clothes          map[uint32]DNLClothesSpec `json:"clothes,omitempty"`
+	GatherRewards    map[byte]uint32           `json:"gather_rewards,omitempty"`
+	Obstacles        map[byte]DNLObstacleSpec  `json:"obstacles,omitempty"`
+	StorageTiers     []DNLStorageTier          `json:"storage_tiers,omitempty"`
+}
+
+// KindOf returns the DNL kind string from dungeonandlifeitem.cos (e.g. "seal", "seed", "ingredient").
+func (d *DNLCatalog) KindOf(id uint32) string {
+	if d == nil || id == 0 {
+		return ""
+	}
+	return d.Items[id]
+}
+
+// IsSeal reports whether id is the Dungeon & Life seal currency (490023875).
+func (d *DNLCatalog) IsSeal(id uint32) bool {
+	if id == 490023875 {
+		return true
+	}
+	return d != nil && d.Items[id] == "seal"
+}
+
+// IsDNLBagItem reports whether id belongs in DNLInventory space 0 (storable DNL
+// ingredients, seeds, fishing rods/baits, and town theme ingredients) rather than
+// Space 0 ordinary inventory. Boosters, recipes, play point potions, NPC clothes,
+// and summon items stay in Space 0 ordinary inventory so the player can activate them.
+func (d *DNLCatalog) IsDNLBagItem(id uint32) bool {
+	if d == nil || id == 0 {
+		return false
+	}
+	switch d.Items[id] {
+	case "ingredient", "seed", "fishingrod", "fishingbait", "tile ingredient", "background ingredient", "weather ingredient":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsDNLInventoryRouted reports whether id should be credited into DNLInventory
+// (either as seals via NOTI 2086 or into space 0 via NOTI 2094/2095).
+func (d *DNLCatalog) IsDNLInventoryRouted(id uint32) bool {
+	return d.IsSeal(id) || d.IsDNLBagItem(id)
+}
+
 // BoosterCatalog holds all openable box definitions extracted from a US100 PVF.
 type BoosterCatalog struct {
-	Source          pvf.ArchiveSnapshot          `json:"source"`
-	Boxes           map[uint32]BoosterBox        `json:"boxes"`
-	SkinItems       map[uint32]SkinStorageItem   `json:"skin_items,omitempty"`
-	CreatureEggs    map[uint32]uint32            `json:"creature_eggs,omitempty"`
-	RuneRandomBoxes map[uint32]RuneRandomBoxSpec `json:"rune_random_boxes,omitempty"`
-	RuneSystem      *RuneSystemCatalog           `json:"rune_system,omitempty"`
+	Source          pvf.ArchiveSnapshot           `json:"source"`
+	Boxes           map[uint32]BoosterBox         `json:"boxes"`
+	SkinItems       map[uint32]SkinStorageItem    `json:"skin_items,omitempty"`
+	CreatureEggs    map[uint32]uint32             `json:"creature_eggs,omitempty"`
+	RuneRandomBoxes map[uint32]RuneRandomBoxSpec  `json:"rune_random_boxes,omitempty"`
+	RuneSystem      *RuneSystemCatalog            `json:"rune_system,omitempty"`
 	StatusItems     map[uint32]StatusIncreaseItem `json:"status_items,omitempty"`
-	FatiguePotions  map[uint32]uint16            `json:"fatigue_potions,omitempty"`
-	TypeCounts      map[string]int               `json:"type_counts,omitempty"`
-	BoxTagStats     map[string]int               `json:"box_tag_stats,omitempty"`
+	FatiguePotions  map[uint32]uint16             `json:"fatigue_potions,omitempty"`
+	DNL             *DNLCatalog                   `json:"dnl,omitempty"`
+	TypeCounts      map[string]int                `json:"type_counts,omitempty"`
+	BoxTagStats     map[string]int                `json:"box_tag_stats,omitempty"`
 }
 
 func LoadBoosters(filePath string) (*BoosterCatalog, error) {
@@ -231,6 +303,9 @@ func ImportBoosters(a *pvf.Archive) (*BoosterCatalog, error) {
 	}
 	if rs, err := importRuneSystemCatalog(a); err == nil && rs != nil {
 		cat.RuneSystem = rs
+	}
+	if dnl := importDNLCatalog(a); dnl != nil {
+		cat.DNL = dnl
 	}
 
 	skinCatByID := map[uint32]byte{}
@@ -768,10 +843,10 @@ func parseBoosterSelection(cells []pvf.Token, eqPaths, stkPaths map[uint32]strin
 				}
 			}
 		}
-		// [etc], [stackable], [emblem], [cera]: 2-tuples (template, qty)
+		// [etc], [stackable], [emblem], [cera], [dungeon and life items]: 2-tuples (template, qty)
 		// Many US100 boxes list titles, weapons, armors, avatars, creatures, talismans,
 		// or insignias inside [etc]/[cera]; check eqPaths so they are never misrouted as stackables.
-		for _, tag := range []string{"[etc]", "[stackable]", "[emblem]", "[cera]"} {
+		for _, tag := range []string{"[etc]", "[stackable]", "[emblem]", "[cera]", "[dungeon and life items]"} {
 			for _, sub := range extractSubBlocks(blk, tag) {
 				nums := intValues(sub)
 				for i := 0; i+1 < len(nums); i += 2 {
@@ -821,7 +896,7 @@ func parseBoosterInfo(cells []pvf.Token, eqPaths, stkPaths map[uint32]string, cl
 	}
 	var groups [][]BoosterAward
 	for _, blk := range blocks {
-		for _, tag := range []string{"[avatar]", "[equipment]", "[etc]", "[stackable]", "[emblem]", "[cera]", "[creature]"} {
+		for _, tag := range []string{"[avatar]", "[equipment]", "[etc]", "[stackable]", "[emblem]", "[cera]", "[creature]", "[dungeon and life items]"} {
 			for _, sub := range extractSubBlocks(blk, tag) {
 				nums := intValues(sub)
 				if len(nums) < 4 {
@@ -1098,4 +1173,202 @@ func importRuneSystemCatalog(a *pvf.Archive) (*RuneSystemCatalog, error) {
 	}
 
 	return &RuneSystemCatalog{Rules: rules, Pools: pools}, nil
+}
+
+func decodeCOSText(raw []byte) string {
+	if len(raw) >= 2 && raw[0] == 0xff && raw[1] == 0xfe {
+		raw = raw[2:]
+	}
+	if len(raw) >= 2 && (len(raw)%2 == 0) {
+		zeros := 0
+		for i := 1; i < len(raw) && i < 64; i += 2 {
+			if raw[i] == 0 {
+				zeros++
+			}
+		}
+		if zeros >= 4 {
+			u := make([]uint16, len(raw)/2)
+			for i := 0; i < len(u); i++ {
+				u[i] = uint16(raw[i*2]) | (uint16(raw[i*2+1]) << 8)
+			}
+			return string(utf16.Decode(u))
+		}
+	}
+	return string(raw)
+}
+
+func extractCOSBlocks(txt, openTag, closeTag string) []string {
+	var out []string
+	pos := 0
+	for {
+		s := strings.Index(txt[pos:], openTag)
+		if s < 0 {
+			break
+		}
+		start := pos + s + len(openTag)
+		e := strings.Index(txt[start:], closeTag)
+		if e < 0 {
+			out = append(out, txt[start:])
+			break
+		}
+		out = append(out, txt[start:start+e])
+		pos = start + e + len(closeTag)
+	}
+	return out
+}
+
+func cosSectionBody(blk, tag string) string {
+	idx := strings.Index(blk, tag)
+	if idx < 0 {
+		return ""
+	}
+	rest := blk[idx+len(tag):]
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '[' && i > 0 {
+			return rest[:i]
+		}
+	}
+	return rest
+}
+
+func cosInts(s string) []int64 {
+	var out []int64
+	for _, f := range strings.Fields(s) {
+		if v, err := strconv.ParseInt(f, 10, 64); err == nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func cosBacktick(s string) string {
+	a := strings.IndexByte(s, '`')
+	if a < 0 {
+		return ""
+	}
+	b := strings.IndexByte(s[a+1:], '`')
+	if b < 0 {
+		return ""
+	}
+	return s[a+1 : a+1+b]
+}
+
+func importDNLCatalog(a *pvf.Archive) *DNLCatalog {
+	dnl := &DNLCatalog{
+		Items:            map[uint32]string{},
+		SeedCrops:        map[uint32]uint32{},
+		PlayPointAmounts: map[uint32]uint32{},
+		Clothes:          map[uint32]DNLClothesSpec{},
+		GatherRewards:    map[byte]uint32{},
+		Obstacles:        map[byte]DNLObstacleSpec{},
+	}
+
+	if raw, err := a.ReadRaw("contents/2022/dungeonandlife/item/dungeonandlifeitem.cos"); err == nil {
+		txt := decodeCOSText(raw)
+		for _, blk := range extractCOSBlocks(txt, "[item]", "[/item]") {
+			idxNums := cosInts(cosSectionBody(blk, "[index]"))
+			if len(idxNums) == 0 || idxNums[0] <= 0 {
+				continue
+			}
+			id := uint32(idxNums[0])
+			kind := cosBacktick(cosSectionBody(blk, "[kinds]"))
+			if kind != "" {
+				dnl.Items[id] = kind
+			}
+			vars := cosInts(cosSectionBody(blk, "[variables]"))
+			switch kind {
+			case "seed":
+				if len(vars) >= 3 && vars[2] > 0 {
+					dnl.SeedCrops[id] = uint32(vars[2])
+				}
+			case "play point":
+				if len(vars) >= 1 && vars[0] > 0 {
+					dnl.PlayPointAmounts[id] = uint32(vars[0])
+				}
+			case "npc clothes":
+				if len(vars) >= 2 && vars[0] > 0 && vars[1] > 0 {
+					dnl.Clothes[id] = DNLClothesSpec{NPCID: uint32(vars[0]), Index: byte(vars[1])}
+				}
+			}
+		}
+	}
+
+	if raw, err := a.ReadRaw("contents/2022/dungeonandlife/town/gatheringobject.cos"); err == nil {
+		txt := decodeCOSText(raw)
+		for _, blk := range extractCOSBlocks(txt, "[gathering info]", "[/gathering info]") {
+			for _, line := range strings.Split(blk, "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				// Each row: <idx> `<ani>` <itemID> ...
+				fields := strings.Fields(line)
+				if len(fields) < 3 {
+					continue
+				}
+				idx, err1 := strconv.ParseInt(fields[0], 10, 64)
+				if err1 != nil || idx <= 0 || idx > 255 {
+					continue
+				}
+				afterBT := strings.IndexByte(line, '`')
+				if afterBT < 0 {
+					continue
+				}
+				endBT := strings.IndexByte(line[afterBT+1:], '`')
+				if endBT < 0 {
+					continue
+				}
+				nums := cosInts(line[afterBT+1+endBT+1:])
+				if len(nums) > 0 && nums[0] > 0 {
+					dnl.GatherRewards[byte(idx)] = uint32(nums[0])
+				}
+			}
+		}
+	}
+
+	if raw, err := a.ReadRaw("contents/2022/dungeonandlife/town/obstacleobject.cos"); err == nil {
+		txt := decodeCOSText(raw)
+		for _, blk := range extractCOSBlocks(txt, "[obstacle]", "[/obstacle]") {
+			idxNums := cosInts(cosSectionBody(blk, "[index]"))
+			if len(idxNums) == 0 || idxNums[0] <= 0 || idxNums[0] > 255 {
+				continue
+			}
+			var spec DNLObstacleSpec
+			if g := cosInts(cosSectionBody(blk, "[group]")); len(g) > 0 && g[0] >= 0 {
+				spec.Group = byte(g[0])
+			}
+			if rew := cosInts(cosSectionBody(blk, "[reward item]")); len(rew) >= 2 && rew[0] > 0 {
+				spec.RewardItem = uint32(rew[0])
+				if rew[1] > 0 {
+					spec.RewardCount = uint32(rew[1])
+				} else {
+					spec.RewardCount = 1
+				}
+			}
+			if req := cosInts(cosSectionBody(blk, "[require seal]")); len(req) > 0 && req[0] >= 0 {
+				spec.RequireSeal = uint32(req[0])
+			}
+			dnl.Obstacles[byte(idxNums[0])] = spec
+		}
+	}
+
+	if raw, err := a.ReadRaw("contents/2022/dungeonandlife/town/storage.cos"); err == nil {
+		txt := decodeCOSText(raw)
+		for _, blk := range extractCOSBlocks(txt, "[storage info]", "[/storage info]") {
+			nums := cosInts(blk)
+			for i := 0; i+1 < len(nums); i += 2 {
+				if nums[i] > 0 && nums[i+1] >= 0 {
+					dnl.StorageTiers = append(dnl.StorageTiers, DNLStorageTier{
+						Slots: uint32(nums[i]),
+						Cost:  uint32(nums[i+1]),
+					})
+				}
+			}
+		}
+	}
+
+	if len(dnl.Items) == 0 && len(dnl.GatherRewards) == 0 && len(dnl.Obstacles) == 0 && len(dnl.StorageTiers) == 0 {
+		return nil
+	}
+	return dnl
 }

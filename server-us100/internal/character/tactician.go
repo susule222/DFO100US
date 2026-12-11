@@ -35,19 +35,25 @@ func (s *Service) settleTactician(ctx context.Context, c storage.Character) (sto
 		if string(same) != string(ledger) {
 			return nil, nil, fmt.Errorf("skill state changed during settlement")
 		}
-		points := int(st.SkillPoints[0])
+		sp := int(st.SkillPoints[0])
+		tp := int(st.TechniquePoints[0])
 		for id, ranks := range st.TacticianRanks {
 			d, ok := s.Learning.index[c.Profession][id]
 			if !ok {
 				return nil, nil, fmt.Errorf("missing skill for settlement")
 			}
+			isTP := d.IsTechnique()
 			level := int(st.LearnedSkills[0][id])
 			for level > 0 && d.rankNeed(level) > int(st.Level) {
 				cost, ok := ranks[level]
 				if !ok {
 					return nil, nil, fmt.Errorf("missing paid skill rank")
 				}
-				points += cost
+				if isTP {
+					tp += cost
+				} else {
+					sp += cost
+				}
 				level--
 			}
 			if level == 0 {
@@ -57,10 +63,11 @@ func (s *Service) settleTactician(ctx context.Context, c storage.Character) (sto
 				st.LearnedSkills[0][id] = byte(level)
 			}
 		}
-		if points > 65535 {
+		if sp > 65535 || tp > 65535 {
 			return nil, nil, fmt.Errorf("skill refund overflow")
 		}
-		st.SkillPoints[0] = uint16(points)
+		st.SkillPoints[0] = uint16(sp)
+		st.TechniquePoints[0] = uint16(tp)
 		st.TacticianRanks = nil
 		state, err := mergeSkillState(cur.State, st)
 		return state, json.RawMessage("{}"), err

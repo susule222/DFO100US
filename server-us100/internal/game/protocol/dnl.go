@@ -30,10 +30,16 @@ const (
 	CmdDNLFishingAction    uint16 = 1926 // 0x786: fishing mini-game action
 	CmdDNLTutorialSave     uint16 = 1927 // 0x787: save tutorial step
 
-	NotiDNLNPCList      uint16 = 2082 // 0x822: full NPC intimacy / tutorial state list
-	NotiDNLNPCSync      uint16 = 2083 // 0x823: incremental NPC list sync (shares 0x1409aea90)
-	NotiDNLOwnTown      uint16 = 2089 // 0x829: own Dungeon & Life town layout & blocks
-	NotiDNLTutorialSync uint16 = 2092 // 0x82c: town level & param sync
+	NotiDNLNPCList       uint16 = 2082 // 0x822: full NPC intimacy / tutorial state list
+	NotiDNLNPCSync       uint16 = 2083 // 0x823: incremental NPC list sync (shares 0x1409aea90)
+	NotiDNLSealSync      uint16 = 2086 // 0x826: Dungeon & Life seal count (490023875 -> [DNLInv+0x08])
+	NotiDNLOwnTown       uint16 = 2089 // 0x829: own Dungeon & Life town layout & blocks
+	NotiDNLTutorialSync  uint16 = 2092 // 0x82c: town level & param sync
+	NotiDNLInventoryFull uint16 = 2094 // 0x82e: full DNL inventory (spaces 0..3)
+	NotiDNLInventorySync uint16 = 2095 // 0x82f: incremental DNL inventory space sync
+	NotiDNLPlayPointSync uint16 = 2096 // 0x830: Dungeon & Life play points (-> [DNLInv+0x54])
+
+	DNLSealTemplate uint32 = 490023875
 )
 
 // IsDNLCommand reports whether cmdID belongs to the Dungeon & Life protocol.
@@ -421,4 +427,116 @@ func DNLFishingActionAck(a, b, c uint32) []byte {
 	p = add32(p, b)
 	p = add32(p, c)
 	return p
+}
+
+// NotiDNLSealPayload encodes NOTI 2086 (0x826, handler 0x140989160): u32 sealCount.
+func NotiDNLSealPayload(sealCount uint32) []byte {
+	return add32(make([]byte, 0, 4), sealCount)
+}
+
+// NotiDNLPlayPointPayload encodes NOTI 2096 (0x830, handler 0x140989480): u32 playPoint.
+func NotiDNLPlayPointPayload(playPoint uint32) []byte {
+	return add32(make([]byte, 0, 4), playPoint)
+}
+
+// DNLInventoryEntry is one item record inside NOTI 2094/2095.
+type DNLInventoryEntry struct {
+	ItemID  uint32
+	SlotIdx byte
+	Count   uint32
+	Param1  uint32
+	Param2  uint32
+	Extra6  [6]uint32 // only emitted when SpaceType == 3
+}
+
+// DNLInventorySpace is one DNLInventory container (0=bag, 1=BB storage, 2=recipes, 3=queue).
+type DNLInventorySpace struct {
+	SpaceType   uint32
+	TierPlusOne byte
+	Items       []DNLInventoryEntry
+}
+
+func appendDNLInventorySpace(p []byte, sp DNLInventorySpace) []byte {
+	p = add32(p, sp.SpaceType)
+	p = append(p, sp.TierPlusOne)
+	p = add32(p, uint32(len(sp.Items)))
+	for _, it := range sp.Items {
+		p = add32(p, it.ItemID)
+		p = append(p, it.SlotIdx)
+		p = add32(p, it.Count)
+		p = add32(p, it.Param1)
+		p = add32(p, it.Param2)
+		if sp.SpaceType == 3 {
+			for _, ex := range it.Extra6 {
+				p = add32(p, ex)
+			}
+		}
+	}
+	return p
+}
+
+// NotiDNLInventoryFullPayload encodes NOTI 2094 (0x82e, handler 0x1409891b0).
+func NotiDNLInventoryFullPayload(spaces []DNLInventorySpace) []byte {
+	p := make([]byte, 0, 64)
+	p = add32(p, uint32(len(spaces)))
+	for _, sp := range spaces {
+		p = appendDNLInventorySpace(p, sp)
+	}
+	return p
+}
+
+// NotiDNLInventorySyncPayload encodes NOTI 2095 (0x82f, handler 0x1409894d0).
+func NotiDNLInventorySyncPayload(sp DNLInventorySpace) []byte {
+	return appendDNLInventorySpace(make([]byte, 0, 32), sp)
+}
+
+// DNLStorageMoveRequest is CMD 1909 (0x775, writer 0x14098bb9a): u8 slotIdx, u32 itemID, u32 count, u8 flag.
+type DNLStorageMoveRequest struct {
+	SlotIdx byte
+	ItemID  uint32
+	Count   uint32
+	Flag    byte
+}
+
+func DecodeDNLStorageMove(p []byte) (DNLStorageMoveRequest, error) {
+	if len(p) < 10 {
+		return DNLStorageMoveRequest{}, fmt.Errorf("cmd 1909 requires >=10 bytes, got %d", len(p))
+	}
+	return DNLStorageMoveRequest{
+		SlotIdx: p[0],
+		ItemID:  binary.LittleEndian.Uint32(p[1:5]),
+		Count:   binary.LittleEndian.Uint32(p[5:9]),
+		Flag:    p[9],
+	}, nil
+}
+
+// DNLFishingActionRequest decodes CMD 1926 (0x786, writers 0x140982da8 / 0x140982e7f).
+type DNLFishingActionRequest struct {
+	A      uint32
+	B      uint32
+	RodID  uint32
+	BaitID uint32
+	C      uint32
+	Mode   uint32
+}
+
+func DecodeDNLFishingAction(p []byte) (DNLFishingActionRequest, error) {
+	if len(p) < 12 {
+		return DNLFishingActionRequest{}, fmt.Errorf("cmd 1926 requires >=12 bytes, got %d", len(p))
+	}
+	req := DNLFishingActionRequest{
+		A:     binary.LittleEndian.Uint32(p[0:4]),
+		B:     binary.LittleEndian.Uint32(p[4:8]),
+		RodID: binary.LittleEndian.Uint32(p[8:12]),
+	}
+	if len(p) >= 16 {
+		req.BaitID = binary.LittleEndian.Uint32(p[12:16])
+	}
+	if len(p) >= 20 {
+		req.C = binary.LittleEndian.Uint32(p[16:20])
+	}
+	if len(p) >= 24 {
+		req.Mode = binary.LittleEndian.Uint32(p[20:24])
+	}
+	return req, nil
 }

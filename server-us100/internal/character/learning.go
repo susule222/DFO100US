@@ -178,9 +178,6 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 			}
 			seen[v.ID] = true
 			effLevel := level
-			if d.IsTechnique() {
-				effLevel = int(state.Level)
-			}
 			target := int(known[v.ID]) + int(v.Delta)
 			if v.Refund == 1 {
 				target = int(known[v.ID]) - int(v.Delta)
@@ -192,18 +189,18 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 					if err != nil {
 						return nil, nil, err
 					}
+					if req.Tree == 0 {
+						delete(state.TacticianRanks[v.ID], lv)
+						if len(state.TacticianRanks[v.ID]) == 0 {
+							delete(state.TacticianRanks, v.ID)
+						}
+					}
 					if isTP {
 						tp += cost
 						if tp > 65535 {
 							return nil, nil, fmt.Errorf("TP refund overflow")
 						}
 						continue
-					}
-					if req.Tree == 0 {
-						delete(state.TacticianRanks[v.ID], lv)
-						if len(state.TacticianRanks[v.ID]) == 0 {
-							delete(state.TacticianRanks, v.ID)
-						}
 					}
 					sp += cost
 					if sp > 65535 {
@@ -221,7 +218,11 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 					if tp < 0 {
 						return nil, nil, fmt.Errorf("not enough TP")
 					}
-					continue
+				} else {
+					sp -= cost
+					if sp < 0 {
+						return nil, nil, fmt.Errorf("not enough SP")
+					}
 				}
 				if req.Tree == 0 && level > int(state.Level) && int(state.Level) < d.rankNeed(lv) {
 					if state.TacticianRanks == nil {
@@ -231,10 +232,6 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 						state.TacticianRanks[v.ID] = map[int]int{}
 					}
 					state.TacticianRanks[v.ID][lv] = cost
-				}
-				sp -= cost
-				if sp < 0 {
-					return nil, nil, fmt.Errorf("not enough SP")
 				}
 			}
 			if known[v.ID] == 0 && target > 0 {

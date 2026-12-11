@@ -652,9 +652,16 @@ func openBoosterBox(
 	var runeAwards []boosterAward
 	var equipAwards []boosterAward
 	var bagAwards []boosterAward
+	var dnlAwards []boosterAward
 	accountMatDeltas := map[uint32]int64{}
+	var dnlCat *catalog.DNLCatalog
+	if lootSvc.Boosters != nil {
+		dnlCat = lootSvc.Boosters.DNL
+	}
 	for _, a := range awards {
 		switch {
+		case a.Template == protocol.DNLSealTemplate || (dnlCat != nil && dnlCat.IsDNLInventoryRouted(a.Template)):
+			dnlAwards = append(dnlAwards, a)
 		case a.Avatar || inventory.IsAvatarTemplate(a.Template):
 			for i := uint32(0); i < a.Quantity; i++ {
 				avatarIDs = append(avatarIDs, a.Template)
@@ -852,6 +859,11 @@ func openBoosterBox(
 	)
 	if retErr == nil && charSlotDelta > 0 {
 		planOut = appendCharacterSlotExpandPacket(planOut, store, account)
+	}
+	if retErr == nil && len(dnlAwards) > 0 {
+		if dnlPkts, derr := creditDNLInventoryAwards(store, account, savedOut.ID, dnlCat, dnlAwards, applied); derr == nil && len(dnlPkts) > 0 {
+			planOut = append(planOut, dnlPkts...)
+		}
 	}
 	return savedOut, planOut, retBox, firstAward, firstQty, retApplied, retErr
 }

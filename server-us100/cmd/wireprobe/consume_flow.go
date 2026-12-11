@@ -304,6 +304,9 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 	if fpPkts := fatigueRestorePackets(ctx, w.loot.Boosters, w.fatigue, w.account, w.role.ID, usedTemplate, applied, now); len(fpPkts) > 0 {
 		plan = append(plan, fpPkts...)
 	}
+	if dnlPkts := w.applyDNLStackableAction(usedTemplate, applied); len(dnlPkts) > 0 {
+		plan = append(plan, dnlPkts...)
+	}
 	return plan, nil
 }
 

@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"testing"
@@ -78,5 +79,66 @@ func TestDNLTownAndNPCWireLayouts(t *testing.T) {
 	// count(1) + 1 * (4+1+2+1+4+4+1+4+1+1+1+1 = 25) = 26
 	if len(npcNoti) != 26 || npcNoti[0] != 1 || npcNoti[len(npcNoti)-1] != 1 {
 		t.Fatalf("unexpected NOTI 2082 len=%d bytes=%x", len(npcNoti), npcNoti)
+	}
+}
+
+func TestNotiDNLInventoryCodecs(t *testing.T) {
+	if got := NotiDNLSealPayload(450); len(got) != 4 || binary.LittleEndian.Uint32(got) != 450 {
+		t.Fatalf("NotiDNLSealPayload mismatch: %x", got)
+	}
+	if got := NotiDNLPlayPointPayload(120); len(got) != 4 || binary.LittleEndian.Uint32(got) != 120 {
+		t.Fatalf("NotiDNLPlayPointPayload mismatch: %x", got)
+	}
+
+	full := NotiDNLInventoryFullPayload([]DNLInventorySpace{
+		{
+			SpaceType: 0,
+			Items:     []DNLInventoryEntry{{ItemID: 10332626, SlotIdx: 0, Count: 3}},
+		},
+		{
+			SpaceType:   1,
+			TierPlusOne: 2,
+			Items:       []DNLInventoryEntry{{ItemID: 10332523, SlotIdx: 4, Count: 5}},
+		},
+		{
+			SpaceType: 2,
+			Items:     []DNLInventoryEntry{{ItemID: 10333204, Count: 1, Param1: 1}},
+		},
+		{
+			SpaceType: 3,
+			Items:     []DNLInventoryEntry{{ItemID: 10332522, Count: 1, Extra6: [6]uint32{1, 2, 3, 4, 5, 6}}},
+		},
+	})
+	if len(full) != 132 || binary.LittleEndian.Uint32(full[0:4]) != 4 {
+		t.Fatalf("unexpected full DNL inventory payload len=%d", len(full))
+	}
+
+	inc := NotiDNLInventorySyncPayload(DNLInventorySpace{
+		SpaceType:   1,
+		TierPlusOne: 3,
+		Items:       []DNLInventoryEntry{{ItemID: 10332523, SlotIdx: 2, Count: 7}},
+	})
+	if len(inc) != 26 || binary.LittleEndian.Uint32(inc[0:4]) != 1 || inc[4] != 3 {
+		t.Fatalf("unexpected NotiDNLInventorySyncPayload: len=%d hex=%x", len(inc), inc)
+	}
+
+	moveBytes := make([]byte, 10)
+	moveBytes[0] = 5
+	binary.LittleEndian.PutUint32(moveBytes[1:5], 10332522)
+	binary.LittleEndian.PutUint32(moveBytes[5:9], 12)
+	moveBytes[9] = 1
+	mv, err := DecodeDNLStorageMove(moveBytes)
+	if err != nil || mv.SlotIdx != 5 || mv.ItemID != 10332522 || mv.Count != 12 || mv.Flag != 1 {
+		t.Fatalf("DecodeDNLStorageMove failed: mv=%+v err=%v", mv, err)
+	}
+
+	fishBytes := bytes.Repeat([]byte{0}, 24)
+	binary.LittleEndian.PutUint32(fishBytes[0:4], 1)
+	binary.LittleEndian.PutUint32(fishBytes[8:12], 10332639)
+	binary.LittleEndian.PutUint32(fishBytes[12:16], 10332644)
+	binary.LittleEndian.PutUint32(fishBytes[20:24], 2)
+	fq, err := DecodeDNLFishingAction(fishBytes)
+	if err != nil || fq.RodID != 10332639 || fq.BaitID != 10332644 || fq.Mode != 2 {
+		t.Fatalf("DecodeDNLFishingAction failed: fq=%+v err=%v", fq, err)
 	}
 }

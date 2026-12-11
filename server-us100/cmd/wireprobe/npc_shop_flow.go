@@ -506,6 +506,8 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 	totalGold := uint32(totalGold64)
 
 	eventKey := fmt.Sprintf("npc_buy/%d/%x", w.role.ID, sha256.Sum256(rawFrame))
+	dnlCat := w.dnlCatalog()
+	baseDNL := w.loadDNLState()
 	var (
 		refuseCode      uint16
 		boughtSpace     byte
@@ -517,12 +519,27 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 		boughtRow       [protocol.CurrentItemRecordSize]byte
 		spaceRows       [][protocol.CurrentItemRecordSize]byte
 		touchedAcct     map[uint16]uint32
+		nextDNL         persistedDNLState
+		dnlSealChanged  bool
+		dnlBagTouched   map[uint32]bool
 	)
 
 	saved, _, applied, err := w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-npc-shop-buy-v1", func(current storage.Character, acctMats map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
 		matDeltas := map[uint32]int64{}
 		touchedAcct = map[uint16]uint32{}
 		boughtRow = [protocol.CurrentItemRecordSize]byte{}
+		nextDNL = baseDNL
+		if len(baseDNL.BagItems) > 0 {
+			nextDNL.BagItems = make(map[uint32]uint32, len(baseDNL.BagItems))
+			for k, v := range baseDNL.BagItems {
+				nextDNL.BagItems[k] = v
+			}
+		} else {
+			nextDNL.BagItems = map[uint32]uint32{}
+		}
+		dnlSealChanged = false
+		dnlBagTouched = map[uint32]bool{}
+
 		run := func() (json.RawMessage, json.RawMessage, error) {
 			bag, err := inventory.ReadBag(current.State)
 			if err != nil {
@@ -535,6 +552,33 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 			}
 			bag.Gold -= totalGold
 
+			deductShopMat := func(matID, need uint32) bool {
+				if matID == protocol.DNLSealTemplate || (dnlCat != nil && dnlCat.IsSeal(matID)) {
+					if nextDNL.SealPoints >= need {
+						nextDNL.SealPoints -= need
+						dnlSealChanged = true
+						matUpdates = append(matUpdates, protocol.NPCShopMaterialUpdate{Template: matID, Remaining: nextDNL.SealPoints})
+						return true
+					}
+				} else if dnlCat != nil && dnlCat.IsDNLBagItem(matID) {
+					if nextDNL.takeBagItem(matID, need) {
+						dnlBagTouched[matID] = true
+						matUpdates = append(matUpdates, protocol.NPCShopMaterialUpdate{Template: matID, Remaining: nextDNL.BagItems[matID]})
+						return true
+					}
+				}
+				var rem uint32
+				var emp []uint16
+				var ok bool
+				bag, rem, emp, ok = deductMaterialAvailable(bag, acctMats, matDeltas, touchedAcct, matID, need)
+				if !ok {
+					return false
+				}
+				emptiedMatSlots = append(emptiedMatSlots, emp...)
+				matUpdates = append(matUpdates, protocol.NPCShopMaterialUpdate{Template: matID, Remaining: rem})
+				return true
+			}
+
 			matUpdates = matUpdates[:0]
 			emptiedMatSlots = emptiedMatSlots[:0]
 			// 1. Deduct fixed [need material] requirements.
@@ -544,16 +588,10 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 					refuseCode = 4
 					return nil, nil, fmt.Errorf("material cost overflow")
 				}
-				var rem uint32
-				var emp []uint16
-				var ok bool
-				bag, rem, emp, ok = deductMaterialAvailable(bag, acctMats, matDeltas, touchedAcct, m.ID, uint32(need64))
-				if !ok {
+				if !deductShopMat(m.ID, uint32(need64)) {
 					refuseCode = 4
 					return nil, nil, fmt.Errorf("insufficient material %d: need %d", m.ID, need64)
 				}
-				emptiedMatSlots = append(emptiedMatSlots, emp...)
-				matUpdates = append(matUpdates, protocol.NPCShopMaterialUpdate{Template: m.ID, Remaining: rem})
 			}
 
 			// 2. Deduct [variable need material] (any listed alternative currency with enough balance).
@@ -571,12 +609,17 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 					if need64 > 0xffffffff {
 						continue
 					}
-					if countMaterialAvailable(bag, acctMats, vm.ID) >= uint32(need64) {
-						var rem uint32
-						var emp []uint16
-						bag, rem, emp, _ = deductMaterialAvailable(bag, acctMats, matDeltas, touchedAcct, vm.ID, uint32(need64))
-						emptiedMatSlots = append(emptiedMatSlots, emp...)
-						matUpdates = append(matUpdates, protocol.NPCShopMaterialUpdate{Template: vm.ID, Remaining: rem})
+					avail := countMaterialAvailable(bag, acctMats, vm.ID)
+					if vm.ID == protocol.DNLSealTemplate || (dnlCat != nil && dnlCat.IsSeal(vm.ID)) {
+						if nextDNL.SealPoints > avail {
+							avail = nextDNL.SealPoints
+						}
+					} else if dnlCat != nil && dnlCat.IsDNLBagItem(vm.ID) {
+						if nextDNL.BagItems[vm.ID] > avail {
+							avail = nextDNL.BagItems[vm.ID]
+						}
+					}
+					if avail >= uint32(need64) && deductShopMat(vm.ID, uint32(need64)) {
 						satisfied = true
 						break
 					}
@@ -596,6 +639,21 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 				return ids
 			}
 			switch {
+			case req.ItemTemplate == protocol.DNLSealTemplate || (dnlCat != nil && dnlCat.IsSeal(req.ItemTemplate)):
+				next := uint64(nextDNL.SealPoints) + uint64(req.Quantity)
+				if next > 0xffffffff {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("seal count overflow")
+				}
+				nextDNL.SealPoints = uint32(next)
+				dnlSealChanged = true
+				boughtSpace, boughtSlot = 0, 0
+				boughtRow = protocol.OrdinaryItem(0, req.ItemTemplate, req.Quantity)
+			case dnlCat != nil && dnlCat.IsDNLBagItem(req.ItemTemplate):
+				nextDNL.addBagItem(req.ItemTemplate, req.Quantity)
+				dnlBagTouched[req.ItemTemplate] = true
+				boughtSpace, boughtSlot = 0, 0
+				boughtRow = protocol.OrdinaryItem(0, req.ItemTemplate, req.Quantity)
 			case inventory.IsAvatarTemplate(req.ItemTemplate):
 				var added []uint16
 				bag, added, err = bag.AddAvatars(repeatIDs(req.ItemTemplate, req.Quantity))
@@ -754,6 +812,10 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 	saved.WireID = w.role.WireID
 	w.role = saved
 
+	if dnlSealChanged || len(dnlBagTouched) > 0 {
+		_ = w.saveDNLState(nextDNL)
+	}
+
 	if entry.Limit != nil && entry.Limit.Max > 0 {
 		st := w.loadNPCShopLimits(entry.Limit.Scope)
 		st.addCount(req.ItemTemplate, req.Quantity, entry.Limit.Period, dayKey, weekKey)
@@ -833,6 +895,17 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 			ID:      protocol.CmdNPCShopLimits,
 			Payload: w.buildNPCShopLimitsPayload(req.NPCID, now),
 		})
+	}
+	if dnlSealChanged {
+		out = append(out, nextDNL.sealNoti())
+	}
+	if len(dnlBagTouched) > 0 {
+		touchedIDs := make([]uint32, 0, len(dnlBagTouched))
+		for id := range dnlBagTouched {
+			touchedIDs = append(touchedIDs, id)
+		}
+		sort.Slice(touchedIDs, func(i, j int) bool { return touchedIDs[i] < touchedIDs[j] })
+		out = append(out, nextDNL.space0SyncNoti(touchedIDs...))
 	}
 	return out, 0, nil
 }
