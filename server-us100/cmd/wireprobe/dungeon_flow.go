@@ -737,6 +737,12 @@ func (w *worldSession) finishDungeonLoading(p []byte) ([]outboundPacket, error) 
 			plan = append(plan, w.onInteractiveEventFatigue(time.Now(), spent)...)
 		}
 	}
+	w.activeDungeon.MarkLoaded()
+	if completed, err := w.completeDungeon(); err != nil {
+		return nil, err
+	} else if len(completed) > 0 {
+		plan = append(plan, completed...)
+	}
 	return plan, nil
 }
 

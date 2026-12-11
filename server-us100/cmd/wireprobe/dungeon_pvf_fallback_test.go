@@ -698,14 +698,17 @@ func TestDungeon154Q3265LayeredBossChainCompletes(t *testing.T) {
 		if len(lnoti) < 3 || lnoti[2] != 1 {
 			t.Fatalf("layered move #%d NOTI 29 layerMode = %v, want 1", i+1, lnoti)
 		}
-		moved.Loaded = true
+		if i < len(wantLayers)-1 {
+			moved.Loaded = true
+		}
 		w.activeDungeon = moved
 	}
 	if _, _, err := w.moveDungeonRoom(moveLayered); err == nil {
 		t.Fatalf("4th layered move beyond LayeredMaps unexpectedly succeeded")
 	}
 
-	// Dummy boss 109012352 self-destructs on 70174 via stay_4.act (killer=0xFFFF).
+	// Dummy boss 109012352 self-destructs on 70174 via stay_4.act BEFORE CMD 37
+	// arrives, sending CMD 39 with killer = actor WireID while Loaded == false.
 	var bossEntity uint16
 	for _, m := range w.activeDungeon.Monsters {
 		if m.Template == 109012352 && protocol.IsBossRank(m.Rank) && m.NonCombat {
@@ -718,16 +721,28 @@ func TestDungeon154Q3265LayeredBossChainCompletes(t *testing.T) {
 	}
 	deathBody := make([]byte, 64)
 	binary.LittleEndian.PutUint32(deathBody[0:4], uint32(bossEntity))
-	binary.LittleEndian.PutUint16(deathBody[4:6], 0xffff)
+	binary.LittleEndian.PutUint16(deathBody[4:6], w.role.WireID)
 	deathPlan, err := w.monsterDeathAt(deathBody, time.Now())
 	if err != nil {
-		t.Fatalf("monsterDeathAt dummy boss failed: %v", err)
+		t.Fatalf("pre-load monsterDeathAt dummy boss failed: %v", err)
 	}
-	if !w.activeDungeon.Completed() {
-		t.Fatalf("expected activeDungeon Completed() after 70174 dummy boss death")
+	if !hasPacket(deathPlan, 0, 38) {
+		t.Fatalf("expected NOTI 38 on pre-load dummy boss death, got %+v", deathPlan)
 	}
-	if !hasPacket(deathPlan, 0, 31) || !hasPacket(deathPlan, 0, 291) {
-		t.Fatalf("expected NOTI 31 + NOTI 291 on 70174 completion, got %+v", deathPlan)
+	if !w.activeDungeon.Dead[bossEntity] || w.activeDungeon.Completed() {
+		t.Fatalf("unexpected pre-load state: dead=%t completed=%t", w.activeDungeon.Dead[bossEntity], w.activeDungeon.Completed())
+	}
+
+	// CMD 37 loading-complete settles the pending boss completion immediately.
+	loadPlan, err := w.finishDungeonLoading(make([]byte, 16))
+	if err != nil {
+		t.Fatalf("finishDungeonLoading 70174 failed: %v", err)
+	}
+	if !w.activeDungeon.Loaded || !w.activeDungeon.Completed() {
+		t.Fatalf("expected Loaded && Completed after CMD 37, got loaded=%t completed=%t", w.activeDungeon.Loaded, w.activeDungeon.Completed())
+	}
+	if !hasPacket(loadPlan, 0, 30) || !hasPacket(loadPlan, 0, 291) || !hasPacket(loadPlan, 0, 31) {
+		t.Fatalf("expected NOTI 30 + NOTI 291 + NOTI 31 on 70174 CMD 37 completion, got %+v", loadPlan)
 	}
 	active, err := w.quests.Active(context.Background(), w.role)
 	if err != nil {

@@ -322,11 +322,14 @@ func (s *Session) ConfirmPassiveObjectDeath(template uint32, killer uint16) (uin
 }
 
 func (s *Session) ConfirmDeath(entity uint32, killer, actor uint16) (bool, error) {
-	if s == nil || !s.Loaded || actor == 0 || actor == 65535 {
+	if s == nil || actor == 0 || actor == 65535 {
 		return false, fmt.Errorf("death does not belong to loaded solo actor")
 	}
 	for _, m := range s.Monsters {
 		if uint32(m.Entity) == entity {
+			if !s.Loaded && !m.NonCombat {
+				return false, fmt.Errorf("death does not belong to loaded solo actor")
+			}
 			// killerFFFF means the client attributes the death to nobody.
 			// Live capture 20260912T001341 shows the whole boss room report
 			// six deaths inside three milliseconds: 0x1015, 0x1019 and 0x101a
@@ -340,10 +343,13 @@ func (s *Session) ConfirmDeath(entity uint32, killer, actor uint16) (bool, error
 			// A death with no killer is therefore accepted and clears the
 			// room, but it stays unowned: no loot, no experience. A foreign
 			// killer that names some other actor is still refused.
-			unowned := killer == 65535
-			if killer != actor && !unowned {
+			// Likewise, a pre-load NonCombat dummy self-destruction (e.g.
+			// 70174 questdummy5.mob before CMD 37) is accepted as unowned
+			// and settles once MarkLoaded confirms CMD 37.
+			if killer != actor && killer != 65535 {
 				return false, fmt.Errorf("foreign combat killer")
 			}
+			unowned := killer == 65535 || !s.Loaded
 			if s.Dead[m.Entity] {
 				return false, nil
 			}
@@ -357,6 +363,9 @@ func (s *Session) ConfirmDeath(entity uint32, killer, actor uint16) (bool, error
 			s.tryComplete()
 			return true, nil
 		}
+	}
+	if !s.Loaded {
+		return false, fmt.Errorf("death does not belong to loaded solo actor")
 	}
 	// Enemy [ai character] rows ([monster] / [boss]) and layered [CHANGE MAP]
 	// overlays are spawned locally by the client with entity IDs outside
@@ -390,6 +399,17 @@ func (s *Session) ConfirmDeath(entity uint32, killer, actor uint16) (bool, error
 	}
 	return false, fmt.Errorf("monster absent from current source room")
 }
+
+// MarkLoaded marks the current room loaded after CMD 37 and evaluates boss
+// completion in case a NonCombat dummy boss self-destructed during room load.
+func (s *Session) MarkLoaded() {
+	if s == nil {
+		return
+	}
+	s.Loaded = true
+	s.tryComplete()
+}
+
 func (s *Session) RoomCleared() bool {
 	if s == nil || !s.Loaded {
 		return false
