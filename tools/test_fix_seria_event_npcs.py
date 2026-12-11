@@ -24,12 +24,20 @@ class TestFixSeriaEventNPCs(unittest.TestCase):
             {'type': 0, 'value': 340},
             {'type': 0, 'value': 0},
             {'type': 0, 'value': 0},
+            {'type': 0, 'value': 22},
+            {'type': 6, 'value': 146359016, 'text': '[right]'},
+            {'type': 0, 'value': 367},
+            {'type': 0, 'value': 200},
+            {'type': 0, 'value': 0},
             {'type': 3, 'value': 43304144, 'text': '[/NPC]'},
         ]
         raw = b''.join(struct.pack('<Bi', t['type'], t['value']) for t in tokens)
-        patched, added = mod.patch_gate_seria_map_bytes(raw, tokens)
-        self.assertEqual(added, [100000827, 500000169, 100000592, 100001505])
+        patched, changed = mod.patch_gate_seria_map_bytes(raw, tokens)
+        self.assertEqual(changed, [22, 100000827, 500000169, 100000592, 100001505])
         self.assertEqual(len(patched), len(raw) + 4 * 25)
+        # Verify NPC 22 relocated in-place to (350, 185)
+        self.assertEqual(struct.unpack_from('<Bi', patched, 13 * 5), (0, 350))
+        self.assertEqual(struct.unpack_from('<Bi', patched, 14 * 5), (0, 185))
         # Verify [/NPC] remains at the tail
         self.assertEqual(patched[-5:], struct.pack('<Bi', 3, 43304144))
 
@@ -47,8 +55,18 @@ class TestFixSeriaEventNPCs(unittest.TestCase):
             elif val == 146355922:
                 t['text'] = '[left]'
             toks2.append(t)
-        patched2, added2 = mod.patch_gate_seria_map_bytes(patched, toks2)
-        self.assertEqual(added2, [])
+        patched2, changed2 = mod.patch_gate_seria_map_bytes(patched, toks2)
+        self.assertEqual(changed2, [])
+        self.assertEqual(patched2, patched)
+
+    def test_patch_dnl_tutorial_cos(self):
+        orig = ('\r\n[intro npc index] 100001488\r\n[intro npc pos]\t279 219 \r\n').encode('utf-16-le') + b'\x00\x00'
+        patched, changed = mod.patch_dnl_tutorial_cos(orig)
+        self.assertTrue(changed)
+        self.assertTrue(patched.endswith(b'\x00\x00'))
+        self.assertIn('[intro npc pos]\t225 225 \r\n', patched[:-2].decode('utf-16-le'))
+        patched2, changed2 = mod.patch_dnl_tutorial_cos(patched)
+        self.assertFalse(changed2)
         self.assertEqual(patched2, patched)
 
     def test_patch_himan_npc_visible_event(self):

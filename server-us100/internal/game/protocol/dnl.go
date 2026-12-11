@@ -1,0 +1,424 @@
+package protocol
+
+import (
+	"encoding/binary"
+	"fmt"
+)
+
+// Dungeon & Life ("地下城与生活" / Ah-yi event) client->server CMDs and server->client NOTIs
+// verified directly against DFO_unpacked.exe (handlers 0x140982250..0x1409be160).
+const (
+	CmdDNLStorageOpen      uint16 = 1892 // 0x764: open DNL storage
+	CmdDNLStorageAction    uint16 = 1893 // 0x765: storage move/swap action
+	CmdDNLNPCGreeting      uint16 = 1907 // 0x773: Seria's Room Ah-yi (100001488 / 400001302) greeting
+	CmdDNLBuildingInteract uint16 = 1908 // 0x774: DNL building interaction
+	CmdDNLProduceAction    uint16 = 1909 // 0x775: craft/produce queue action
+	CmdDNLProduceCancel    uint16 = 1910 // 0x776: craft/produce cancel
+	CmdDNLProduceClaim     uint16 = 1911 // 0x777: craft/produce claim
+	CmdDNLNPCGift          uint16 = 1912 // 0x778: NPC intimacy gift/talk
+	CmdDNLFarmAction       uint16 = 1913 // 0x779: farm plant/water/expand action
+	CmdDNLFarmHarvest      uint16 = 1914 // 0x77a: farm harvest action
+	CmdDNLSimpleAck        uint16 = 1916 // 0x77c: simple acknowledge action
+	CmdDNLVisitAction      uint16 = 1917 // 0x77d: town visit action
+	CmdDNLTownList         uint16 = 1918 // 0x77e: DNL town directory query
+	CmdDNLLikeTown         uint16 = 1919 // 0x77f: like/recommend town
+	CmdDNLLeaveVisit       uint16 = 1920 // 0x780: return from visiting town
+	CmdDNLBuildAction      uint16 = 1921 // 0x781: place / move / remove building or deco
+	CmdDNLEnterTown        uint16 = 1922 // 0x782: enter Dungeon & Life town (136/0)
+	CmdDNLCraftAction      uint16 = 1923 // 0x783: manufacture / craft action
+	CmdDNLCraftBooster     uint16 = 1925 // 0x785: craft booster action
+	CmdDNLFishingAction    uint16 = 1926 // 0x786: fishing mini-game action
+	CmdDNLTutorialSave     uint16 = 1927 // 0x787: save tutorial step
+
+	NotiDNLNPCList      uint16 = 2082 // 0x822: full NPC intimacy / tutorial state list
+	NotiDNLNPCSync      uint16 = 2083 // 0x823: incremental NPC list sync (shares 0x1409aea90)
+	NotiDNLOwnTown      uint16 = 2089 // 0x829: own Dungeon & Life town layout & blocks
+	NotiDNLTutorialSync uint16 = 2092 // 0x82c: town level & param sync
+)
+
+// IsDNLCommand reports whether cmdID belongs to the Dungeon & Life protocol.
+func IsDNLCommand(cmdID uint16) bool {
+	switch cmdID {
+	case CmdDNLStorageOpen,
+		CmdDNLStorageAction,
+		CmdDNLNPCGreeting,
+		CmdDNLBuildingInteract,
+		CmdDNLProduceAction,
+		CmdDNLProduceCancel,
+		CmdDNLProduceClaim,
+		CmdDNLNPCGift,
+		CmdDNLFarmAction,
+		CmdDNLFarmHarvest,
+		CmdDNLSimpleAck,
+		CmdDNLVisitAction,
+		CmdDNLTownList,
+		CmdDNLLikeTown,
+		CmdDNLLeaveVisit,
+		CmdDNLBuildAction,
+		CmdDNLEnterTown,
+		CmdDNLCraftAction,
+		CmdDNLCraftBooster,
+		CmdDNLFishingAction,
+		CmdDNLTutorialSave:
+		return true
+	default:
+		return false
+	}
+}
+
+type DNLBuilding struct {
+	TypeID   uint32
+	X        uint32
+	Y        uint32
+	Level    uint32
+	Extra1   uint32
+	Extra2   uint32
+	SealFlag byte
+}
+
+type DNLDeco struct {
+	DecoID uint32
+	X      uint32
+	Y      uint32
+	Flip   uint32
+	Extra  uint32
+}
+
+type DNLFarmSlot struct {
+	FieldA   byte
+	FieldB   byte
+	Occupied byte
+}
+
+type DNLNPCInfo struct {
+	NPCID        uint32
+	Level        byte
+	Intimacy     uint16
+	DailyDonate  byte
+	P4           uint32
+	P5           uint32
+	Greeted      byte
+	P7           uint32
+	Unlocked     byte
+	Subs         []byte
+	TutorialStep byte
+}
+
+type DNLMission struct {
+	ID       uint32
+	Progress uint32
+	Target   uint32
+	Rewarded byte
+}
+
+type DNLTownSnapshot struct {
+	OwnerID        uint32
+	AreaID         uint32
+	BGID           uint32
+	TileID         uint32
+	Skin3ID        uint32
+	Buildings      []DNLBuilding
+	Decos          []DNLDeco
+	UnlockedBlocks []byte
+	FarmTier       byte
+	FarmSlots      []DNLFarmSlot
+	NPCs           []DNLNPCInfo
+	SealPoints     uint32
+	TownLevel      uint32
+	Missions       []DNLMission
+	Extra          uint32
+}
+
+// DNLGreetingRequest is CMD 1907 (0x773, writer 0x1409a6f30): u32 npcID, u8 flag.
+type DNLGreetingRequest struct {
+	NPCID uint32
+	Flag  byte
+}
+
+func DecodeDNLGreeting(p []byte) (DNLGreetingRequest, error) {
+	if len(p) < 5 {
+		return DNLGreetingRequest{}, fmt.Errorf("cmd 1907 requires >=5 bytes, got %d", len(p))
+	}
+	return DNLGreetingRequest{
+		NPCID: binary.LittleEndian.Uint32(p[0:4]),
+		Flag:  p[4],
+	}, nil
+}
+
+// DNLTutorialSaveRequest is CMD 1927 (0x787, writer 0x1409a6e20): u32 step, u32 sub.
+type DNLTutorialSaveRequest struct {
+	Step uint32
+	Sub  uint32
+}
+
+func DecodeDNLTutorialSave(p []byte) (DNLTutorialSaveRequest, error) {
+	if len(p) < 8 {
+		return DNLTutorialSaveRequest{}, fmt.Errorf("cmd 1927 requires >=8 bytes, got %d", len(p))
+	}
+	return DNLTutorialSaveRequest{
+		Step: binary.LittleEndian.Uint32(p[0:4]),
+		Sub:  binary.LittleEndian.Uint32(p[4:8]),
+	}, nil
+}
+
+// DNLEnterTownRequest is CMD 1922 (0x782, writer 0x1409b38a0): u16 targetTownChannel.
+func DecodeDNLEnterTown(p []byte) (uint16, error) {
+	if len(p) < 2 {
+		return 0, fmt.Errorf("cmd 1922 requires >=2 bytes, got %d", len(p))
+	}
+	return binary.LittleEndian.Uint16(p[0:2]), nil
+}
+
+// DNLBuildActionRequest is CMD 1921 (0x781, ACK handler 0x1409aba20): 37 request bytes.
+type DNLBuildActionRequest struct {
+	Op       uint32
+	Category byte
+	Fields   [8]uint32
+}
+
+func DecodeDNLBuildAction(p []byte) (DNLBuildActionRequest, error) {
+	if len(p) < 37 {
+		return DNLBuildActionRequest{}, fmt.Errorf("cmd 1921 requires >=37 bytes, got %d", len(p))
+	}
+	var req DNLBuildActionRequest
+	req.Op = binary.LittleEndian.Uint32(p[0:4])
+	req.Category = p[4]
+	for i := 0; i < 8; i++ {
+		off := 5 + i*4
+		req.Fields[i] = binary.LittleEndian.Uint32(p[off : off+4])
+	}
+	return req, nil
+}
+
+// DNLBuildActionAck encodes ACK 1921 (0x781, handler 0x1409aba20): u8 ok=1 + 37-byte echo.
+func DNLBuildActionAck(req DNLBuildActionRequest) []byte {
+	p := make([]byte, 0, 38)
+	p = append(p, 1)
+	p = add32(p, req.Op)
+	p = append(p, req.Category)
+	for _, f := range req.Fields {
+		p = add32(p, f)
+	}
+	return p
+}
+
+func appendTownSharedHeader(p []byte, s DNLTownSnapshot) []byte {
+	p = add32(p, s.OwnerID)
+	p = add32(p, s.AreaID)
+	p = add32(p, s.BGID)
+	p = add32(p, s.TileID)
+	p = add32(p, s.Skin3ID)
+
+	p = add32(p, uint32(len(s.Buildings)))
+	for _, b := range s.Buildings {
+		p = add32(p, b.TypeID)
+		p = add32(p, b.X)
+		p = add32(p, b.Y)
+		p = add32(p, b.Level)
+		p = add32(p, b.Extra1)
+		p = add32(p, b.Extra2)
+		p = append(p, b.SealFlag)
+	}
+
+	p = add32(p, uint32(len(s.Decos)))
+	for _, d := range s.Decos {
+		p = add32(p, d.DecoID)
+		p = add32(p, d.X)
+		p = add32(p, d.Y)
+		p = add32(p, d.Flip)
+		p = add32(p, d.Extra)
+	}
+
+	blkLen := len(s.UnlockedBlocks)
+	if blkLen > 255 {
+		blkLen = 255
+	}
+	p = append(p, byte(blkLen))
+	p = append(p, s.UnlockedBlocks[:blkLen]...)
+
+	p = append(p, s.FarmTier)
+	slotLen := len(s.FarmSlots)
+	if slotLen > 255 {
+		slotLen = 255
+	}
+	p = append(p, byte(slotLen))
+	for _, fs := range s.FarmSlots[:slotLen] {
+		p = append(p, fs.FieldA, fs.FieldB, fs.Occupied)
+	}
+	return p
+}
+
+// NotiDNLOwnTownPayload encodes NOTI 2089 (0x829, handler 0x1409ae300).
+func NotiDNLOwnTownPayload(s DNLTownSnapshot) []byte {
+	p := make([]byte, 0, 128)
+	p = appendTownSharedHeader(p, s)
+	p = add32(p, s.SealPoints)
+	return p
+}
+
+// DNLEnterTownAck encodes ACK 1922 (0x782, handler 0x1409ac8f0).
+func DNLEnterTownAck(s DNLTownSnapshot) []byte {
+	p := make([]byte, 0, 160)
+	p = append(p, 1)
+	p = appendTownSharedHeader(p, s)
+
+	npcLen := len(s.NPCs)
+	if npcLen > 255 {
+		npcLen = 255
+	}
+	p = append(p, byte(npcLen))
+	for _, n := range s.NPCs[:npcLen] {
+		p = add32(p, n.NPCID)
+		p = append(p, n.Level)
+		p = add16(p, n.Intimacy)
+	}
+
+	p = add32(p, s.SealPoints)
+	p = add32(p, s.TownLevel)
+
+	mLen := len(s.Missions)
+	if mLen > 255 {
+		mLen = 255
+	}
+	p = append(p, byte(mLen))
+	for _, m := range s.Missions[:mLen] {
+		p = add32(p, m.ID)
+		p = add32(p, m.Progress)
+		p = add32(p, m.Target)
+		p = append(p, m.Rewarded)
+	}
+	p = add32(p, s.Extra)
+	return p
+}
+
+// NotiDNLNPCListPayload encodes NOTI 2082/2083 (0x822/0x823, handler 0x1409aea90).
+func NotiDNLNPCListPayload(npcs []DNLNPCInfo) []byte {
+	count := len(npcs)
+	if count > 255 {
+		count = 255
+	}
+	p := make([]byte, 0, 1+count*26)
+	p = append(p, byte(count))
+	for _, n := range npcs[:count] {
+		p = add32(p, n.NPCID)
+		p = append(p, n.Level)
+		p = add16(p, n.Intimacy)
+		p = append(p, n.DailyDonate)
+		p = add32(p, n.P4)
+		p = add32(p, n.P5)
+		p = append(p, n.Greeted)
+		p = add32(p, n.P7)
+		p = append(p, n.Unlocked)
+		subLen := len(n.Subs)
+		if subLen > 255 {
+			subLen = 255
+		}
+		p = append(p, byte(subLen))
+		p = append(p, n.Subs[:subLen]...)
+		p = append(p, n.TutorialStep)
+	}
+	return p
+}
+
+// NotiDNLTutorialSyncPayload encodes NOTI 2092 (0x82c, handler 0x1409ae9f0): u32 townLevel, u32 param.
+func NotiDNLTutorialSyncPayload(townLevel, param uint32) []byte {
+	p := make([]byte, 0, 8)
+	p = add32(p, townLevel)
+	p = add32(p, param)
+	return p
+}
+
+// Simple / action-specific ACKs verified from DFO_unpacked.exe:
+
+func DNLSimpleOK() []byte { return []byte{1} }
+
+// DNLStorageActionAck encodes ACK 1893 (0x765, handler 0x1409bdf40): u8 ok=1 + 54 bytes (6*9 slots).
+func DNLStorageActionAck() []byte {
+	p := make([]byte, 55)
+	p[0] = 1
+	for i := 0; i < 6; i++ {
+		p[1+i*9] = 0xff
+	}
+	return p
+}
+
+// DNLBuildingInteractAck encodes ACK 1908 (0x774, handler 0x1409ad800).
+func DNLBuildingInteractAck(arg byte) []byte { return []byte{1, arg} }
+
+// DNLProduceClaimAck encodes ACK 1911 (0x777, handler 0x140989050).
+func DNLProduceClaimAck(slotPlusOne, result byte) []byte { return []byte{1, slotPlusOne, result} }
+
+// DNLNPCGiftAck encodes ACK 1912 (0x778, handler 0x1409ad6d0): u8 ok, u32 npcID, u32 itemID, u8 lv, u16 intimacy.
+func DNLNPCGiftAck(npcID, itemID uint32, level byte, intimacy uint16) []byte {
+	p := make([]byte, 0, 12)
+	p = append(p, 1)
+	p = add32(p, npcID)
+	p = add32(p, itemID)
+	p = append(p, level)
+	p = add16(p, intimacy)
+	return p
+}
+
+// DNLFarmActionAck encodes ACK 1913 (0x779, handler 0x1409adae0).
+func DNLFarmActionAck(op byte, slot uint32, state byte) []byte {
+	p := make([]byte, 0, 8)
+	p = append(p, 1, op)
+	p = add32(p, slot)
+	p = append(p, state, 0)
+	return p
+}
+
+// DNLFarmHarvestAck encodes ACK 1914 (0x77a, handler 0x1409ad4b0).
+func DNLFarmHarvestAck(a, b, c byte) []byte { return []byte{1, a, b, c} }
+
+// DNLVisitActionAck encodes ACK 1917 (0x77d, handler 0x140995610).
+func DNLVisitActionAck(a byte, b uint16, c byte) []byte {
+	p := make([]byte, 0, 5)
+	p = append(p, 1, a)
+	p = add16(p, b)
+	p = append(p, c)
+	return p
+}
+
+// DNLTownListAck encodes ACK 1918 (0x77e, handler 0x140995480): u8 ok + 4*u32.
+func DNLTownListAck(a, b, c, d uint32) []byte {
+	p := make([]byte, 0, 17)
+	p = append(p, 1)
+	p = add32(p, a)
+	p = add32(p, b)
+	p = add32(p, c)
+	p = add32(p, d)
+	return p
+}
+
+// DNLLikeTownAck encodes ACK 1919 (0x77f, handler 0x140994ec0).
+func DNLLikeTownAck(res byte) []byte { return []byte{1, res} }
+
+// DNLCraftActionAck encodes ACK 1923 (0x783, handler 0x140988d20).
+func DNLCraftActionAck(a, b uint32) []byte {
+	p := make([]byte, 0, 9)
+	p = append(p, 1)
+	p = add32(p, a)
+	p = add32(p, b)
+	return p
+}
+
+// DNLCraftBoosterAck encodes ACK 1925 (0x785, handler 0x140989010).
+func DNLCraftBoosterAck(a, b, c uint32) []byte {
+	p := make([]byte, 0, 13)
+	p = append(p, 1)
+	p = add32(p, a)
+	p = add32(p, b)
+	p = add32(p, c)
+	return p
+}
+
+// DNLFishingActionAck encodes ACK 1926 (0x786, handler 0x140982250).
+func DNLFishingActionAck(a, b, c uint32) []byte {
+	p := make([]byte, 0, 13)
+	p = append(p, 1)
+	p = add32(p, a)
+	p = add32(p, b)
+	p = add32(p, c)
+	return p
+}

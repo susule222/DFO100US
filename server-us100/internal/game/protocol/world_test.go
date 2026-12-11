@@ -37,3 +37,20 @@ func TestUserAreaNativeReaderSequence(t *testing.T) {
 		t.Fatalf("seria return town refused %s", got)
 	}
 }
+
+func TestAreaChangeLiveSeriaSameTownWarpTail6(t *testing.T) {
+	p, err := hex.DecodeString("26000000000000005702fb00052600000001000600000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := DecodeAreaChangeRequest(p)
+	if err != nil {
+		t.Fatalf("DecodeAreaChangeRequest failed: %v", err)
+	}
+	if r.Town != 38 || r.Area != 0 || r.X != 599 || r.Y != 251 || r.Flag != 5 || r.PreviousTown != 38 || r.PreviousArea != 1 || r.TailFlags != [2]byte{6, 0} {
+		t.Fatalf("unexpected decoded request: %+v", r)
+	}
+	if !IsSeriaWarpTail(6) || !IsSeriaWarpTail(5) || IsSeriaWarpTail(0) {
+		t.Fatalf("IsSeriaWarpTail mismatch")
+	}
+}

@@ -51,23 +51,47 @@ MAP_ENTRY = 'map/common/(r)gate_seria.map'
 HIMAN_NPC_ENTRY = 'npc/100000827_event_himan_seria.npc'
 NPC_STR_ENTRY = 'string/npc.uv.str'
 ETC_STR_ENTRY = 'string/etc.uv.str'
-TARGET_ENTRIES = (MAP_ENTRY, HIMAN_NPC_ENTRY, NPC_STR_ENTRY, ETC_STR_ENTRY)
+DNL_TUTORIAL_ENTRY = 'contents/2022/dungeonandlife/tutorial/tutorial.cos'
+TARGET_ENTRIES = (MAP_ENTRY, HIMAN_NPC_ENTRY, NPC_STR_ENTRY, ETC_STR_ENTRY, DNL_TUTORIAL_ENTRY)
 
 HIMAN_NPC_ID = 100000827
 HIMAN_TARGET_EVENT_ID = 614
 LIA_LAB_NPC_ID = 500000169
 SOUL_ANVIL_NPC_ID = 100000592
 ATSO_WALKER_NPC_ID = 100001505
+DNL_INTRO_NPC_POS = (225, 225)
 
-# Non-overlapping, walkable positions inside map/common/(r)gate_seria.map:
-#   Seria (2) at (555,146), Storage (22) at (367,200), PostBox (32) at (866,190),
-#   AvatarCloset (20543) at (100,300), CoinShop (20673) at (340,0), EnchantBook (100001774) at (630,11).
+# Non-overlapping, walkable positions inside map/common/(r)gate_seria.map
+# coordinated with Ah-yi (100001488) in tutorial.cos at (225, 225):
+#   Upper ledges: CoinShop (20673) at (340,0), EnchantBook (100001774) at (630,11).
+#   Back row (left -> right): AvatarCloset (20543) at (105,255), Ah-yi at (225,225),
+#     Storage (22) at (350,185), WisdomSimulator (500000076) at (485,215), Seria (2) at (555,146),
+#     HimanStella (100000827) at (730,195), PostBox (32) at (875,185).
+#   Front row (left -> right): ATSO (100001505) at (165,340), LiaLab (500000169) at (295,325),
+#     DawnSeria (500000209) at (425,330), HalloweenSau (100001806) at (675,320),
+#     SoulAnvil (100000592) at (845,345).
 SERIA_EVENT_NPCS: tuple[tuple[int, str, int, int, int], ...] = (
-    (HIMAN_NPC_ID, '[left]', 715, 225, 0),
-    (LIA_LAB_NPC_ID, '[right]', 250, 265, 0),
-    (SOUL_ANVIL_NPC_ID, '[left]', 805, 290, 0),
-    (ATSO_WALKER_NPC_ID, '[right]', 165, 290, 0),
+    (HIMAN_NPC_ID, '[left]', 730, 195, 0),
+    (LIA_LAB_NPC_ID, '[right]', 295, 325, 0),
+    (SOUL_ANVIL_NPC_ID, '[left]', 845, 345, 0),
+    (ATSO_WALKER_NPC_ID, '[right]', 165, 340, 0),
 )
+
+SERIA_NPC_LAYOUT: dict[int, tuple[str, int, int, int]] = {
+    20673: ('[left]', 340, 0, 0),
+    100001774: ('[right]', 630, 11, 0),
+    20543: ('[right]', 105, 255, 0),
+    22: ('[right]', 350, 185, 0),
+    500000076: ('[right]', 485, 215, 0),
+    2: ('[right]', 555, 146, 0),
+    HIMAN_NPC_ID: ('[left]', 730, 195, 0),
+    32: ('[right]', 875, 185, 0),
+    ATSO_WALKER_NPC_ID: ('[right]', 165, 340, 0),
+    LIA_LAB_NPC_ID: ('[right]', 295, 325, 0),
+    500000209: ('[right]', 425, 330, 0),
+    100001806: ('[left]', 675, 320, 0),
+    SOUL_ANVIL_NPC_ID: ('[left]', 845, 345, 0),
+}
 
 NPC_STRING_PATCHES: dict[str, str] = {
     'dialog_100000827_All_1': '把收集到的音乐音符带给我，就可以兑换各种丰厚奖励哦！',
@@ -93,14 +117,14 @@ def _pack_cell(token_type: int, value: int) -> bytes:
 
 
 def patch_gate_seria_map_bytes(raw: bytes, tokens: list[dict]) -> tuple[bytes, list[int]]:
-    """Insert missing event NPC rows right before [/NPC] in (r)gate_seria.map."""
+    """Update existing NPC positions per SERIA_NPC_LAYOUT and insert missing event NPCs before [/NPC]."""
     if len(raw) != len(tokens) * 5:
         raise ValueError(f'map binary size mismatch: {len(raw)} vs {len(tokens) * 5}')
 
     npc_start = -1
     npc_end = -1
     dir_offsets: dict[str, int] = {}
-    existing_ids: set[int] = set()
+    existing_rows: list[tuple[int, int]] = []
 
     for i, t in enumerate(tokens):
         if t.get('type') == 3 and t.get('text') == '[NPC]':
@@ -112,7 +136,7 @@ def patch_gate_seria_map_bytes(raw: bytes, tokens: list[dict]) -> tuple[bytes, l
                     npc_end = j
                     break
                 if j + 4 < len(tokens) and tj.get('type') == 0 and tokens[j + 1].get('type') == 6:
-                    existing_ids.add(int(tj['value']))
+                    existing_rows.append((int(tj['value']), j))
                     dtxt = str(tokens[j + 1].get('text') or '')
                     if dtxt in ('[left]', '[right]'):
                         dir_offsets[dtxt] = int(tokens[j + 1]['value'])
@@ -127,8 +151,30 @@ def patch_gate_seria_map_bytes(raw: bytes, tokens: list[dict]) -> tuple[bytes, l
         if needed_dir not in dir_offsets:
             raise ValueError(f'map/common/(r)gate_seria.map missing direction string {needed_dir}')
 
+    out = bytearray(raw)
+    changed: list[int] = []
+    existing_ids: set[int] = set()
+    for npc_id, row_idx in existing_rows:
+        existing_ids.add(npc_id)
+        if npc_id not in SERIA_NPC_LAYOUT:
+            continue
+        facing, x, y, flag = SERIA_NPC_LAYOUT[npc_id]
+        want_dir = dir_offsets[facing]
+        cur_dir = int(tokens[row_idx + 1]['value'])
+        cur_x = int(tokens[row_idx + 2]['value'])
+        cur_y = int(tokens[row_idx + 3]['value'])
+        cur_flag = int(tokens[row_idx + 4]['value'])
+        if (cur_dir, cur_x, cur_y, cur_flag) != (want_dir, x, y, flag):
+            off = (row_idx + 1) * 5
+            out[off:off + 20] = (
+                _pack_cell(6, want_dir)
+                + _pack_cell(0, x)
+                + _pack_cell(0, y)
+                + _pack_cell(0, flag)
+            )
+            changed.append(npc_id)
+
     insert_cells = bytearray()
-    added: list[int] = []
     for npc_id, facing, x, y, flag in SERIA_EVENT_NPCS:
         if npc_id in existing_ids:
             continue
@@ -137,13 +183,39 @@ def patch_gate_seria_map_bytes(raw: bytes, tokens: list[dict]) -> tuple[bytes, l
         insert_cells += _pack_cell(0, x)
         insert_cells += _pack_cell(0, y)
         insert_cells += _pack_cell(0, flag)
-        added.append(npc_id)
+        changed.append(npc_id)
 
-    if not insert_cells:
+    if not changed:
         return raw, []
 
     split_off = npc_end * 5
-    return raw[:split_off] + bytes(insert_cells) + raw[split_off:], added
+    return bytes(out[:split_off]) + bytes(insert_cells) + bytes(out[split_off:]), changed
+
+
+def patch_dnl_tutorial_cos(raw: bytes, target_x: int = DNL_INTRO_NPC_POS[0], target_y: int = DNL_INTRO_NPC_POS[1]) -> tuple[bytes, bool]:
+    """Relocate Ah-yi [intro npc pos] in contents/2022/dungeonandlife/tutorial/tutorial.cos."""
+    trailing_nul = raw.endswith(b'\x00\x00')
+    body_raw = raw[:-2] if trailing_nul else raw
+    txt = body_raw.decode('utf-16-le')
+    lines = txt.splitlines(keepends=True)
+    changed = False
+    for idx, line in enumerate(lines):
+        stripped = line.rstrip('\r\n')
+        if stripped.startswith('[intro npc pos]'):
+            nl = line[len(stripped):]
+            desired = f'[intro npc pos]\t{target_x} {target_y} {nl}'
+            if line != desired:
+                lines[idx] = desired
+                changed = True
+            break
+    else:
+        raise ValueError('tutorial.cos missing [intro npc pos]')
+    if not changed:
+        return raw, False
+    out = ''.join(lines).encode('utf-16-le')
+    if trailing_nul:
+        out += b'\x00\x00'
+    return out, True
 
 
 def patch_himan_npc_visible_event(raw: bytes, tokens: list[dict], target_event_id: int = HIMAN_TARGET_EVENT_ID) -> tuple[bytes, bool]:
@@ -257,6 +329,7 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
 
         new_map_raw, added_npcs = patch_gate_seria_map_bytes(raws[MAP_ENTRY], toks[MAP_ENTRY])
         new_himan_raw, himan_changed = patch_himan_npc_visible_event(raws[HIMAN_NPC_ENTRY], toks[HIMAN_NPC_ENTRY])
+        new_tutorial_raw, tutorial_changed = patch_dnl_tutorial_cos(raws[DNL_TUTORIAL_ENTRY])
         orig_npc_str = parse_uv_str_utf16(raws[NPC_STR_ENTRY])
         missing_str = {k: v for k, v in NPC_STRING_PATCHES.items() if orig_npc_str.get(k) != v}
         bad_nul = (
@@ -273,6 +346,7 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
         if (
             not added_npcs
             and not himan_changed
+            and not tutorial_changed
             and not missing_str
             and not bad_nul
             and not missing_etc_str
@@ -301,6 +375,10 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
         etc_str_ov.write_text(render_uv_str_overlay(ETC_STRING_PATCHES), encoding='utf-8')
         layers.append({'path': ETC_STR_ENTRY, 'source': str(etc_str_ov), 'mod_id': 'seria-event-npcs', 'priority': 3})
 
+        tutorial_ov = tmp / '04-tutorial.cos'
+        tutorial_ov.write_bytes(new_tutorial_raw)
+        layers.append({'path': DNL_TUTORIAL_ENTRY, 'source': str(tutorial_ov), 'mod_id': 'seria-event-npcs', 'priority': 4})
+
         plan_file = tmp / 'plan.json'
         plan_file.write_text(json.dumps({'layers': layers}, ensure_ascii=False), encoding='utf-8')
         merged_inner = tmp / 'merged.inner.pvf'
@@ -323,10 +401,13 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
 
         _, still_missing_npcs = patch_gate_seria_map_bytes(v_raws[MAP_ENTRY], v_toks[MAP_ENTRY])
         if still_missing_npcs:
-            raise RuntimeError(f'合并后 (r)gate_seria.map 仍缺少活动 NPC: {still_missing_npcs}')
+            raise RuntimeError(f'合并后 (r)gate_seria.map 校验失败 NPC: {still_missing_npcs}')
         _, still_wrong_ev = patch_himan_npc_visible_event(v_raws[HIMAN_NPC_ENTRY], v_toks[HIMAN_NPC_ENTRY])
         if still_wrong_ev:
             raise RuntimeError('合并后 100000827_event_himan_seria.npc [open visible event] 校验失败')
+        _, still_wrong_tut = patch_dnl_tutorial_cos(v_raws[DNL_TUTORIAL_ENTRY])
+        if still_wrong_tut:
+            raise RuntimeError('合并后 tutorial.cos [intro npc pos] 校验失败')
 
         for str_entry, orig_kv, patches in (
             (NPC_STR_ENTRY, orig_npc_str, NPC_STRING_PATCHES),

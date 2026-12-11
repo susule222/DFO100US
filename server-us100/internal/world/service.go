@@ -23,6 +23,15 @@ type Service struct {
 
 var ErrLevel = errors.New("destination level requirement not met")
 
+const (
+	dungeonAndLifeTown         uint32 = 136
+	dungeonAndLifeLandmarkTown uint32 = 150
+)
+
+func isDungeonAndLifeTown(town uint32) bool {
+	return town == dungeonAndLifeTown || town == dungeonAndLifeLandmarkTown
+}
+
 func Contains(r [4]int32, x, y uint16, margin uint16) bool {
 	px, py, m := int64(x), int64(y), int64(margin)
 	return r[2] >= 0 && r[3] >= 0 && px >= int64(r[0])-m && py >= int64(r[1])-m && px <= int64(r[0])+int64(r[2])+m && py <= int64(r[1])+int64(r[3])+m
@@ -110,12 +119,12 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	seriaWarp := false
 	seriaReturnCrossArea := false
 	atReturnWarp := src.SeriaReturnWarp && inReturnWarpBoundsWithMargin(src, old.X, old.Y, s.Rules.PortalMargin)
-	// Seria's Room right-side Warp Gate ("传送阵", CMD 36 Flag == 5, TailFlags[0] == 5)
-	// teleports directly from any Seria's Room to any valid catalog destination whose
-	// level and quest requirements are satisfied. Notice that bottom-exit return warps
-	// triggered by ACK 1418 also carry Flag == 5 (with TailFlags[0] == 0), so distinguish
-	// them via TailFlags[0] and return-warp proximity.
-	if isSeriaRoomArea(src) && (r.TailFlags[0] == protocol.AreaChangeFlagSeriaWarp || (r.Flag == protocol.AreaChangeFlagSeriaWarp && !atReturnWarp)) {
+	// Seria's Room right-side Warp Gate ("传送阵", CMD 36 Flag == 5, TailFlags[0] == 5 for
+	// another town or 6 for the same town) teleports directly from any Seria's Room to any
+	// valid catalog destination whose level and quest requirements are satisfied. Bottom-exit
+	// return warps triggered by ACK 1418 also carry Flag == 5 (with TailFlags[0] == 0), so
+	// distinguish them via TailFlags[0] and return-warp proximity.
+	if isSeriaRoomArea(src) && (protocol.IsSeriaWarpTail(r.TailFlags[0]) || (r.Flag == protocol.AreaChangeFlagSeriaWarp && !atReturnWarp)) {
 		if !s.Rules.RequirePortalProximity || nearSeriaWarpGate(src, old.X, old.Y, s.Rules.PortalMargin) {
 			adjacent = true
 			seriaWarp = true
@@ -129,10 +138,20 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 			}
 		}
 	}
+	// Dungeon & Life (Town 136 main town & Town 150 landmark) is entered directly
+	// from Seria's Room (via Ah-yi / CMD 1922) regardless of portal proximity, and
+	// exits back to Seria's Room (38/1) or between 136/0 and 150/0.
+	if !adjacent {
+		if (isSeriaRoomArea(src) && r.Town == dungeonAndLifeTown && r.Area == 0) ||
+			(isDungeonAndLifeTown(old.Town) && (isSeriaRoomArea(dest) || isDungeonAndLifeTown(r.Town))) {
+			adjacent = true
+			seriaWarp = true
+		}
+	}
 	// A source Seria return warp targets the saved origin town (either the exact saved
 	// origin area or that town's Seria-door entry area such as area 0). Its bottom
 	// portal condition remains explicit.
-	if old.Return != nil && src.SeriaReturnWarp && !seriaWarp && r.TailFlags[0] != protocol.AreaChangeFlagSeriaWarp && old.Return.Town == r.Town {
+	if old.Return != nil && src.SeriaReturnWarp && !seriaWarp && !protocol.IsSeriaWarpTail(r.TailFlags[0]) && old.Return.Town == r.Town {
 		inReturnBounds := !s.Rules.RequirePortalProximity || atReturnWarp
 		if inReturnBounds {
 			if old.Return.Area == r.Area {
@@ -166,7 +185,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	if e := s.ValidatePosition(level, next, owner...); e != nil {
 		return old, e
 	}
-	if dest.SeriaReturnWarp {
+	if dest.SeriaReturnWarp && !isDungeonAndLifeTown(old.Town) {
 		next.Return = &storage.WorldReturn{Town: old.Town, Area: old.Area, X: old.X, Y: old.Y}
 	}
 	return next, nil

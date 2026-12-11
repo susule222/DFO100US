@@ -1,5 +1,7 @@
 package main
 
+import "dfolan/internal/game/protocol"
+
 // Bounded game-command evidence. Commands listed here always have their body
 // decoded, verified and retained, on every occurrence.
 //
@@ -11,6 +13,9 @@ package main
 // dungeon scene state the US100 client sends when it enters the transition) was
 // exactly that trap until it was added below.
 func observedGameRequest(id uint16) bool {
+	if protocol.IsDNLCommand(id) {
+		return true
+	}
 	switch id {
 	case 408: // Expert extraction: one verified frame per selected equipment item.
 		return true

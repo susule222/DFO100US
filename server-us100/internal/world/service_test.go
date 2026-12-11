@@ -318,6 +318,31 @@ func TestSeriaRoomWarpGateTransitions(t *testing.T) {
 		}
 	}
 
+	// Live capture regression: character standing at the entry door (38/1, Return=39/0)
+	// uses the Warp Gate ("传送阵") to teleport to 38/0 (艾尔文防线), which sends TailFlags[0]=6.
+	liveSvc := svc
+	liveSvc.Rules.RequirePortalProximity = false // configs/world-probe.json live policy
+	doorPos := storage.WorldPosition{Town: 38, Area: 1, X: 544, Y: 311, Return: &storage.WorldReturn{Town: 39, Area: 0, X: 631, Y: 267}}
+	gotSameTown, err := liveSvc.Transition(48, doorPos, protocol.AreaChangeRequest{
+		Town:         38,
+		Area:         0,
+		X:            599,
+		Y:            251,
+		Flag:         protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 38,
+		PreviousArea: 1,
+		TailFlags:    [2]byte{protocol.AreaChangeTailSeriaWarpSameTown, 0},
+	}, owner)
+	if err != nil {
+		t.Fatalf("same-town warp from door failed: %v", err)
+	}
+	if gotSameTown.Town != 38 || gotSameTown.Area != 0 || gotSameTown.Return != nil {
+		t.Fatalf("same-town warp unexpected pos: %+v", gotSameTown)
+	}
+	if !Walkable(cat.Areas[catalog.AreaKey(38, 0)], gotSameTown.X, gotSameTown.Y) {
+		t.Fatalf("same-town warp landed outside walkable: %+v", gotSameTown)
+	}
+
 	// 2. Level requirement still enforced on Warp Gate (Lv.1 cannot warp to Lv.17 Elvenmere).
 	if _, err := svc.Transition(1, seriaGatePos, protocol.AreaChangeRequest{
 		Town: 38, Area: 7, X: 467, Y: 286, Flag: protocol.AreaChangeFlagSeriaWarp, PreviousTown: 38, PreviousArea: 1,
@@ -466,5 +491,56 @@ func TestSeriaReturnTownAndBottomExit(t *testing.T) {
 	// 4. SeriaReturnTown fails outside Seria's Room.
 	if _, err := s.SeriaReturnTown(storage.WorldPosition{Town: 40, Area: 0, X: 541, Y: 180}); err == nil {
 		t.Fatal("expected SeriaReturnTown error outside Seria's Room")
+	}
+}
+
+func TestDungeonAndLifeTownTransitions(t *testing.T) {
+	cat := catalog.WorldCatalog{
+		Areas: map[string]catalog.WorldArea{
+			"38/1": {
+				Town: 38, Area: 1, Kind: "[gate]",
+				MapPath:         "map/cataclysm/town/elvengard/new_seria_room.map",
+				SeriaReturnWarp: true,
+				Imports:         []string{"map/common/(r)gate_seria.map"},
+				Walkable:        [][4]int32{{190, 216, 240, 130}, {468, 144, 155, 220}},
+			},
+			"136/0": {
+				Town: 136, Area: 0, Kind: "[normal]", MinimumLevel: 1,
+				Walkable: [][4]int32{{80, 98, 2680, 470}},
+			},
+			"150/0": {
+				Town: 150, Area: 0, Kind: "[normal]", MinimumLevel: 1,
+				Walkable: [][4]int32{{11, 195, 1200, 580}},
+			},
+		},
+	}
+	svc := Service{Catalog: cat, Rules: Rules{RequirePortalProximity: true, PortalMargin: 120}}
+
+	// Enter 136/0 from Ah-yi's position in Seria's Room (far from the right warp gate).
+	seriaAyi := storage.WorldPosition{
+		Town: 38, Area: 1, X: 225, Y: 225,
+		Return: &storage.WorldReturn{Town: 38, Area: 0, X: 561, Y: 234},
+	}
+	inTown, err := svc.Transition(19, seriaAyi, protocol.AreaChangeRequest{
+		Town: 136, Area: 0, X: 330, Y: 200, PreviousTown: 38, PreviousArea: 1,
+	})
+	if err != nil || inTown.Town != 136 || inTown.Area != 0 || inTown.X != 330 || inTown.Y != 200 {
+		t.Fatalf("38/1 -> 136/0 failed: pos=%+v err=%v", inTown, err)
+	}
+
+	// Switch between 136/0 and 150/0.
+	inLandmark, err := svc.Transition(19, inTown, protocol.AreaChangeRequest{
+		Town: 150, Area: 0, X: 400, Y: 300, PreviousTown: 136, PreviousArea: 0,
+	})
+	if err != nil || inLandmark.Town != 150 || inLandmark.Area != 0 {
+		t.Fatalf("136/0 -> 150/0 failed: pos=%+v err=%v", inLandmark, err)
+	}
+
+	// Return from 136/0 to Seria's Room (38/1) via Seria Gate portal preserves prior Seria return town (38/0).
+	backSeria, err := svc.Transition(19, inTown, protocol.AreaChangeRequest{
+		Town: 38, Area: 1, X: 561, Y: 234, PreviousTown: 136, PreviousArea: 0,
+	})
+	if err != nil || backSeria.Town != 38 || backSeria.Area != 1 || backSeria.Return == nil || backSeria.Return.Town != 38 || backSeria.Return.Area != 0 {
+		t.Fatalf("136/0 -> 38/1 failed: pos=%+v err=%v", backSeria, err)
 	}
 }

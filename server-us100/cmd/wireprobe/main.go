@@ -2211,6 +2211,39 @@ func main() {
 				}
 				continue
 			}
+			if frame.Type == 1 && protocol.IsDNLCommand(frame.ID) {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleDNLCommand(ctx, frame.ID, plaintext)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "dnl_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
+					if frame.ID != protocol.CmdDNLTutorialSave {
+						if sendPayload(1, frame.ID, protocol.DNLSimpleOK()) != nil {
+							return
+						}
+					}
+					continue
+				}
+				netPlan := make([]network.OutboundPacket, len(plan))
+				for i, p := range plan {
+					netPlan[i] = network.OutboundPacket{
+						Name:    p.Name,
+						Kind:    p.Kind,
+						ID:      p.ID,
+						Payload: p.Payload,
+					}
+				}
+				if e := netSess.SendBatch(netPlan, func(p network.PreparedPacket) {
+					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				}); e != nil {
+					event(map[string]any{"kind": "dnl_command_reply_write_failed", "id": frame.ID, "character_id": selectedCharacterID, "error": e.Error()})
+					return
+				}
+				continue
+			}
 			if deleteItems {
 				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
 					continue
@@ -4757,6 +4790,11 @@ func main() {
 					}
 					if evInit := worldState.interactiveEventInitPackets(events.LoadBestEffort(eventsPath), nowEv); len(evInit) > 0 {
 						packets = append(packets, evInit...)
+					}
+				}
+				if worldState != nil {
+					if dnlInit := worldState.dnlInitPackets(); len(dnlInit) > 0 {
+						packets = append(packets, dnlInit...)
 					}
 				}
 				if savedStamina, hasStamina := readCharacterStamina(role.State); hasStamina {

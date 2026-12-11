@@ -37,8 +37,22 @@ const (
 	// AreaChangeFlagSeriaWarp is the native CMD 36 flag (0x05) emitted by
 	// Seria's Room's right-side Warp Gate ("传送阵") UI menu and by ACK 1418 return exit.
 	AreaChangeFlagSeriaWarp byte = 5
+
+	// AreaChangeTailSeriaWarpSameTown is CMD 36 TailFlags[0] (writer 0x144e0be50, field +0x18)
+	// sent by the Seria's Room Warp Gate ("传送阵") menu when the chosen destination is in the
+	// same town as the room (live: 38/1 -> 38/0 艾尔文防线 sends 6; other towns send 5).
+	AreaChangeTailSeriaWarpSameTown byte = 6
 )
 
+// IsSeriaWarpTail reports whether a CMD 36 TailFlags[0] byte identifies a
+// Seria's Room Warp Gate ("传送阵") selection (5 = other town, 6 = same town).
+func IsSeriaWarpTail(b byte) bool {
+	return b == AreaChangeFlagSeriaWarp || b == AreaChangeTailSeriaWarpSameTown
+}
+
+// AreaChangeRequest holds the decoded CMD 36 body emitted by client writer
+// 0x144e0be50: u32 town, u32 area, u16 x, u16 y, u8 flag (+0x14), u32 prevTown,
+// u16 prevArea, u8 tailFlags[0] (+0x18), u8 tailFlags[1].
 type AreaChangeRequest struct {
 	Town, Area   uint32
 	X, Y         uint16
