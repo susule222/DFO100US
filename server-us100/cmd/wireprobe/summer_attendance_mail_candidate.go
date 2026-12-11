@@ -310,7 +310,11 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 				if berr != nil {
 					return nil, berr
 				}
-				inv, err = protocol.US224InventoryUpdate(bag.Rows())
+				rows := bag.Rows()
+				if acctMats, merr := store.AccountMaterials(w.account); merr == nil && len(acctMats) > 0 {
+					rows = inventory.MergeAccountCubeSoulRows(rows, acctMats)
+				}
+				inv, err = protocol.US224InventoryUpdate(rows)
 				if err != nil {
 					return nil, err
 				}

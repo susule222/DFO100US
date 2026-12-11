@@ -498,3 +498,111 @@ func TestMultiBossRoomAcceptsSubsequentRealBossCheck(t *testing.T) {
 		t.Fatalf("expected completion with first boss target %x, got completed=%v target=%x", mons[0].Entity, s.Completed(), s.CompletionTarget())
 	}
 }
+
+func TestMixedTeamZeroAndEnemyBossRoomsComplete(t *testing.T) {
+	c := loadUS100Dungeons(t)
+
+	// 1. Quest 3335 Map 76231 exact replay: friendly Team=0 Michelle (75067) + enemy Team=100 DungeonClear dummy (75100).
+	{
+		bossRoom := catalog.DungeonRoom{X: 1, Y: 0, Map: 76231, Boss: true}
+		mons := []protocol.DungeonMonster{
+			{Entity: 0x1000, SourceIndex: 0, Template: 75067, Level: 46, Rank: 3, Team: 0, NonCombat: true},
+			{Entity: 0x1001, SourceIndex: 1, Template: 75100, Level: 46, Rank: 3, Team: 100, NonCombat: true},
+		}
+		s := &Session{
+			Definition: catalog.DungeonDefinition{ID: 61, BasisLevel: 46},
+			Maze:       catalog.DungeonMaze{Index: 3, Quest: 3335, Boss: [2]byte{1, 0}, Rooms: []catalog.DungeonRoom{bossRoom}},
+			Room:       bossRoom,
+			Monsters:   mons,
+			Loaded:     true,
+			Dead:       map[uint16]bool{},
+			Visited:    map[uint32][]protocol.DungeonMonster{76231: mons},
+		}
+		if _, err := s.ConfirmDeath(0x1001, 10, 10); err != nil {
+			t.Fatalf("confirm death of 75100 failed: %v", err)
+		}
+		if !s.Completed() {
+			t.Fatal("expected Quest 3335 map 76231 to complete without killing friendly Team=0 boss 75067")
+		}
+		if s.CompletionTarget() != 0 {
+			t.Fatalf("expected CompletionTarget=0 for dummy boss room 76231, got %d", s.CompletionTarget())
+		}
+		found76231 := false
+		for _, id := range s.ClearedMaps() {
+			if id == 76231 {
+				found76231 = true
+				break
+			}
+		}
+		if !found76231 {
+			t.Fatalf("ClearedMaps %v missing 76231", s.ClearedMaps())
+		}
+	}
+
+	// 2. Quest 3440 Map 53625 real US100 catalog replay: Team=0 dummy boss (1) + Team=100 real boss (107003964).
+	{
+		var d catalog.DungeonDefinition
+		var maze catalog.DungeonMaze
+		var bossRoom catalog.DungeonRoom
+		found := false
+		for _, def := range c.Dungeons {
+			for _, m := range def.Mazes {
+				if m.Quest != 3440 {
+					continue
+				}
+				for _, r := range m.Rooms {
+					if r.Map == 53625 {
+						d = def
+						maze = m
+						bossRoom = r
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if !found {
+			t.Fatal("Q3440 map 53625 missing from US100 catalog")
+		}
+		mons, err := fixedMonsters(c.Maps[53625], d.BasisLevel)
+		if err != nil {
+			t.Fatalf("parse map 53625: %v", err)
+		}
+		var enemyBoss uint16
+		for _, m := range mons {
+			if protocol.IsBossRank(m.Rank) && m.Team != 0 {
+				enemyBoss = m.Entity
+				break
+			}
+		}
+		if enemyBoss == 0 {
+			t.Fatalf("expected enemy boss in map 53625, got %+v", mons)
+		}
+		s := &Session{
+			Definition: d,
+			Maze:       maze,
+			Room:       bossRoom,
+			Monsters:   mons,
+			Loaded:     true,
+			Dead:       map[uint16]bool{},
+			Visited:    map[uint32][]protocol.DungeonMonster{53625: mons},
+		}
+		s.applyRoomMeta(c.Maps[53625])
+		if err := s.BossCheck(protocol.BossCheckRequest{Actor: 10, Target: enemyBoss}, 10); err != nil {
+			t.Fatalf("BossCheck 53625: %v", err)
+		}
+		if _, err := s.ConfirmDeath(uint32(enemyBoss), 10, 10); err != nil {
+			t.Fatalf("ConfirmDeath 53625: %v", err)
+		}
+		if !s.Completed() || s.CompletionTarget() != enemyBoss {
+			t.Fatalf("expected Q3440 map 53625 to complete with target %x without killing Team=0 dummy boss, got completed=%v target=%x",
+				enemyBoss, s.Completed(), s.CompletionTarget())
+		}
+	}
+}

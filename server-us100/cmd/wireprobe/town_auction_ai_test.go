@@ -443,3 +443,293 @@ func TestAuctionEquipmentPreservesFullAttributesAndRejectsRental(t *testing.T) {
 		t.Fatalf("returned equipment lost attributes: %+v", restored)
 	}
 }
+
+func TestAuctionAISearchesClearCubeCubesAndLv100Staples(t *testing.T) {
+	_, _, buyer, _ := newAuctionAIFixture(t)
+
+	staples := []uint32{
+		inventory.ClearCubeFragmentID, // 3037 无色小晶块
+		inventory.BlackCubeFragmentID, // 3033 黑色小晶块
+		inventory.WhiteCubeFragmentID, // 3034 白色小晶块
+		inventory.RedCubeFragmentID,   // 3035 红色小晶块
+		inventory.BlueCubeFragmentID,  // 3036 蓝色小晶块
+		inventory.GoldCubeFragmentID,  // 3262 金色小晶块
+		10312876,                      // 堇青石
+		10312873,                      // 时间结晶
+		3242,                          // 矛盾的结晶体
+		2600656,                       // 斗神之吼秘药
+		3682,                          // 魔剑阿波菲斯 卡片
+		2500031,                       // 灿烂的红色徽章 [力量]
+		500330549,                     // 明彻之悟 (称号)
+	}
+	for _, tmpl := range staples {
+		sAck := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 1, auctionFixtureSearch(tmpl)), protocol.CmdAuctionSearch, true)
+		cnt := int(binary.LittleEndian.Uint16(sAck[5:7]))
+		if cnt == 0 {
+			t.Fatalf("CMD 186 search for staple %d returned 0 rows", tmpl)
+		}
+		if gotTmpl := binary.LittleEndian.Uint32(sAck[7+0x1b:]); gotTmpl != tmpl {
+			t.Fatalf("CMD 186 returned template %d, want %d", gotTmpl, tmpl)
+		}
+
+		piReq := make([]byte, 12)
+		binary.LittleEndian.PutUint32(piReq[0:4], tmpl)
+		piAck := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionPriceInfo, 2, piReq), protocol.CmdAuctionPriceInfo, true)
+		if len(piAck) != 59 || binary.LittleEndian.Uint32(piAck[5:9]) == 0 {
+			t.Fatalf("CMD 182 missing reference price for staple %d: %x", tmpl, piAck)
+		}
+	}
+}
+
+func TestAuctionAISaturatedDatabaseHealingAndUntradeablePrune(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "saturated.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+
+	cfg := filepath.Join("..", "..", "configs", "us100")
+	lootCat, err := catalog.LoadLoot(filepath.Join(cfg, "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules, err := inventory.LoadBagRules(filepath.Join(cfg, "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog(filepath.Join(cfg, "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootSvc := &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules, Equipment: eqCat}
+
+	// Pre-populate DB with 40 legacy Cat 14000 offers + 1 untradeable [trade] item (10159623 魔岩石).
+	now := time.Now().Unix()
+	var legacy []storage.TownAuctionOffer
+	legacy = append(legacy, storage.TownAuctionOffer{
+		SellerAccount: auctionBotAccountID,
+		Seller:        auctionBotSellerBaseID,
+		IsBot:         true,
+		BotName:       "LegacyUntradeable",
+		Template:      10159623,
+		Category:      14000,
+		ItemKind:      "stackable",
+		Count:         5,
+		UnitPrice:     1000,
+		CreatedAt:     now - 60,
+		ExpiresAt:     now + 36000,
+	})
+	for i := 0; i < 40; i++ {
+		sellerID := auctionBotSellerBaseID - int64(i%8)
+		legacy = append(legacy, storage.TownAuctionOffer{
+			SellerAccount: auctionBotAccountID,
+			Seller:        sellerID,
+			IsBot:         true,
+			BotName:       aiBotMerchantName(i % 8),
+			Template:      3019 + uint32(i%4),
+			Category:      14000,
+			ItemKind:      "stackable",
+			Count:         50,
+			UnitPrice:     350,
+			CreatedAt:     now - 60,
+			ExpiresAt:     now + 36000,
+		})
+	}
+	if added, perr := store.PutBotAuctionOffers(ctx, legacy); perr != nil || added != len(legacy) {
+		t.Fatalf("PutBotAuctionOffers = (%d, %v)", added, perr)
+	}
+
+	market := newTownAuctionAIMarket(store, lootSvc, eqCat)
+	if _, err := market.Tick(ctx, time.Unix(now, 0)); err != nil {
+		t.Fatal(err)
+	}
+
+	active, err := store.ListAllActiveAuctionOffers(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clearCubes := 0
+	for _, o := range active {
+		if o.Template == 10159623 {
+			t.Fatalf("untradeable [trade] bot offer 10159623 was not pruned: %+v", o)
+		}
+		if o.Template == inventory.ClearCubeFragmentID {
+			clearCubes++
+		}
+	}
+	if clearCubes == 0 {
+		t.Fatalf("saturated Cat 14000 DB failed to stock Clear Cube Fragment (3037)")
+	}
+}
+
+func TestAuctionAccountCubeWarehouseBuyListCancelAndSoulRejection(t *testing.T) {
+	ctx := context.Background()
+	store, market, buyer, seller := newAuctionAIFixture(t)
+
+	// Enable unified mailbox on buyer too so CMD 134 unified path is verified with AccountMaterials.
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC)
+	policy := events.Neutral()
+	policy.SummerAttendance = events.SummerAttendancePolicy{
+		Enabled:  true,
+		StartsAt: start.Format(time.RFC3339),
+		EndsAt:   end.Format(time.RFC3339),
+	}
+	evPath := filepath.Join(t.TempDir(), "events.json")
+	rawPol, _ := json.Marshal(policy)
+	_ = os.WriteFile(evPath, rawPol, 0600)
+	buyer.eventsPath = evPath
+	buyer.wisdom = &wisdomRuntime{summerWindow: summerPreviewWindow{start: start, end: end}}
+	buyer.summerMailboxCandidate = true
+
+	// 1. Search 3037 Clear Cube Fragment and buy 200x from AI bot via CMD 334.
+	sAck := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 1, auctionFixtureSearch(inventory.ClearCubeFragmentID)), protocol.CmdAuctionSearch, true)
+	if cnt := binary.LittleEndian.Uint16(sAck[5:7]); cnt == 0 {
+		t.Fatal("expected Clear Cube Fragment (3037) offers")
+	}
+	offerID := binary.LittleEndian.Uint64(sAck[7:])
+	totalPrice := binary.LittleEndian.Uint32(sAck[7+0x10:])
+	offerCount := binary.LittleEndian.Uint32(sAck[7+0x14:])
+	unitPrice := totalPrice / offerCount
+	buyQty := uint32(200)
+	if offerCount < buyQty {
+		buyQty = offerCount
+	}
+	auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionPurchaseQty, 2, auctionFixtureBuy(buyQty*unitPrice, buyQty, offerID, inventory.ClearCubeFragmentID)), protocol.CmdAuctionPurchaseQty, true)
+
+	// Collect from unified mailbox (CMD 134) and verify 3037 lands in AccountMaterials + NOTI 14 slot 367.
+	mails := auctionFixtureMail(t, buyer)
+	if len(mails) != 1 || mails[0].Template != inventory.ClearCubeFragmentID {
+		t.Fatalf("expected 3037 mail delivery, got %+v", mails)
+	}
+	cPlan, err := buyer.handleLegacyPreviewMailbox(ctx, protocol.CmdMailboxAttachments, auctionFixtureCollect(mails[0].ID), time.Now())
+	if err != nil || len(cPlan) < 2 {
+		t.Fatalf("unified cube collect failed: plan=%+v err=%v", cPlan, err)
+	}
+	mats, err := store.AccountMaterials(buyer.account)
+	if err != nil || mats[inventory.ClearCubeFragmentID] != buyQty {
+		t.Fatalf("AccountMaterials[3037] = %d, want %d (err=%v)", mats[inventory.ClearCubeFragmentID], buyQty, err)
+	}
+
+	// 2. Seed seller (same account, so shared AccountMaterials already has 200x 3037!) with Soul & untradeable item.
+	cubeSlot, _ := inventory.AccountCubeSoulSlot(inventory.ClearCubeFragmentID) // 367
+	soulSlot, _ := inventory.AccountCubeSoulSlot(inventory.EpicSoulID)          // 374
+	saved, _, _, cerr := store.CommitCharacterEventWithMaterials(ctx, seller.account, seller.role.ID, seller.role.ConfigVersion, "seed-cube-soul", "test",
+		func(cur storage.Character) (json.RawMessage, json.RawMessage, map[uint32]uint32, error) {
+			b, berr := inventory.ReadBag(cur.State)
+			if berr != nil {
+				return nil, nil, nil, berr
+			}
+			b.Items = append(b.Items, inventory.BagItem{Slot: 122, Template: 10159623, Amount: 5}) // untradeable [trade]
+			st, serr := inventory.SaveBag(cur.State, b)
+			return st, json.RawMessage(`{"ok":true}`), map[uint32]uint32{inventory.EpicSoulID: 3}, serr
+		})
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	saved.WireID = seller.role.WireID
+	seller.role = saved
+
+	mkSpaceList := func(space byte, slot uint16, tmpl, count, unit uint32) []byte {
+		p := make([]byte, 32)
+		p[0] = space
+		binary.LittleEndian.PutUint16(p[1:], slot)
+		binary.LittleEndian.PutUint32(p[3:], tmpl)
+		binary.LittleEndian.PutUint32(p[7:], count)
+		binary.LittleEndian.PutUint32(p[11:], 0xffffffff)
+		binary.LittleEndian.PutUint32(p[15:], count*unit)
+		binary.LittleEndian.PutUint32(p[19:], unit)
+		return p
+	}
+
+	// Account Soul & untradeable [trade] must be rejected.
+	auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionListItem, 10, mkSpaceList(0x23, soulSlot, inventory.EpicSoulID, 1, 1000)), protocol.CmdAuctionListItem, false)
+	auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionListItem, 11, mkSpaceList(0, 122, 10159623, 1, 1000)), protocol.CmdAuctionListItem, false)
+
+	// 3. List 100x 3037 directly from Space 0x23 cube slot 367 at fair price (80g -> total 8000, min deposit 100g),
+	// and list remaining 100x 3037 at overpriced 9999g then cancel it.
+	if buyQty >= 150 {
+		listFair := mkSpaceList(0x23, cubeSlot, inventory.ClearCubeFragmentID, 100, 80)
+		pFair := auctionNative(t, seller, protocol.CmdAuctionListItem, 12, listFair)
+		auctionExpectAck(t, pFair, protocol.CmdAuctionListItem, true)
+		if matsAfter, _ := store.AccountMaterials(seller.account); matsAfter[inventory.ClearCubeFragmentID] != buyQty-100 {
+			t.Fatalf("after listing 100x 3037, AccountMaterials=%d want=%d", matsAfter[inventory.ClearCubeFragmentID], buyQty-100)
+		}
+
+		rem := buyQty - 100
+		auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionListItem, 13, mkSpaceList(0, cubeSlot, inventory.ClearCubeFragmentID, rem, 9999)), protocol.CmdAuctionListItem, true)
+		if matsEmpty, _ := store.AccountMaterials(seller.account); matsEmpty[inventory.ClearCubeFragmentID] != 0 {
+			t.Fatalf("expected 0 remaining 3037 in AccountMaterials, got %d", matsEmpty[inventory.ClearCubeFragmentID])
+		}
+
+		// Advance +120s: AI dummy buyer buys the fair 100x 3037 (partial 50) and ignores overpriced 9999g.
+		if _, err := market.Tick(ctx, time.Now().Add(120*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		offers := auctionFixtureOffers(t, seller)
+		if len(offers) != 2 || offers[0].Count != 50 || offers[1].UnitPrice != 9999 {
+			t.Fatalf("unexpected seller cube offers after AI buy: %+v", offers)
+		}
+
+		// Cancel overpriced listing and collect via standalone CMD 134 -> cubes return to AccountMaterials[3037]!
+		auctionExpectAck(t, auctionNative(t, seller, protocol.CmdAuctionCancel, 14, binary.LittleEndian.AppendUint64(nil, offers[1].ID)), protocol.CmdAuctionCancel, true)
+		sMail := auctionFixtureMail(t, seller)
+		var collectIDs []uint64
+		for _, m := range sMail {
+			collectIDs = append(collectIDs, m.ID)
+		}
+		collectPlan := auctionNative(t, seller, protocol.CmdAuctionMailboxCollect, 15, auctionFixtureCollect(collectIDs...))
+		auctionExpectAck(t, collectPlan, protocol.CmdAuctionMailboxCollect, true)
+		if matsRestored, _ := store.AccountMaterials(seller.account); matsRestored[inventory.ClearCubeFragmentID] != rem {
+			t.Fatalf("canceled cube listing did not return to AccountMaterials[3037]: got %d want %d", matsRestored[inventory.ClearCubeFragmentID], rem)
+		}
+	}
+}
+
+func TestAuctionAIBotToBotTurnoverAndMarketLimits(t *testing.T) {
+	ctx := context.Background()
+	store, market, _, _ := newAuctionAIFixture(t)
+
+	histBefore, err := store.AllAuctionTradeHistory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	countHist := func(m map[uint32][]storage.AuctionHistoryEntry) int {
+		n := 0
+		for _, rows := range m {
+			n += len(rows)
+		}
+		return n
+	}
+
+	// Advance +300s so mature bot offers qualify for bot-to-bot turnover.
+	if _, err := market.Tick(ctx, time.Now().Add(300*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	histAfter, err := store.AllAuctionTradeHistory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countHist(histAfter) <= countHist(histBefore) {
+		t.Fatalf("expected bot-to-bot turnover to append trade history: before=%d after=%d", countHist(histBefore), countHist(histAfter))
+	}
+
+	active, err := store.ListAllActiveAuctionOffers(ctx, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) > storage.TownAuctionMarketLimit {
+		t.Fatalf("market exceeded limit: %d > %d", len(active), storage.TownAuctionMarketLimit)
+	}
+	perBot := make(map[int64]int)
+	for _, o := range active {
+		if o.IsBot {
+			perBot[o.Seller]++
+			if perBot[o.Seller] > storage.TownAuctionSellerLimit {
+				t.Fatalf("bot %d exceeded seller limit: %d", o.Seller, perBot[o.Seller])
+			}
+		}
+	}
+}

@@ -19,6 +19,15 @@ func (s *Session) bossMonsterCount() int {
 	return n
 }
 
+func (s *Session) hasEnemyBoss() bool {
+	for _, m := range s.Monsters {
+		if protocol.IsBossRank(m.Rank) && m.Team != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) hasCombatMonster() bool {
 	for _, m := range s.Monsters {
 		if !m.NonCombat {
@@ -85,13 +94,18 @@ func (s *Session) tryComplete() {
 		return
 	}
 	bossCount := s.bossMonsterCount()
+	enemyBoss := s.hasEnemyBoss()
 	if s.completionTarget != 0 {
 		if !s.Dead[s.completionTarget] {
 			return
 		}
 		// Cinematic display bosses remain in NOTI29 and require their own death
 		// report for final completion, even though they do not block ordinary doors.
+		// Friendly Team==0 bosses (ally NPCs / dummies) remain alive when enemy bosses exist.
 		for _, m := range s.Monsters {
+			if enemyBoss && m.Team == 0 {
+				continue
+			}
 			if protocol.IsBossRank(m.Rank) && !s.Dead[m.Entity] {
 				return
 			}
@@ -102,10 +116,14 @@ func (s *Session) tryComplete() {
 	// Scenario boss rooms whose bosses are all [dummy]/[displayhuntdummy]/team0
 	// or killed by a cutscene script (killer=0xFFFF / Unowned) never emit CMD 117
 	// because the client only sends BossCheck when an actor kills a real boss.
-	// Complete once every source boss in the room has been confirmed dead.
+	// Complete once every enemy-team source boss (or Team==0 boss if no enemy boss exists)
+	// in the room has been confirmed dead.
 	if bossCount > 0 {
 		for _, m := range s.Monsters {
 			if !protocol.IsBossRank(m.Rank) {
+				continue
+			}
+			if enemyBoss && m.Team == 0 {
 				continue
 			}
 			if !s.Dead[m.Entity] {

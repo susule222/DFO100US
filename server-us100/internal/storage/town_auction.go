@@ -111,10 +111,22 @@ type AuctionHistoryEntry struct {
 // Inventory logic stays behind callbacks to avoid a storage/inventory import
 // cycle. Return a new state or an error, never modify the store in a callback.
 type TownAuctionInventory struct {
-	Take    func(Character, uint16, uint32, uint32) (json.RawMessage, error)
-	Pay     func(Character, uint32) (json.RawMessage, error)
-	Grant   func(Character, TownAuctionDelivery) (json.RawMessage, error)
-	Prepare func(Character) error
+	Take               func(Character, uint16, uint32, uint32) (json.RawMessage, error)
+	TakeWithMaterials  func(Character, uint16, uint32, uint32, map[uint32]uint32) (json.RawMessage, map[uint32]int64, error)
+	Pay                func(Character, uint32) (json.RawMessage, error)
+	Grant              func(Character, TownAuctionDelivery) (json.RawMessage, error)
+	GrantWithMaterials func(Character, TownAuctionDelivery, map[uint32]uint32) (json.RawMessage, map[uint32]int64, error)
+	Prepare            func(Character) error
+}
+
+func cloneAccountMaterialsMap(src map[uint32]uint32) map[uint32]uint32 {
+	out := make(map[uint32]uint32, len(src))
+	for k, v := range src {
+		if k != 0 && v > 0 {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 func auctionStoreKey(id uint64) string { return strconv.FormatUint(id, 10) }
@@ -296,7 +308,7 @@ func (s *Store) ApplyTownAuction(ctx context.Context, account, actor int64, a To
 		}
 		switch a.Mode {
 		case "list":
-			if inv.Take == nil || a.Template == 0 {
+			if (inv.Take == nil && inv.TakeWithMaterials == nil) || a.Template == 0 {
 				return ErrAuctionItem
 			}
 			if t, ok := auctionTotal(a.Count, a.UnitPrice); !ok || t != a.QuotedTotal {
@@ -336,9 +348,25 @@ func (s *Store) ApplyTownAuction(ctx context.Context, account, actor int64, a To
 					return err
 				}
 			}
-			role.State, err = inv.Take(role, a.Slot, a.Template, a.Count)
-			if err != nil {
-				return err
+			if inv.TakeWithMaterials != nil {
+				var currentMat map[uint32]uint32
+				if _, err := tx.Get(accountMaterialsTable, idKey(account), &currentMat); err != nil {
+					return err
+				}
+				snapshot := cloneAccountMaterialsMap(currentMat)
+				var matDeltas map[uint32]int64
+				role.State, matDeltas, err = inv.TakeWithMaterials(role, a.Slot, a.Template, a.Count, snapshot)
+				if err != nil {
+					return err
+				}
+				if _, err := applyMaterialDeltasTx(tx, account, currentMat, matDeltas); err != nil {
+					return ErrAuctionItem
+				}
+			} else {
+				role.State, err = inv.Take(role, a.Slot, a.Template, a.Count)
+				if err != nil {
+					return err
+				}
 			}
 			id, err := auctionSequence(tx)
 			if err != nil {
@@ -727,6 +755,73 @@ func (s *Store) BuyPlayerOfferByBot(ctx context.Context, offerID uint64, qty uin
 	return bought, err
 }
 
+// DeleteTownAuctionBotOffer removes a stale or ineligible bot offer without
+// touching player offers or queuing any player deliveries.
+func (s *Store) DeleteTownAuctionBotOffer(ctx context.Context, id uint64) (deleted bool, err error) {
+	if id == 0 {
+		return false, nil
+	}
+	err = s.db.Mutate(func(tx *db100.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var o TownAuctionOffer
+		ok, gerr := tx.Get(townAuctionOffers, auctionStoreKey(id), &o)
+		if gerr != nil {
+			return gerr
+		}
+		if !ok || !o.IsBot || o.SellerAccount >= 0 {
+			return nil
+		}
+		tx.Delete(townAuctionOffers, auctionStoreKey(id))
+		deleted = true
+		return nil
+	})
+	return deleted, err
+}
+
+// BotBuyBotAuctionOffer lets one AI dummy buyer purchase part or all of
+// another AI dummy seller's listing, recording market trade history cleanly.
+func (s *Store) BotBuyBotAuctionOffer(ctx context.Context, offerID uint64, buyerBotID int64, qty uint32, now int64) (bought bool, remaining uint32, err error) {
+	if offerID == 0 || buyerBotID >= 0 {
+		return false, 0, nil
+	}
+	err = s.db.Mutate(func(tx *db100.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		o, lerr := loadTownAuctionOffer(tx, offerID)
+		if lerr != nil {
+			if errors.Is(lerr, ErrAuctionOffer) {
+				return nil
+			}
+			return lerr
+		}
+		if !o.IsBot || o.SellerAccount >= 0 || o.Seller == buyerBotID || isOfferExpired(o, now) {
+			return nil
+		}
+		if qty == 0 || qty > o.Count {
+			qty = o.Count
+		}
+		if _, ok := auctionTotal(qty, o.UnitPrice); !ok {
+			return nil
+		}
+		if err := recordAuctionHistoryTx(tx, o.Template, o.UnitPrice, qty, now); err != nil {
+			return err
+		}
+		o.Count -= qty
+		remaining = o.Count
+		if o.Count == 0 {
+			tx.Delete(townAuctionOffers, auctionStoreKey(o.ID))
+		} else if err := tx.Put(townAuctionOffers, auctionStoreKey(o.ID), o); err != nil {
+			return err
+		}
+		bought = true
+		return nil
+	})
+	return bought, remaining, err
+}
+
 func (s *Store) SeedAuctionTradeHistory(ctx context.Context, entries map[uint32][]AuctionHistoryEntry) error {
 	if len(entries) == 0 {
 		return nil
@@ -853,13 +948,22 @@ func (s *Store) TownAuctionDeliveries(ctx context.Context, account, actor int64)
 }
 
 func (s *Store) CollectTownAuctionDelivery(ctx context.Context, account, actor int64, ids []uint64, inv TownAuctionInventory) (saved Character, err error) {
-	if len(ids) == 0 || len(ids) > TownAuctionMailLimit || inv.Grant == nil || inv.Prepare == nil {
+	if len(ids) == 0 || len(ids) > TownAuctionMailLimit || (inv.Grant == nil && inv.GrantWithMaterials == nil) || inv.Prepare == nil {
 		return Character{}, ErrAuctionRequest
 	}
 	err = s.db.Mutate(func(tx *db100.Tx) error {
 		row, role, err := auctionCharacter(tx, account, actor)
 		if err != nil {
 			return err
+		}
+		var currentMat map[uint32]uint32
+		if inv.GrantWithMaterials != nil {
+			if _, err := tx.Get(accountMaterialsTable, idKey(account), &currentMat); err != nil {
+				return err
+			}
+			if currentMat == nil {
+				currentMat = map[uint32]uint32{}
+			}
 		}
 		seen := make(map[uint64]bool, len(ids))
 		dirty := false
@@ -881,9 +985,22 @@ func (s *Store) CollectTownAuctionDelivery(ctx context.Context, account, actor i
 			if m.Collected {
 				continue
 			}
-			role.State, err = inv.Grant(role, m)
-			if err != nil {
-				return err
+			if inv.GrantWithMaterials != nil {
+				snapshot := cloneAccountMaterialsMap(currentMat)
+				var matDeltas map[uint32]int64
+				role.State, matDeltas, err = inv.GrantWithMaterials(role, m, snapshot)
+				if err != nil {
+					return err
+				}
+				currentMat, err = applyMaterialDeltasTx(tx, account, currentMat, matDeltas)
+				if err != nil {
+					return ErrAuctionFull
+				}
+			} else {
+				role.State, err = inv.Grant(role, m)
+				if err != nil {
+					return err
+				}
 			}
 			m.Collected = true
 			dirty = true

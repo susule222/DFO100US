@@ -45,7 +45,7 @@ func decodeAuctionListing(p []byte, allowExtended bool) (AuctionListingRequest, 
 			}
 		}
 	} else {
-		if len(p) < 23 || p[0] != 0 {
+		if len(p) < 23 || (p[0] != 0 && p[0] != 0x23) {
 			return AuctionListingRequest{}, fmt.Errorf("unsupported extended auction listing layout")
 		}
 	}

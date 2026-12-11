@@ -20,7 +20,9 @@ const townAuctionCatalog = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e947
 
 func townAuctionMaterial(id uint32) bool {
 	switch id {
-	case 3019, 3020, 3021, 3022, 3023, 3027, 3028, 3030, 3049, 3166, 3167, 3300, 3301:
+	case 3019, 3020, 3021, 3022, 3023, 3027, 3028, 3030, 3049,
+		3033, 3034, 3035, 3036, 3037, 3262,
+		3166, 3167, 3300, 3301:
 		return true
 	default:
 		return false
@@ -285,6 +287,48 @@ func (w *worldSession) buildTownAuctionInventory() (storage.TownAuctionInventory
 		}
 		return nil, storage.ErrAuctionFull
 	}
+	inv.TakeWithMaterials = func(role storage.Character, slot uint16, item, count uint32, acctMats map[uint32]uint32) (json.RawMessage, map[uint32]int64, error) {
+		if inventory.IsAccountCubeOrSoul(item) && !inventory.IsCubeFragment(item) {
+			return nil, nil, storage.ErrAuctionItem
+		}
+		if cubeSlot, isCube := inventory.AccountCubeSoulSlot(item); isCube && inventory.IsCubeFragment(item) && slot == cubeSlot {
+			if _, err := read(role); err != nil {
+				return nil, nil, err
+			}
+			if count == 0 || acctMats[item] < count {
+				return nil, nil, storage.ErrAuctionItem
+			}
+			remaining := acctMats[item] - count
+			if remaining == 0 {
+				changes = append(changes, protocol.EmptySlotItem(cubeSlot))
+			} else {
+				changes = append(changes, protocol.OrdinaryItem(cubeSlot, item, remaining))
+			}
+			return role.State, map[uint32]int64{item: -int64(count)}, nil
+		}
+		state, err := inv.Take(role, slot, item, count)
+		return state, nil, err
+	}
+	inv.GrantWithMaterials = func(role storage.Character, mail storage.TownAuctionDelivery, acctMats map[uint32]uint32) (json.RawMessage, map[uint32]int64, error) {
+		if mail.ItemKind != "equipment" && (mail.Kind == "purchase" || mail.Kind == "return") &&
+			mail.Gold == 0 && mail.Template != 0 && mail.Count != 0 && inventory.IsCubeFragment(mail.Template) {
+			if _, err := read(role); err != nil {
+				return nil, nil, err
+			}
+			cubeSlot, isCube := inventory.AccountCubeSoulSlot(mail.Template)
+			if !isCube {
+				return nil, nil, storage.ErrAuctionItem
+			}
+			sum := uint64(acctMats[mail.Template]) + uint64(mail.Count)
+			if sum > math.MaxUint32 {
+				return nil, nil, storage.ErrAuctionFull
+			}
+			changes = append(changes, protocol.OrdinaryItem(cubeSlot, mail.Template, uint32(sum)))
+			return role.State, map[uint32]int64{mail.Template: int64(mail.Count)}, nil
+		}
+		state, err := inv.Grant(role, mail)
+		return state, nil, err
+	}
 	inv.Prepare = func(role storage.Character) error {
 		if _, err := read(role); err != nil {
 			return err
@@ -429,6 +473,9 @@ func (w *worldSession) inspectPlayerBagItem(slot uint16, template uint32) (itemK
 		if it.Slot == slot && it.Template == template {
 			return "stackable", 0, 0, nil, true
 		}
+	}
+	if cubeSlot, isCube := inventory.AccountCubeSoulSlot(template); isCube && inventory.IsCubeFragment(template) && slot == cubeSlot {
+		return "stackable", 0, 0, nil, true
 	}
 	return "", 0, 0, nil, false
 }

@@ -17,15 +17,15 @@ import (
 )
 
 const (
-	auctionAIWorkerInterval  = 60 * time.Second
-	auctionAIBuyMinAgeSec    = 60
-	auctionAIBuyMaxPricePct  = 120
-	auctionAICommissionBps   = 500
-	auctionAIDepositBps      = 100
-	auctionDefaultDurationS  = 24 * 60 * 60
-	auctionBotSellerCount    = 16
-	auctionBotAccountID      = int64(-1)
-	auctionBotSellerBaseID   = int64(-1001)
+	auctionAIWorkerInterval = 30 * time.Second
+	auctionAIBuyMinAgeSec   = 60
+	auctionAIBuyMaxPricePct = 120
+	auctionAICommissionBps  = 500
+	auctionAIDepositBps     = 100
+	auctionDefaultDurationS = 24 * 60 * 60
+	auctionBotSellerCount   = 32
+	auctionBotAccountID     = int64(-1)
+	auctionBotSellerBaseID  = int64(-1001)
 )
 
 type auctionItemMeta struct {
@@ -45,45 +45,124 @@ type auctionCatalogIndex struct {
 	lists map[uint16][]auctionItemMeta
 }
 
-var curatedAuctionStackables = map[uint32]struct {
-	Category  uint16
-	BasePrice uint32
-	Stack     uint32
-}{
-	// Staple US100 materials
-	3019: {14000, 320, 50},  // Rugged Cloth
-	3020: {14000, 340, 50},  // Raw Hardener
-	3021: {14000, 360, 50},  // Rustproof Iron Scrap
-	3022: {14000, 350, 50},  // Weathered Bone Fragment
-	3023: {14000, 420, 50},  // Clear Cube Fragment
-	3027: {14000, 480, 40},  // Red Cube Fragment
-	3028: {14000, 480, 40},  // Blue Cube Fragment
-	3030: {14000, 520, 40},  // White Cube Fragment
-	3049: {14000, 550, 40},  // Black Cube Fragment
-	3166: {14000, 220, 80},  // Low Grade Elemental Crystal
-	3167: {14000, 950, 30},  // High Grade Elemental Crystal
-	3300: {14000, 1200, 20}, // Chaos Stone Debris
-	3301: {14000, 1800, 20}, // Gold Cube Fragment
-	// Profession materials
-	3227:    {17000, 1600, 20},
-	2610024: {17000, 2200, 15},
-	2610027: {17000, 2400, 15},
-	2610031: {17000, 2100, 15},
-	2610042: {17000, 3200, 10},
-	2600463: {17000, 6500, 5},
-	2600474: {17000, 6500, 5},
-	2600482: {17000, 6500, 5},
-	// Classic potions & throwables
-	1107: {13000, 450, 20},
-	1111: {13000, 2800, 15},
-	1113: {13000, 450, 20},
-	1117: {13000, 2800, 15},
-	6001: {13000, 520, 20},
-	6002: {13000, 220, 30},
-	6003: {13000, 80, 50},
-	6004: {13000, 180, 30},
-	6005: {13000, 480, 20},
-	6006: {13000, 190, 30},
+type curatedStackableSpec struct {
+	Category     uint16
+	Rarity       byte
+	BasePrice    uint32
+	Stack        uint32
+	MinBotOffers int
+}
+
+var curatedAuctionStackables = map[uint32]curatedStackableSpec{
+	// Real US100 Cube Fragments (Account Materials slots 363..368, [free])
+	3037: {14000, 1, 80, 1000, 3},   // 无色小晶块 (Clear Cube Fragment)
+	3033: {14000, 1, 120, 500, 2},   // 黑色小晶块 (Black Cube Fragment)
+	3034: {14000, 1, 120, 500, 2},   // 白色小晶块 (White Cube Fragment)
+	3035: {14000, 1, 150, 500, 2},   // 红色小晶块 (Red Cube Fragment)
+	3036: {14000, 1, 120, 500, 2},   // 蓝色小晶块 (Blue Cube Fragment)
+	3262: {14000, 2, 650, 200, 2},   // 金色小晶块 (Gold Cube Fragment)
+
+	// Lv.100 Core Tradeable Materials ([free])
+	10312876: {14000, 1, 6500, 50, 2},    // 堇青石 (Aiolite)
+	10312873: {14000, 3, 48000, 10, 2},   // 时间结晶 (Time Crystal)
+	3242:     {14000, 2, 95000, 10, 2},   // 矛盾的结晶体 (Crystallized Chaos)
+	3243:     {14000, 2, 14000, 20, 1},   // 强烈之痕迹
+	3244:     {14000, 2, 180000, 5, 1},   // 浓缩的纯洁之骸
+	3332:     {14000, 2, 1800, 50, 1},    // 无尽的永恒
+	3341:     {14000, 2, 2400, 50, 1},    // 魔刹石
+	10161610: {14000, 2, 1200, 50, 1},    // 诞生之芽
+	10099829: {14000, 1, 2800, 30, 1},    // 数据芯片
+
+	// Classic Baseline Materials ([free])
+	3019: {14000, 1, 320, 50, 1},  // 紫玛瑙
+	3020: {14000, 1, 340, 50, 1},  // 黑曜石
+	3021: {14000, 1, 360, 50, 1},  // 血滴石
+	3022: {14000, 1, 350, 50, 1},  // 海蓝宝石
+	3023: {14000, 1, 420, 50, 1},  // 金刚石
+	3027: {14000, 1, 480, 40, 1},  // 生锈的铁片
+	3028: {14000, 1, 480, 40, 1},  // 破旧的皮革
+	3030: {14000, 1, 520, 40, 1},  // 碎布片
+	3049: {14000, 0, 550, 40, 1},  // 胶水
+	3166: {14000, 2, 220, 80, 2},  // 下级元素结晶
+	3167: {14000, 3, 950, 30, 1},  // 上级元素结晶
+	3300: {14000, 2, 1200, 20, 1}, // 虚空魔石碎片
+	3301: {14000, 1, 1800, 20, 1}, // 红色钻石
+
+	// Profession Materials ([free])
+	3227:    {17000, 1, 1600, 20, 1}, // 魔力溶解剂
+	2610024: {17000, 1, 2200, 15, 1}, // 生命之息
+	2610027: {17000, 1, 2400, 15, 1}, // 黄金粉末
+	2610031: {17000, 1, 2100, 15, 1}, // 初级蛋白油
+	2610042: {17000, 1, 3200, 10, 1}, // 平凡的冒险家灵魂
+
+	// Classic & High-Demand Consumables ([free])
+	2600020:  {13000, 2, 12000, 5, 2},   // 神圣祝福药水
+	2600561:  {13000, 2, 8500, 10, 2},   // 顶级力量灵药
+	2600562:  {13000, 2, 8500, 10, 2},   // 顶级智力灵药
+	2600656:  {13000, 1, 9500, 10, 2},   // 斗神之吼秘药
+	10309050: {13000, 4, 120000, 1, 2},  // 灵魂之源礼盒 (1个)
+	1107:     {13000, 1, 450, 20, 1},    // 入门HP药剂
+	1111:     {13000, 1, 2800, 15, 1},   // 达人HP药剂
+	1113:     {13000, 1, 450, 20, 1},    // 入门MP药剂
+	1117:     {13000, 1, 2800, 15, 1},   // 达人MP药剂
+	6001:     {13000, 0, 520, 20, 1},    // 飞盘
+	6002:     {13000, 0, 220, 30, 1},    // 回旋镖
+	6003:     {13000, 0, 80, 50, 1},     // 石头
+	6004:     {13000, 0, 180, 30, 1},    // 天空树果实
+	6005:     {13000, 0, 480, 20, 1},    // 燃烧瓶
+	6006:     {13000, 0, 190, 30, 1},    // 砂砾
+
+	// Enchant Cards (Category 15000)
+	3600: {15000, 3, 180000, 1, 1}, // 光之城主赛格哈特 卡片
+	3601: {15000, 3, 220000, 1, 1}, // 长脚罗特斯 卡片
+	3619: {15000, 0, 25000, 1, 1},  // 青哥布林 卡片
+	3682: {15000, 3, 450000, 1, 1}, // 魔剑阿波菲斯 卡片
+
+	// Avatar Emblems (Category 33000)
+	2500018: {33000, 2, 160000, 1, 1}, // 华丽的红色徽章 [力量]
+	2500031: {33000, 3, 850000, 1, 1}, // 灿烂的红色徽章 [力量]
+	2500034: {33000, 3, 850000, 1, 1}, // 灿烂的红色徽章 [智力]
+	2510044: {33000, 3, 620000, 1, 1}, // 灿烂的黄色徽章 [攻击速度]
+	2520035: {33000, 3, 540000, 1, 1}, // 灿烂的绿色徽章 [物理暴击]
+}
+
+type curatedEquipmentSpec struct {
+	Category     uint16
+	Rarity       byte
+	BasePrice    uint32
+	MinBotOffers int
+}
+
+// PVF-verified [sealing] Titles for Category 31000.
+var curatedAuctionEquipment = map[uint32]curatedEquipmentSpec{
+	500330549: {31000, 2, 450000, 1}, // 明彻之悟
+	500330548: {31000, 2, 520000, 1}, // 先驱者的觉悟 - 凯丽
+	500330547: {31000, 2, 480000, 1}, // 先驱者的觉悟 - 风振
+	500330546: {31000, 2, 500000, 1}, // 先驱者的觉悟 - 西岚
+	500330545: {31000, 2, 420000, 1}, // 先驱者的觉悟 - 土罐
+	501330000: {31000, 2, 680000, 1}, // 暖色蝴蝶造访
+	501330009: {31000, 2, 720000, 1}, // 闪耀蝴蝶访问
+	501330018: {31000, 2, 700000, 1}, // 暗色蝴蝶的造访
+	501330027: {31000, 2, 690000, 1}, // 可爱蝴蝶的造访
+}
+
+func isAuctionAttachTradeable(attach string) bool {
+	switch attach {
+	case "[free]", "[sealing]", "[sealing trade]":
+		return true
+	default:
+		return false
+	}
+}
+
+func curatedMinBotOffers(tmpl uint32) int {
+	if spec, ok := curatedAuctionStackables[tmpl]; ok {
+		return spec.MinBotOffers
+	}
+	if spec, ok := curatedAuctionEquipment[tmpl]; ok {
+		return spec.MinBotOffers
+	}
+	return 0
 }
 
 func scriptCellText(cells []pvf.Token, section string) string {
@@ -210,29 +289,49 @@ func buildAuctionCatalogIndex(lootSvc *loot.Service, eqCat *inventory.EquipmentC
 		lists: make(map[uint16][]auctionItemMeta),
 	}
 
-	// 1. Always register the verified 13 baseline materials & curated stackables.
+	// 1. Always register verified curated stackables & sealed titles.
 	for id, spec := range curatedAuctionStackables {
 		meta := auctionItemMeta{
 			Template:     id,
 			Tradeable:    true,
 			ItemKind:     "stackable",
 			Category:     spec.Category,
-			Rarity:       1,
+			Rarity:       spec.Rarity,
 			BasePrice:    spec.BasePrice,
 			DefaultStack: spec.Stack,
 		}
 		idx.items[id] = meta
 	}
+	for id, spec := range curatedAuctionEquipment {
+		idx.items[id] = auctionItemMeta{
+			Template:     id,
+			Tradeable:    true,
+			ItemKind:     "equipment",
+			Category:     spec.Category,
+			Durability:   35,
+			Rarity:       spec.Rarity,
+			MinLevel:     1,
+			BasePrice:    spec.BasePrice,
+			DefaultStack: 1,
+		}
+	}
 
 	// 2. Index tradeable stackables from LootCatalog.
 	if lootSvc != nil {
 		for id, it := range lootSvc.Catalog.Items {
+			// Account Souls are account-bound and never tradeable on Auction Hall.
+			if inventory.IsAccountCubeOrSoul(id) && !inventory.IsCubeFragment(id) {
+				continue
+			}
 			cat, ok := stackableCategory(it.StackableType)
 			if !ok {
 				continue
 			}
 			attach := scriptCellText(it.Script.Cells, "[attach type]")
-			tradeable := townAuctionMaterial(id) || attach == "[free]" || attach == "[trade]"
+			_, isCurated := curatedAuctionStackables[id]
+			defaultAttachTradeable := attach == "" &&
+				(it.StackableType == "[avatar emblem]" || it.StackableType == "[monster tarot card]" || it.StackableType == "[material expert job]")
+			tradeable := isCurated || townAuctionMaterial(id) || isAuctionAttachTradeable(attach) || defaultAttachTradeable
 			rarity := it.Rarity
 			if r, rok := scriptCellInt(it.Script.Cells, "[rarity]"); rok && r >= 0 {
 				rarity = r
@@ -245,6 +344,7 @@ func buildAuctionCatalogIndex(lootSvc *loot.Service, eqCat *inventory.EquipmentC
 				tradeable = true
 				price = cur.BasePrice
 				cat = cur.Category
+				rarity = int32(cur.Rarity)
 			} else if price == 0 {
 				price = uint32(350 + int(rarity)*600)
 			} else {
@@ -273,10 +373,13 @@ func buildAuctionCatalogIndex(lootSvc *loot.Service, eqCat *inventory.EquipmentC
 		}
 	}
 
-	// 3. Index tradeable equipment from EquipmentCatalog.
+	// 3. Index tradeable equipment from EquipmentCatalog ([free] / [sealing] / [sealing trade]).
 	if eqCat != nil {
 		for _, row := range eqCat.Rows {
 			if row.ID == 0 || len(row.Fields) == 0 {
+				continue
+			}
+			if _, isCuratedEq := curatedAuctionEquipment[row.ID]; isCuratedEq {
 				continue
 			}
 			lowerPath := strings.ToLower(row.Path)
@@ -286,8 +389,7 @@ func buildAuctionCatalogIndex(lootSvc *loot.Service, eqCat *inventory.EquipmentC
 				continue
 			}
 			attach := fieldText(row.Fields, "[attach type]")
-			tradeable := attach == "[free]" || attach == "[trade]"
-			if !tradeable {
+			if !isAuctionAttachTradeable(attach) {
 				continue
 			}
 			eqType := fieldText(row.Fields, "[equipment type]")
@@ -384,6 +486,14 @@ func (idx *auctionCatalogIndex) Lookup(template uint32) (auctionItemMeta, bool) 
 	return m, ok
 }
 
+func (idx *auctionCatalogIndex) IsTradeable(template uint32) bool {
+	if template == 0 || (inventory.IsAccountCubeOrSoul(template) && !inventory.IsCubeFragment(template)) {
+		return false
+	}
+	m, ok := idx.Lookup(template)
+	return ok && m.Tradeable
+}
+
 // townAuctionAIMarket runs background AI dummy sellers and buyers that maintain
 // a diverse, rule-compliant Town Auction inventory without inflating player wallets.
 type townAuctionAIMarket struct {
@@ -441,15 +551,16 @@ func aiCategoryQuotaPlan() []struct {
 		Category uint16
 		Target   int
 	}{
-		{14000, 36}, // Materials
-		{13000, 18}, // Consumables & Throwables
-		{17000, 12}, // Profession Materials
-		{15000, 8},  // Enchant Waste
-		{10000, 20}, // Weapons
-		{11000, 20}, // Armor
-		{12000, 12}, // Accessories
-		{12500, 8},  // Special Equipment
-		{31000, 6},  // Titles
+		{14000, 54}, // Cubes & Materials
+		{13000, 20}, // Consumables & Throwables
+		{17000, 10}, // Profession Materials
+		{15000, 10}, // Enchant Cards
+		{33000, 10}, // Avatar Emblems
+		{10000, 26}, // Weapons
+		{11000, 26}, // Armor
+		{12000, 16}, // Accessories
+		{12500, 12}, // Special Equipment
+		{31000, 10}, // Titles
 	}
 }
 
@@ -468,6 +579,39 @@ func (m *townAuctionAIMarket) ensureSeededHistory(ctx context.Context, now int64
 		return
 	}
 	seed := make(map[uint32][]storage.AuctionHistoryEntry)
+	addSeed := func(item auctionItemMeta, idx int) {
+		if item.Template == 0 || !item.Tradeable {
+			return
+		}
+		if _, exists := seed[item.Template]; exists {
+			return
+		}
+		rows := make([]storage.AuctionHistoryEntry, 0, 6)
+		for day := 5; day >= 0; day-- {
+			unit := aiBotPrice(item.BasePrice, idx, item.Template, int64(day+1))
+			vol := item.DefaultStack
+			if vol == 0 {
+				vol = 1
+			}
+			rows = append(rows, storage.AuctionHistoryEntry{
+				Template:  item.Template,
+				UnitPrice: unit,
+				Count:     vol,
+				SoldAt:    now - int64(day)*86400 - int64(idx)*317,
+			})
+		}
+		seed[item.Template] = rows
+	}
+	for id := range curatedAuctionStackables {
+		if meta, ok := m.catalog.Lookup(id); ok {
+			addSeed(meta, int(id%97))
+		}
+	}
+	for id := range curatedAuctionEquipment {
+		if meta, ok := m.catalog.Lookup(id); ok {
+			addSeed(meta, int(id%97))
+		}
+	}
 	for _, qp := range aiCategoryQuotaPlan() {
 		pool := m.catalog.lists[qp.Category]
 		limit := 16
@@ -475,30 +619,55 @@ func (m *townAuctionAIMarket) ensureSeededHistory(ctx context.Context, now int64
 			limit = len(pool)
 		}
 		for i := 0; i < limit; i++ {
-			item := pool[i]
-			rows := make([]storage.AuctionHistoryEntry, 0, 6)
-			for day := 5; day >= 0; day-- {
-				unit := aiBotPrice(item.BasePrice, i, item.Template, int64(day+1))
-				vol := item.DefaultStack
-				if vol == 0 {
-					vol = 1
-				}
-				rows = append(rows, storage.AuctionHistoryEntry{
-					Template:  item.Template,
-					UnitPrice: unit,
-					Count:     vol,
-					SoldAt:    now - int64(day)*86400 - int64(i)*317,
-				})
-			}
-			seed[item.Template] = rows
+			addSeed(pool[i], i)
 		}
 	}
 	_ = m.store.SeedAuctionTradeHistory(ctx, seed)
 	m.seeded = true
 }
 
-// Tick advances the AI dummy market: expires old offers, lets AI buyers
-// purchase competitively priced player offers, and restocks AI listings.
+func buildBotAuctionOffer(sellerID int64, botName string, chosen auctionItemMeta, variant int, nowSec, hourBucket int64) storage.TownAuctionOffer {
+	var upgrade byte
+	priceBase := chosen.BasePrice
+	if chosen.Category == 10000 && (variant%4 == 1) {
+		upgrade = byte(5 + (variant % 6)) // +5 .. +10 weapon variety
+		priceBase += uint32(upgrade) * 25000
+	}
+	unitPrice := aiBotPrice(priceBase, int(-sellerID), chosen.Template, hourBucket+int64(variant))
+	stackCount := chosen.DefaultStack
+	if chosen.ItemKind == "equipment" || stackCount == 0 {
+		stackCount = 1
+	} else if variant%3 == 1 && stackCount >= 10 {
+		stackCount = stackCount / 2
+	} else if variant%5 == 2 && stackCount >= 100 {
+		stackCount = stackCount / 5
+	}
+	for uint64(unitPrice)*uint64(stackCount) > math.MaxInt32/2 && stackCount > 1 {
+		stackCount = stackCount / 2
+	}
+	stagger := int64((variant%12)+6) * 3600
+	return storage.TownAuctionOffer{
+		SellerAccount: auctionBotAccountID,
+		Seller:        sellerID,
+		IsBot:         true,
+		BotName:       botName,
+		Template:      chosen.Template,
+		Category:      chosen.Category,
+		ItemKind:      chosen.ItemKind,
+		Count:         stackCount,
+		UnitPrice:     unitPrice,
+		Upgrade:       upgrade,
+		Durability:    chosen.Durability,
+		Rarity:        chosen.Rarity,
+		MinLevel:      chosen.MinLevel,
+		CreatedAt:     nowSec,
+		ExpiresAt:     nowSec + stagger,
+	}
+}
+
+// Tick advances the AI dummy market: expires old offers, cleans stale
+// untradeable bot rows, lets AI buyers buy fairly priced player offers &
+// rotate bot stock, guarantees curated staple supply, and fills category quotas.
 func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, error) {
 	if m == nil || m.store == nil || m.catalog == nil {
 		return 0, nil
@@ -513,11 +682,11 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 
 	m.ensureSeededHistory(ctx, nowSec)
 
-	// 1. Expire old player and AI offers strictly per auction rules.
+	// 1. Expire old player and AI offers strictly per auction rules (24h).
 	_, _, _ = m.store.ExpireTownAuctionOffers(ctx, nowSec)
 
-	// 2. Inspect active offers for AI buying + bot inventory accounting.
-	active, err := m.store.ListAllActiveAuctionOffers(ctx, nowSec)
+	// 2. Inspect active offers, prune untradeable legacy bot offers, evaluate player offers.
+	rawActive, err := m.store.ListAllActiveAuctionOffers(ctx, nowSec)
 	if err != nil {
 		return 0, err
 	}
@@ -525,19 +694,39 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 	botSellerCounts := make(map[int64]int, auctionBotSellerCount)
 	botTemplates := make(map[uint32]int)
 	catCounts := make(map[uint16]int)
+	botOffers := make([]storage.TownAuctionOffer, 0, len(rawActive))
+	playerBuys := 0
+	totalOffers := 0
 
-	for _, o := range active {
+	for _, o := range rawActive {
 		if o.IsBot {
+			if !m.catalog.IsTradeable(o.Template) {
+				if deleted, _ := m.store.DeleteTownAuctionBotOffer(ctx, o.ID); deleted {
+					continue
+				}
+			}
 			botSellerCounts[o.Seller]++
 			botTemplates[o.Template]++
 			catCounts[o.Category]++
+			botOffers = append(botOffers, o)
+			totalOffers++
 			continue
 		}
-		// AI buyer evaluates player offers at least 60s old priced at <= 120% baseline.
-		if o.CreatedAt > 0 && nowSec-o.CreatedAt < auctionAIBuyMinAgeSec {
+		totalOffers++
+		if playerBuys >= 4 {
 			continue
+		}
+		// AI buyer evaluates player offers at least 60s old (or 30s for deep bargains <= 85%)
+		// priced up to <= 120% baseline. Overpriced offers remain until expiry.
+		age := int64(auctionAIBuyMinAgeSec)
+		if o.CreatedAt > 0 {
+			age = nowSec - o.CreatedAt
 		}
 		ref := m.baselineUnitPrice(ctx, o.Template)
+		isDeepBargain := uint64(o.UnitPrice)*100 <= uint64(ref)*85
+		if age < auctionAIBuyMinAgeSec && !(isDeepBargain && age >= 30) {
+			continue
+		}
 		maxAcceptable := uint64(ref) * auctionAIBuyMaxPricePct / 100
 		if maxAcceptable == 0 {
 			maxAcceptable = uint64(ref)
@@ -547,13 +736,60 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 			if o.ItemKind != "equipment" && o.Count >= 20 {
 				qty = o.Count / 2
 			}
-			_, _ = m.store.BuyPlayerOfferByBot(ctx, o.ID, qty, m.rules.CommissionBps, nowSec)
+			if bought, _ := m.store.BuyPlayerOfferByBot(ctx, o.ID, qty, m.rules.CommissionBps, nowSec); bought {
+				playerBuys++
+				if qty == o.Count {
+					totalOffers--
+				}
+			}
 		}
 	}
 
-	// 3. Restock depleted AI categories while obeying 10-listing/bot and 512 global limits.
+	// 3. Organic bot-to-bot turnover: occasionally buy oldest/cheapest mature bot offers
+	// to generate dynamic reference pricing & keep inventory fresh.
+	if len(botOffers) > 0 {
+		candidates := make([]storage.TownAuctionOffer, 0, len(botOffers))
+		for _, o := range botOffers {
+			if o.CreatedAt > 0 && nowSec-o.CreatedAt >= 120 {
+				candidates = append(candidates, o)
+			}
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			if candidates[i].CreatedAt != candidates[j].CreatedAt {
+				return candidates[i].CreatedAt < candidates[j].CreatedAt
+			}
+			return candidates[i].ID < candidates[j].ID
+		})
+		trades := 0
+		for i, o := range candidates {
+			if trades >= 2 {
+				break
+			}
+			buyerIdx := (i + 7) % auctionBotSellerCount
+			buyerBotID := auctionBotSellerBaseID - int64(buyerIdx)
+			if buyerBotID == o.Seller {
+				buyerIdx = (buyerIdx + 1) % auctionBotSellerCount
+				buyerBotID = auctionBotSellerBaseID - int64(buyerIdx)
+			}
+			qty := o.Count
+			if o.ItemKind != "equipment" && o.Count >= 20 {
+				qty = o.Count / 2
+			}
+			bought, rem, berr := m.store.BotBuyBotAuctionOffer(ctx, o.ID, buyerBotID, qty, nowSec)
+			if berr == nil && bought {
+				trades++
+				if rem == 0 {
+					botSellerCounts[o.Seller]--
+					botTemplates[o.Template]--
+					catCounts[o.Category]--
+					totalOffers--
+				}
+			}
+		}
+	}
+
 	var toAdd []storage.TownAuctionOffer
-	botCursor := 0
+	botCursor := int(nowSec % auctionBotSellerCount)
 	pickBot := func() (int64, string, bool) {
 		for tried := 0; tried < auctionBotSellerCount; tried++ {
 			idx := (botCursor + tried) % auctionBotSellerCount
@@ -567,7 +803,87 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 		return 0, "", false
 	}
 
+	pruneExcessBotOffer := func() bool {
+		// Prefer pruning excess non-curated offers or over-duplicated templates (> 2).
+		bestIdx := -1
+		bestScore := -1
+		for i, o := range botOffers {
+			if o.ID == 0 {
+				continue
+			}
+			minKeep := curatedMinBotOffers(o.Template)
+			cnt := botTemplates[o.Template]
+			if minKeep > 0 && cnt <= minKeep {
+				continue
+			}
+			score := cnt * 10
+			if minKeep == 0 {
+				score += 100
+			}
+			if score > bestScore {
+				bestScore = score
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			return false
+		}
+		target := botOffers[bestIdx]
+		deleted, err := m.store.DeleteTownAuctionBotOffer(ctx, target.ID)
+		if err != nil || !deleted {
+			return false
+		}
+		botOffers[bestIdx].ID = 0
+		botSellerCounts[target.Seller]--
+		botTemplates[target.Template]--
+		catCounts[target.Category]--
+		totalOffers--
+		return true
+	}
+
 	hourBucket := nowSec / 3600
+
+	// 4. Guarantee curated staple items (all 6 cubes, Lv.100 mats, potions, cards, emblems, titles)
+	// are stocked even on pre-existing saturated DBs.
+	curatedIDs := make([]uint32, 0, len(curatedAuctionStackables)+len(curatedAuctionEquipment))
+	for id := range curatedAuctionStackables {
+		curatedIDs = append(curatedIDs, id)
+	}
+	for id := range curatedAuctionEquipment {
+		curatedIDs = append(curatedIDs, id)
+	}
+	sort.Slice(curatedIDs, func(i, j int) bool { return curatedIDs[i] < curatedIDs[j] })
+
+	for _, id := range curatedIDs {
+		needCount := curatedMinBotOffers(id)
+		meta, ok := m.catalog.Lookup(id)
+		if !ok || !meta.Tradeable || needCount <= 0 {
+			continue
+		}
+		for botTemplates[id] < needCount {
+			if totalOffers+len(toAdd) >= storage.TownAuctionMarketLimit-64 {
+				if !pruneExcessBotOffer() {
+					break
+				}
+			}
+			sellerID, botName, picked := pickBot()
+			if !picked {
+				if !pruneExcessBotOffer() {
+					break
+				}
+				sellerID, botName, picked = pickBot()
+				if !picked {
+					break
+				}
+			}
+			variant := botTemplates[id] + int(id%7)
+			toAdd = append(toAdd, buildBotAuctionOffer(sellerID, botName, meta, variant, nowSec, hourBucket))
+			botTemplates[meta.Template]++
+			catCounts[meta.Category]++
+		}
+	}
+
+	// 5. Fill remaining category quotas while obeying 10-listing/bot and 512 global limits.
 	for _, qp := range aiCategoryQuotaPlan() {
 		pool := m.catalog.lists[qp.Category]
 		if len(pool) == 0 {
@@ -578,11 +894,13 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 			continue
 		}
 		for n := 0; n < need; n++ {
+			if totalOffers+len(toAdd) >= storage.TownAuctionMarketLimit-64 {
+				break
+			}
 			sellerID, botName, ok := pickBot()
 			if !ok {
 				break
 			}
-			// Pick evenly across pool, prioritizing under-stocked templates.
 			chosen := pool[(catCounts[qp.Category]+n)%len(pool)]
 			for _, candidate := range pool {
 				if botTemplates[candidate.Template] < 2 {
@@ -590,41 +908,7 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 					break
 				}
 			}
-			var upgrade byte
-			priceBase := chosen.BasePrice
-			if chosen.Category == 10000 && (n%4 == 1) {
-				upgrade = byte(5 + (n % 6)) // +5 .. +10 weapon variety
-				priceBase += uint32(upgrade) * 25000
-			}
-			unitPrice := aiBotPrice(priceBase, int(-sellerID), chosen.Template, hourBucket+int64(n))
-			stackCount := chosen.DefaultStack
-			if chosen.ItemKind == "equipment" || stackCount == 0 {
-				stackCount = 1
-			} else if n%3 == 1 && stackCount >= 10 {
-				stackCount = stackCount / 2
-			}
-			// Keep total below MaxInt32 safely.
-			for uint64(unitPrice)*uint64(stackCount) > math.MaxInt32/2 && stackCount > 1 {
-				stackCount = stackCount / 2
-			}
-			stagger := int64((n%12)+6) * 3600
-			toAdd = append(toAdd, storage.TownAuctionOffer{
-				SellerAccount: auctionBotAccountID,
-				Seller:        sellerID,
-				IsBot:         true,
-				BotName:       botName,
-				Template:      chosen.Template,
-				Category:      chosen.Category,
-				ItemKind:      chosen.ItemKind,
-				Count:         stackCount,
-				UnitPrice:     unitPrice,
-				Upgrade:       upgrade,
-				Durability:    chosen.Durability,
-				Rarity:        chosen.Rarity,
-				MinLevel:      chosen.MinLevel,
-				CreatedAt:     nowSec,
-				ExpiresAt:     nowSec + stagger,
-			})
+			toAdd = append(toAdd, buildBotAuctionOffer(sellerID, botName, chosen, n, nowSec, hourBucket))
 			botTemplates[chosen.Template]++
 			catCounts[qp.Category]++
 		}
@@ -642,6 +926,10 @@ func aiBotMerchantName(idx int) string {
 		"DaphneEmblem", "SharanMagic", "GSDVault", "PungjinDojo",
 		"GrandisRelic", "KiriReforge", "BuckenGoods", "LinusSmithy",
 		"RogerMaterials", "AlbertTrader", "DelilahPeddler", "GabrielShop",
+		"SirunArmory", "AganzoDepot", "BerrinCrafts", "VarrachtBazaar",
+		"KlonterTrade", "JunMerchant", "ChobungVault", "MarleneStore",
+		"WoonGoods", "FarahExchange", "SiranCubes", "NatalieVendor",
+		"SimonaCurios", "HildaSupplies", "RiaProvision", "ZeldineMart",
 	}
 	if idx < 0 {
 		idx = -idx
