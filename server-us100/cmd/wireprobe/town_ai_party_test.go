@@ -321,8 +321,8 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 			}
 			for pi := 0; pi < int(wantMembers); pi++ {
 				row := noti11[1+pi*22 : 1+(pi+1)*22]
-				if gotPort := binary.LittleEndian.Uint16(row[10:12]); gotPort != wantPort {
-					t.Fatalf("invite #%d NOTI 11 peer %d udpPort=%d (LE) want=%d", i, pi, gotPort, wantPort)
+				if gotPort := binary.BigEndian.Uint16(row[10:12]); gotPort != wantPort {
+					t.Fatalf("invite #%d NOTI 11 peer %d udpPort=%d (BE) want=%d", i, pi, gotPort, wantPort)
 				}
 			}
 			noti9 := pkts[1].Payload

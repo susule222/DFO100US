@@ -452,7 +452,7 @@ func offerToSummaryRow(o storage.TownAuctionOffer, ts uint32) protocol.AuctionSu
 	if o.ItemKind == "equipment" {
 		rec = inventory.AuctionEquipmentRow(auctionEquipmentRecord(o.Template, o.Durability, o.Upgrade, o.Equipment))
 	} else {
-		rec = protocol.OrdinaryItem(0, o.Template, o.Count)
+		rec = protocol.AuctionStackableItem(o.Template, o.Count)
 	}
 	return protocol.AuctionSummaryRow{
 		ItemRecord: rec,
@@ -494,6 +494,41 @@ func (w *worldSession) inspectPlayerBagItem(slot uint16, template uint32) (itemK
 		return "stackable", 0, 0, nil, true
 	}
 	return "", 0, 0, nil, false
+}
+
+// isAuctionWindowOpenUsage reports whether a CMD 585 UI-usage frame is the one the
+// auction window's OnOpen (0x144841e70 -> 0x1448422f1) emits: type 0, arg 0, then -1 fillers.
+func isAuctionWindowOpenUsage(p []byte) bool {
+	if len(p) < 12 {
+		return false
+	}
+	return binary.LittleEndian.Uint32(p[0:4]) == 0 &&
+		binary.LittleEndian.Uint32(p[4:8]) == 0 &&
+		binary.LittleEndian.Uint32(p[8:12]) == math.MaxUint32
+}
+
+// townAuctionOpenListingPlan builds the unsolicited ACK 186 that fills the Auction Hall
+// list with the "All" category (first 60-row batch) right after the window opens.
+// It returns nil unless a normal market list could be produced (never sends refusals).
+func (w *worldSession) townAuctionOpenListingPlan(ctx context.Context) []outboundPacket {
+	if w == nil || w.townAuctionAI == nil {
+		return nil
+	}
+	body := make([]byte, 76)
+	binary.LittleEndian.PutUint16(body[4:6], protocol.AuctionCategoryAll)
+	body[6] = 8                                            // no rarity filter (HasRarity requires < 8)
+	body[8] = 0x1f                                         // max upgrade 31
+	body[18] = 8                                           // max refine
+	body[19] = 3                                           // client default sort byte (captured from real CMD 187)
+	binary.LittleEndian.PutUint32(body[24:28], 0x7fffffff) // max price
+	for i := 0; i < 6; i++ {
+		binary.LittleEndian.PutUint16(body[28+i*2:], 2) // no column sort
+	}
+	plan, result := w.townAuctionPlan(ctx, protocol.CmdAuctionCategoryBrowse, body, nil)
+	if result != "town_market_list" {
+		return nil
+	}
+	return plan
 }
 
 // The caller has already verified the session and selected character. Keep
@@ -967,7 +1002,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		}
 		histRows := make([]protocol.AuctionHistoryRow, 0, len(entries))
 		for _, e := range entries {
-			rec := protocol.OrdinaryItem(0, e.Template, e.Count)
+			rec := protocol.AuctionStackableItem(e.Template, e.Count)
 			if e.ItemKind == "equipment" {
 				rec = inventory.AuctionEquipmentRow(auctionEquipmentRecord(e.Template, e.Durability, e.Upgrade, e.Equipment))
 			}

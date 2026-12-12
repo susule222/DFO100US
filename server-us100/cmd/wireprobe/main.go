@@ -1754,6 +1754,7 @@ func main() {
 			shopBuy := frame.Type == 1 && frame.ID == 64
 			adventureCmd := frame.Type == 1 && isAdventureCommand(frame.ID)
 			auctionCmd := frame.Type == 1 && (protocol.IsAuctionCommand(frame.ID) || (*townAuctionPilot && townAuctionMailboxCommand(frame.ID)))
+			auctionUIUsage := frame.Type == 1 && frame.ID == 585 && *townAuctionPilot
 			generalPreference := frame.Type == 1 && frame.ID == 197
 			openDanji := frame.Type == 1 && frame.ID == 2052
 			sortItems := frame.Type == 1 && frame.ID == 20
@@ -1761,7 +1762,7 @@ func main() {
 			expandInven := frame.Type == 1 && frame.ID == protocol.CmdExpandInventory
 			useLevelUpTicket := frame.Type == 1 && frame.ID == protocol.CmdUseLevelUpTicket
 			useIncreaseStatus := frame.Type == 1 && frame.ID == protocol.CmdUseIncreaseStatus
-			shouldRetain := openChild || openRuneBox || openPackage || shopBuy || adventureCmd || auctionCmd || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || useLevelUpTicket || useIncreaseStatus || retainRequestBody(frame.ID, bodySamples)
+			shouldRetain := openChild || openRuneBox || openPackage || shopBuy || adventureCmd || auctionCmd || auctionUIUsage || targetPreference || characterPreference || generalPreference || openDanji || sortItems || deleteItems || expandInven || useLevelUpTicket || useIncreaseStatus || retainRequestBody(frame.ID, bodySamples)
 			wantPluginDecrypt := pluginHost != nil && pluginHost.HasClientPacketHooks()
 			if len(frame.Raw) >= wire.ClientHeaderSize && (shouldRetain || wantPluginDecrypt) {
 				if shouldRetain {
@@ -3221,6 +3222,19 @@ func main() {
 				continue
 			}
 
+			if auctionUIUsage && verified && bootstrapped && characters != nil && selectedCharacterID != 0 &&
+				worldState != nil && worldState.role.ID == selectedCharacterID && isAuctionWindowOpenUsage(plaintext) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				openPlan := worldState.townAuctionOpenListingPlan(ctx)
+				cancel()
+				for _, pkt := range openPlan {
+					if e := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+						return
+					}
+				}
+				event(map[string]any{"kind": "auction_open_autolist", "character_id": selectedCharacterID, "packets": len(openPlan)})
+			}
+
 			if adventureCmd {
 				if !bootstrapped || !verified || characters == nil || selectedCharacterID == 0 || worldState == nil || worldState.role.ID != selectedCharacterID {
 					event(map[string]any{"kind": "adventure_command_rejected", "cmd": frame.ID, "reason": "no verified active character"})
@@ -4098,6 +4112,7 @@ func main() {
 					event(map[string]any{"kind": "party_request_rejected", "id": frame.ID, "reason": "checksum failed"})
 					continue
 				}
+				globalPartyP2P().SetSessionEventSink(worldState, event)
 				var out []outboundPacket
 				var err error
 				switch frame.ID {

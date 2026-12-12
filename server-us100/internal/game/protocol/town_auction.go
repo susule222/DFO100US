@@ -195,6 +195,20 @@ type AuctionMaterialRow struct {
 	HasItemRecord               bool
 }
 
+// AuctionStackableItem encodes a stackable item in the Auction Hall stItemInfo
+// layout parsed by 0x14391a9e0 (distinct from NOTI 13 inventory rows):
+// +0x02 u32 template, +0x06 u8 upgrade (0 for stackables), +0x07 u32 count.
+// The stackable ctor (0x1439fbc40 -> 0x14391dc70 -> 0x1439fbf80) takes the item
+// count from +0x07; the row tooltip 0x1448154a0 divides row total by it, so the
+// NOTI 13 layout (count at +0x06) yields count>>8 == 0 and crashes with
+// 0xC0000094 at 0x1448156c6.
+func AuctionStackableItem(template, count uint32) [CurrentItemRecordSize]byte {
+	var p [CurrentItemRecordSize]byte
+	binary.LittleEndian.PutUint32(p[2:], template)
+	binary.LittleEndian.PutUint32(p[7:], count)
+	return p
+}
+
 // AuctionMaterialList writes only the proven ordinary item prefix and fixed
 // price fields. 0x14481c0a9 copies the slab to +0x4d8; 0x14481c118 decodes
 // the item at +0x4f1 and uses +0x4ec as its amount.
@@ -239,7 +253,7 @@ func AuctionPagedList(id uint16, totalCount uint32, rows []AuctionMaterialRow) (
 		if hours == 0 {
 			hours = 24
 		}
-		item := OrdinaryItem(0, x.Template, x.Count)
+		item := AuctionStackableItem(x.Template, x.Count)
 		if x.HasItemRecord {
 			item = x.ItemRecord
 			item[0], item[1] = 0, 0

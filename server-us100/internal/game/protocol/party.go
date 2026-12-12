@@ -202,7 +202,7 @@ type PartyP2PPeer struct {
 // PartyP2PInfo encodes NOTI 11 (0x143529510):
 // u8 count, then 22 bytes per peer:
 //
-//	u16 LE actorID, [4]u8 extIP, [4]u8 intIP, u16 LE udpPort,
+//	u16 LE actorID, [4]u8 extIP, [4]u8 intIP, u16 BE udpPort (client 0x1435295f0 applies ntohs, ws2_32 IAT 0x1464a1238),
 //	u32 LE cipherKey, u8 natFlag, u32 LE bandwidth, u8 qualityPct (100 = full HUD bar).
 func PartyP2PInfo(peers []PartyP2PPeer) ([]byte, error) {
 	if len(peers) > 255 {
@@ -222,7 +222,7 @@ func PartyP2PInfo(peers []PartyP2PPeer) ([]byte, error) {
 		binary.LittleEndian.PutUint16(p[off:off+2], peer.ActorID)
 		copy(p[off+2:off+6], peer.ExternalIP[:])
 		copy(p[off+6:off+10], peer.InternalIP[:])
-		binary.LittleEndian.PutUint16(p[off+10:off+12], peer.UDPPort)
+		binary.BigEndian.PutUint16(p[off+10:off+12], peer.UDPPort)
 		binary.LittleEndian.PutUint32(p[off+12:off+16], peer.CipherKey)
 		p[off+16] = peer.NATFlag
 		binary.LittleEndian.PutUint32(p[off+17:off+21], bw)

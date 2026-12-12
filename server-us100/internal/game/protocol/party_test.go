@@ -144,7 +144,7 @@ func TestPartyMultiMemberAndDecoders(t *testing.T) {
 	row := p2p[1+22 : 1+44]
 	if binary.LittleEndian.Uint16(row[0:2]) != 20001 ||
 		row[2] != 127 || row[5] != 1 ||
-		binary.LittleEndian.Uint16(row[10:12]) != 5063 ||
+		binary.BigEndian.Uint16(row[10:12]) != 5063 ||
 		binary.LittleEndian.Uint32(row[12:16]) != 0xabcdef01 ||
 		binary.LittleEndian.Uint32(row[17:21]) != 512 ||
 		row[21] != 100 {

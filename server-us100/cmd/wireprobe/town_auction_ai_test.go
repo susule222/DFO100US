@@ -1343,3 +1343,54 @@ func TestAuctionLiveCMD186SearchUS100CategoriesAndLegacyBackfill(t *testing.T) {
 		}
 	}
 }
+
+func TestAuctionWindowOpenAutoListing(t *testing.T) {
+	openBody := make([]byte, 40)
+	for i := 8; i < 40; i++ {
+		openBody[i] = 0xff
+	}
+	if !isAuctionWindowOpenUsage(openBody) {
+		t.Fatal("expected CMD 585 type=0 arg=0 -1 fillers to match isAuctionWindowOpenUsage")
+	}
+
+	closeBody := append([]byte(nil), openBody...)
+	closeBody[0] = 1
+	if isAuctionWindowOpenUsage(closeBody) {
+		t.Fatal("expected CMD 585 type=1 close frame not to match isAuctionWindowOpenUsage")
+	}
+
+	otherBody := append([]byte(nil), openBody...)
+	otherBody[0] = 0x0f
+	otherBody[4] = 0x7f
+	otherBody[7] = 0x01
+	if isAuctionWindowOpenUsage(otherBody) {
+		t.Fatal("expected CMD 585 type=0x0f frame not to match isAuctionWindowOpenUsage")
+	}
+
+	if isAuctionWindowOpenUsage(openBody[:8]) {
+		t.Fatal("expected 8-byte CMD 585 frame not to match isAuctionWindowOpenUsage")
+	}
+
+	_, _, buyer, _ := newAuctionAIFixture(t)
+	plan := buyer.townAuctionOpenListingPlan(context.Background())
+	if len(plan) != 1 {
+		t.Fatalf("expected 1 unsolicited ACK 186 packet on auction open, got %d", len(plan))
+	}
+	pkt := plan[0]
+	if pkt.Kind != 1 || pkt.ID != protocol.CmdAuctionSearch {
+		t.Fatalf("unexpected open plan packet header: Kind=%d ID=%d, want Kind=1 ID=%d", pkt.Kind, pkt.ID, protocol.CmdAuctionSearch)
+	}
+	if len(pkt.Payload) != 7+60*protocol.AuctionRowSize || pkt.Payload[0] != 1 {
+		t.Fatalf("unexpected open plan payload: ok=%v len=%d want %d", pkt.Payload[0], len(pkt.Payload), 7+60*protocol.AuctionRowSize)
+	}
+	total := binary.LittleEndian.Uint32(pkt.Payload[1:5])
+	count := binary.LittleEndian.Uint16(pkt.Payload[5:7])
+	if total <= 60 || count != 60 {
+		t.Fatalf("unexpected open plan totals: total=%d count=%d, want total>60 count=60", total, count)
+	}
+
+	buyer.townAuctionAI = nil
+	if nilPlan := buyer.townAuctionOpenListingPlan(context.Background()); nilPlan != nil {
+		t.Fatalf("expected nil open plan when townAuctionAI is disabled, got %+v", nilPlan)
+	}
+}
