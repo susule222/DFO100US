@@ -48,6 +48,7 @@ type worldSession struct {
 	dungeonStatusSynced       bool
 	completionSent            bool
 	resultSent                bool
+	pendingAppearanceSync     bool
 	cardPlan                  *loot.CardPlan
 	cardScrolled              bool
 	cardLayoutSent            bool

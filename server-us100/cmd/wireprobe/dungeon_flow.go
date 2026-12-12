@@ -826,6 +826,15 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	plan := []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}}
 	plan = append(plan, aiInfos...)
 	plan = append(plan, outboundPacket{"dungeon_return_users", 0, 24, area})
+	if w.pendingAppearanceSync && w.characters != nil && w.role.WireID != 0 && w.role.WireID != 0xffff && w.role.Name != "" {
+		w.pendingAppearanceSync = false
+		if appearanceBody, aerr := w.characters.EntryBasicProbe(w.role, w.channelCtx); aerr == nil {
+			plan = append(plan, outboundPacket{"dungeon_return_appearance_updated", 0, 2, appearanceBody})
+		}
+		if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
+			plan = append(plan, outboundPacket{"dungeon_return_awakening_skills_updated", 0, 19, skillsBody})
+		}
+	}
 	if partyPkts, perr := w.townPartyRestorePackets(); perr != nil {
 		return nil, perr
 	} else if len(partyPkts) > 0 {

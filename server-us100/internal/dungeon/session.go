@@ -374,7 +374,7 @@ func (s *Session) ConfirmDeath(entity uint32, killer, actor uint16) (bool, error
 	// dynamic boss check for that entity.
 	if entity > 0 && entity < 65535 {
 		eid := uint16(entity)
-		if (s.DynamicBosses != nil && s.DynamicBosses[eid]) || s.EnemyAICount > 0 || len(s.Room.LayeredMaps) > 0 {
+		if (s.DynamicBosses != nil && s.DynamicBosses[eid]) || s.EnemyAICount > 0 || len(s.Room.LayeredMaps) > 0 || s.Definition.Tournament {
 			unowned := killer == 65535
 			if killer != actor && !unowned {
 				return false, fmt.Errorf("foreign combat killer")

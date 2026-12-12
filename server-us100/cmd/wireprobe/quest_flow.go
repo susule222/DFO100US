@@ -151,9 +151,14 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 				plan = append(plan, outboundPacket{"quest_awakening_skills_updated", 0, 19, skillsBody})
 			}
 		}
-		if (result.Receipt.Awakening > 0 || result.Receipt.ExpertJob > 0) && w.activeDungeon == nil && !w.selectingDungeon && result.Role.WireID != 0 && result.Role.WireID != 0xffff && result.Role.Name != "" {
-			if appearanceBody, aerr := w.characters.EntryBasicProbe(result.Role, w.channelCtx); aerr == nil {
-				plan = append(plan, outboundPacket{"quest_awakening_appearance_updated", 0, 2, appearanceBody})
+		if result.Receipt.Awakening > 0 || result.Receipt.ExpertJob > 0 {
+			if w.activeDungeon == nil && !w.selectingDungeon && result.Role.WireID != 0 && result.Role.WireID != 0xffff && result.Role.Name != "" {
+				w.pendingAppearanceSync = false
+				if appearanceBody, aerr := w.characters.EntryBasicProbe(result.Role, w.channelCtx); aerr == nil {
+					plan = append(plan, outboundPacket{"quest_awakening_appearance_updated", 0, 2, appearanceBody})
+				}
+			} else {
+				w.pendingAppearanceSync = true
 			}
 		}
 	}

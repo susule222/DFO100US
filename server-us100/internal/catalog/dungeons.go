@@ -33,6 +33,7 @@ type DungeonDefinition struct {
 	MoveEvenEnemy            bool          `json:"move_even_enemy,omitempty"`
 	MovableEvenBossDie       bool          `json:"movable_even_boss_die,omitempty"`
 	DontKillMobWhenBossDie   bool          `json:"dont_kill_mob_when_boss_die,omitempty"`
+	Tournament               bool          `json:"tournament,omitempty"`
 	Warps                    []DungeonWarp `json:"warps,omitempty"`
 	Mazes                    []DungeonMaze `json:"mazes"`
 }
@@ -155,6 +156,7 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 		{"[move map even enemy]", &d.MoveEvenEnemy},
 		{"[movable even boss die]", &d.MovableEvenBossDie},
 		{"[dont kill mob when boss die]", &d.DontKillMobWhenBossDie},
+		{"[tournament dungeon]", &d.Tournament},
 	} {
 		v := sectionCells(s.Cells, pair.name)
 		if len(v) == 1 && v[0].Type == 0 && v[0].Value == 1 {
@@ -207,7 +209,11 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 		}
 		nodes := sectionCells(c, "[map specification]")
 		if len(nodes) == 0 {
-			m.Pending = append(m.Pending, "unsupported room specification")
+			if mapID := tournamentMapID(id); d.Tournament && mapID != 0 && hasBoss && m.Start[0] < m.Size[0] && m.Start[1] < m.Size[1] {
+				m.Rooms = append(m.Rooms, DungeonRoom{X: m.Start[0], Y: m.Start[1], Map: mapID, Boss: true})
+			} else {
+				m.Pending = append(m.Pending, "unsupported room specification")
+			}
 		} else {
 			var order [][2]byte
 			seenXY := map[[2]byte]bool{}
@@ -334,6 +340,23 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 		return d, fmt.Errorf("no source maze")
 	}
 	return d, nil
+}
+
+func tournamentMapID(dungeonID uint32) uint32 {
+	switch dungeonID {
+	case 120:
+		return 17100 // Map/Tournament/yellowdragon_00.map
+	case 121:
+		return 17101 // Map/Tournament/bluedragon_00.map
+	case 122:
+		return 17102 // Map/Tournament/blackdragon_00.map
+	case 123:
+		return 95265 // Map/Tournament/r_yellowdragon_00.map (2nd Awakening step 3)
+	case 124:
+		return 95266 // Map/Tournament/r_bluedragon_00.map (2nd Awakening step 5)
+	default:
+		return 0
+	}
 }
 func ImportDungeons(a *pvf.Archive, ids []uint32) (DungeonCatalog, error) {
 	return importDungeons(a, ids, ParseDungeon)

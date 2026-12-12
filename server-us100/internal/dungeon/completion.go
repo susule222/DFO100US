@@ -28,6 +28,39 @@ func (s *Session) hasEnemyBoss() bool {
 	return false
 }
 
+func (s *Session) hasCombatEnemyBoss() bool {
+	for _, m := range s.Monsters {
+		if protocol.IsBossRank(m.Rank) && !m.NonCombat && m.Team != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) hasEnemyAIBoss() bool {
+	for _, m := range s.Monsters {
+		if protocol.IsAICharacterRank(m.Rank) && protocol.IsBossRank(m.Rank) && !m.NonCombat && m.Team != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) ignoreBossForCompletion(m protocol.DungeonMonster, enemyBoss, combatEnemyBoss, enemyAIBoss bool) bool {
+	if enemyBoss && m.Team == 0 {
+		return true
+	}
+	// Off-screen [dummy] [boss] placeholders (e.g. Template 1 Goblin.mob in
+	// 1st Awakening 7123 map 53546, or Template 70216 in Q3482 map 91519) never
+	// die when the real enemy AI character boss (Rank=8) is defeated.
+	// Preserves Lorien 76126 ([displayhuntdummy] 75099) and D17 57970 (63821)
+	// which have no enemy AI boss and template != 1.
+	if combatEnemyBoss && m.NonCombat && (m.Template == 1 || enemyAIBoss) {
+		return true
+	}
+	return false
+}
+
 func (s *Session) hasCombatMonster() bool {
 	for _, m := range s.Monsters {
 		if !m.NonCombat {
@@ -57,7 +90,7 @@ func (s *Session) BossCheck(r protocol.BossCheckRequest, actor uint16) error {
 			break
 		}
 	}
-	if !found && s.bossMonsterCount() == 0 && (s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0) {
+	if !found && s.bossMonsterCount() == 0 && (s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0 || s.Definition.Tournament) {
 		// Boss rooms whose boss is an enemy [ai character] ([monster] [boss]) or
 		// spawned by a layered [CHANGE MAP] overlay assign the boss entity client-side.
 		if s.DynamicBosses == nil {
@@ -95,6 +128,8 @@ func (s *Session) tryComplete() {
 	}
 	bossCount := s.bossMonsterCount()
 	enemyBoss := s.hasEnemyBoss()
+	combatEnemyBoss := s.hasCombatEnemyBoss()
+	enemyAIBoss := s.hasEnemyAIBoss()
 	if s.completionTarget != 0 {
 		if !s.Dead[s.completionTarget] {
 			return
@@ -103,7 +138,7 @@ func (s *Session) tryComplete() {
 		// report for final completion, even though they do not block ordinary doors.
 		// Friendly Team==0 bosses (ally NPCs / dummies) remain alive when enemy bosses exist.
 		for _, m := range s.Monsters {
-			if enemyBoss && m.Team == 0 {
+			if s.ignoreBossForCompletion(m, enemyBoss, combatEnemyBoss, enemyAIBoss) {
 				continue
 			}
 			if protocol.IsBossRank(m.Rank) && !s.Dead[m.Entity] {
@@ -119,11 +154,17 @@ func (s *Session) tryComplete() {
 	// Complete once every enemy-team source boss (or Team==0 boss if no enemy boss exists)
 	// in the room has been confirmed dead.
 	if bossCount > 0 {
+		// 3rd/Neo Awakening room_for_memory2.dgn (100000194) transitions from
+		// 100000355 to layered finale 100000442 (Room_For_Memory3.act destroys
+		// dummy 107009972); never complete prematurely on layer 0.
+		if s.Definition.ID == 100000194 && s.LayerStep < len(s.Room.LayeredMaps) {
+			return
+		}
 		for _, m := range s.Monsters {
 			if !protocol.IsBossRank(m.Rank) {
 				continue
 			}
-			if enemyBoss && m.Team == 0 {
+			if s.ignoreBossForCompletion(m, enemyBoss, combatEnemyBoss, enemyAIBoss) {
 				continue
 			}
 			if !s.Dead[m.Entity] {
@@ -147,7 +188,7 @@ func (s *Session) tryComplete() {
 	// Boss rooms whose boss is a script-destroyed enemy [ai character] ([monster] [boss])
 	// or layered-map dummy boss (killer=0xFFFF, so no CMD 117 is sent) complete once
 	// a dynamic boss death has been confirmed and any source combat mobs are cleared.
-	if !s.Definition.Tutorial && (s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0) && s.RoomCleared() {
+	if !s.Definition.Tutorial && (s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0 || s.Definition.Tournament) && s.RoomCleared() {
 		for entity := range s.DynamicEntities {
 			if s.Dead[entity] && s.Unowned[entity] {
 				s.completed = true
