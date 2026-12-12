@@ -67,7 +67,7 @@ func (w *worldSession) townAuctionStackableRule(rules inventory.BagRules, id uin
 		if slots[0] == 0 || slots[1] < slots[0] || limit == 0 {
 			return [2]uint16{}, 0, auctionItemMeta{}, false
 		}
-		meta = auctionItemMeta{Template: id, Tradeable: true, ItemKind: "stackable", Category: 14000}
+		meta = auctionItemMeta{Template: id, Tradeable: true, ItemKind: "stackable", Category: 13002}
 		if idx := w.townAuctionIndex(); idx != nil {
 			if m, found := idx.Lookup(id); found {
 				meta = m
@@ -94,12 +94,12 @@ func (w *worldSession) townAuctionStackableRule(rules inventory.BagRules, id uin
 			catKey = st
 		}
 	} else {
-		switch m.Category {
-		case 14000:
+		switch auctionCategoryTop(m.Category) {
+		case 13000:
 			catKey = "[material]"
-		case 17000:
-			catKey = "[material expert job]"
 		case 33000:
+			catKey = "[material expert job]"
+		case 30000:
 			catKey = "[avatar emblem]"
 		}
 	}
@@ -573,6 +573,14 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		m, ok := idx.Lookup(o.Template)
 		return ok && m.Tradeable
 	}
+	offerCategory := func(o storage.TownAuctionOffer) uint16 {
+		if idx != nil {
+			if m, ok := idx.Lookup(o.Template); ok && m.Category != 0 {
+				return m.Category
+			}
+		}
+		return o.Category
+	}
 
 	switch id {
 	case protocol.CmdAuctionQuickSearch, protocol.CmdAuctionCategorySearch:
@@ -607,7 +615,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 			if !itemAllowed(o) {
 				continue
 			}
-			if id == protocol.CmdAuctionCategorySearch && !auctionCategoryMatches(o.Category, catCode) {
+			if id == protocol.CmdAuctionCategorySearch && !auctionCategoryMatches(offerCategory(o), catCode) {
 				continue
 			}
 			prev, exists := bestByTemplate[o.Template]
@@ -848,7 +856,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 				continue
 			}
 			if !own {
-				if len(query.Templates) == 0 && !auctionCategoryMatches(o.Category, query.Category) {
+				if len(query.Templates) == 0 && !auctionCategoryMatches(offerCategory(o), query.Category) {
 					continue
 				}
 				total64 := uint64(o.Count) * uint64(o.UnitPrice)

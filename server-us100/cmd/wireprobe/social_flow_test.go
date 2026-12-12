@@ -137,7 +137,9 @@ func TestPopupSocialAndAIExplorerClubHandlers(t *testing.T) {
 	if err != nil || m3Pkt.Kind != 0 || m3Pkt.ID != 2 || len(m3Pkt.Payload) < 150 {
 		t.Fatalf("InspectMode3Packet unexpected: %+v err=%v", m3Pkt, err)
 	}
-	if m3Pkt.Payload[0] != 3 || m3Pkt.Payload[3] != w.channelCtx[0] || m3Pkt.Payload[4] != w.channelCtx[1] || binary.LittleEndian.Uint16(m3Pkt.Payload[28:30]) != ai.ActorID {
-		t.Fatalf("InspectMode3Packet header/actor mismatch: hdr=%x actor=%d want=%d", m3Pkt.Payload[:5], binary.LittleEndian.Uint16(m3Pkt.Payload[28:30]), ai.ActorID)
+	if m3Pkt.Payload[0] != 3 || m3Pkt.Payload[3] != w.channelCtx[0] || m3Pkt.Payload[4] != w.channelCtx[1] ||
+		binary.LittleEndian.Uint16(m3Pkt.Payload[34:36]) != ai.ActorID ||
+		binary.LittleEndian.Uint32(m3Pkt.Payload[44:48]) != protocol.EntryStatBlobUS100Size {
+		t.Fatalf("InspectMode3Packet header/actor/statLen mismatch: hdr=%x actor=%d want=%d statLen=%d", m3Pkt.Payload[:5], binary.LittleEndian.Uint16(m3Pkt.Payload[34:36]), ai.ActorID, binary.LittleEndian.Uint32(m3Pkt.Payload[44:48]))
 	}
 }

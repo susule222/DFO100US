@@ -145,6 +145,20 @@ func (b EntryAdditionBlock) bytes() []byte {
 	return out
 }
 
+// mode3Bytes encodes the 29-byte (0x1d) fixed block read by NOTI 2 mode 3 at
+// 0x14380a4f8..0x14380a502 (`0x149477598`): unlike mode 1 (23B), mode 3 omits
+// Experience from this header (reading it after actorID in 0x143803970) and
+// includes 14 extra status/slot bytes (+11..+25) before Adventurer Fame (+25..+29).
+func (b EntryAdditionBlock) mode3Bytes() []byte {
+	out := make([]byte, 29)
+	binary.LittleEndian.PutUint32(out[0:], b.Level)
+	out[4], out[5], out[6] = b.Flag12, b.Flag13, b.Flag14
+	out[7], out[8] = b.Value15, b.Value16
+	out[9], out[10] = byte(b.Signed17), byte(b.Signed18)
+	binary.LittleEndian.PutUint32(out[25:], b.Value19)
+	return out
+}
+
 // entryAdditionTail is the fixed part of the entry after the block and the key:
 // the parser reads u8, u8, u32, u32, u8, u8 (see the extraction of 0x1438068a0),
 // which is 15 bytes with the u8/u16 trailer the earlier field table lists.
@@ -366,7 +380,7 @@ func UserInfoAdditionStatsWithSkillsUS100(actorID uint16, block EntryAdditionBlo
 	return UserInfoAdditionWithWornUS224(actorID, block, blob, skills, nil)
 }
 
-func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, block EntryAdditionBlock, blob []byte, worn []ActorWornUS224) ([]byte, error) {
+func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, blockBytes []byte, exp uint64, blob []byte, worn []ActorWornUS224) ([]byte, error) {
 	if actorID == 0 || actorID == 0xffff {
 		return nil, fmt.Errorf("invalid addition actor identity")
 	}
@@ -374,11 +388,11 @@ func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, block EntryAd
 		return nil, fmt.Errorf("stat record is %d bytes, want %d", len(blob), EntryStatBlobUS100Size)
 	}
 	p := append(add16([]byte{mode}, 1), 0, 0)
-	p = append(p, block.bytes()...)
+	p = append(p, blockBytes...)
 	p = add16(p, actorID)
 	// 143803970 consumes both halves of experience. The next field is the
-	// length read by 144e6eda0 at offset 38 from the start of the payload.
-	p = binary.LittleEndian.AppendUint64(p, block.Experience)
+	// length read by 144e6eda0 immediately after Experience.
+	p = binary.LittleEndian.AppendUint64(p, exp)
 	p = add32(p, uint32(len(blob)))
 	p = append(p, blob...)
 	p = append(p, 0) // actor status
@@ -386,7 +400,7 @@ func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, block EntryAd
 }
 
 func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224) ([]byte, error) {
-	p, err := userInfoAdditionHeaderAndGearUS224(1, actorID, block, blob, worn)
+	p, err := userInfoAdditionHeaderAndGearUS224(1, actorID, block.bytes(), block.Experience, blob, worn)
 	if err != nil {
 		return nil, err
 	}
@@ -407,10 +421,10 @@ func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blo
 
 // UserInfoInspectMode3US224 encodes NOTI 2 mode 3 (0x1438028b6 -> 0x14380a470)
 // used when inspecting a character ("角色信息") from the town/party popup menu (CMD 8 mode 3).
-// Unlike Mode 1, Mode 3 omits the 3-byte switching inventory header and appends the
-// 0x143803050 / 0x143804430 / 0x143803410 inspect sections before opening the inspect dialog.
+// Mode 3 reads a 29-byte fixed header block (mode3Bytes) before actorID and omits Mode 1's
+// 3-byte switching inventory header before the 0x143803050 / 0x143804430 / 0x143803410 sections.
 func UserInfoInspectMode3US224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, clubName string) ([]byte, error) {
-	p, err := userInfoAdditionHeaderAndGearUS224(3, actorID, block, blob, worn)
+	p, err := userInfoAdditionHeaderAndGearUS224(3, actorID, block.mode3Bytes(), block.Experience, blob, worn)
 	if err != nil {
 		return nil, err
 	}

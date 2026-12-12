@@ -955,8 +955,8 @@ func (s *Store) DeleteTownAuctionBotOffers(ctx context.Context, ids []uint64) (d
 	return deleted, err
 }
 
-// UpdateBotAuctionOffers updates upgrade/equipment/unit_price fields on existing
-// bot offers in place without altering player offers or sequences.
+// UpdateBotAuctionOffers updates upgrade/equipment/unit_price/category fields on
+// existing bot offers in place without altering player offers or sequences.
 func (s *Store) UpdateBotAuctionOffers(ctx context.Context, updates []TownAuctionOffer) (updated int, err error) {
 	if len(updates) == 0 {
 		return 0, nil
@@ -966,7 +966,7 @@ func (s *Store) UpdateBotAuctionOffers(ctx context.Context, updates []TownAuctio
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if u.ID == 0 || !u.IsBot || u.SellerAccount >= 0 || u.UnitPrice == 0 {
+			if u.ID == 0 || !u.IsBot || u.SellerAccount >= 0 {
 				continue
 			}
 			var cur TownAuctionOffer
@@ -977,12 +977,17 @@ func (s *Store) UpdateBotAuctionOffers(ctx context.Context, updates []TownAuctio
 			if !ok || !cur.IsBot || cur.SellerAccount >= 0 || cur.Count == 0 {
 				continue
 			}
-			if _, ok := auctionTotal(cur.Count, u.UnitPrice); !ok {
-				continue
+			if u.UnitPrice != 0 {
+				if _, ok := auctionTotal(cur.Count, u.UnitPrice); !ok {
+					continue
+				}
+				cur.Upgrade = u.Upgrade
+				cur.UnitPrice = u.UnitPrice
+				cur.Equipment = u.Equipment
 			}
-			cur.Upgrade = u.Upgrade
-			cur.UnitPrice = u.UnitPrice
-			cur.Equipment = u.Equipment
+			if u.Category != 0 {
+				cur.Category = u.Category
+			}
 			if err := tx.Put(townAuctionOffers, auctionStoreKey(u.ID), cur); err != nil {
 				return err
 			}

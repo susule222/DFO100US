@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -137,10 +138,10 @@ func TestAuctionAIMarketSeedingAndRulesCompliance(t *testing.T) {
 		if o.ItemKind == "equipment" && meta.MinLevel > 105 {
 			t.Fatalf("bot listed item exceeding max level: %+v", meta)
 		}
-		catCounts[o.Category]++
+		catCounts[auctionCategoryTop(o.Category)]++
 	}
 
-	for _, requiredCat := range []uint16{10000, 11000, 12000, 12500, 13000, 14000, 17000, 31000} {
+	for _, requiredCat := range []uint16{10000, 11000, 12000, 12500, 13000, 30000, 32000, 33000, 36000} {
 		if catCounts[requiredCat] == 0 {
 			t.Fatalf("expected AI listings in category %d, got counts=%+v", requiredCat, catCounts)
 		}
@@ -150,8 +151,8 @@ func TestAuctionAIMarketSeedingAndRulesCompliance(t *testing.T) {
 func TestAuctionAISearchCategoryPaginationQuickSearchAndPriceInfo(t *testing.T) {
 	_, _, buyer, _ := newAuctionAIFixture(t)
 
-	// 1. CMD 1842 Category Browse (0x732) across All and Weapons returns valid 0xec summary rows.
-	for _, cat := range []uint16{protocol.AuctionCategoryAll, 10000, 14000, 31000} {
+	// 1. CMD 1842 Category Browse (0x732) across All and real US100 client categories returns valid 0xec summary rows.
+	for _, cat := range []uint16{protocol.AuctionCategoryAll, 10000, 13002, 12500, 30001, 32200, 33004, 36100} {
 		body := binary.LittleEndian.AppendUint16(make([]byte, 0, 8), cat)
 		body = append(body, make([]byte, 6)...)
 		ack := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionCategorySearch, 1, body), protocol.CmdAuctionCategorySearch, true)
@@ -172,13 +173,13 @@ func TestAuctionAISearchCategoryPaginationQuickSearchAndPriceInfo(t *testing.T) 
 	}
 
 	// 3. CMD 186 Batch 0 (start=0, 60 rows) & Batch 1 (start=60, next rows) matching native 60-row client buffer.
-	p0 := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 3, makeCategorySearchBody(14000, 0)), protocol.CmdAuctionSearch, true)
+	p0 := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 3, makeCategorySearchBody(13000, 0)), protocol.CmdAuctionSearch, true)
 	total0 := binary.LittleEndian.Uint32(p0[1:5])
 	cnt0 := binary.LittleEndian.Uint16(p0[5:7])
 	if total0 <= 60 || cnt0 != 60 || len(p0) != 7+60*protocol.AuctionRowSize {
 		t.Fatalf("CMD 186 batch 0 pagination mismatch: total=%d cnt=%d len=%d", total0, cnt0, len(p0))
 	}
-	p1 := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 4, makeCategorySearchBody(14000, 60)), protocol.CmdAuctionSearch, true)
+	p1 := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 4, makeCategorySearchBody(13000, 60)), protocol.CmdAuctionSearch, true)
 	total1 := binary.LittleEndian.Uint32(p1[1:5])
 	cnt1 := binary.LittleEndian.Uint16(p1[5:7])
 	if total1 != total0 || cnt1 == 0 || len(p1) != 7+int(cnt1)*protocol.AuctionRowSize || binary.LittleEndian.Uint64(p0[7:]) == binary.LittleEndian.Uint64(p1[7:]) {
@@ -870,7 +871,7 @@ func TestTownAuctionAIRandomizedNamesAndExpandedInventory(t *testing.T) {
 	sellerCounts := make(map[int64]int)
 	tmplSeen := make(map[uint32]bool)
 	for _, o := range offers {
-		catSeen[o.Category]++
+		catSeen[auctionCategoryTop(o.Category)]++
 		sellerCounts[o.Seller]++
 		tmplSeen[o.Template] = true
 		if sellerCounts[o.Seller] > storage.TownAuctionSellerLimit {
@@ -880,7 +881,7 @@ func TestTownAuctionAIRandomizedNamesAndExpandedInventory(t *testing.T) {
 			t.Fatalf("invalid AI bot seller name %q", o.BotName)
 		}
 	}
-	for _, cat := range []uint16{14000, 13000, 15000, 17000, 33000, 31000, 10000, 11000, 12000, 12500} {
+	for _, cat := range []uint16{13000, 36000, 33000, 30000, 12500, 10000, 11000, 12000, 32000} {
 		if catSeen[cat] == 0 {
 			t.Fatalf("expected AI listings in category %d, counts=%v", cat, catSeen)
 		}
@@ -1193,5 +1194,152 @@ func TestAuctionEquipmentRowWireOffsetsAndBackfill(t *testing.T) {
 	}
 	if accUpg == 0 {
 		t.Fatalf("expected accessory (12000) bot offers to receive non-zero upgrades, got 0")
+	}
+}
+
+func TestAuctionLiveCMD186SearchUS100CategoriesAndLegacyBackfill(t *testing.T) {
+	ctx := context.Background()
+	_, _, buyer, _ := newAuctionAIFixture(t)
+
+	// 1. Replay the exact 96-byte live CMD 186 payload captured for Clear Cube Fragment (3037).
+	liveHex := "00000000001f013fc7dd0b00000000000000000000000000080300000000ffffff7f0200020002000200020002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+	liveBody, err := hex.DecodeString(liveHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack3037 := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 1, liveBody), protocol.CmdAuctionSearch, true)
+	cnt3037 := int(binary.LittleEndian.Uint16(ack3037[5:7]))
+	if cnt3037 == 0 || len(ack3037) != 7+cnt3037*protocol.AuctionRowSize {
+		t.Fatalf("live CMD 186 (3037) unexpected reply cnt=%d len=%d", cnt3037, len(ack3037))
+	}
+	for i := 0; i < cnt3037; i++ {
+		tmpl := binary.LittleEndian.Uint32(ack3037[7+i*protocol.AuctionRowSize+0x19+2:])
+		if tmpl != inventory.ClearCubeFragmentID {
+			t.Fatalf("live CMD 186 row %d template=%d, want %d", i, tmpl, inventory.ClearCubeFragmentID)
+		}
+	}
+
+	// 2. CMD 187 Category Browse across every real US100 client category & leaf filter.
+	makeBrowse := func(cat uint16) []byte {
+		b := make([]byte, 80) // 76 padded to 16
+		binary.LittleEndian.PutUint16(b[4:6], cat)
+		b[6] = 8
+		b[8] = 0x1f
+		b[10] = 110
+		b[18] = 8
+		b[19] = 3
+		binary.LittleEndian.PutUint32(b[24:28], 0x7fffffff)
+		for i := 0; i < 6; i++ {
+			binary.LittleEndian.PutUint16(b[28+i*2:30+i*2], 2)
+		}
+		return b
+	}
+	catExpect := map[uint16]uint32{
+		13001: 1005,      // Consumables (not cubes)
+		13002: 3037,      // Materials (cubes/mats)
+		36100: 3600,      // Monster Cards
+		36200: 2600294,   // Enchant Beads
+		30001: 2500018,   // Red Emblems
+		12500: 500330549, // Titles
+		33004: 3227,      // Profession Materials
+	}
+	for _, cat := range []uint16{13001, 13002, 36100, 36200, 30001, 12500, 33004, 32200, 10101, 11105, 12002} {
+		ack := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionCategoryBrowse, 2, makeBrowse(cat)), protocol.CmdAuctionSearch, true)
+		cnt := int(binary.LittleEndian.Uint16(ack[5:7]))
+		if cnt == 0 || len(ack) != 7+cnt*protocol.AuctionRowSize {
+			t.Fatalf("CMD 187 cat=%d returned empty/invalid cnt=%d len=%d", cat, cnt, len(ack))
+		}
+		if cat == 13002 {
+			for i := 0; i < cnt; i++ {
+				tmpl := binary.LittleEndian.Uint32(ack[7+i*protocol.AuctionRowSize+0x19+2:])
+				if tmpl == 1005 || tmpl == 3227 || tmpl == 3600 {
+					t.Fatalf("CMD 187 cat=13002 leaked non-material template %d", tmpl)
+				}
+			}
+		}
+		if wantTmpl, ok := catExpect[cat]; ok {
+			found := false
+			for i := 0; i < cnt; i++ {
+				tmpl := binary.LittleEndian.Uint32(ack[7+i*protocol.AuctionRowSize+0x19+2:])
+				if tmpl == wantTmpl {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("CMD 187 cat=%d missing expected template %d in first %d rows", cat, wantTmpl, cnt)
+			}
+		}
+	}
+
+	// 3. Startup categoriesBackfilled migrates legacy DB category codes to US100 codes in place.
+	migStore, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "cat_mig.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migStore.Close()
+	cfg := filepath.Join("..", "..", "configs", "us100")
+	lootCat, err := catalog.LoadLoot(filepath.Join(cfg, "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog(filepath.Join(cfg, "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	legacyOffers := []struct {
+		tmpl   uint32
+		oldCat uint16
+		newCat uint16
+		kind   string
+		price  uint32
+	}{
+		{3037, 14000, 13002, "stackable", 80},
+		{3227, 17000, 33004, "stackable", 1600},
+		{3600, 15000, 36100, "stackable", 180000},
+		{2500018, 33000, 30001, "stackable", 160000},
+		{500330549, 31000, 12500, "equipment", 450000},
+	}
+	var toSeed []storage.TownAuctionOffer
+	for i, s := range legacyOffers {
+		toSeed = append(toSeed, storage.TownAuctionOffer{
+			SellerAccount: auctionBotAccountID,
+			Seller:        auctionBotSellerBaseID - int64(i),
+			IsBot:         true,
+			BotName:       "LegacyCatBot",
+			Template:      s.tmpl,
+			Category:      s.oldCat,
+			ItemKind:      s.kind,
+			Count:         1,
+			UnitPrice:     s.price,
+			CreatedAt:     now - 5,
+			ExpiresAt:     now + 36000,
+		})
+	}
+	if _, err := migStore.PutBotAuctionOffers(ctx, toSeed); err != nil {
+		t.Fatal(err)
+	}
+	migMarket := newTownAuctionAIMarket(migStore, &loot.Service{Store: migStore, Catalog: lootCat, Equipment: eqCat}, eqCat)
+	if _, err := migMarket.Tick(ctx, time.Unix(now, 0)); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := migStore.ListAllActiveAuctionOffers(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range legacyOffers {
+		matched := false
+		for _, o := range migrated {
+			if o.BotName == "LegacyCatBot" && o.Template == want.tmpl {
+				if o.Category != want.newCat {
+					t.Fatalf("template %d category = %d, want migrated %d", want.tmpl, o.Category, want.newCat)
+				}
+				matched = true
+			}
+		}
+		if !matched {
+			t.Fatalf("missing LegacyCatBot offer for template %d", want.tmpl)
+		}
 	}
 }

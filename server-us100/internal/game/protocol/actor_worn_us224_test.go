@@ -208,15 +208,25 @@ func TestUserInfoInspectMode3US224Layout(t *testing.T) {
 	if stamped[0] != 3 || binary.LittleEndian.Uint16(stamped[1:3]) != 1 || stamped[3] != 1 || stamped[4] != 20 {
 		t.Fatalf("Mode 3 header mismatch: %x", stamped[:5])
 	}
-	if binary.LittleEndian.Uint16(stamped[28:30]) != 20032 {
-		t.Fatalf("Mode 3 actorID=%d want=20032", binary.LittleEndian.Uint16(stamped[28:30]))
+	// Mode 3 reads 29B fixed header block (5..34), then u16 actorID (34..36), u64 exp (36..44), u32 statLen (44..48).
+	if gotFame := binary.LittleEndian.Uint32(stamped[30:34]); gotFame != 15420 {
+		t.Fatalf("Mode 3 fame=%d want=15420", gotFame)
+	}
+	if binary.LittleEndian.Uint16(stamped[34:36]) != 20032 {
+		t.Fatalf("Mode 3 actorID=%d want=20032", binary.LittleEndian.Uint16(stamped[34:36]))
+	}
+	if gotExp := binary.LittleEndian.Uint64(stamped[36:44]); gotExp != 99999 {
+		t.Fatalf("Mode 3 exp=%d want=99999", gotExp)
+	}
+	if gotBlobLen := binary.LittleEndian.Uint32(stamped[44:48]); gotBlobLen != EntryStatBlobUS100Size {
+		t.Fatalf("Mode 3 statLen=%d want=%d", gotBlobLen, EntryStatBlobUS100Size)
 	}
 	// Mode 3 omits Mode 1's 3-byte switching inventory header: verify delta against exact section sizes.
-	// Prefix up to end of statBlob + status(1) = 42 + 89 + 1 = 132.
+	// Prefix up to end of statBlob + status(1) = 5(hdr) + 29(block) + 2(actor) + 8(exp) + 4(len) + 89(blob) + 1(status) = 138.
 	// Worn: 1(count) + 99(weapon) + 107(avatar) + 13(appendActorWornUS224 shared tail) = 220.
 	// Tail: 8(2*u32) + 1(0xff) + 2(2*treeCount=0) + 1(creatureFlag) + 17(0x143803050) +
 	//       4(u32) + 6(0x143804430 hdr) + 4(strLen) + 14("CrimsonGunClub") + 2(u8+u8) + 4(u32) + 1(u8) = 64.
-	wantLen := 132 + 220 + 64
+	wantLen := 138 + 220 + 64
 	if len(stamped) != wantLen {
 		t.Fatalf("Mode 3 length=%d want=%d", len(stamped), wantLen)
 	}
