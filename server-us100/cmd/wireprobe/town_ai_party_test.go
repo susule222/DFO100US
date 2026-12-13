@@ -531,13 +531,16 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 	if err != nil || len(kickPlan) != 4 || kickPlan[1].ID != 10 || kickPlan[1].Payload[1] != 1 || kickPlan[2].ID != protocol.NotiPartyP2PInfo || kickPlan[3].ID != 9 || kickPlan[3].Payload[51] != 2 {
 		t.Fatalf("CMD 13 kick unexpected: %+v err=%v", kickPlan, err)
 	}
-	leaveReq := make([]byte, 4)
+	leaveReq := make([]byte, 8)
 	leavePartyPlan, err := w.handlePartyLeaveOrKick(leaveReq)
-	if err != nil || len(leavePartyPlan) != 2 || leavePartyPlan[1].ID != 10 || leavePartyPlan[1].Payload[0] != 0 || leavePartyPlan[1].Payload[1] != 0 {
+	if err != nil || len(leavePartyPlan) != 2 || leavePartyPlan[0].Kind != 1 || leavePartyPlan[0].ID != 13 ||
+		leavePartyPlan[1].Kind != 0 || leavePartyPlan[1].ID != 9 || len(leavePartyPlan[1].Payload) != 11 ||
+		leavePartyPlan[1].Payload[9] != 3 || binary.LittleEndian.Uint16(leavePartyPlan[1].Payload[4:6]) != 1 ||
+		leavePartyPlan[1].Payload[6] != w.channelCtx[0] || leavePartyPlan[1].Payload[7] != w.channelCtx[1] {
 		t.Fatalf("CMD 13 self leave unexpected: %+v err=%v", leavePartyPlan, err)
 	}
-	if w.hasAIParty() {
-		t.Fatal("expected empty AI party after self leave")
+	if w.hasTownParty() || w.hasAIParty() {
+		t.Fatal("expected empty town party after CMD 13 self leave")
 	}
 }
 
@@ -1014,5 +1017,136 @@ func TestPartyTownAreaWarpLeaderAutoRestoreAndPreload(t *testing.T) {
 	if len(lastNoti9) < 60 || lastNoti9[51] != 2 || binary.LittleEndian.Uint16(lastNoti9[53:55]) != w.role.WireID {
 		t.Fatalf("expected non-minimal gatePlan NOTI 9 to keep 2 members with player slot-0 leader, got len=%d members=%d leader=%d",
 			len(lastNoti9), lastNoti9[51], binary.LittleEndian.Uint16(lastNoti9[53:55]))
+	}
+}
+
+func TestPartyKickLastAIAndSelfLeavePlusSoloBootstrapCleanup(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "party_leave.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	conf := filepath.Join("..", "..", "configs", "us100")
+	charsCat, err := catalog.LoadCharacters(filepath.Join(conf, "characters.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	worldCat, err := catalog.LoadWorld(filepath.Join(conf, "world.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := catalog.LoadDungeons(filepath.Join(conf, "dungeons.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var openArea catalog.WorldArea
+	for _, a := range worldCat.Areas {
+		if !a.SeriaReturnWarp && len(a.Walkable) > 0 && a.MinimumLevel <= 5 && a.Kind != "[dungeon gate]" {
+			openArea = a
+			break
+		}
+	}
+	if len(openArea.Walkable) == 0 {
+		t.Fatal("missing open area in world catalog")
+	}
+
+	acc, err := store.DevelopmentAccount(ctx, "leave-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stJSON, err := inventory.SaveBag(json.RawMessage(`{"level":50}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acc,
+		Name:          "LeaveHero",
+		ConfigVersion: base.Source.Checksum,
+		State:         stJSON,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 10
+
+	worldSvc := &world.Service{Store: store, Catalog: worldCat}
+	w := &worldSession{
+		service:            worldSvc,
+		account:            acc,
+		flags:              [3]byte{0, 1, 1},
+		dungeons:           &base,
+		professions:        charsCat,
+		characters:         &character.Service{Store: store, Catalog: charsCat},
+		soloPartyBootstrap: true,
+		channelCtx:         [2]byte{1, 10},
+	}
+	pos := storage.WorldPosition{Town: openArea.Town, Area: openArea.Area, X: uint16(openArea.Walkable[0][0] + 10), Y: uint16(openArea.Walkable[0][1] + 10)}
+	if err := w.enter(role, pos); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.SaveWorld(ctx, acc, role.ID, w.state, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.state = saved
+
+	pop := w.refreshTownAIForCurrentArea()
+	if len(pop) < 1 {
+		t.Fatal("expected at least 1 AI player")
+	}
+
+	// 1. Invite 1 AI, then kick them via CMD 14 (reproducing live events.jsonl L1770).
+	inv := make([]byte, 7)
+	binary.LittleEndian.PutUint16(inv[0:2], pop[0].ActorID)
+	inv[2] = protocol.PeerReqPartyInvite0
+	if _, err := w.handlePeerRequest(inv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.handlePartyKick([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if !w.hasTownParty() || w.hasAIParty() {
+		t.Fatalf("expected 1-person town party remaining after kicking last AI (inParty=%v hasAI=%v)", w.hasTownParty(), w.hasAIParty())
+	}
+
+	// 2. Click Leave Party (CMD 13 with 8 zero bytes): must emit ACK 13 + 11-byte NOTI 9 (updateType=3), NOT NOTI 10.
+	leavePlan, err := w.handlePartyLeaveOrKick(make([]byte, 8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leavePlan) != 2 || leavePlan[0].ID != 13 || leavePlan[1].Kind != 0 || leavePlan[1].ID != 9 ||
+		len(leavePlan[1].Payload) != 11 || leavePlan[1].Payload[9] != 3 ||
+		leavePlan[1].Payload[6] != 1 || leavePlan[1].Payload[7] != 10 {
+		t.Fatalf("unexpected leavePlan: %+v", leavePlan)
+	}
+	for _, p := range leavePlan {
+		if p.Kind == 0 && p.ID == 10 {
+			t.Fatalf("CMD 13 self-leave must NOT send NOTI 10 (triggers '你被开除党籍了' modal)")
+		}
+	}
+	if w.hasTownParty() || w.hasAIParty() {
+		t.Fatal("expected party cleared after CMD 13 self leave")
+	}
+
+	// 3. Leaving a dungeon while solo with soloPartyBootstrap=true must disband the bootstrap party on return to town.
+	w.soloPartyReady = true
+	dunLeave, err := w.leaveDungeon()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawSoloDisband := false
+	for _, p := range dunLeave {
+		if p.Kind == 0 && p.ID == 9 && len(p.Payload) == 11 && p.Payload[9] == 3 {
+			sawSoloDisband = true
+		}
+	}
+	if !sawSoloDisband {
+		t.Fatalf("expected solo_party_disbanded NOTI 9 (updateType=3) on leaveDungeon when not in town party: %+v", dunLeave)
 	}
 }

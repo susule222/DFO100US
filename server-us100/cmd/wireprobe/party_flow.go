@@ -16,6 +16,16 @@ func (w *worldSession) hasAIParty() bool {
 	return len(st.party) > 0
 }
 
+func (w *worldSession) hasTownParty() bool {
+	if w == nil {
+		return false
+	}
+	st := w.aiState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.inParty || len(st.party) > 0
+}
+
 func (w *worldSession) partyContainsLocked(actor uint16) bool {
 	st := w.aiState()
 	for _, id := range st.party {
@@ -125,7 +135,7 @@ func (w *worldSession) townPartyRestorePackets() ([]outboundPacket, error) {
 	st := w.aiState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if len(st.party) == 0 {
+	if !st.inParty && len(st.party) == 0 {
 		return nil, nil
 	}
 	payload, err := protocol.PartyInfoContext(1, w.partyMembersLocked(), partyMaxMembers, w.channelCtx)
@@ -193,6 +203,7 @@ func (w *worldSession) handlePeerRequest(p []byte) ([]outboundPacket, error) {
 			return out, nil
 		}
 		st.party = append(st.party, req.TargetActor)
+		st.inParty = true
 		w.soloPartyReady = true
 
 		partyPayload, err := protocol.PartyInfoContext(1, w.partyMembersLocked(), partyMaxMembers, w.channelCtx)
@@ -232,6 +243,7 @@ func (w *worldSession) handlePartyCreate(_ []byte) ([]outboundPacket, error) {
 	st := w.aiState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	st.inParty = true
 	w.soloPartyReady = true
 	partyPayload, err := protocol.PartyInfoContext(1, w.partyMembersLocked(), partyMaxMembers, w.channelCtx)
 	if err != nil {
@@ -284,13 +296,17 @@ func (w *worldSession) handlePartyLeaveOrKick(p []byte) ([]outboundPacket, error
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if target == 0 || target == uint32(w.role.WireID) {
-		playerSlot := w.playerPartySlotLocked()
+		st.inParty = false
 		st.party = nil
 		st.leaderActor = 0
 		st.allies = nil
 		w.soloPartyReady = false
 		globalPartyP2P().RemoveSession(w)
-		out = append(out, outboundPacket{Name: "party_member_left", Kind: 0, ID: 10, Payload: protocol.PartyMemberEvent(playerSlot, 0)})
+		disbandPayload, err := protocol.PartyDisbandInfoContext(1, w.channelCtx)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, outboundPacket{Name: "party_disbanded", Kind: 0, ID: 9, Payload: disbandPayload})
 		return out, nil
 	}
 	members := w.partyMembersLocked()

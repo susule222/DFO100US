@@ -150,4 +150,21 @@ func TestPartyMultiMemberAndDecoders(t *testing.T) {
 		row[21] != 100 {
 		t.Fatalf("PartyP2PInfo row 1 unexpected: %x", row)
 	}
+
+	disband, err := PartyDisbandInfoContext(1, [2]byte{1, 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDisband := []byte{1, 0, 0, 0, 1, 0, 1, 10, 0, 3, 0}
+	if len(disband) != len(wantDisband) {
+		t.Fatalf("PartyDisbandInfoContext len=%d want=%d", len(disband), len(wantDisband))
+	}
+	for i := range wantDisband {
+		if disband[i] != wantDisband[i] {
+			t.Fatalf("PartyDisbandInfoContext[%d]=%d want=%d (full=%x)", i, disband[i], wantDisband[i], disband)
+		}
+	}
+	if _, err := PartyDisbandInfoContext(0, [2]byte{1, 10}); err == nil {
+		t.Fatal("expected error on partyID=0")
+	}
 }

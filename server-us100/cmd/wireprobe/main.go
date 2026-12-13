@@ -4141,6 +4141,7 @@ func main() {
 						event(map[string]any{"kind": "party_response_error", "id": frame.ID, "error": sendErr.Error()})
 						break
 					}
+					event(map[string]any{"kind": pkt.Name, "character_id": worldState.role.ID, "id": pkt.ID, "bytes": len(pkt.Payload)})
 				}
 				continue
 			}

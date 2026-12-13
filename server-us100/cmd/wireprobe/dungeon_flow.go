@@ -878,6 +878,11 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 		return nil, perr
 	} else if len(partyPkts) > 0 {
 		plan = append(plan, partyPkts...)
+	} else if (w.soloPartyBootstrap || w.soloPartyReady) && w.role.WireID != 0 && w.role.WireID != 0xffff {
+		w.soloPartyReady = false
+		if disband, derr := protocol.PartyDisbandInfoContext(1, w.channelCtx); derr == nil {
+			plan = append(plan, outboundPacket{Name: "solo_party_disbanded", Kind: 0, ID: 9, Payload: disband})
+		}
 	}
 	if w.activeDungeon != nil && w.activeDungeon.CampfireSpawned {
 		plan = append(plan, w.halloweenDailySync(time.Now())...)

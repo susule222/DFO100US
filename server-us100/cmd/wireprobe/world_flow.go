@@ -141,6 +141,7 @@ func (w *worldSession) effectivePlayerP2PCipherKey() uint32 {
 type worldAIState struct {
 	mu          sync.Mutex
 	townAI      *townAIManager
+	inParty     bool
 	party       []uint16
 	leaderActor uint16
 	allies      map[uint16]uint16

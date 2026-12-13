@@ -47,6 +47,27 @@ func SoloPartyInfoContext(actor uint16, context [2]byte) ([]byte, error) {
 	return p, nil
 }
 
+// PartyDisbandInfoContext encodes the 11-byte US100 NOTI 9 disband/leave frame
+// (DFO.exe 0x143500d60..0x143504ee7, updateType bytes[9] == 3):
+//   - [0:2]: partyCount = 1
+//   - [2:4]: 0
+//   - [4:6]: partyID
+//   - [6], [7]: serverID, channelID
+//   - [8]: 0
+//   - [9]: updateType = 3 (clear slots 0..7 -> ResetAllChannels, ResetToSolo, HidePartyHUD, ErasePartyEntry)
+//   - [10]: 0
+func PartyDisbandInfoContext(partyID uint16, context [2]byte) ([]byte, error) {
+	if partyID == 0 {
+		return nil, fmt.Errorf("invalid party id")
+	}
+	var p [11]byte
+	binary.LittleEndian.PutUint16(p[0:2], 1)
+	binary.LittleEndian.PutUint16(p[4:6], partyID)
+	p[6], p[7] = context[0], context[1]
+	p[9] = 3
+	return p[:], nil
+}
+
 // PartyInfoContext encodes NOTI 9 (DFO_unpacked.exe 0x143500d60..0x14350388d)
 // for 1..4 party members on the local [serverID, channelID] channel:
 //   - [0:2]: partyCount = 1 (0x143500dc2)
