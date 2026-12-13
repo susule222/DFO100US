@@ -5096,6 +5096,7 @@ func main() {
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				var payload []byte
+				var preUserInfoPackets []outboundPacket
 				created := false
 				var err error
 				kind, id := byte(1), frame.ID
@@ -5191,19 +5192,14 @@ func main() {
 							}
 						}
 					} else if userInfoMode == 3 {
-						// NOTI 2 mode 3 (0x14380a470) rebuilds a character object and crashed the
-						// client (0x14380a723 null deref, 0x143919aa0 CRT abort) when applied to a
-						// live Town AI actor. Answer "角色信息" with the proven mode-1 inspect
-						// packet for AI, and an empty mode-3 list (count 0) for anything else.
+						// NOTI 2 mode 3 (0x14380a470) is the only handler that populates both channelID (+0x38)
+						// and serverID (+0x39) in 0x143803050 and opens Character Info window 0x164.
+						// For Town AI, send Mode 0 (BasicPacket) first so CUser always exists in 0x149788d80
+						// with a valid job (0..15) before 0x143801350 / 0x14380a723 runs; for unknown UIDs,
+						// reply with an empty mode-3 list (count 0).
 						payload = []byte{3, 0, 0}
 						if worldState != nil && worldState.role.ID == selectedCharacterID {
-							if ai, ok := worldState.lookupTownAI(userInfoUID); ok && ai != nil {
-								var pkt outboundPacket
-								pkt, err = worldState.aiState().townAI.AdditionPacket(ai, channelCtx)
-								if err == nil {
-									payload = pkt.Payload
-								}
-							}
+							preUserInfoPackets, payload, err = worldState.inspectMode3Packets(userInfoUID, channelCtx)
 						}
 					} else if userInfoMode == 5 && worldState != nil && worldState.role.ID == selectedCharacterID {
 						roleForHistory := worldState.role
@@ -5226,6 +5222,23 @@ func main() {
 					// a business refusal; other code meanings remain unverified.
 					kind, id = 1, frame.ID
 					payload = protocol.Refusal(2)
+				}
+				if err == nil && len(preUserInfoPackets) > 0 {
+					netPlan := make([]network.OutboundPacket, len(preUserInfoPackets))
+					for i, p := range preUserInfoPackets {
+						netPlan[i] = network.OutboundPacket{
+							Name:    p.Name,
+							Kind:    p.Kind,
+							ID:      p.ID,
+							Payload: p.Payload,
+						}
+					}
+					if e := netSess.SendBatch(netPlan, func(p network.PreparedPacket) {
+						event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+					}); e != nil {
+						event(map[string]any{"kind": "userinfo_pre_sync_failed", "error": e.Error()})
+						return
+					}
 				}
 				ciphertext, err := wire.EncryptPayload(keys, id, payload)
 				if err != nil {

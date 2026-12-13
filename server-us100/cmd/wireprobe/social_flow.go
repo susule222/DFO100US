@@ -332,3 +332,47 @@ func (w *worldSession) handleExplorerClubInfo(p []byte) ([]outboundPacket, error
 	payload := protocol.EncodeExplorerClubInfoAck(ack)
 	return []outboundPacket{{Name: "explorer_club_info_ack", Kind: 1, ID: protocol.CmdExplorerClubInfo, Payload: payload}}, nil
 }
+
+// inspectMode3Packets builds the NOTI 2 Mode 3 reply for CMD 8 mode 3 ("角色信息").
+// For a Town AI actor, it prepends NOTI 2 Mode 0 (BasicPacket) so the client always
+// holds a initialized CUser with a valid job (0..15) before 0x14380a470 runs; for
+// self-inspect it encodes Mode 3 for the local player; for unknown/stale UIDs it
+// returns an empty Mode 3 list ([3, 0, 0]).
+func (w *worldSession) inspectMode3Packets(uid uint16, channelCtx [2]byte) (pre []outboundPacket, payload []byte, err error) {
+	payload = []byte{3, 0, 0}
+	if w == nil {
+		return nil, payload, nil
+	}
+	if ai, ok := w.lookupTownAI(uid); ok && ai != nil {
+		basicPayload, berr := w.aiState().townAI.BasicPacket(ai, channelCtx)
+		if berr != nil {
+			return nil, nil, berr
+		}
+		m3Pkt, merr := w.aiState().townAI.InspectMode3Packet(ai, channelCtx)
+		if merr != nil {
+			return nil, nil, merr
+		}
+		return []outboundPacket{{
+			Name:    "town_ai_inspect_basic",
+			Kind:    0,
+			ID:      2,
+			Payload: basicPayload,
+		}}, m3Pkt.Payload, nil
+	}
+	if (uid == w.role.WireID || uid == 0xffff) && w.role.WireID != 0 && w.role.WireID != 0xffff {
+		lv := w.level
+		if lv <= 0 {
+			lv = 1
+		}
+		payload, err = protocol.UserInfoInspectMode3US224(
+			w.role.WireID,
+			protocol.EntryAdditionBlock{Level: uint32(lv)},
+			protocol.EntryStatBlobUS100None(),
+			[2][]protocol.EntrySkill{},
+			nil,
+			protocol.SanitizeWireASCII(w.role.Name+"Club", 31),
+		)
+		return nil, payload, err
+	}
+	return nil, payload, nil
+}

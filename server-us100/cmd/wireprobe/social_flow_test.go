@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"path/filepath"
@@ -141,5 +142,68 @@ func TestPopupSocialAndAIExplorerClubHandlers(t *testing.T) {
 		binary.LittleEndian.Uint16(m3Pkt.Payload[34:36]) != ai.ActorID ||
 		binary.LittleEndian.Uint32(m3Pkt.Payload[44:48]) != protocol.EntryStatBlobUS100Size {
 		t.Fatalf("InspectMode3Packet header/actor/statLen mismatch: hdr=%x actor=%d want=%d statLen=%d", m3Pkt.Payload[:5], binary.LittleEndian.Uint16(m3Pkt.Payload[34:36]), ai.ActorID, binary.LittleEndian.Uint32(m3Pkt.Payload[44:48]))
+	}
+}
+
+func TestInspectMode3PacketsTownAIAndFallback(t *testing.T) {
+	w, store, _ := setupAdventureTestEnv(t, 58, 1)
+	defer store.Close()
+	w.channelCtx = [2]byte{1, 10}
+
+	charsCat, err := catalog.LoadCharacters(filepath.Join("..", "..", "configs", "us100", "characters.generated.json"))
+	if err != nil {
+		t.Fatalf("load characters: %v", err)
+	}
+	st := w.aiState()
+	st.mu.Lock()
+	mgr := newTownAIManager(nil, charsCat, 77)
+	pop := mgr.EnsureAreaPopulation(1, 1, 300, 160, [][4]int32{{40, 100, 600, 120}}, false, nil)
+	st.townAI = mgr
+	st.mu.Unlock()
+	if len(pop) == 0 {
+		t.Fatal("expected town AI population")
+	}
+	ai := pop[0]
+
+	// 1. Town AI target -> pre-sync NOTI 2 Mode 0 + NOTI 2 Mode 3
+	pre, payload, err := w.inspectMode3Packets(ai.ActorID, w.channelCtx)
+	if err != nil {
+		t.Fatalf("inspectMode3Packets(ai): %v", err)
+	}
+	if len(pre) != 1 || pre[0].Kind != 0 || pre[0].ID != 2 || len(pre[0].Payload) < 130 ||
+		pre[0].Payload[0] != 0 || pre[0].Payload[3] != w.channelCtx[0] || pre[0].Payload[4] != w.channelCtx[1] {
+		t.Fatalf("unexpected pre-sync Mode 0 packet: %+v", pre)
+	}
+	if len(payload) < 150 || payload[0] != 3 || payload[3] != w.channelCtx[0] || payload[4] != w.channelCtx[1] ||
+		binary.LittleEndian.Uint16(payload[34:36]) != ai.ActorID ||
+		binary.LittleEndian.Uint32(payload[44:48]) != protocol.EntryStatBlobUS100Size {
+		t.Fatalf("unexpected Town AI Mode 3 payload: len=%d hdr=%x actor=%d statLen=%d", len(payload), payload[:5], binary.LittleEndian.Uint16(payload[34:36]), binary.LittleEndian.Uint32(payload[44:48]))
+	}
+
+	// 2. Local player self-inspect (both WireID and 0xffff) -> no Mode 0 pre-sync, Mode 3 for self
+	for _, uid := range []uint16{w.role.WireID, 0xffff} {
+		selfPre, selfPayload, err := w.inspectMode3Packets(uid, w.channelCtx)
+		if err != nil {
+			t.Fatalf("inspectMode3Packets(self=%d): %v", uid, err)
+		}
+		if len(selfPre) != 0 {
+			t.Fatalf("expected no pre-sync packets for self uid=%d, got %d", uid, len(selfPre))
+		}
+		if len(selfPayload) < 150 || selfPayload[0] != 3 ||
+			binary.LittleEndian.Uint16(selfPayload[34:36]) != w.role.WireID {
+			t.Fatalf("unexpected self Mode 3 payload for uid=%d: len=%d actor=%d want=%d", uid, len(selfPayload), binary.LittleEndian.Uint16(selfPayload[34:36]), w.role.WireID)
+		}
+	}
+
+	// 3. Unknown/stale actor UID -> no Mode 0 pre-sync, empty Mode 3 count=0 list
+	unkPre, unkPayload, err := w.inspectMode3Packets(29998, w.channelCtx)
+	if err != nil {
+		t.Fatalf("inspectMode3Packets(unknown): %v", err)
+	}
+	if len(unkPre) != 0 {
+		t.Fatalf("expected no pre-sync packets for unknown uid, got %d", len(unkPre))
+	}
+	if !bytes.Equal(unkPayload, []byte{3, 0, 0}) {
+		t.Fatalf("expected empty Mode 3 [3 0 0] for unknown uid, got %x", unkPayload)
 	}
 }
