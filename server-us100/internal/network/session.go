@@ -78,7 +78,26 @@ type Session struct {
 	OutboundFilter OutboundFilter
 	Metrics        *Metrics
 
-	writeMu sync.Mutex
+	loginCipherKey    atomic.Uint32
+	hasLoginCipherKey atomic.Bool
+	writeMu           sync.Mutex
+}
+
+// SetLoginCipherKey records the exact u32 local UDP cipher key (ACK 1 bytes [4:8]) sent to this client.
+func (s *Session) SetLoginCipherKey(key uint32) {
+	if s == nil {
+		return
+	}
+	s.loginCipherKey.Store(key)
+	s.hasLoginCipherKey.Store(true)
+}
+
+// LoginCipherKey returns the u32 local UDP cipher key recorded from ACK 1, if any.
+func (s *Session) LoginCipherKey() (uint32, bool) {
+	if s == nil || !s.hasLoginCipherKey.Load() {
+		return 0, false
+	}
+	return s.loginCipherKey.Load(), true
 }
 
 // SendDirect encrypts, frames, and writes a single packet bypassing OutboundFilter.

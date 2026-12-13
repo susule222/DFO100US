@@ -844,3 +844,175 @@ func TestTownAIPathfindingSpacingPOIsAndDirectionalAllies(t *testing.T) {
 		t.Fatalf("Lv.20 ally scaled level = %d, want basisLevel 55", ally0.Level)
 	}
 }
+
+func TestPartyTownAreaWarpLeaderAutoRestoreAndPreload(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "party_warp.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	conf := filepath.Join("..", "..", "configs", "us100")
+	charsCat, err := catalog.LoadCharacters(filepath.Join(conf, "characters.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	worldCat, err := catalog.LoadWorld(filepath.Join(conf, "world.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := catalog.LoadDungeons(filepath.Join(conf, "dungeons.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	worldSvc := &world.Service{Store: store, Catalog: worldCat}
+	var startArea, gateArea catalog.WorldArea
+	var startX, startY, gateX, gateY uint16
+	for _, a := range worldCat.Areas {
+		if len(a.Walkable) == 0 || a.SeriaReturnWarp || a.MinimumLevel > 5 || a.Kind == "[dungeon gate]" {
+			continue
+		}
+		sx := uint16(a.Walkable[0][0] + 10)
+		sy := uint16(a.Walkable[0][1] + 10)
+		srcPos := storage.WorldPosition{Town: a.Town, Area: a.Area, X: sx, Y: sy}
+		if worldSvc.ValidatePosition(50, srcPos) != nil {
+			continue
+		}
+		for _, portal := range a.Portals {
+			dest, ok := worldCat.Areas[catalog.AreaKey(portal.Town, portal.Area)]
+			if !ok || dest.Kind != "[dungeon gate]" || dest.Worldmap == 0 || dest.SeriaReturnWarp || len(dest.Walkable) == 0 || dest.MinimumLevel > 5 {
+				continue
+			}
+			gx := uint16(dest.Walkable[0][0] + 10)
+			gy := uint16(dest.Walkable[0][1] + 10)
+			req := protocol.AreaChangeRequest{
+				Town: dest.Town, Area: dest.Area, X: gx, Y: gy,
+				PreviousTown: a.Town, PreviousArea: uint16(a.Area),
+			}
+			if _, terr := worldSvc.Transition(50, srcPos, req); terr == nil {
+				startArea, gateArea = a, dest
+				startX, startY, gateX, gateY = sx, sy, gx, gy
+				break
+			}
+		}
+		if gateArea.Town != 0 {
+			break
+		}
+	}
+	if gateArea.Town == 0 || startArea.Town == 0 {
+		t.Fatalf("missing valid transition pair from non-gate (%+v) to gate (%+v) town area", startArea.Town, gateArea.Town)
+	}
+
+	acc, err := store.DevelopmentAccount(ctx, "warp-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stJSON, err := inventory.SaveBag(json.RawMessage(`{"level":50}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acc,
+		Name:          "WarpLeader",
+		ConfigVersion: base.Source.Checksum,
+		State:         stJSON,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 105
+
+	w := &worldSession{
+		service:     worldSvc,
+		account:     acc,
+		flags:       [3]byte{0, 1, 1},
+		dungeons:    &base,
+		professions: charsCat,
+		characters:  &character.Service{Store: store, Catalog: charsCat},
+		channelCtx:  [2]byte{1, 20},
+		gateSet:     defaultGateSet(),
+	}
+	w.gateSet.MinimalGate = false
+	w.setLoginCipherKey(0x6B1E6000)
+
+	if err := w.enter(role, storage.WorldPosition{Town: startArea.Town, Area: startArea.Area, X: startX, Y: startY}); err != nil {
+		t.Fatal(err)
+	}
+	savedStart, err := store.SaveWorld(ctx, acc, role.ID, w.state, storage.WorldPosition{Town: startArea.Town, Area: startArea.Area, X: startX, Y: startY})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.state = savedStart
+	pop := w.refreshTownAIForCurrentArea()
+	if len(pop) < 2 {
+		t.Fatalf("expected >= 2 AI players in start area, got %d", len(pop))
+	}
+	if _, err := w.handlePartyCreate([]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	invReq := make([]byte, 7)
+	binary.LittleEndian.PutUint16(invReq[0:2], pop[0].ActorID)
+	invReq[2] = protocol.PeerReqPartyInvite0
+	if _, err := w.handlePeerRequest(invReq); err != nil {
+		t.Fatal(err)
+	}
+
+	// Promote AI to leader, then change town area via CMD 36 to gateArea.
+	if _, err := w.handlePartyPromoteLeader([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	changeReq := make([]byte, 21)
+	binary.LittleEndian.PutUint32(changeReq[0:4], gateArea.Town)
+	binary.LittleEndian.PutUint32(changeReq[4:8], gateArea.Area)
+	binary.LittleEndian.PutUint16(changeReq[8:10], gateX)
+	binary.LittleEndian.PutUint16(changeReq[10:12], gateY)
+	changeReq[12] = 0
+	binary.LittleEndian.PutUint32(changeReq[13:17], startArea.Town)
+	binary.LittleEndian.PutUint16(changeReq[17:19], uint16(startArea.Area))
+	var warpSent []outboundPacket
+	err = w.handle(36, changeReq, func(kind byte, id uint16, payload []byte) error {
+		warpSent = append(warpSent, outboundPacket{Kind: kind, ID: id, Payload: payload})
+		return nil
+	}, func(map[string]any) {})
+	if err != nil {
+		t.Fatalf("CMD 36 handle failed: %v", err)
+	}
+	noti24Idx, noti11Idx, noti9Idx := -1, -1, -1
+	for idx, p := range warpSent {
+		if p.Kind == 0 && p.ID == 24 {
+			noti24Idx = idx
+		} else if p.Kind == 0 && p.ID == protocol.NotiPartyP2PInfo {
+			noti11Idx = idx
+		} else if p.Kind == 0 && p.ID == 9 {
+			noti9Idx = idx
+		}
+	}
+	if noti24Idx < 0 || noti11Idx <= noti24Idx || noti9Idx <= noti11Idx {
+		t.Fatalf("CMD 36 must emit NOTI 24 -> NOTI 11 -> NOTI 9, got noti24=%d noti11=%d noti9=%d", noti24Idx, noti11Idx, noti9Idx)
+	}
+
+	// Opening dungeon gate automatically restores player leadership before ACK 15 / NOTI 27 and preserves AI party in PartyPreload.
+	w.state.Position = storage.WorldPosition{Town: gateArea.Town, Area: gateArea.Area, X: gateX, Y: gateY}
+	gatePlan, err := w.dungeonGateAt(make([]byte, 8), time.Now())
+	if err != nil {
+		t.Fatalf("dungeonGateAt failed: %v", err)
+	}
+	if w.aiState().leaderActor != 0 {
+		t.Fatalf("expected AI leader to auto-reset to player (0), got %d", w.aiState().leaderActor)
+	}
+	var lastNoti9 []byte
+	for _, p := range gatePlan {
+		if p.Kind == 0 && p.ID == 9 {
+			lastNoti9 = p.Payload
+		}
+	}
+	if len(lastNoti9) < 60 || lastNoti9[51] != 2 || binary.LittleEndian.Uint16(lastNoti9[53:55]) != w.role.WireID {
+		t.Fatalf("expected non-minimal gatePlan NOTI 9 to keep 2 members with player slot-0 leader, got len=%d members=%d leader=%d",
+			len(lastNoti9), lastNoti9[51], binary.LittleEndian.Uint16(lastNoti9[53:55]))
+	}
+}

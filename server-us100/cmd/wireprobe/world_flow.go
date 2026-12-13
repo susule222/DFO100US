@@ -112,8 +112,28 @@ type worldSession struct {
 	legacyBatchPreview        bool
 	legacyScheduleOverlay     *events.Policy
 	legacyNativeTraceCount    uint16 // per connection; does not reset on role switch
+	loginCipherKey            uint32
+	hasLoginCipherKey         bool
 
 	ai *worldAIState
+}
+
+func (w *worldSession) setLoginCipherKey(key uint32) {
+	if w == nil {
+		return
+	}
+	w.loginCipherKey = key
+	w.hasLoginCipherKey = true
+}
+
+func (w *worldSession) effectivePlayerP2PCipherKey() uint32 {
+	if w != nil && w.hasLoginCipherKey {
+		return w.loginCipherKey
+	}
+	if w != nil {
+		return peerP2PCipherKey(w.role.WireID)
+	}
+	return dfoUDPDefaultKey
 }
 
 // worldAIState is held by pointer so worldSession value copies (card_flow
@@ -485,6 +505,15 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		}
 		if e = send(0, 24, payload); e != nil {
 			return e
+		}
+		if partyPkts, perr := w.townPartyRestorePackets(); perr != nil {
+			return perr
+		} else {
+			for _, pkt := range partyPkts {
+				if e = send(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+					return e
+				}
+			}
 		}
 		a := w.service.Catalog.Areas[catalog.AreaKey(next.Town, next.Area)]
 		event(map[string]any{"kind": "area_change_sent", "town": next.Town, "area": next.Area, "map": a.Map.Path, "sha256": a.Map.SHA256, "client_acceptance": "pending"})

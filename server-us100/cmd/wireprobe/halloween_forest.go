@@ -181,8 +181,9 @@ func (w *worldSession) selectHalloweenDungeon(r protocol.DungeonSelection, now t
 	permit := w.halloweenPermit
 	w.halloweenPermit = halloweenGatePermit{}
 	season, ok := w.halloweenSeason(now)
+	partyAllowed := r.Party == 0 || ((w.soloPartyReady || w.hasAIParty()) && (r.Party == 1 || r.Party == 65535))
 	if !ok || w.activeDungeon != nil || !w.selectingDungeon || !isHalloweenForest(r.ID) ||
-		permit.dungeon != r.ID || permit.season != season || !now.Before(permit.expires) || r.Difficulty != 0 || r.Party != 0 {
+		permit.dungeon != r.ID || permit.season != season || !now.Before(permit.expires) || r.Difficulty != 0 || !partyAllowed {
 		return nil, nil, fmt.Errorf("Halloween selection has no matching native gate")
 	}
 	room, err := w.halloweenSeriaRoom()

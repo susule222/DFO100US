@@ -33,6 +33,22 @@ func (w *worldSession) dungeonGate(p []byte) ([]outboundPacket, error) {
 	return w.dungeonGateAt(p, time.Now())
 }
 
+func (w *worldSession) ensurePlayerIsAIPartyLeaderPlan() []outboundPacket {
+	if !w.hasAIParty() {
+		return nil
+	}
+	st := w.aiState()
+	if st.leaderActor == 0 {
+		return nil
+	}
+	st.leaderActor = 0
+	pkts, err := w.townPartyRestorePackets()
+	if err != nil {
+		return nil
+	}
+	return pkts
+}
+
 func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket, error) {
 	if w == nil || w.role.ID == 0 {
 		return nil, fmt.Errorf("dungeon gate without selected character")
@@ -45,10 +61,20 @@ func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket,
 	w.spacetimePermit = spacetimeGatePermit{}
 	if isSpacetimeRoute(requested) {
 		w.halloweenPermit = halloweenGatePermit{}
-		return w.openSpacetimeGate(requested, now)
+		leadReset := w.ensurePlayerIsAIPartyLeaderPlan()
+		plan, err := w.openSpacetimeGate(requested, now)
+		if err != nil || len(leadReset) == 0 {
+			return plan, err
+		}
+		return append(leadReset, plan...), nil
 	}
 	if isHalloweenForest(requested) {
-		return w.openHalloweenGate(requested, now)
+		leadReset := w.ensurePlayerIsAIPartyLeaderPlan()
+		plan, err := w.openHalloweenGate(requested, now)
+		if err != nil || len(leadReset) == 0 {
+			return plan, err
+		}
+		return append(leadReset, plan...), nil
 	}
 	w.halloweenPermit = halloweenGatePermit{}
 	// The town gate sends zero. The client's own tutorial sender (146cce650)
@@ -66,7 +92,12 @@ func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket,
 	if w.gateSet.EnterSelect {
 		w.primeWisdomEntryPermit(now)
 	}
-	return w.enterSelectPlan(), nil
+	leadReset := w.ensurePlayerIsAIPartyLeaderPlan()
+	plan := w.enterSelectPlan()
+	if len(leadReset) > 0 {
+		return append(leadReset, plan...), nil
+	}
+	return plan, nil
 }
 
 func (w *worldSession) checkTownGate() error {
@@ -301,10 +332,15 @@ func (w *worldSession) gatePackets() gatePacketParts {
 	}
 	if w.gateSet.PartyPreload {
 		// S0/0009 with dungeon_id 0: the reference sends it while the selection
-		// UI is up so the local party slot is already warm. Our packet is the
-		// solo PARTY_INFO block; the select path also sends it, which is harmless
-		// because the client keeps the newest snapshot.
-		if party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx); e != nil {
+		// UI is up so the local party slot is already warm. When grouped with AI,
+		// preserve the active AI party roster instead of overwriting it with solo NOTI 9.
+		if w.hasAIParty() {
+			if pkts, e := w.townPartyRestorePackets(); e != nil {
+				log.Printf("dungeon enter-select AI party preload unavailable: %v", e)
+			} else {
+				parts.party = pkts
+			}
+		} else if party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx); e != nil {
 			log.Printf("dungeon enter-select party preload unavailable: %v", e)
 		} else {
 			parts.party = []outboundPacket{{"dungeon_party_preloaded", 0, 9, party}}
@@ -607,6 +643,9 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		// This connection owns the bootstrap/AI party. The dungeon engine
 		// domain runs solo with local CAICharacter allies; never normalize arbitrary party IDs.
 		r.Party = 65535
+	}
+	if w.hasAIParty() {
+		w.aiState().leaderActor = 0
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

@@ -5321,6 +5321,13 @@ func main() {
 				if frame.ID == dnfpb.CmdLogin {
 					bootstrapped = true
 					bootstrappedAtomic.Store(true)
+					if worldState != nil && len(response) >= wire.ServerHeaderSize+8 {
+						if ckeys, cerr := wire.CipherKeys(keys); cerr == nil {
+							if plain, derr := wire.DecryptPayload(ckeys, dnfpb.CmdLogin, response[wire.ServerHeaderSize:]); derr == nil && len(plain) >= 8 {
+								worldState.setLoginCipherKey(binary.LittleEndian.Uint32(plain[4:8]))
+							}
+						}
+					}
 				}
 			} else if frame.Type == wire.PacketKindCmd && handshakeRouter.HasRoute(wire.PacketKindCmd, frame.ID) {
 				pkt := network.Packet{
@@ -5340,6 +5347,11 @@ func main() {
 				if frame.ID == dnfpb.CmdLogin {
 					bootstrapped = true
 					bootstrappedAtomic.Store(true)
+					if worldState != nil {
+						if k, ok := netSess.LoginCipherKey(); ok {
+							worldState.setLoginCipherKey(k)
+						}
+					}
 				}
 			}
 		}

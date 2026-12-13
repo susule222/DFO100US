@@ -11,16 +11,23 @@ import (
 )
 
 const (
-	dfoUDPCRC32Poly  uint32 = 0x4DB89129
-	dfoUDPDefaultKey uint32 = 0x04453eb5
-	dfoUDPPreferPort        = 15063
-	dfoClientUDPPort        = 5063
-	dfoUDPKindAck    byte   = 0
-	dfoUDPKindRel    byte   = 1
-	dfoUDPKindUnrel  byte   = 2
-	dfoP2PMsgPing    byte   = 0
-	dfoP2PMsgAck     byte   = 1
-	dfoP2PMsgConfirm byte   = 2
+	dfoUDPCRC32Poly    uint32 = 0x4DB89129
+	dfoUDPDefaultKey   uint32 = 0x04453eb5
+	dfoUDPInitLocalKey uint32 = 0xffffffff
+	dfoUDPPreferPort          = 15063
+	dfoClientUDPPort          = 5063
+	dfoUDPKindAck      byte   = 0
+	dfoUDPKindRel      byte   = 1
+	dfoUDPKindUnrel    byte   = 2
+	dfoP2PMsgPing      byte   = 0
+	dfoP2PMsgAck       byte   = 1
+	dfoP2PMsgConfirm   byte   = 2
+	dfoP2POpHandshake  uint16 = 0x0000
+	dfoP2POpPing1      uint16 = 0x0027
+	dfoP2POpPong1      uint16 = 0x0028
+	dfoP2POpPing2      uint16 = 0x0029
+	dfoP2POpPong2      uint16 = 0x002a
+	dfoP2PMaxInnerOp   uint16 = 0x0102
 )
 
 var dfoUDPCRC32Table = func() [256]uint32 {
@@ -159,9 +166,28 @@ type unpackedUDPFrame struct {
 	Seq        uint32
 	Payload    []byte
 	KeyUsed    uint32
+	LearnedKey bool
 }
 
-// unpackUDPPacket decodes a client UDP datagram matching 0x1450afbd0, trying candidateKeys.
+func isPlausibleP2PInnerPayload(payload []byte) bool {
+	if len(payload) < 3 || payload[0] != 0 {
+		return false
+	}
+	op := binary.LittleEndian.Uint16(payload[1:3])
+	if op > dfoP2PMaxInnerOp {
+		return false
+	}
+	if op == dfoP2POpHandshake {
+		if len(payload) < 8 || payload[3] >= 8 || payload[4] > dfoP2PMsgConfirm || payload[5] > 3 {
+			return false
+		}
+	}
+	return true
+}
+
+// unpackUDPPacket decodes a client UDP datagram matching 0x1450afbd0, trying candidateKeys
+// and falling back to an exhaustive 2048-state (rot, k0) search gated by both 32-bit CRC32
+// and valid P2P inner header structure.
 func unpackUDPPacket(raw []byte, candidateKeys []uint32) (unpackedUDPFrame, bool) {
 	if len(raw) < 8 {
 		return unpackedUDPFrame{}, false
@@ -208,6 +234,25 @@ func unpackUDPPacket(raw []byte, candidateKeys []uint32) (unpackedUDPFrame, bool
 			}, true
 		}
 	}
+	for rot := 0; rot < 8; rot++ {
+		for k0 := 0; k0 < 256; k0++ {
+			key := (uint32(rot) << 8) | uint32(k0)
+			copy(scratch, raw[:hdrLen+payloadLen])
+			dfoUDPDecrypt(scratch[hdrLen:], key)
+			if dfoUDPChecksum(scratch) == wireSum && isPlausibleP2PInnerPayload(scratch[hdrLen:]) {
+				payload := make([]byte, payloadLen)
+				copy(payload, scratch[hdrLen:])
+				return unpackedUDPFrame{
+					Kind:       kind,
+					SenderSlot: senderSlot,
+					Seq:        seq,
+					Payload:    payload,
+					KeyUsed:    key,
+					LearnedKey: true,
+				}, true
+			}
+		}
+	}
 	return unpackedUDPFrame{}, false
 }
 
@@ -230,6 +275,7 @@ func buildP2PHandshakeAckInner(senderSlot, connType byte, actorID uint16) []byte
 }
 
 type p2pSessionPeers struct {
+	session     *worldSession
 	playerActor uint16
 	playerKey   uint32
 	peers       []p2pRegisteredPeer
@@ -255,6 +301,7 @@ type partyP2PResponder struct {
 	mu            sync.RWMutex
 	sessions      map[*worldSession]p2pSessionPeers
 	sinks         map[*worldSession]func(map[string]any)
+	learnedKeys   []uint32
 }
 
 var (
@@ -342,6 +389,7 @@ func (r *partyP2PResponder) SetSessionPeers(w *worldSession, playerActor uint16,
 	copy(cp, peers)
 	gen := r.gen.Add(1)
 	r.sessions[w] = p2pSessionPeers{
+		session:     w,
 		playerActor: playerActor,
 		playerKey:   playerKey,
 		peers:       cp,
@@ -371,13 +419,16 @@ func (r *partyP2PResponder) unconfirmedPeersSnapshot(w *worldSession, gen uint64
 	return pending, true
 }
 
-func (r *partyP2PResponder) markPeersConfirmed(peers []p2pRegisteredPeer) {
+func (r *partyP2PResponder) markPeersConfirmed(target *worldSession, peers []p2pRegisteredPeer) {
 	if len(peers) == 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for w, s := range r.sessions {
+		if target != nil && w != target {
+			continue
+		}
 		if s.confirmed == nil {
 			s.confirmed = make(map[uint16]bool, len(s.peers))
 		}
@@ -498,57 +549,97 @@ func (r *partyP2PResponder) sinksSnapshot() []func(map[string]any) {
 	return out
 }
 
+func (r *partyP2PResponder) addLearnedKey(key uint32) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, k := range r.learnedKeys {
+		if k == key {
+			return
+		}
+	}
+	if len(r.learnedKeys) >= 16 {
+		copy(r.learnedKeys, r.learnedKeys[1:])
+		r.learnedKeys[len(r.learnedKeys)-1] = key
+		return
+	}
+	r.learnedKeys = append(r.learnedKeys, key)
+}
+
 func (r *partyP2PResponder) candidateKeysSnapshot() []uint32 {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	seen := make(map[uint32]bool, 4+len(r.sessions)*4)
-	keys := make([]uint32, 0, 4+len(r.sessions)*4)
+	seen := make(map[uint32]bool, 12+len(r.learnedKeys)+len(r.sessions)*4)
+	keys := make([]uint32, 0, 12+len(r.learnedKeys)+len(r.sessions)*4)
 	add := func(k uint32) {
 		if !seen[k] {
 			seen[k] = true
 			keys = append(keys, k)
 		}
 	}
-	add(dfoUDPDefaultKey)
-	add(0)
 	for _, s := range r.sessions {
 		add(s.playerKey)
 		for _, p := range s.peers {
 			add(p.CipherKey)
 		}
 	}
+	for _, k := range r.learnedKeys {
+		add(k)
+	}
+	add(dfoUDPDefaultKey)
+	add(dfoUDPInitLocalKey)
+	for rot := uint32(0); rot < 8; rot++ {
+		add(rot << 8)
+	}
 	return keys
 }
 
-func (r *partyP2PResponder) matchingPeers(pingActor uint16, keyUsed uint32) []p2pRegisteredPeer {
+func (r *partyP2PResponder) sessionsSnapshot() []p2pSessionPeers {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	var out []p2pRegisteredPeer
-	for _, s := range r.sessions {
-		if pingActor == 0 || s.playerActor == pingActor {
-			out = append(out, s.peers...)
-		}
+	if len(r.sessions) == 0 {
+		return nil
 	}
-	if len(out) > 0 {
-		return out
-	}
+	out := make([]p2pSessionPeers, 0, len(r.sessions))
 	for _, s := range r.sessions {
-		for _, p := range s.peers {
-			if p.CipherKey == keyUsed {
-				out = append(out, s.peers...)
-				break
+		out = append(out, s)
+	}
+	return out
+}
+
+func matchSessionForFrame(sessions []p2pSessionPeers, frame udpDecodedSessionHint) *p2pSessionPeers {
+	if len(sessions) == 0 {
+		return nil
+	}
+	if frame.hasActor && frame.actorID != 0 {
+		for i := range sessions {
+			if sessions[i].playerActor == frame.actorID {
+				return &sessions[i]
 			}
 		}
 	}
-	if len(out) > 0 {
-		return out
-	}
-	if len(r.sessions) == 1 {
-		for _, s := range r.sessions {
-			out = append(out, s.peers...)
+	for i := range sessions {
+		if sessions[i].playerKey == frame.keyUsed {
+			return &sessions[i]
+		}
+		for _, p := range sessions[i].peers {
+			if p.CipherKey == frame.keyUsed {
+				return &sessions[i]
+			}
 		}
 	}
-	return out
+	if len(sessions) == 1 {
+		return &sessions[0]
+	}
+	return nil
+}
+
+type udpDecodedSessionHint struct {
+	keyUsed  uint32
+	hasActor bool
+	actorID  uint16
 }
 
 func (r *partyP2PResponder) serve() {
@@ -570,18 +661,20 @@ func (r *partyP2PResponder) serve() {
 
 func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr) {
 	keys := r.candidateKeysSnapshot()
+	sessions := r.sessionsSnapshot()
 	var (
-		frames    int
-		decoded   int
-		pings     int
-		acksIn    int
-		confirms  int
-		replies   int
-		acks      int
-		firstKind byte
-		firstSlot byte
-		firstKey  uint32
-		hasKey    bool
+		frames     int
+		decoded    int
+		pings      int
+		acksIn     int
+		confirms   int
+		keepalives int
+		replies    int
+		acks       int
+		firstKind  byte
+		firstSlot  byte
+		firstKey   uint32
+		hasKey     bool
 	)
 	if len(datagram) > 0 {
 		firstKind = datagram[0]
@@ -607,19 +700,46 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 			continue
 		}
 		decoded++
+		if remote.Port > 0 && uint16(remote.Port) != uint16(r.clientUDPPort.Load()) {
+			r.SetClientUDPPort(uint16(remote.Port))
+		}
+		if frame.LearnedKey {
+			r.addLearnedKey(frame.KeyUsed)
+			keys = r.candidateKeysSnapshot()
+		}
 		if !hasKey {
 			firstKey = frame.KeyUsed
 			hasKey = true
 		}
 
 		inner := frame.Payload
-		isHandshake := len(inner) >= 8 && inner[0] == 0 && inner[1] == 0 && inner[2] == 0 && (inner[4] == dfoP2PMsgPing || inner[4] == dfoP2PMsgAck)
+		var innerOp uint16
+		hasHeader := len(inner) >= 3 && inner[0] == 0
+		if hasHeader {
+			innerOp = binary.LittleEndian.Uint16(inner[1:3])
+		}
+		isHandshake := hasHeader && innerOp == dfoP2POpHandshake && len(inner) >= 8
 		var pingActor uint16
 		if isHandshake {
 			pingActor = binary.LittleEndian.Uint16(inner[6:8])
 		}
-		peers := r.matchingPeers(pingActor, frame.KeyUsed)
-		targetPeers := peersForKey(peers, frame.KeyUsed)
+		targetSess := matchSessionForFrame(sessions, udpDecodedSessionHint{
+			keyUsed:  frame.KeyUsed,
+			hasActor: isHandshake,
+			actorID:  pingActor,
+		})
+		if targetSess == nil {
+			continue
+		}
+		targetPeers := targetSess.peers
+		// If the packet happened to be encrypted with a specific peer key rather than
+		// the local g_localCipherKey, keep per-peer filtering; when encrypted with the
+		// local slot-0 key (normal DFO.exe behavior), reply on behalf of all AI peers.
+		if frame.KeyUsed != targetSess.playerKey {
+			if matched := peersForKey(targetPeers, frame.KeyUsed); len(matched) < len(targetPeers) {
+				targetPeers = matched
+			}
+		}
 
 		if frame.Kind == dfoUDPKindRel {
 			for _, p := range targetPeers {
@@ -630,33 +750,59 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 			}
 		}
 
-		if !isHandshake {
+		if !hasHeader {
 			continue
 		}
-		msgType := inner[4]
-		connType := inner[5]
-		switch msgType {
-		case dfoP2PMsgPing:
-			pings++
+
+		switch innerOp {
+		case dfoP2POpPing1, dfoP2POpPing2:
+			keepalives++
+			pongOp := dfoP2POpPong1
+			if innerOp == dfoP2POpPing2 {
+				pongOp = dfoP2POpPong2
+			}
+			var pong [3]byte
+			binary.LittleEndian.PutUint16(pong[1:3], pongOp)
 			for _, p := range targetPeers {
-				ackInner := buildP2PHandshakeInner(p.Slot, dfoP2PMsgAck, connType, p.ActorID)
-				pkt := packUDPUnreliable(p.Slot, r.seq.Add(1), ackInner, p.CipherKey)
+				pkt := packUDPUnreliable(p.Slot, r.seq.Add(1), pong[:], p.CipherKey)
 				if _, err := r.conn.WriteToUDP(pkt, remote); err == nil {
 					replies++
 				}
 			}
-			r.markPeersConfirmed(targetPeers)
-		case dfoP2PMsgAck:
-			acksIn++
-			for _, p := range targetPeers {
-				confirmInner := buildP2PHandshakeInner(p.Slot, dfoP2PMsgConfirm, connType, p.ActorID)
-				pkt := packUDPUnreliable(p.Slot, r.seq.Add(1), confirmInner, p.CipherKey)
-				if _, err := r.conn.WriteToUDP(pkt, remote); err == nil {
-					confirms++
-					replies++
-				}
+		case dfoP2POpHandshake:
+			if !isHandshake {
+				continue
 			}
-			r.markPeersConfirmed(targetPeers)
+			msgType := inner[4]
+			connType := inner[5]
+			if connType == 0 {
+				connType = 1
+			}
+			switch msgType {
+			case dfoP2PMsgPing:
+				pings++
+				for _, p := range targetPeers {
+					ackInner := buildP2PHandshakeInner(p.Slot, dfoP2PMsgAck, connType, p.ActorID)
+					pkt := packUDPUnreliable(p.Slot, r.seq.Add(1), ackInner, p.CipherKey)
+					if _, err := r.conn.WriteToUDP(pkt, remote); err == nil {
+						replies++
+					}
+				}
+			case dfoP2PMsgAck:
+				acksIn++
+				for _, p := range targetPeers {
+					confirmInner := buildP2PHandshakeInner(p.Slot, dfoP2PMsgConfirm, connType, p.ActorID)
+					pkt := packUDPUnreliable(p.Slot, r.seq.Add(1), confirmInner, p.CipherKey)
+					if _, err := r.conn.WriteToUDP(pkt, remote); err == nil {
+						confirms++
+						replies++
+					}
+				}
+				r.markPeersConfirmed(targetSess.session, targetPeers)
+			case dfoP2PMsgConfirm:
+				confirms++
+				r.markPeersConfirmed(targetSess.session, targetPeers)
+			}
 		}
 	}
 
@@ -670,6 +816,7 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 			"pings":      pings,
 			"acks_in":    acksIn,
 			"confirms":   confirms,
+			"keepalives": keepalives,
 			"replies":    replies,
 			"acks":       acks,
 			"first_kind": firstKind,

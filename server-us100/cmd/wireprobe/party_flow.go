@@ -74,7 +74,7 @@ func (w *worldSession) syncP2PPeersLocked(p2p *partyP2PResponder, members []uint
 			CipherKey: peerP2PCipherKey(aid),
 		})
 	}
-	p2p.SetSessionPeers(w, w.role.WireID, peerP2PCipherKey(w.role.WireID), aiPeers)
+	p2p.SetSessionPeers(w, w.role.WireID, w.effectivePlayerP2PCipherKey(), aiPeers)
 }
 
 func (w *worldSession) buildPartyP2PInfoLocked() (outboundPacket, bool, error) {
@@ -92,15 +92,20 @@ func (w *worldSession) buildPartyP2PInfoLocked() (outboundPacket, bool, error) {
 	if port == 0 {
 		port = dfoUDPPreferPort
 	}
+	playerKey := w.effectivePlayerP2PCipherKey()
 	loopback := [4]byte{127, 0, 0, 1}
 	peers := make([]protocol.PartyP2PPeer, 0, len(members))
 	for _, aid := range members {
+		key := peerP2PCipherKey(aid)
+		if aid == w.role.WireID {
+			key = playerKey
+		}
 		peers = append(peers, protocol.PartyP2PPeer{
 			ActorID:    aid,
 			ExternalIP: loopback,
 			InternalIP: loopback,
 			UDPPort:    port,
-			CipherKey:  peerP2PCipherKey(aid),
+			CipherKey:  key,
 			NATFlag:    0,
 			Bandwidth:  512,
 			QualityPct: 100,
@@ -429,7 +434,7 @@ func (w *worldSession) appendAIAlliesForRoomWithContext(monsters []protocol.Dung
 	seenSource := make(map[uint32]bool, len(monsters))
 	var normalSafe, allSafe, allAnchors []slotAnchor
 	for _, m := range monsters {
-		if seenSource[m.SourceIndex] {
+		if m.SpecialPassiveObject || seenSource[m.SourceIndex] {
 			continue
 		}
 		seenSource[m.SourceIndex] = true
