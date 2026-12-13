@@ -12,6 +12,7 @@ import (
 
 type LootItem struct {
 	RewardOnly    bool   `json:"reward_only,omitempty"`
+	Nameless      bool   `json:"nameless,omitempty"`
 	ID            uint32 `json:"id"`
 	Kind          string `json:"kind"`
 	Grade, Rarity int32

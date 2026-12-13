@@ -465,6 +465,10 @@ func buildAuctionCatalogIndex(lootSvc *loot.Service, eqCat *inventory.EquipmentC
 			}
 			attach := scriptCellText(it.Script.Cells, "[attach type]")
 			_, isCurated := curatedAuctionStackables[id]
+			if it.Nameless && !isCurated {
+				// Skip client-nameless stackables (unlocalized/placeholder cards & mats) unless curated.
+				continue
+			}
 			defaultAttachTradeable := attach == "" &&
 				(it.StackableType == "[avatar emblem]" || it.StackableType == "[monster tarot card]" || it.StackableType == "[material expert job]")
 			tradeable := isCurated || townAuctionMaterial(id) || isAuctionAttachTradeable(attach) || defaultAttachTradeable

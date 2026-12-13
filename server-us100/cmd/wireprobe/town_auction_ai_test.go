@@ -1394,3 +1394,76 @@ func TestAuctionWindowOpenAutoListing(t *testing.T) {
 		t.Fatalf("expected nil open plan when townAuctionAI is disabled, got %+v", nilPlan)
 	}
 }
+
+func TestAuctionCatalogSkipsNamelessStackables(t *testing.T) {
+	lootCat := catalog.LootCatalog{
+		Items: map[uint32]catalog.LootItem{
+			50050337: {
+				ID:            50050337,
+				Kind:          "stackable",
+				StackableType: "[monster tarot card]",
+				StackLimit:    1000,
+				Rarity:        0,
+				Nameless:      true,
+			},
+			50050338: {
+				ID:            50050338,
+				Kind:          "stackable",
+				StackableType: "[monster tarot card]",
+				StackLimit:    1000,
+				Rarity:        1,
+				Nameless:      false,
+			},
+		},
+	}
+	lootSvc := &loot.Service{Catalog: lootCat}
+	idx := buildAuctionCatalogIndex(lootSvc, nil)
+	if idx.IsTradeable(50050337) {
+		t.Fatal("expected nameless stackable 50050337 to be excluded from tradeable auction catalog")
+	}
+	if _, ok := idx.Lookup(50050337); ok {
+		t.Fatal("expected Lookup(50050337) to return false for nameless stackable")
+	}
+	if !idx.IsTradeable(50050338) {
+		t.Fatal("expected named stackable 50050338 to remain tradeable")
+	}
+
+	ctx := context.Background()
+	st, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "nameless_purge.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	lootSvc.Store = st
+
+	now := time.Now().Unix()
+	if _, err := st.PutBotAuctionOffers(ctx, []storage.TownAuctionOffer{{
+		SellerAccount: auctionBotAccountID,
+		Seller:        auctionBotSellerBaseID,
+		IsBot:         true,
+		BotName:       "StaleNamelessBot",
+		Template:      50050337,
+		Category:      36200,
+		ItemKind:      "stackable",
+		Count:         1,
+		UnitPrice:     1000,
+		CreatedAt:     now - 10,
+		ExpiresAt:     now + 36000,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	market := newTownAuctionAIMarket(st, lootSvc, nil)
+	if _, err := market.Tick(ctx, time.Unix(now, 0)); err != nil {
+		t.Fatal(err)
+	}
+	active, err := st.ListAllActiveAuctionOffers(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range active {
+		if o.Template == 50050337 {
+			t.Fatalf("expected stale nameless bot offer %+v to be purged on Tick", o)
+		}
+	}
+}

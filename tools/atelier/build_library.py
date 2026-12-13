@@ -112,6 +112,7 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
                 name=live_name
             else:
                 name=vals[-1] if vals else (ref if ref and not ref.startswith('<') else Path(path).stem)
+            nameless=not any(v.strip() for v in vals)
             slot=SLOTS.get(k,'');jobs=list(dict.fromkeys(r.get('Jobs',[])))
             cat=('时装-'+SLOT_ZH[slot] if slot else TYPES.get(k.strip('[]').replace(' ','_'),k.strip('[]') or '未解析')) if g=='equipment' else {
                 '[material]':'材料','[quest]':'任务道具','[throw]':'投掷物','[waste]':'消耗品'}.get(k,k.strip('[]') or '未解析')
@@ -126,6 +127,8 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
                         reward_only=True,Weight=0,Rarity=max(0,r['Rarity']),Script=dict(path=path,sha256=r['SHA'],cells=[]))
                     ns+=1
                 mode=2
+            if g=='stackable' and nameless and str(i) in loot['items']:
+                loot['items'][str(i)]['nameless']=True
             if not mode and g=='stackable' and k in SPECIAL_STACKABLE_KINDS and not r.get('Error') and i not in basegear and i>0 and r.get('Limit',0)>=0:
                 mode=2
             rarity_num=r['Rarity']
