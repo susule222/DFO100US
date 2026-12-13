@@ -1467,3 +1467,247 @@ func TestAuctionCatalogSkipsNamelessStackables(t *testing.T) {
 		}
 	}
 }
+
+func TestAuctionStrictCategoryLevelRarityFameAndRefineFilters(t *testing.T) {
+	ctx := context.Background()
+	store, market, buyer, _ := newAuctionAIFixture(t)
+	eqCat := buyer.characters.Equipment
+
+	makeBrowse := func(cat uint16, rarity, minUpg, maxUpg, minLv, maxLv, minRef, maxRef byte, minFame, maxFame uint32) []byte {
+		b := make([]byte, 80)
+		binary.LittleEndian.PutUint16(b[4:6], cat)
+		b[6] = rarity
+		b[7] = minUpg
+		b[8] = maxUpg
+		b[9] = minLv
+		b[10] = maxLv
+		b[17] = minRef
+		b[18] = maxRef
+		b[19] = 3
+		binary.LittleEndian.PutUint32(b[20:24], minFame)
+		binary.LittleEndian.PutUint32(b[24:28], maxFame)
+		for i := 0; i < 6; i++ {
+			binary.LittleEndian.PutUint16(b[28+i*2:30+i*2], 2)
+		}
+		return b
+	}
+	extractTemplates := func(ack []byte) []uint32 {
+		cnt := int(binary.LittleEndian.Uint16(ack[5:7]))
+		if len(ack) != 7+cnt*protocol.AuctionRowSize {
+			t.Fatalf("unexpected ACK 186 len=%d cnt=%d", len(ack), cnt)
+		}
+		out := make([]uint32, cnt)
+		for i := 0; i < cnt; i++ {
+			out[i] = binary.LittleEndian.Uint32(ack[7+i*protocol.AuctionRowSize+0x19+2:])
+		}
+		return out
+	}
+
+	// 1. Strict weapon leaf filter (10105 Greatsword) and class parent filter (10101 Slayer weapons).
+	for _, tc := range []struct {
+		cat    uint16
+		check  func(leaf uint16) bool
+		detail string
+	}{
+		{10105, func(leaf uint16) bool { return leaf == 10105 }, "Greatsword 10105"},
+		{10101, func(leaf uint16) bool { return leaf >= 10102 && leaf <= 10106 }, "Slayer weapons 10101"},
+		{11105, func(leaf uint16) bool { return leaf == 11105 }, "Plate Coat 11105"},
+		{11100, func(leaf uint16) bool { return leaf >= 11101 && leaf <= 11105 }, "All Coats 11100"},
+		{12002, func(leaf uint16) bool { return leaf == 12002 }, "Ring 12002"},
+		{32200, func(leaf uint16) bool { return leaf == 32200 }, "Earring 32200"},
+	} {
+		ack := auctionExpectAck(
+			t,
+			auctionNative(t, buyer, protocol.CmdAuctionCategoryBrowse, 1, makeBrowse(tc.cat, 8, 0, 0x1f, 0, 110, 0, 8, 0, 0x7fffffff)),
+			protocol.CmdAuctionSearch,
+			true,
+		)
+		tmpls := extractTemplates(ack)
+		if len(tmpls) == 0 {
+			t.Fatalf("expected non-empty results for %s", tc.detail)
+		}
+		for _, tmpl := range tmpls {
+			meta, ok := market.catalog.Lookup(tmpl)
+			if !ok {
+				t.Fatalf("missing catalog meta for returned template %d", tmpl)
+			}
+			if !tc.check(meta.Category) {
+				t.Fatalf("%s leaked wrong category template=%d cat=%d", tc.detail, tmpl, meta.Category)
+			}
+		}
+	}
+
+	// 2. Level range filter (Lv.80..100) must exclude MinLevel=0 stackables and out-of-range gear.
+	lvAck := auctionExpectAck(
+		t,
+		auctionNative(t, buyer, protocol.CmdAuctionCategoryBrowse, 2, makeBrowse(protocol.AuctionCategoryAll, 8, 0, 0x1f, 80, 100, 0, 8, 0, 0x7fffffff)),
+		protocol.CmdAuctionSearch,
+		true,
+	)
+	for _, tmpl := range extractTemplates(lvAck) {
+		meta, ok := market.catalog.Lookup(tmpl)
+		if !ok || meta.MinLevel < 80 || meta.MinLevel > 100 {
+			t.Fatalf("Lv.80..100 filter leaked template=%d meta=%+v", tmpl, meta)
+		}
+	}
+
+	// 3. Rarity filter (2 = Rare) returns only Rare items.
+	rarAck := auctionExpectAck(
+		t,
+		auctionNative(t, buyer, protocol.CmdAuctionCategoryBrowse, 3, makeBrowse(protocol.AuctionCategoryAll, 2, 0, 0x1f, 0, 110, 0, 8, 0, 0x7fffffff)),
+		protocol.CmdAuctionSearch,
+		true,
+	)
+	rarTmpls := extractTemplates(rarAck)
+	if len(rarTmpls) == 0 {
+		t.Fatal("expected non-empty results for Rarity=2 filter")
+	}
+	for _, tmpl := range rarTmpls {
+		meta, ok := market.catalog.Lookup(tmpl)
+		if !ok || meta.Rarity != 2 {
+			t.Fatalf("Rarity=2 filter leaked template=%d rarity=%d", tmpl, meta.Rarity)
+		}
+	}
+
+	// 4. Fame filter (bytes [20:28]) filters by Adventurer Fame rather than gold price and excludes stackables (fame=0).
+	now := time.Now().Unix()
+	var greatswordMeta auctionItemMeta
+	for _, m := range market.catalog.lists[10000] {
+		if m.Category == 10105 && m.MinLevel >= 95 {
+			greatswordMeta = m
+			break
+		}
+	}
+	if greatswordMeta.Template == 0 {
+		t.Fatal("expected Lv>=95 greatsword in catalog")
+	}
+	highFame := eqCat.EquipmentItemFame(inventory.BagEquipment{Template: greatswordMeta.Template, Upgrade: 12, SeparateUpgrade: 5})
+	if highFame < 100 {
+		t.Fatalf("expected meaningful equipment fame for upgraded greatsword, got %d", highFame)
+	}
+	lowFame := eqCat.EquipmentItemFame(inventory.BagEquipment{Template: greatswordMeta.Template, Upgrade: 0, SeparateUpgrade: 0})
+	eqHighRaw, _ := json.Marshal(inventory.BagEquipment{Template: greatswordMeta.Template, Durability: 35, Upgrade: 12, SeparateUpgrade: 5})
+	if _, err := store.PutBotAuctionOffers(ctx, []storage.TownAuctionOffer{
+		{
+			SellerAccount: auctionBotAccountID,
+			Seller:        auctionBotSellerBaseID - 500,
+			IsBot:         true,
+			BotName:       "FameRefineHigh",
+			Template:      greatswordMeta.Template,
+			Category:      10105,
+			ItemKind:      "equipment",
+			Count:         1,
+			UnitPrice:     1000, // low gold price! proves fame filter is NOT checking gold price
+			Upgrade:       12,
+			Durability:    35,
+			Equipment:     eqHighRaw,
+			Rarity:        greatswordMeta.Rarity,
+			MinLevel:      greatswordMeta.MinLevel,
+			CreatedAt:     now - 5,
+			ExpiresAt:     now + 36000,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fameAck := auctionExpectAck(
+		t,
+		auctionNative(t, buyer, protocol.CmdAuctionCategoryBrowse, 4, makeBrowse(10105, 8, 0, 0x1f, 0, 110, 5, 8, highFame, highFame)),
+		protocol.CmdAuctionSearch,
+		true,
+	)
+	fameTmpls := extractTemplates(fameAck)
+	if len(fameTmpls) == 0 {
+		t.Fatalf("expected Fame=%d Refine=5..8 query to match FameRefineHigh (lowFame=%d)", highFame, lowFame)
+	}
+	for i := 0; i < len(fameTmpls); i++ {
+		off := 7 + i*protocol.AuctionRowSize
+		upg := fameAck[off+0x19+6]
+		if upg < 12 {
+			t.Fatalf("expected only upgraded/high-fame row, got upgrade=%d tmpl=%d", upg, fameTmpls[i])
+		}
+	}
+
+	// 5. CMD 186 keyword search also enforces selected Category filter.
+	kwBody := make([]byte, 96)
+	binary.LittleEndian.PutUint32(kwBody[0:4], 0)
+	kwBody[5] = 0x1f
+	kwBody[6] = 2 // 2 templates: Clear Cube Fragment (13002) and Greatsword (10105)
+	binary.LittleEndian.PutUint16(kwBody[7:9], 10105)
+	binary.LittleEndian.PutUint32(kwBody[9:13], inventory.ClearCubeFragmentID)
+	binary.LittleEndian.PutUint32(kwBody[17:21], greatswordMeta.Template)
+	base := 9 + 8*2
+	kwBody[base+7] = 8
+	kwBody[base+8] = 3
+	binary.LittleEndian.PutUint32(kwBody[base+13:base+17], 0x7fffffff)
+	kwAck := auctionExpectAck(t, auctionNative(t, buyer, protocol.CmdAuctionSearch, 5, kwBody), protocol.CmdAuctionSearch, true)
+	kwTmpls := extractTemplates(kwAck)
+	if len(kwTmpls) == 0 {
+		t.Fatal("expected CMD 186 search with category 10105 to return greatsword")
+	}
+	for _, tmpl := range kwTmpls {
+		if tmpl == inventory.ClearCubeFragmentID {
+			t.Fatal("CMD 186 search with category=10105 leaked 3037 (13002)")
+		}
+	}
+
+	// 6. Legacy 10000/11000/12000 DB backfill migrates to exact leaf categories.
+	var coatMeta, ringMeta auctionItemMeta
+	for _, m := range market.catalog.lists[11000] {
+		if m.Category == 11105 {
+			coatMeta = m
+			break
+		}
+	}
+	for _, m := range market.catalog.lists[12000] {
+		if m.Category == 12002 {
+			ringMeta = m
+			break
+		}
+	}
+	migStore, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "leaf_mig.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migStore.Close()
+	if _, err := migStore.PutBotAuctionOffers(ctx, []storage.TownAuctionOffer{
+		{
+			SellerAccount: auctionBotAccountID, Seller: auctionBotSellerBaseID - 1, IsBot: true, BotName: "LeafMig",
+			Template: greatswordMeta.Template, Category: 10000, ItemKind: "equipment", Count: 1, UnitPrice: 10000,
+			CreatedAt: now - 5, ExpiresAt: now + 36000,
+		},
+		{
+			SellerAccount: auctionBotAccountID, Seller: auctionBotSellerBaseID - 2, IsBot: true, BotName: "LeafMig",
+			Template: coatMeta.Template, Category: 11000, ItemKind: "equipment", Count: 1, UnitPrice: 10000,
+			CreatedAt: now - 5, ExpiresAt: now + 36000,
+		},
+		{
+			SellerAccount: auctionBotAccountID, Seller: auctionBotSellerBaseID - 3, IsBot: true, BotName: "LeafMig",
+			Template: ringMeta.Template, Category: 12000, ItemKind: "equipment", Count: 1, UnitPrice: 10000,
+			CreatedAt: now - 5, ExpiresAt: now + 36000,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	migMarket := newTownAuctionAIMarket(migStore, buyer.loot, eqCat)
+	if _, err := migMarket.Tick(ctx, time.Unix(now, 0)); err != nil {
+		t.Fatal(err)
+	}
+	migOffers, err := migStore.ListAllActiveAuctionOffers(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCats := map[uint32]uint16{greatswordMeta.Template: 10105, coatMeta.Template: 11105, ringMeta.Template: 12002}
+	for _, o := range migOffers {
+		if o.BotName == "LeafMig" {
+			if want, ok := wantCats[o.Template]; ok {
+				if o.Category != want {
+					t.Fatalf("legacy leaf backfill template=%d got cat=%d, want %d", o.Template, o.Category, want)
+				}
+				delete(wantCats, o.Template)
+			}
+		}
+	}
+	if len(wantCats) != 0 {
+		t.Fatalf("missing backfilled LeafMig offers: %+v", wantCats)
+	}
+}

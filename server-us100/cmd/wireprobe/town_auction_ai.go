@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"hash/fnv"
 	"math"
 	"math/rand"
@@ -338,16 +337,73 @@ func stackableCategory(stackType string) (uint16, bool) {
 	}
 }
 
-func equipmentCategory(equipType string) (uint16, bool) {
+var weaponSubfolderCategories = map[string]uint16{
+	// Slayer / Dark Knight (10101)
+	"ssword": 10102, "katana": 10103, "club": 10104, "hsword": 10105, "beamsword": 10106,
+	// Fighter (10201)
+	"knuckle": 10202, "gauntlet": 10203, "claw": 10204, "boxglove": 10205, "tonfa": 10206,
+	// Gunner (10301)
+	"revolver": 10302, "automatic": 10303, "musket": 10304, "hcannon": 10305, "bowgun": 10306,
+	// Mage / Creator (10401)
+	"spear": 10402, "pole": 10403, "rod": 10404, "staff": 10405, "broom": 10406,
+	// Priest (10501)
+	"cross": 10502, "rosary": 10503, "totem": 10504, "scythe": 10505, "axe": 10506,
+	// Thief (10601)
+	"dagger": 10602, "twinsword": 10603, "wand": 10605, "chakraweapon": 10606,
+	// Demonic Lancer (10801)
+	"pike": 10802, "halberd": 10803, "beamspear": 10804, "javelin": 10805,
+	// Agent (10901)
+	"lblade": 10902, "sblade": 10903, "mswd": 10904, "coreswd": 10905,
+}
+
+func armorMaterialOffset(lowerPath string, fields map[string][]pvf.Token) uint16 {
+	if fields != nil {
+		if st, ok := fieldInt(fields, "[sub type]"); ok && st >= 0 && st <= 4 {
+			return uint16(st + 1)
+		}
+	}
+	switch {
+	case strings.Contains(lowerPath, "/cloth/"):
+		return 1
+	case strings.Contains(lowerPath, "/leather/"):
+		return 2
+	case strings.Contains(lowerPath, "/larmor/"):
+		return 3
+	case strings.Contains(lowerPath, "/harmor/"):
+		return 4
+	case strings.Contains(lowerPath, "/plate/"):
+		return 5
+	default:
+		return 0
+	}
+}
+
+func equipmentCategoryForRow(equipType, lowerPath string, fields map[string][]pvf.Token) (uint16, bool) {
 	switch equipType {
 	case "[weapon]":
+		sub := auctionEquipmentSubSlot(equipType, lowerPath)
+		if cat, ok := weaponSubfolderCategories[sub]; ok {
+			return cat, true
+		}
 		return 10000, true
-	case "[coat]", "[pants]", "[shoulder]", "[waist]", "[shoes]":
-		return 11000, true
-	case "[ring]", "[amulet]", "[wrist]":
-		return 12000, true
+	case "[coat]":
+		return 11100 + armorMaterialOffset(lowerPath, fields), true
+	case "[shoulder]":
+		return 11200 + armorMaterialOffset(lowerPath, fields), true
+	case "[pants]":
+		return 11300 + armorMaterialOffset(lowerPath, fields), true
+	case "[shoes]":
+		return 11400 + armorMaterialOffset(lowerPath, fields), true
+	case "[waist]":
+		return 11500 + armorMaterialOffset(lowerPath, fields), true
+	case "[amulet]":
+		return 12001, true
+	case "[ring]":
+		return 12002, true
+	case "[wrist]":
+		return 12003, true
 	case "[support]":
-		return 32000, true
+		return 32001, true
 	case "[magic stone]":
 		return 32100, true
 	case "[earring]":
@@ -357,6 +413,10 @@ func equipmentCategory(equipType string) (uint16, bool) {
 	default:
 		return 0, false
 	}
+}
+
+func equipmentCategory(equipType string) (uint16, bool) {
+	return equipmentCategoryForRow(equipType, "", nil)
 }
 
 func auctionCategoryTop(code uint16) uint16 {
@@ -404,19 +464,50 @@ func auctionCategoryMatches(offerCat uint16, queryCat uint16) bool {
 	if offerCat == queryCat {
 		return true
 	}
-	topOffer := auctionCategoryTop(offerCat)
-	if topOffer != topQuery {
+	if auctionCategoryTop(offerCat) != topQuery {
 		return false
 	}
-	if queryCat == topQuery || offerCat == topOffer {
+	if queryCat == topQuery {
 		return true
 	}
-	switch topQuery {
-	case 13000, 30000, 32000, 33000, 36000:
-		return false
-	default:
-		return true
+	switch queryCat {
+	// Weapon class parents (10101..10901) match leaf weapon types [parent..parent+5]
+	case 10101, 10201, 10301, 10401, 10501, 10601, 10801, 10901:
+		return offerCat >= queryCat && offerCat <= queryCat+5
+	// Weapon Avatar class parents (35101..35901) match [parent..parent+5]
+	case 35101, 35201, 35301, 35401, 35501, 35601, 35801, 35901:
+		return offerCat >= queryCat && offerCat <= queryCat+5
+	// Armor slot parents (11100..11500) match materials [slot..slot+5]
+	case 11100, 11200, 11300, 11400, 11500:
+		return offerCat >= queryCat && offerCat <= queryCat+5
+	// Special equipment mid-level parents
+	case 32001:
+		return offerCat >= 32001 && offerCat <= 32017
+	case 32100:
+		return offerCat >= 32100 && offerCat <= 32116
+	// Consumable/Material group (13007 -> 13100..13113)
+	case 13007:
+		return offerCat >= 13100 && offerCat <= 13113
+	// Emblem mid-level groups
+	case 30030:
+		return offerCat >= 30030 && offerCat <= 30046
+	case 30100:
+		return offerCat >= 30100 && offerCat <= 30103
+	// Recipe mid-level groups
+	case 31001:
+		return offerCat >= 31001 && offerCat <= 31011
+	case 31101:
+		return offerCat >= 31101 && offerCat <= 31106
+	case 31201:
+		return offerCat >= 31201 && offerCat <= 31204
+	case 31301:
+		return offerCat >= 31301 && offerCat <= 31306
 	}
+	// Avatar class parents (15001..16501, 17001..18501) end in 01.
+	if (topQuery == 15000 || topQuery == 17000) && queryCat%100 == 1 {
+		return offerCat >= queryCat && offerCat <= queryCat+11
+	}
+	return false
 }
 
 func buildAuctionCatalogIndex(lootSvc *loot.Service, eqCat *inventory.EquipmentCatalog) *auctionCatalogIndex {
@@ -533,7 +624,7 @@ func buildAuctionCatalogIndex(lootSvc *loot.Service, eqCat *inventory.EquipmentC
 				continue
 			}
 			eqType := fieldText(row.Fields, "[equipment type]")
-			cat, ok := equipmentCategory(eqType)
+			cat, ok := equipmentCategoryForRow(eqType, lowerPath, row.Fields)
 			if !ok {
 				continue
 			}
@@ -644,26 +735,57 @@ func stratifyEquipmentPool(rows []auctionItemMeta) []auctionItemMeta {
 	if len(rows) <= 1 {
 		return rows
 	}
-	buckets := make(map[string][]auctionItemMeta)
-	keys := make([]string, 0, 16)
+	catBuckets := make(map[uint16]map[int][]auctionItemMeta)
+	var cats []uint16
 	for _, r := range rows {
-		k := fmt.Sprintf("%s:%d", r.SubSlot, auctionLevelTier(r.MinLevel))
-		if _, ok := buckets[k]; !ok {
-			keys = append(keys, k)
+		tierMap, ok := catBuckets[r.Category]
+		if !ok {
+			tierMap = make(map[int][]auctionItemMeta)
+			catBuckets[r.Category] = tierMap
+			cats = append(cats, r.Category)
 		}
-		buckets[k] = append(buckets[k], r)
+		tier := auctionLevelTier(r.MinLevel)
+		tierMap[tier] = append(tierMap[tier], r)
 	}
-	sort.Strings(keys)
+	sort.Slice(cats, func(i, j int) bool { return cats[i] < cats[j] })
+	orderedByCat := make(map[uint16][]auctionItemMeta, len(cats))
+	for _, c := range cats {
+		tierMap := catBuckets[c]
+		var tiers []int
+		totalInCat := 0
+		for t, list := range tierMap {
+			tiers = append(tiers, t)
+			totalInCat += len(list)
+		}
+		sort.Ints(tiers)
+		merged := make([]auctionItemMeta, 0, totalInCat)
+		for len(merged) < totalInCat {
+			progressed := false
+			for _, t := range tiers {
+				b := tierMap[t]
+				if len(b) == 0 {
+					continue
+				}
+				merged = append(merged, b[0])
+				tierMap[t] = b[1:]
+				progressed = true
+			}
+			if !progressed {
+				break
+			}
+		}
+		orderedByCat[c] = merged
+	}
 	out := make([]auctionItemMeta, 0, len(rows))
 	for len(out) < len(rows) {
 		progressed := false
-		for _, k := range keys {
-			b := buckets[k]
+		for _, c := range cats {
+			b := orderedByCat[c]
 			if len(b) == 0 {
 				continue
 			}
 			out = append(out, b[0])
-			buckets[k] = b[1:]
+			orderedByCat[c] = b[1:]
 			progressed = true
 		}
 		if !progressed {
@@ -1294,6 +1416,7 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 	botSellerCounts := make(map[int64]int, effectiveSellerCount)
 	botTemplates := make(map[uint32]int)
 	catCounts := make(map[uint16]int)
+	leafCatCounts := make(map[uint16]int)
 	botOffers := make([]storage.TownAuctionOffer, 0, len(rawActive))
 	var toDelete []uint64
 	activeBotCount := 0
@@ -1309,6 +1432,7 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 			botSellerCounts[o.Seller]++
 			botTemplates[o.Template]++
 			catCounts[auctionCategoryTop(o.Category)]++
+			leafCatCounts[o.Category]++
 			botOffers = append(botOffers, o)
 			activeBotCount++
 			totalOffers++
@@ -1364,6 +1488,10 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 				}
 				catCounts[newTop]++
 			}
+			if leafCatCounts[o.Category] > 0 {
+				leafCatCounts[o.Category]--
+			}
+			leafCatCounts[meta.Category]++
 			botOffers[i].Category = meta.Category
 			catBackfill = append(catBackfill, botOffers[i])
 		}
@@ -1465,7 +1593,8 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 					botOffers[cand.idx].ID = 0
 					botSellerCounts[o.Seller]--
 					botTemplates[o.Template]--
-					catCounts[o.Category]--
+					catCounts[auctionCategoryTop(o.Category)]--
+					leafCatCounts[o.Category]--
 					activeBotCount--
 					totalOffers--
 				} else {
@@ -1499,7 +1628,8 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 		botOffers[idx].ID = 0
 		botSellerCounts[target.Seller]--
 		botTemplates[target.Template]--
-		catCounts[target.Category]--
+		catCounts[auctionCategoryTop(target.Category)]--
+		leafCatCounts[target.Category]--
 		activeBotCount--
 		totalOffers--
 		return true
@@ -1644,6 +1774,7 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 			))
 			botTemplates[meta.Template]++
 			catCounts[auctionCategoryTop(meta.Category)]++
+			leafCatCounts[meta.Category]++
 		}
 	}
 
@@ -1652,6 +1783,36 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 		pool := m.catalog.lists[cat]
 		if len(pool) == 0 {
 			return auctionItemMeta{}, false
+		}
+		if cat == 10000 || cat == 11000 || cat == 12000 || cat == 32000 {
+			minLeafCount := math.MaxInt
+			var targetLeaf uint16
+			for _, cand := range pool {
+				if cnt := leafCatCounts[cand.Category]; cnt < minLeafCount {
+					minLeafCount = cnt
+					targetLeaf = cand.Category
+				}
+			}
+			if minLeafCount == 0 && targetLeaf != 0 {
+				var leafPool []auctionItemMeta
+				for _, cand := range pool {
+					if cand.Category == targetLeaf {
+						leafPool = append(leafPool, cand)
+					}
+				}
+				if len(leafPool) > 0 {
+					startOff := m.rng.Intn(len(leafPool))
+					chosenLeaf := leafPool[startOff]
+					for step := 0; step < len(leafPool); step++ {
+						cand := leafPool[(startOff+step)%len(leafPool)]
+						if botTemplates[cand.Template] < maxPerTmpl {
+							chosenLeaf = cand
+							break
+						}
+					}
+					return chosenLeaf, true
+				}
+			}
 		}
 		startOffset := m.rng.Intn(len(pool))
 		chosen := pool[startOffset]
@@ -1705,6 +1866,7 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 			))
 			botTemplates[chosen.Template]++
 			catCounts[auctionCategoryTop(chosen.Category)]++
+			leafCatCounts[chosen.Category]++
 		}
 	}
 
@@ -1731,6 +1893,7 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 		))
 		botTemplates[chosen.Template]++
 		catCounts[auctionCategoryTop(chosen.Category)]++
+		leafCatCounts[chosen.Category]++
 	}
 
 	if len(toDelete) > 0 {

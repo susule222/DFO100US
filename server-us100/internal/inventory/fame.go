@@ -576,6 +576,55 @@ func InsigniaFame(rarity int32) uint32 {
 	return uint32(a*float32(8.0)*b + float32(161.0))
 }
 
+// EquipmentItemFame computes the client Adventurer Fame of one auction/inventory
+// equipment item using its PVF [equipment type] slot mapping at reference level 100.
+func (c *EquipmentCatalog) EquipmentItemFame(item BagEquipment) uint32 {
+	if c == nil || item.Template == 0 {
+		return 0
+	}
+	def, ok := c.index[item.Template]
+	if !ok {
+		return 0
+	}
+	kind := def.Fields["[equipment type]"]
+	if len(kind) == 0 {
+		return 0
+	}
+	var slot uint16
+	switch kind[0].Text {
+	case "[weapon]":
+		slot = 12
+	case "[title name]":
+		slot = 13
+	case "[coat]":
+		slot = 14
+	case "[shoulder]":
+		slot = 15
+	case "[pants]":
+		slot = 16
+	case "[shoes]":
+		slot = 17
+	case "[waist]":
+		slot = 18
+	case "[amulet]":
+		slot = 19
+	case "[wrist]":
+		slot = 20
+	case "[ring]":
+		slot = 21
+	case "[support]":
+		slot = 22
+	case "[magic stone]":
+		slot = 23
+	case "[earring]":
+		slot = 25
+	default:
+		return 0
+	}
+	item.Slot = slot
+	return c.wornEquipmentFame(item, 100)
+}
+
 // AvatarFame implements CNFameSystem::GetAvatarFame (0x1453ce550 + 0x1453d2ad4)
 // using the avatar's PVF rarity (2=Rare/Rare Clone -> 88, 3=Unique -> 116, else 69).
 func AvatarFame(slot uint16, rarity int32) uint32 {

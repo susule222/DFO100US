@@ -307,11 +307,11 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 			t.Fatalf("CMD 10 invite #%d failed: %v", i, err)
 		}
 		if i < 3 {
-			if len(pkts) != 4 || pkts[0].ID != 10 || pkts[1].ID != 9 || pkts[2].ID != 8 || pkts[3].Kind != 0 || pkts[3].ID != protocol.NotiPartyP2PInfo {
+			if len(pkts) != 4 || pkts[0].ID != 10 || pkts[1].Kind != 0 || pkts[1].ID != protocol.NotiPartyP2PInfo || pkts[2].ID != 9 || pkts[3].ID != 8 {
 				t.Fatalf("invite #%d unexpected packets: %+v", i, pkts)
 			}
 			wantMembers := byte(i + 2)
-			noti11 := pkts[3].Payload
+			noti11 := pkts[1].Payload
 			if len(noti11) != 1+22*int(wantMembers) || noti11[0] != wantMembers {
 				t.Fatalf("invite #%d NOTI 11 len=%d peers=%d want=%d", i, len(noti11), noti11[0], wantMembers)
 			}
@@ -325,7 +325,7 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 					t.Fatalf("invite #%d NOTI 11 peer %d udpPort=%d (BE) want=%d", i, pi, gotPort, wantPort)
 				}
 			}
-			noti9 := pkts[1].Payload
+			noti9 := pkts[2].Payload
 			if len(noti9) != 52+9*int(wantMembers)+15 {
 				t.Fatalf("invite #%d NOTI 9 len=%d want=%d", i, len(noti9), 52+9*int(wantMembers)+15)
 			}
@@ -470,6 +470,8 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 	w.activeDungeon = nil
 	seenAIUserInfo := 0
 	noti24Idx := -1
+	leaveNoti11Idx := -1
+	leaveNoti9Idx := -1
 	var restoredParty []byte
 	var restoredP2P []byte
 	for idx, pkt := range leavePlan {
@@ -480,14 +482,16 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 			noti24Idx = idx
 		}
 		if pkt.Kind == 0 && pkt.ID == 9 {
+			leaveNoti9Idx = idx
 			restoredParty = pkt.Payload
 		}
 		if pkt.Kind == 0 && pkt.ID == protocol.NotiPartyP2PInfo {
+			leaveNoti11Idx = idx
 			restoredP2P = pkt.Payload
 		}
 	}
-	if seenAIUserInfo == 0 || noti24Idx < 0 {
-		t.Fatalf("expected town_ai_user_info before NOTI 24 on leaveDungeon, seen=%d noti24=%d", seenAIUserInfo, noti24Idx)
+	if seenAIUserInfo == 0 || noti24Idx < 0 || leaveNoti11Idx <= noti24Idx || leaveNoti9Idx <= leaveNoti11Idx {
+		t.Fatalf("expected town_ai_user_info then NOTI 24 then NOTI 11 then NOTI 9 on leaveDungeon, seen=%d noti24=%d noti11=%d noti9=%d", seenAIUserInfo, noti24Idx, leaveNoti11Idx, leaveNoti9Idx)
 	}
 	if len(restoredParty) != 52+9*4+15 || restoredParty[51] != 4 {
 		t.Fatalf("expected 4-member party restored on leaveDungeon, got len=%d members=%d", len(restoredParty), restoredParty[51])
@@ -502,21 +506,21 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 		t.Fatalf("CMD 166 refresh unexpected: %+v err=%v", p2pRefresh, err)
 	}
 	promotePlan, err := w.handlePartyPromoteLeader([]byte{1})
-	if err != nil || len(promotePlan) < 3 || promotePlan[0].ID != protocol.CmdPartyLeaderChange || promotePlan[1].ID != 9 || promotePlan[2].ID != protocol.NotiPartyP2PInfo {
+	if err != nil || len(promotePlan) < 3 || promotePlan[0].ID != protocol.CmdPartyLeaderChange || promotePlan[1].ID != protocol.NotiPartyP2PInfo || promotePlan[2].ID != 9 {
 		t.Fatalf("CMD 121 promote unexpected: %+v err=%v", promotePlan, err)
 	}
-	if gotSlot0 := binary.LittleEndian.Uint16(promotePlan[1].Payload[53:55]); gotSlot0 != pop[0].ActorID {
+	if gotSlot0 := binary.LittleEndian.Uint16(promotePlan[2].Payload[53:55]); gotSlot0 != pop[0].ActorID {
 		t.Fatalf("after promote slot 1, leader actor=%d want=%d", gotSlot0, pop[0].ActorID)
 	}
 	// Promote player back to slot 0 (player moved to slot 1).
 	promoteBack, err := w.handlePartyPromoteLeader([]byte{1})
-	if err != nil || binary.LittleEndian.Uint16(promoteBack[1].Payload[53:55]) != w.role.WireID {
+	if err != nil || binary.LittleEndian.Uint16(promoteBack[2].Payload[53:55]) != w.role.WireID {
 		t.Fatalf("promote player back failed: %+v err=%v", promoteBack, err)
 	}
 
 	// CMD 14: kick slot 2 (pop[1]).
 	kickSlotPlan, err := w.handlePartyKick([]byte{2})
-	if err != nil || len(kickSlotPlan) != 4 || kickSlotPlan[0].ID != protocol.CmdPartyKick || kickSlotPlan[1].ID != 10 || kickSlotPlan[1].Payload[0] != 2 || kickSlotPlan[1].Payload[1] != 1 || kickSlotPlan[2].ID != 9 || kickSlotPlan[2].Payload[51] != 3 || kickSlotPlan[3].ID != protocol.NotiPartyP2PInfo {
+	if err != nil || len(kickSlotPlan) != 4 || kickSlotPlan[0].ID != protocol.CmdPartyKick || kickSlotPlan[1].ID != 10 || kickSlotPlan[1].Payload[0] != 2 || kickSlotPlan[1].Payload[1] != 1 || kickSlotPlan[2].ID != protocol.NotiPartyP2PInfo || kickSlotPlan[3].ID != 9 || kickSlotPlan[3].Payload[51] != 3 {
 		t.Fatalf("CMD 14 kick unexpected: %+v err=%v", kickSlotPlan, err)
 	}
 
@@ -524,7 +528,7 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 	kickReq := make([]byte, 4)
 	binary.LittleEndian.PutUint32(kickReq, uint32(pop[2].ActorID))
 	kickPlan, err := w.handlePartyLeaveOrKick(kickReq)
-	if err != nil || len(kickPlan) != 4 || kickPlan[1].ID != 10 || kickPlan[1].Payload[1] != 1 || kickPlan[2].ID != 9 || kickPlan[2].Payload[51] != 2 || kickPlan[3].ID != protocol.NotiPartyP2PInfo {
+	if err != nil || len(kickPlan) != 4 || kickPlan[1].ID != 10 || kickPlan[1].Payload[1] != 1 || kickPlan[2].ID != protocol.NotiPartyP2PInfo || kickPlan[3].ID != 9 || kickPlan[3].Payload[51] != 2 {
 		t.Fatalf("CMD 13 kick unexpected: %+v err=%v", kickPlan, err)
 	}
 	leaveReq := make([]byte, 4)

@@ -237,3 +237,104 @@ func TestPartyP2PPingFallbackSingleSession(t *testing.T) {
 		t.Fatalf("unexpected fallback REPLY: %+v", frame)
 	}
 }
+
+func TestPartyP2PProactiveThreeWayHandshake(t *testing.T) {
+	mockClient, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP mock client: %v", err)
+	}
+	defer mockClient.Close()
+	mockPort := uint16(mockClient.LocalAddr().(*net.UDPAddr).Port)
+
+	resp, err := startPartyP2PResponder(0)
+	if err != nil {
+		t.Fatalf("startPartyP2PResponder: %v", err)
+	}
+	defer resp.Close()
+	resp.SetClientUDPPort(mockPort)
+
+	w := &worldSession{}
+	const playerActor uint16 = 42
+	peers := []p2pRegisteredPeer{
+		{Slot: 1, ActorID: 20001, CipherKey: peerP2PCipherKey(20001)},
+		{Slot: 2, ActorID: 20002, CipherKey: peerP2PCipherKey(20002)},
+	}
+	keys := []uint32{peers[0].CipherKey, peers[1].CipherKey}
+	resp.SetSessionPeers(w, playerActor, peerP2PCipherKey(playerActor), peers)
+
+	serverAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(resp.Port())}
+	rx := make([]byte, 512)
+	pingSeen := make(map[uint16]bool)
+	confirmSeen := make(map[uint16]bool)
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for len(pingSeen) < 2 {
+		_ = mockClient.SetReadDeadline(deadline)
+		n, _, err := mockClient.ReadFromUDP(rx)
+		if err != nil {
+			t.Fatalf("waiting for proactive PINGs: seen=%v err=%v", pingSeen, err)
+		}
+		frame, ok := unpackUDPPacket(rx[:n], keys)
+		if !ok {
+			t.Fatalf("failed to unpack proactive PING: %x", rx[:n])
+		}
+		if frame.Kind != dfoUDPKindUnrel || len(frame.Payload) < 8 || frame.Payload[4] != dfoP2PMsgPing || frame.Payload[5] != 1 {
+			t.Fatalf("unexpected proactive PING frame: %+v payload=%x", frame, frame.Payload)
+		}
+		aiActor := binary.LittleEndian.Uint16(frame.Payload[6:8])
+		var peer p2pRegisteredPeer
+		for _, p := range peers {
+			if p.ActorID == aiActor {
+				peer = p
+				break
+			}
+		}
+		if peer.ActorID == 0 || frame.SenderSlot != peer.Slot || frame.Payload[3] != peer.Slot || frame.KeyUsed != peer.CipherKey {
+			t.Fatalf("mismatched peer metadata in PING: frame=%+v aiActor=%d", frame, aiActor)
+		}
+		if pingSeen[aiActor] {
+			continue
+		}
+		pingSeen[aiActor] = true
+
+		ackInner := buildP2PHandshakeInner(0, dfoP2PMsgAck, 1, playerActor)
+		ackPkt := packUDPUnreliable(0, uint32(len(pingSeen)), ackInner, peer.CipherKey)
+		if _, err := mockClient.WriteToUDP(ackPkt, serverAddr); err != nil {
+			t.Fatalf("WriteToUDP ACK for %d: %v", aiActor, err)
+		}
+	}
+
+	deadline = time.Now().Add(1500 * time.Millisecond)
+	for len(confirmSeen) < 2 {
+		_ = mockClient.SetReadDeadline(deadline)
+		n, _, err := mockClient.ReadFromUDP(rx)
+		if err != nil {
+			t.Fatalf("waiting for CONFIRM: seen=%v err=%v", confirmSeen, err)
+		}
+		frame, ok := unpackUDPPacket(rx[:n], keys)
+		if !ok {
+			t.Fatalf("failed to unpack CONFIRM: %x", rx[:n])
+		}
+		if frame.Kind != dfoUDPKindUnrel || len(frame.Payload) < 8 {
+			t.Fatalf("unexpected frame while waiting for CONFIRM: %+v", frame)
+		}
+		if frame.Payload[4] == dfoP2PMsgPing {
+			continue
+		}
+		if frame.Payload[4] != dfoP2PMsgConfirm || frame.Payload[5] != 1 {
+			t.Fatalf("expected CONFIRM msgType=2 connType=1, got %x", frame.Payload)
+		}
+		aiActor := binary.LittleEndian.Uint16(frame.Payload[6:8])
+		confirmSeen[aiActor] = true
+	}
+
+	// Verify retries stop once all peers are confirmed.
+	_ = mockClient.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	n, _, err := mockClient.ReadFromUDP(rx)
+	if err == nil {
+		t.Fatalf("expected no further proactive packets after CONFIRM, got %x", rx[:n])
+	}
+	if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("expected timeout after CONFIRM, got %v", err)
+	}
+}

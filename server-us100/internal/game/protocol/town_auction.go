@@ -113,8 +113,8 @@ type AuctionSearchQuery struct {
 	MaxLevel      byte
 	Rarity        byte
 	HasRarity     bool
-	MinPrice      uint32
-	MaxPrice      uint32
+	MinFame       uint32
+	MaxFame       uint32
 	ColumnSortDir [6]uint16
 }
 
@@ -141,8 +141,8 @@ func DecodeAuctionSearchQuery(p []byte) (AuctionSearchQuery, error) {
 		q.MinRefine = p[base+6]
 		q.MaxRefine = p[base+7]
 		q.Sort = p[base+8]
-		q.MinPrice = binary.LittleEndian.Uint32(p[base+9:])
-		q.MaxPrice = binary.LittleEndian.Uint32(p[base+13:])
+		q.MinFame = binary.LittleEndian.Uint32(p[base+9:])
+		q.MaxFame = binary.LittleEndian.Uint32(p[base+13:])
 	}
 	if len(p) >= base+29 {
 		for i := 0; i < 6; i++ {
@@ -169,8 +169,8 @@ func DecodeAuctionCategoryBrowse(p []byte) (AuctionSearchQuery, error) {
 		MinRefine:  p[17],
 		MaxRefine:  p[18],
 		Sort:       p[19],
-		MinPrice:   binary.LittleEndian.Uint32(p[20:24]),
-		MaxPrice:   binary.LittleEndian.Uint32(p[24:28]),
+		MinFame:    binary.LittleEndian.Uint32(p[20:24]),
+		MaxFame:    binary.LittleEndian.Uint32(p[24:28]),
 	}
 	for i := 0; i < 6; i++ {
 		q.ColumnSortDir[i] = binary.LittleEndian.Uint16(p[28+i*2:])

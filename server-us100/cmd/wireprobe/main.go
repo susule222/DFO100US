@@ -1318,6 +1318,7 @@ func main() {
 		nudpAddr = addr
 		event(map[string]any{"kind": "nudp_ready", "address": nudpAddr})
 	}
+	globalPartyP2P().SetClientUDPPort(dfoClientUDPPort)
 	webauthAddr := ""
 	if *webauthListen != "" {
 		_, addr, we := webauth.ListenAndStart(subCtx, *webauthListen, nil)

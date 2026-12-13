@@ -127,12 +127,13 @@ func (w *worldSession) townPartyRestorePackets() ([]outboundPacket, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := []outboundPacket{{Name: "party_info_restored", Kind: 0, ID: 9, Payload: payload}}
+	var out []outboundPacket
 	if p2pPkt, ok, perr := w.buildPartyP2PInfoLocked(); perr != nil {
 		return nil, perr
 	} else if ok {
 		out = append(out, p2pPkt)
 	}
+	out = append(out, outboundPacket{Name: "party_info_restored", Kind: 0, ID: 9, Payload: payload})
 	return out, nil
 }
 
@@ -197,15 +198,15 @@ func (w *worldSession) handlePeerRequest(p []byte) ([]outboundPacket, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out,
-			outboundPacket{Name: "party_info_updated", Kind: 0, ID: 9, Payload: partyPayload},
-			outboundPacket{Name: "party_join_notice", Kind: 0, ID: 8, Payload: joinPayload},
-		)
 		if p2pPkt, hasP2P, perr := w.buildPartyP2PInfoLocked(); perr != nil {
 			return nil, perr
 		} else if hasP2P {
 			out = append(out, p2pPkt)
 		}
+		out = append(out,
+			outboundPacket{Name: "party_info_updated", Kind: 0, ID: 9, Payload: partyPayload},
+			outboundPacket{Name: "party_join_notice", Kind: 0, ID: 8, Payload: joinPayload},
+		)
 		return out, nil
 
 	default:
@@ -233,13 +234,13 @@ func (w *worldSession) handlePartyCreate(_ []byte) ([]outboundPacket, error) {
 	}
 	out := []outboundPacket{
 		{Name: "party_create_ack", Kind: 1, ID: 12, Payload: []byte{1}},
-		{Name: "party_info_created", Kind: 0, ID: 9, Payload: partyPayload},
 	}
 	if p2pPkt, hasP2P, perr := w.buildPartyP2PInfoLocked(); perr != nil {
 		return nil, perr
 	} else if hasP2P {
 		out = append(out, p2pPkt)
 	}
+	out = append(out, outboundPacket{Name: "party_info_created", Kind: 0, ID: 9, Payload: partyPayload})
 	return out, nil
 }
 
@@ -255,12 +256,12 @@ func (w *worldSession) removeAIPartyMemberLocked(idx int, slot byte, out []outbo
 	if err != nil {
 		return nil, err
 	}
-	out = append(out, outboundPacket{Name: "party_info_updated", Kind: 0, ID: 9, Payload: partyPayload})
 	if p2pPkt, hasP2P, perr := w.buildPartyP2PInfoLocked(); perr != nil {
 		return nil, perr
 	} else if hasP2P {
 		out = append(out, p2pPkt)
 	}
+	out = append(out, outboundPacket{Name: "party_info_updated", Kind: 0, ID: 9, Payload: partyPayload})
 	return out, nil
 }
 
@@ -359,12 +360,12 @@ func (w *worldSession) handlePartyPromoteLeader(p []byte) ([]outboundPacket, err
 	if err != nil {
 		return nil, err
 	}
-	out = append(out, outboundPacket{Name: "party_leader_updated", Kind: 0, ID: 9, Payload: partyPayload})
 	if p2pPkt, hasP2P, perr := w.buildPartyP2PInfoLocked(); perr != nil {
 		return nil, perr
 	} else if hasP2P {
 		out = append(out, p2pPkt)
 	}
+	out = append(out, outboundPacket{Name: "party_leader_updated", Kind: 0, ID: 9, Payload: partyPayload})
 	if target != w.role.WireID && st.townAI != nil {
 		if ai, ok := st.townAI.Lookup(target); ok && ai != nil {
 			if msg, err := protocol.EncodeChatNoti(protocol.ChatTypeParty, ai.ActorID, w.socialServerID(), "Got lead! Ready whenever you are.", ai.Name); err == nil {

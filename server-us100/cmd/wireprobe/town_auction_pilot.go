@@ -881,6 +881,45 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		if !own && query.Page == 0 && w.townAuctionAI != nil {
 			_, _ = w.townAuctionAI.PulseIfStale(ctx, time.Unix(nowSec, 0), 5*time.Second)
 		}
+		eqCat := w.titleBookEquipmentCatalog()
+		if eqCat == nil && w.loot != nil {
+			eqCat = w.loot.Equipment
+		}
+		offerRarity := func(o storage.TownAuctionOffer) byte {
+			if idx != nil {
+				if m, ok := idx.Lookup(o.Template); ok {
+					return m.Rarity
+				}
+			}
+			return o.Rarity
+		}
+		offerMinLevel := func(o storage.TownAuctionOffer) uint16 {
+			if o.MinLevel > 0 {
+				return o.MinLevel
+			}
+			if idx != nil {
+				if m, ok := idx.Lookup(o.Template); ok {
+					return m.MinLevel
+				}
+			}
+			return 0
+		}
+		offerRefine := func(o storage.TownAuctionOffer) byte {
+			if o.ItemKind != "equipment" || len(o.Equipment) == 0 {
+				return 0
+			}
+			var eq inventory.BagEquipment
+			if err := json.Unmarshal(o.Equipment, &eq); err == nil {
+				return eq.SeparateUpgrade
+			}
+			return 0
+		}
+		offerFame := func(o storage.TownAuctionOffer) uint32 {
+			if o.ItemKind != "equipment" || eqCat == nil {
+				return 0
+			}
+			return eqCat.EquipmentItemFame(auctionEquipmentRecord(o.Template, o.Durability, o.Upgrade, o.Equipment))
+		}
 		offers, err := store.TownAuctionOffersAt(ctx, w.account, w.role.ID, own, filter, nowSec)
 		if err != nil {
 			return searchRefused(err)
@@ -891,21 +930,23 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 				continue
 			}
 			if !own {
-				if len(query.Templates) == 0 && !auctionCategoryMatches(offerCategory(o), query.Category) {
+				if !auctionCategoryMatches(offerCategory(o), query.Category) {
 					continue
 				}
 				total64 := uint64(o.Count) * uint64(o.UnitPrice)
 				if total64 == 0 || total64 > math.MaxInt32 {
 					continue
 				}
-				total := uint32(total64)
-				if query.MinPrice > 0 && total < query.MinPrice {
-					continue
+				if query.MinFame > 0 || (query.MaxFame > 0 && query.MaxFame < math.MaxInt32) {
+					fame := offerFame(o)
+					if query.MinFame > 0 && fame < query.MinFame {
+						continue
+					}
+					if query.MaxFame > 0 && query.MaxFame < math.MaxInt32 && fame > query.MaxFame {
+						continue
+					}
 				}
-				if query.MaxPrice > 0 && query.MaxPrice < math.MaxInt32 && total > query.MaxPrice {
-					continue
-				}
-				if query.HasRarity && o.Rarity != query.Rarity {
+				if query.HasRarity && offerRarity(o) != query.Rarity {
 					continue
 				}
 				if query.MinUpgrade > 0 && o.Upgrade < query.MinUpgrade {
@@ -914,11 +955,23 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 				if query.MaxUpgrade > 0 && query.MaxUpgrade < 31 && o.Upgrade > query.MaxUpgrade {
 					continue
 				}
-				if query.MinLevel > 0 && o.MinLevel > 0 && o.MinLevel < uint16(query.MinLevel) {
-					continue
+				if query.MinRefine > 0 || (query.MaxRefine > 0 && query.MaxRefine < 8) {
+					refine := offerRefine(o)
+					if query.MinRefine > 0 && refine < query.MinRefine {
+						continue
+					}
+					if query.MaxRefine > 0 && query.MaxRefine < 8 && refine > query.MaxRefine {
+						continue
+					}
 				}
-				if query.MaxLevel > 0 && query.MaxLevel < 110 && o.MinLevel > uint16(query.MaxLevel) {
-					continue
+				if query.MinLevel > 0 || (query.MaxLevel > 0 && query.MaxLevel < 110) {
+					minLv := offerMinLevel(o)
+					if query.MinLevel > 0 && minLv < uint16(query.MinLevel) {
+						continue
+					}
+					if query.MaxLevel > 0 && query.MaxLevel < 110 && minLv > uint16(query.MaxLevel) {
+						continue
+					}
 				}
 			}
 			filtered = append(filtered, o)
@@ -936,14 +989,26 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 					}
 					return filtered[i].UnitPrice < filtered[j].UnitPrice
 				})
+			case query.ColumnSortDir[1] == 0 || query.ColumnSortDir[1] == 1:
+				desc := query.ColumnSortDir[1] == 1
+				sort.Slice(filtered, func(i, j int) bool {
+					if filtered[i].Template != filtered[j].Template {
+						if desc {
+							return filtered[i].Template > filtered[j].Template
+						}
+						return filtered[i].Template < filtered[j].Template
+					}
+					return filtered[i].UnitPrice < filtered[j].UnitPrice
+				})
 			case query.ColumnSortDir[2] == 0 || query.ColumnSortDir[2] == 1:
 				desc := query.ColumnSortDir[2] == 1
 				sort.Slice(filtered, func(i, j int) bool {
-					if filtered[i].MinLevel != filtered[j].MinLevel {
+					li, lj := offerMinLevel(filtered[i]), offerMinLevel(filtered[j])
+					if li != lj {
 						if desc {
-							return filtered[i].MinLevel > filtered[j].MinLevel
+							return li > lj
 						}
-						return filtered[i].MinLevel < filtered[j].MinLevel
+						return li < lj
 					}
 					return filtered[i].UnitPrice < filtered[j].UnitPrice
 				})
@@ -958,10 +1023,33 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 					}
 					return filtered[i].UnitPrice < filtered[j].UnitPrice
 				})
-			case query.Sort == 1 || query.ColumnSortDir[4] == 1 || query.ColumnSortDir[5] == 1:
+			case query.ColumnSortDir[4] == 0 || query.ColumnSortDir[4] == 1:
+				desc := query.ColumnSortDir[4] == 1
+				fameCache := make(map[uint64]uint32, len(filtered))
+				for _, o := range filtered {
+					fameCache[o.ID] = offerFame(o)
+				}
+				sort.Slice(filtered, func(i, j int) bool {
+					fi, fj := fameCache[filtered[i].ID], fameCache[filtered[j].ID]
+					if fi != fj {
+						if desc {
+							return fi > fj
+						}
+						return fi < fj
+					}
+					return filtered[i].UnitPrice < filtered[j].UnitPrice
+				})
+			case query.Sort == 1 || query.ColumnSortDir[5] == 1:
 				sort.Slice(filtered, func(i, j int) bool {
 					if filtered[i].UnitPrice != filtered[j].UnitPrice {
 						return filtered[i].UnitPrice > filtered[j].UnitPrice
+					}
+					return filtered[i].ID < filtered[j].ID
+				})
+			case query.ColumnSortDir[5] == 0:
+				sort.Slice(filtered, func(i, j int) bool {
+					if filtered[i].UnitPrice != filtered[j].UnitPrice {
+						return filtered[i].UnitPrice < filtered[j].UnitPrice
 					}
 					return filtered[i].ID < filtered[j].ID
 				})
