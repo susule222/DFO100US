@@ -137,6 +137,11 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	w.role, w.level = role, experience[0]
 	plan := []outboundPacket{{"dungeon_play_result", 0, 34, notice}, {"dungeon_clear_experience", 0, 37, experience}, {"dungeon_clear_reward", 0, 35, reward}}
 	if w.level > previousLevel {
+		if w.characters != nil {
+			if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
+				plan = append(plan, outboundPacket{"clear_levelup_skills_updated", 0, 19, skillsBody})
+			}
+		}
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
 		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	}

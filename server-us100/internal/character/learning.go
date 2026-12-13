@@ -33,9 +33,7 @@ func (s *Service) effectiveSkillRanks(role storage.Character, state State, tree 
 	if err != nil {
 		return nil, err
 	}
-	for _, v := range s.advancementSkillGrants(role, state) {
-		out[v.ID] = max(out[v.ID], v.Level)
-	}
+	s.applyAdvancementSkillGrants(role, state, out)
 	return out, nil
 }
 
@@ -155,13 +153,11 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 			return nil, nil, e
 		}
 		seen := map[uint16]bool{}
-		base, e := initialSkills(state)
+		floorState := state
+		floorState.LearnedSkills = [2]map[uint16]byte{}
+		floor, e := s.effectiveSkillRanks(current, floorState, int(req.Tree))
 		if e != nil {
 			return nil, nil, e
-		}
-		floor := map[uint16]byte{}
-		for _, v := range append(base, s.advancementSkillGrants(current, state)...) {
-			floor[v.ID] = v.Level
 		}
 		level := int(state.Level)
 		if end > time.Now().Unix() {
@@ -175,6 +171,9 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 			d, ok := s.Learning.index[current.Profession][v.ID]
 			if !ok || seen[v.ID] || v.Delta == 0 || v.Refund > 1 {
 				return nil, nil, fmt.Errorf("invalid job skill learning request")
+			}
+			if s.isUneditableAutoSkill(current, state.Advancement, v.ID, d) {
+				return nil, nil, fmt.Errorf("cannot manually modify automatic skill rank")
 			}
 			seen[v.ID] = true
 			effLevel := level
@@ -240,20 +239,6 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 			known[v.ID] = byte(target)
 			changes[v.ID] = byte(target)
 		}
-		for id, level := range known {
-			if level == 0 {
-				continue
-			}
-			pre := s.Learning.index[current.Profession][id].Ints("[pre required skill]")
-			if len(pre)%2 != 0 {
-				return nil, nil, fmt.Errorf("invalid skill prerequisite")
-			}
-			for i := 0; i < len(pre); i += 2 {
-				if int(known[uint16(pre[i])]) < pre[i+1] {
-					return nil, nil, fmt.Errorf("refund would invalidate learned skill prerequisite")
-				}
-			}
-		}
 		if len(changes) == 0 {
 			return nil, nil, fmt.Errorf("empty learning request")
 		}
@@ -266,6 +251,24 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 				delete(state.SkillSlots[req.Tree], id)
 			} else {
 				state.LearnedSkills[req.Tree][id] = lv
+			}
+		}
+		postKnown, e := s.effectiveSkillRanks(current, state, int(req.Tree))
+		if e != nil {
+			return nil, nil, e
+		}
+		for id, level := range postKnown {
+			if level == 0 {
+				continue
+			}
+			pre := s.Learning.index[current.Profession][id].Ints("[pre required skill]")
+			if len(pre)%2 != 0 {
+				return nil, nil, fmt.Errorf("invalid skill prerequisite")
+			}
+			for i := 0; i < len(pre); i += 2 {
+				if int(postKnown[uint16(pre[i])]) < pre[i+1] {
+					return nil, nil, fmt.Errorf("refund would invalidate learned skill prerequisite")
+				}
 			}
 		}
 		state.SkillPoints[req.Tree] = uint16(sp)

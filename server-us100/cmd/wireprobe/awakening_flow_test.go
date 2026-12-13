@@ -183,6 +183,11 @@ func TestAwakeningInDungeonFinishSyncsAppearanceOnLeaveDungeon(t *testing.T) {
 		t.Fatal("expected NOTI 19 (skills updated) on in-dungeon Q7102 finish")
 	}
 	for _, pkt := range finishPlan {
+		if pkt.Kind == 0 && pkt.ID == 19 {
+			requireAdvancementSkillRank(t, pkt.Payload, 297, 2) // Lv59 Ghostblade 1A active (冥夜鬼天杀)
+			requireAdvancementSkillRank(t, pkt.Payload, 281, 1)
+			requireAdvancementSkillRank(t, pkt.Payload, 305, 1)
+		}
 		if pkt.Name == "quest_awakening_appearance_updated" {
 			t.Fatal("unexpected quest_awakening_appearance_updated while still inside active dungeon")
 		}

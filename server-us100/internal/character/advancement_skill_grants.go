@@ -3,35 +3,208 @@ package character
 import (
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/storage"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"sort"
 )
 
-// This projection covers the two verified v2.24 Ghostblade passives.
-// swordman.chr [growtype 6] (wire advancement 5) contains 305 1 1 and 281 1 1.
-// Do not infer free ranks for every zero-cost skill or import all of that
-// block: it also contains active skills that the client can purchase with SP.
-func (s *Service) advancementSkillGrants(role storage.Character, state State) []protocol.EntrySkill {
-	const source = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
-	const swordmanCHR = "4a65abca7d4501d2d19652f1e68839da3c7ac52094596c31867ff1cdf2ba30a4"
-	if s == nil || !s.V224 || s.Learning == nil || role.Profession != 0 || state.Advancement != 5 ||
-		state.Level < 15 || state.SourceSHA256 != swordmanCHR || role.ConfigVersion != source ||
-		s.Catalog.Source.Checksum != source || s.Learning.Source.Checksum != source ||
-		s.Catalog.Professions[role.Profession].RawSHA256 != swordmanCHR {
-		return nil
+//go:embed advancement_skill_grants.generated.json
+var advancementGrantManifestJSON []byte
+
+type advancementGrantEntry struct {
+	Job         byte   `json:"job"`
+	Advancement byte   `json:"advancement"`
+	ID          uint16 `json:"id"`
+	SHA256      string `json:"sha256"`
+}
+
+var advancementGrants = func() struct {
+	source   string
+	profSHA  map[byte]string
+	byJobAdv map[byte]map[byte][]advancementGrantEntry
+	set      map[byte]map[byte]map[uint16]string
+} {
+	var raw struct {
+		Source           string          `json:"source"`
+		ProfessionSHA256 map[byte]string `json:"profession_sha256"`
+		Grants           []advancementGrantEntry
 	}
-	var out []protocol.EntrySkill
-	for _, p := range [...]struct {
-		id     uint16
-		digest string
+	if err := json.Unmarshal(advancementGrantManifestJSON, &raw); err != nil {
+		panic(fmt.Sprintf("decode advancement skill grants: %v", err))
+	}
+	byJobAdv := map[byte]map[byte][]advancementGrantEntry{}
+	set := map[byte]map[byte]map[uint16]string{}
+	for _, g := range raw.Grants {
+		if byJobAdv[g.Job] == nil {
+			byJobAdv[g.Job] = map[byte][]advancementGrantEntry{}
+			set[g.Job] = map[byte]map[uint16]string{}
+		}
+		if set[g.Job][g.Advancement] == nil {
+			set[g.Job][g.Advancement] = map[uint16]string{}
+		}
+		byJobAdv[g.Job][g.Advancement] = append(byJobAdv[g.Job][g.Advancement], g)
+		set[g.Job][g.Advancement][g.ID] = g.SHA256
+	}
+	return struct {
+		source   string
+		profSHA  map[byte]string
+		byJobAdv map[byte]map[byte][]advancementGrantEntry
+		set      map[byte]map[byte]map[uint16]string
 	}{
-		{281, "d627a780fb8814ce98d42b1d8c7e6cacf67673413f3197584557b87cc620f5af"}, // Ghostman
-		{305, "f372d9cd0172551b8f9fe132443885cf406d519f1e94d6f2210dae5c91d52d5c"}, // Leather Armor Mastery
-	} {
-		d := s.Learning.index[role.Profession][p.id]
-		price := d.Ints("[purchase cost]")
-		if d.SHA256 == p.digest && d.ForAdvancementAwakening(int(state.Advancement), int(state.Awakening)) &&
-			!d.Active() && !d.IsTechnique() && len(price) == 1 && price[0] == 0 && d.rankNeed(1) <= int(state.Level) {
-			out = append(out, protocol.EntrySkill{ID: p.id, Level: 1})
+		source:   raw.Source,
+		profSHA:  raw.ProfessionSHA256,
+		byJobAdv: byJobAdv,
+		set:      set,
+	}
+}()
+
+func (s *Service) supportsAdvancementGrants(role storage.Character, state State) bool {
+	if s == nil || !s.V224 || s.Learning == nil {
+		return false
+	}
+	if role.ConfigVersion != advancementGrants.source ||
+		s.Catalog.Source.Checksum != advancementGrants.source ||
+		s.Learning.Source.Checksum != advancementGrants.source {
+		return false
+	}
+	prof, ok := s.Catalog.Professions[role.Profession]
+	if !ok || prof.RawSHA256 != advancementGrants.profSHA[role.Profession] || state.SourceSHA256 != prof.RawSHA256 {
+		return false
+	}
+	maxAdv := MaxAdvancement(role.Profession)
+	if maxAdv == 0 {
+		return state.Advancement == 0 && state.Level >= 1
+	}
+	return state.Advancement >= 1 && state.Advancement <= maxAdv && state.Level >= 15
+}
+
+func (d LearningDefinition) autoGrantRank(level, adv, awk int) byte {
+	if !d.ForAdvancementAwakening(adv, awk) {
+		return 0
+	}
+	need := d.rankNeed(1)
+	if level < need {
+		return 0
+	}
+	limit := 1
+	if maxLv := d.Ints("[maximum level]"); len(maxLv) == 1 {
+		limit = maxLv[0]
+	}
+	if gc := d.growCap(adv, awk); gc > 0 && gc < limit {
+		limit = gc
+	}
+	if limit < 1 {
+		return 0
+	}
+	if il := d.Ints("[interval level]"); len(il) == 1 && il[0] > 0 {
+		add := 1
+		if al := d.Ints("[add level per interval]"); len(al) == 1 && al[0] > 0 {
+			add = al[0]
+		}
+		rank := 1 + ((level-need)/il[0])*add
+		if rank > limit {
+			rank = limit
+		}
+		if rank > 255 {
+			rank = 255
+		}
+		if rank < 1 {
+			return 0
+		}
+		return byte(rank)
+	}
+	return 1
+}
+
+func (s *Service) applyAdvancementSkillGrants(role storage.Character, state State, known map[uint16]byte) {
+	if !s.supportsAdvancementGrants(role, state) {
+		return
+	}
+	entries := advancementGrants.byJobAdv[role.Profession][state.Advancement]
+	if len(entries) == 0 {
+		return
+	}
+	// Resolve prerequisite chains among projected grants up to 4 passes.
+	for pass := 0; pass < 4; pass++ {
+		changed := false
+		for _, g := range entries {
+			d, ok := s.Learning.index[role.Profession][g.ID]
+			if !ok || d.SHA256 != g.SHA256 {
+				continue
+			}
+			pre := d.Ints("[pre required skill]")
+			if len(pre)%2 != 0 {
+				continue
+			}
+			met := true
+			for i := 0; i < len(pre); i += 2 {
+				if int(known[uint16(pre[i])]) < pre[i+1] {
+					met = false
+					break
+				}
+			}
+			if !met {
+				continue
+			}
+			rank := d.autoGrantRank(int(state.Level), int(state.Advancement), int(state.Awakening))
+			if rank > known[g.ID] {
+				known[g.ID] = rank
+				changed = true
+			}
+		}
+		if !changed {
+			break
 		}
 	}
+}
+
+func (s *Service) advancementSkillGrants(role storage.Character, state State) []protocol.EntrySkill {
+	if !s.supportsAdvancementGrants(role, state) {
+		return nil
+	}
+	known := map[uint16]byte{}
+	initRanks := map[uint16]byte{}
+	if base, err := initialSkills(state); err == nil {
+		for _, v := range base {
+			known[v.ID] = v.Level
+			initRanks[v.ID] = v.Level
+		}
+	}
+	s.applyAdvancementSkillGrants(role, state, known)
+	var out []protocol.EntrySkill
+	for _, g := range advancementGrants.byJobAdv[role.Profession][state.Advancement] {
+		if r := known[g.ID]; r > initRanks[g.ID] {
+			out = append(out, protocol.EntrySkill{ID: g.ID, Level: r})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+func allIntsZero(vals []int) bool {
+	for _, v := range vals {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) isUneditableAutoSkill(role storage.Character, adv byte, id uint16, d LearningDefinition) bool {
+	if il := d.Ints("[interval level]"); len(il) > 0 {
+		return true
+	}
+	if d.IsTechnique() {
+		spc := d.Ints("[special purchase cost]")
+		if len(spc) > 0 && allIntsZero(spc) {
+			return true
+		}
+	} else {
+		pc := d.Ints("[purchase cost]")
+		if len(pc) == 0 || allIntsZero(pc) {
+			return true
+		}
+	}
+	return s != nil && s.V224 && advancementGrants.set[role.Profession][adv][id] == d.SHA256
 }
