@@ -5191,29 +5191,19 @@ func main() {
 							}
 						}
 					} else if userInfoMode == 3 {
+						// NOTI 2 mode 3 (0x14380a470) rebuilds a character object and crashed the
+						// client (0x14380a723 null deref, 0x143919aa0 CRT abort) when applied to a
+						// live Town AI actor. Answer "角色信息" with the proven mode-1 inspect
+						// packet for AI, and an empty mode-3 list (count 0) for anything else.
+						payload = []byte{3, 0, 0}
 						if worldState != nil && worldState.role.ID == selectedCharacterID {
 							if ai, ok := worldState.lookupTownAI(userInfoUID); ok && ai != nil {
 								var pkt outboundPacket
-								pkt, err = worldState.aiState().townAI.InspectMode3Packet(ai, channelCtx)
+								pkt, err = worldState.aiState().townAI.AdditionPacket(ai, channelCtx)
 								if err == nil {
 									payload = pkt.Payload
 								}
-							} else {
-								lv := worldState.level
-								if lv <= 0 {
-									lv = 1
-								}
-								payload, err = protocol.UserInfoInspectMode3US224(
-									worldState.role.WireID,
-									protocol.EntryAdditionBlock{Level: uint32(lv)},
-									protocol.EntryStatBlobUS100None(),
-									[2][]protocol.EntrySkill{},
-									nil,
-									protocol.SanitizeWireASCII(worldState.role.Name+"Club", 31),
-								)
 							}
-						} else {
-							payload = []byte{3, 0, 0}
 						}
 					} else if userInfoMode == 5 && worldState != nil && worldState.role.ID == selectedCharacterID {
 						roleForHistory := worldState.role
