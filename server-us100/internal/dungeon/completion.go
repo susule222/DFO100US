@@ -160,6 +160,13 @@ func (s *Session) tryComplete() {
 		if s.Definition.ID == 100000194 && s.LayerStep < len(s.Room.LayeredMaps) {
 			return
 		}
+		scriptDestroyedDummyBoss := false
+		for _, m := range s.Monsters {
+			if protocol.IsBossRank(m.Rank) && m.NonCombat && s.Dead[m.Entity] && s.Unowned[m.Entity] {
+				scriptDestroyedDummyBoss = true
+				break
+			}
+		}
 		for _, m := range s.Monsters {
 			if !protocol.IsBossRank(m.Rank) {
 				continue
@@ -170,8 +177,10 @@ func (s *Session) tryComplete() {
 			if !s.Dead[m.Entity] {
 				return
 			}
-			if !m.NonCombat && !s.Unowned[m.Entity] {
-				// A player-killed combat boss must still pass through BossCheck (CMD 117).
+			if !m.NonCombat && !s.Unowned[m.Entity] && !scriptDestroyedDummyBoss {
+				// A player-killed combat boss must still pass through BossCheck (CMD 117)
+				// unless the room's end-of-boss cutscene script destroyed a [dummy] [boss]
+				// (killer=0xFFFF), in which case the client never emits CMD 117.
 				return
 			}
 		}

@@ -88,6 +88,31 @@ func TestFirstAwakeningDungeon7123Boss53546Completes(t *testing.T) {
 		t.Fatal("expected 53546 to complete on script-killed AI boss 2005")
 	}
 
+	// 1c. Exact live sequence: player kills AI boss 2005 (killer=10, no CMD 117),
+	// then Cinematic 802 finishes and destroys dummy boss 1 (killer=0xFFFF).
+	sLive := &Session{
+		Definition: def,
+		Maze:       maze,
+		Room:       bossRoom,
+		Monsters:   mons,
+		Loaded:     true,
+		Dead:       map[uint16]bool{},
+		Visited:    map[uint32][]protocol.DungeonMonster{53546: mons},
+	}
+	sLive.applyRoomMeta(mapRec)
+	if _, err := sLive.ConfirmDeath(uint32(aiBoss), 10, 10); err != nil {
+		t.Fatalf("53546 live AI boss death: %v", err)
+	}
+	if sLive.Completed() {
+		t.Fatal("expected 53546 not to complete before cutscene destroys dummy boss 1")
+	}
+	if _, err := sLive.ConfirmDeath(uint32(mons[1].Entity), 65535, 10); err != nil {
+		t.Fatalf("53546 live cutscene dummy death: %v", err)
+	}
+	if !sLive.Completed() || sLive.CompletionTarget() != 0 {
+		t.Fatalf("expected 53546 to complete after cutscene dummy death without CMD 117; completed=%v target=%x", sLive.Completed(), sLive.CompletionTarget())
+	}
+
 	// 2. Also verify Q3482 map 91519 (off-screen dummy 70216 + AI boss 41102).
 	if c, err := catalog.LoadDungeons("../../configs/us100/dungeons.generated.json"); err == nil {
 		d161 := c.Dungeons[161]
