@@ -23,16 +23,16 @@ type Session struct {
 	Dead       map[uint16]bool
 	// Unowned marks a monster this character did not kill. It dies and the
 	// room clears, but it pays no loot and no experience.
-	Unowned          map[uint16]bool
-	Visited          map[uint32][]protocol.DungeonMonster
-	NextEntity       uint16
-	HasHellRoom      bool
-	HellRoom         [2]byte
-	PassiveObjects   map[uint32]int
-	EnemyAICount     int
-	EnemyAIBossCount int
-	DynamicEntities  map[uint16]bool
-	DynamicBosses    map[uint16]bool
+	Unowned              map[uint16]bool
+	Visited              map[uint32][]protocol.DungeonMonster
+	NextEntity           uint16
+	HasHellRoom          bool
+	HellRoom             [2]byte
+	PassiveObjects       map[uint32]int
+	EnemyAICount         int
+	EnemyAIBossCount     int
+	DynamicEntities      map[uint16]bool
+	DynamicBosses        map[uint16]bool
 	NextPassiveSeq       uint16
 	CampfireSpawned      bool
 	EventMonsterPosCount int
@@ -415,7 +415,7 @@ func (s *Session) RoomCleared() bool {
 		return false
 	}
 	for _, m := range s.Monsters {
-		if !m.NonCombat && !m.CanPass && !s.Dead[m.Entity] {
+		if !m.NonCombat && !m.CanPass && !m.SpecialPassiveObject && !s.Dead[m.Entity] {
 			return false
 		}
 	}
@@ -728,6 +728,97 @@ func fixedMonsters(script catalog.ScriptRecord, basis uint32) ([]protocol.Dungeo
 			Team:        team,
 			NonCombat:   nonCombat,
 		})
+	}
+	// Parse [special passive object] entries (0x14511be70..0x14511bfad + 0x145129c00..0x145129f90)
+	// so the client receives NOTI 29 monster attachments (flag=1, index=spoIdx) for [monster]
+	// children inside ElevatorSummon (1112) and similar scripted passive objects.
+	var spoCells []int
+	active = false
+	for i := range c {
+		if c[i].Type == 3 {
+			active = c[i].Text == "[special passive object]"
+			continue
+		}
+		if active {
+			spoCells = append(spoCells, i)
+		}
+	}
+	spoIdx := 0
+	for i := 0; i+5 <= len(spoCells); {
+		validHeader := true
+		for j := 0; j < 5; j++ {
+			if c[spoCells[i+j]].Type != 0 {
+				validHeader = false
+				break
+			}
+		}
+		if !validHeader {
+			break
+		}
+		childCount := int(c[spoCells[i+4]].Value)
+		i += 5
+		if childCount < 0 {
+			break
+		}
+		malformed := false
+		for k := 0; k < childCount && i < len(spoCells); k++ {
+			tag := c[spoCells[i]]
+			if tag.Type != 6 {
+				malformed = true
+				break
+			}
+			i++
+			if tag.Text == "[hellparty]" {
+				for i < len(spoCells) {
+					tok := c[spoCells[i]]
+					i++
+					if tok.Type == 6 && tok.Text == "[/hellparty]" {
+						break
+					}
+				}
+				continue
+			}
+			if i+5 > len(spoCells) {
+				malformed = true
+				break
+			}
+			var v [5]int32
+			for j := range v {
+				tok := c[spoCells[i+j]]
+				if tok.Type != 0 {
+					malformed = true
+					break
+				}
+				v[j] = tok.Value
+			}
+			if malformed {
+				break
+			}
+			i += 5
+			if tag.Text == "[monster]" && spoIdx < 128 && len(out) < 255 {
+				templateID, rawLevel, probNum := v[0], v[1], v[2]
+				if templateID > 0 && probNum > 0 {
+					lvl := int64(rawLevel)
+					if lvl < 1 || lvl > 255 {
+						lvl = int64(aiLevel)
+					}
+					out = append(out, protocol.DungeonMonster{
+						Entity:                    uint16(4096 + len(out)),
+						SourceIndex:               0,
+						Level:                     byte(lvl),
+						Template:                  uint32(templateID),
+						Rank:                      0,
+						Team:                      100,
+						SpecialPassiveObject:      true,
+						SpecialPassiveObjectIndex: int8(spoIdx),
+					})
+				}
+			}
+		}
+		if malformed {
+			break
+		}
+		spoIdx++
 	}
 	return out, nil
 }

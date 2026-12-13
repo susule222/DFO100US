@@ -63,7 +63,7 @@ func (s *Session) ignoreBossForCompletion(m protocol.DungeonMonster, enemyBoss, 
 
 func (s *Session) hasCombatMonster() bool {
 	for _, m := range s.Monsters {
-		if !m.NonCombat {
+		if !m.NonCombat && !m.SpecialPassiveObject {
 			return true
 		}
 	}

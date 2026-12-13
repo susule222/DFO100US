@@ -341,3 +341,34 @@ func TestDungeonSelectRefusedUS100(t *testing.T) {
 		t.Fatalf("DungeonSelectRefused(daily, 2) = %x, want %x", daily, wantDaily)
 	}
 }
+
+func TestStartMapUS100SpecialPassiveObjectAttachment(t *testing.T) {
+	body, err := StartMapUS100(StartMapState{
+		Position:  [2]byte{1, 2},
+		LayerMode: 1,
+		Seed:      0x8d2280b5,
+		Map:       76384,
+		Monsters: []DungeonMonster{
+			{SourceIndex: 0, Entity: 0x101a, Template: 1, Level: 50, Rank: 0, Team: 100},
+			{SourceIndex: 0, Entity: 0x101b, Template: 56716, Level: 49, Rank: 0, Team: 100, SpecialPassiveObject: true, SpecialPassiveObjectIndex: 0},
+			{SourceIndex: 0, Entity: 0x101c, Template: 56717, Level: 50, Rank: 0, Team: 100, SpecialPassiveObject: true, SpecialPassiveObjectIndex: 2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartMapUS100 failed: %v", err)
+	}
+	// Header: 18 bytes + 1 byte monster count (3) + 3*25 bytes + 4 bytes trailer = 98 bytes.
+	if len(body) != 98 {
+		t.Fatalf("StartMapUS100 len = %d, want 98", len(body))
+	}
+	// Each US100 monster row is 25 bytes; [level, rank, extra, spoFlag, spoIndex] sit at bytes 15..19.
+	if got := body[19+15 : 19+20]; !bytes.Equal(got, []byte{50, 0, 0, 0, 0xff}) {
+		t.Fatalf("row 0 flags = %x, want 32000000ff", got)
+	}
+	if got := body[19+25+15 : 19+25+20]; !bytes.Equal(got, []byte{49, 0, 0, 1, 0x00}) {
+		t.Fatalf("row 1 SPO flags = %x, want 3100000100", got)
+	}
+	if got := body[19+50+15 : 19+50+20]; !bytes.Equal(got, []byte{50, 0, 0, 1, 0x02}) {
+		t.Fatalf("row 2 SPO flags = %x, want 3200000102", got)
+	}
+}

@@ -304,18 +304,20 @@ func DungeonInfo(s DungeonInfoState) []byte {
 }
 
 type DungeonMonster struct {
-	Entity              uint16
-	SourceIndex         uint32
-	Level               byte
-	Template            uint32
-	Rank                byte     // Original map parser1471e92ac..9368: normal0, champion1, super2, boss3.
-	Team                uint32   // Current actor affiliation: source team0 friendly, default100 enemy.
-	NonCombat           bool     // Source team0/dummy; still spawned for native cinematic scripts.
-	CanPass             bool     // NOTI 29 trailing byte (0x1434e2e27 -> [entry+0x48] -> 0x143c68960 SetCanPass); room gates open even while alive (0x143df87e6).
-	SourceTail          [2]int32 // Map row fields6/7, retained separately from spawn count.
-	SpawnX              int32    `json:"-"` // Map [monster] X coordinate; local only, not written to NOTI 29.
-	HalloweenWispSeason string   `json:"-"` // Local spawn provenance; not written to NOTI 29.
-	CampfireEmber       bool     `json:"-"` // Local Event 157 EventObject (500000292) marker; not written to NOTI 29.
+	Entity                    uint16
+	SourceIndex               uint32
+	Level                     byte
+	Template                  uint32
+	Rank                      byte     // Original map parser1471e92ac..9368: normal0, champion1, super2, boss3.
+	Team                      uint32   // Current actor affiliation: source team0 friendly, default100 enemy.
+	NonCombat                 bool     // Source team0/dummy; still spawned for native cinematic scripts.
+	CanPass                   bool     // NOTI 29 trailing byte (0x1434e2e27 -> [entry+0x48] -> 0x143c68960 SetCanPass); room gates open even while alive (0x143df87e6).
+	SourceTail                [2]int32 // Map row fields6/7, retained separately from spawn count.
+	SpawnX                    int32    `json:"-"` // Map [monster] X coordinate; local only, not written to NOTI 29.
+	HalloweenWispSeason       string   `json:"-"` // Local spawn provenance; not written to NOTI 29.
+	CampfireEmber             bool     `json:"-"` // Local Event 157 EventObject (500000292) marker; not written to NOTI 29.
+	SpecialPassiveObject      bool     // NOTI 29 byte [rbp-0x7c] -> [entry+0x18]; attaches monster to [special passive object] (0x143b68a20).
+	SpecialPassiveObjectIndex int8     // NOTI 29 int8 [rbp-0x7d] -> [entry+0x1c]; 0-based [special passive object] index when SpecialPassiveObject is true (wire default -1 = 0xFF).
 }
 type StartMapState struct {
 	Position  [2]byte
@@ -403,7 +405,13 @@ func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byt
 		p = add32(p, m.SourceIndex)
 		p = add16(p, m.Entity)
 		p = add32(p, m.Template)
-		p = append(p, m.Level, m.Rank, 0, 0, 255)
+		var spoFlag byte
+		spoIndex := byte(0xFF)
+		if m.SpecialPassiveObject {
+			spoFlag = 1
+			spoIndex = byte(m.SpecialPassiveObjectIndex)
+		}
+		p = append(p, m.Level, m.Rank, 0, spoFlag, spoIndex)
 		p = add32(p, m.Team)
 		var canPass byte
 		if m.CanPass {

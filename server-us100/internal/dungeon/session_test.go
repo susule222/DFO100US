@@ -244,3 +244,89 @@ func TestFixedMonstersArbitraryNonNegativeTeams(t *testing.T) {
 		t.Fatalf("negative monster team err = %v, want unresolved monster team", err)
 	}
 }
+
+func TestFixedMonstersSpecialPassiveObjectAndElevatorRoomClear(t *testing.T) {
+	// Models SuspiciousVillage Q3352 elevator map 3352_76384.map:
+	// an off-screen Goblin (Template=1) + [special passive object] 1112 spawning Cyclops (56716, Lv.49).
+	cells := []pvf.Token{
+		{Type: 3, Text: "[monster]"},
+		{Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 0, Value: 0},
+		{Type: 0, Value: 424}, {Type: 0, Value: -364}, {Type: 0, Value: 0},
+		{Type: 0, Value: 1}, {Type: 0, Value: 1},
+		{Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+		{Type: 3, Text: "[special passive object]"},
+		{Type: 0, Value: 1112}, {Type: 0, Value: 200}, {Type: 0, Value: 197}, {Type: 0, Value: 0}, {Type: 0, Value: 1},
+		{Type: 6, Text: "[monster]"},
+		{Type: 0, Value: 56716}, {Type: 0, Value: 49}, {Type: 0, Value: 5}, {Type: 0, Value: 5}, {Type: 0, Value: -1},
+	}
+	monsters, err := fixedMonsters(catalog.ScriptRecord{Cells: cells}, 50)
+	if err != nil {
+		t.Fatalf("fixedMonsters failed: %v", err)
+	}
+	if len(monsters) != 2 {
+		t.Fatalf("len(monsters) = %d, want 2", len(monsters))
+	}
+	goblin, cyclops := monsters[0], monsters[1]
+	if goblin.Template != 1 || goblin.SpecialPassiveObject {
+		t.Fatalf("unexpected base goblin row: %+v", goblin)
+	}
+	if cyclops.Template != 56716 || cyclops.Level != 49 || cyclops.Rank != 0 || cyclops.Team != 100 ||
+		!cyclops.SpecialPassiveObject || cyclops.SpecialPassiveObjectIndex != 0 {
+		t.Fatalf("unexpected SPO cyclops row: %+v", cyclops)
+	}
+
+	// Verify elevator room clear semantics: RoomCleared stays false while off-screen Goblin lives,
+	// even after Cyclops is killed, and clears once Die.act destroys Goblin (killer=0xFFFF).
+	s := &Session{Loaded: true, Monsters: monsters, Dead: map[uint16]bool{}}
+	if s.RoomCleared() {
+		t.Fatal("elevator room cleared while gate-keeper goblin is alive")
+	}
+	if ok, err := s.ConfirmDeath(uint32(cyclops.Entity), 1, 1); !ok || err != nil {
+		t.Fatalf("ConfirmDeath cyclops = (%t, %v), want (true, nil)", ok, err)
+	}
+	if s.RoomCleared() {
+		t.Fatal("elevator room cleared before goblin was destroyed by Die.act")
+	}
+	if ok, err := s.ConfirmDeath(uint32(goblin.Entity), 65535, 1); !ok || err != nil {
+		t.Fatalf("ConfirmDeath goblin = (%t, %v), want (true, nil)", ok, err)
+	}
+	if !s.RoomCleared() {
+		t.Fatal("elevator room did not clear after goblin death")
+	}
+
+	// Multi-SPO indexing: index 0 ([hellparty]) and index 1 ([item]) must advance spoIdx
+	// so index 2 ([monster]) carries SpecialPassiveObjectIndex == 2.
+	multiCells := []pvf.Token{
+		{Type: 3, Text: "[monster]"},
+		{Type: 0, Value: 61228}, {Type: 0, Value: 1}, {Type: 0, Value: 0},
+		{Type: 0, Value: 500}, {Type: 0, Value: 250}, {Type: 0, Value: 0},
+		{Type: 0, Value: 1}, {Type: 0, Value: 1},
+		{Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+		{Type: 3, Text: "[special passive object]"},
+		{Type: 0, Value: 109054514}, {Type: 0, Value: 300}, {Type: 0, Value: 300}, {Type: 0, Value: 0}, {Type: 0, Value: 1},
+		{Type: 6, Text: "[hellparty]"},
+		{Type: 0, Value: 225}, {Type: 0, Value: 50}, {Type: 0, Value: 1},
+		{Type: 6, Text: "[/hellparty]"},
+		{Type: 0, Value: 9019}, {Type: 0, Value: 400}, {Type: 0, Value: 220}, {Type: 0, Value: 0}, {Type: 0, Value: 1},
+		{Type: 6, Text: "[item]"},
+		{Type: 0, Value: 100}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 0, Value: -1},
+		{Type: 0, Value: 9020}, {Type: 0, Value: 600}, {Type: 0, Value: 220}, {Type: 0, Value: 0}, {Type: 0, Value: 1},
+		{Type: 6, Text: "[monster]"},
+		{Type: 0, Value: 62014}, {Type: 0, Value: 49}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 0, Value: -1},
+	}
+	multi, err := fixedMonsters(catalog.ScriptRecord{Cells: multiCells}, 50)
+	if err != nil {
+		t.Fatalf("fixedMonsters multi SPO failed: %v", err)
+	}
+	if len(multi) != 2 || !multi[1].SpecialPassiveObject || multi[1].SpecialPassiveObjectIndex != 2 || multi[1].Template != 62014 {
+		t.Fatalf("unexpected multi SPO monsters: %+v", multi)
+	}
+	// Optional crate SPO monster must not block room clear when only the normal monster dies.
+	optionalRoom := &Session{Loaded: true, Monsters: multi, Dead: map[uint16]bool{}}
+	if ok, err := optionalRoom.ConfirmDeath(uint32(multi[0].Entity), 1, 1); !ok || err != nil {
+		t.Fatalf("ConfirmDeath normal mob = (%t, %v), want (true, nil)", ok, err)
+	}
+	if !optionalRoom.RoomCleared() {
+		t.Fatal("optional SPO monster blocked room clear despite crate remaining unbroken")
+	}
+}
