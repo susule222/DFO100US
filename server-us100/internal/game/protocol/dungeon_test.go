@@ -372,3 +372,26 @@ func TestStartMapUS100SpecialPassiveObjectAttachment(t *testing.T) {
 		t.Fatalf("row 2 SPO flags = %x, want 3200000102", got)
 	}
 }
+
+func TestStartMapUS100LayerReturnRevisitLayout(t *testing.T) {
+	body, err := StartMapUS100(StartMapState{
+		Position:  [2]byte{3, 2},
+		LayerMode: 2,
+		Revisit:   true,
+		Seed:      0x11223344,
+		Map:       53654,
+	})
+	if err != nil {
+		t.Fatalf("StartMapUS100 revisit failed: %v", err)
+	}
+	want := []byte{
+		3, 2, 2,
+		0x44, 0x33, 0x22, 0x11,
+		0, 0,
+		1, 0, 0, 0,
+		0, 0, 0,
+	}
+	if !bytes.Equal(body, want) {
+		t.Fatalf("StartMapUS100 revisit = %x (len=%d), want %x (len=%d)", body, len(body), want, len(want))
+	}
+}

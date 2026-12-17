@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dfolan/internal/catalog/pvf"
@@ -20,7 +21,7 @@ import (
 )
 
 const (
-	auctionAIWorkerInterval = 6 * time.Second
+	auctionAIWorkerInterval = 15 * time.Second
 	auctionAIBuyMinAgeSec   = 30
 	auctionAIBuyMaxPricePct = 120
 	auctionAICommissionBps  = 500
@@ -838,6 +839,7 @@ type townAuctionAIMarket struct {
 	tickSeq              int64
 	catTrends            map[uint16]int
 	tmplTrends           map[uint32]int
+	asyncPulsing         atomic.Bool
 }
 
 func newTownAuctionAIMarket(store *storage.Store, lootSvc *loot.Service, eqCat *inventory.EquipmentCatalog) *townAuctionAIMarket {
@@ -894,6 +896,37 @@ func (m *townAuctionAIMarket) templateTrendLocked(tmpl uint32) int {
 		m.tmplTrends[tmpl] = t
 	}
 	return t
+}
+
+// TriggerAsyncPulse refreshes a stale AI market asynchronously without stalling
+// player auction searches on background writes, except on the initial empty tick.
+func (m *townAuctionAIMarket) TriggerAsyncPulse(ctx context.Context, now time.Time, maxAge time.Duration) {
+	if m == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	m.mu.Lock()
+	isFirst := m.lastTickAt.IsZero()
+	stale := isFirst || now.Sub(m.lastTickAt) >= maxAge
+	m.mu.Unlock()
+	if !stale {
+		return
+	}
+	if isFirst {
+		_, _ = m.Tick(ctx, now)
+		return
+	}
+	if !m.asyncPulsing.CompareAndSwap(false, true) {
+		return
+	}
+	go func(tickNow time.Time) {
+		defer m.asyncPulsing.Store(false)
+		bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, _ = m.Tick(bgCtx, tickNow)
+	}(now)
 }
 
 // PulseIfStale advances the AI market immediately when maxAge has elapsed since the
@@ -1570,11 +1603,12 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 			return candidates[i].offer.ID < candidates[j].offer.ID
 		})
 		maxTrades := 4 + m.rng.Intn(7)
-		trades := 0
-		for _, cand := range candidates {
-			if trades >= maxTrades {
-				break
-			}
+		if maxTrades > len(candidates) {
+			maxTrades = len(candidates)
+		}
+		trades := make([]storage.BotAuctionTrade, 0, maxTrades)
+		tradeCandIdx := make([]int, 0, maxTrades)
+		for _, cand := range candidates[:maxTrades] {
 			o := cand.offer
 			buyerIdx := m.rng.Intn(effectiveSellerCount)
 			buyerBotID := auctionBotSellerBaseID - int64(buyerIdx)
@@ -1586,11 +1620,22 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 			if o.ItemKind != "equipment" && o.Count >= 20 {
 				qty = o.Count / 2
 			}
-			bought, rem, berr := m.store.BotBuyBotAuctionOffer(ctx, o.ID, buyerBotID, qty, nowSec)
-			if berr == nil && bought {
-				trades++
-				if rem == 0 {
-					botOffers[cand.idx].ID = 0
+			trades = append(trades, storage.BotAuctionTrade{
+				OfferID:    o.ID,
+				BuyerBotID: buyerBotID,
+				Qty:        qty,
+			})
+			tradeCandIdx = append(tradeCandIdx, cand.idx)
+		}
+		if results, berr := m.store.BotBuyBotAuctionOffersBatch(ctx, trades, nowSec); berr == nil {
+			for i, res := range results {
+				if !res.Bought {
+					continue
+				}
+				cIdx := tradeCandIdx[i]
+				o := botOffers[cIdx]
+				if res.Remaining == 0 {
+					botOffers[cIdx].ID = 0
 					botSellerCounts[o.Seller]--
 					botTemplates[o.Template]--
 					catCounts[auctionCategoryTop(o.Category)]--
@@ -1598,7 +1643,7 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 					activeBotCount--
 					totalOffers--
 				} else {
-					botOffers[cand.idx].Count = rem
+					botOffers[cIdx].Count = res.Remaining
 				}
 			}
 		}
@@ -1896,14 +1941,12 @@ func (m *townAuctionAIMarket) Tick(ctx context.Context, now time.Time) (int, err
 		leafCatCounts[chosen.Category]++
 	}
 
-	if len(toDelete) > 0 {
-		_, _ = m.store.DeleteTownAuctionBotOffers(ctx, toDelete)
-	}
 	m.lastTickAt = now
-	if len(toAdd) == 0 {
+	if len(toDelete) == 0 && len(toAdd) == 0 {
 		return 0, nil
 	}
-	return m.store.PutBotAuctionOffersWithLimit(ctx, toAdd, effectiveMarketLimit, botSellerLimit)
+	_, added, err := m.store.ReplaceBotAuctionOffersBatch(ctx, toDelete, toAdd, effectiveMarketLimit, botSellerLimit)
+	return added, err
 }
 
 func aiBotMerchantName(idx int) string {

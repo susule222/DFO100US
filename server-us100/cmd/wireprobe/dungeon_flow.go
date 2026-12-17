@@ -1321,18 +1321,30 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	} else if w.activeDungeonCatalog != nil && w.activeDungeonCatalog.Dungeons[w.activeDungeon.Definition.ID].ID != 0 {
 		source = w.activeDungeonCatalog
 	}
-	if moveReq.Layered && xy == [2]byte{w.activeDungeon.Room.X, w.activeDungeon.Room.Y} && w.activeDungeon.LayerStep < len(w.activeDungeon.Room.LayeredMaps) {
-		nextMapID := w.activeDungeon.Room.LayeredMaps[w.activeDungeon.LayerStep]
-		if _, ok := source.Maps[nextMapID]; !ok && w.dungeonPVF != nil {
-			if rec, err := w.dungeonPVF.lookupMap(nextMapID); err == nil {
-				cloned := *source
-				mapsCopy := make(map[uint32]catalog.ScriptRecord, len(source.Maps)+1)
-				for k, v := range source.Maps {
-					mapsCopy[k] = v
+	if moveReq.Layered && xy == [2]byte{w.activeDungeon.Room.X, w.activeDungeon.Room.Y} {
+		var nextMapID uint32
+		if w.activeDungeon.LayerStep < len(w.activeDungeon.Room.LayeredMaps) {
+			nextMapID = w.activeDungeon.Room.LayeredMaps[w.activeDungeon.LayerStep]
+		} else if w.activeDungeon.LayerStep > 0 {
+			for _, r := range w.activeDungeon.Maze.Rooms {
+				if [2]byte{r.X, r.Y} == xy {
+					nextMapID = r.Map
+					break
 				}
-				mapsCopy[nextMapID] = rec
-				cloned.Maps = mapsCopy
-				source = &cloned
+			}
+		}
+		if nextMapID != 0 {
+			if _, ok := source.Maps[nextMapID]; !ok && w.dungeonPVF != nil {
+				if rec, err := w.dungeonPVF.lookupMap(nextMapID); err == nil {
+					cloned := *source
+					mapsCopy := make(map[uint32]catalog.ScriptRecord, len(source.Maps)+1)
+					for k, v := range source.Maps {
+						mapsCopy[k] = v
+					}
+					mapsCopy[nextMapID] = rec
+					cloned.Maps = mapsCopy
+					source = &cloned
+				}
 			}
 		}
 	}
@@ -1367,8 +1379,12 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	// entry. Until the revisit path is measured, every room is sent as a first
 	// load, which is the shape the first room already uses.
 	var layerMode byte
+	var revisit bool
 	if next.LayerStep > w.activeDungeon.LayerStep {
 		layerMode = 1
+	} else if next.LayerStep < w.activeDungeon.LayerStep && next.Room.X == w.activeDungeon.Room.X && next.Room.Y == w.activeDungeon.Room.Y {
+		layerMode = 2
+		_, revisit = w.activeDungeon.Visited[next.Room.Map]
 	}
 	entryDir := 1
 	switch {
@@ -1379,7 +1395,11 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	case next.Room.X == w.activeDungeon.Room.X && next.Room.Y != w.activeDungeon.Room.Y:
 		entryDir = 0
 	}
-	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Seed: seed, Map: next.Room.Map, Monsters: w.appendAIAlliesForRoomWithContext(next.LivingMonsters(), entryDir, next.Definition.BasisLevel)})
+	var monsters []protocol.DungeonMonster
+	if !revisit {
+		monsters = w.appendAIAlliesForRoomWithContext(next.LivingMonsters(), entryDir, next.Definition.BasisLevel)
+	}
+	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Revisit: revisit, Seed: seed, Map: next.Room.Map, Monsters: monsters})
 	if e != nil {
 		return nil, nil, e
 	}

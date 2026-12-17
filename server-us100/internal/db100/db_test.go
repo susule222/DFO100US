@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
 )
 
 type row struct {
@@ -304,5 +306,264 @@ func TestImportSeed(t *testing.T) {
 	// Missing seed file is a no-op.
 	if err := db.ImportSeed(filepath.Join(dir, "missing.json")); err != nil {
 		t.Fatalf("missing seed: %v", err)
+	}
+}
+
+func TestMutateUndoRollback(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "undo.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.Put("t1", "k1", row{HP: 10, Tag: "orig"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put("t1", "k2", row{HP: 20, Tag: "keep"}); err != nil {
+		t.Fatal(err)
+	}
+
+	failErr := os.ErrPermission
+	err = db.Mutate(func(tx *Tx) error {
+		if err := tx.Put("t1", "k1", row{HP: 999, Tag: "dirty"}); err != nil {
+			return err
+		}
+		if err := tx.Put("t1", "k1", row{HP: 888, Tag: "dirty2"}); err != nil {
+			return err
+		}
+		tx.Delete("t1", "k2")
+		if err := tx.Put("t1", "k3", row{HP: 30, Tag: "new"}); err != nil {
+			return err
+		}
+		if err := tx.Put("t2", "n1", row{HP: 40, Tag: "newtable"}); err != nil {
+			return err
+		}
+		return failErr
+	})
+	if err != failErr {
+		t.Fatalf("mutate err = %v, want %v", err, failErr)
+	}
+
+	var got row
+	if ok, gerr := db.Get("t1", "k1", &got); gerr != nil || !ok || got.HP != 10 || got.Tag != "orig" {
+		t.Fatalf("k1 after rollback = (%v, %v, %+v)", ok, gerr, got)
+	}
+	if ok, gerr := db.Get("t1", "k2", &got); gerr != nil || !ok || got.HP != 20 || got.Tag != "keep" {
+		t.Fatalf("k2 after rollback = (%v, %v, %+v)", ok, gerr, got)
+	}
+	if ok, _ := db.Get("t1", "k3", nil); ok {
+		t.Fatal("k3 should be deleted on rollback")
+	}
+	if keys := db.Keys("t2"); len(keys) != 0 {
+		t.Fatalf("t2 keys = %v, want empty", keys)
+	}
+	if db.Revision() != 2 {
+		t.Fatalf("revision = %d, want 2", db.Revision())
+	}
+}
+
+func TestTableRevision(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(filepath.Join(dir, "tablerev.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.Put("a", "1", row{HP: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if db.TableRevision("a") != 1 || db.TableRevision("b") != 0 {
+		t.Fatalf("unexpected table revs: a=%d b=%d", db.TableRevision("a"), db.TableRevision("b"))
+	}
+	if err := db.Put("b", "1", row{HP: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if db.TableRevision("a") != 1 || db.TableRevision("b") != 1 {
+		t.Fatalf("writing b touched a: a=%d b=%d", db.TableRevision("a"), db.TableRevision("b"))
+	}
+	if err := db.Mutate(func(tx *Tx) error {
+		if tx.TableRevision("a") != 1 {
+			t.Fatalf("tx.TableRevision(a) = %d, want 1", tx.TableRevision("a"))
+		}
+		return tx.Put("a", "2", row{HP: 3})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if db.TableRevision("a") != 2 {
+		t.Fatalf("a rev = %d, want 2", db.TableRevision("a"))
+	}
+}
+
+func TestWALDurabilityAcrossCrash(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "walcrash.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put("characters", "1", row{HP: 100, Tag: "base"}); err != nil {
+		t.Fatal(err)
+	}
+	// Long debounce so background compaction does not run before we copy the uncompacted WAL.
+	if err := db.EnableWAL(10*time.Second, 20*time.Second); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Put("characters", "1", row{HP: 250, Tag: "wal1"}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Mutate(func(tx *Tx) error {
+		if err := tx.Put("characters", "2", row{HP: 300, Tag: "wal2"}); err != nil {
+			return err
+		}
+		tx.Delete("characters", "1")
+		return tx.Put("characters", "1", row{HP: 275, Tag: "wal3"})
+	}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+
+	// Copy main DB + WAL to simulate an ungraceful process termination without Close().
+	crashDir := t.TempDir()
+	crashPath := filepath.Join(crashDir, "crashed.db")
+	mainBytes, err := os.ReadFile(path)
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	walBytes, err := os.ReadFile(path + "-wal")
+	if err != nil || len(walBytes) == 0 {
+		db.Close()
+		t.Fatalf("expected non-empty WAL: err=%v len=%d", err, len(walBytes))
+	}
+	// Append a partial truncated trailing line without '\n' to simulate a mid-write crash.
+	walBytes = append(walBytes, []byte(`{"r":999,"ops":[{"t":"characters","k":"3"`)...)
+	if err := os.WriteFile(crashPath, mainBytes, 0o644); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(crashPath+"-wal", walBytes, 0o644); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	recovered, err := Open(crashPath)
+	if err != nil {
+		t.Fatalf("recover crashed WAL: %v", err)
+	}
+	defer recovered.Close()
+	if _, err := os.Stat(crashPath + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("expected WAL file removed after replay compaction, stat err=%v", err)
+	}
+	var got row
+	if ok, gerr := recovered.Get("characters", "1", &got); gerr != nil || !ok || got.HP != 275 || got.Tag != "wal3" {
+		t.Fatalf("char 1 after recovery = (%v, %v, %+v)", ok, gerr, got)
+	}
+	if ok, gerr := recovered.Get("characters", "2", &got); gerr != nil || !ok || got.HP != 300 || got.Tag != "wal2" {
+		t.Fatalf("char 2 after recovery = (%v, %v, %+v)", ok, gerr, got)
+	}
+	if ok, _ := recovered.Get("characters", "3", nil); ok {
+		t.Fatal("partial trailing WAL line should not have been applied")
+	}
+}
+
+func TestWALBackgroundCompaction(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "walbg.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnableWAL(30*time.Millisecond, 100*time.Millisecond); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Put("t", "k", row{HP: 555, Tag: "bg"}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	compacted := false
+	for time.Now().Before(deadline) {
+		st, serr := os.Stat(path + "-wal")
+		if serr == nil && st.Size() == 0 {
+			compacted = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	db.Close()
+	if !compacted {
+		t.Fatal("expected background WAL compaction to truncate -wal")
+	}
+	if _, err := os.Stat(path + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("expected Close to remove empty -wal: %v", err)
+	}
+	db2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	var got row
+	if ok, gerr := db2.Get("t", "k", &got); gerr != nil || !ok || got.HP != 555 {
+		t.Fatalf("after bg compact + reopen = (%v, %v, %+v)", ok, gerr, got)
+	}
+}
+
+func seedBenchmarkDB(b *testing.B, useWAL bool) *DB {
+	b.Helper()
+	path := filepath.Join(b.TempDir(), "bench.db")
+	db, err := Open(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Mutate(func(tx *Tx) error {
+		for i := 0; i < 12000; i++ {
+			if err := tx.Put("us224_town_auction_offers", strconv.Itoa(i+1), row{HP: i, Tag: "auction-offer-payload-sample"}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		db.Close()
+		b.Fatal(err)
+	}
+	if useWAL {
+		if err := db.EnableWAL(250*time.Millisecond, 2*time.Second); err != nil {
+			db.Close()
+			b.Fatal(err)
+		}
+	}
+	return db
+}
+
+func BenchmarkMutateLargeDB_SyncSnapshot(b *testing.B) {
+	db := seedBenchmarkDB(b, false)
+	defer db.Close()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := db.Mutate(func(tx *Tx) error {
+			return tx.Put("characters", "48", row{HP: i, Tag: "bench"})
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMutateLargeDB_WAL(b *testing.B) {
+	db := seedBenchmarkDB(b, true)
+	defer db.Close()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := db.Mutate(func(tx *Tx) error {
+			return tx.Put("characters", "48", row{HP: i, Tag: "bench"})
+		}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

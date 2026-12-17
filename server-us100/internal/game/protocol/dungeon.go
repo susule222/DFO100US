@@ -322,6 +322,7 @@ type DungeonMonster struct {
 type StartMapState struct {
 	Position  [2]byte
 	LayerMode byte
+	Revisit   bool
 	Seed, Map uint32
 	Monsters  []DungeonMonster
 }
@@ -341,6 +342,10 @@ func StartMapUS100(s StartMapState) ([]byte, error) {
 	p = add32(p, s.Seed)
 	p = append(p, 0, 0)
 	p = add32(p, 1)
+	if s.Revisit {
+		p = append(p, 0)            // Revisit flag 0 (0x1434e2c5f -> 0x1434e32ad; 0x143b6494e reuses cached CMap; 0x1434e3d2a restores player visibility)
+		return append(p, 0, 0), nil // No extra groups (0x1434e32f3); solo party slot 0 (0x1434e33bb).
+	}
 	p = append(p, 1) // First load of this room
 	p = add32(p, s.Map)
 	// US100 reads two u16 fields and one byte before the source map index.

@@ -223,6 +223,7 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 func (w *worldSession) ensureTownAILocked() *townAIManager {
 	st := w.aiState()
 	if st.townAI != nil {
+		st.townAI.SetChannelContext(w.channelCtx)
 		return st.townAI
 	}
 	var eqCat *inventory.EquipmentCatalog
@@ -230,6 +231,7 @@ func (w *worldSession) ensureTownAILocked() *townAIManager {
 		eqCat = w.characters.Equipment
 	}
 	st.townAI = newTownAIManager(eqCat, w.professions, time.Now().UnixNano())
+	st.townAI.SetChannelContext(w.channelCtx)
 	return st.townAI
 }
 
@@ -266,16 +268,24 @@ func (w *worldSession) aiPolicy() events.AIPolicy {
 }
 
 func extractAreaPOIs(a catalog.WorldArea) []townAreaPOI {
+	return extractAreaPOIsWithCatalog(a, nil)
+}
+
+func isSeriaWorldArea(a catalog.WorldArea) bool {
+	return a.SeriaReturnWarp || strings.Contains(strings.ToLower(a.MapPath), "seria")
+}
+
+func extractAreaPOIsWithCatalog(a catalog.WorldArea, cat *catalog.WorldCatalog) []townAreaPOI {
 	var pois []townAreaPOI
-	addUnique := func(x, y uint16, kind byte) {
+	addUnique := func(poi townAreaPOI) {
 		for _, existing := range pois {
-			dx := int32(existing.X) - int32(x)
-			dy := int32(existing.Y) - int32(y)
+			dx := int32(existing.X) - int32(poi.X)
+			dy := int32(existing.Y) - int32(poi.Y)
 			if dx*dx+dy*dy < 35*35 {
 				return
 			}
 		}
-		pois = append(pois, townAreaPOI{X: x, Y: y, Kind: kind})
+		pois = append(pois, poi)
 	}
 
 	cells := a.Map.Cells
@@ -290,7 +300,7 @@ func extractAreaPOIs(a catalog.WorldArea) []townAreaPOI {
 		}
 		if cells[i].Type == 0 && cells[i+1].Type == 6 && cells[i+2].Type == 0 && cells[i+3].Type == 0 && cells[i+4].Type == 0 {
 			nx, ny := clampPointToWalkable(a.Walkable, cells[i+2].Value, cells[i+3].Value+32, nil)
-			addUnique(nx, ny, 1)
+			addUnique(townAreaPOI{X: nx, Y: ny, Kind: 1})
 			i += 4
 		}
 	}
@@ -302,7 +312,8 @@ func extractAreaPOIs(a catalog.WorldArea) []townAreaPOI {
 		}
 		px := b[0] + b[2]/2
 		py := b[1] + b[3]/2
-		cx, cy := clampPointToWalkable(a.Walkable, px, py, nil)
+		trigX, trigY := clampPointToWalkable(a.Walkable, px, py, nil)
+		cx, cy := trigX, trigY
 		idx, ix, iy := nearestWalkableRectIndex(a.Walkable, int32(cx), int32(cy))
 		if idx >= 0 {
 			r := a.Walkable[idx]
@@ -322,7 +333,51 @@ func extractAreaPOIs(a catalog.WorldArea) []townAreaPOI {
 			}
 			cx, cy = clampPointToWalkable(a.Walkable, ix+dx, iy+dy, nil)
 		}
-		addUnique(cx, cy, 2)
+		poi := townAreaPOI{
+			X:       cx,
+			Y:       cy,
+			Kind:    2,
+			PortalX: trigX,
+			PortalY: trigY,
+		}
+		if cat != nil {
+			if dest, ok := cat.Areas[catalog.AreaKey(portal.Town, portal.Area)]; ok && len(dest.Walkable) > 0 && !isSeriaWorldArea(dest) {
+				destX, destY := clampPointToWalkable(dest.Walkable, dest.Walkable[0][0]+dest.Walkable[0][2]/2, dest.Walkable[0][1]+dest.Walkable[0][3]/2, nil)
+				for _, ret := range dest.Portals {
+					if ret.Town == a.Town && ret.Area == a.Area && (ret.Bounds[2] > 0 || ret.Bounds[3] > 0) {
+						rpx := ret.Bounds[0] + ret.Bounds[2]/2
+						rpy := ret.Bounds[1] + ret.Bounds[3]/2
+						rx, ry := clampPointToWalkable(dest.Walkable, rpx, rpy, nil)
+						ridx, rix, riy := nearestWalkableRectIndex(dest.Walkable, int32(rx), int32(ry))
+						if ridx >= 0 {
+							rr := dest.Walkable[ridx]
+							rdx := rr[0] + rr[2]/2 - rix
+							rdy := rr[1] + rr[3]/2 - riy
+							if rdx > 40 {
+								rdx = 40
+							} else if rdx < -40 {
+								rdx = -40
+							}
+							if rdy > 20 {
+								rdy = 20
+							} else if rdy < -20 {
+								rdy = -20
+							}
+							destX, destY = clampPointToWalkable(dest.Walkable, rix+rdx, riy+rdy, nil)
+						} else {
+							destX, destY = rx, ry
+						}
+						break
+					}
+				}
+				poi.CanCrossMap = true
+				poi.DestTown = portal.Town
+				poi.DestArea = portal.Area
+				poi.DestX = destX
+				poi.DestY = destY
+			}
+		}
+		addUnique(poi)
 	}
 	return pois
 }
@@ -332,7 +387,7 @@ func (w *worldSession) ensureAreaPOIsLocked(mgr *townAIManager, town, area uint3
 		return
 	}
 	if a, ok := w.service.Catalog.Areas[catalog.AreaKey(town, area)]; ok {
-		mgr.SetAreaPOIs(town, area, extractAreaPOIs(a))
+		mgr.SetAreaPOIs(town, area, extractAreaPOIsWithCatalog(a, &w.service.Catalog))
 	}
 }
 

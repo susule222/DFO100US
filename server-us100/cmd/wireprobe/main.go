@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -35,11 +36,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -1247,18 +1250,15 @@ func main() {
 			}
 		}()
 	}
-	f, err := os.OpenFile(filepath.Join(*dir, "events.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	evLogger, err := newAsyncEventLogger(filepath.Join(*dir, "events.jsonl"))
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer f.Close()
-	var mu sync.Mutex
-	event := func(v map[string]any) {
-		mu.Lock()
-		defer mu.Unlock()
-		v["time"] = time.Now().UTC().Format(time.RFC3339Nano)
-		if err := json.NewEncoder(f).Encode(v); err != nil {
-			log.Print(err)
+	defer evLogger.Close()
+	event := evLogger.Log
+	if characters != nil && characters.Store != nil {
+		if werr := characters.Store.Database().EnableWAL(300*time.Millisecond, 2*time.Second); werr != nil {
+			log.Printf("db100 WAL enable failed (using sync flush): %v", werr)
 		}
 	}
 	var pluginBackend *wirePluginBackend
@@ -1420,7 +1420,7 @@ func main() {
 	if townAuctionAIEnabled && characters != nil && characters.Store != nil {
 		auctionAIMarket = newTownAuctionAIMarket(characters.Store, lootService, characters.Equipment)
 		auctionAIMarket.SetPolicyPath(aiPolicyPath)
-		aiCtx, aiCancel := context.WithCancel(context.Background())
+		aiCtx, aiCancel := context.WithCancel(subCtx)
 		defer aiCancel()
 		startTownAuctionAIWorker(aiCtx, auctionAIMarket)
 		log.Printf("town auction AI dummy market active (items=%d, 5%% commission, 1%% deposit)", len(auctionAIMarket.catalog.items))
@@ -1645,6 +1645,37 @@ func main() {
 			}
 			return e
 		}
+		sendOutboundBatch := func(plan []outboundPacket) error {
+			if len(plan) == 0 {
+				return nil
+			}
+			if len(plan) == 1 {
+				return sendPayload(plan[0].Kind, plan[0].ID, plan[0].Payload)
+			}
+			batch := make([]network.OutboundPacket, len(plan))
+			for i, p := range plan {
+				batch[i] = network.OutboundPacket{
+					Name:    p.Name,
+					Kind:    p.Kind,
+					ID:      p.ID,
+					Payload: p.Payload,
+				}
+			}
+			e := netSess.SendBatch(batch, nil)
+			if e != nil {
+				event(map[string]any{"kind": "response_write_error", "peer": peer, "error": e.Error()})
+			}
+			return e
+		}
+		sendPlanLogged := func(plan []outboundPacket) bool {
+			if sendOutboundBatch(plan) != nil {
+				return false
+			}
+			for _, p := range plan {
+				event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+			}
+			return true
+		}
 		publishSnap()
 		if pluginBackend != nil && pluginHost != nil {
 			pluginSessionID = pluginBackend.register(sendPayloadRaw, sessionSnap)
@@ -1681,15 +1712,14 @@ func main() {
 						if !bootstrappedAtomic.Load() {
 							continue
 						}
-						for _, pkt := range worldState.tickTownAIMovement(nowTick) {
-							if err := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
-								return
-							}
+						if sendOutboundBatch(worldState.tickTownAIMovement(nowTick)) != nil {
+							return
 						}
 					}
 				}
 			}()
 		}
+		connReader := bufio.NewReaderSize(c, 32*1024)
 		var notice chan struct{}
 		var input <-chan gmInput
 		if *gmDir != "" {
@@ -1697,14 +1727,14 @@ func main() {
 			stop := make(chan struct{})
 			defer close(stop)
 			defer gm.bind(notice, 0, 0)
-			input = gmReadFrames(c, stop)
+			input = gmReadFrames(connReader, stop)
 		}
 		for {
 			publishSnap()
 			var frame wire.Frame
 			var err error
 			if input == nil {
-				frame, err = wire.ReadClient(c)
+				frame, err = wire.ReadClient(connReader)
 			} else {
 				select {
 				case <-notice:
@@ -1822,11 +1852,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -1845,11 +1872,8 @@ func main() {
 					continue
 				}
 				worldState.role = saved
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -1862,11 +1886,8 @@ func main() {
 					event(map[string]any{"kind": "expand_inventory_refused", "character_id": selectedCharacterID, "reason": err.Error()})
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -1882,11 +1903,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -1902,11 +1920,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -1924,11 +1939,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -1941,11 +1953,8 @@ func main() {
 					event(map[string]any{"kind": "npc_shop_buyback_list_error", "character_id": selectedCharacterID, "reason": err.Error()})
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -1963,11 +1972,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -1985,11 +1991,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2007,11 +2010,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2029,11 +2029,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2049,11 +2046,8 @@ func main() {
 					continue
 				}
 				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2088,11 +2082,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2110,11 +2101,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2135,11 +2123,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2154,11 +2139,8 @@ func main() {
 					event(map[string]any{"kind": "event_514_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2173,11 +2155,8 @@ func main() {
 					event(map[string]any{"kind": "event_599_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2192,11 +2171,8 @@ func main() {
 					event(map[string]any{"kind": "event_320_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2299,11 +2275,8 @@ func main() {
 					}
 				}
 				worldState.role = saved
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2322,11 +2295,8 @@ func main() {
 					continue
 				}
 				worldState.role = saved
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2345,11 +2315,8 @@ func main() {
 					continue
 				}
 				worldState.role = saved
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2372,11 +2339,8 @@ func main() {
 					continue
 				}
 				worldState.role = saved
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2510,11 +2474,8 @@ func main() {
 				}
 				worldState.role = saved
 				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2531,11 +2492,8 @@ func main() {
 				}
 				worldState.role = saved
 				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2612,11 +2570,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2629,11 +2584,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2646,11 +2598,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2663,11 +2612,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2680,11 +2626,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -2697,11 +2640,8 @@ func main() {
 					}
 					continue
 				}
-				for _, p := range plan {
-					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
-						return
-					}
-					event(map[string]any{"kind": p.Name, "id": p.ID, "character_id": selectedCharacterID})
+				if !sendPlanLogged(plan) {
+					return
 				}
 				continue
 			}
@@ -5357,6 +5297,21 @@ func main() {
 			}
 		}
 	}
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	var shuttingDown atomic.Bool
+	go func() {
+		<-sigCh
+		shuttingDown.Store(true)
+		cancelSub()
+		for _, cl := range listeners {
+			if cl.listener != nil {
+				_ = cl.listener.Close()
+			}
+		}
+	}()
+
 	var wg sync.WaitGroup
 	for _, cl := range listeners {
 		cl := cl
@@ -5366,7 +5321,9 @@ func main() {
 			for {
 				c, err := cl.listener.Accept()
 				if err != nil {
-					log.Print("accept error on channel ", cl.id, ": ", err)
+					if !shuttingDown.Load() {
+						log.Print("accept error on channel ", cl.id, ": ", err)
+					}
 					return
 				}
 				go serveConn(c, cl.serverID, cl.id, cl.name, cl.banner)

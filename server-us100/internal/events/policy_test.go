@@ -113,3 +113,93 @@ func TestBattlePassScheduleResolveWindow(t *testing.T) {
 		t.Fatalf("invalid date ResolveWindow = (%d,%d), want defaults", gs, ge)
 	}
 }
+
+func TestPolicyStatCacheReloadAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.json")
+	aiPath := filepath.Join(dir, "ai_policy.json")
+
+	p1 := DefaultActive()
+	p1.ExpMultiplier = 2.0
+	raw1, _ := json.Marshal(p1)
+	if err := os.WriteFile(path, raw1, 0600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-5 * time.Second)
+	_ = os.Chtimes(path, past, past)
+
+	got, err := Load(path)
+	if err != nil || got.ExpMultiplier != 2.0 {
+		t.Fatalf("initial Load = (%v, %v)", got.ExpMultiplier, err)
+	}
+	// Hit cache (no read/parse):
+	got, err = Load(path)
+	if err != nil || got.ExpMultiplier != 2.0 {
+		t.Fatalf("cached Load = (%v, %v)", got.ExpMultiplier, err)
+	}
+
+	// Modify file content with same byte length and newer mtime -> must reload cleanly.
+	p2 := p1
+	p2.ExpMultiplier = 3.5
+	raw2, _ := json.Marshal(p2)
+	if err := os.WriteFile(path, raw2, 0600); err != nil {
+		t.Fatal(err)
+	}
+	newer := past.Add(2 * time.Second)
+	_ = os.Chtimes(path, newer, newer)
+	got, err = Load(path)
+	if err != nil || got.ExpMultiplier != 3.5 {
+		t.Fatalf("reloaded Load = (%v, %v), want 3.5", got.ExpMultiplier, err)
+	}
+
+	// Remove file -> cache invalidated, returns Neutral().
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Load(path)
+	if err != nil || got.ExpEventEnabled {
+		t.Fatalf("removed Load = (%+v, %v), want Neutral", got, err)
+	}
+
+	// Verify AIPolicy cache reload as well.
+	a1 := DefaultAIPolicy()
+	a1.Auction.TargetListings = 1234
+	araw, _ := json.Marshal(a1)
+	if err := os.WriteFile(aiPath, araw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(aiPath, past, past)
+	agot, err := LoadAIPolicy(aiPath)
+	if err != nil || agot.Auction.TargetListings != 1234 {
+		t.Fatalf("initial LoadAIPolicy = (%d, %v)", agot.Auction.TargetListings, err)
+	}
+	a1.Auction.TargetListings = 4321
+	araw2, _ := json.Marshal(a1)
+	if err := os.WriteFile(aiPath, araw2, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(aiPath, newer, newer)
+	agot, err = LoadAIPolicy(aiPath)
+	if err != nil || agot.Auction.TargetListings != 4321 {
+		t.Fatalf("reloaded LoadAIPolicy = (%d, %v), want 4321", agot.Auction.TargetListings, err)
+	}
+}
+
+func BenchmarkLoadAIPolicy_Cached(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "ai_policy.json")
+	raw, _ := json.Marshal(DefaultAIPolicy())
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		b.Fatal(err)
+	}
+	past := time.Now().Add(-5 * time.Second)
+	_ = os.Chtimes(path, past, past)
+	if _, err := LoadAIPolicy(path); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := LoadAIPolicy(path); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

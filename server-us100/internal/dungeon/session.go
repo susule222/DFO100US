@@ -435,12 +435,30 @@ func (s *Session) MoveWithMode(c catalog.DungeonCatalog, target [2]byte, layered
 	next := *s
 	if layered && target == [2]byte{s.Room.X, s.Room.Y} {
 		// Flashback/event [CHANGE MAP] layered transitions advance even while
-		// scenery combat monsters remain alive in the previous layer.
-		if s.LayerStep >= len(s.Room.LayeredMaps) {
+		// scenery combat monsters remain alive in the previous layer, and a final
+		// [CHANGE MAP] returns from the layered overlay back to the base room.
+		if s.LayerStep < len(s.Room.LayeredMaps) {
+			next.LayerStep = s.LayerStep + 1
+			next.Room.Map = s.Room.LayeredMaps[s.LayerStep]
+		} else if s.LayerStep > 0 {
+			// Return from the final layered flashback/cutscene map back to the base
+			// room (e.g. D148 Q3444 Prison1: 53654 -> 53662 -> 53654).
+			var baseRoom *catalog.DungeonRoom
+			for _, r := range s.Maze.Rooms {
+				if [2]byte{r.X, r.Y} == target {
+					v := r
+					baseRoom = &v
+					break
+				}
+			}
+			if baseRoom == nil {
+				return nil, fmt.Errorf("target absent from source maze")
+			}
+			next.Room = *baseRoom
+			next.LayerStep = 0
+		} else {
 			return nil, fmt.Errorf("no remaining layered map for room")
 		}
-		next.LayerStep = s.LayerStep + 1
-		next.Room.Map = s.Room.LayeredMaps[s.LayerStep]
 	} else {
 		if !s.Definition.MoveEvenEnemy && !s.RoomCleared() {
 			return nil, fmt.Errorf("current room not loaded or still has live enemies")

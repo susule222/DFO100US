@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"dfolan/internal/catalog"
+	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/character"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
@@ -856,5 +857,99 @@ func TestDungeon51HamelinQ3344MultiBossMazeEntryAndClear(t *testing.T) {
 	}
 	if err := dungeon.CheckEntryRoute(*overlayFree, overlayFree.Dungeons[51], *chosenFree); err != nil {
 		t.Fatalf("CheckEntryRoute(D51, free) failed: %v", err)
+	}
+}
+
+func TestMoveDungeonRoomLayeredFlashbackReturnEmitsLayerMode2Revisit(t *testing.T) {
+	w, _ := setupScenarioTestWorld(t, 60, nil, 0)
+	dcat := catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{
+			148: {
+				ID:         148,
+				BasisLevel: 56,
+				Mazes: []catalog.DungeonMaze{{
+					Index: 3,
+					Quest: 3444,
+					Start: [2]byte{3, 1},
+					Boss:  [2]byte{3, 2},
+					Rooms: []catalog.DungeonRoom{
+						{X: 3, Y: 1, Map: 53653},
+						{X: 3, Y: 2, Map: 53654, Boss: true, LayeredMaps: []uint32{53662}},
+					},
+				}},
+			},
+		},
+		Maps: map[uint32]catalog.ScriptRecord{
+			53653: {},
+			53654: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 107004988}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 390}, {Type: 0, Value: 257}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[boss]"},
+				},
+			},
+			53662: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 65018}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 390}, {Type: 0, Value: 257}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+				},
+			},
+		},
+	}
+	w.dungeons = &dcat
+	sess, err := dungeon.Select(dcat, protocol.DungeonSelection{ID: 148}, 60, map[uint16]bool{3444: true})
+	if err != nil {
+		t.Fatalf("dungeon.Select(148): %v", err)
+	}
+	sess.Loaded = true
+	w.activeDungeon = sess
+
+	// Enter base boss room (3, 2) = 53654 (LayerMode=0, roomFlag=1).
+	moveBase := make([]byte, 144)
+	moveBase[0], moveBase[1], moveBase[10] = 3, 2, 0
+	next, _, err := w.moveDungeonRoom(moveBase)
+	if err != nil {
+		t.Fatalf("moveDungeonRoom -> 53654: %v", err)
+	}
+	next.Loaded = true
+	w.activeDungeon = next
+
+	// First layered [CHANGE MAP]: 53654 -> 53662 (LayerMode=1, roomFlag=1).
+	moveLayered := make([]byte, 144)
+	moveLayered[0], moveLayered[1], moveLayered[10] = 3, 2, 1
+	next, plan1, err := w.moveDungeonRoom(moveLayered)
+	if err != nil {
+		t.Fatalf("moveDungeonRoom layered #1 -> 53662: %v", err)
+	}
+	if next.Room.Map != 53662 || next.LayerStep != 1 {
+		t.Fatalf("after layered #1: map=%d step=%d, want 53662 step 1", next.Room.Map, next.LayerStep)
+	}
+	var noti1 []byte
+	for _, pkt := range plan1 {
+		if pkt.ID == 29 {
+			noti1 = pkt.Payload
+		}
+	}
+	if len(noti1) <= 14 || noti1[2] != 1 || noti1[13] != 1 {
+		t.Fatalf("layered #1 NOTI 29 unexpected: len=%d bytes[0..14]=%x, want LayerMode=1 roomFlag=1", len(noti1), noti1[:min(len(noti1), 14)])
+	}
+	next.Loaded = true
+	w.activeDungeon = next
+
+	// Second layered [CHANGE MAP]: 53662 -> base 53654 (LayerMode=2, roomFlag=0, len=16).
+	next, plan2, err := w.moveDungeonRoom(moveLayered)
+	if err != nil {
+		t.Fatalf("moveDungeonRoom layered #2 return -> 53654: %v", err)
+	}
+	if next.Room.Map != 53654 || next.LayerStep != 0 {
+		t.Fatalf("after layered #2: map=%d step=%d, want 53654 step 0", next.Room.Map, next.LayerStep)
+	}
+	var noti2 []byte
+	for _, pkt := range plan2 {
+		if pkt.ID == 29 {
+			noti2 = pkt.Payload
+		}
+	}
+	if len(noti2) != 16 || noti2[0] != 3 || noti2[1] != 2 || noti2[2] != 2 || noti2[13] != 0 || noti2[14] != 0 || noti2[15] != 0 {
+		t.Fatalf("layered #2 NOTI 29 = %x (len=%d), want 16-byte LayerMode=2 roomFlag=0", noti2, len(noti2))
 	}
 }

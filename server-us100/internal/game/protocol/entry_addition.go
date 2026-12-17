@@ -380,7 +380,7 @@ func UserInfoAdditionStatsWithSkillsUS100(actorID uint16, block EntryAdditionBlo
 	return UserInfoAdditionWithWornUS224(actorID, block, blob, skills, nil)
 }
 
-func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, blockBytes []byte, exp uint64, blob []byte, worn []ActorWornUS224) ([]byte, error) {
+func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, blockBytes []byte, exp uint64, blob []byte, worn []ActorWornUS224, equippedRunes []uint32) ([]byte, error) {
 	if actorID == 0 || actorID == 0xffff {
 		return nil, fmt.Errorf("invalid addition actor identity")
 	}
@@ -396,11 +396,17 @@ func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, blockBytes []
 	p = add32(p, uint32(len(blob)))
 	p = append(p, blob...)
 	p = append(p, 0) // actor status
-	return appendActorWornUS224(p, worn)
+	return appendActorWornWithRunesUS224(p, worn, equippedRunes)
 }
 
 func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224) ([]byte, error) {
-	p, err := userInfoAdditionHeaderAndGearUS224(1, actorID, block.bytes(), block.Experience, blob, worn)
+	return UserInfoAdditionWithWornAndRunesUS224(actorID, block, blob, skills, worn, nil)
+}
+
+// UserInfoAdditionWithWornAndRunesUS224 encodes NOTI 2 mode 1 including worn items
+// (avatars, equipment, insignia+gems, talismans) and up to 9 socketed rune IDs.
+func UserInfoAdditionWithWornAndRunesUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, equippedRunes []uint32) ([]byte, error) {
+	p, err := userInfoAdditionHeaderAndGearUS224(1, actorID, block.bytes(), block.Experience, blob, worn, equippedRunes)
 	if err != nil {
 		return nil, err
 	}
@@ -424,7 +430,12 @@ func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blo
 // Mode 3 reads a 29-byte fixed header block (mode3Bytes) before actorID and omits Mode 1's
 // 3-byte switching inventory header before the 0x143803050 / 0x143804430 / 0x143803410 sections.
 func UserInfoInspectMode3US224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, clubName string) ([]byte, error) {
-	p, err := userInfoAdditionHeaderAndGearUS224(3, actorID, block.mode3Bytes(), block.Experience, blob, worn)
+	return UserInfoInspectMode3WithRunesUS224(actorID, block, blob, skills, worn, nil, clubName)
+}
+
+// UserInfoInspectMode3WithRunesUS224 encodes NOTI 2 mode 3 with equipped talisman rune IDs.
+func UserInfoInspectMode3WithRunesUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, equippedRunes []uint32, clubName string) ([]byte, error) {
+	p, err := userInfoAdditionHeaderAndGearUS224(3, actorID, block.mode3Bytes(), block.Experience, blob, worn, equippedRunes)
 	if err != nil {
 		return nil, err
 	}

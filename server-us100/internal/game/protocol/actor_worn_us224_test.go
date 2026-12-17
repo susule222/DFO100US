@@ -234,3 +234,63 @@ func TestUserInfoInspectMode3US224Layout(t *testing.T) {
 		t.Fatalf("Mode 3 missing clubName string")
 	}
 }
+
+func TestActorWornWithInsigniaGemsTalismansAndRunes(t *testing.T) {
+	var stats [EntryStatBlobUS100Size]byte
+	gems := [FlagGemSocketCount]uint32{90053, 90023, 90033, 90073}
+	worn := []ActorWornUS224{
+		{Slot: 31, Template: 100380058, Upgrade: 7, FlagGems: gems},
+		{Slot: 33, Template: 100400736, RuneSockets: [3]byte{1, 3, 5}},
+		{Slot: 34, Template: 100400737, RuneSockets: [3]byte{1, 3, 5}},
+		{Slot: 35, Template: 100400738, RuneSockets: [3]byte{1, 3, 5}},
+	}
+	runes := []uint32{
+		10329448, 10329456, 10329452,
+		10329448, 10329456, 10329452,
+		10329448, 10329456, 10329452,
+		99999999, // extra 10th rune must be capped at 9
+	}
+
+	m1Base, err := UserInfoAdditionWithWornUS224(20032, EntryAdditionBlock{Level: 100}, stats[:], [2][]EntrySkill{}, worn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1Runes, err := UserInfoAdditionWithWornAndRunesUS224(20032, EntryAdditionBlock{Level: 100}, stats[:], [2][]EntrySkill{}, worn, runes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m1Runes) != len(m1Base)+9*4 {
+		t.Fatalf("Mode 1 with 9 runes len=%d, want %d (+36 bytes)", len(m1Runes), len(m1Base)+9*4)
+	}
+
+	m3Base, err := UserInfoInspectMode3US224(20032, EntryAdditionBlock{Level: 100}, stats[:], [2][]EntrySkill{}, worn, "TestClub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m3Runes, err := UserInfoInspectMode3WithRunesUS224(20032, EntryAdditionBlock{Level: 100}, stats[:], [2][]EntrySkill{}, worn, runes, "TestClub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m3Runes) != len(m3Base)+9*4 {
+		t.Fatalf("Mode 3 with 9 runes len=%d, want %d (+36 bytes)", len(m3Runes), len(m3Base)+9*4)
+	}
+
+	wantGems, ok := EncodeFlagGems(gems)
+	if !ok {
+		t.Fatal("EncodeFlagGems returned false")
+	}
+	if !bytes.Contains(m3Runes, wantGems[:]) {
+		t.Fatalf("Mode 3 missing encoded FlagGems %x", wantGems)
+	}
+	var wantRuneSeq [1 + 9*4]byte
+	wantRuneSeq[0] = 9
+	for i := 0; i < 9; i++ {
+		binary.LittleEndian.PutUint32(wantRuneSeq[1+i*4:], runes[i])
+	}
+	if !bytes.Contains(m3Runes, wantRuneSeq[:]) {
+		t.Fatalf("Mode 3 missing encoded 9-rune vector %x", wantRuneSeq)
+	}
+	if bytes.Contains(m3Runes, []byte{0x7f, 0x96, 0x98, 0x00}) { // 99999999 must not appear
+		t.Fatalf("Mode 3 included >9 rune")
+	}
+}

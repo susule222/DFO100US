@@ -879,7 +879,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 			}
 		}
 		if !own && query.Page == 0 && w.townAuctionAI != nil {
-			_, _ = w.townAuctionAI.PulseIfStale(ctx, time.Unix(nowSec, 0), 5*time.Second)
+			w.townAuctionAI.TriggerAsyncPulse(ctx, time.Unix(nowSec, 0), 5*time.Second)
 		}
 		eqCat := w.titleBookEquipmentCatalog()
 		if eqCat == nil && w.loot != nil {

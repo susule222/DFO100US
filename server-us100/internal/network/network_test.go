@@ -1,6 +1,7 @@
 package network
 
 import (
+	"bytes"
 	"context"
 	"dfolan/internal/game/dnfpb"
 	"dfolan/internal/game/wire"
@@ -261,6 +262,40 @@ func TestOutboundFilterAppliesToHandshakeAndSendBatch(t *testing.T) {
 	_ = conn.Close()
 	cancel()
 	wg.Wait()
+}
+
+type countingWriter struct {
+	writes int
+	buf    bytes.Buffer
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return w.buf.Write(p)
+}
+
+func TestWritePreparedCoalescesBatch(t *testing.T) {
+	pkts := []PreparedPacket{
+		{ID: 1, Frame: []byte("frame-one-")},
+		{ID: 2, Frame: []byte("frame-two-")},
+		{ID: 3, Frame: []byte("frame-three")},
+	}
+	var cw countingWriter
+	var seenIDs []uint16
+	if err := WritePrepared(&cw, pkts, func(p PreparedPacket) {
+		seenIDs = append(seenIDs, p.ID)
+	}); err != nil {
+		t.Fatalf("WritePrepared: %v", err)
+	}
+	if cw.writes != 1 {
+		t.Fatalf("write syscalls = %d, want 1", cw.writes)
+	}
+	if got := cw.buf.String(); got != "frame-one-frame-two-frame-three" {
+		t.Fatalf("coalesced payload = %q", got)
+	}
+	if len(seenIDs) != 3 || seenIDs[0] != 1 || seenIDs[2] != 3 {
+		t.Fatalf("sent callback IDs = %v", seenIDs)
+	}
 }
 
 func TestStaticBannerOverrideExtractsSessionKeys(t *testing.T) {

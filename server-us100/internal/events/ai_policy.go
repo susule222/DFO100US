@@ -1,9 +1,7 @@
 package events
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
 )
 
 // AuctionAIPolicy configures background Auction Hall AI sellers and buyers.
@@ -87,23 +85,14 @@ func (p AIPolicy) Signature() string {
 	)
 }
 
-// LoadAIPolicy reads ai_policy.json from path. Missing files return DefaultAIPolicy() with nil error.
+var aiPolicyCache = &statJSONCache[AIPolicy]{
+	defFn:  DefaultAIPolicy,
+	normFn: func(p AIPolicy) AIPolicy { return p.Sanitize() },
+}
+
+// LoadAIPolicy reads ai_policy.json from path using a stat-backed cache. Missing files return DefaultAIPolicy() with nil error.
 func LoadAIPolicy(path string) (AIPolicy, error) {
-	if path == "" {
-		return DefaultAIPolicy(), nil
-	}
-	b, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return DefaultAIPolicy(), nil
-	}
-	if err != nil {
-		return DefaultAIPolicy(), err
-	}
-	p := DefaultAIPolicy()
-	if err = json.Unmarshal(b, &p); err != nil {
-		return DefaultAIPolicy(), err
-	}
-	return p.Sanitize(), nil
+	return aiPolicyCache.load(path)
 }
 
 // LoadAIPolicyBestEffort reads ai_policy.json, falling back to DefaultAIPolicy() on any error.

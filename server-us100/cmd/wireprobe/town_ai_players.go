@@ -203,8 +203,8 @@ func pickAICombatTemplate(prof, adv byte, rng *rand.Rand) uint32 {
 }
 
 var aiTownTitleCandidates = []uint32{
-	500330545, 500330546, 500330547, 500330548, 500330549,
-	501330000, 501330009, 501330018, 501330027,
+	26596, 26597, 26598, 26599, 26600, 26601, 26602, 26603,
+	26604, 26605, 26607, 26608, 26610, 26611, 26612, 26613,
 	26002, 26003, 26007, 26008, 26014,
 }
 
@@ -276,42 +276,55 @@ const (
 	aiBehaviorVisitNPC
 	aiBehaviorGateApproach
 	aiBehaviorMicroShift
+	aiBehaviorCrossMap
 )
 
 type townAreaPOI struct {
-	X    uint16
-	Y    uint16
-	Kind byte // 1=npc, 2=portal
+	X           uint16
+	Y           uint16
+	Kind        byte // 1=npc, 2=portal
+	CanCrossMap bool
+	PortalX     uint16
+	PortalY     uint16
+	DestTown    uint32
+	DestArea    uint32
+	DestX       uint16
+	DestY       uint16
 }
 
 type townAIPlayer struct {
-	ActorID     uint16
-	Name        string
-	Profession  byte
-	Advancement byte
-	Awakening   byte
-	Level       byte
-	Fame        uint32
-	Equipment   []protocol.Equipment
-	Worn        []protocol.ActorWornUS224
-	AICTemplate uint32
-	Town        uint32
-	Area        uint32
-	X           uint16
-	Y           uint16
-	TargetX     uint16
-	TargetY     uint16
-	Waypoints   [][2]uint16
-	Moving      bool
-	Motion      byte
-	MoveSpeed   uint16
-	ActiveSpeed uint16
-	LastMoveMs  int64
-	LastSyncMs  int64
-	Behavior    byte
-	PauseUntil  int64
-	Flags       [3]byte
-	NextMoveAt  int64
+	ActorID        uint16
+	Name           string
+	Profession     byte
+	Advancement    byte
+	Awakening      byte
+	Level          byte
+	Fame           uint32
+	Equipment      []protocol.Equipment
+	Worn           []protocol.ActorWornUS224
+	EquippedRunes  []uint32
+	AICTemplate    uint32
+	Town           uint32
+	Area           uint32
+	X              uint16
+	Y              uint16
+	TargetX        uint16
+	TargetY        uint16
+	Waypoints      [][2]uint16
+	Moving         bool
+	Motion         byte
+	MoveSpeed      uint16
+	ActiveSpeed    uint16
+	LastMoveMs     int64
+	LastSyncMs     int64
+	Behavior       byte
+	PauseUntil     int64
+	Flags          [3]byte
+	NextMoveAt     int64
+	TargetPortal   *townAreaPOI
+	LastCrossMapMs int64
+	StuckTicks     uint8
+	LastWPDist     int32
 }
 
 type townAIManager struct {
@@ -320,11 +333,14 @@ type townAIManager struct {
 	byID             map[uint16]*townAIPlayer
 	areaRoster       map[uint64][]*townAIPlayer // aiAreaKey(town, area) -> roster
 	areaPOIs         map[uint64][]townAreaPOI
+	navGrids         map[uint64]*townNavGrid
 	nextActor        uint16
 	weapons          map[byte][]aiWeaponCandidate
 	gearBySlot       map[uint16][]aiWeaponCandidate
 	titles           []uint32
 	profCat          catalog.Characters
+	channelCtx       [2]byte
+	nextArrivalMs    int64
 	playerDirX       int32
 	lastPlayerX      uint16
 	hasLastPlayerPos bool
@@ -340,6 +356,7 @@ func newTownAIManager(eqCat *inventory.EquipmentCatalog, profCat catalog.Charact
 		byID:       make(map[uint16]*townAIPlayer),
 		areaRoster: make(map[uint64][]*townAIPlayer),
 		areaPOIs:   make(map[uint64][]townAreaPOI),
+		navGrids:   make(map[uint64]*townNavGrid),
 		nextActor:  townAIActorBase,
 		weapons:    make(map[byte][]aiWeaponCandidate, 16),
 		gearBySlot: make(map[uint16][]aiWeaponCandidate, len(aiInspectSlotTags)),
@@ -348,6 +365,31 @@ func newTownAIManager(eqCat *inventory.EquipmentCatalog, profCat catalog.Charact
 	}
 	m.initEquipmentPools(eqCat)
 	return m
+}
+
+func (m *townAIManager) SetChannelContext(ctx [2]byte) {
+	if m != nil {
+		m.channelCtx = ctx
+	}
+}
+
+func (m *townAIManager) getNavGrid(town, area uint32, walkable [][4]int32) *townNavGrid {
+	if m == nil || len(walkable) == 0 {
+		return nil
+	}
+	if m.navGrids == nil {
+		m.navGrids = make(map[uint64]*townNavGrid)
+	}
+	key := aiAreaKey(town, area)
+	fp := walkableFingerprint(walkable)
+	if g := m.navGrids[key]; g != nil && g.fingerprint == fp {
+		return g
+	}
+	g := buildTownNavGrid(walkable)
+	if g != nil {
+		m.navGrids[key] = g
+	}
+	return g
 }
 
 func (m *townAIManager) HasAreaPOIs(town, area uint32) bool {
@@ -495,6 +537,9 @@ func (m *townAIManager) pickAdvancement(prof byte, level byte) (byte, byte) {
 		return 0, awaken
 	}
 	maxAdv := byte(4)
+	if prof == 0 || prof == 2 || prof == 3 || prof == 8 || prof == 11 {
+		maxAdv = 5
+	}
 	return byte(1 + m.rng.Intn(int(maxAdv))), awaken
 }
 
@@ -525,96 +570,98 @@ func (m *townAIManager) spawnRandomAIWithLevelRange(town, area uint32, x, y uint
 	adv, awaken := m.pickAdvancement(prof, level)
 	name := randomAIPlayerName(m.rng, m.usedNames)
 
-	var basicEq []protocol.Equipment
-	var detailWorn []protocol.ActorWornUS224
-	if av, ok := aiWardrobeByProf[prof]; ok {
-		pickAv := func(slot byte, pool []uint32) {
-			if len(pool) > 0 {
-				tmpl := pool[m.rng.Intn(len(pool))]
-				basicEq = append(basicEq, protocol.Equipment{Slot: slot, Item: tmpl})
-				detailWorn = append(detailWorn, protocol.ActorWornUS224{
-					Slot:       uint16(slot),
-					Template:   tmpl,
-					Durability: 35,
-					Avatar:     true,
-				})
+	basicEq, detailWorn, equippedRunes, fame := buildCompleteAILoadout(prof, adv, level, m.rng)
+	if len(detailWorn) == 0 {
+		if av, ok := aiWardrobeByProf[prof]; ok {
+			pickAv := func(slot byte, pool []uint32) {
+				if len(pool) > 0 {
+					tmpl := pool[m.rng.Intn(len(pool))]
+					basicEq = append(basicEq, protocol.Equipment{Slot: slot, Item: tmpl})
+					detailWorn = append(detailWorn, protocol.ActorWornUS224{
+						Slot:       uint16(slot),
+						Template:   tmpl,
+						Durability: 35,
+						Avatar:     true,
+					})
+				}
 			}
+			pickAv(1, av.Hair)
+			pickAv(3, av.Coat)
+			pickAv(4, av.Pants)
+			pickAv(5, av.Shoes)
+			pickAv(7, av.Belt)
 		}
-		pickAv(1, av.Hair)
-		pickAv(3, av.Coat)
-		pickAv(4, av.Pants)
-		pickAv(5, av.Shoes)
-		pickAv(7, av.Belt)
-	}
-	if wep := m.pickWeapon(prof, level); wep != 0 {
-		basicEq = append(basicEq, protocol.Equipment{Slot: 12, Item: wep})
-		detailWorn = append(detailWorn, protocol.ActorWornUS224{
-			Slot:       12,
-			Template:   wep,
-			Durability: 35,
-			Upgrade:    byte(m.rng.Intn(13)),
+		if wep := m.pickWeapon(prof, level); wep != 0 {
+			basicEq = append(basicEq, protocol.Equipment{Slot: 12, Item: wep})
+			detailWorn = append(detailWorn, protocol.ActorWornUS224{
+				Slot:       12,
+				Template:   wep,
+				Durability: 35,
+				Upgrade:    byte(m.rng.Intn(13)),
+			})
+		}
+		if len(m.titles) > 0 && m.rng.Intn(3) != 0 {
+			tid := m.titles[m.rng.Intn(len(m.titles))]
+			basicEq = append(basicEq, protocol.Equipment{Slot: 13, Item: tid})
+			detailWorn = append(detailWorn, protocol.ActorWornUS224{
+				Slot:       13,
+				Template:   tid,
+				Durability: 35,
+			})
+		}
+		for _, spec := range aiInspectSlotTags {
+			if (spec.Slot == 22 && level < 60) || (spec.Slot == 23 && level < 65) || (spec.Slot == 25 && level < 90) {
+				continue
+			}
+			tmpl := m.pickSlotGear(spec.Slot, level)
+			if tmpl == 0 {
+				continue
+			}
+			var upg byte
+			if spec.Slot == 25 {
+				upg = byte(m.rng.Intn(12))
+			} else if m.rng.Intn(3) == 0 {
+				upg = byte(1 + m.rng.Intn(10))
+			}
+			detailWorn = append(detailWorn, protocol.ActorWornUS224{
+				Slot:       spec.Slot,
+				Template:   tmpl,
+				Durability: 35,
+				Upgrade:    upg,
+			})
+		}
+		sort.Slice(detailWorn, func(i, j int) bool {
+			return detailWorn[i].Slot < detailWorn[j].Slot
 		})
+		fame = uint32(int(level)*95 + 800 + m.rng.Intn(4200))
 	}
-	if len(m.titles) > 0 && m.rng.Intn(3) != 0 {
-		tid := m.titles[m.rng.Intn(len(m.titles))]
-		basicEq = append(basicEq, protocol.Equipment{Slot: 13, Item: tid})
-		detailWorn = append(detailWorn, protocol.ActorWornUS224{
-			Slot:       13,
-			Template:   tid,
-			Durability: 35,
-		})
-	}
-	for _, spec := range aiInspectSlotTags {
-		if (spec.Slot == 22 && level < 60) || (spec.Slot == 23 && level < 65) || (spec.Slot == 25 && level < 90) {
-			continue
-		}
-		tmpl := m.pickSlotGear(spec.Slot, level)
-		if tmpl == 0 {
-			continue
-		}
-		var upg byte
-		if spec.Slot == 25 {
-			upg = byte(m.rng.Intn(12))
-		} else if m.rng.Intn(3) == 0 {
-			upg = byte(1 + m.rng.Intn(10))
-		}
-		detailWorn = append(detailWorn, protocol.ActorWornUS224{
-			Slot:       spec.Slot,
-			Template:   tmpl,
-			Durability: 35,
-			Upgrade:    upg,
-		})
-	}
-	sort.Slice(detailWorn, func(i, j int) bool {
-		return detailWorn[i].Slot < detailWorn[j].Slot
-	})
 
 	aicID := pickAICombatTemplate(prof, adv, m.rng)
-	fame := uint32(int(level)*95 + 800 + m.rng.Intn(4200))
 	moveSpeed := uint16(125 + m.rng.Intn(50))
 
 	ai := &townAIPlayer{
-		ActorID:     actorID,
-		Name:        name,
-		Profession:  prof,
-		Advancement: adv,
-		Awakening:   awaken,
-		Level:       level,
-		Fame:        fame,
-		Equipment:   basicEq,
-		Worn:        detailWorn,
-		AICTemplate: aicID,
-		Town:        town,
-		Area:        area,
-		X:           x,
-		Y:           y,
-		TargetX:     x,
-		TargetY:     y,
-		Motion:      1,
-		MoveSpeed:   moveSpeed,
-		ActiveSpeed: moveSpeed,
-		Flags:       [3]byte{0, 1, 1},
-		NextMoveAt:  time.Now().UnixMilli() + int64(400+m.rng.Intn(1400)),
+		ActorID:       actorID,
+		Name:          name,
+		Profession:    prof,
+		Advancement:   adv,
+		Awakening:     awaken,
+		Level:         level,
+		Fame:          fame,
+		Equipment:     basicEq,
+		Worn:          detailWorn,
+		EquippedRunes: equippedRunes,
+		AICTemplate:   aicID,
+		Town:          town,
+		Area:          area,
+		X:             x,
+		Y:             y,
+		TargetX:       x,
+		TargetY:       y,
+		Motion:        1,
+		MoveSpeed:     moveSpeed,
+		ActiveSpeed:   moveSpeed,
+		Flags:         [3]byte{0, 1, 1},
+		NextMoveAt:    time.Now().UnixMilli() + int64(400+m.rng.Intn(1400)),
 	}
 	m.byID[actorID] = ai
 	return ai
@@ -913,113 +960,7 @@ func scatterPointAroundPlayer(walkable [][4]int32, playerX, playerY uint16, idx 
 }
 
 func planWalkablePath(walkable [][4]int32, sx, sy, tx, ty uint16, rng *rand.Rand) [][2]uint16 {
-	tx, ty = clampPointToWalkable(walkable, int32(tx), int32(ty), nil)
-	if sx == tx && sy == ty {
-		return nil
-	}
-	dx := int32(tx) - int32(sx)
-	dy := int32(ty) - int32(sy)
-	absDX := dx
-	if absDX < 0 {
-		absDX = -absDX
-	}
-	absDY := dy
-	if absDY < 0 {
-		absDY = -absDY
-	}
-
-	if segmentInsideWalkable(walkable, int32(sx), int32(sy), int32(tx), int32(ty)) {
-		// Decompose longer off-axis walks into two human-like arrow-key segments
-		// (diagonal until Y/X aligns, or horizontal run then diagonal turn).
-		if absDX > 44 && absDY > 18 && absDX > 2*absDY+16 {
-			signX := int32(1)
-			if dx < 0 {
-				signX = -1
-			}
-			diagSpan := 2 * absDY
-			var bx, by int32
-			if rng != nil && rng.Intn(2) == 0 {
-				bx = int32(sx) + signX*diagSpan
-				by = int32(ty)
-			} else {
-				bx = int32(tx) - signX*diagSpan
-				by = int32(sy)
-			}
-			cbx, cby := clampPointToWalkable(walkable, bx, by, nil)
-			if (cbx != sx || cby != sy) && (cbx != tx || cby != ty) &&
-				segmentInsideWalkable(walkable, int32(sx), int32(sy), int32(cbx), int32(cby)) &&
-				segmentInsideWalkable(walkable, int32(cbx), int32(cby), int32(tx), int32(ty)) {
-				return [][2]uint16{{cbx, cby}, {tx, ty}}
-			}
-		}
-		return [][2]uint16{{tx, ty}}
-	}
-
-	startIdx, _, _ := nearestWalkableRectIndex(walkable, int32(sx), int32(sy))
-	endIdx, _, _ := nearestWalkableRectIndex(walkable, int32(tx), int32(ty))
-	if startIdx < 0 || endIdx < 0 || startIdx == endIdx {
-		return [][2]uint16{{tx, ty}}
-	}
-
-	n := len(walkable)
-	parent := make([]int, n)
-	for i := range parent {
-		parent[i] = -1
-	}
-	parent[startIdx] = startIdx
-	queue := []int{startIdx}
-	found := false
-	for len(queue) > 0 && !found {
-		u := queue[0]
-		queue = queue[1:]
-		for v := 0; v < n; v++ {
-			if parent[v] != -1 {
-				continue
-			}
-			if ok, _, _ := rectsOverlapWithTol(walkable[u], walkable[v], 6); ok {
-				parent[v] = u
-				if v == endIdx {
-					found = true
-					break
-				}
-				queue = append(queue, v)
-			}
-		}
-	}
-	if !found {
-		// Target sits on a disconnected island; clamp inside current rect.
-		_, cx, cy := pointDistSqToRect(walkable[startIdx], int32(tx), int32(ty))
-		if uint16(cx) == sx && uint16(cy) == sy {
-			return nil
-		}
-		return [][2]uint16{{uint16(cx), uint16(cy)}}
-	}
-
-	var chain []int
-	for cur := endIdx; cur != startIdx; cur = parent[cur] {
-		chain = append(chain, cur)
-	}
-	chain = append(chain, startIdx)
-	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
-		chain[i], chain[j] = chain[j], chain[i]
-	}
-
-	var pts [][2]uint16
-	for i := 0; i+1 < len(chain); i++ {
-		_, mx, my := rectsOverlapWithTol(walkable[chain[i]], walkable[chain[i+1]], 6)
-		if rng != nil {
-			mx += rng.Int31n(17) - 8
-			my += rng.Int31n(9) - 4
-		}
-		wx, wy := clampPointToWalkable(walkable, mx, my, nil)
-		if (len(pts) == 0 || pts[len(pts)-1] != [2]uint16{wx, wy}) && (wx != sx || wy != sy) {
-			pts = append(pts, [2]uint16{wx, wy})
-		}
-	}
-	if len(pts) == 0 || pts[len(pts)-1] != [2]uint16{tx, ty} {
-		pts = append(pts, [2]uint16{tx, ty})
-	}
-	return pts
+	return planWalkablePathWithGrid(nil, walkable, sx, sy, tx, ty, rng)
 }
 
 // EnsureAreaPopulation populates the current town area with AI party members
@@ -1215,7 +1156,7 @@ func (m *townAIManager) AdditionPacket(ai *townAIPlayer, channelCtx [2]byte) (ou
 		return outboundPacket{}, fmt.Errorf("invalid town ai inspect target")
 	}
 	block, blob := aiInspectData(ai)
-	payload, err := protocol.UserInfoAdditionWithWornUS224(ai.ActorID, block, blob, [2][]protocol.EntrySkill{}, ai.Worn)
+	payload, err := protocol.UserInfoAdditionWithWornAndRunesUS224(ai.ActorID, block, blob, [2][]protocol.EntrySkill{}, ai.Worn, ai.EquippedRunes)
 	if err != nil {
 		return outboundPacket{}, fmt.Errorf("town ai addition %d (%s): %w", ai.ActorID, ai.Name, err)
 	}
@@ -1235,7 +1176,7 @@ func (m *townAIManager) InspectMode3Packet(ai *townAIPlayer, channelCtx [2]byte)
 	}
 	block, blob := aiInspectData(ai)
 	clubName := protocol.SanitizeWireASCII(ai.Name+"Club", 31)
-	payload, err := protocol.UserInfoInspectMode3US224(ai.ActorID, block, blob, [2][]protocol.EntrySkill{}, ai.Worn, clubName)
+	payload, err := protocol.UserInfoInspectMode3WithRunesUS224(ai.ActorID, block, blob, [2][]protocol.EntrySkill{}, ai.Worn, ai.EquippedRunes, clubName)
 	if err != nil {
 		return outboundPacket{}, fmt.Errorf("town ai inspect mode 3 %d (%s): %w", ai.ActorID, ai.Name, err)
 	}
@@ -1470,6 +1411,10 @@ func pickAmbientDestination(rng *rand.Rand, walkable [][4]int32, pois []townArea
 
 // stepAIAlongPath integrates AI movement cleanly without start teleports or wall-clipping skips.
 func stepAIAlongPath(walkable [][4]int32, ai *townAIPlayer, speed uint16, nowMs int64, rng *rand.Rand) (outboundPacket, bool, bool) {
+	return stepAIAlongPathWithGrid(nil, walkable, ai, speed, nowMs, rng)
+}
+
+func stepAIAlongPathWithGrid(g *townNavGrid, walkable [][4]int32, ai *townAIPlayer, speed uint16, nowMs int64, rng *rand.Rand) (outboundPacket, bool, bool) {
 	if ai == nil {
 		return outboundPacket{}, false, false
 	}
@@ -1478,7 +1423,7 @@ func stepAIAlongPath(walkable [][4]int32, ai *townAIPlayer, speed uint16, nowMs 
 	}
 
 	if !ai.Moving {
-		pts := planWalkablePath(walkable, ai.X, ai.Y, ai.TargetX, ai.TargetY, rng)
+		pts := planWalkablePathWithGrid(g, walkable, ai.X, ai.Y, ai.TargetX, ai.TargetY, rng)
 		if len(pts) == 0 {
 			ai.Waypoints = nil
 			ai.TargetX, ai.TargetY = ai.X, ai.Y
@@ -1499,6 +1444,8 @@ func stepAIAlongPath(walkable [][4]int32, ai *townAIPlayer, speed uint16, nowMs 
 		ai.LastMoveMs = nowMs
 		ai.LastSyncMs = nowMs
 		ai.NextMoveAt = nowMs + 280
+		ai.StuckTicks = 0
+		ai.LastWPDist = 0
 		payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, motion, speed)
 		if err != nil {
 			ai.Moving = false
@@ -1512,6 +1459,8 @@ func stepAIAlongPath(walkable [][4]int32, ai *townAIPlayer, speed uint16, nowMs 
 		if ai.TargetX == ai.X && ai.TargetY == ai.Y {
 			ai.Moving = false
 			ai.Motion = 1
+			ai.StuckTicks = 0
+			ai.LastWPDist = 0
 			ai.PauseUntil = nowMs + ambientPauseDurationMs(ai.Behavior, rng)
 			ai.NextMoveAt = ai.PauseUntil
 			if payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, 1, speed); err == nil {
@@ -1519,7 +1468,9 @@ func stepAIAlongPath(walkable [][4]int32, ai *townAIPlayer, speed uint16, nowMs 
 			}
 			return outboundPacket{}, false, false
 		}
-		ai.Waypoints = planWalkablePath(walkable, ai.X, ai.Y, ai.TargetX, ai.TargetY, rng)
+		ai.Waypoints = planWalkablePathWithGrid(g, walkable, ai.X, ai.Y, ai.TargetX, ai.TargetY, rng)
+		ai.StuckTicks = 0
+		ai.LastWPDist = 0
 		if len(ai.Waypoints) == 0 {
 			ai.Moving = false
 			ai.Motion = 1
@@ -1593,9 +1544,39 @@ func stepAIAlongPath(walkable [][4]int32, ai *townAIPlayer, speed uint16, nowMs 
 	if remY < 0 {
 		remY = -remY
 	}
+	newDist := remX + remY
 	if remX <= 8 && remY <= 6 {
 		ai.X, ai.Y = wp[0], wp[1]
 		ai.Waypoints = ai.Waypoints[1:]
+		ai.StuckTicks = 0
+		ai.LastWPDist = 0
+	} else {
+		if stuck || (ai.LastWPDist > 0 && newDist >= ai.LastWPDist-1 && dtMs >= 160) {
+			ai.StuckTicks++
+		} else {
+			ai.StuckTicks = 0
+		}
+		ai.LastWPDist = newDist
+	}
+
+	if ai.StuckTicks >= 2 && ai.Behavior != aiBehaviorCrossMap {
+		if escX, escY, ok := findInteriorEscapePoint(g, walkable, ai.X, ai.Y); ok {
+			ai.Waypoints = planWalkablePathWithGrid(g, walkable, ai.X, ai.Y, escX, escY, rng)
+			ai.TargetX, ai.TargetY = escX, escY
+			ai.StuckTicks = 0
+			ai.LastWPDist = 0
+			if len(ai.Waypoints) > 0 {
+				escMotion := townMoveMotion(int32(ai.Waypoints[0][0])-int32(ai.X), int32(ai.Waypoints[0][1])-int32(ai.Y))
+				if escMotion != 1 {
+					ai.Motion = escMotion
+					ai.LastSyncMs = nowMs
+					if payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, escMotion, speed); err == nil {
+						return outboundPacket{Name: "town_ai_user_move", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}, true, true
+					}
+				}
+			}
+		}
+		stuck = true
 	}
 
 	if len(ai.Waypoints) == 0 || stuck {
@@ -1603,6 +1584,8 @@ func stepAIAlongPath(walkable [][4]int32, ai *townAIPlayer, speed uint16, nowMs 
 		ai.TargetX, ai.TargetY = ai.X, ai.Y
 		ai.Moving = false
 		ai.Motion = 1
+		ai.StuckTicks = 0
+		ai.LastWPDist = 0
 		ai.PauseUntil = nowMs + ambientPauseDurationMs(ai.Behavior, rng)
 		ai.NextMoveAt = ai.PauseUntil
 		payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, 1, speed)
@@ -1619,6 +1602,8 @@ func stepAIAlongPath(walkable [][4]int32, ai *townAIPlayer, speed uint16, nowMs 
 		ai.TargetX, ai.TargetY = ai.X, ai.Y
 		ai.Moving = false
 		ai.Motion = 1
+		ai.StuckTicks = 0
+		ai.LastWPDist = 0
 		ai.PauseUntil = nowMs + ambientPauseDurationMs(ai.Behavior, rng)
 		ai.NextMoveAt = ai.PauseUntil
 		payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, 1, speed)
@@ -1627,7 +1612,7 @@ func stepAIAlongPath(walkable [][4]int32, ai *townAIPlayer, speed uint16, nowMs 
 		}
 		return outboundPacket{Name: "town_ai_user_stop", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}, true, true
 	}
-	if newMotion != ai.Motion || nowMs-ai.LastSyncMs >= 950 {
+	if newMotion != ai.Motion || nowMs-ai.LastSyncMs >= 550 {
 		ai.Motion = newMotion
 		ai.LastSyncMs = nowMs
 		payload, err := protocol.UserMove(ai.ActorID, ai.X, ai.Y, newMotion, speed)
@@ -1674,6 +1659,7 @@ func (m *townAIManager) stepPartyMembersLocked(town, area uint32, walkable [][4]
 	if dirX == 0 {
 		dirX = 1
 	}
+	navGrid := m.getNavGrid(town, area, walkable)
 	for slot, aid := range partyMembers {
 		ai, ok := m.byID[aid]
 		if !ok || ai == nil || ai.Town != town || ai.Area != area {
@@ -1722,10 +1708,10 @@ func (m *townAIManager) stepPartyMembersLocked(town, area uint32, walkable [][4]
 		}
 		if !ai.Moving || math.Abs(float64(int32(ai.TargetX)-int32(tx))) > 24 || math.Abs(float64(int32(ai.TargetY)-int32(ty))) > 14 {
 			ai.TargetX, ai.TargetY = tx, ty
-			ai.Waypoints = planWalkablePath(walkable, ai.X, ai.Y, tx, ty, nil)
+			ai.Waypoints = planWalkablePathWithGrid(navGrid, walkable, ai.X, ai.Y, tx, ty, nil)
 			ai.ActiveSpeed = speed
 		}
-		if pkt, emitted, _ := stepAIAlongPath(walkable, ai, speed, nowMs, nil); emitted {
+		if pkt, emitted, _ := stepAIAlongPathWithGrid(navGrid, walkable, ai, speed, nowMs, nil); emitted {
 			if !ai.Moving {
 				ai.NextMoveAt = nowMs + minCooldownMs
 			}
@@ -1743,6 +1729,73 @@ func (m *townAIManager) TickPartyFollow(town, area uint32, walkable [][4]int32, 
 	}
 	m.updatePlayerHeading(playerX)
 	return m.stepPartyMembersLocked(town, area, walkable, partyMembers, playerX, playerY, now.UnixMilli(), 260)
+}
+
+func (m *townAIManager) removeFromAreaRoster(town, area uint32, actorID uint16) {
+	key := aiAreaKey(town, area)
+	roster := m.areaRoster[key]
+	if len(roster) == 0 {
+		return
+	}
+	kept := roster[:0]
+	for _, item := range roster {
+		if item != nil && item.ActorID != actorID {
+			kept = append(kept, item)
+		}
+	}
+	m.areaRoster[key] = kept
+}
+
+func (m *townAIManager) transferAIAcrossPortal(srcTown, srcArea uint32, ai *townAIPlayer, portal *townAreaPOI, nowMs int64) (outboundPacket, bool) {
+	if m == nil || ai == nil || portal == nil || !portal.CanCrossMap {
+		return outboundPacket{}, false
+	}
+	payload, err := protocol.UserArea(portal.DestTown, portal.DestArea, protocol.AreaUser{
+		ActorServerID: ai.ActorID,
+		X:             portal.DestX,
+		Y:             portal.DestY,
+		Flags:         [3]byte{1, 1, 0},
+	})
+	if err != nil {
+		return outboundPacket{}, false
+	}
+	m.removeFromAreaRoster(srcTown, srcArea, ai.ActorID)
+	ai.Town = portal.DestTown
+	ai.Area = portal.DestArea
+	ai.X = portal.DestX
+	ai.Y = portal.DestY
+	ai.TargetX = portal.DestX
+	ai.TargetY = portal.DestY
+	ai.Waypoints = nil
+	ai.Moving = false
+	ai.Motion = 1
+	ai.Behavior = aiBehaviorIdle
+	ai.TargetPortal = nil
+	ai.StuckTicks = 0
+	ai.LastWPDist = 0
+	ai.LastCrossMapMs = nowMs
+	ai.PauseUntil = nowMs + 3200
+	ai.NextMoveAt = ai.PauseUntil
+
+	destKey := aiAreaKey(portal.DestTown, portal.DestArea)
+	destRoster := m.areaRoster[destKey]
+	if len(destRoster) >= 16 {
+		evictIdx := -1
+		for i, cand := range destRoster {
+			if cand != nil && !cand.Moving {
+				evictIdx = i
+				break
+			}
+		}
+		if evictIdx >= 0 {
+			evicted := destRoster[evictIdx]
+			destRoster = append(destRoster[:evictIdx], destRoster[evictIdx+1:]...)
+			delete(m.byID, evicted.ActorID)
+			delete(m.usedNames, evicted.Name)
+		}
+	}
+	m.areaRoster[destKey] = append(destRoster, ai)
+	return outboundPacket{Name: "town_ai_leave_area", Kind: 0, ID: 23, Payload: payload}, true
 }
 
 // TickMovement picks up to MaxMovingPerTick ready AI players in the player's current town area,
@@ -1771,6 +1824,7 @@ func (m *townAIManager) TickMovementWithPlayer(town, area uint32, walkable [][4]
 	}
 	nowMs := now.UnixMilli()
 	var pkts []outboundPacket
+	navGrid := m.getNavGrid(town, area, walkable)
 
 	partySet := make(map[uint16]bool, len(partyMembers))
 	for _, aid := range partyMembers {
@@ -1784,13 +1838,26 @@ func (m *townAIManager) TickMovementWithPlayer(town, area uint32, walkable [][4]
 	}
 
 	pois := m.areaPOIs[aiAreaKey(town, area)]
+	var crossPortals []townAreaPOI
+	if !isSeriaRoom {
+		for _, p := range pois {
+			if p.Kind == 2 && p.CanCrossMap {
+				crossPortals = append(crossPortals, p)
+			}
+		}
+	}
+
 	occupied := make([][2]uint16, 0, len(visible)+1)
 	if hasPlayerPos {
 		occupied = append(occupied, [2]uint16{playerX, playerY})
 	}
+	ambientCount := 0
 	for _, v := range visible {
 		if v != nil {
 			occupied = append(occupied, [2]uint16{v.X, v.Y})
+			if !partySet[v.ActorID] {
+				ambientCount++
+			}
 		}
 	}
 
@@ -1799,15 +1866,36 @@ func (m *townAIManager) TickMovementWithPlayer(town, area uint32, walkable [][4]
 	activeMoving := 0
 	ambientPkts := 0
 	for _, ai := range visible {
-		if ai == nil || (hasPlayerPos && partySet[ai.ActorID]) || !ai.Moving {
+		if ai == nil || partySet[ai.ActorID] || !ai.Moving {
 			continue
 		}
-		pkt, emitted, stillMoving := stepAIAlongPath(walkable, ai, ai.ActiveSpeed, nowMs, m.rng)
+		pkt, emitted, stillMoving := stepAIAlongPathWithGrid(navGrid, walkable, ai, ai.ActiveSpeed, nowMs, m.rng)
+		if ai.Behavior == aiBehaviorCrossMap && ai.TargetPortal != nil {
+			dx := int32(ai.X) - int32(ai.TargetPortal.PortalX)
+			dy := int32(ai.Y) - int32(ai.TargetPortal.PortalY)
+			if dx < 0 {
+				dx = -dx
+			}
+			if dy < 0 {
+				dy = -dy
+			}
+			if (dx <= 32 && dy <= 24) || (!ai.Moving && dx <= 56 && dy <= 40) {
+				if leavePkt, ok := m.transferAIAcrossPortal(town, area, ai, ai.TargetPortal, nowMs); ok {
+					pkts = append(pkts, leavePkt)
+					ambientCount--
+					ambientPkts++
+					continue
+				}
+			} else if !ai.Moving {
+				ai.Behavior = aiBehaviorIdle
+				ai.TargetPortal = nil
+			}
+		}
 		if emitted {
 			pkts = append(pkts, pkt)
 			ambientPkts++
 		}
-		if stillMoving {
+		if stillMoving && ai.Moving {
 			activeMoving++
 		}
 	}
@@ -1816,7 +1904,7 @@ func (m *townAIManager) TickMovementWithPlayer(town, area uint32, walkable [][4]
 	start := m.rng.Intn(len(visible))
 	for i := 0; i < len(visible) && activeMoving < maxMove && ambientPkts < maxMove; i++ {
 		ai := visible[(start+i)%len(visible)]
-		if ai == nil || (hasPlayerPos && partySet[ai.ActorID]) || ai.Moving {
+		if ai == nil || partySet[ai.ActorID] || ai.Moving {
 			continue
 		}
 		if nowMs < ai.NextMoveAt || nowMs < ai.PauseUntil {
@@ -1828,11 +1916,27 @@ func (m *townAIManager) TickMovementWithPlayer(town, area uint32, walkable [][4]
 				others = append(others, o)
 			}
 		}
-		tx, ty, speed, behavior := pickAmbientDestination(m.rng, walkable, pois, others, ai)
+		var tx, ty, speed uint16
+		var behavior byte
+		if ai.Behavior == aiBehaviorCrossMap && ai.TargetPortal != nil && ai.TargetPortal.CanCrossMap {
+			tx, ty = ai.TargetPortal.PortalX, ai.TargetPortal.PortalY
+			speed = uint16(158 + m.rng.Intn(42))
+			behavior = aiBehaviorCrossMap
+		} else if !isSeriaRoom && len(crossPortals) > 0 && ambientCount >= 2 && nowMs-ai.LastCrossMapMs >= 20000 && m.rng.Intn(100) < 22 {
+			portal := crossPortals[m.rng.Intn(len(crossPortals))]
+			portalCopy := portal
+			ai.TargetPortal = &portalCopy
+			tx, ty = portal.PortalX, portal.PortalY
+			speed = uint16(158 + m.rng.Intn(42))
+			behavior = aiBehaviorCrossMap
+		} else {
+			ai.TargetPortal = nil
+			tx, ty, speed, behavior = pickAmbientDestination(m.rng, walkable, pois, others, ai)
+		}
 		ai.TargetX, ai.TargetY = tx, ty
 		ai.ActiveSpeed = speed
 		ai.Behavior = behavior
-		pkt, emitted, stillMoving := stepAIAlongPath(walkable, ai, speed, nowMs, m.rng)
+		pkt, emitted, stillMoving := stepAIAlongPathWithGrid(navGrid, walkable, ai, speed, nowMs, m.rng)
 		if emitted {
 			pkts = append(pkts, pkt)
 			ambientPkts++
@@ -1840,9 +1944,78 @@ func (m *townAIManager) TickMovementWithPlayer(town, area uint32, walkable [][4]
 				activeMoving++
 			}
 		} else {
+			ai.TargetPortal = nil
 			ai.PauseUntil = nowMs + int64(1400+m.rng.Intn(2200))
 			ai.NextMoveAt = ai.PauseUntil
 		}
 	}
+
+	// Pass 3: periodically let an adjacent-area AI (or new traveler) walk in through a portal.
+	maxPop := cfg.AreaPopulation
+	if maxPop < 0 {
+		maxPop = 0
+	} else if maxPop > 30 {
+		maxPop = 30
+	}
+	if !isSeriaRoom && cfg.Enabled && len(crossPortals) > 0 && ambientCount < maxPop+1 && nowMs >= m.nextArrivalMs {
+		portal := crossPortals[m.rng.Intn(len(crossPortals))]
+		destKey := aiAreaKey(portal.DestTown, portal.DestArea)
+		var newcomer *townAIPlayer
+		for _, cand := range m.areaRoster[destKey] {
+			if cand != nil && !partySet[cand.ActorID] && !cand.Moving && nowMs-cand.LastCrossMapMs >= 10000 {
+				newcomer = cand
+				m.removeFromAreaRoster(portal.DestTown, portal.DestArea, cand.ActorID)
+				break
+			}
+		}
+		if newcomer == nil && ambientCount < maxPop {
+			newcomer = m.spawnRandomAIWithLevelRange(town, area, portal.PortalX, portal.PortalY, cfg.MinLevel, cfg.MaxLevel)
+		}
+		if newcomer != nil {
+			newcomer.Town = town
+			newcomer.Area = area
+			newcomer.X = portal.PortalX
+			newcomer.Y = portal.PortalY
+			newcomer.TargetX = portal.PortalX
+			newcomer.TargetY = portal.PortalY
+			newcomer.Waypoints = nil
+			newcomer.Moving = false
+			newcomer.Motion = 1
+			newcomer.Behavior = aiBehaviorStroll
+			newcomer.TargetPortal = nil
+			newcomer.LastCrossMapMs = nowMs
+			newcomer.PauseUntil = 0
+			newcomer.NextMoveAt = 0
+
+			currKey := aiAreaKey(town, area)
+			m.areaRoster[currKey] = append(m.areaRoster[currKey], newcomer)
+
+			if basicPayload, berr := m.BasicPacket(newcomer, m.channelCtx); berr == nil {
+				if addPkt, aerr := m.AdditionPacket(newcomer, m.channelCtx); aerr == nil {
+					if areaPayload, uerr := protocol.UserArea(town, area, protocol.AreaUser{
+						ActorServerID: newcomer.ActorID,
+						X:             newcomer.X,
+						Y:             newcomer.Y,
+						Flags:         newcomer.Flags,
+					}); uerr == nil {
+						pkts = append(pkts,
+							outboundPacket{Name: "town_ai_enter_basic", Kind: 0, ID: 2, Payload: basicPayload},
+							addPkt,
+							outboundPacket{Name: "town_ai_enter_area", Kind: 0, ID: 23, Payload: areaPayload},
+						)
+						itx, ity, ispeed, ibeh := pickAmbientDestination(m.rng, walkable, pois, occupied, newcomer)
+						newcomer.TargetX, newcomer.TargetY = itx, ity
+						newcomer.ActiveSpeed = ispeed
+						newcomer.Behavior = ibeh
+						if movePkt, memitted, _ := stepAIAlongPathWithGrid(navGrid, walkable, newcomer, ispeed, nowMs, m.rng); memitted {
+							pkts = append(pkts, movePkt)
+						}
+					}
+				}
+			}
+			m.nextArrivalMs = nowMs + int64(7000+m.rng.Intn(7000))
+		}
+	}
+
 	return pkts
 }

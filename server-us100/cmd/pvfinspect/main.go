@@ -3,6 +3,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"dfolan/internal/catalog"
 	"dfolan/internal/catalog/pvf"
 	"encoding/json"
 	"flag"
@@ -26,6 +27,7 @@ func main() {
 	index := flag.Bool("index", false, "write matches.json (can be hundreds of MB on large archives; off by default)")
 	intFilter := flag.String("match-integer", "", "retain typed compiled scripts containing any of these comma-separated int32 values")
 	maxMatches := flag.Int("max-matches", 1000, "cap for matches.json rows when -index is on")
+	equipMeta := flag.Bool("equip-meta", false, "write equip_meta.json for all equipment/character and title entries")
 	flag.Parse()
 	values := map[int32]bool{}
 	if *intFilter != "" {
@@ -47,6 +49,87 @@ func main() {
 	b, _ := json.MarshalIndent(a.Snapshot(), "", "  ")
 	if err = os.WriteFile(filepath.Join(*out, "archive.json"), b, 0600); err != nil {
 		log.Fatal(err)
+	}
+	if *equipMeta {
+		type equipMetaRow struct {
+			ID           uint32 `json:"id"`
+			Path         string `json:"p"`
+			PartSetIndex int32  `json:"psi,omitempty"`
+			MinLevel     int32  `json:"lv,omitempty"`
+			Rarity       int32  `json:"rar"`
+			Durability   int32  `json:"dur,omitempty"`
+			EquipType    string `json:"et,omitempty"`
+			AttachType   string `json:"at,omitempty"`
+			CustomAni    string `json:"ani,omitempty"`
+		}
+		lst, lerr := catalog.ReadScript(a, "list/equipment.lst")
+		if lerr != nil {
+			log.Fatal(lerr)
+		}
+		entries, lerr := catalog.ParseIndex(lst.Cells)
+		if lerr != nil {
+			log.Fatal(lerr)
+		}
+		rows := make([]equipMetaRow, 0, len(entries))
+		for _, ent := range entries {
+			cells, cerr := a.Tokens(ent.Path)
+			if cerr != nil {
+				continue
+			}
+			m := equipMetaRow{
+				ID:   ent.ID,
+				Path: strings.ToLower(strings.ReplaceAll(ent.Path, "\\", "/")),
+			}
+			for i := 0; i < len(cells); i++ {
+				if cells[i].Type != 3 || i+1 >= len(cells) {
+					continue
+				}
+				switch cells[i].Text {
+				case "[part set index]":
+					if cells[i+1].Type == 0 {
+						m.PartSetIndex = cells[i+1].Value
+					}
+				case "[minimum level]":
+					if cells[i+1].Type == 0 {
+						m.MinLevel = cells[i+1].Value
+					}
+				case "[rarity]":
+					if cells[i+1].Type == 0 {
+						m.Rarity = cells[i+1].Value
+					}
+				case "[durability]":
+					if cells[i+1].Type == 0 {
+						m.Durability = cells[i+1].Value
+					}
+				case "[equipment type]":
+					if cells[i+1].Type == 6 {
+						m.EquipType = cells[i+1].Text
+					}
+				case "[attach type]":
+					if cells[i+1].Type == 6 {
+						m.AttachType = cells[i+1].Text
+					}
+				case "[custom animation]":
+					if cells[i+1].Type == 6 {
+						m.CustomAni = cells[i+1].Text
+					}
+				}
+			}
+			switch m.EquipType {
+			case "[weapon]", "[coat]", "[shoulder]", "[pants]", "[shoes]", "[waist]",
+				"[amulet]", "[wrist]", "[ring]", "[support]", "[magic stone]", "[earring]", "[title name]":
+				rows = append(rows, m)
+			}
+		}
+		raw, merr := json.Marshal(rows)
+		if merr != nil {
+			log.Fatal(merr)
+		}
+		if merr = os.WriteFile(filepath.Join(*out, "equip_meta.json"), raw, 0600); merr != nil {
+			log.Fatal(merr)
+		}
+		log.Printf("archive files=%d equip_meta=%d output=%s", a.FileCount(), len(rows), *out)
+		return
 	}
 	var matches []pvf.File
 	count := 0

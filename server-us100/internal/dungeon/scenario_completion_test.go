@@ -2,6 +2,7 @@ package dungeon
 
 import (
 	"dfolan/internal/catalog"
+	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/game/protocol"
 	"testing"
 )
@@ -604,5 +605,116 @@ func TestMixedTeamZeroAndEnemyBossRoomsComplete(t *testing.T) {
 			t.Fatalf("expected Q3440 map 53625 to complete with target %x without killing Team=0 dummy boss, got completed=%v target=%x",
 				enemyBoss, s.Completed(), s.CompletionTarget())
 		}
+	}
+}
+
+func TestLayeredFlashbackReturnToBaseBossRoomCompletes(t *testing.T) {
+	maze := catalog.DungeonMaze{
+		Index: 3,
+		Quest: 3444,
+		Start: [2]byte{3, 1},
+		Boss:  [2]byte{3, 2},
+		Rooms: []catalog.DungeonRoom{
+			{X: 3, Y: 1, Map: 53647},
+			{X: 3, Y: 2, Map: 53654, Boss: true, LayeredMaps: []uint32{53662}},
+		},
+	}
+	dcat := catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{
+			148: {ID: 148, BasisLevel: 56, Mazes: []catalog.DungeonMaze{maze}},
+		},
+		Maps: map[uint32]catalog.ScriptRecord{
+			53647: {},
+			53654: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 107004988}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 390}, {Type: 0, Value: 257}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[boss]"},
+					{Type: 0, Value: 65019}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 232}, {Type: 0, Value: 220}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+				},
+			},
+			53662: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 65018}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 390}, {Type: 0, Value: 257}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+				},
+			},
+		},
+	}
+
+	sess, err := Select(dcat, protocol.DungeonSelection{ID: 148}, 60, map[uint16]bool{3444: true})
+	if err != nil {
+		t.Fatalf("Select(148): %v", err)
+	}
+	sess.Loaded = true
+
+	// Layered move on non-layered start room (3, 1) must still fail.
+	if _, err := sess.MoveWithMode(dcat, [2]byte{3, 1}, true); err == nil {
+		t.Fatal("MoveWithMode(layered=true) on room without LayeredMaps unexpectedly succeeded")
+	}
+
+	// Move normally into base boss room 53654.
+	sess, err = sess.MoveWithMode(dcat, [2]byte{3, 2}, false)
+	if err != nil {
+		t.Fatalf("MoveWithMode to 53654: %v", err)
+	}
+	if sess.Room.Map != 53654 || sess.LayerStep != 0 {
+		t.Fatalf("expected base boss room 53654 layer 0, got map=%d step=%d", sess.Room.Map, sess.LayerStep)
+	}
+	var bossEntity uint16
+	for _, m := range sess.Monsters {
+		if m.Template == 107004988 && protocol.IsBossRank(m.Rank) {
+			bossEntity = m.Entity
+		}
+	}
+	if bossEntity == 0 {
+		t.Fatalf("missing boss 107004988 in 53654: %+v", sess.Monsters)
+	}
+	baseCount := len(sess.Monsters)
+	sess.Loaded = true
+
+	// First layered [CHANGE MAP]: 53654 -> 53662.
+	sess, err = sess.MoveWithMode(dcat, [2]byte{3, 2}, true)
+	if err != nil {
+		t.Fatalf("first MoveWithMode(layered=true) -> 53662: %v", err)
+	}
+	if sess.Room.Map != 53662 || sess.LayerStep != 1 {
+		t.Fatalf("expected layered map 53662 step 1, got map=%d step=%d", sess.Room.Map, sess.LayerStep)
+	}
+	sess.Loaded = true
+
+	// Second layered [CHANGE MAP]: 53662 -> return to base 53654 with original boss entity.
+	sess, err = sess.MoveWithMode(dcat, [2]byte{3, 2}, true)
+	if err != nil {
+		t.Fatalf("second MoveWithMode(layered=true) return -> 53654: %v", err)
+	}
+	if sess.Room.Map != 53654 || sess.LayerStep != 0 || len(sess.Monsters) != baseCount {
+		t.Fatalf("unexpected returned room: map=%d step=%d monsters=%d want=%d", sess.Room.Map, sess.LayerStep, len(sess.Monsters), baseCount)
+	}
+	var returnedBossEntity uint16
+	for _, m := range sess.Monsters {
+		if m.Template == 107004988 && protocol.IsBossRank(m.Rank) {
+			returnedBossEntity = m.Entity
+		}
+	}
+	if returnedBossEntity != bossEntity {
+		t.Fatalf("returned boss entity = %#x, want original %#x", returnedBossEntity, bossEntity)
+	}
+	sess.Loaded = true
+
+	if err := sess.BossCheck(protocol.BossCheckRequest{Actor: 10, Target: bossEntity}, 10); err != nil {
+		t.Fatalf("BossCheck(%#x): %v", bossEntity, err)
+	}
+	if _, err := sess.ConfirmDeath(uint32(bossEntity), 10, 10); err != nil {
+		t.Fatalf("ConfirmDeath(%#x): %v", bossEntity, err)
+	}
+	if !sess.Completed() {
+		t.Fatal("expected dungeon session to complete after killing base boss on return")
+	}
+	cleared := map[uint32]bool{}
+	for _, id := range sess.ClearedMaps() {
+		cleared[id] = true
+	}
+	if !cleared[53654] || !cleared[53662] {
+		t.Fatalf("ClearedMaps = %v, want both 53654 and 53662", sess.ClearedMaps())
 	}
 }
