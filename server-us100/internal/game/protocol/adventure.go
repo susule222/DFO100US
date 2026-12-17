@@ -163,23 +163,18 @@ type AdventureAchievementSnapshot struct {
 // achievements trailer of ACK 1395.
 func EncodeAdventureAchievements(s AdventureAchievementSnapshot) []byte {
 	p := make([]byte, 0, 14+12*(len(s.Categories)+len(s.Objectives)))
-	p = appendAdventureAchievementRecords(p, s.Categories, false)
-	p = appendAdventureAchievementRecords(p, s.Objectives, false)
+	p = appendAdventureAchievementRecords(p, s.Categories)
+	p = appendAdventureAchievementRecords(p, s.Objectives)
 	p = add32(p, s.MainChallengeID)
 	return add16(p, s.MainChallengeExtra)
 }
 
-func appendAdventureAchievementRecords(p []byte, rows []AdventureAchievementRecord, valueBeforeTier bool) []byte {
+func appendAdventureAchievementRecords(p []byte, rows []AdventureAchievementRecord) []byte {
 	p = add32(p, uint32(len(rows)))
 	for _, row := range rows {
 		p = add32(p, row.ID)
-		if valueBeforeTier {
-			p = add32(p, row.Value)
-			p = add32(p, row.Tier)
-		} else {
-			p = add32(p, row.Tier)
-			p = add32(p, row.Value)
-		}
+		p = add32(p, row.Tier)
+		p = add32(p, row.Value)
 	}
 	return p
 }
@@ -517,9 +512,10 @@ func AdventureExpeditionSyncAck(state byte) []byte {
 	return []byte{1, state}
 }
 
-// DecodeAdventureAchievementClaim decodes CMD 1982 (0x140ade177/0x140ade2d4):
-// u32 mode (1=category, 2=objective), u32 target ID, or the same with
-// eight zero bytes for the observed block padding convention.
+// DecodeAdventureAchievementClaim decodes CMD 1982:
+// u32 mode (1=subcategory Claim-All via AllReceiveButton at 0x140ade187/0x140ade3f5,
+// 2=single objective claim via RewardButton at 0x140ade2d8/0x140ade6f0), u32 target ID,
+// or the same with eight zero bytes for the observed block padding convention.
 func DecodeAdventureAchievementClaim(p []byte) (mode, targetID uint32, err error) {
 	if len(p) != 8 && (len(p) != 16 || binary.LittleEndian.Uint64(p[8:16]) != 0) {
 		return 0, 0, fmt.Errorf("invalid CMD 1982 payload length or padding: %d", len(p))
@@ -531,13 +527,14 @@ func DecodeAdventureAchievementClaim(p []byte) (mode, targetID uint32, err error
 	return mode, targetID, nil
 }
 
-// AdventureAchievementClaimAck encodes ACK 1982. The objective tuple reverses
-// tier/value relative to NOTI 2175 (0x140777e80..0x14077822c). No snapshot trailer.
+// AdventureAchievementClaimAck encodes ACK 1982. Both category and objective
+// arrays use (id, tier, value) matching NOTI 2175 (0x140777e7c..0x14077822c).
+// No snapshot trailer.
 func AdventureAchievementClaimAck(categories, objectives []AdventureAchievementRecord) []byte {
 	p := make([]byte, 1, 9+12*(len(categories)+len(objectives)))
 	p[0] = 1
-	p = appendAdventureAchievementRecords(p, categories, false)
-	return appendAdventureAchievementRecords(p, objectives, true)
+	p = appendAdventureAchievementRecords(p, categories)
+	return appendAdventureAchievementRecords(p, objectives)
 }
 
 // DecodeAdventureMainChallengeSet decodes CMD 1983 (0x7bf, 0x140536b97): u32 challengeID.

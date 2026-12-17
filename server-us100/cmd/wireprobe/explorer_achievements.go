@@ -7,7 +7,6 @@ import (
 	"fmt"
 
 	"dfolan/internal/catalog"
-	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
@@ -68,15 +67,17 @@ func readExplorerGrowth(ctx context.Context, store *storage.Store, account int64
 		return growth, err
 	}
 	for _, role := range roster {
-		var state character.State
-		if err := json.Unmarshal(role.State, &state); err != nil {
+		var hdr struct {
+			Level byte `json:"level"`
+		}
+		if err := json.Unmarshal(role.State, &hdr); err != nil {
 			return growth, fmt.Errorf("read achievement character %d: %w", role.ID, err)
 		}
 		fame := eq.AdventurerFame(role.State)
 		growth.maxFame = max(growth.maxFame, fame)
 		job := int(role.Profession)
 		if job >= 0 && job < explorerJobCount {
-			growth.levels[job] = max(growth.levels[job], uint32(state.Level))
+			growth.levels[job] = max(growth.levels[job], uint32(hdr.Level))
 			growth.fame[job] = max(growth.fame[job], fame)
 		}
 	}
@@ -182,6 +183,15 @@ func (w *worldSession) grantExplorerReward(state json.RawMessage, reward explore
 	return out, err
 }
 
+func isExplorerCategory(id uint32) bool {
+	for i := range explorerCategories {
+		if explorerCategories[i].id == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *worldSession) handleExplorerAchievementClaim(ctx context.Context, payload []byte) ([]outboundPacket, map[string]any, error) {
 	refuse := func(err error) ([]outboundPacket, map[string]any, error) {
 		return []outboundPacket{{"adventure_achievement_claim_refused", 1, protocol.CmdAdventureAchievementClaim, adventureRefusal(1)}},
@@ -203,6 +213,10 @@ func (w *worldSession) handleExplorerAchievementClaim(ctx context.Context, paylo
 	var inventoryUpdate []byte
 	var points uint32
 	saved, err := store.CommitExplorerAchievement(w.account, w.role.ID, func(current storage.Character, claims *storage.ExplorerAchievementClaims) (json.RawMessage, error) {
+		objectives = nil
+		categories = nil
+		inventoryUpdate = nil
+		points = 0
 		var state json.RawMessage
 		if mode == 2 {
 			value, targets := growth.objective(id)
@@ -217,48 +231,67 @@ func (w *worldSession) handleExplorerAchievementClaim(ctx context.Context, paylo
 			claims.Objectives[id] = reached
 			objectives = []protocol.AdventureAchievementRecord{explorerRecord(id, value, reached, targets)}
 		} else {
-			var category *explorerCategory
-			for i := range explorerCategories {
-				if explorerCategories[i].id == id {
-					category = &explorerCategories[i]
-					break
-				}
-			}
-			if category == nil {
+			if !isExplorerCategory(id) {
 				return nil, errExplorerNotClaimable
 			}
-			prev := claims.Categories[id]
-			reached := explorerReached(explorerPoints(*claims), prev, category.thresholds)
-			if reached == prev {
-				return nil, errExplorerNotClaimable
-			}
-			if len(category.rewards) != 0 {
-				state = current.State
-				for _, tier := range category.rewards[prev:reached] {
-					for _, item := range tier {
-						var grantErr error
-						state, grantErr = w.grantExplorerReward(state, item)
-						if grantErr != nil {
-							return nil, fmt.Errorf("%w: reward %d: %v", errExplorerNotClaimable, item.template, grantErr)
-						}
+			if id == explorerCharacterCategory {
+				for objID := uint32(explorerFameObjective); objID < explorerJobFameFirst+explorerJobCount; objID++ {
+					value, targets := growth.objective(objID)
+					prev := claims.Objectives[objID]
+					reached := explorerReached(value, prev, targets)
+					if reached == prev {
+						continue
 					}
-				}
-				bag, bagErr := inventory.ReadBag(state)
-				if bagErr != nil {
-					return nil, bagErr
-				}
-				inventoryUpdate, bagErr = protocol.US224InventoryUpdate(bag.Rows())
-				if bagErr != nil {
-					return nil, bagErr
+					if claims.Objectives == nil {
+						claims.Objectives = make(map[uint32]uint32)
+					}
+					claims.Objectives[objID] = reached
+					objectives = append(objectives, explorerRecord(objID, value, reached, targets))
 				}
 			}
+		}
+		points = explorerPoints(*claims)
+		stageAdvanced := false
+		var pendingRewards []explorerReward
+		for _, c := range explorerCategories {
+			prevCat := claims.Categories[c.id]
+			reachedCat := explorerReached(points, prevCat, c.thresholds)
+			if reachedCat == prevCat {
+				continue
+			}
+			stageAdvanced = true
 			if claims.Categories == nil {
 				claims.Categories = make(map[uint32]uint32)
 			}
-			claims.Categories[id] = reached
+			claims.Categories[c.id] = reachedCat
+			if len(c.rewards) != 0 {
+				for _, tier := range c.rewards[prevCat:reachedCat] {
+					pendingRewards = append(pendingRewards, tier...)
+				}
+			}
+		}
+		if mode == 1 && len(objectives) == 0 && !stageAdvanced {
+			return nil, errExplorerNotClaimable
+		}
+		if len(pendingRewards) != 0 {
+			state = current.State
+			for _, item := range pendingRewards {
+				var grantErr error
+				state, grantErr = w.grantExplorerReward(state, item)
+				if grantErr != nil {
+					return nil, fmt.Errorf("%w: reward %d: %v", errExplorerNotClaimable, item.template, grantErr)
+				}
+			}
+			bag, bagErr := inventory.ReadBag(state)
+			if bagErr != nil {
+				return nil, bagErr
+			}
+			inventoryUpdate, bagErr = protocol.US224InventoryUpdate(bag.Rows())
+			if bagErr != nil {
+				return nil, bagErr
+			}
 		}
 		categories = explorerCategoryRecords(*claims)
-		points = explorerPoints(*claims)
 		return state, nil
 	})
 	if errors.Is(err, errExplorerNotClaimable) {

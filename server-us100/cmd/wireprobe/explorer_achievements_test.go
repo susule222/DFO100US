@@ -104,9 +104,23 @@ func TestExplorerAchievementClaimAndStageAtomic(t *testing.T) {
 		claim(req, 0)
 	}
 	levelClaim := append(explorerClaimRequest(2, explorerJobLevelFirst), make([]byte, 8)...)
-	p := claim(levelClaim, 1)[0].Payload
-	// ACK's second array is (id, value, tier), unlike the snapshot.
-	want := []uint32{3, 1, 1, 111, 100, 1, 111, 101, 1, 111, 1, 101003, 100, 10}
+	// Force capacity failure; objective, stage tiers, and all item writes must roll back.
+	rules := ws.loot.BagRules
+	ws.loot.BagRules.Slots = nil
+	claim(levelClaim, 0)
+	claims, err := store.ExplorerAchievementClaims(account)
+	if err != nil || claims.Objectives[explorerJobLevelFirst] != 0 || claims.Categories[1] != 0 || claims.Categories[explorerCharacterCategory] != 0 {
+		t.Fatalf("failed reward consumed objective or stage: %+v / %v", claims, err)
+	}
+	ws.loot.BagRules = rules
+
+	plan := claim(levelClaim, 1)
+	if len(plan) != 2 || plan[1].Kind != 0 || plan[1].ID != 14 {
+		t.Fatalf("claim reaching stage thresholds did not sync inventory: %+v", plan)
+	}
+	p := plan[0].Payload
+	// Both category and objective arrays in ACK 1982 use (id, tier, value).
+	want := []uint32{3, 1, 2, 111, 100, 1, 111, 101, 2, 111, 1, 101003, 10, 100}
 	got := []uint32{}
 	for i := 1; i+4 <= len(p); i += 4 {
 		got = append(got, binary.LittleEndian.Uint32(p[i:]))
@@ -115,22 +129,7 @@ func TestExplorerAchievementClaimAndStageAtomic(t *testing.T) {
 		t.Fatalf("claimed achievement wire=%v want %v", got, want)
 	}
 	claim(levelClaim, 0)
-	// Force capacity failure; both tier and all item writes must roll back.
-	rules := ws.loot.BagRules
-	ws.loot.BagRules.Slots = nil
-	claim(explorerClaimRequest(1, 1), 0)
-	claims, err := store.ExplorerAchievementClaims(account)
-	if err != nil || claims.Categories[1] != 0 {
-		t.Fatalf("failed reward consumed stage: %+v / %v", claims, err)
-	}
-	ws.loot.BagRules = rules
-	for _, id := range []uint32{1, 101} {
-		plan := claim(explorerClaimRequest(1, id), 1)
-		if len(plan) != 2 || plan[1].Kind != 0 || plan[1].ID != 14 {
-			t.Fatalf("stage %d did not sync inventory", id)
-		}
-		claim(explorerClaimRequest(1, id), 0)
-	}
+	claim(explorerClaimRequest(1, explorerCharacterCategory), 0)
 	role, err := store.LiveCharacter(account, ws.role.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -155,5 +154,56 @@ func TestExplorerAchievementClaimAndStageAtomic(t *testing.T) {
 	claims, err = reopened.ExplorerAchievementClaims(account)
 	if err != nil || claims.Objectives[101003] != 9 || claims.Categories[1] != 1 || claims.Categories[101] != 1 {
 		t.Fatalf("claims after reopening: %+v / %v", claims, err)
+	}
+}
+
+func TestExplorerAchievementClaimAllSubcategory(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	ws, store, account := setupAdventureTestEnv(t, 61, 1)
+	raw, err := json.Marshal(character.State{Level: 35})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err = inventory.SaveBag(raw, inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     account,
+		Name:          "FighterTwo",
+		Profession:    1,
+		State:         raw,
+		ConfigVersion: ws.role.ConfigVersion,
+	}, 20); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAdventureAchievementClaim, explorerClaimRequest(1, explorerCharacterCategory), now)
+	if err != nil || len(plan) != 1 || plan[0].ID != protocol.CmdAdventureAchievementClaim || plan[0].Payload[0] != 1 {
+		t.Fatalf("subcategory claim-all failed: plan=%+v err=%v", plan, err)
+	}
+	got := []uint32{}
+	p := plan[0].Payload
+	for i := 1; i+4 <= len(p); i += 4 {
+		got = append(got, binary.LittleEndian.Uint32(p[i:]))
+	}
+	want := []uint32{3, 1, 1, 24, 100, 1, 24, 101, 1, 24, 2, 101003, 6, 61, 101004, 3, 35}
+	if !slices.Equal(got, want) || len(p) != 1+len(want)*4 {
+		t.Fatalf("claim-all wire=%v want %v", got, want)
+	}
+
+	for _, req := range [][]byte{
+		explorerClaimRequest(1, explorerCharacterCategory),
+		explorerClaimRequest(2, explorerJobLevelFirst),
+	} {
+		again, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAdventureAchievementClaim, req, now)
+		if err != nil || len(again) != 1 || again[0].Payload[0] != 0 {
+			t.Fatalf("expected refusal after claim-all for %x: %+v / %v", req, again, err)
+		}
+	}
+	claims, err := store.ExplorerAchievementClaims(account)
+	if err != nil || claims.Objectives[101003] != 5 || claims.Objectives[101004] != 2 || explorerPoints(claims) != 24 {
+		t.Fatalf("unexpected persisted claims after claim-all: %+v / %v", claims, err)
 	}
 }
