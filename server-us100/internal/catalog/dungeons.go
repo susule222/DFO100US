@@ -13,12 +13,17 @@ type DungeonRoom struct {
 	Boss        bool
 	LayeredMaps []uint32 `json:"layered_maps,omitempty"`
 }
+type DestroyObjectClearCondition struct {
+	Template uint32 `json:"template"`
+	Count    int    `json:"count"`
+}
 type DungeonMaze struct {
-	Index             byte   `json:"index"`
-	Quest             uint16 `json:"quest"`
-	Size, Start, Boss [2]byte
-	Rooms             []DungeonRoom `json:"rooms"`
-	Pending           []string      `json:"pending,omitempty"`
+	Index               byte   `json:"index"`
+	Quest               uint16 `json:"quest"`
+	Size, Start, Boss   [2]byte
+	Rooms               []DungeonRoom                 `json:"rooms"`
+	ClearDestroyObjects []DestroyObjectClearCondition `json:"clear_destroy_objects,omitempty"`
+	Pending             []string                      `json:"pending,omitempty"`
 }
 type DungeonWarp struct {
 	From [2]int8 `json:"from"`
@@ -128,6 +133,47 @@ func parseDungeonWarps(cells []pvf.Token) []DungeonWarp {
 	return warps
 }
 
+func parseClearDestroyObjects(cells []pvf.Token) []DestroyObjectClearCondition {
+	var out []DestroyObjectClearCondition
+	indexByTemplate := map[uint32]int{}
+	inClearCondition := false
+	inDestroyObject := false
+	for i := 0; i < len(cells); i++ {
+		if cells[i].Type == 3 {
+			switch cells[i].Text {
+			case "[clear condition]":
+				inClearCondition = true
+				inDestroyObject = false
+			case "[/clear condition]":
+				inClearCondition = false
+				inDestroyObject = false
+			case "[destroy object]":
+				inDestroyObject = inClearCondition
+			default:
+				inDestroyObject = false
+			}
+			continue
+		}
+		if inClearCondition && inDestroyObject && cells[i].Type == 0 && i+1 < len(cells) && cells[i+1].Type == 0 {
+			tplVal := cells[i].Value
+			cntVal := cells[i+1].Value
+			i++
+			if tplVal <= 0 || cntVal <= 0 {
+				continue
+			}
+			tpl := uint32(tplVal)
+			cnt := int(cntVal)
+			if idx, ok := indexByTemplate[tpl]; ok {
+				out[idx].Count += cnt
+			} else {
+				indexByTemplate[tpl] = len(out)
+				out = append(out, DestroyObjectClearCondition{Template: tpl, Count: cnt})
+			}
+		}
+	}
+	return out
+}
+
 func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 	d := DungeonDefinition{ID: id, Script: s}
 	for _, pair := range []struct {
@@ -178,7 +224,10 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 		if len(d.Mazes) >= 256 {
 			return d, fmt.Errorf("too many mazes")
 		}
-		m := DungeonMaze{Index: byte(len(d.Mazes))}
+		m := DungeonMaze{
+			Index:               byte(len(d.Mazes)),
+			ClearDestroyObjects: parseClearDestroyObjects(c),
+		}
 		q := sectionCells(c, "[quest connection]")
 		if len(q) > 0 {
 			if len(q) != 3 || q[0].Type != 0 || q[0].Value != 0 || q[1].Type != 0 || q[1].Value < 1 || q[1].Value > 65535 || q[2].Type != 0 || q[2].Value < -1 {

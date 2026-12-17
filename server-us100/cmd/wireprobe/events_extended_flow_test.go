@@ -2174,3 +2174,206 @@ func TestEv516IndividualRoyalTrackClaim(t *testing.T) {
 		t.Fatalf("unexpected Royal bag counts: got %+v, want {10338325:3 10338249:1 10338327:1}", counts)
 	}
 }
+
+func TestEvent519DreamcatcherRepeatableCraft(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev519.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev519-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "MintaiHero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+	now := time.Date(2026, 12, 17, 12, 20, 0, 0, time.Local)
+	day := w.activityDay(now)
+
+	// Seed slots 0..7 as completed so repeatable slot 8 (dreamcatcher) is unlocked.
+	st := w.loadEventUIState(now)
+	for i := 0; i < 8; i++ {
+		st.Ext.Ev519Progress[i] = 150
+		st.Ext.Ev519Made[i] = 1
+		st.Ext.Ev519MilestoneMask[i] = 0x7
+	}
+	if err := w.saveEventUIState(st); err != nil {
+		t.Fatalf("saveEventUIState: %v", err)
+	}
+	if _, err := w.grantActivityReward(ctx, "ev519_seed_mat:1", "us100-ev519-mat-v1", 0, ev519MaterialItem, 325, 0, day, 0); err != nil {
+		t.Fatalf("grantActivityReward seed failed: %v", err)
+	}
+
+	makeCmd519 := func(slotIdx, count uint32) []byte {
+		var p [16]byte
+		binary.LittleEndian.PutUint32(p[0:4], uint32(protocol.EventIDPresentForMintai))
+		binary.LittleEndian.PutUint32(p[4:8], slotIdx)
+		binary.LittleEndian.PutUint32(p[8:12], count)
+		return p[:]
+	}
+	decodeNoti2224 := func(label string, pkts []outboundPacket) (ackOK, hasSpace2A, hasRewardInv bool, prog8, made8 uint32) {
+		t.Helper()
+		var gotNoti bool
+		for _, p := range pkts {
+			if p.Kind == 1 && p.ID == protocol.CmdEventQuery && len(p.Payload) > 0 && p.Payload[0] == 1 {
+				ackOK = true
+			}
+			if p.Kind == 0 && p.ID == 14 && p.Name == "event_space2a_material_consumed" {
+				hasSpace2A = true
+			}
+			if p.Kind == 0 && p.ID == 14 && p.Name == "activity_reward_inventory" {
+				hasRewardInv = true
+			}
+			if p.Kind == 0 && p.ID == protocol.NotiEv519PresentMintai && len(p.Payload) == 72 {
+				gotNoti = true
+				prog8 = binary.LittleEndian.Uint32(p.Payload[32:36])
+				made8 = binary.LittleEndian.Uint32(p.Payload[68:72])
+			}
+		}
+		if !gotNoti {
+			t.Fatalf("%s: missing NOTI 2224: %+v", label, pkts)
+		}
+		return
+	}
+	bagCounts := func() (mat uint32, reward uint32) {
+		t.Helper()
+		b, err := inventory.ReadBag(w.role.State)
+		if err != nil {
+			t.Fatalf("ReadBag: %v", err)
+		}
+		mat = bagTemplateTotal(b, ev519MaterialItem)
+		reward = bagTemplateTotal(b, ev519SlotTiers[8][0].Reward.Template)
+		return
+	}
+
+	// Craft #1: CMD 681 [519, 8, 0] -> consumes 100, progress[8]=0, made[8]=1, mat=225, reward=1.
+	pkts1, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #1 failed: %v", err)
+	}
+	ack1, s2a1, rew1, p1, m1 := decodeNoti2224("craft #1", pkts1)
+	if !ack1 || !s2a1 || !rew1 || p1 != 0 || m1 != 1 {
+		t.Fatalf("craft #1 unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack1, s2a1, rew1, p1, m1)
+	}
+	if mat, rew := bagCounts(); mat != 225 || rew != 1 {
+		t.Fatalf("craft #1 bag counts: mat=%d rew=%d, want 225/1", mat, rew)
+	}
+
+	// Craft #2: CMD 681 [519, 8, 0] -> must NOT refuse as duplicate key; consumes 100, made[8]=2, mat=125, reward=2.
+	pkts2, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #2 failed: %v", err)
+	}
+	ack2, s2a2, rew2, p2, m2 := decodeNoti2224("craft #2", pkts2)
+	if !ack2 || !s2a2 || !rew2 || p2 != 0 || m2 != 2 {
+		t.Fatalf("craft #2 unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack2, s2a2, rew2, p2, m2)
+	}
+	if mat, rew := bagCounts(); mat != 125 || rew != 2 {
+		t.Fatalf("craft #2 bag counts: mat=%d rew=%d, want 125/2", mat, rew)
+	}
+
+	// Craft #3 partial (40) + auto-complete (0 fills remaining 60): made[8]=3, mat=25, reward=3.
+	pkts3a, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 40), now)
+	if err != nil {
+		t.Fatalf("craft #3 partial failed: %v", err)
+	}
+	ack3a, s2a3a, rew3a, p3a, m3a := decodeNoti2224("craft #3 partial", pkts3a)
+	if !ack3a || !s2a3a || rew3a || p3a != 40 || m3a != 2 {
+		t.Fatalf("craft #3 partial unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack3a, s2a3a, rew3a, p3a, m3a)
+	}
+	if mat, rew := bagCounts(); mat != 85 || rew != 2 {
+		t.Fatalf("craft #3 partial bag counts: mat=%d rew=%d, want 85/2", mat, rew)
+	}
+
+	pkts3b, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #3 complete failed: %v", err)
+	}
+	ack3b, s2a3b, rew3b, p3b, m3b := decodeNoti2224("craft #3 complete", pkts3b)
+	if !ack3b || !s2a3b || !rew3b || p3b != 0 || m3b != 3 {
+		t.Fatalf("craft #3 complete unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack3b, s2a3b, rew3b, p3b, m3b)
+	}
+	if mat, rew := bagCounts(); mat != 25 || rew != 3 {
+		t.Fatalf("craft #3 complete bag counts: mat=%d rew=%d, want 25/3", mat, rew)
+	}
+
+	// Partial auto-fill when owned (25) < remaining (100): consumes 25, progress[8]=25, mat=0.
+	pkts4a, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #4 partial auto-fill failed: %v", err)
+	}
+	ack4a, s2a4a, rew4a, p4a, m4a := decodeNoti2224("craft #4 partial", pkts4a)
+	if !ack4a || !s2a4a || rew4a || p4a != 25 || m4a != 3 {
+		t.Fatalf("craft #4 partial unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack4a, s2a4a, rew4a, p4a, m4a)
+	}
+	if mat, rew := bagCounts(); mat != 0 || rew != 3 {
+		t.Fatalf("craft #4 partial bag counts: mat=%d rew=%d, want 0/3", mat, rew)
+	}
+
+	// Insufficient materials (0 owned): must refuse with event_519_no_mat without burning the idempotency key.
+	pktsNoMat, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #4 no-mat check failed: %v", err)
+	}
+	if len(pktsNoMat) == 0 || pktsNoMat[0].Name != "event_519_no_mat" || pktsNoMat[0].Payload[0] != 0 {
+		t.Fatalf("expected event_519_no_mat refusal, got %+v", pktsNoMat)
+	}
+
+	// Grant 75 more and retry CMD 681 [519, 8, 0]: must succeed and finish craft #4.
+	if _, err := w.grantActivityReward(ctx, "ev519_seed_mat:2", "us100-ev519-mat-v1", 0, ev519MaterialItem, 75, 0, day, 0); err != nil {
+		t.Fatalf("grantActivityReward top-up failed: %v", err)
+	}
+	pkts4b, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #4 retry failed: %v", err)
+	}
+	ack4b, s2a4b, rew4b, p4b, m4b := decodeNoti2224("craft #4 retry", pkts4b)
+	if !ack4b || !s2a4b || !rew4b || p4b != 0 || m4b != 4 {
+		t.Fatalf("craft #4 retry unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack4b, s2a4b, rew4b, p4b, m4b)
+	}
+	if mat, rew := bagCounts(); mat != 0 || rew != 4 {
+		t.Fatalf("craft #4 retry bag counts: mat=%d rew=%d, want 0/4", mat, rew)
+	}
+}

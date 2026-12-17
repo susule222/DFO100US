@@ -14,6 +14,7 @@ import (
 
 type EquipmentDefinition struct {
 	RewardOnly   bool `json:"reward_only,omitempty"`
+	Nameless     bool `json:"nameless,omitempty"`
 	ID           uint32
 	Path, SHA256 string
 	Fields       map[string][]pvf.Token

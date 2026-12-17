@@ -1711,3 +1711,138 @@ func TestAuctionStrictCategoryLevelRarityFameAndRefineFilters(t *testing.T) {
 		t.Fatalf("missing backfilled LeafMig offers: %+v", wantCats)
 	}
 }
+
+func TestAuctionCatalogExcludesPvPCardsAndNamelessEquipment(t *testing.T) {
+	lootCat := catalog.LootCatalog{
+		Items: map[uint32]catalog.LootItem{
+			11144: {
+				ID:            11144,
+				Kind:          "stackable",
+				StackableType: "[material expert job]",
+				StackLimit:    1000,
+				Rarity:        0,
+				Nameless:      false,
+				Script:        catalog.ScriptRecord{Path: "stackable/pvpcard/mcard_11144.stk"},
+			},
+			80006: {
+				ID:            80006,
+				Kind:          "stackable",
+				StackableType: "[throw]",
+				StackLimit:    1000,
+				Rarity:        0,
+				Nameless:      false,
+				Script: catalog.ScriptRecord{
+					Path:  "stackable/extention/test_stone1.stk",
+					Cells: []pvf.Token{{Type: 3, Text: "[attach type]"}, {Type: 6, Text: "[free]"}},
+				},
+			},
+			2610040: {
+				ID:            2610040,
+				Kind:          "stackable",
+				StackableType: "[material expert job]",
+				StackLimit:    1000,
+				Rarity:        1,
+				Nameless:      false,
+				Script:        catalog.ScriptRecord{Path: "stackable/professional/material/crystallization_commontempered.stk"},
+			},
+		},
+	}
+	eqCat := &inventory.EquipmentCatalog{
+		Rows: []inventory.EquipmentDefinition{
+			{
+				ID:       500330000,
+				Path:     "equipment/character/common/title/500330000.equ",
+				Nameless: true,
+				Fields: map[string][]pvf.Token{
+					"[attach type]":    {{Type: 6, Text: "[sealing]"}},
+					"[equipment type]": {{Type: 6, Text: "[title name]"}},
+					"[rarity]":         {{Type: 0, Value: 2}},
+				},
+			},
+			{
+				ID:       10010001,
+				Path:     "equipment/character/swordman/weapon/ssword/good_blade.equ",
+				Nameless: false,
+				Fields: map[string][]pvf.Token{
+					"[attach type]":    {{Type: 6, Text: "[sealing]"}},
+					"[equipment type]": {{Type: 6, Text: "[weapon]"}},
+					"[minimum level]":  {{Type: 0, Value: 95}},
+					"[rarity]":         {{Type: 0, Value: 2}},
+					"[durability]":     {{Type: 0, Value: 35}},
+				},
+			},
+		},
+	}
+	lootSvc := &loot.Service{Catalog: lootCat}
+	idx := buildAuctionCatalogIndex(lootSvc, eqCat)
+
+	if idx.IsTradeable(11144) {
+		t.Fatal("expected pvpcard 11144 to be excluded from tradeable auction catalog")
+	}
+	if idx.IsTradeable(80006) {
+		t.Fatal("expected test_stone1 80006 to be excluded from tradeable auction catalog")
+	}
+	if !idx.IsTradeable(2610040) {
+		t.Fatal("expected legitimate tempered material 2610040 to remain tradeable (not falsely matched by temp)")
+	}
+	if idx.IsTradeable(500330000) {
+		t.Fatal("expected nameless equipment 500330000 to be excluded from tradeable auction catalog")
+	}
+	if !idx.IsTradeable(10010001) {
+		t.Fatal("expected named tradeable equipment 10010001 to remain tradeable")
+	}
+
+	ctx := context.Background()
+	st, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "pvpcard_purge.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	lootSvc.Store = st
+
+	now := time.Now().Unix()
+	if _, err := st.PutBotAuctionOffers(ctx, []storage.TownAuctionOffer{
+		{
+			SellerAccount: auctionBotAccountID,
+			Seller:        auctionBotSellerBaseID,
+			IsBot:         true,
+			BotName:       "StalePvPCardBot",
+			Template:      11144,
+			Category:      33004,
+			ItemKind:      "stackable",
+			Count:         5,
+			UnitPrice:     378,
+			CreatedAt:     now - 10,
+			ExpiresAt:     now + 36000,
+		},
+		{
+			SellerAccount: auctionBotAccountID,
+			Seller:        auctionBotSellerBaseID - 1,
+			IsBot:         true,
+			BotName:       "StaleNamelessTitleBot",
+			Template:      500330000,
+			Category:      12500,
+			ItemKind:      "equipment",
+			Count:         1,
+			UnitPrice:     500000,
+			CreatedAt:     now - 10,
+			ExpiresAt:     now + 36000,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	market := newTownAuctionAIMarket(st, lootSvc, eqCat)
+	if _, err := market.Tick(ctx, time.Unix(now, 0)); err != nil {
+		t.Fatal(err)
+	}
+	active, err := st.ListAllActiveAuctionOffers(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range active {
+		if o.Template == 11144 || o.Template == 500330000 {
+			t.Fatalf("expected excluded bot offer %+v to be purged on Tick", o)
+		}
+	}
+}

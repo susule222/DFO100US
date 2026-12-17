@@ -1047,7 +1047,8 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 				}
 				cancel()
 			}
-			if !w.nativeLegacyDungeonRun() && (credited || (w.quests != nil && w.quests.HasPassiveObjectTarget(w.activeDungeon, r.Entity))) && w.activeDungeon.CompletePassiveBossRoom() {
+			if !w.nativeLegacyDungeonRun() && (w.activeDungeon.CompleteDestroyObjectCondition() ||
+				((credited || (w.quests != nil && w.quests.HasPassiveObjectTarget(w.activeDungeon, r.Entity))) && w.activeDungeon.CompletePassiveBossRoom())) {
 				completed, err := w.completeDungeon()
 				if err != nil {
 					return nil, err

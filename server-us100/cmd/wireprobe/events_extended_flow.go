@@ -1706,6 +1706,9 @@ func (w *worldSession) handleExtendedEventCommand(
 					count = remaining
 				}
 				matKey := fmt.Sprintf("ev519_mat:%d:%d", slotIdx, st.Ext.Ev519Progress[slotIdx]+count)
+				if slotIdx == 8 {
+					matKey = fmt.Sprintf("ev519_mat:8:%d:%d", st.Ext.Ev519Made[8], st.Ext.Ev519Progress[8]+count)
+				}
 				matPkts, paid, cerr := w.consumeBagMaterial(ctx, matKey, "us100-ev519-mat-v1", ev519MaterialItem, count)
 				if cerr != nil {
 					return nil, true, cerr

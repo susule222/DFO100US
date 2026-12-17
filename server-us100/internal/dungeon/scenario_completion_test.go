@@ -718,3 +718,118 @@ func TestLayeredFlashbackReturnToBaseBossRoomCompletes(t *testing.T) {
 		t.Fatalf("ClearedMaps = %v, want both 53654 and 53662", sess.ClearedMaps())
 	}
 }
+
+func TestDestroyObjectClearConditionCompletesWithLayeredAndMultiCount(t *testing.T) {
+	// 1. Single-object destroy condition (like D7156 Q3447 map 70185 object 69292).
+	mazeSingle := catalog.DungeonMaze{
+		Index:               0,
+		Quest:               3447,
+		Start:               [2]byte{0, 0},
+		Boss:                [2]byte{1, 0},
+		ClearDestroyObjects: []catalog.DestroyObjectClearCondition{{Template: 69292, Count: 1}},
+		Rooms: []catalog.DungeonRoom{
+			{X: 0, Y: 0, Map: 70184},
+			{X: 1, Y: 0, Map: 70185, Boss: true},
+		},
+	}
+	dcatSingle := catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{
+			7156: {ID: 7156, BasisLevel: 57, Mazes: []catalog.DungeonMaze{mazeSingle}},
+		},
+		Maps: map[uint32]catalog.ScriptRecord{
+			70184: {},
+			70185: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[passive object]"},
+					{Type: 0, Value: 709}, {Type: 0, Value: 100}, {Type: 0, Value: 100}, {Type: 0, Value: 0},
+					{Type: 0, Value: 69292}, {Type: 0, Value: 476}, {Type: 0, Value: 234}, {Type: 0, Value: 0},
+					{Type: 3, Text: "[/passive object]"},
+				},
+			},
+		},
+	}
+	sess, err := Select(dcatSingle, protocol.DungeonSelection{ID: 7156}, 63, map[uint16]bool{3447: true})
+	if err != nil {
+		t.Fatalf("Select(7156): %v", err)
+	}
+	sess.Loaded = true
+	sess, err = sess.MoveWithMode(dcatSingle, [2]byte{1, 0}, false)
+	if err != nil {
+		t.Fatalf("MoveWithMode(1,0): %v", err)
+	}
+	sess.Loaded = true
+	if _, ok := sess.ConfirmPassiveObjectDeath(709, 65535); !ok {
+		t.Fatal("expected decorative object 709 confirmation")
+	}
+	if sess.CompleteDestroyObjectCondition() || sess.Completed() {
+		t.Fatal("decorative object 709 must not complete D7156")
+	}
+	if _, ok := sess.ConfirmPassiveObjectDeath(69292, 65535); !ok {
+		t.Fatal("expected target object 69292 confirmation")
+	}
+	if !sess.CompleteDestroyObjectCondition() || !sess.Completed() {
+		t.Fatal("destroying 69292 must complete D7156 via CompleteDestroyObjectCondition")
+	}
+
+	// 2. Layered boss room & multi-count condition across MoveWithMode (like sealforest Q3449).
+	mazeLayered := catalog.DungeonMaze{
+		Index:               0,
+		Quest:               3449,
+		Start:               [2]byte{5, 0},
+		Boss:                [2]byte{6, 0},
+		ClearDestroyObjects: []catalog.DestroyObjectClearCondition{{Template: 69292, Count: 2}},
+		Rooms: []catalog.DungeonRoom{
+			{X: 5, Y: 0, Map: 70191},
+			{X: 6, Y: 0, Map: 70192, Boss: true, LayeredMaps: []uint32{70350}},
+		},
+	}
+	dcatLayered := catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{
+			7157: {ID: 7157, BasisLevel: 58, Mazes: []catalog.DungeonMaze{mazeLayered}},
+		},
+		Maps: map[uint32]catalog.ScriptRecord{
+			70191: {},
+			70192: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[passive object]"},
+					{Type: 0, Value: 69292}, {Type: 0, Value: 580}, {Type: 0, Value: 218}, {Type: 0, Value: 0},
+					{Type: 3, Text: "[/passive object]"},
+				},
+			},
+			70350: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[passive object]"},
+					{Type: 0, Value: 69292}, {Type: 0, Value: 580}, {Type: 0, Value: 218}, {Type: 0, Value: 0},
+					{Type: 3, Text: "[/passive object]"},
+				},
+			},
+		},
+	}
+	sess2, err := Select(dcatLayered, protocol.DungeonSelection{ID: 7157}, 63, map[uint16]bool{3449: true})
+	if err != nil {
+		t.Fatalf("Select(7157): %v", err)
+	}
+	sess2.Loaded = true
+	sess2, err = sess2.MoveWithMode(dcatLayered, [2]byte{6, 0}, false)
+	if err != nil {
+		t.Fatalf("MoveWithMode(6,0): %v", err)
+	}
+	sess2.Loaded = true
+	if _, ok := sess2.ConfirmPassiveObjectDeath(69292, 65535); !ok {
+		t.Fatal("first 69292 destruction failed")
+	}
+	if sess2.CompleteDestroyObjectCondition() || sess2.Completed() {
+		t.Fatal("expected Count=2 condition not to complete after 1 death")
+	}
+	sess2, err = sess2.MoveWithMode(dcatLayered, [2]byte{6, 0}, true)
+	if err != nil {
+		t.Fatalf("MoveWithMode(6,0 layered): %v", err)
+	}
+	sess2.Loaded = true
+	if _, ok := sess2.ConfirmPassiveObjectDeath(69292, 65535); !ok {
+		t.Fatal("second 69292 destruction on layered map failed")
+	}
+	if !sess2.CompleteDestroyObjectCondition() || !sess2.Completed() {
+		t.Fatal("expected layered room + preserved count=2 destroy condition to complete")
+	}
+}

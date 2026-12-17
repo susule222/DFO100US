@@ -511,6 +511,20 @@ func auctionCategoryMatches(offerCat uint16, queryCat uint16) bool {
 	return false
 }
 
+func isExcludedAuctionStackablePath(path string) bool {
+	lp := strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
+	if strings.Contains(lp, "/pvpcard/") || strings.Contains(lp, "/pvp/") ||
+		strings.Contains(lp, "/dummy/") || strings.Contains(lp, "/temp/") ||
+		strings.Contains(lp, "/test/") || strings.Contains(lp, "/jumping/") {
+		return true
+	}
+	base := lp
+	if slash := strings.LastIndexByte(lp, '/'); slash >= 0 {
+		base = lp[slash+1:]
+	}
+	return strings.HasPrefix(base, "test_") || strings.Contains(base, "_test.") || strings.Contains(base, "dummy")
+}
+
 func buildAuctionCatalogIndex(lootSvc *loot.Service, eqCat *inventory.EquipmentCatalog) *auctionCatalogIndex {
 	idx := &auctionCatalogIndex{
 		items: make(map[uint32]auctionItemMeta),
@@ -557,8 +571,8 @@ func buildAuctionCatalogIndex(lootSvc *loot.Service, eqCat *inventory.EquipmentC
 			}
 			attach := scriptCellText(it.Script.Cells, "[attach type]")
 			_, isCurated := curatedAuctionStackables[id]
-			if it.Nameless && !isCurated {
-				// Skip client-nameless stackables (unlocalized/placeholder cards & mats) unless curated.
+			if !isCurated && (it.Nameless || isExcludedAuctionStackablePath(it.Script.Path)) {
+				// Skip client-nameless stackables (unlocalized/placeholder cards & mats) and PvP/dummy/test items unless curated.
 				continue
 			}
 			defaultAttachTradeable := attach == "" &&
@@ -612,6 +626,9 @@ func buildAuctionCatalogIndex(lootSvc *loot.Service, eqCat *inventory.EquipmentC
 				continue
 			}
 			if _, isCuratedEq := curatedAuctionEquipment[row.ID]; isCuratedEq {
+				continue
+			}
+			if row.Nameless {
 				continue
 			}
 			lowerPath := strings.ToLower(row.Path)

@@ -23,21 +23,22 @@ type Session struct {
 	Dead       map[uint16]bool
 	// Unowned marks a monster this character did not kill. It dies and the
 	// room clears, but it pays no loot and no experience.
-	Unowned              map[uint16]bool
-	Visited              map[uint32][]protocol.DungeonMonster
-	NextEntity           uint16
-	HasHellRoom          bool
-	HellRoom             [2]byte
-	PassiveObjects       map[uint32]int
-	EnemyAICount         int
-	EnemyAIBossCount     int
-	DynamicEntities      map[uint16]bool
-	DynamicBosses        map[uint16]bool
-	NextPassiveSeq       uint16
-	CampfireSpawned      bool
-	EventMonsterPosCount int
-	completionTarget     uint16
-	completed            bool
+	Unowned                 map[uint16]bool
+	Visited                 map[uint32][]protocol.DungeonMonster
+	NextEntity              uint16
+	HasHellRoom             bool
+	HellRoom                [2]byte
+	PassiveObjects          map[uint32]int
+	DestroyedPassiveObjects map[uint32]int
+	EnemyAICount            int
+	EnemyAIBossCount        int
+	DynamicEntities         map[uint16]bool
+	DynamicBosses           map[uint16]bool
+	NextPassiveSeq          uint16
+	CampfireSpawned         bool
+	EventMonsterPosCount    int
+	completionTarget        uint16
+	completed               bool
 }
 
 // AssignRandomHell picks a non-start combat room as a native NOTI 28 Random Hell
@@ -193,6 +194,7 @@ func newSession(c catalog.DungeonCatalog, d catalog.DungeonDefinition, chosen ca
 	s.Monsters = monsters
 	s.Dead = map[uint16]bool{}
 	s.Visited = map[uint32][]protocol.DungeonMonster{s.Room.Map: monsters}
+	s.DestroyedPassiveObjects = map[uint32]int{}
 	s.NextEntity = uint16(4096 + len(monsters))
 	s.NextPassiveSeq = 0xF000
 	s.applyRoomMeta(script)
@@ -318,6 +320,10 @@ func (s *Session) ConfirmPassiveObjectDeath(template uint32, killer uint16) (uin
 	}
 	seq := s.NextPassiveSeq
 	s.NextPassiveSeq++
+	if s.DestroyedPassiveObjects == nil {
+		s.DestroyedPassiveObjects = map[uint32]int{}
+	}
+	s.DestroyedPassiveObjects[template]++
 	return seq, true
 }
 
@@ -485,6 +491,10 @@ func (s *Session) MoveWithMode(c catalog.DungeonCatalog, target [2]byte, layered
 	next.Visited = map[uint32][]protocol.DungeonMonster{}
 	for id, m := range s.Visited {
 		next.Visited[id] = m
+	}
+	next.DestroyedPassiveObjects = make(map[uint32]int, len(s.DestroyedPassiveObjects))
+	for tpl, cnt := range s.DestroyedPassiveObjects {
+		next.DestroyedPassiveObjects[tpl] = cnt
 	}
 	monsters, seen := next.Visited[next.Room.Map]
 	if !seen {

@@ -187,3 +187,83 @@ func TestLoadDungeonsMarksMissingImportedMapPending(t *testing.T) {
 		t.Fatalf("expected Maze 0 Pending=[missing imported map], got %+v", d.Mazes)
 	}
 }
+
+func TestParseDungeonClearDestroyObjects(t *testing.T) {
+	rec := makeDungeonScriptRecord(
+		"[minimum required level]", 54,
+		"[basis level]", 57,
+
+		// Maze 0: single [destroy object] condition like D7156 Q3447.
+		"[maze info]",
+		"[quest connection]", 0, 3447, -1,
+		"[clear condition]",
+		"[destroy object]", 69292, 1,
+		"[/clear condition]",
+		"[size]", 2, 1,
+		"[map specification]",
+		"map", 0, 0, 70184,
+		"boss", 1, 0, 70185,
+		"[/map specification]",
+		"[start map]", 0, 0, "[/start map]",
+		"[boss map]", 1, 0, "[/boss map]",
+
+		// Maze 1: non-object [clear condition] ([hunt boss], [limit time]) plus merged duplicate object counts.
+		"[maze info]",
+		"[clear condition]",
+		"[hunt boss]", 1, 1,
+		"[destroy object]", 80454, 1, 80459, 2, 80454, 2,
+		"[limit time]", 900, 1800,
+		"[/clear condition]",
+		"[size]", 1, 1,
+		"[map specification]",
+		"boss", 0, 0, 70186,
+		"[/map specification]",
+		"[start map]", 0, 0, "[/start map]",
+		"[boss map]", 0, 0, "[/boss map]",
+	)
+
+	def, err := ParseDungeon(7156, rec)
+	if err != nil {
+		t.Fatalf("ParseDungeon(7156) unexpected error: %v", err)
+	}
+	if len(def.Mazes) != 2 {
+		t.Fatalf("expected 2 mazes, got %d", len(def.Mazes))
+	}
+	if got := def.Mazes[0].ClearDestroyObjects; len(got) != 1 || got[0] != (DestroyObjectClearCondition{Template: 69292, Count: 1}) {
+		t.Fatalf("Maze 0 ClearDestroyObjects = %+v, want [{Template:69292 Count:1}]", got)
+	}
+	if got := def.Mazes[1].ClearDestroyObjects; len(got) != 2 ||
+		got[0] != (DestroyObjectClearCondition{Template: 80454, Count: 3}) ||
+		got[1] != (DestroyObjectClearCondition{Template: 80459, Count: 2}) {
+		t.Fatalf("Maze 1 ClearDestroyObjects = %+v, want [{80454 3} {80459 2}]", got)
+	}
+
+	genPath := filepath.Join("..", "..", "configs", "us100", "dungeons.generated.json")
+	if _, err := os.Stat(genPath); err == nil {
+		cat, err := LoadDungeons(genPath)
+		if err != nil {
+			t.Fatalf("LoadDungeons(dungeons.generated.json): %v", err)
+		}
+		checks := []struct {
+			dungeon uint32
+			mazeIdx int
+			tpl     uint32
+		}{
+			{25, 2, 80458},
+			{26, 3, 80459},
+			{27, 1, 80456},
+			{146, 4, 80454},
+			{517, 0, 10601},
+		}
+		for _, tc := range checks {
+			dgn, ok := cat.Dungeons[tc.dungeon]
+			if !ok || tc.mazeIdx >= len(dgn.Mazes) {
+				t.Fatalf("missing dungeon %d maze %d in generated catalog", tc.dungeon, tc.mazeIdx)
+			}
+			got := dgn.Mazes[tc.mazeIdx].ClearDestroyObjects
+			if len(got) != 1 || got[0] != (DestroyObjectClearCondition{Template: tc.tpl, Count: 1}) {
+				t.Fatalf("D%d Maze %d ClearDestroyObjects = %+v, want [{Template:%d Count:1}]", tc.dungeon, tc.mazeIdx, got, tc.tpl)
+			}
+		}
+	}
+}

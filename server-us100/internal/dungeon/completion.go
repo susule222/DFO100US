@@ -221,6 +221,32 @@ func (s *Session) CompletePassiveBossRoom() bool {
 	return true
 }
 
+// CompleteDestroyObjectCondition completes a non-tutorial dungeon whose source
+// [maze info] defines [clear condition] [destroy object] targets once every
+// required passive object template has reached its destroy count (e.g. D7156
+// Q3447 map 70185 object 69292, sealforest Q3449 layered map 70350 object
+// 69292, D26 Q3214 map 53536 object 80459).
+func (s *Session) CompleteDestroyObjectCondition() bool {
+	if s == nil || !s.Loaded || s.Definition.Tutorial || s.completed || s.Definition.IsLostLand() || len(s.Maze.ClearDestroyObjects) == 0 {
+		return false
+	}
+	hasValidReq := false
+	for _, req := range s.Maze.ClearDestroyObjects {
+		if req.Template == 0 || req.Count <= 0 {
+			continue
+		}
+		hasValidReq = true
+		if s.DestroyedPassiveObjects[req.Template] < req.Count {
+			return false
+		}
+	}
+	if !hasValidReq {
+		return false
+	}
+	s.completed = true
+	return true
+}
+
 func (s *Session) Completed() bool { return s != nil && s.completed }
 
 // CompleteScriptedTerminal ends a source-checked boss room whose native ACT

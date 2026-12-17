@@ -24,6 +24,24 @@ SPECIAL_EQUIP_KINDS={'[creature]','[artifact red]','[artifact blue]','[artifact 
 SPECIAL_STACKABLE_KINDS={'[creature]','[creature expitem]','[feed]','[flag gem]','[rune]','[avatar emblem]'}
 SLOT_ZH=dict(zip('skin shoes pants coat belt neck face hair cap weapon aura'.split(),
                  '肤色 鞋子 下装 上衣 腰部 胸部 脸部 头发 帽子 武器装扮 光环'.split()))
+_AUCTION_PLACEHOLDER_NAME_RE = re.compile(r'^(name_\d+|.*dummy.*|test[\s_\d]*|temp[\s_\d]*|\d+|_+|\.+|-+)$', re.IGNORECASE)
+
+
+def _is_auction_nameless(vals, name: str, img: str) -> bool:
+    if not any((v or '').strip() for v in vals):
+        return True
+    s = (name or '').strip()
+    if not s or _AUCTION_PLACEHOLDER_NAME_RE.match(s):
+        return True
+    sl = s.lower()
+    if 'dummy' in sl or '더미' in s or '테스트' in s:
+        return True
+    il = (img or '').strip().lower()
+    if not il or 'emblem_test' in il:
+        return True
+    return False
+
+
 def dump(obj):return json.dumps(obj,ensure_ascii=False,separators=(',',':'))
 
 
@@ -112,13 +130,16 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
                 name=live_name
             else:
                 name=vals[-1] if vals else (ref if ref and not ref.startswith('<') else Path(path).stem)
-            nameless=not any(v.strip() for v in vals)
+            nameless=_is_auction_nameless(vals, name, r.get('Img', ''))
             slot=SLOTS.get(k,'');jobs=list(dict.fromkeys(r.get('Jobs',[])))
             cat=('时装-'+SLOT_ZH[slot] if slot else TYPES.get(k.strip('[]').replace(' ','_'),k.strip('[]') or '未解析')) if g=='equipment' else {
                 '[material]':'材料','[quest]':'任务道具','[throw]':'投掷物','[waste]':'消耗品'}.get(k,k.strip('[]') or '未解析')
             mode=int(i in old and old[i][1]==path)
             if not mode and i not in stackids and g=='equipment' and i not in basegear and valid_gear(r,wear):
-                out.write(','+dump(dict(ID=i,Path=path,SHA256=r['SHA'],Fields=r['Fields'],reward_only=True)));extra+=1;mode=2
+                eq_row=dict(ID=i,Path=path,SHA256=r['SHA'],Fields=r['Fields'],reward_only=True)
+                if nameless:
+                    eq_row['nameless']=True
+                out.write(','+dump(eq_row));extra+=1;mode=2
             if not mode and i not in stackids and g=='equipment' and (k in SPECIAL_EQUIP_KINDS or k in SLOTS) and not r.get('Error') and i>0:
                 mode=2
             if not mode and g=='stackable' and k in groups and not r.get('Error') and i not in basegear and i>0 and r.get('Limit',0)>=0:
