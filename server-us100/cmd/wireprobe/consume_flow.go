@@ -100,6 +100,10 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 	if fpPkts := fatigueRestorePackets(ctx, w.loot.Boosters, w.fatigue, w.account, w.role.ID, r.Template, applied, time.Now()); len(fpPkts) > 0 {
 		plan = append(plan, fpPkts...)
 	}
+	if applied {
+		plan = append(plan, w.checkTitleBookAfterItemUse(r.Template, 1)...)
+		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
+	}
 	return plan, nil
 }
 
@@ -306,6 +310,10 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 	}
 	if dnlPkts := w.applyDNLStackableAction(usedTemplate, applied); len(dnlPkts) > 0 {
 		plan = append(plan, dnlPkts...)
+	}
+	if applied {
+		plan = append(plan, w.checkTitleBookAfterItemUse(usedTemplate, 1)...)
+		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	}
 	return plan, nil
 }
@@ -864,6 +872,9 @@ func (w *worldSession) useLevelUpTicket(p, rawFrame []byte) ([]outboundPacket, e
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
 		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	}
+	if applied {
+		plan = append(plan, w.checkTitleBookAfterItemUse(rec.Template, 1)...)
+	}
 	return plan, nil
 }
 
@@ -1096,6 +1107,10 @@ func (w *worldSession) useIncreaseStatusItem(p, rawFrame []byte) ([]outboundPack
 		}
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
 		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
+	}
+	if applied && rec.UsedCount > 0 {
+		useCount := uint16(min(rec.UsedCount, uint32(math.MaxUint16)))
+		plan = append(plan, w.checkTitleBookAfterItemUse(rec.Template, useCount)...)
 	}
 	return plan, nil
 }

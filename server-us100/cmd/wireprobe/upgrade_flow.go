@@ -343,6 +343,26 @@ func findEquipmentIndex(list []inventory.BagEquipment, slot uint16, tpl uint32) 
 	return -1
 }
 
+func equipmentTemplateAt(state json.RawMessage, space byte, slot uint16) uint32 {
+	b, err := inventory.ReadBag(state)
+	if err != nil {
+		return 0
+	}
+	var list []inventory.BagEquipment
+	switch space {
+	case 0:
+		list = b.Equipment
+	case 3:
+		list = b.Worn
+	case protocol.InsigniaSpace:
+		list = b.Insignias
+	}
+	if idx := findEquipmentIndex(list, slot, 0); idx >= 0 {
+		return list[idx].Template
+	}
+	return 0
+}
+
 // handleUpgradeItem answers US v2.24 CMD 80 (ENUM_CMDPACKET_UPGRADE_ITEM) for:
 //   - Safe Reinforce (mode=0, extra_flag=1, 10327281 + Gold)
 //   - Safe Amplify (mode=1, extra_flag=1, 10327282 + Gold)

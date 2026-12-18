@@ -219,11 +219,28 @@ func titleQuestSatisfiedServerSide(
 		for i := 0; i+1 < len(entry.ObjectiveInts); i += 2 {
 			tpl := entry.ObjectiveInts[i]
 			need := entry.ObjectiveInts[i+1]
-			if tpl <= 0 || need <= 0 {
+			if need <= 0 {
 				return false
 			}
 			checked++
-			have := uint64(itemCounts[uint32(tpl)]) + uint64(accountMats[uint32(tpl)])
+			var have uint64
+			switch {
+			case tpl == -7 && entry.SubType == 25:
+				// Q6583: collect N creatures (Creature bag + worn creature slot 26).
+				have = uint64(len(bag.Creatures))
+				for _, eq := range bag.Worn {
+					if eq.Slot == inventory.WornCreatureSlot && eq.Template > 0 {
+						have++
+					}
+				}
+			case tpl == -7:
+				// Q6581: collect N avatars (Avatar bag + worn avatars).
+				have = uint64(len(bag.Avatars)) + uint64(len(bag.WornAvatars))
+			case tpl > 0:
+				have = uint64(itemCounts[uint32(tpl)]) + uint64(accountMats[uint32(tpl)])
+			default:
+				return false
+			}
 			if have < uint64(need) {
 				return false
 			}
@@ -233,7 +250,13 @@ func titleQuestSatisfiedServerSide(
 		if eqCat == nil || len(entry.ObjectiveInts) < 2 {
 			return false
 		}
-		used := make([]bool, len(bag.Worn))
+		items := bag.Worn
+		excludeSpecialSlots := true
+		if entry.SubType == 1 {
+			items = bag.WornAvatars
+			excludeSpecialSlots = false
+		}
+		used := make([]bool, len(items))
 		checked := 0
 		for i := 0; i+1 < len(entry.ObjectiveInts); i += 2 {
 			needRarity := entry.ObjectiveInts[i]
@@ -243,11 +266,14 @@ func titleQuestSatisfiedServerSide(
 			}
 			checked++
 			matched := false
-			for wi, eq := range bag.Worn {
-				if used[wi] {
+			for wi, eq := range items {
+				if used[wi] || eq.Template == 0 {
 					continue
 				}
-				minLv, rarity, ok := eqCat.Meta(eq.Template)
+				if excludeSpecialSlots && (eq.Slot == protocol.WornTitleSlot || eq.Slot == inventory.WornCreatureSlot) {
+					continue
+				}
+				minLv, rarity, ok := eqCat.EffectiveMeta(eq.Template, cs.Level)
 				if ok && rarity >= needRarity && minLv >= needLevel {
 					used[wi] = true
 					matched = true
@@ -451,6 +477,20 @@ func subSaturateU16(a, b uint16) uint16 {
 	return a - b
 }
 
+func (w *worldSession) titleBookCharLevel() uint16 {
+	if w == nil {
+		return 0
+	}
+	if w.level > 0 {
+		return uint16(w.level)
+	}
+	var hdr struct {
+		Level byte `json:"level"`
+	}
+	_ = json.Unmarshal(w.role.State, &hdr)
+	return uint16(hdr.Level)
+}
+
 func (w *worldSession) applyTitleBookQuestDelta(qid uint32, delta [3]uint16, sendAck bool) ([]outboundPacket, error) {
 	store := w.titleBookStore()
 	if w == nil || w.titleBook == nil || store == nil || w.role.ID == 0 {
@@ -482,8 +522,12 @@ func (w *worldSession) applyTitleBookQuestDelta(qid uint32, delta [3]uint16, sen
 	rem[2] = subSaturateU16(rem[2], delta[2])
 
 	var out []outboundPacket
-	if sendAck {
-		out = append(out, outboundPacket{"titlebook_quest_progress_ack", 1, protocol.CmdTitleBookQuestProgress, protocol.TitleBookQuestProgressSuccess(qid, rem)})
+	if sendAck || rem != ([3]uint16{}) {
+		pktName := "titlebook_quest_progress_ack"
+		if !sendAck {
+			pktName = "titlebook_quest_progress_synced"
+		}
+		out = append(out, outboundPacket{pktName, 1, protocol.CmdTitleBookQuestProgress, protocol.TitleBookQuestProgressSuccess(qid, rem)})
 	}
 	if rem == ([3]uint16{}) {
 		unlocked, isNew := recordCompletedTitleQuest(&st, w.titleBook, qid, &bag)
@@ -872,13 +916,14 @@ func (w *worldSession) checkTitleBookAfterDungeonClear(dungeonID uint32) []outbo
 	if w == nil || w.titleBook == nil || w.role.ID == 0 || dungeonID == 0 {
 		return nil
 	}
+	charLv := w.titleBookCharLevel()
 	var out []outboundPacket
 	for _, qid := range w.titleBook.QuestOrder {
 		entry := w.titleBook.ByQuest[qid]
 		if entry == nil || entry.Kind != "[clear a dungeon]" || entry.SubType != 6 {
 			continue
 		}
-		if entry.MinLevel > 0 && uint16(w.level) < entry.MinLevel {
+		if entry.MinLevel > 0 && charLv < entry.MinLevel {
 			continue
 		}
 		matched := false
@@ -901,13 +946,14 @@ func (w *worldSession) checkTitleBookAfterDungeonResult(clear dungeonClearSummar
 	if w == nil || w.titleBook == nil || w.role.ID == 0 || clear.DungeonID == 0 {
 		return nil
 	}
+	charLv := w.titleBookCharLevel()
 	var out []outboundPacket
 	for _, qid := range w.titleBook.QuestOrder {
 		entry := w.titleBook.ByQuest[qid]
 		if entry == nil || entry.Kind != "[condition under clear]" {
 			continue
 		}
-		if entry.MinLevel > 0 && uint16(w.level) < entry.MinLevel {
+		if entry.MinLevel > 0 && charLv < entry.MinLevel {
 			continue
 		}
 		if len(entry.ObjectiveInts) < 2 {
@@ -945,6 +991,7 @@ func (w *worldSession) checkTitleBookAfterDisjoint(itemCount uint16, rewards []p
 	if w == nil || w.titleBook == nil || w.role.ID == 0 || itemCount == 0 {
 		return nil
 	}
+	charLv := w.titleBookCharLevel()
 	rewardSet := make(map[uint32]bool, len(rewards))
 	for _, r := range rewards {
 		if r.Template > 0 {
@@ -955,6 +1002,9 @@ func (w *worldSession) checkTitleBookAfterDisjoint(itemCount uint16, rewards []p
 	for _, qid := range w.titleBook.QuestOrder {
 		entry := w.titleBook.ByQuest[qid]
 		if entry == nil || entry.Kind != "[disjoint item]" {
+			continue
+		}
+		if entry.MinLevel > 0 && charLv < entry.MinLevel {
 			continue
 		}
 		matched := false
@@ -973,6 +1023,140 @@ func (w *worldSession) checkTitleBookAfterDisjoint(itemCount uint16, rewards []p
 				out = append(out, pkts...)
 			}
 		}
+	}
+	return out
+}
+
+// checkTitleBookAfterItemUse increments [use item] Title Book quests (e.g. Q6532 Clear Cubes,
+// consumables, and potions) when an item is consumed in combat or inventory.
+func (w *worldSession) checkTitleBookAfterItemUse(templateID uint32, count uint16) []outboundPacket {
+	if w == nil || w.titleBook == nil || w.role.ID == 0 || templateID == 0 || count == 0 {
+		return nil
+	}
+	charLv := w.titleBookCharLevel()
+	var out []outboundPacket
+	for _, qid := range w.titleBook.QuestOrder {
+		entry := w.titleBook.ByQuest[qid]
+		if entry == nil || entry.Kind != "[use item]" {
+			continue
+		}
+		if entry.MinLevel > 0 && charLv < entry.MinLevel {
+			continue
+		}
+		// ObjectiveInts format: [pairCount, tpl1, qty1, tpl2, qty2, ...]
+		for i := 1; i+1 < len(entry.ObjectiveInts); i += 2 {
+			if entry.ObjectiveInts[i] == int32(templateID) {
+				if pkts, err := w.applyTitleBookQuestDelta(qid, [3]uint16{count, 0, 0}, false); err == nil {
+					out = append(out, pkts...)
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+// checkTitleBookAfterUpgrade evaluates [amplify item] Title Book quests (Q6589/Q6590/Q6591)
+// after reinforcement, amplification, or equipment modification.
+func (w *worldSession) checkTitleBookAfterUpgrade(eqTemplate uint32, outcome byte, oldLevel, newLevel byte) []outboundPacket {
+	if w == nil || w.titleBook == nil || w.role.ID == 0 || eqTemplate == 0 {
+		return nil
+	}
+	charLv := w.titleBookCharLevel()
+	eqCat := w.titleBookEquipmentCatalog()
+	var rarity int32
+	var metaOK bool
+	if eqCat != nil {
+		_, rarity, metaOK = eqCat.EffectiveMeta(eqTemplate, byte(charLv))
+	}
+	var out []outboundPacket
+	for _, qid := range w.titleBook.QuestOrder {
+		entry := w.titleBook.ByQuest[qid]
+		if entry == nil || entry.Kind != "[amplify item]" || len(entry.ObjectiveInts) < 2 {
+			continue
+		}
+		if entry.MinLevel > 0 && charLv < entry.MinLevel {
+			continue
+		}
+		targetLv := entry.ObjectiveInts[0]
+		minRarity := entry.ObjectiveInts[1]
+		if minRarity >= 0 && (!metaOK || rarity < minRarity) {
+			continue
+		}
+		matched := false
+		switch entry.SubType {
+		case 0:
+			matched = outcome == 0 && (targetLv < 0 || int32(newLevel) >= targetLv)
+		case 3:
+			matched = outcome != 0 && (targetLv < 0 || int32(oldLevel) >= targetLv)
+		}
+		if matched {
+			if pkts, err := w.applyTitleBookQuestDelta(qid, [3]uint16{1, 0, 0}, false); err == nil {
+				out = append(out, pkts...)
+			}
+		}
+	}
+	return out
+}
+
+// checkTitleBookAfterItemGet increments [get item] Title Book quests (e.g. Q6542)
+// when an item is picked up in a dungeon.
+func (w *worldSession) checkTitleBookAfterItemGet(templateID uint32, count uint16) []outboundPacket {
+	if w == nil || w.titleBook == nil || w.role.ID == 0 || templateID == 0 || count == 0 {
+		return nil
+	}
+	charLv := w.titleBookCharLevel()
+	eqCat := w.titleBookEquipmentCatalog()
+	var out []outboundPacket
+	for _, qid := range w.titleBook.QuestOrder {
+		entry := w.titleBook.ByQuest[qid]
+		if entry == nil || entry.Kind != "[get item]" || (entry.SubType != 2 && entry.SubType > 0) {
+			continue
+		}
+		if entry.MinLevel > 0 && charLv < entry.MinLevel {
+			continue
+		}
+		if len(entry.ObjectiveInts) >= 3 {
+			minRarity := entry.ObjectiveInts[0]
+			minLvReq := entry.ObjectiveInts[1]
+			wantTpl := entry.ObjectiveInts[2]
+			if wantTpl > 0 && uint32(wantTpl) != templateID {
+				continue
+			}
+			if minRarity > 0 || minLvReq > 0 {
+				if eqCat == nil {
+					continue
+				}
+				minLv, rarity, ok := eqCat.EffectiveMeta(templateID, byte(charLv))
+				if !ok || rarity < minRarity || minLv < minLvReq {
+					continue
+				}
+			}
+		}
+		if pkts, err := w.applyTitleBookQuestDelta(qid, [3]uint16{count, 0, 0}, false); err == nil {
+			out = append(out, pkts...)
+		}
+	}
+	return out
+}
+
+// checkTitleBookAfterDelete credits [use item] Title Book quests when CMD 18
+// deletes an item with DeleteType == 2 (combat/cube consumption), ignoring
+// manual inventory discards (DeleteType == 1) and idempotent replays.
+func (w *worldSession) checkTitleBookAfterDelete(items []protocol.DeleteItemEntry, applied bool) []outboundPacket {
+	if !applied || len(items) == 0 {
+		return nil
+	}
+	var out []outboundPacket
+	for _, it := range items {
+		if it.DeleteType != 2 || it.Template == 0 || it.Count == 0 {
+			continue
+		}
+		cnt := uint16(it.Count)
+		if it.Count > 0xffff {
+			cnt = 0xffff
+		}
+		out = append(out, w.checkTitleBookAfterItemUse(it.Template, cnt)...)
 	}
 	return out
 }

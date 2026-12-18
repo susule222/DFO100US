@@ -2258,7 +2258,7 @@ func main() {
 					continue
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				saved, plan, space, code, err := deleteInventoryItems(ctx, characters.Store, developmentAccount, worldState.role, frame.Raw, plaintext)
+				saved, plan, space, code, deletedItems, applied, err := deleteInventoryItemsDetailed(ctx, characters.Store, developmentAccount, worldState.role, frame.Raw, plaintext)
 				cancel()
 				if err != nil {
 					event(map[string]any{"kind": "delete_items_refused", "character_id": selectedCharacterID, "space": space, "code": code, "reason": err.Error()})
@@ -2275,6 +2275,7 @@ func main() {
 					}
 				}
 				worldState.role = saved
+				plan = append(plan, worldState.checkTitleBookAfterDelete(deletedItems, applied)...)
 				if !sendPlanLogged(plan) {
 					return
 				}
@@ -2453,6 +2454,9 @@ func main() {
 				}
 				worldState.role = saved
 				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
+				if eqTpl := equipmentTemplateAt(saved.State, res.TargetSpace, res.TargetSlot); eqTpl != 0 {
+					plan = append(plan, worldState.checkTitleBookAfterUpgrade(eqTpl, res.Outcome, res.OldLevel, res.NewLevel)...)
+				}
 				for _, p := range plan {
 					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
 						return
@@ -2510,6 +2514,9 @@ func main() {
 				}
 				worldState.role = saved
 				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
+				if eqTpl := equipmentTemplateAt(saved.State, res.TargetSpace, res.TargetSlot); eqTpl != 0 {
+					plan = append(plan, worldState.checkTitleBookAfterUpgrade(eqTpl, res.Outcome, res.OldLevel, res.NewLevel)...)
+				}
 				for _, p := range plan {
 					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
 						return
@@ -2531,6 +2538,9 @@ func main() {
 				}
 				worldState.role = saved
 				plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
+				if eqTpl := equipmentTemplateAt(saved.State, res.TargetSpace, res.TargetSlot); eqTpl != 0 {
+					plan = append(plan, worldState.checkTitleBookAfterUpgrade(eqTpl, res.Outcome, res.OldLevel, res.NewLevel)...)
+				}
 				for _, p := range plan {
 					if sendPayload(p.Kind, p.ID, p.Payload) != nil {
 						return
@@ -2744,6 +2754,10 @@ func main() {
 				}
 				saved.WireID = worldState.role.WireID
 				worldState.role = saved
+				if applied {
+					plan = append(plan, worldState.checkTitleBookAfterItemUse(box, 1)...)
+					plan = append(plan, worldState.checkTitleBookServerConditions(context.Background())...)
+				}
 				for _, pkt := range plan {
 					if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
 						return
@@ -2802,6 +2816,10 @@ func main() {
 					}
 					saved.WireID = worldState.role.WireID
 					worldState.role = saved
+					if applied {
+						plan = append(plan, worldState.checkTitleBookAfterItemUse(box, 1)...)
+						plan = append(plan, worldState.checkTitleBookServerConditions(context.Background())...)
+					}
 					for _, pkt := range plan {
 						if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
 							return
@@ -3592,6 +3610,7 @@ func main() {
 					event(map[string]any{"kind": "creature_egg_hatch_error", "character_id": worldState.role.ID, "reason": e.Error()})
 					continue
 				}
+				plan = append(plan, worldState.checkTitleBookServerConditions(context.Background())...)
 				for _, packet := range plan {
 					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
 						return

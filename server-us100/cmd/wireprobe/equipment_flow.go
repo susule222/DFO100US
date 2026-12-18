@@ -259,6 +259,7 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 		}
 		plan = append(plan, outboundPacket{"town_appearance_updated", 0, 2, appearanceBody})
 	}
+	plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	return plan, nil
 }
 

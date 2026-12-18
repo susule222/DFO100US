@@ -4,7 +4,10 @@ import (
 	"context"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
+	"dfolan/internal/storage"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"testing"
 )
 
@@ -156,5 +159,82 @@ func TestDeleteItemPartialStackAndRefusal(t *testing.T) {
 	)
 	if err == nil || code == 0 {
 		t.Fatalf("expected refusal when deleting more than held, got err=%v code=%d", err, code)
+	}
+}
+
+func TestDeleteAccountCubeSlot367FromAccountMaterials(t *testing.T) {
+	ctx := context.Background()
+	s, _, role := setupBoosterTestStore(t, nil)
+
+	savedSeed, _, _, err := s.CommitCharacterEventWithMaterials(ctx, 42, role.ID, role.ConfigVersion, "seed-3037", "test-seed", func(curRole storage.Character) (json.RawMessage, json.RawMessage, map[uint32]uint32, error) {
+		return curRole.State, json.RawMessage(`{"ok":true}`), map[uint32]uint32{inventory.ClearCubeFragmentID: 100}, nil
+	})
+	if err != nil {
+		t.Fatalf("seed account materials: %v", err)
+	}
+
+	// Live CMD 18 capture: space=0, delete_type=2, slot=367, template=3037, count=2.
+	liveCubeDelete, err := hex.DecodeString("1000000010001a0a080210ef0218dd172002200000000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, plan, space, code, deletedItems, applied, err := deleteInventoryItemsDetailed(
+		ctx, s, 42, savedSeed, []byte("raw-delete-367"), liveCubeDelete,
+	)
+	if err != nil {
+		t.Fatalf("deleteInventoryItemsDetailed(slot 367) failed: err=%v code=%d", err, code)
+	}
+	if !applied || space != 0 || code != 0 {
+		t.Fatalf("unexpected result applied=%v space=%d code=%d", applied, space, code)
+	}
+	if len(deletedItems) != 1 || deletedItems[0].Template != inventory.ClearCubeFragmentID || deletedItems[0].DeleteType != 2 || deletedItems[0].Count != 2 {
+		t.Fatalf("unexpected deletedItems: %+v", deletedItems)
+	}
+	if len(plan) < 2 || plan[0].ID != protocol.CmdDeleteItem || plan[1].ID != 13 {
+		t.Fatalf("expected ACK 18 + NOTI 13, got %+v", plan)
+	}
+	mats, err := s.AccountMaterials(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mats[inventory.ClearCubeFragmentID] != 98 {
+		t.Fatalf("AccountMaterials[3037] = %d, want 98", mats[inventory.ClearCubeFragmentID])
+	}
+	// Verify NOTI 13 (5-byte header + 177B rows) contains slot 367 with updated count 98.
+	noti13 := plan[1].Payload
+	rowCount := int(binary.LittleEndian.Uint16(noti13[3:5]))
+	found367 := false
+	for i := 0; i < rowCount; i++ {
+		off := 5 + i*0xb1
+		slot := binary.LittleEndian.Uint16(noti13[off : off+2])
+		tpl := binary.LittleEndian.Uint32(noti13[off+2 : off+6])
+		cnt := binary.LittleEndian.Uint32(noti13[off+6 : off+10])
+		if slot == 367 && tpl == inventory.ClearCubeFragmentID && cnt == 98 {
+			found367 = true
+		}
+	}
+	if !found367 {
+		t.Fatalf("expected NOTI 13 to carry slot 367=3037x98")
+	}
+
+	// Idempotent replay with the same raw frame must return applied=false and NOT deduct again.
+	_, _, _, _, _, replayApplied, err := deleteInventoryItemsDetailed(
+		ctx, s, 42, saved, []byte("raw-delete-367"), liveCubeDelete,
+	)
+	if err != nil || replayApplied {
+		t.Fatalf("expected idempotent replay applied=false err=nil, got applied=%v err=%v", replayApplied, err)
+	}
+	mats, _ = s.AccountMaterials(42)
+	if mats[inventory.ClearCubeFragmentID] != 98 {
+		t.Fatalf("replay mutated AccountMaterials[3037] to %d, want 98", mats[inventory.ClearCubeFragmentID])
+	}
+
+	// Over-deletion must be refused cleanly without touching balance.
+	overCubeDelete, _ := hex.DecodeString("1000000010001a0a080210ef0218dd172063200000000000") // count=99 > 98
+	_, _, _, refuseCode, _, _, err := deleteInventoryItemsDetailed(
+		ctx, s, 42, saved, []byte("raw-delete-367-over"), overCubeDelete,
+	)
+	if err == nil || refuseCode == 0 {
+		t.Fatalf("expected refusal when over-deleting slot 367, got err=%v code=%d", err, refuseCode)
 	}
 }

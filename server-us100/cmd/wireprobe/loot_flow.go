@@ -83,5 +83,15 @@ func (w *worldSession) pickup(p []byte) ([]outboundPacket, error) {
 			plan = append(plan, outboundPacket{"pickup_quest_triggers", 0, 291, body})
 		}
 	}
+	if applied {
+		if receipt.Award.Template > 0 {
+			amt := uint16(1)
+			if receipt.Award.Amount > 0 && receipt.Award.Amount <= 0xffff {
+				amt = uint16(receipt.Award.Amount)
+			}
+			plan = append(plan, w.checkTitleBookAfterItemGet(receipt.Award.Template, amt)...)
+		}
+		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
+	}
 	return plan, nil
 }

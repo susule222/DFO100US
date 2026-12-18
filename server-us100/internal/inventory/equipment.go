@@ -462,6 +462,23 @@ func (c *EquipmentCatalog) Meta(id uint32) (minLevel, rarity int32, ok bool) {
 	return minLevel, rarity, true
 }
 
+// EffectiveMeta returns (effectiveMinLevel, rarity, ok) for an equipment or
+// avatar template, scaling [level linear ability] growth gear to charLevel.
+func (c *EquipmentCatalog) EffectiveMeta(id uint32, charLevel byte) (minLevel, rarity int32, ok bool) {
+	if c == nil || id == 0 {
+		return 0, 0, false
+	}
+	meta, found := c.fameMetaStruct(id)
+	if !found {
+		return 0, 0, false
+	}
+	effLv := effectiveMinLevel(meta, int32(charLevel))
+	if effLv < meta.MinLevel {
+		effLv = meta.MinLevel
+	}
+	return effLv, meta.Rarity, true
+}
+
 // Reward accepts the gear a quest or an operator hands out. It keeps every
 // structural check Basic makes - exactly one attach-type cell, a readable
 // rarity, a known equipment kind, a usable durability - but not Basic's two
