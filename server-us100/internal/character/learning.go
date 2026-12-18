@@ -223,7 +223,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 						return nil, nil, fmt.Errorf("not enough SP")
 					}
 				}
-				if req.Tree == 0 && level > int(state.Level) && int(state.Level) < d.rankNeed(lv) {
+				if req.Tree == 0 && level > int(state.Level) && int(state.Level) < d.rankNeedFor(int(state.Advancement), int(state.Awakening), lv) {
 					if state.TacticianRanks == nil {
 						state.TacticianRanks = map[uint16]map[int]int{}
 					}

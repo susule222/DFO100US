@@ -48,7 +48,7 @@ func TestUS100AllProfessionsAwakeningFreeAndTPSkills(t *testing.T) {
 					for i := 0; i+1 < len(pre); i += 2 {
 						known[uint16(pre[i])] = byte(pre[i+1])
 					}
-					need := d.rankNeed(1)
+					need := d.rankNeedFor(adv, awk, 1)
 					if need > 120 {
 						t.Fatalf("job=%d adv=%d awk=%d skill=%d unexpected rankNeed=%d", job, adv, awk, id, need)
 					}

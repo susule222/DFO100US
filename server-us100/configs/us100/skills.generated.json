@@ -149501,6 +149501,24 @@
             "value": 1
           }
         ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
         "[type]": [
           {
             "type": 6,
@@ -151221,6 +151239,24 @@
           {
             "type": 0,
             "value": 3
+          }
+        ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
           }
         ],
         "[type]": [
@@ -154589,6 +154625,24 @@
             "value": 2
           }
         ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
         "[type]": [
           {
             "type": 6,
@@ -154668,6 +154722,24 @@
           }
         ],
         "[skill fitness growtype]": [
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
           {
             "type": 0,
             "value": 4
@@ -199859,6 +199931,24 @@
             "value": 1
           }
         ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
         "[type]": [
           {
             "type": 6,
@@ -202005,6 +202095,24 @@
             "value": 2
           }
         ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
         "[type]": [
           {
             "type": 6,
@@ -202191,6 +202299,24 @@
           {
             "type": 0,
             "value": 3
+          }
+        ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
           }
         ],
         "[type]": [
@@ -226495,6 +226621,24 @@
             "value": 1
           }
         ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
         "[type]": [
           {
             "type": 6,
@@ -228553,6 +228697,24 @@
             "value": 3
           }
         ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
         "[type]": [
           {
             "type": 6,
@@ -228887,6 +229049,24 @@
           {
             "type": 0,
             "value": 2
+          }
+        ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 25
+          },
+          {
+            "type": 0,
+            "value": 300
+          },
+          {
+            "type": 0,
+            "value": 4
           }
         ],
         "[type]": [
@@ -230118,6 +230298,24 @@
           }
         ],
         "[skill fitness growtype]": [
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
           {
             "type": 0,
             "value": 4
@@ -238675,6 +238873,24 @@
           {
             "type": 0,
             "value": 1
+          }
+        ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
           }
         ],
         "[type]": [
@@ -258425,6 +258641,24 @@
             "value": 1
           }
         ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
         "[type]": [
           {
             "type": 6,
@@ -261093,6 +261327,24 @@
           {
             "type": 0,
             "value": 3
+          }
+        ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
           }
         ],
         "[type]": [
@@ -265769,6 +266021,24 @@
             "value": 2
           }
         ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
         "[type]": [
           {
             "type": 6,
@@ -265848,6 +266118,24 @@
           }
         ],
         "[skill fitness growtype]": [
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
           {
             "type": 0,
             "value": 4
@@ -274555,6 +274843,24 @@
           {
             "type": 0,
             "value": 1
+          }
+        ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
           }
         ],
         "[type]": [
@@ -341779,6 +342085,24 @@
             "value": 1
           }
         ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
         "[type]": [
           {
             "type": 6,
@@ -343657,6 +343981,24 @@
             "value": 2
           }
         ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
+          }
+        ],
         "[type]": [
           {
             "type": 6,
@@ -343843,6 +344185,24 @@
           {
             "type": 0,
             "value": 3
+          }
+        ],
+        "[steel learning skill]": [
+          {
+            "type": 0,
+            "value": 1
+          },
+          {
+            "type": 0,
+            "value": 50
+          },
+          {
+            "type": 0,
+            "value": 200
+          },
+          {
+            "type": 0,
+            "value": 4
           }
         ],
         "[type]": [

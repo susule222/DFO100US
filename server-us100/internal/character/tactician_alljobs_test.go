@@ -42,7 +42,7 @@ func TestUS100TacticianAcrossProfessions(t *testing.T) {
 			var ids []int
 			for id, d := range rows {
 				price, cap, req := d.Ints("[purchase cost]"), d.Ints("[maximum level]"), d.Ints("[required level]")
-				if known[id] > 0 || !d.ForAdvancement(growth) || len(price) != 1 || price[0] <= 0 || price[0] > 1000 || len(req) != 1 || req[0] < 7 || req[0] > 110 || len(cap) != 1 || cap[0] < 1 || len(d.Fields["[special purchase cost]"])+len(d.Fields["[feature skill type]"]) != 0 {
+				if known[id] > 0 || !d.ForAdvancement(growth) || d.IsStealSkill(growth, 0) || len(price) != 1 || price[0] <= 0 || price[0] > 1000 || len(req) != 1 || req[0] < 7 || req[0] > 110 || len(cap) != 1 || cap[0] < 1 || len(d.Fields["[special purchase cost]"])+len(d.Fields["[feature skill type]"]) != 0 {
 					continue
 				}
 				pre := d.Ints("[pre required skill]")

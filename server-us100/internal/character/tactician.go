@@ -44,7 +44,7 @@ func (s *Service) settleTactician(ctx context.Context, c storage.Character) (sto
 			}
 			isTP := d.IsTechnique()
 			level := int(st.LearnedSkills[0][id])
-			for level > 0 && d.rankNeed(level) > int(st.Level) {
+			for level > 0 && d.rankNeedFor(int(st.Advancement), int(st.Awakening), level) > int(st.Level) {
 				cost, ok := ranks[level]
 				if !ok {
 					return nil, nil, fmt.Errorf("missing paid skill rank")
