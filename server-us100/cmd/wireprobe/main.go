@@ -3177,7 +3177,9 @@ func main() {
 			}
 
 			if adventureCmd {
-				if !bootstrapped || !verified || characters == nil || selectedCharacterID == 0 || worldState == nil || worldState.role.ID != selectedCharacterID {
+				selectScreenOK := selectedCharacterID == 0 && worldState != nil && isSelectScreenAdventureCommand(frame.ID)
+				activeCharOK := selectedCharacterID != 0 && worldState != nil && worldState.role.ID == selectedCharacterID
+				if !bootstrapped || !verified || characters == nil || (!selectScreenOK && !activeCharOK) {
 					event(map[string]any{"kind": "adventure_command_rejected", "cmd": frame.ID, "reason": "no verified active character"})
 					continue
 				}
@@ -4968,6 +4970,19 @@ func main() {
 					// CHARAC_VIEW_HIDDEN_CHARAC_INFO ("(Size : 8) Result : Ok").
 					if e := sendPayload(1, 637, append([]byte{1}, make([]byte, 7)...)); e != nil {
 						return
+					}
+					if worldState != nil {
+						for _, pkt := range worldState.characterSelectAdventurePackets(time.Now()) {
+							if e := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+								return
+							}
+							event(map[string]any{
+								"kind":         pkt.Name,
+								"id":           pkt.ID,
+								"character_id": selectedCharacterID,
+								"plain_bytes":  len(pkt.Payload),
+							})
+						}
 					}
 				}
 				continue

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"dfolan/internal/catalog"
@@ -274,6 +275,7 @@ var adventureMasteryRules = [7][]masteryRule{
 type persistedAdventureClub struct {
 	Initialized          bool                                      `json:"initialized"`
 	ClubName             string                                    `json:"club_name,omitempty"`
+	ClubNameRaw          []byte                                    `json:"club_name_raw,omitempty"`
 	ClubLevel            uint32                                    `json:"club_level"`
 	ClubExp              uint64                                    `json:"club_exp"`
 	LastLoginDay         string                                    `json:"last_login_day,omitempty"`
@@ -591,6 +593,7 @@ func isAdventureCommand(id uint16) bool {
 		protocol.CmdAdventureShopBuy,
 		protocol.CmdAdventureClubNameSet,
 		protocol.CmdAdventureClubNameCheck,
+		protocol.CmdAdventureClubNameValidate,
 		protocol.CmdAdventureCollectionQuery,
 		protocol.CmdAdventureCollectionUpdate,
 		protocol.CmdAdventureCollectionClear,
@@ -626,6 +629,23 @@ func isAdventureCommand(id uint16) bool {
 		return true
 	}
 	return false
+}
+
+func isSelectScreenAdventureCommand(id uint16) bool {
+	switch id {
+	case protocol.CmdAdventureOverview,
+		protocol.CmdAdventureClubNameSet,
+		protocol.CmdAdventureClubNameCheck,
+		protocol.CmdAdventureClubNameValidate:
+		return true
+	}
+	return false
+}
+
+// trimClubNameWire removes leading/trailing ASCII whitespace and NUL padding without
+// rewriting raw non-UTF-8 MBCS (e.g. GBK) byte sequences emitted by DFO.exe.
+func trimClubNameWire(raw string) string {
+	return string(bytes.Trim([]byte(raw), " \t\r\n\x00"))
 }
 
 func adventureClubKey(account int64) string {
@@ -1380,6 +1400,9 @@ func loadAdventureClub(ctx context.Context, store *storage.Store, account int64,
 	if err != nil {
 		return st, collection, err
 	}
+	if len(st.ClubNameRaw) > 0 {
+		st.ClubName = string(st.ClubNameRaw)
+	}
 	dirty := false
 	if !ok || !st.Initialized {
 		lvl, exp, crystals := seedAdventureClubFromChars(chars)
@@ -1630,6 +1653,33 @@ func adventurePacketsOnEntryWithContext(store *storage.Store, account int64, act
 			Kind:    0,
 			ID:      protocol.NotiSquadSync,
 			Payload: protocol.SquadSyncPayload(st.SquadCharSlots, st.SquadAPCSlots),
+		},
+	}
+}
+
+func (w *worldSession) characterSelectAdventurePackets(now time.Time) []outboundPacket {
+	if w == nil || w.characters == nil || w.characters.Store == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, collection, err := loadAdventureClub(ctx, w.characters.Store, w.account, now)
+	if err != nil {
+		return nil
+	}
+	overview := buildAdventureOverviewPayload(w.characters.Store, w.account, 0, aradAdventureServerID(w), st, collection, now)
+	return []outboundPacket{
+		{
+			Name:    "adventure_select_overview_restored",
+			Kind:    0,
+			ID:      protocol.NotiAdventureOverview,
+			Payload: protocol.AdventureOverviewBody(overview),
+		},
+		{
+			Name:    "adventure_club_name_init",
+			Kind:    0,
+			ID:      protocol.NotiAdventureClubName,
+			Payload: protocol.AdventureClubNameInit(st.ClubName, 1),
 		},
 	}
 }
@@ -1958,7 +2008,7 @@ func (w *worldSession) handleAdventureCommand(ctx context.Context, cmdID uint16,
 }
 
 func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID uint16, rawFrame, plaintext []byte, now time.Time) ([]outboundPacket, map[string]any, error) {
-	if w == nil || w.characters == nil || w.role.ID == 0 {
+	if w == nil || w.characters == nil || (w.role.ID == 0 && !isSelectScreenAdventureCommand(cmdID)) {
 		return nil, nil, fmt.Errorf("no active character")
 	}
 	if cmdID == protocol.CmdAdventureAchievementClaim {
@@ -2119,18 +2169,34 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			"coins":          st.AdventureCoins,
 		}, nil
 
+	case protocol.CmdAdventureClubNameValidate:
+		name, err := protocol.DecodeAdventureClubNameValidate(plaintext)
+		if err != nil {
+			return []outboundPacket{{Name: "adventure_club_name_validate_refused", Kind: 1, ID: protocol.CmdAdventureClubNameValidate, Payload: adventureRefusal(0x14)}},
+				map[string]any{"reason": err.Error()}, nil
+		}
+		name = trimClubNameWire(name)
+		if len(name) == 0 || len(name) > 16 {
+			return []outboundPacket{{Name: "adventure_club_name_validate_refused", Kind: 1, ID: protocol.CmdAdventureClubNameValidate, Payload: adventureRefusal(0x14)}},
+				map[string]any{"reason": "invalid club name length", "len": len(name)}, nil
+		}
+		return []outboundPacket{
+			{Name: "adventure_club_name_validate_ack", Kind: 1, ID: protocol.CmdAdventureClubNameValidate, Payload: protocol.AdventureClubNameValidateAck(name)},
+		}, map[string]any{"club_name": name}, nil
+
 	case protocol.CmdAdventureClubNameSet:
 		name, err := protocol.DecodeAdventureClubNameSet(plaintext)
 		if err != nil {
-			return []outboundPacket{{Name: "adventure_club_name_refused", Kind: 1, ID: protocol.CmdAdventureClubNameSet, Payload: adventureRefusal(1)}},
+			return []outboundPacket{{Name: "adventure_club_name_refused", Kind: 1, ID: protocol.CmdAdventureClubNameSet, Payload: adventureRefusal(0x14)}},
 				map[string]any{"reason": err.Error()}, nil
 		}
-		name = strings.TrimSpace(name)
+		name = trimClubNameWire(name)
 		if len(name) == 0 || len(name) > 16 {
-			return []outboundPacket{{Name: "adventure_club_name_refused", Kind: 1, ID: protocol.CmdAdventureClubNameSet, Payload: adventureRefusal(2)}},
+			return []outboundPacket{{Name: "adventure_club_name_refused", Kind: 1, ID: protocol.CmdAdventureClubNameSet, Payload: adventureRefusal(0x14)}},
 				map[string]any{"reason": "invalid club name length", "len": len(name)}, nil
 		}
 		st.ClubName = name
+		st.ClubNameRaw = append([]byte(nil), name...)
 		if err := saveAdventureClub(store, w.account, st); err != nil {
 			return nil, nil, err
 		}
@@ -2146,12 +2212,13 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			return []outboundPacket{{Name: "adventure_club_name_check_refused", Kind: 1, ID: protocol.CmdAdventureClubNameCheck, Payload: adventureRefusal(1)}},
 				map[string]any{"reason": err.Error()}, nil
 		}
-		name = strings.TrimSpace(name)
+		name = trimClubNameWire(name)
 		if len(name) == 0 || len(name) > 16 {
 			return []outboundPacket{{Name: "adventure_club_name_check_refused", Kind: 1, ID: protocol.CmdAdventureClubNameCheck, Payload: adventureRefusal(2)}},
 				map[string]any{"reason": "invalid club name length", "len": len(name)}, nil
 		}
 		st.ClubName = name
+		st.ClubNameRaw = append([]byte(nil), name...)
 		if err := saveAdventureClub(store, w.account, st); err != nil {
 			return nil, nil, err
 		}

@@ -12,10 +12,12 @@ const (
 	NotiAdventureOverview        uint16 = 1331 // 0x533 (0x141fac2c0): full AdventurerInfo + club name restore
 	NotiAdventureLevelExp        uint16 = 1337 // 0x539 (0x141fad500): club level/exp + growth capsule exp update
 	NotiAdventureShopToast       uint16 = 1343 // 0x53f (0x141fad890): Honor Crystal / Adventure Coin gain toast
+	NotiAdventureClubName        uint16 = 1363 // 0x553 (0x143508550): sync Explorer Club name on select screen; empty name opens Window 0x7c2
 	CmdAdventureOverview         uint16 = 1395 // 0x573 (0x141fa2c40): request/ack Explorer Club overview (u16 actor)
 	CmdAdventureShopBuy          uint16 = 1406 // 0x57e (0x141fa2600): buy item from Explorer Club Shop (u8 shop, u32 item, u32 count)
 	CmdAdventureClubNameSet      uint16 = 1430 // 0x596 (0x1434c73b0): set/change Explorer Club name (str)
 	CmdAdventureClubNameCheck    uint16 = 1431 // 0x597 (0x143498c70): check/create Explorer Club name (str, str, u8)
+	CmdAdventureClubNameValidate uint16 = 1436 // 0x59c (0x1434b9fc0): validate Explorer Club name from Window 0x7c2 (str)
 	CmdAdventureCollectionQuery  uint16 = 1468 // 0x5bc (0x141fa29d0): query Character Collection group
 	CmdAdventureCollectionUpdate uint16 = 1469 // 0x5bd (0x141fa4360): select/update Character Collection slot
 	CmdAdventureCollectionClear  uint16 = 1470 // 0x5be (0x141fa2bc0): clear Character Collection slot
@@ -43,32 +45,32 @@ const (
 	NotiAdventureAchievementStage  uint16 = 2177 // 0x881 (0x140779010): achievement stage/point toast
 
 	// Arad Adventure 2020 (Tab 5: 冒险 — 佣兵/冒险团出征/讨伐战, 0x140f9..0x140fb & 0x140b7..)
-	CmdAradAdventureBattleStart uint16 = 1793 // 0x701 (0x140f9f6e0): start adventure dungeon/battle
-	CmdAradAdventureBattleClaim uint16 = 1794 // 0x702 (0x140f9efd0): claim adventure battle reward
-	CmdAradAdventurePartySet    uint16 = 1795 // 0x703 (0x140fa7105): set expedition/adventure party
-	CmdAradAdventureFormation   uint16 = 1798 // 0x706 (0x140fa6d67): save 0x49-byte party formation
-	CmdAradAdventureMercRecruit uint16 = 1799 // 0x707 (0x140f9eee0): recruit/rename mercenary
-	CmdAradAdventureModeToggle   uint16 = 1800 // 0x708 (0x140f9eb50): query/toggle adventure mode
-	CmdAradAdventureAction1      uint16 = 1801 // 0x709 (0x140fa722d): mercenary summon (ruby_1/ruby_10/gold_10)
-	CmdAradAdventureMercSummon   uint16 = CmdAradAdventureAction1
-	CmdAradAdventureAction2      uint16 = 1802 // 0x70a (0x140f9f960): adventure cancel/action
-	CmdAradAdventureRewardClaim  uint16 = 1805 // 0x70d (0x140f9f870): claim adventure reward
-	CmdAradAdventureTutorial      uint16 = 1832 // 0x728 (0x140b7e77d): complete/ack adventure tutorial
+	CmdAradAdventureBattleStart    uint16 = 1793 // 0x701 (0x140f9f6e0): start adventure dungeon/battle
+	CmdAradAdventureBattleClaim    uint16 = 1794 // 0x702 (0x140f9efd0): claim adventure battle reward
+	CmdAradAdventurePartySet       uint16 = 1795 // 0x703 (0x140fa7105): set expedition/adventure party
+	CmdAradAdventureFormation      uint16 = 1798 // 0x706 (0x140fa6d67): save 0x49-byte party formation
+	CmdAradAdventureMercRecruit    uint16 = 1799 // 0x707 (0x140f9eee0): recruit/rename mercenary
+	CmdAradAdventureModeToggle     uint16 = 1800 // 0x708 (0x140f9eb50): query/toggle adventure mode
+	CmdAradAdventureAction1        uint16 = 1801 // 0x709 (0x140fa722d): mercenary summon (ruby_1/ruby_10/gold_10)
+	CmdAradAdventureMercSummon     uint16 = CmdAradAdventureAction1
+	CmdAradAdventureAction2        uint16 = 1802 // 0x70a (0x140f9f960): adventure cancel/action
+	CmdAradAdventureRewardClaim    uint16 = 1805 // 0x70d (0x140f9f870): claim adventure reward
+	CmdAradAdventureTutorial       uint16 = 1832 // 0x728 (0x140b7e77d): complete/ack adventure tutorial
 	CmdAradAdventureSubjugDispatch uint16 = 1833 // 0x729 (0x140fa6f40 / 0x140f9f590): start/dispatch subjugation (0x68 bytes)
 	CmdAradAdventureSubjugStop     uint16 = 1834 // 0x72a (0x140f9f7f0): stop subjugation/expedition slot
 	CmdAradAdventureSubjugClaim    uint16 = 1835 // 0x72b (0x140f9f420): claim completed subjugation/expedition
 	CmdAradAdventureSubjugStart    uint16 = 1836 // 0x72c (0x140f9ebb0): mercenary manage action in window 0x7f6
-	CmdAradAdventureSync         uint16 = 1876 // 0x754 (0x140f9fab1): request Arad Adventure state refresh
-	NotiAradAdventureTutorial    uint16 = 1873 // 0x751 (0x140b7d8d0): adventure tutorial state (u32 + u8)
-	NotiAradAdventureAbilities   uint16 = 1878 // 0x756 (0x140f9fe90): ability enhancement remaining points (u32) + 4*i16 levels (12B)
-	NotiAradAdventurePresets     uint16 = 1879 // 0x757 (0x140f9fcb0): preset party list (u32 count + count*0x49B)
-	NotiAradAdventureCharList    uint16 = 1880 // 0x758 (0x140f9ff00): account character roster (u32 mode + u32 count + count*0x45B)
-	NotiAradAdventureRegions     uint16 = 1881 // 0x759 (0x140fa0690): Arad Adventure regions, daily limit count, and 3 recommended traits per region
-	NotiAradAdventureMercList    uint16 = 1882 // 0x75a (0x140fa0bd0): mercenary roster (u32 mode + u32 count + count*0x45B)
-	NotiAradAdventureSummonInfo  uint16 = 1883 // 0x75b (0x140fa0b10): grow capsules, weekly gold count, first-free flag (11B)
-	NotiAradAdventureNotice      uint16 = 1894 // 0x766 (0x140b7e150): adventure notice flag (u8)
-	NotiAradAdventureBoard       uint16 = 1969 // 0x7b1 (0x140f9faf0): adventure/subjugation board (u32 + 0x1f50B)
-	NotiAradAdventureMercs       uint16 = 1970 // 0x7b2 (0x140f9fbe0): mercenary/dungeon entrance table (0x800B)
+	CmdAradAdventureSync           uint16 = 1876 // 0x754 (0x140f9fab1): request Arad Adventure state refresh
+	NotiAradAdventureTutorial      uint16 = 1873 // 0x751 (0x140b7d8d0): adventure tutorial state (u32 + u8)
+	NotiAradAdventureAbilities     uint16 = 1878 // 0x756 (0x140f9fe90): ability enhancement remaining points (u32) + 4*i16 levels (12B)
+	NotiAradAdventurePresets       uint16 = 1879 // 0x757 (0x140f9fcb0): preset party list (u32 count + count*0x49B)
+	NotiAradAdventureCharList      uint16 = 1880 // 0x758 (0x140f9ff00): account character roster (u32 mode + u32 count + count*0x45B)
+	NotiAradAdventureRegions       uint16 = 1881 // 0x759 (0x140fa0690): Arad Adventure regions, daily limit count, and 3 recommended traits per region
+	NotiAradAdventureMercList      uint16 = 1882 // 0x75a (0x140fa0bd0): mercenary roster (u32 mode + u32 count + count*0x45B)
+	NotiAradAdventureSummonInfo    uint16 = 1883 // 0x75b (0x140fa0b10): grow capsules, weekly gold count, first-free flag (11B)
+	NotiAradAdventureNotice        uint16 = 1894 // 0x766 (0x140b7e150): adventure notice flag (u8)
+	NotiAradAdventureBoard         uint16 = 1969 // 0x7b1 (0x140f9faf0): adventure/subjugation board (u32 + 0x1f50B)
+	NotiAradAdventureMercs         uint16 = 1970 // 0x7b2 (0x140f9fbe0): mercenary/dungeon entrance table (0x800B)
 
 	// Legacy Arad Adventure / Expedition tab (0x142854350)
 	// Note: 1438 is CmdStoryDigestUpdate (cinematics.go), NOT an Explorer Club command.
@@ -80,34 +82,35 @@ const (
 )
 
 // Exact binary struct sizes verified from DFO_unpacked.exe:
-//   AdventurerInfo: 0x2574 bytes (0x141fa0930 + 0x141fae0e0..0x141fae604)
-//   CollectionEntry: 0x34 (52) bytes (0x141fa0fe0)
-//   LevelExpBlob: 0x28 (40) bytes (0x141fad500..0x141fad651)
-//   DetailEntryBlob: 0x81 (129) bytes (0x141fa2da0..0x141fa2f82)
-//   AradAdventureBoard: 0x1f50 (2 * 0xfa8) bytes (0x140f9faf0)
-//   AradAdventureMercs: 0x800 (256 * 8) bytes (0x140f9fbe0)
-//   SquadSaveBlob: 0x213 (531) bytes (0x14119bd10 / 0x1411a19ec)
+//
+//	AdventurerInfo: 0x2574 bytes (0x141fa0930 + 0x141fae0e0..0x141fae604)
+//	CollectionEntry: 0x34 (52) bytes (0x141fa0fe0)
+//	LevelExpBlob: 0x28 (40) bytes (0x141fad500..0x141fad651)
+//	DetailEntryBlob: 0x81 (129) bytes (0x141fa2da0..0x141fa2f82)
+//	AradAdventureBoard: 0x1f50 (2 * 0xfa8) bytes (0x140f9faf0)
+//	AradAdventureMercs: 0x800 (256 * 8) bytes (0x140f9fbe0)
+//	SquadSaveBlob: 0x213 (531) bytes (0x14119bd10 / 0x1411a19ec)
 const (
-	AdventurerInfoBlobSize      = 0x2574
-	AdventureCollectionSlotSize = 0x34
-	AdventureCollectionMaxSlots = 100
-	AdventureShopSlotCount      = 5
-	AdventureShopBuyMaxEntries  = 512
-	AdventureMarkerMaxSlots     = 20
-	AdventureLevelExpBlobSize   = 0x28
-	AdventureDetailBlobSize     = 0x81
-	AradAdventureTabSize           = 0xfa8
-	AradAdventureBoardSize         = 0x1f50
-	AradAdventureSlotStride        = 0xc8
-	AradAdventureSlotsPerTab       = 10
+	AdventurerInfoBlobSize          = 0x2574
+	AdventureCollectionSlotSize     = 0x34
+	AdventureCollectionMaxSlots     = 100
+	AdventureShopSlotCount          = 5
+	AdventureShopBuyMaxEntries      = 512
+	AdventureMarkerMaxSlots         = 20
+	AdventureLevelExpBlobSize       = 0x28
+	AdventureDetailBlobSize         = 0x81
+	AradAdventureTabSize            = 0xfa8
+	AradAdventureBoardSize          = 0x1f50
+	AradAdventureSlotStride         = 0xc8
+	AradAdventureSlotsPerTab        = 10
 	AradAdventureSubjugDispatchSize = 0x68
-	AradAdventurePartyBlobSize     = 0x60
-	AradAdventureMercsSize         = 0x800
-	AradAdventureMercRecordSize    = 0x45
-	AradAdventurePresetSize        = 0x49
-	AradAdventureAbilityMaxLevel   = 40
-	AradAdventureRegionRecordSize  = 15
-	SquadSaveBlobSize             = 0x213
+	AradAdventurePartyBlobSize      = 0x60
+	AradAdventureMercsSize          = 0x800
+	AradAdventureMercRecordSize     = 0x45
+	AradAdventurePresetSize         = 0x49
+	AradAdventureAbilityMaxLevel    = 40
+	AradAdventureRegionRecordSize   = 15
+	SquadSaveBlobSize               = 0x213
 
 	// Mercenary Summon modes (CMD 1801 u32 arg @ 0x141222df1..0x141222e48)
 	AradMercSummonRuby1  uint32 = 0
@@ -323,7 +326,9 @@ func AdventureOverviewBody(o AdventureOverview) []byte {
 }
 
 // AdventureOverviewAck encodes ACK 1395 (type=1, id=1395, 0x141fa2c40):
-//   u8 1 + AdventureOverviewBody(o) + EncodeAdventureAchievements(o.Achievements).
+//
+//	u8 1 + AdventureOverviewBody(o) + EncodeAdventureAchievements(o.Achievements).
+//
 // Note: ACK 1395 invokes 0x140778580(cl=0) at 0x141fa3c95 immediately after reading
 // AdventureOverviewBody; omitting the Achievements trailer triggers CMD 217 overflow.
 func AdventureOverviewAck(o AdventureOverview) []byte {
@@ -414,6 +419,11 @@ func decodeAdventureString(p []byte) (string, []byte, error) {
 	return string(p[4 : 4+n]), p[4+n:], nil
 }
 
+// AdventureClubNameInit encodes NOTI 1363 (0x143508550): length-prefixed club name (<=16B) + renameFlag u8.
+func AdventureClubNameInit(name string, renameFlag byte) []byte {
+	return append(encodeAdventureString(name, 16), renameFlag)
+}
+
 // AdventureClubNameAck encodes ACK 1430 (0x1434c73b0): u8 1 + length-prefixed club name (<=16B).
 func AdventureClubNameAck(name string) []byte {
 	return append([]byte{1}, encodeAdventureString(name, 16)...)
@@ -423,6 +433,11 @@ func AdventureClubNameAck(name string) []byte {
 func AdventureClubNameCheckAck(name string, flag byte) []byte {
 	p := append([]byte{1}, encodeAdventureString(name, 16)...)
 	return append(p, flag)
+}
+
+// AdventureClubNameValidateAck encodes ACK 1436 (0x1434b9fc0): u8 1 + length-prefixed club name (<=16B).
+func AdventureClubNameValidateAck(name string) []byte {
+	return append([]byte{1}, encodeAdventureString(name, 16)...)
 }
 
 // DecodeAdventureShopBuy decodes CMD 1406 (0x141fae6dc): u8 shopIdx, u32 itemID, u32 count.
@@ -441,6 +456,12 @@ func DecodeAdventureClubNameSet(p []byte) (string, error) {
 
 // DecodeAdventureClubNameCheck decodes CMD 1431 (0x141c8a023): str name, str ?, u8 ?.
 func DecodeAdventureClubNameCheck(p []byte) (string, error) {
+	name, _, err := decodeAdventureString(p)
+	return name, err
+}
+
+// DecodeAdventureClubNameValidate decodes CMD 1436 (0x141c8d526): u32 len + bytes.
+func DecodeAdventureClubNameValidate(p []byte) (string, error) {
 	name, _, err := decodeAdventureString(p)
 	return name, err
 }
@@ -566,21 +587,23 @@ func AdventureAchievementStageNoti(a, b uint16) []byte {
 //
 // Client remaining-time calculation (0x140fa3920, called by tile UI 0x140c54446 and
 // battle detail UI 0x140b719e8):
-//   remain = (EndTime - RewardCnt - GetServerTime()) + (Extra - GetServerTime())
+//
+//	remain = (EndTime - RewardCnt - GetServerTime()) + (Extra - GetServerTime())
+//
 // Both UI tickers (0x140c563ea / 0x140b72986) decrement remain by 1 every 500ms (0x1f4,
 // 2x online speed). Setting EndTime = Extra = endUnix and RewardCnt = 0 yields
 // remain = 2*(endUnix - now), counting down with zero drift and hitting 00:00:00 at endUnix.
 // Completed expiry check (0x140c5289c) compares GetServerTime() - EndTime >= 86400.
 type AradAdventureSlotState struct {
-	AreaID      uint32                         // slot+0x08 (= tab+0x10): conquer dungeonID (30001..30014)
-	StartTime   uint32                         // slot+0x0c (= tab+0x14): unix start sec
-	EndTime     uint32                         // slot+0x10 (= tab+0x18): unix end sec (0x140fa3920 arg3 & 0x140c5289c)
-	RewardCnt   uint32                         // slot+0x14 (= tab+0x1c): reduce sec subtracted in 0x140fa3920 (arg4)
-	Extra       uint32                         // slot+0x18 (= tab+0x20): online-accel end/anchor unix sec in 0x140fa3920 (arg5)
-	ClearStatus uint32                         // slot+0x1c (= tab+0x24): 0=normal, 2=cleared/hidden
-	PartyPower  uint32                         // slot+0x20 (= tab+0x28): power score for grade calc
-	ClearCount  uint32                         // slot+0x28 (= tab+0x30): clears (unlocks boss prerequisite)
-	Traits      [5]uint32                      // slot+0x30..0x43 (= tab+0x38..0x4b): 3 named / 5 boss traits
+	AreaID             uint32                           // slot+0x08 (= tab+0x10): conquer dungeonID (30001..30014)
+	StartTime          uint32                           // slot+0x0c (= tab+0x14): unix start sec
+	EndTime            uint32                           // slot+0x10 (= tab+0x18): unix end sec (0x140fa3920 arg3 & 0x140c5289c)
+	RewardCnt          uint32                           // slot+0x14 (= tab+0x1c): reduce sec subtracted in 0x140fa3920 (arg4)
+	Extra              uint32                           // slot+0x18 (= tab+0x20): online-accel end/anchor unix sec in 0x140fa3920 (arg5)
+	ClearStatus        uint32                           // slot+0x1c (= tab+0x24): 0=normal, 2=cleared/hidden
+	PartyPower         uint32                           // slot+0x20 (= tab+0x28): power score for grade calc
+	ClearCount         uint32                           // slot+0x28 (= tab+0x30): clears (unlocks boss prerequisite)
+	Traits             [5]uint32                        // slot+0x30..0x43 (= tab+0x38..0x4b): 3 named / 5 boss traits
 	State              uint32                           // slot+0x44 (= tab+0x4c): 0=idle, 1=running, 2=completed/claimable
 	Parties            [AradAdventurePartyBlobSize]byte // slot+0x48..0xa7 (= tab+0x50..0xaf): 2x4x12B party slots
 	SpecialRewardID    uint32                           // slot+0xa8 (= tab+0xb0): special bonus item template (0x140c57624, SPECIAL frame)
@@ -661,7 +684,8 @@ func EncodeAradAdventureMercs(entries [][2]uint32) []byte {
 }
 
 // AradAdventureBattleClaimAck encodes ACK 1794 / ACK 1799 (0x140f9efd0 / 0x140f9eee0):
-//   u8 1 + u8 a + u8 b + u32 v1 + u32 v2 + u32 v3 + u32 v4 (19 bytes).
+//
+//	u8 1 + u8 a + u8 b + u32 v1 + u32 v2 + u32 v3 + u32 v4 (19 bytes).
 func AradAdventureBattleClaimAck(a, b byte, v1, v2, v3, v4 uint32) []byte {
 	p := make([]byte, 0, 19)
 	p = append(p, 1, a, b)
@@ -769,9 +793,11 @@ func DecodeAradAdventureSubjugStart(p []byte) (tabID byte, areaID, mode uint32, 
 }
 
 // DecodeSquadSave decodes CMD 1718 (0x6b6, 0x14119bd10 / 0x1411a19ec, 0x213 bytes):
-//   [+0x10..+0x12]: u8[3] isAPC (1 = APC slot, 0 = account character slot)
-//   [+0x17..+0x22]: u32[3] apcID (when isAPC[i] == 1)
-//   [+0x27..+0x32]: u32[3] charSlotIdx (when isAPC[i] == 0, 0xFFFFFFFF = empty)
+//
+//	[+0x10..+0x12]: u8[3] isAPC (1 = APC slot, 0 = account character slot)
+//	[+0x17..+0x22]: u32[3] apcID (when isAPC[i] == 1)
+//	[+0x27..+0x32]: u32[3] charSlotIdx (when isAPC[i] == 0, 0xFFFFFFFF = empty)
+//
 // Returns primary (character slots) and secondary (APC slots) ready for NOTI 1889.
 func DecodeSquadSave(p []byte) (charSlots, apcSlots []SquadSlot, err error) {
 	if len(p) < 0x33 {

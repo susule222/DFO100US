@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -336,6 +337,60 @@ func TestTownAICrossMapPortalExitAndEntrance(t *testing.T) {
 	}
 	if !sawBasic || !sawAdd || !sawEnterNoti23 || !sawMove {
 		t.Fatalf("expected NOTI 2 Mode 0 + Mode 1 + NOTI 23 + NOTI 22 on portal entrance, got basic=%v add=%v noti23=%v move=%v", sawBasic, sawAdd, sawEnterNoti23, sawMove)
+	}
+}
+
+func TestAILoadoutCatalogExcludesBrokenPartSetAvatars(t *testing.T) {
+	cat := loadAILoadoutCatalog()
+	if cat == nil {
+		t.Fatal("embedded ai_loadout_catalog.json.gz failed to load")
+	}
+
+	// Known crashing avatar template IDs referencing missing [part set index] 10209 / 10210 in etc/equipmentpartset.etc.
+	forbidden := map[uint32]bool{
+		115550620: true,
+		115560523: true,
+		115570487: true,
+		115500576: true,
+		115510512: true,
+		115540534: true,
+		115520531: true,
+		115530505: true,
+		114530608: true,
+		114530614: true,
+	}
+
+	for prof := 0; prof <= 15; prof++ {
+		pKey := strconv.Itoa(prof)
+		av, ok := cat.Avatars[pKey]
+		if !ok {
+			t.Fatalf("prof %d missing from cat.Avatars", prof)
+		}
+		if len(av.Sets) < 20 {
+			t.Fatalf("prof %d has only %d avatar sets, want >= 20", prof, len(av.Sets))
+		}
+		for setIdx, slotMap := range av.Sets {
+			if len(slotMap) < 8 {
+				t.Fatalf("prof %d set %d has only %d slots, want >= 8", prof, setIdx, len(slotMap))
+			}
+			for slotKey, tmplID := range slotMap {
+				if forbidden[tmplID] {
+					t.Fatalf("prof %d set %d slot %s contains broken partset avatar %d", prof, setIdx, slotKey, tmplID)
+				}
+			}
+		}
+		for slot := 0; slot <= 10; slot++ {
+			sKey := strconv.Itoa(slot)
+			pool := av.Singles[sKey]
+			if len(pool) == 0 {
+				t.Fatalf("prof %d avatar single slot %s is empty", prof, sKey)
+			}
+			for _, tmplID := range pool {
+				if forbidden[tmplID] {
+					t.Fatalf("prof %d single slot %s contains broken partset avatar %d", prof, sKey, tmplID)
+				}
+			}
+		}
 	}
 }
 

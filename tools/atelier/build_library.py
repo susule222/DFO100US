@@ -137,8 +137,12 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
             mode=int(i in old and old[i][1]==path)
             if not mode and i not in stackids and g=='equipment' and i not in basegear and valid_gear(r,wear):
                 eq_row=dict(ID=i,Path=path,SHA256=r['SHA'],Fields=r['Fields'],reward_only=True)
+                if name:
+                    eq_row['name']=name
                 if nameless:
                     eq_row['nameless']=True
+                if _is_non_drop_equipment(r, vals, name, nameless):
+                    eq_row['non_drop']=True
                 out.write(','+dump(eq_row));extra+=1;mode=2
             if not mode and i not in stackids and g=='equipment' and (k in SPECIAL_EQUIP_KINDS or k in SLOTS) and not r.get('Error') and i>0:
                 mode=2
@@ -578,6 +582,56 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
     if activate:
         core.atomic(rt.DATA/'current.json',meta)
     return meta
+
+
+_NON_DROP_PATH_TOKENS = (
+    'jumping', 'pvp', 'dummy', 'temp', 'trial', 'event',
+    'pcbang', 'pc_bang', 'pcroom', 'pc_room', 'rental',
+    'growing', 'growth', 'chn_', 'jpn_', 'twn_', 'apc_',
+    'tower_of_despair',
+)
+_NON_DROP_NAME_TAGS = (
+    '[活动]', '(活动)', '[event]', '(event)',
+    '[网吧]', '网吧', '[pcbang]', '[pc방]',
+    '[期限]', '（限时）', '(限时)', '[限时]',
+    '[租赁]', '租借', '[rental]',
+    '[成长型]', '成长型', '[成长]',
+    '[决斗场]', '[pvp]', '[任务]', '[quest]',
+    '[试]', '[试炼]', '[trial]', '先行体验',
+    '测试用', '[dummy]', 'dummy', '[大赛用]', '[e] ',
+)
+_NON_DROP_PRESENCE_FIELDS = (
+    '[Rental Service]', '[equipment grow]', '[usable period]',
+    '[expiration date]', '[item growtype]',
+)
+_NON_DROP_IMPOSSIBLE_TAGS = frozenset({'disjoint', 'event'})
+_NON_DROP_CATEGORY_TOKENS = ('event', 'pcbang', 'rental', 'pvp', 'dummy', 'growing', 'growth', 'quest')
+
+
+def _is_non_drop_equipment(r: dict, vals, name: str, nameless: bool) -> bool:
+    if nameless:
+        return True
+    path_lower = str(r.get('Path', '')).lower()
+    if any(tok in path_lower for tok in _NON_DROP_PATH_TOKENS):
+        return True
+    raw_names = ' '.join([name or '', *(vals or ())]).lower()
+    if any(tag in raw_names for tag in _NON_DROP_NAME_TAGS) or raw_names.strip().startswith('[e]'):
+        return True
+    fields = r.get('Fields') or {}
+    for k in _NON_DROP_PRESENCE_FIELDS:
+        if fields.get(k):
+            return True
+    for tok in fields.get('[attach type]') or ():
+        if str(tok.get('text', '')).lower() == '[trade delete]':
+            return True
+    for tok in fields.get('[impossible contents]') or ():
+        if str(tok.get('text', '')).lower() in _NON_DROP_IMPOSSIBLE_TAGS:
+            return True
+    for tok in fields.get('[item category]') or ():
+        txt = str(tok.get('text', '')).lower()
+        if any(c in txt for c in _NON_DROP_CATEGORY_TOKENS):
+            return True
+    return False
 
 
 def main():

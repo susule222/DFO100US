@@ -685,12 +685,12 @@ static int insn_len_safe_prologue(const BYTE *p)
         if ((rex & 0xF8) == 0x48 && op >= 0xB8 && op <= 0xBF) {
             return 10;
         }
-        // mov [reg+disp8/32], reg / mov reg, reg (no mod=0 so no [rip+rel])
-        if (op == 0x89) {
+        // mov [reg+disp8/32], reg / mov reg, reg / lea reg, [reg+disp8/32] (no mod=0 so no [rip+rel])
+        if (op == 0x89 || op == 0x8D) {
             BYTE modrm = p[i++];
             BYTE mod = (modrm >> 6) & 3;
             BYTE rm = modrm & 7;
-            if (mod == 3) {
+            if (op == 0x89 && mod == 3) {
                 return 3;
             }
             if (mod == 1) {
@@ -777,6 +777,19 @@ static int install_x64_trampoline(const char *dll, const char *name, void *hookf
     return 1;
 }
 
+static int is_addr_in_module(HMODULE mod, const void *addr)
+{
+    if (mod == NULL || addr == NULL) {
+        return 0;
+    }
+    HMODULE owner = NULL;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)addr, &owner)) {
+        return 0;
+    }
+    return owner == mod;
+}
+
 static int install_ff25_slot_hook(const char *dll, const char *name, void *hookfn, void **orig_out, void ***slot_out, int load_if_missing)
 {
     if (orig_out == NULL || *orig_out != NULL) {
@@ -796,7 +809,7 @@ static int install_ff25_slot_hook(const char *dll, const char *name, void *hookf
     INT32 disp = *(const INT32 *)(p + 2);
     void **slot = (void **)(p + 6 + disp);
     void *cur = *slot;
-    if (cur == NULL || cur == hookfn) {
+    if (cur == NULL || cur == hookfn || is_addr_in_module(m, cur)) {
         return 0;
     }
     *orig_out = cur;
@@ -825,9 +838,15 @@ static void rearm_ff25_slot(void **slot, void *hookfn, void **orig_out)
     if (cur == hookfn || cur == NULL) {
         return;
     }
+    HMODULE slot_mod = NULL;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCSTR)slot, &slot_mod);
+    if (is_addr_in_module(slot_mod, cur)) {
+        return;
+    }
     EnterCriticalSection(&g_cs);
     cur = *slot;
-    if (cur != hookfn && cur != NULL) {
+    if (cur != hookfn && cur != NULL && !is_addr_in_module(slot_mod, cur)) {
         *orig_out = cur;
         DWORD old = 0;
         if (VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old)) {
@@ -1616,8 +1635,14 @@ static HINSTANCE WINAPI hook_ShellExecuteA(HWND hwnd, LPCSTR op, LPCSTR file, LP
         return (HINSTANCE)5;
     }
     fn_ShellExecuteA fn = g_orig_ShellExecuteA;
+    if (fn == NULL || fn == hook_ShellExecuteA) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return (HINSTANCE)5;
+    }
     HINSTANCE res = fn(hwnd, op, file, params, dir, show);
-    rearm_ff25_slot(g_slot_ShellExecuteA, (void *)hook_ShellExecuteA, (void **)&g_orig_ShellExecuteA);
+    if (g_slot_ShellExecuteA != NULL) {
+        rearm_ff25_slot(g_slot_ShellExecuteA, (void *)hook_ShellExecuteA, (void **)&g_orig_ShellExecuteA);
+    }
     return res;
 }
 
@@ -1632,8 +1657,14 @@ static HINSTANCE WINAPI hook_ShellExecuteW(HWND hwnd, LPCWSTR op, LPCWSTR file, 
         return (HINSTANCE)5;
     }
     fn_ShellExecuteW fn = g_orig_ShellExecuteW;
+    if (fn == NULL || fn == hook_ShellExecuteW) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return (HINSTANCE)5;
+    }
     HINSTANCE res = fn(hwnd, op, file, params, dir, show);
-    rearm_ff25_slot(g_slot_ShellExecuteW, (void *)hook_ShellExecuteW, (void **)&g_orig_ShellExecuteW);
+    if (g_slot_ShellExecuteW != NULL) {
+        rearm_ff25_slot(g_slot_ShellExecuteW, (void *)hook_ShellExecuteW, (void **)&g_orig_ShellExecuteW);
+    }
     return res;
 }
 
@@ -1645,8 +1676,14 @@ static BOOL WINAPI hook_ShellExecuteExA(SHELLEXECUTEINFOA *info)
         return FALSE;
     }
     fn_ShellExecuteExA fn = g_orig_ShellExecuteExA;
+    if (fn == NULL || fn == hook_ShellExecuteExA) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return FALSE;
+    }
     BOOL res = fn(info);
-    rearm_ff25_slot(g_slot_ShellExecuteExA, (void *)hook_ShellExecuteExA, (void **)&g_orig_ShellExecuteExA);
+    if (g_slot_ShellExecuteExA != NULL) {
+        rearm_ff25_slot(g_slot_ShellExecuteExA, (void *)hook_ShellExecuteExA, (void **)&g_orig_ShellExecuteExA);
+    }
     return res;
 }
 
@@ -1661,8 +1698,14 @@ static BOOL WINAPI hook_ShellExecuteExW(SHELLEXECUTEINFOW *info)
         return FALSE;
     }
     fn_ShellExecuteExW fn = g_orig_ShellExecuteExW;
+    if (fn == NULL || fn == hook_ShellExecuteExW) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return FALSE;
+    }
     BOOL res = fn(info);
-    rearm_ff25_slot(g_slot_ShellExecuteExW, (void *)hook_ShellExecuteExW, (void **)&g_orig_ShellExecuteExW);
+    if (g_slot_ShellExecuteExW != NULL) {
+        rearm_ff25_slot(g_slot_ShellExecuteExW, (void *)hook_ShellExecuteExW, (void **)&g_orig_ShellExecuteExW);
+    }
     return res;
 }
 
@@ -1727,7 +1770,10 @@ static int hook_net_dnsapi(void)
 
 static int hook_shell_api(const char *name, void *hookfn, void **orig_out, void ***slot_out)
 {
-    int n = install_ff25_slot_hook("shell32.dll", name, hookfn, orig_out, slot_out, 0);
+    int n = install_x64_trampoline("windows.storage.dll", name, hookfn, orig_out, 0);
+    if (n == 0 && orig_out != NULL && *orig_out == NULL) {
+        n = install_ff25_slot_hook("shell32.dll", name, hookfn, orig_out, slot_out, 0);
+    }
     if (n == 0 && orig_out != NULL && *orig_out == NULL) {
         n = install_x64_trampoline("shell32.dll", name, hookfn, orig_out, 0);
     }
@@ -1779,6 +1825,9 @@ static VOID CALLBACK on_ldr_dll_notification(ULONG reason, const void *notificat
     } else if (_wcsicmp(base, L"shell32.dll") == 0) {
         added = hook_net_shell32();
         tag = "shell32.dll";
+    } else if (_wcsicmp(base, L"windows.storage.dll") == 0) {
+        added = hook_net_shell32();
+        tag = "windows.storage.dll";
     }
     if (added > 0 && g_log != NULL && tag != NULL) {
         EnterCriticalSection(&g_cs);
@@ -1984,6 +2033,12 @@ static void ime_commit_result_string(HWND hwnd)
     g_pImmReleaseContext(hwnd, himc);
 }
 
+static volatile ULONGLONG g_wep_last_lbtn_ms = 0;
+static volatile ULONGLONG g_wep_last_rbtn_ms = 0;
+static volatile int g_wep_last_click_x = 0;
+static volatile int g_wep_last_click_y = 0;
+static volatile UINT g_wep_last_click_msg = 0;
+
 static LRESULT WINAPI hook_game_wndproc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 {
     if (msg == WM_CLOSE && GetTickCount64() < g_wp_deadline) {
@@ -1994,6 +2049,26 @@ static LRESULT WINAPI hook_game_wndproc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             LeaveCriticalSection(&g_cs);
         }
         return 0;
+    }
+    switch (msg) {
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
+        g_wep_last_lbtn_ms = GetTickCount64();
+        g_wep_last_click_x = (int)(short)LOWORD(l);
+        g_wep_last_click_y = (int)(short)HIWORD(l);
+        g_wep_last_click_msg = msg;
+        break;
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+        g_wep_last_rbtn_ms = GetTickCount64();
+        g_wep_last_click_x = (int)(short)LOWORD(l);
+        g_wep_last_click_y = (int)(short)HIWORD(l);
+        g_wep_last_click_msg = msg;
+        break;
+    default:
+        break;
     }
     if (g_ime_fix_on) {
         switch (msg) {
@@ -2527,6 +2602,131 @@ static void patch_equip_sell_price_fallback(void)
     }
 }
 
+static BYTE *g_wep_exe_base = NULL;
+static DWORD g_wep_exe_size = 0;
+static BYTE (__fastcall *g_orig_send_equip_item)(void *mgr, int src_slot, int dst_slot, int count, int reason, BYTE flag) = NULL;
+static void *(__fastcall *g_wep_get_slot_item)(void *mgr, int slot) = NULL;
+static BYTE (__fastcall *g_wep_is_window_open)(void *ui_mgr, int win_id) = NULL;
+static void **g_wep_ui_mgr_ptr = NULL;
+static void **g_wep_bag0_ptr = NULL;
+
+static BYTE __fastcall hook_send_equip_item(void *mgr, int src_slot, int dst_slot, int count, int reason, BYTE flag)
+{
+    if (g_wep_exe_base != NULL && dst_slot == 12 && mgr != NULL &&
+        g_wep_bag0_ptr != NULL && mgr == *g_wep_bag0_ptr && g_wep_get_slot_item != NULL) {
+        void *src_item = g_wep_get_slot_item(mgr, src_slot);
+        if (src_item == NULL) {
+            const BYTE *caller_addr = (const BYTE *)_ReturnAddress();
+            unsigned long long caller_rva = 0ULL;
+            if (caller_addr >= g_wep_exe_base &&
+                (size_t)(caller_addr - g_wep_exe_base) < (size_t)g_wep_exe_size) {
+                caller_rva = (unsigned long long)(caller_addr - g_wep_exe_base);
+            }
+            int inv_open = 0;
+            if (g_wep_is_window_open != NULL && g_wep_ui_mgr_ptr != NULL && *g_wep_ui_mgr_ptr != NULL) {
+                inv_open = (int)g_wep_is_window_open(*g_wep_ui_mgr_ptr, 0x17F);
+            }
+            ULONGLONG now = GetTickCount64();
+            ULONGLONG l_ts = g_wep_last_lbtn_ms;
+            ULONGLONG r_ts = g_wep_last_rbtn_ms;
+            ULONGLONG dt_l = (l_ts != 0 && now >= l_ts) ? (now - l_ts) : 0xFFFFFFFFULL;
+            ULONGLONG dt_r = (r_ts != 0 && now >= r_ts) ? (now - r_ts) : 0xFFFFFFFFULL;
+            int l_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ? 1 : 0;
+            int r_down = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ? 1 : 0;
+
+            int allow = 0;
+            if (caller_rva == 0x39A5506ULL) {
+                allow = (inv_open != 0 && (r_down || dt_r <= 500ULL)) ? 1 : 0;
+            } else if (caller_rva == 0x39A43B2ULL || caller_rva == 0x39A47DBULL ||
+                       caller_rva == 0x3B24A85ULL || caller_rva == 0x480E07DULL ||
+                       caller_rva == 0x48F6C0DULL || caller_rva == 0x3B2223CULL) {
+                allow = (l_down || dt_l <= 500ULL) ? 1 : 0;
+            }
+
+            if (g_log != NULL) {
+                EnterCriticalSection(&g_cs);
+                fprintf(g_log,
+                        "weapon-unequip-guard: %s caller_rva=0x%llX src=%d dst=%d cnt=%d reason=%d flag=%u inv=%d l_down=%d r_down=%d dt_l=%llu dt_r=%llu last_msg=0x%X pos=(%d,%d)\n",
+                        allow ? "ALLOW" : "BLOCK",
+                        caller_rva, src_slot, dst_slot, count, reason, (unsigned int)flag,
+                        inv_open, l_down, r_down,
+                        (unsigned long long)dt_l, (unsigned long long)dt_r,
+                        (unsigned int)g_wep_last_click_msg, g_wep_last_click_x, g_wep_last_click_y);
+                fflush(g_log);
+                LeaveCriticalSection(&g_cs);
+            }
+            log_stack(allow ? "weapon_unequip_allow" : "weapon_unequip_block");
+            if (!allow) {
+                return 0;
+            }
+        }
+    }
+    return g_orig_send_equip_item != NULL ? g_orig_send_equip_item(mgr, src_slot, dst_slot, count, reason, flag) : 0;
+}
+
+static void patch_weapon_auto_unequip_guard(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    static const DWORD site_rva = 0x3B22F10;
+    static const DWORD resume_rva = 0x3B22F1D;
+    static const BYTE expected_site[] = {
+        0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+    };
+    if (!is_rva_in_exe_image(exe, site_rva, sizeof(expected_site)) ||
+        !is_rva_in_exe_image(exe, 0x3B1E100, 16) ||
+        !is_rva_in_exe_image(exe, 0x47EF890, 16) ||
+        !is_rva_in_exe_image(exe, 0x9788E00, 8) ||
+        !is_rva_in_exe_image(exe, 0x9788E08, 8)) {
+        return;
+    }
+    BYTE *site = (BYTE *)exe + site_rva;
+    if (memcmp(site, expected_site, sizeof(expected_site)) != 0) {
+        return;
+    }
+    BYTE *trampoline = (BYTE *)VirtualAlloc(NULL, 128, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (trampoline == NULL) {
+        return;
+    }
+    int k = 0;
+    memcpy(trampoline + k, expected_site, sizeof(expected_site));
+    k += (int)sizeof(expected_site);
+    trampoline[k++] = 0xFF; trampoline[k++] = 0x25;
+    memset(trampoline + k, 0, 4); k += 4;
+    *(void **)(trampoline + k) = (void *)((BYTE *)exe + resume_rva); k += 8;
+
+    DWORD old = 0;
+    if (!VirtualProtect(trampoline, 128, PAGE_EXECUTE_READ, &old) ||
+        !VirtualProtect(site, sizeof(expected_site), PAGE_EXECUTE_READWRITE, &old)) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return;
+    }
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)exe;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const BYTE *)exe + dos->e_lfanew);
+    g_wep_exe_base = (BYTE *)exe;
+    g_wep_exe_size = nt->OptionalHeader.SizeOfImage;
+    g_orig_send_equip_item = (BYTE (__fastcall *)(void *, int, int, int, int, BYTE))trampoline;
+    g_wep_get_slot_item = (void *(__fastcall *)(void *, int))((BYTE *)exe + 0x3B1E100);
+    g_wep_is_window_open = (BYTE (__fastcall *)(void *, int))((BYTE *)exe + 0x47EF890);
+    g_wep_ui_mgr_ptr = (void **)((BYTE *)exe + 0x9788E00);
+    g_wep_bag0_ptr = (void **)((BYTE *)exe + 0x9788E08);
+
+    site[0] = 0x49; site[1] = 0xBB;
+    *(void **)(site + 2) = (void *)hook_send_equip_item;
+    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+    VirtualProtect(site, sizeof(expected_site), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 128);
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(expected_site));
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "weapon-unequip-guard: hooked 0x3b22f10 at %p\n", (void *)site);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
 static void patch_game_startup_checks(int fast_channel_select, int skip_server_select, int ime_fix)
 {
     // US100 NGS 初始化成功判定：0x4EC40B7 的 je 0x4EC40E1 -> jmp，
@@ -2539,6 +2739,7 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_ev802_blitz_pass_select();
     patch_level_gap_chat_dedup();
     patch_equip_sell_price_fallback();
+    patch_weapon_auto_unequip_guard();
 
     if (ime_fix) {
         // 美服客户端在 WM_SETFOCUS (0x38B775D) 与 WM_KEYDOWN (0x4FCB15C) 中直接调用

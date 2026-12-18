@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -115,11 +116,48 @@ func main() {
 					}
 				}
 			}
-			switch m.EquipType {
-			case "[weapon]", "[coat]", "[shoulder]", "[pants]", "[shoes]", "[waist]",
-				"[amulet]", "[wrist]", "[ring]", "[support]", "[magic stone]", "[earring]", "[title name]":
+			switch {
+			case m.EquipType == "[weapon]", m.EquipType == "[coat]", m.EquipType == "[shoulder]",
+				m.EquipType == "[pants]", m.EquipType == "[shoes]", m.EquipType == "[waist]",
+				m.EquipType == "[amulet]", m.EquipType == "[wrist]", m.EquipType == "[ring]",
+				m.EquipType == "[support]", m.EquipType == "[magic stone]", m.EquipType == "[earring]",
+				m.EquipType == "[title name]",
+				strings.HasSuffix(m.EquipType, " avatar]"):
 				rows = append(rows, m)
 			}
+		}
+		validPartSets := map[int32]bool{}
+		if epsCells, epErr := a.Tokens("etc/equipmentpartset.etc"); epErr != nil {
+			log.Fatal(epErr)
+		} else {
+			for i := 0; i+2 < len(epsCells); i++ {
+				if epsCells[i].Type == 3 && epsCells[i].Text == "[equipment part set]" &&
+					epsCells[i+1].Type == 0 && epsCells[i+2].Type == 6 {
+					psi := epsCells[i+1].Value
+					relPath := strings.ToLower(strings.TrimLeft(strings.ReplaceAll(epsCells[i+2].Text, "\\", "/"), "/"))
+					checkPath := relPath
+					if !strings.HasPrefix(checkPath, "equipment/") {
+						checkPath = "equipment/" + relPath
+					}
+					if _, exists := a.FindFile(checkPath); psi > 0 && exists {
+						validPartSets[psi] = true
+					}
+				}
+			}
+		}
+		validPartSetIDs := make([]int32, 0, len(validPartSets))
+		for psi := range validPartSets {
+			validPartSetIDs = append(validPartSetIDs, psi)
+		}
+		sort.Slice(validPartSetIDs, func(i, j int) bool {
+			return validPartSetIDs[i] < validPartSetIDs[j]
+		})
+		validRaw, verr := json.Marshal(validPartSetIDs)
+		if verr != nil {
+			log.Fatal(verr)
+		}
+		if verr = os.WriteFile(filepath.Join(*out, "valid_partsets.json"), validRaw, 0600); verr != nil {
+			log.Fatal(verr)
 		}
 		raw, merr := json.Marshal(rows)
 		if merr != nil {
@@ -128,7 +166,7 @@ func main() {
 		if merr = os.WriteFile(filepath.Join(*out, "equip_meta.json"), raw, 0600); merr != nil {
 			log.Fatal(merr)
 		}
-		log.Printf("archive files=%d equip_meta=%d output=%s", a.FileCount(), len(rows), *out)
+		log.Printf("archive files=%d equip_meta=%d valid_partsets=%d output=%s", a.FileCount(), len(rows), len(validPartSetIDs), *out)
 		return
 	}
 	var matches []pvf.File

@@ -1961,3 +1961,96 @@ func TestAradAdventureLevelUpRewardMilestonesAndCoins(t *testing.T) {
 		t.Fatalf("expected RewardedLevel to stay 0 on coin-cap refusal, got %d", stAfterCap.AradMercs[len(stAfterCap.AradMercs)-1].PromoteTier)
 	}
 }
+
+func TestCharacterSelectAdventureClubCreationFlow(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 17, 7, 15, 0, 0, time.UTC)
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	ws.role = storage.Character{}
+
+	// 1. Fresh select screen sync emits NOTI 1331 (actorID=0) + NOTI 1363 (empty name, flag=1) to open Window 0x7c2.
+	initPkts := ws.characterSelectAdventurePackets(now)
+	if len(initPkts) != 2 ||
+		initPkts[0].Kind != 0 || initPkts[0].ID != protocol.NotiAdventureOverview ||
+		initPkts[1].Kind != 0 || initPkts[1].ID != protocol.NotiAdventureClubName {
+		t.Fatalf("unexpected select screen packets: %+v", initPkts)
+	}
+	if actor := binary.LittleEndian.Uint16(initPkts[0].Payload[0:2]); actor != 0 {
+		t.Fatalf("NOTI 1331 actorID=%d want 0 on select screen", actor)
+	}
+	if !bytes.Equal(initPkts[1].Payload, []byte{0, 0, 0, 0, 1}) {
+		t.Fatalf("NOTI 1363 initial payload=%x want 0000000001", initPkts[1].Payload)
+	}
+
+	encodeWireStr := func(b []byte) []byte {
+		out := make([]byte, 4+len(b))
+		binary.LittleEndian.PutUint32(out[0:4], uint32(len(b)))
+		copy(out[4:], b)
+		return out
+	}
+
+	// 2. CMD 1436 rejects empty and over-16-byte names with code 0x14.
+	for _, bad := range [][]byte{nil, encodeWireStr(nil), encodeWireStr(bytes.Repeat([]byte{'a'}, 17))} {
+		plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAdventureClubNameValidate, bad, now)
+		if err != nil {
+			t.Fatalf("unexpected error on bad CMD 1436 (%x): %v", bad, err)
+		}
+		if len(plan) != 1 || plan[0].Kind != 1 || plan[0].ID != protocol.CmdAdventureClubNameValidate ||
+			!bytes.Equal(plan[0].Payload, []byte{0, 0x14, 0x00}) {
+			t.Fatalf("bad CMD 1436 (%x) expected refusal(0x14), got %+v", bad, plan)
+		}
+	}
+
+	// 3. CMD 1436 accepts valid name on select screen without persisting yet.
+	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAdventureClubNameValidate, encodeWireStr([]byte("SelectClub")), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAck1436 := append([]byte{1}, encodeWireStr([]byte("SelectClub"))...)
+	if len(plan) != 1 || plan[0].Kind != 1 || plan[0].ID != protocol.CmdAdventureClubNameValidate ||
+		!bytes.Equal(plan[0].Payload, wantAck1436) {
+		t.Fatalf("CMD 1436 ack=%+v want payload %x", plan, wantAck1436)
+	}
+	stBeforeSet, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil || stBeforeSet.ClubName != "" {
+		t.Fatalf("expected ClubName still empty after validate, got %q (err=%v)", stBeforeSet.ClubName, err)
+	}
+
+	// 4. CMD 1430 commits the club name on select screen (role.ID == 0) and updates banner + NOTI 1363.
+	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureClubNameSet, encodeWireStr([]byte("SelectClub")), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan) != 2 ||
+		plan[0].Kind != 0 || plan[0].ID != protocol.NotiAdventureOverview ||
+		plan[1].Kind != 1 || plan[1].ID != protocol.CmdAdventureClubNameSet ||
+		!bytes.Equal(plan[1].Payload, wantAck1436) {
+		t.Fatalf("unexpected CMD 1430 select-screen plan: %+v", plan)
+	}
+	if actor := binary.LittleEndian.Uint16(plan[0].Payload[0:2]); actor != 0 {
+		t.Fatalf("NOTI 1331 actorID=%d want 0", actor)
+	}
+	reloadedPkts := ws.characterSelectAdventurePackets(now)
+	wantNoti1363 := append(encodeWireStr([]byte("SelectClub")), 1)
+	if len(reloadedPkts) != 2 || !bytes.Equal(reloadedPkts[1].Payload, wantNoti1363) {
+		t.Fatalf("reloaded NOTI 1363=%x want %x", reloadedPkts[1].Payload, wantNoti1363)
+	}
+
+	// 5. Non-UTF-8 GBK bytes ("冒险团" = c3 b0 cf d5 cd c5) survive DB JSON persistence losslessly.
+	gbkName := []byte{0xc3, 0xb0, 0xcf, 0xd5, 0xcd, 0xc5}
+	valPlan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAdventureClubNameValidate, encodeWireStr(gbkName), now)
+	if err != nil || len(valPlan) != 1 || !bytes.Equal(valPlan[0].Payload, append([]byte{1}, encodeWireStr(gbkName)...)) {
+		t.Fatalf("GBK CMD 1436 failed: plan=%+v err=%v", valPlan, err)
+	}
+	setPlan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAdventureClubNameSet, encodeWireStr(gbkName), now)
+	if err != nil || len(setPlan) != 2 || !bytes.Equal(setPlan[1].Payload, append([]byte{1}, encodeWireStr(gbkName)...)) {
+		t.Fatalf("GBK CMD 1430 failed: plan=%+v err=%v", setPlan, err)
+	}
+	gbkInit := ws.characterSelectAdventurePackets(now)
+	if len(gbkInit) != 2 || !bytes.Equal(gbkInit[1].Payload, append(encodeWireStr(gbkName), 1)) {
+		t.Fatalf("GBK NOTI 1363 corrupted after DB reload: got %x want %x", gbkInit[1].Payload, append(encodeWireStr(gbkName), 1))
+	}
+	if !bytes.Contains(gbkInit[0].Payload, encodeWireStr(gbkName)) {
+		t.Fatalf("GBK NOTI 1331 overview missing exact wire club name %x", gbkName)
+	}
+}

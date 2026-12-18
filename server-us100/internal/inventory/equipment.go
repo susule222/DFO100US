@@ -13,8 +13,10 @@ import (
 )
 
 type EquipmentDefinition struct {
-	RewardOnly   bool `json:"reward_only,omitempty"`
-	Nameless     bool `json:"nameless,omitempty"`
+	RewardOnly   bool   `json:"reward_only,omitempty"`
+	Nameless     bool   `json:"nameless,omitempty"`
+	NonDrop      bool   `json:"non_drop,omitempty"`
+	Name         string `json:"name,omitempty"`
 	ID           uint32
 	Path, SHA256 string
 	Fields       map[string][]pvf.Token
@@ -78,11 +80,98 @@ func (c *EquipmentCatalog) Durability(id uint32) (uint16, bool) {
 }
 
 // isNonDropRewardPath reports whether an equipment path belongs to jumping,
-// PvP, dummy, temporary, or trial sets that should not drop as dungeon card/monster loot.
+// PvP, dummy, temporary, trial, event, PC-bang, rental, or growing sets that
+// should not drop as dungeon card/monster loot.
 func isNonDropRewardPath(path string) bool {
-	lower := strings.ToLower(path)
-	for _, kw := range []string{"jumping", "pvp", "dummy", "temp", "trial"} {
+	lower := strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
+	for _, kw := range []string{
+		"jumping", "pvp", "dummy", "temp", "trial",
+		"event", "pcbang", "pc_bang", "pcroom", "pc_room", "rental",
+		"growing", "growth", "grow_", "_grow", "phoenix", "test_", "/dfo/",
+		"chn_", "jpn_", "twn_", "apc_", "tower_of_despair",
+	} {
 		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+var nonDropNameSubstrings = []string{
+	// Event / limited / trial / tournament
+	"[活动]", "(活动)", "活动]", "活动项链", "活动手镯", "活动戒指", "活动武器",
+	"[event]", "(event)", "[大赛用]", "[限量版]", "[限量]",
+	"[期限]", "(期限)", "[期限 ", "（限时）", "(限时)", "[限时]",
+	"[试]", "[试制品]", "(先行体验)", "[体验]", "(体验)", "[试用]",
+	// PC bang / rental
+	"[网吧]", "(网吧)", "网吧", "pc房", "pc room", "pcbang", "pc bang", "[pc방]",
+	"[租赁]", "(租赁)", "[租借]", "(租借)", "[租借活动]", "[租赁活动]", "[rental]", "(rental)",
+	// Growing / Dragon / Phoenix
+	"[成长型]", "成长型", "成长的冒险家", "成长冒险者", "成长武器", "成长项链", "成长手镯", "成长戒指",
+	"成长布", "成长皮", "成长轻", "成长光", "成长重", "成长板", "[growing]", "growing ",
+	"龙跃", "[1星]", "[2星]", "[3星]", "[4星]", "[5星]", "[6星]", "[7星]",
+	"凤凰独特", "凤凰拳", "凤凰之", "凤凰护", "凤凰长", "凤凰太", "凤凰巨", "凤凰短", "凤凰钝",
+	"凤凰光", "凤凰左", "凤凰步", "凤凰手", "凤凰弩", "凤凰炮", "凤凰矛", "凤凰棍", "凤凰魔",
+	"凤凰法", "凤凰扫", "凤凰十", "凤凰念", "凤凰图", "凤凰镰", "凤凰战", "凤凰匕", "凤凰双",
+	"凤凰权", "凤凰苦", "凤凰暗", "凤凰源", "phoenix",
+	// PvP / quest / test / APC / placeholder
+	"[决斗场]", "决斗场", "[任务]", "[测试]", "测试用", "qa测试", "测试传承",
+	"[apc专用]", "(apc专用)", "apc专用", "(apc)", "[???]",
+}
+
+func isNonDropEquipmentName(name string) bool {
+	if strings.TrimSpace(name) == "" {
+		return false
+	}
+	lower := strings.ToLower(name)
+	for _, kw := range nonDropNameSubstrings {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonDropEquipment(r EquipmentDefinition, fame *FameCatalog) bool {
+	if r.Nameless || r.NonDrop || isNonDropRewardPath(r.Path) || isNonDropEquipmentName(r.Name) {
+		return true
+	}
+	if _, ok := neoRental.Rows[r.ID]; ok {
+		return true
+	}
+	if att := r.Fields["[attach type]"]; len(att) > 0 {
+		if att[0].Text == "[trade delete]" || att[0].Text == "[account]" {
+			return true
+		}
+	}
+	if len(r.Fields["[Rental Service]"]) > 0 ||
+		len(r.Fields["[equipment grow]"]) > 0 ||
+		len(r.Fields["[usable period]"]) > 0 ||
+		len(r.Fields["[expiration date]"]) > 0 ||
+		len(r.Fields["[item growtype]"]) > 0 {
+		return true
+	}
+	for _, tok := range r.Fields["[impossible contents]"] {
+		switch strings.ToLower(tok.Text) {
+		case "disjoint", "upgrade", "amplify upgrade", "separate upgrade", "charac cargo", "event":
+			return true
+		}
+	}
+	for _, tok := range r.Fields["[item category]"] {
+		cat := strings.ToLower(tok.Text)
+		for _, kw := range []string{"event", "pcbang", "rental", "pvp", "dummy", "growing", "growth", "quest"} {
+			if strings.Contains(cat, kw) {
+				return true
+			}
+		}
+	}
+	if fame != nil {
+		if meta, ok := fame.Entries[r.ID]; ok && len(meta.LinearRanges) > 0 {
+			return true
+		}
+	}
+	if m := r.Fields["[minimum level]"]; len(m) == 1 && m[0].Type == 0 && m[0].Value == 1 {
+		if g := r.Fields["[grade]"]; len(g) == 1 && g[0].Type == 0 && g[0].Value >= 15 {
 			return true
 		}
 	}
@@ -108,6 +197,14 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 		}
 		c.index[r.ID] = r
 	}
+	famePath := resolveFameCatalogPath(path)
+	if famePath != "" {
+		fc, ferr := LoadFameCatalog(famePath, "")
+		if ferr != nil {
+			return nil, ferr
+		}
+		c.fame = fc
+	}
 	// Project the drop pool once. Basic is the same acceptance test the award
 	// path uses, so nothing enters the pool that could later fail to be
 	// granted; gear it rejects stays undroppable rather than being guessed at.
@@ -117,7 +214,8 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 		"[ring]": true, "[support]": true, "[magic stone]": true, "[earring]": true,
 	}
 	for _, r := range c.Rows {
-		if rd, err := c.Reward(r.ID); err == nil && !isNonDropRewardPath(r.Path) {
+		nonDrop := isNonDropEquipment(r, c.fame)
+		if rd, err := c.Reward(r.ID); err == nil && !nonDrop {
 			kindTok := ""
 			if k := r.Fields["[equipment type]"]; len(k) > 0 {
 				kindTok = k[0].Text
@@ -144,7 +242,7 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 			}
 		}
 		durability, err := c.Basic(r.ID)
-		if err != nil || r.RewardOnly {
+		if err != nil || r.RewardOnly || nonDrop {
 			continue
 		}
 		grade, rarity := r.Fields["[grade]"], r.Fields["[rarity]"]
@@ -173,14 +271,6 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 	})
 	if err := c.includeNeoRentals(); err != nil {
 		return nil, err
-	}
-	famePath := resolveFameCatalogPath(path)
-	if famePath != "" {
-		fc, ferr := LoadFameCatalog(famePath, "")
-		if ferr != nil {
-			return nil, ferr
-		}
-		c.fame = fc
 	}
 	return &c, nil
 }
