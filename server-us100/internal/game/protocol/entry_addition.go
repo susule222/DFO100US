@@ -122,16 +122,17 @@ func UserInfoAdditionMarkerUS100(actorID uint16, exp uint64) ([]byte, error) {
 // hp/mp pair in the same two slots instead, so one run can tell them apart by
 // what the HUD shows.
 type EntryAdditionBlock struct {
-	Level      uint32 // +0 -> actor+0x50c (u32)
-	Experience uint64 // +4 -> actor+0x510 (u64)
-	Flag12     byte
-	Flag13     byte
-	Flag14     byte
-	Value15    byte
-	Value16    byte
-	Signed17   int8
-	Signed18   int8
-	Value19    uint32
+	Level             uint32 // +0 -> actor+0x50c (u32)
+	Experience        uint64 // +4 -> actor+0x510 (u64)
+	Flag12            byte
+	Flag13            byte
+	Flag14            byte
+	Value15           byte
+	Value16           byte
+	Signed17          int8
+	Signed18          int8
+	Value19           uint32
+	SlotExpansionMask byte
 }
 
 func (b EntryAdditionBlock) bytes() []byte {
@@ -380,7 +381,7 @@ func UserInfoAdditionStatsWithSkillsUS100(actorID uint16, block EntryAdditionBlo
 	return UserInfoAdditionWithWornUS224(actorID, block, blob, skills, nil)
 }
 
-func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, blockBytes []byte, exp uint64, blob []byte, worn []ActorWornUS224, equippedRunes []uint32) ([]byte, error) {
+func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, blockBytes []byte, exp uint64, blob []byte, slotExpansionMask byte, worn []ActorWornUS224, equippedRunes []uint32) ([]byte, error) {
 	if actorID == 0 || actorID == 0xffff {
 		return nil, fmt.Errorf("invalid addition actor identity")
 	}
@@ -395,7 +396,7 @@ func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, blockBytes []
 	p = binary.LittleEndian.AppendUint64(p, exp)
 	p = add32(p, uint32(len(blob)))
 	p = append(p, blob...)
-	p = append(p, 0) // actor status
+	p = append(p, slotExpansionMask) // [userInfo+0x1d8]: 0x01=SubEquip, 0x02=MagicStone, 0x10=Earring
 	return appendActorWornWithRunesUS224(p, worn, equippedRunes)
 }
 
@@ -406,7 +407,7 @@ func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blo
 // UserInfoAdditionWithWornAndRunesUS224 encodes NOTI 2 mode 1 including worn items
 // (avatars, equipment, insignia+gems, talismans) and up to 9 socketed rune IDs.
 func UserInfoAdditionWithWornAndRunesUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, equippedRunes []uint32) ([]byte, error) {
-	p, err := userInfoAdditionHeaderAndGearUS224(1, actorID, block.bytes(), block.Experience, blob, worn, equippedRunes)
+	p, err := userInfoAdditionHeaderAndGearUS224(1, actorID, block.bytes(), block.Experience, blob, block.SlotExpansionMask, worn, equippedRunes)
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +436,7 @@ func UserInfoInspectMode3US224(actorID uint16, block EntryAdditionBlock, blob []
 
 // UserInfoInspectMode3WithRunesUS224 encodes NOTI 2 mode 3 with equipped talisman rune IDs.
 func UserInfoInspectMode3WithRunesUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, equippedRunes []uint32, clubName string) ([]byte, error) {
-	p, err := userInfoAdditionHeaderAndGearUS224(3, actorID, block.mode3Bytes(), block.Experience, blob, worn, equippedRunes)
+	p, err := userInfoAdditionHeaderAndGearUS224(3, actorID, block.mode3Bytes(), block.Experience, blob, block.SlotExpansionMask, worn, equippedRunes)
 	if err != nil {
 		return nil, err
 	}

@@ -35,7 +35,7 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 				matched = true
 			case "[clear a dungeon]":
 				for i := 0; i+1 < len(d.ObjectiveCells); i += 2 {
-					if uint32(d.ObjectiveCells[i].Value) == run.Definition.ID && int32(run.Difficulty) >= d.ObjectiveCells[i+1].Value {
+					if uint32(d.ObjectiveCells[i].Value) == run.Definition.ID && meetsQuestDifficulty(run, d.ObjectiveCells[i+1].Value) {
 						matched = true
 						break
 					}
@@ -46,7 +46,7 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 					if d.Kind == "[condition under clear]" && len(d.ObjectiveCells) == 2 && minDiff > 5 {
 						minDiff = -1
 					}
-					if int32(run.Difficulty) >= minDiff {
+					if meetsQuestDifficulty(run, minDiff) {
 						matched = true
 					}
 				}
@@ -71,7 +71,7 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 			c := d.ObjectiveCells
 			var slotMask uint8
 			for slot, i := 0, 0; i+4 < len(c) && slot < storage.QuestTriggerMaxSlots; slot, i = slot+1, i+5 {
-				if uint32(c[i].Value) == run.Definition.ID && int32(run.Difficulty) >= c[i+1].Value {
+				if uint32(c[i].Value) == run.Definition.ID && meetsQuestDifficulty(run, c[i+1].Value) {
 					slotMask |= uint8(1 << uint(slot))
 				}
 			}
@@ -99,7 +99,7 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 			}
 			minDiff := c[1].Value
 			targetMob := c[2].Value
-			if int32(run.Difficulty) < minDiff {
+			if !meetsQuestDifficulty(run, minDiff) {
 				continue
 			}
 			if targetMob > 0 && run.HasKilledTemplate(uint32(targetMob)) {
@@ -120,7 +120,7 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 		var eligible []uint16
 		for _, id := range x.ByClearMap[mapID] {
 			c := s.Catalog.Quests[uint32(id)].ObjectiveCells
-			if len(c) == 2 && int32(run.Difficulty) < c[1].Value {
+			if len(c) == 2 && !meetsQuestDifficulty(run, c[1].Value) {
 				continue
 			}
 			eligible = append(eligible, id)

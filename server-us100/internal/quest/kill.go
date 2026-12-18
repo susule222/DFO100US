@@ -106,6 +106,16 @@ func addSlotCredit(credits *[]storage.QuestKillCredit, id uint16, slot int, d ca
 	})
 }
 
+func meetsQuestDifficulty(run *dungeon.Session, minDiff int32) bool {
+	if run == nil {
+		return false
+	}
+	if int32(run.Difficulty) >= minDiff {
+		return true
+	}
+	return minDiff > 0 && run.Definition.SingleDifficulty()
+}
+
 func (s *Service) MonsterKilled(ctx context.Context, role storage.Character, run *dungeon.Session, entity uint16) (bool, error) {
 	if run == nil || !run.Loaded || !run.Dead[entity] {
 		return false, nil
@@ -125,7 +135,7 @@ func (s *Service) MonsterKilled(ctx context.Context, role storage.Character, run
 			d := s.Catalog.Quests[uint32(id)]
 			c := d.ObjectiveCells
 			for slot, i := 0, 0; i+3 < len(c); slot, i = slot+1, i+4 {
-				if (c[i].Value == -1 || uint32(c[i].Value) == run.Definition.ID) && int32(run.Difficulty) >= c[i+1].Value && uint32(c[i+2].Value) == m.Template {
+				if (c[i].Value == -1 || uint32(c[i].Value) == run.Definition.ID) && meetsQuestDifficulty(run, c[i+1].Value) && uint32(c[i+2].Value) == m.Template {
 					addSlotCredit(&monsterCredits, id, slot, d)
 				}
 			}
@@ -134,7 +144,7 @@ func (s *Service) MonsterKilled(ctx context.Context, role storage.Character, run
 			d := s.Catalog.Quests[uint32(id)]
 			c := d.ObjectiveCells
 			for slot, i := 0, 0; i+4 < len(c); slot, i = slot+1, i+5 {
-				if (c[i].Value == -1 || uint32(c[i].Value) == run.Definition.ID) && int32(run.Difficulty) >= c[i+1].Value && uint32(c[i+2].Value) == m.Template {
+				if (c[i].Value == -1 || uint32(c[i].Value) == run.Definition.ID) && meetsQuestDifficulty(run, c[i+1].Value) && uint32(c[i+2].Value) == m.Template {
 					addSlotCredit(&enemyCredits, id, slot, d)
 				}
 			}
@@ -145,7 +155,7 @@ func (s *Service) MonsterKilled(ctx context.Context, role storage.Character, run
 				d := s.Catalog.Quests[uint32(id)]
 				c := d.ObjectiveCells
 				for slot, i := 0, 0; i+3 < len(c); slot, i = slot+1, i+4 {
-					if (c[i].Value == -1 || uint32(c[i].Value) == run.Definition.ID) && int32(run.Difficulty) >= c[i+1].Value && c[i+2].Value < 0 {
+					if (c[i].Value == -1 || uint32(c[i].Value) == run.Definition.ID) && meetsQuestDifficulty(run, c[i+1].Value) && c[i+2].Value < 0 {
 						addSlotCredit(&monsterCredits, id, slot, d)
 					}
 				}
@@ -210,7 +220,7 @@ func (s *Service) passiveObjectQuestCredits(run *dungeon.Session, template uint3
 		d := s.Catalog.Quests[uint32(id)]
 		c := d.ObjectiveCells
 		for slot, i := 0, 0; i+4 < len(c); slot, i = slot+1, i+5 {
-			if (c[i].Value == -1 || uint32(c[i].Value) == run.Definition.ID) && int32(run.Difficulty) >= c[i+1].Value && uint32(c[i+2].Value) == template && c[i+3].Value == 3 {
+			if (c[i].Value == -1 || uint32(c[i].Value) == run.Definition.ID) && meetsQuestDifficulty(run, c[i+1].Value) && uint32(c[i+2].Value) == template && c[i+3].Value == 3 {
 				addSlotCredit(&credits, id, slot, d)
 			}
 		}

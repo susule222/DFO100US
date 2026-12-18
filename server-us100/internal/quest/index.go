@@ -298,7 +298,7 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 			data := cells(d.Script.Cells, tag)
 			for _, v := range data {
 				_, ok := c.Quests[uint32(v.Value)]
-				if v.Type != 0 || v.Value <= 0 || v.Value >= 40000 || (tag == "[main quest]" && (!ok || len(data) != 1)) {
+				if v.Type != 0 || v.Value <= 0 || v.Value >= 40000 || (tag == "[main quest]" && (!ok || (e.Links.Parent != 0 && e.Links.Parent != uint16(v.Value)))) {
 					e.Unverified = tag
 					break
 				}

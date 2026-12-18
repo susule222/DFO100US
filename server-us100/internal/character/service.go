@@ -15,22 +15,44 @@ import (
 	"time"
 )
 
+const (
+	SlotExpansionSubEquip   byte = 0x01 // bit 0: [slot expansion] 0 (Q649)
+	SlotExpansionMagicStone byte = 0x02 // bit 1: [slot expansion] 1 (Q650)
+	SlotExpansionEarring    byte = 0x10 // bit 4: [slot expansion] 2 (Q2636)
+)
+
+// SlotExpansionBitForReward maps a PVF [slot expansion] integer reward index to
+// the client's [userInfo+0x1d8] bitmask.
+func SlotExpansionBitForReward(slotIndex int32) byte {
+	switch slotIndex {
+	case 0:
+		return SlotExpansionSubEquip
+	case 1:
+		return SlotExpansionMagicStone
+	case 2:
+		return SlotExpansionEarring
+	default:
+		return 0
+	}
+}
+
 type Rules struct {
 	MaxCharacters int  `json:"max_characters"`
 	InitialLevel  byte `json:"initial_level"`
 }
 type State struct {
-	Level           byte               `json:"level"`
-	Experience      uint64             `json:"experience,omitempty"`
-	SkillPoints     [2]uint16          `json:"skill_points,omitempty"`
-	TechniquePoints [2]uint16          `json:"technique_points,omitempty"`
-	CurrencySlot2   uint32             `json:"currency_slot2,omitempty"`
-	Advancement     byte               `json:"advancement"`
-	Awakening       byte               `json:"awakening,omitempty"`
-	ExpertJob       byte               `json:"expert_job,omitempty"`
-	ExpertJobExp    uint32             `json:"expert_job_exp,omitempty"`
-	Attributes      map[string]float32 `json:"attributes"`
-	InitialSkills   []int32            `json:"initial_skill_cells"`
+	Level             byte               `json:"level"`
+	Experience        uint64             `json:"experience,omitempty"`
+	SkillPoints       [2]uint16          `json:"skill_points,omitempty"`
+	TechniquePoints   [2]uint16          `json:"technique_points,omitempty"`
+	CurrencySlot2     uint32             `json:"currency_slot2,omitempty"`
+	Advancement       byte               `json:"advancement"`
+	Awakening         byte               `json:"awakening,omitempty"`
+	ExpertJob         byte               `json:"expert_job,omitempty"`
+	ExpertJobExp      uint32             `json:"expert_job_exp,omitempty"`
+	SlotExpansionMask byte               `json:"slot_expansion_mask,omitempty"`
+	Attributes        map[string]float32 `json:"attributes"`
+	InitialSkills     []int32            `json:"initial_skill_cells"`
 	// Only ranks bought above the natural level using an active Tactician contract.
 	TacticianRanks map[uint16]map[int]int `json:"tactician_paid_ranks"`
 	LearnedSkills  [2]map[uint16]byte     `json:"learned_skills,omitempty"`
@@ -82,6 +104,7 @@ func (s *Service) CheckName(ctx context.Context, p []byte) ([]byte, error) {
 	}
 	return []byte{1}, nil
 }
+
 // AccountMaxCharacters returns the effective character slot cap for account:
 // base Rules.MaxCharacters plus any persisted per-account expansion slots.
 func (s *Service) AccountMaxCharacters(account int64) (int, error) {
@@ -360,6 +383,37 @@ func (s *Service) CompletedExpertJob(accountID, charID int64) byte {
 		}
 	}
 	return bestJob
+}
+
+// CompletedSlotExpansionMask derives unlocked special equipment slot bits
+// ([userInfo+0x1d8]) from completed slot expansion quests (Q649=SubEquip,
+// Q650=MagicStone, Q2636=Earring) for saves written before SlotExpansionMask
+// was persisted on quest finish.
+func (s *Service) CompletedSlotExpansionMask(accountID, charID int64) byte {
+	if s == nil || s.Store == nil || charID <= 0 {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	quests, err := s.Store.Quests(ctx, accountID, charID)
+	if err != nil {
+		return 0
+	}
+	var mask byte
+	for _, q := range quests {
+		if q.Status != "completed" {
+			continue
+		}
+		switch q.ID {
+		case 649:
+			mask |= SlotExpansionSubEquip
+		case 650:
+			mask |= SlotExpansionMagicStone
+		case 2636:
+			mask |= SlotExpansionEarring
+		}
+	}
+	return mask
 }
 
 func (s *Service) equippedTownSkins(accountID, charID int64) (partyFrame, partyReqFrame, weaponSkin uint32) {

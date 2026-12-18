@@ -47,6 +47,19 @@ func (d DungeonDefinition) IsLostLand() bool {
 	return d.DungeonType == "lost land"
 }
 
+// SingleDifficulty reports whether the dungeon script declares `[difficulty size] 1`,
+// meaning only difficulty 0 (Normal) can be entered by the client.
+func (d DungeonDefinition) SingleDifficulty() bool {
+	cells := d.Script.Cells
+	for i := 0; i+1 < len(cells); i++ {
+		if cells[i].Type == 3 && cells[i].Text == "[difficulty size]" &&
+			cells[i+1].Type == 0 && cells[i+1].Value == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (d DungeonDefinition) AllowsWarp(from, to [2]byte) bool {
 	fx, fy := int8(from[0]), int8(from[1])
 	for _, w := range d.Warps {
