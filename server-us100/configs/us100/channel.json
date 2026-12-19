@@ -11,7 +11,8 @@
     "[stormpass]": "Storm Pass",
     "[Alfhlyra]": "Alfhlyra",
     "[north_myre]": "North Myre",
-    "[elven_guard]": "Elven Guard"
+    "[elven_guard]": "Elven Guard",
+    "[AvatarMarket]": "Avatar Market"
   },
   "Dungeons": {
     "[elven_guard]": [
@@ -125,6 +126,13 @@
       "Type": 22,
       "Area": "[elven_guard]",
       "SourceValues": [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    },
+    {
+      "ID": 90,
+      "Name": "Avatar Market 1",
+      "Type": 70,
+      "Area": "[AvatarMarket]",
+      "SourceValues": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     }
   ],
   "CompatibilityNote": "US100 v2.24.0.124 regional channel list: Type 22 passes vtable+0x30 (0x143a563a0), vtable+0x20 (0x143005480) -> Tab 0 Regional Channels, and native auto-entry eligibility. ASCII names match client CP437 MultiByteToWideChar in 0x144f1d5e0."

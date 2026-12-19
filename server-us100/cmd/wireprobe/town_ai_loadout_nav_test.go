@@ -2,17 +2,24 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"math"
 	"math/rand"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
 
 	"dfolan/internal/catalog"
+	"dfolan/internal/character"
 	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
+	"dfolan/internal/storage"
+	"dfolan/internal/world"
 )
 
 func TestTownAICompleteLoadoutAllProfessionsInsigniaTalismansAndTitles(t *testing.T) {
@@ -402,4 +409,308 @@ func clampInt32(v, lo, hi int32) int32 {
 		return hi
 	}
 	return v
+}
+
+func TestTownAIDelayNextArrivalSuppressesImmediatePass3Entrance(t *testing.T) {
+	worldCat, err := catalog.LoadWorld(filepath.Join("..", "..", "configs", "us100", "world.generated.json"))
+	if err != nil {
+		t.Fatalf("load world: %v", err)
+	}
+	var srcArea catalog.WorldArea
+	var crossPOI townAreaPOI
+	for _, a := range worldCat.Areas {
+		if isSeriaWorldArea(a) || len(a.Walkable) == 0 {
+			continue
+		}
+		for _, p := range extractAreaPOIsWithCatalog(a, &worldCat) {
+			if p.Kind == 2 && p.CanCrossMap && (p.DestTown != a.Town || p.DestArea != a.Area) {
+				srcArea = a
+				crossPOI = p
+				break
+			}
+		}
+		if crossPOI.CanCrossMap {
+			break
+		}
+	}
+	if !crossPOI.CanCrossMap {
+		t.Fatal("failed to find area with cross-map portal")
+	}
+
+	mgr := newTownAIManager(nil, catalog.Characters{}, 13579)
+	mgr.SetAreaPOIs(srcArea.Town, srcArea.Area, extractAreaPOIsWithCatalog(srcArea, &worldCat))
+	cfg := events.DefaultAIPolicy().Town
+	cfg.Enabled = true
+	cfg.AreaPopulation = 4
+	cfg.MovementEnabled = true
+	cfg.MaxMovingPerTick = 4
+
+	popCfg := cfg
+	popCfg.AreaPopulation = 3
+	pop := mgr.EnsureAreaPopulationWithConfig(srcArea.Town, srcArea.Area, 300, 220, srcArea.Walkable, false, nil, popCfg)
+	if len(pop) == 0 {
+		t.Fatal("expected initial area population")
+	}
+	for _, ai := range pop {
+		ai.NextMoveAt = 1 << 60
+		ai.PauseUntil = 1 << 60
+	}
+
+	// Simulate transition settle delay: even though nextArrivalMs was 0, DelayNextArrival blocks Pass 3.
+	now := time.Now()
+	mgr.DelayNextArrival(now.Add(4 * time.Second).UnixMilli())
+
+	earlyPkts := mgr.TickMovementWithPlayer(srcArea.Town, srcArea.Area, srcArea.Walkable, false, nil, true, 500, 240, now.Add(1*time.Second), cfg)
+	for _, pkt := range earlyPkts {
+		if pkt.Name == "town_ai_enter_basic" || pkt.Name == "town_ai_enter_area" {
+			t.Fatalf("Pass-3 newcomer arrived before DelayNextArrival expired: %+v", pkt)
+		}
+	}
+
+	// Once past the delay window, Pass 3 can admit a newcomer through the portal.
+	laterPkts := mgr.TickMovementWithPlayer(srcArea.Town, srcArea.Area, srcArea.Walkable, false, nil, true, 500, 240, now.Add(5*time.Second), cfg)
+	var sawBasic, sawAdd, sawArea bool
+	for _, pkt := range laterPkts {
+		switch pkt.Name {
+		case "town_ai_enter_basic":
+			sawBasic = true
+		case "town_ai_addition":
+			sawAdd = true
+		case "town_ai_enter_area":
+			if pkt.ID == 23 {
+				sawArea = true
+			}
+		}
+	}
+	if !sawBasic || !sawAdd || !sawArea {
+		t.Fatalf("expected Pass-3 newcomer after DelayNextArrival expired, got basic=%v add=%v area=%v", sawBasic, sawAdd, sawArea)
+	}
+}
+
+func TestWorldHandleCMD36PausesTownAITickerUntilTransitionCompletes(t *testing.T) {
+	conf := filepath.Join("..", "..", "configs", "us100")
+	worldCat, err := catalog.LoadWorld(filepath.Join(conf, "world.generated.json"))
+	if err != nil {
+		t.Fatalf("load world: %v", err)
+	}
+	charsCat, err := catalog.LoadCharacters(filepath.Join(conf, "characters.generated.json"))
+	if err != nil {
+		t.Fatalf("load characters: %v", err)
+	}
+
+	// Find two deterministically sorted, un-gated connected areas so CMD 36 transition succeeds.
+	var keys []string
+	for k := range worldCat.Areas {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var srcArea, dstArea catalog.WorldArea
+	for _, k := range keys {
+		a := worldCat.Areas[k]
+		if isSeriaWorldArea(a) || len(a.Walkable) == 0 || len(a.Pending) > 0 || a.MinimumLevel > 70 {
+			continue
+		}
+		for _, p := range a.Portals {
+			if dest, ok := worldCat.Areas[catalog.AreaKey(p.Town, p.Area)]; ok &&
+				!isSeriaWorldArea(dest) && len(dest.Walkable) > 0 && len(dest.Pending) == 0 && dest.MinimumLevel <= 70 {
+				srcArea = a
+				dstArea = dest
+				break
+			}
+		}
+		if len(dstArea.Walkable) > 0 {
+			break
+		}
+	}
+	if len(dstArea.Walkable) == 0 {
+		t.Fatal("failed to find valid portal-connected areas")
+	}
+
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "test.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acc, err := store.DevelopmentAccount(ctx, "cmd36-transition-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stJSON, err := inventory.SaveBag(json.RawMessage(`{"level":70}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acc,
+		Name:          "Walker",
+		ConfigVersion: worldCat.Source.Checksum,
+		State:         stJSON,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 101
+
+	worldSvc := &world.Service{Store: store, Catalog: worldCat}
+	w := &worldSession{
+		service:     worldSvc,
+		account:     acc,
+		flags:       [3]byte{0, 1, 1},
+		professions: charsCat,
+		characters:  &character.Service{Store: store, Catalog: charsCat},
+		channelCtx:  [2]byte{1, 10},
+		level:       70,
+	}
+	srcX := uint16(srcArea.Walkable[0][0] + 20)
+	srcY := uint16(srcArea.Walkable[0][1] + 20)
+	if err := w.enter(role, storage.WorldPosition{Town: srcArea.Town, Area: srcArea.Area, X: srcX, Y: srcY}); err != nil {
+		t.Fatal(err)
+	}
+	savedSrc, err := store.SaveWorld(ctx, acc, role.ID, w.state, storage.WorldPosition{Town: srcArea.Town, Area: srcArea.Area, X: srcX, Y: srcY})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.state = savedSrc
+	w.setTownAIView(true, srcArea.Town, srcArea.Area)
+
+	dstX := uint16(dstArea.Walkable[0][0] + 20)
+	dstY := uint16(dstArea.Walkable[0][1] + 20)
+	cmd36 := make([]byte, 21)
+	binary.LittleEndian.PutUint32(cmd36[0:4], dstArea.Town)
+	binary.LittleEndian.PutUint32(cmd36[4:8], dstArea.Area)
+	binary.LittleEndian.PutUint16(cmd36[8:10], dstX)
+	binary.LittleEndian.PutUint16(cmd36[10:12], dstY)
+	cmd36[12] = 0
+	binary.LittleEndian.PutUint32(cmd36[13:17], srcArea.Town)
+	binary.LittleEndian.PutUint16(cmd36[17:19], uint16(srcArea.Area))
+
+	type sentFrame struct {
+		kind byte
+		id   uint16
+	}
+	var frames []sentFrame
+	var sawTickDuringTransition bool
+	var noti24Order, ack36Order, noti23Order = -1, -1, -1
+	send := func(kind byte, id uint16, payload []byte) error {
+		frames = append(frames, sentFrame{kind: kind, id: id})
+		if kind == 1 && id == 36 {
+			ack36Order = len(frames)
+		}
+		if kind == 0 && id == 23 {
+			noti23Order = len(frames)
+		}
+		if kind == 0 && id == 24 {
+			noti24Order = len(frames)
+		}
+		// Simulate background ticker running concurrently during every write in the transition sequence.
+		if tickPkts := w.tickTownAIMovement(time.Now()); len(tickPkts) > 0 {
+			sawTickDuringTransition = true
+		}
+		return nil
+	}
+	event := func(map[string]any) {}
+
+	if err := w.handle(36, cmd36, send, event); err != nil {
+		t.Fatalf("handle CMD 36 failed: %v", err)
+	}
+	if sawTickDuringTransition {
+		t.Fatal("background Town AI ticker emitted packets mid-transition before NOTI 24 completed")
+	}
+	if ack36Order < 0 || noti23Order <= ack36Order || noti24Order <= noti23Order {
+		t.Fatalf("unexpected CMD 36 packet ordering: ack36=%d noti23=%d noti24=%d frames=%+v", ack36Order, noti23Order, noti24Order, frames)
+	}
+
+	st := w.aiState()
+	st.mu.Lock()
+	activeAfter := st.viewActive
+	viewTown := st.viewTown
+	viewArea := st.viewArea
+	nextArrivalMs := st.townAI.nextArrivalMs
+	if st.townAI != nil {
+		for _, ai := range st.townAI.areaRoster[aiAreaKey(dstArea.Town, dstArea.Area)] {
+			ai.NextMoveAt = 1 << 60
+			ai.PauseUntil = 1 << 60
+		}
+	}
+	st.mu.Unlock()
+	if !activeAfter || viewTown != dstArea.Town || viewArea != dstArea.Area {
+		t.Fatalf("expected Town AI view re-enabled on %d/%d after CMD 36, got active=%v town=%d area=%d", dstArea.Town, dstArea.Area, activeAfter, viewTown, viewArea)
+	}
+	if nextArrivalMs <= time.Now().UnixMilli() {
+		t.Fatalf("expected Pass-3 arrival delay after CMD 36, got nextArrivalMs=%d", nextArrivalMs)
+	}
+
+	earlyTick := w.tickTownAIMovement(time.Now().Add(500 * time.Millisecond))
+	for _, pkt := range earlyTick {
+		if pkt.Name == "town_ai_enter_basic" || pkt.Name == "town_ai_enter_area" {
+			t.Fatalf("unexpected Pass-3 newcomer immediately after CMD 36 transition: %+v", pkt)
+		}
+	}
+}
+
+func TestAILoadoutCatalogExcludesRedXBrokenAurasAndAvatars(t *testing.T) {
+	cat := loadAILoadoutCatalog()
+	if cat == nil {
+		t.Fatal("embedded ai_loadout_catalog.json.gz failed to load")
+	}
+
+	banned := map[uint32]string{
+		401590114: "aura missing NPK sprite",
+		501590054: "dragon soul aura missing .ani",
+		501590055: "blood dragon soul aura empty visual",
+		502590001: "dragon soul aura missing .ani",
+		502590002: "blood dragon soul aura empty visual",
+		503590001: "dragon soul aura missing .ani",
+		503590002: "blood dragon soul aura empty visual",
+		504590001: "dragon soul aura missing .ani",
+		504590002: "blood dragon soul aura empty visual",
+		505590001: "dragon soul aura missing .ani",
+		505590002: "blood dragon soul aura empty visual",
+		506590001: "dragon soul aura missing .ani",
+		506590002: "blood dragon soul aura empty visual",
+		507590001: "dragon soul aura missing .ani",
+		507590002: "blood dragon soul aura empty visual",
+		508590001: "dragon soul aura missing .ani",
+		508590002: "blood dragon soul aura empty visual",
+		509590001: "dragon soul aura missing .ani",
+		509590002: "blood dragon soul aura empty visual",
+		512590001: "dragon soul aura missing .ani",
+		512590002: "blood dragon soul aura empty visual",
+		513590001: "dragon soul aura missing .ani",
+		513590002: "blood dragon soul aura empty visual",
+		514590002: "dragon soul aura missing .ani",
+		514590003: "blood dragon soul aura empty visual",
+		515590001: "dragon soul aura missing .ani",
+		515590002: "blood dragon soul aura empty visual",
+		57559:     "male priest belt missing NPK sprite",
+		57560:     "male priest belt missing NPK sprite",
+	}
+
+	for prof := 0; prof <= 15; prof++ {
+		key := strconv.Itoa(prof)
+		avProf, ok := cat.Avatars[key]
+		if !ok {
+			t.Fatalf("missing avatars entry for prof %s", key)
+		}
+		if len(avProf.Singles["9"]) < 15 {
+			t.Fatalf("prof %s aura singles count=%d, want >= 15", key, len(avProf.Singles["9"]))
+		}
+		for setIdx, sm := range avProf.Sets {
+			for slot, iid := range sm {
+				if reason, bad := banned[iid]; bad {
+					t.Fatalf("prof %s set[%d] slot %s contains banned item %d (%s)", key, setIdx, slot, iid, reason)
+				}
+			}
+		}
+		for slot, ids := range avProf.Singles {
+			for _, iid := range ids {
+				if reason, bad := banned[iid]; bad {
+					t.Fatalf("prof %s single slot %s contains banned item %d (%s)", key, slot, iid, reason)
+				}
+			}
+		}
+	}
 }

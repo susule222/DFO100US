@@ -2727,6 +2727,434 @@ static void patch_weapon_auto_unequip_guard(void)
     }
 }
 
+static void *(__fastcall *g_orig_refstr_assign)(void *dst, const void *src) = NULL;
+static volatile LONG g_refstr_null_hits = 0;
+
+static void *__fastcall hook_refstr_assign(void *dst, const void *src)
+{
+    if (dst == NULL || (ULONG_PTR)src < 0x10000ULL) {
+        LONG hits = InterlockedIncrement(&g_refstr_null_hits);
+        if (hits <= 8 && g_log != NULL) {
+            EnterCriticalSection(&g_cs);
+            fprintf(g_log, "partset-null-guard: blocked refstr_assign(dst=%p, src=%p) caller=%p hit=%ld\n",
+                    dst, src, _ReturnAddress(), hits);
+            fflush(g_log);
+            LeaveCriticalSection(&g_cs);
+        }
+        return dst;
+    }
+    return g_orig_refstr_assign(dst, src);
+}
+
+static void patch_partset_null_guard(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+
+    // Site 1: CItem::LoadPartSet (0x3AB7B41, 18B) — guard NULL [rcx + 0x38] on matched map node.
+    static const DWORD site1_rva = 0x3AB7B41;
+    static const BYTE site1_expected[] = {
+        0x3B, 0x51, 0x20,
+        0x0F, 0x8C, 0x1A, 0x04, 0x00, 0x00,
+        0x49, 0x3B, 0xC8,
+        0x0F, 0x84, 0x11, 0x04, 0x00, 0x00
+    };
+    if (is_rva_in_exe_image(exe, site1_rva, sizeof(site1_expected)) &&
+        is_rva_in_exe_image(exe, 0x3AB7B53, 1) &&
+        is_rva_in_exe_image(exe, 0x3AB7F64, 1)) {
+        BYTE *site = (BYTE *)exe + site1_rva;
+        if (memcmp(site, site1_expected, sizeof(site1_expected)) == 0) {
+            BYTE *stub = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (stub != NULL) {
+                int k = 0;
+                stub[k++] = 0x3B; stub[k++] = 0x51; stub[k++] = 0x20; // cmp edx, [rcx+0x20]
+                stub[k++] = 0x7C; int jl_pos = k++;                   // jl skip
+                stub[k++] = 0x49; stub[k++] = 0x3B; stub[k++] = 0xC8; // cmp rcx, r8
+                stub[k++] = 0x74; int je1_pos = k++;                  // je skip
+                stub[k++] = 0x48; stub[k++] = 0x83; stub[k++] = 0x79; stub[k++] = 0x38; stub[k++] = 0x00; // cmp qword ptr [rcx+0x38], 0
+                stub[k++] = 0x74; int je2_pos = k++;                  // je skip
+                stub[k++] = 0xFF; stub[k++] = 0x25;
+                memset(stub + k, 0, 4); k += 4;
+                *(void **)(stub + k) = (void *)((BYTE *)exe + 0x3AB7B53); k += 8;
+                stub[jl_pos]  = (BYTE)(k - (jl_pos + 1));
+                stub[je1_pos] = (BYTE)(k - (je1_pos + 1));
+                stub[je2_pos] = (BYTE)(k - (je2_pos + 1));
+                stub[k++] = 0xFF; stub[k++] = 0x25;
+                memset(stub + k, 0, 4); k += 4;
+                *(void **)(stub + k) = (void *)((BYTE *)exe + 0x3AB7F64); k += 8;
+
+                DWORD old = 0;
+                if (VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old) &&
+                    VirtualProtect(site, sizeof(site1_expected), PAGE_EXECUTE_READWRITE, &old)) {
+                    site[0] = 0x49; site[1] = 0xBB;
+                    *(void **)(site + 2) = (void *)stub;
+                    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+                    for (size_t i = 13; i < sizeof(site1_expected); i++) {
+                        site[i] = 0x90;
+                    }
+                    VirtualProtect(site, sizeof(site1_expected), old, &old);
+                    FlushInstructionCache(GetCurrentProcess(), stub, 64);
+                    FlushInstructionCache(GetCurrentProcess(), site, sizeof(site1_expected));
+                    if (g_log != NULL) {
+                        EnterCriticalSection(&g_cs);
+                        fprintf(g_log, "partset-null-guard: hooked 0x3ab7b41 at %p\n", (void *)site);
+                        fflush(g_log);
+                        LeaveCriticalSection(&g_cs);
+                    }
+                } else {
+                    VirtualFree(stub, 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
+
+    // Site 2: PartSet caller #6 (0x49C2C63, 16B) — guard NULL [rax + 0x10].
+    static const DWORD site2_rva = 0x49C2C63;
+    static const BYTE site2_expected[] = {
+        0x48, 0x8B, 0x48, 0x10,
+        0x48, 0x81, 0xC1, 0x98, 0x14, 0x00, 0x00,
+        0xE8, 0xCD, 0xEC, 0x77, 0xFB
+    };
+    if (is_rva_in_exe_image(exe, site2_rva, sizeof(site2_expected)) &&
+        is_rva_in_exe_image(exe, 0x49C2C73, 1) &&
+        is_rva_in_exe_image(exe, 0x49C3929, 1) &&
+        is_rva_in_exe_image(exe, 0x141940, 16)) {
+        BYTE *site = (BYTE *)exe + site2_rva;
+        if (memcmp(site, site2_expected, sizeof(site2_expected)) == 0) {
+            BYTE *stub = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (stub != NULL) {
+                int k = 0;
+                stub[k++] = 0x48; stub[k++] = 0x8B; stub[k++] = 0x48; stub[k++] = 0x10; // mov rcx, [rax+0x10]
+                stub[k++] = 0x48; stub[k++] = 0x85; stub[k++] = 0xC9;                   // test rcx, rcx
+                stub[k++] = 0x74; int jz_pos = k++;                                     // jz skip
+                stub[k++] = 0x48; stub[k++] = 0x81; stub[k++] = 0xC1;
+                stub[k++] = 0x98; stub[k++] = 0x14; stub[k++] = 0x00; stub[k++] = 0x00; // add rcx, 0x1498
+                stub[k++] = 0x49; stub[k++] = 0xBB;
+                *(void **)(stub + k) = (void *)((BYTE *)exe + 0x141940); k += 8;
+                stub[k++] = 0x41; stub[k++] = 0xFF; stub[k++] = 0xD3;                   // call r11
+                stub[k++] = 0xFF; stub[k++] = 0x25;
+                memset(stub + k, 0, 4); k += 4;
+                *(void **)(stub + k) = (void *)((BYTE *)exe + 0x49C2C73); k += 8;
+                stub[jz_pos] = (BYTE)(k - (jz_pos + 1));
+                stub[k++] = 0xFF; stub[k++] = 0x25;
+                memset(stub + k, 0, 4); k += 4;
+                *(void **)(stub + k) = (void *)((BYTE *)exe + 0x49C3929); k += 8;
+
+                DWORD old = 0;
+                if (VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old) &&
+                    VirtualProtect(site, sizeof(site2_expected), PAGE_EXECUTE_READWRITE, &old)) {
+                    site[0] = 0x49; site[1] = 0xBB;
+                    *(void **)(site + 2) = (void *)stub;
+                    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+                    for (size_t i = 13; i < sizeof(site2_expected); i++) {
+                        site[i] = 0x90;
+                    }
+                    VirtualProtect(site, sizeof(site2_expected), old, &old);
+                    FlushInstructionCache(GetCurrentProcess(), stub, 64);
+                    FlushInstructionCache(GetCurrentProcess(), site, sizeof(site2_expected));
+                    if (g_log != NULL) {
+                        EnterCriticalSection(&g_cs);
+                        fprintf(g_log, "partset-null-guard: hooked 0x49c2c63 at %p\n", (void *)site);
+                        fflush(g_log);
+                        LeaveCriticalSection(&g_cs);
+                    }
+                } else {
+                    VirtualFree(stub, 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
+
+    // Site 3: refstr_assign (0x4F17610, 12B) — block NULL+offset src pointers across LoadPartSet.
+    static const DWORD site3_rva = 0x4F17610;
+    static const BYTE site3_expected[] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x02, 0x48, 0x8B, 0xD9
+    };
+    if (is_rva_in_exe_image(exe, site3_rva, sizeof(site3_expected))) {
+        BYTE *site = (BYTE *)exe + site3_rva;
+        if (memcmp(site, site3_expected, sizeof(site3_expected)) == 0) {
+            BYTE *trampoline = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (trampoline != NULL) {
+                int k = 0;
+                memcpy(trampoline + k, site3_expected, sizeof(site3_expected));
+                k += (int)sizeof(site3_expected);
+                trampoline[k++] = 0xFF; trampoline[k++] = 0x25;
+                memset(trampoline + k, 0, 4); k += 4;
+                *(void **)(trampoline + k) = (void *)(site + sizeof(site3_expected)); k += 8;
+
+                DWORD old = 0;
+                if (VirtualProtect(trampoline, 64, PAGE_EXECUTE_READ, &old) &&
+                    VirtualProtect(site, sizeof(site3_expected), PAGE_EXECUTE_READWRITE, &old)) {
+                    g_orig_refstr_assign = (void *(__fastcall *)(void *, const void *))trampoline;
+                    site[0] = 0x48; site[1] = 0xB8;
+                    *(void **)(site + 2) = (void *)hook_refstr_assign;
+                    site[10] = 0xFF; site[11] = 0xE0;
+                    VirtualProtect(site, sizeof(site3_expected), old, &old);
+                    FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
+                    FlushInstructionCache(GetCurrentProcess(), site, sizeof(site3_expected));
+                    if (g_log != NULL) {
+                        EnterCriticalSection(&g_cs);
+                        fprintf(g_log, "partset-null-guard: hooked 0x4f17610 at %p\n", (void *)site);
+                        fflush(g_log);
+                        LeaveCriticalSection(&g_cs);
+                    }
+                } else {
+                    VirtualFree(trampoline, 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
+
+    // Site 4: Booster reward popup NULL CItem* guard (0x49BC2E5, 14B).
+    // 0x49BC2DD sets ZF from [rsp+0x5d8]; 0x49BC2EB dereferences [rdx] without checking rdx != NULL
+    // even though caller 0x34CA65F handles NULL and callee 0x49BBC30 checks test rdx, rdx.
+    static const DWORD site4_rva = 0x49BC2E5;
+    static const BYTE site4_expected[] = {
+        0x0F, 0x84, 0xF3, 0x00, 0x00, 0x00, // je 0x49bc3de
+        0x48, 0x8B, 0x02,                   // mov rax, [rdx]
+        0xBA, 0x01, 0x00, 0x00, 0x00        // mov edx, 1
+    };
+    if (is_rva_in_exe_image(exe, site4_rva, sizeof(site4_expected)) &&
+        is_rva_in_exe_image(exe, 0x49BC2F3, 1) &&
+        is_rva_in_exe_image(exe, 0x49BC3DE, 1)) {
+        BYTE *site = (BYTE *)exe + site4_rva;
+        if (memcmp(site, site4_expected, sizeof(site4_expected)) == 0) {
+            BYTE *stub = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (stub != NULL) {
+                int k = 0;
+                stub[k++] = 0x74; int je1_pos = k++;                                    // je skip (ZF from cmp [rsp+0x5d8], 0)
+                stub[k++] = 0x48; stub[k++] = 0x85; stub[k++] = 0xD2;                   // test rdx, rdx
+                stub[k++] = 0x74; int je2_pos = k++;                                    // je skip (NULL CItem*)
+                stub[k++] = 0x48; stub[k++] = 0x8B; stub[k++] = 0x02;                   // mov rax, [rdx]
+                stub[k++] = 0xBA; stub[k++] = 0x01; stub[k++] = 0x00; stub[k++] = 0x00; stub[k++] = 0x00; // mov edx, 1
+                stub[k++] = 0xFF; stub[k++] = 0x25;
+                memset(stub + k, 0, 4); k += 4;
+                *(void **)(stub + k) = (void *)((BYTE *)exe + 0x49BC2F3); k += 8;
+                stub[je1_pos] = (BYTE)(k - (je1_pos + 1));
+                stub[je2_pos] = (BYTE)(k - (je2_pos + 1));
+                stub[k++] = 0xFF; stub[k++] = 0x25;
+                memset(stub + k, 0, 4); k += 4;
+                *(void **)(stub + k) = (void *)((BYTE *)exe + 0x49BC3DE); k += 8;
+
+                DWORD old = 0;
+                if (VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old) &&
+                    VirtualProtect(site, sizeof(site4_expected), PAGE_EXECUTE_READWRITE, &old)) {
+                    site[0] = 0x49; site[1] = 0xBB;
+                    *(void **)(site + 2) = (void *)stub;
+                    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+                    for (size_t i = 13; i < sizeof(site4_expected); i++) {
+                        site[i] = 0x90;
+                    }
+                    VirtualProtect(site, sizeof(site4_expected), old, &old);
+                    FlushInstructionCache(GetCurrentProcess(), stub, 64);
+                    FlushInstructionCache(GetCurrentProcess(), site, sizeof(site4_expected));
+                    if (g_log != NULL) {
+                        EnterCriticalSection(&g_cs);
+                        fprintf(g_log, "partset-null-guard: hooked 0x49bc2e5 at %p\n", (void *)site);
+                        fflush(g_log);
+                        LeaveCriticalSection(&g_cs);
+                    }
+                } else {
+                    VirtualFree(stub, 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
+}
+
+static void crash_log_printf(const char *fmt, ...)
+{
+    if (g_log == NULL) {
+        return;
+    }
+    int locked = TryEnterCriticalSection(&g_cs);
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(g_log, fmt, args);
+    va_end(args);
+    fflush(g_log);
+    if (locked) {
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
+static void crash_log_stack(const char *tag)
+{
+    if (g_log == NULL) {
+        return;
+    }
+    void *frames[32];
+    USHORT n = RtlCaptureStackBackTrace(0, 32, frames, NULL);
+    crash_log_printf("--- crash-stack(%s) ---\n", tag);
+    for (USHORT i = 0; i < n; i++) {
+        HMODULE mod = NULL;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)frames[i], &mod) &&
+            mod != NULL) {
+            GetModuleFileNameA(mod, name, MAX_PATH);
+        }
+        crash_log_printf("  #%u %p %s+0x%llX\n", (unsigned)i, frames[i], name,
+                         (unsigned long long)((BYTE *)frames[i] - (BYTE *)mod));
+    }
+}
+
+static LONG (WINAPI *g_orig_stack_trace_exception_filter)(EXCEPTION_POINTERS *ep) = NULL;
+static void (__fastcall *g_orig_crt_doexit)(int code, int quick, int retcaller) = NULL;
+
+static LONG WINAPI hook_stack_trace_exception_filter(EXCEPTION_POINTERS *ep)
+{
+    if (ep != NULL && ep->ExceptionRecord != NULL) {
+        EXCEPTION_RECORD *er = ep->ExceptionRecord;
+        HMODULE mod = NULL;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)er->ExceptionAddress, &mod) &&
+            mod != NULL) {
+            GetModuleFileNameA(mod, name, MAX_PATH);
+        }
+        ULONG64 info0 = er->NumberParameters >= 1 ? (ULONG64)er->ExceptionInformation[0] : 0ULL;
+        ULONG64 info1 = er->NumberParameters >= 2 ? (ULONG64)er->ExceptionInformation[1] : 0ULL;
+        crash_log_printf("fatal-exception: code=0x%08lX addr=%p (%s+0x%llX) params=%lu info0=0x%llX info1=0x%llX\n",
+                         (unsigned long)er->ExceptionCode,
+                         er->ExceptionAddress,
+                         name,
+                         (unsigned long long)((BYTE *)er->ExceptionAddress - (BYTE *)mod),
+                         (unsigned long)er->NumberParameters,
+                         (unsigned long long)info0,
+                         (unsigned long long)info1);
+        if (ep->ContextRecord != NULL) {
+            CONTEXT *ctx = ep->ContextRecord;
+            crash_log_printf("fatal-regs: rip=%016llX rsp=%016llX rbp=%016llX rax=%016llX rcx=%016llX rdx=%016llX rbx=%016llX rsi=%016llX rdi=%016llX\n",
+                             (unsigned long long)ctx->Rip,
+                             (unsigned long long)ctx->Rsp,
+                             (unsigned long long)ctx->Rbp,
+                             (unsigned long long)ctx->Rax,
+                             (unsigned long long)ctx->Rcx,
+                             (unsigned long long)ctx->Rdx,
+                             (unsigned long long)ctx->Rbx,
+                             (unsigned long long)ctx->Rsi,
+                             (unsigned long long)ctx->Rdi);
+        }
+        crash_log_stack("fatal_exception");
+    }
+    return g_orig_stack_trace_exception_filter != NULL
+        ? g_orig_stack_trace_exception_filter(ep)
+        : EXCEPTION_EXECUTE_HANDLER;
+}
+
+static void __fastcall hook_crt_doexit(int code, int quick, int retcaller)
+{
+    if (code != 0) {
+        crash_log_printf("crt-doexit: code=0x%08X quick=%d ret=%d caller=%p\n",
+                         (unsigned int)code, quick, retcaller, _ReturnAddress());
+        crash_log_stack("crt_doexit");
+    }
+    if (g_orig_crt_doexit != NULL) {
+        g_orig_crt_doexit(code, quick, retcaller);
+    }
+}
+
+static void patch_crash_diagnostics(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+
+    // Hook 1: StackTraceExceptionFilter (RVA 0x3919240, 18B -> resume 0x3919252).
+    static const DWORD ef_rva = 0x3919240;
+    static const BYTE ef_expected[] = {
+        0x48, 0x8B, 0xC4, 0x55, 0x57, 0x41, 0x56,
+        0x48, 0x8D, 0x68, 0x98,
+        0x48, 0x81, 0xEC, 0x50, 0x01, 0x00, 0x00
+    };
+    if (is_rva_in_exe_image(exe, ef_rva, sizeof(ef_expected))) {
+        BYTE *site = (BYTE *)exe + ef_rva;
+        if (memcmp(site, ef_expected, sizeof(ef_expected)) == 0) {
+            BYTE *trampoline = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (trampoline != NULL) {
+                int k = 0;
+                memcpy(trampoline + k, ef_expected, sizeof(ef_expected));
+                k += (int)sizeof(ef_expected);
+                trampoline[k++] = 0xFF; trampoline[k++] = 0x25;
+                memset(trampoline + k, 0, 4); k += 4;
+                *(void **)(trampoline + k) = (void *)(site + sizeof(ef_expected)); k += 8;
+
+                DWORD old = 0;
+                if (VirtualProtect(trampoline, 64, PAGE_EXECUTE_READ, &old) &&
+                    VirtualProtect(site, sizeof(ef_expected), PAGE_EXECUTE_READWRITE, &old)) {
+                    g_orig_stack_trace_exception_filter = (LONG (WINAPI *)(EXCEPTION_POINTERS *))trampoline;
+                    site[0] = 0x49; site[1] = 0xBB;
+                    *(void **)(site + 2) = (void *)hook_stack_trace_exception_filter;
+                    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+                    for (size_t i = 13; i < sizeof(ef_expected); i++) {
+                        site[i] = 0x90;
+                    }
+                    VirtualProtect(site, sizeof(ef_expected), old, &old);
+                    FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
+                    FlushInstructionCache(GetCurrentProcess(), site, sizeof(ef_expected));
+                    if (g_log != NULL) {
+                        EnterCriticalSection(&g_cs);
+                        fprintf(g_log, "crash-diag: hooked 0x3919240 at %p\n", (void *)site);
+                        fflush(g_log);
+                        LeaveCriticalSection(&g_cs);
+                    }
+                } else {
+                    VirtualFree(trampoline, 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
+
+    // Hook 2: CRT doexit (RVA 0x6087360, 14B -> resume 0x608736E).
+    static const DWORD de_rva = 0x6087360;
+    static const BYTE de_expected[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08,
+        0x44, 0x89, 0x44, 0x24, 0x18,
+        0x89, 0x54, 0x24, 0x10
+    };
+    if (is_rva_in_exe_image(exe, de_rva, sizeof(de_expected))) {
+        BYTE *site = (BYTE *)exe + de_rva;
+        if (memcmp(site, de_expected, sizeof(de_expected)) == 0) {
+            BYTE *trampoline = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (trampoline != NULL) {
+                int k = 0;
+                memcpy(trampoline + k, de_expected, sizeof(de_expected));
+                k += (int)sizeof(de_expected);
+                trampoline[k++] = 0xFF; trampoline[k++] = 0x25;
+                memset(trampoline + k, 0, 4); k += 4;
+                *(void **)(trampoline + k) = (void *)(site + sizeof(de_expected)); k += 8;
+
+                DWORD old = 0;
+                if (VirtualProtect(trampoline, 64, PAGE_EXECUTE_READ, &old) &&
+                    VirtualProtect(site, sizeof(de_expected), PAGE_EXECUTE_READWRITE, &old)) {
+                    g_orig_crt_doexit = (void (__fastcall *)(int, int, int))trampoline;
+                    site[0] = 0x49; site[1] = 0xBB;
+                    *(void **)(site + 2) = (void *)hook_crt_doexit;
+                    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+                    site[13] = 0x90;
+                    VirtualProtect(site, sizeof(de_expected), old, &old);
+                    FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
+                    FlushInstructionCache(GetCurrentProcess(), site, sizeof(de_expected));
+                    if (g_log != NULL) {
+                        EnterCriticalSection(&g_cs);
+                        fprintf(g_log, "crash-diag: hooked 0x6087360 at %p\n", (void *)site);
+                        fflush(g_log);
+                        LeaveCriticalSection(&g_cs);
+                    }
+                } else {
+                    VirtualFree(trampoline, 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
+}
+
 static void patch_game_startup_checks(int fast_channel_select, int skip_server_select, int ime_fix)
 {
     // US100 NGS 初始化成功判定：0x4EC40B7 的 je 0x4EC40E1 -> jmp，
@@ -2740,6 +3168,8 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_level_gap_chat_dedup();
     patch_equip_sell_price_fallback();
     patch_weapon_auto_unequip_guard();
+    patch_partset_null_guard();
+    patch_crash_diagnostics();
 
     if (ime_fix) {
         // 美服客户端在 WM_SETFOCUS (0x38B775D) 与 WM_KEYDOWN (0x4FCB15C) 中直接调用

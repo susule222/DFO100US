@@ -34,17 +34,20 @@ func buildMinimalDFO20260901(t *testing.T, dir string) string {
 	}
 	decryptProtected("mAIn", compChunk)
 
-	// Build HSrm
-	hashes := make([]byte, 4+2*8+4+2*4)
+	// Build HSrm with all 4 unique path/name components sorted lexicographically,
+	// matching real US100 Script.pvf.
+	hashes := make([]byte, 4+2*8+4+4*4)
 	binary.LittleEndian.PutUint32(hashes[0:4], 2)
 	binary.LittleEndian.PutUint32(hashes[4:8], uint32(f1.nameOffset))
 	binary.LittleEndian.PutUint32(hashes[8:12], uint32(f1.pathOffset))
 	binary.LittleEndian.PutUint32(hashes[12:16], uint32(f2.nameOffset))
 	binary.LittleEndian.PutUint32(hashes[16:20], uint32(f2.pathOffset))
-	binary.LittleEndian.PutUint32(hashes[20:24], 2)
-	// equipment.lst < equipment.uv.str
+	binary.LittleEndian.PutUint32(hashes[20:24], 4)
+	// "equipment.lst" < "equipment.uv.str" < "list" < "string"
 	binary.LittleEndian.PutUint32(hashes[24:28], uint32(f1.nameOffset))
 	binary.LittleEndian.PutUint32(hashes[28:32], uint32(f2.nameOffset))
+	binary.LittleEndian.PutUint32(hashes[32:36], uint32(f1.pathOffset))
+	binary.LittleEndian.PutUint32(hashes[36:40], uint32(f2.pathOffset))
 	decryptProtected("HSrm", hashes)
 
 	// Build names
@@ -116,10 +119,18 @@ func TestMergeModPlanReplaceAddLstAndStr(t *testing.T) {
 	modBLst := filepath.Join(dir, "modB.lst")
 	modAStr := filepath.Join(dir, "modA.str")
 	modAEqu := filepath.Join(dir, "modA.equ")
+	modExtraLst := filepath.Join(dir, "extra.lst")
 	_ = os.WriteFile(modALst, []byte("[index]\n2 `equipment/b_high.equ`\n3 `equipment/c_new.equ`\n"), 0600)
 	_ = os.WriteFile(modBLst, []byte("[index]\n2 `equipment/b_low.equ`\n4 `equipment/d_extra.equ`\n"), 0600)
 	_ = os.WriteFile(modAStr, []byte("name_2>神话之盾\r\nname_3>新增武器\r\n"), 0600)
 	_ = os.WriteFile(modAEqu, []byte("#PVF_File\n[name]\n`新增测试光剑`\n[rarity]\n4\n[physical attack]\n1234.5\n"), 0600)
+	_ = os.WriteFile(modExtraLst, []byte("[index]\n1 `equipment/a.equ`\n"), 0600)
+
+	origListIdx, ok := a.findIndexExact("list/equipment.lst")
+	if !ok {
+		t.Fatal("missing baseline list/equipment.lst")
+	}
+	origListPathOff := a.items[origListIdx].pathOffset
 
 	mergedPath := filepath.Join(dir, "merged.inner.pvf")
 	report, err := a.MergeModPlan(MergePlan{
@@ -128,12 +139,13 @@ func TestMergeModPlanReplaceAddLstAndStr(t *testing.T) {
 			{Path: "list/equipment.lst", Source: modBLst, ModID: "mod.low", Priority: 1},
 			{Path: "string/equipment.uv.str", Source: modAStr, ModID: "mod.high", Priority: 0},
 			{Path: "equipment/c_new.equ", Source: modAEqu, ModID: "mod.high", Priority: 0},
+			{Path: "list/extra.lst", Source: modExtraLst, ModID: "mod.high", Priority: 0},
 		},
 	}, mergedPath)
 	if err != nil {
 		t.Fatalf("MergeModPlan failed: %v", err)
 	}
-	if report.ReplacedFiles != 2 || report.AddedFiles != 1 || report.TotalFiles != 3 {
+	if report.ReplacedFiles != 2 || report.AddedFiles != 2 || report.TotalFiles != 4 {
 		t.Fatalf("unexpected report: %+v", report)
 	}
 
@@ -193,5 +205,156 @@ func TestMergeModPlanReplaceAddLstAndStr(t *testing.T) {
 		if !strings.Contains(txt, want) {
 			t.Fatalf("missing %q in merged .str:\n%s", want, txt)
 		}
+	}
+
+	// Verify native HSrm lookup succeeds for replaced, existing-dir-added, and new-dir-added entries.
+	if err := m.VerifyNativeHSrmLookup([]string{
+		"list/equipment.lst",
+		"string/equipment.uv.str",
+		"equipment/c_new.equ",
+		"list/extra.lst",
+	}); err != nil {
+		t.Fatalf("VerifyNativeHSrmLookup failed: %v", err)
+	}
+	extraIdx, ok := m.findIndexExact("list/extra.lst")
+	if !ok {
+		t.Fatal("missing merged list/extra.lst")
+	}
+	if m.items[extraIdx].pathOffset != origListPathOff {
+		t.Fatalf("list/extra.lst did not reuse canonical dir offset: got 0x%x want 0x%x",
+			m.items[extraIdx].pathOffset, origListPathOff)
+	}
+}
+
+func TestMergeModPlanRepairsNonCanonicalHSrmPathOffset(t *testing.T) {
+	dir := t.TempDir()
+	pb := newPoolBuilder([]byte{0}, []byte{0, 0})
+	lstData, err := compileScriptText("[index]\n490708983 `stackable/cash/chn_490708983.stk`\n490706341 `stackable/cash/chn_490706341.stk`\n", pb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stkBox := []byte("[name]\n`box`\n")
+	stkEmb := []byte("[name]\n`emb`\n")
+
+	canonDirOff := pb.addASCII("stackable/cash")
+	// Force a duplicate non-canonical offset for "stackable/cash" that is NOT in HSrm idxs.
+	dupDirOff := len(pb.strA) << 1
+	pb.strA = append(pb.strA, "stackable/cash"...)
+	pb.strA = append(pb.strA, 0)
+
+	fLst := fileItem{nameOffset: pb.addASCII("stackable.lst"), pathOffset: pb.addASCII("list"), chunkIndex: 0, dataOffset: 0, dataSize: len(lstData), dataType: 1}
+	fBox := fileItem{nameOffset: pb.addASCII("chn_490708983.stk"), pathOffset: canonDirOff, chunkIndex: 0, dataOffset: len(lstData), dataSize: len(stkBox), dataType: 1}
+	fEmb := fileItem{nameOffset: pb.addASCII("chn_490706341.stk"), pathOffset: dupDirOff, chunkIndex: 0, dataOffset: len(lstData) + len(stkBox), dataSize: len(stkEmb), dataType: 1}
+	items := []fileItem{fLst, fBox, fEmb}
+
+	var chunkRaw bytes.Buffer
+	chunkRaw.Write(lstData)
+	chunkRaw.Write(stkBox)
+	chunkRaw.Write(stkEmb)
+	compChunk, err := compressZlib(chunkRaw.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	decryptProtected("mAIn", compChunk)
+
+	// Build HSrm where idxs has canonical "stackable/cash" ONLY, and pairs contains broken (emb, dupDirOff).
+	hashes := make([]byte, 4+3*8+4+5*4)
+	binary.LittleEndian.PutUint32(hashes[0:4], 3)
+	binary.LittleEndian.PutUint32(hashes[4:8], uint32(fLst.nameOffset))
+	binary.LittleEndian.PutUint32(hashes[8:12], uint32(fLst.pathOffset))
+	binary.LittleEndian.PutUint32(hashes[12:16], uint32(fBox.nameOffset))
+	binary.LittleEndian.PutUint32(hashes[16:20], uint32(fBox.pathOffset))
+	binary.LittleEndian.PutUint32(hashes[20:24], uint32(fEmb.nameOffset))
+	binary.LittleEndian.PutUint32(hashes[24:28], uint32(fEmb.pathOffset))
+	binary.LittleEndian.PutUint32(hashes[28:32], 5)
+	// Sorted: "chn_490706341.stk" < "chn_490708983.stk" < "list" < "stackable.lst" < "stackable/cash"
+	binary.LittleEndian.PutUint32(hashes[32:36], uint32(fEmb.nameOffset))
+	binary.LittleEndian.PutUint32(hashes[36:40], uint32(fBox.nameOffset))
+	binary.LittleEndian.PutUint32(hashes[40:44], uint32(fLst.pathOffset))
+	binary.LittleEndian.PutUint32(hashes[44:48], uint32(fLst.nameOffset))
+	binary.LittleEndian.PutUint32(hashes[48:52], uint32(canonDirOff))
+	decryptProtected("HSrm", hashes)
+
+	encA, _ := compressZlib(pb.strA)
+	decryptPString("stAs", encA)
+	encW, _ := compressZlib(pb.strW)
+	decryptPString("stWs", encW)
+	var names bytes.Buffer
+	names.Write(make([]byte, 8))
+	_ = binary.Write(&names, binary.LittleEndian, uint32(len(encA))^0xe7adf7ea)
+	_ = binary.Write(&names, binary.LittleEndian, uint32(len(pb.strA)^len(encA)))
+	names.Write(encA)
+	_ = binary.Write(&names, binary.LittleEndian, uint32(len(encW))^0xb8dea7ac)
+	_ = binary.Write(&names, binary.LittleEndian, uint32(len(pb.strW)^len(encW)))
+	names.Write(encW)
+
+	groups := make([]byte, 8)
+	binary.LittleEndian.PutUint32(groups[0:4], uint32(len(compChunk)))
+	binary.LittleEndian.PutUint32(groups[4:8], uint32(chunkRaw.Len()))
+	decryptProtected("Gidx", groups)
+
+	var ft bytes.Buffer
+	for _, it := range items {
+		_ = binary.Write(&ft, binary.LittleEndian, uint32(it.nameOffset))
+		_ = binary.Write(&ft, binary.LittleEndian, uint32(it.pathOffset))
+		_ = binary.Write(&ft, binary.LittleEndian, uint32(it.chunkIndex))
+		_ = binary.Write(&ft, binary.LittleEndian, uint32(it.dataOffset))
+		_ = binary.Write(&ft, binary.LittleEndian, uint32(it.dataSize))
+		_ = binary.Write(&ft, binary.LittleEndian, uint32(it.dataType))
+	}
+
+	var hdr [headerSize]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], magicSignature)
+	binary.LittleEndian.PutUint32(hdr[24:28], uint32(len(items)))
+	binary.LittleEndian.PutUint32(hdr[32:36], uint32(len(compChunk)))
+	binary.LittleEndian.PutUint32(hdr[36:40], 1)
+	binary.LittleEndian.PutUint32(hdr[40:44], uint32(len(hashes)))
+	binary.LittleEndian.PutUint32(hdr[44:48], uint32(names.Len()))
+	decryptProtected("iNfO", hdr[:])
+
+	var all bytes.Buffer
+	all.Write(hdr[:])
+	all.Write(ft.Bytes())
+	all.Write(hashes)
+	all.Write(names.Bytes())
+	all.Write(groups)
+	all.Write(compChunk)
+
+	a, err := OpenBytes(all.Bytes())
+	if err != nil {
+		t.Fatalf("open broken base: %v", err)
+	}
+	if err := a.VerifyNativeHSrmLookup([]string{"stackable/cash/chn_490706341.stk"}); err == nil {
+		t.Fatal("expected broken baseline to fail VerifyNativeHSrmLookup")
+	}
+
+	lstOverlay := filepath.Join(dir, "stackable.lst")
+	_ = os.WriteFile(lstOverlay, []byte("490706341 `stackable/cash/chn_490706341.stk`\n"), 0600)
+	mergedPath := filepath.Join(dir, "repaired.inner.pvf")
+	if _, err := a.MergeModPlan(MergePlan{
+		Layers: []MergeLayer{{Path: "list/stackable.lst", Source: lstOverlay, ModID: "repair", Priority: 0}},
+	}, mergedPath); err != nil {
+		t.Fatalf("MergeModPlan repair failed: %v", err)
+	}
+	mergedBytes, err := os.ReadFile(mergedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := OpenBytes(mergedBytes)
+	if err != nil {
+		t.Fatalf("reopen repaired: %v", err)
+	}
+	if err := m.VerifyNativeHSrmLookup([]string{
+		"list/stackable.lst",
+		"stackable/cash/chn_490708983.stk",
+		"stackable/cash/chn_490706341.stk",
+	}); err != nil {
+		t.Fatalf("VerifyNativeHSrmLookup after repair failed: %v", err)
+	}
+	boxIdx, _ := m.findIndexExact("stackable/cash/chn_490708983.stk")
+	embIdx, _ := m.findIndexExact("stackable/cash/chn_490706341.stk")
+	if m.items[embIdx].pathOffset != m.items[boxIdx].pathOffset {
+		t.Fatalf("expected repaired emblem pathOffset 0x%x to match box pathOffset 0x%x",
+			m.items[embIdx].pathOffset, m.items[boxIdx].pathOffset)
 	}
 }

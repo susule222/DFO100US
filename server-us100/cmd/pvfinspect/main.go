@@ -53,15 +53,16 @@ func main() {
 	}
 	if *equipMeta {
 		type equipMetaRow struct {
-			ID           uint32 `json:"id"`
-			Path         string `json:"p"`
-			PartSetIndex int32  `json:"psi,omitempty"`
-			MinLevel     int32  `json:"lv,omitempty"`
-			Rarity       int32  `json:"rar"`
-			Durability   int32  `json:"dur,omitempty"`
-			EquipType    string `json:"et,omitempty"`
-			AttachType   string `json:"at,omitempty"`
-			CustomAni    string `json:"ani,omitempty"`
+			ID                 uint32 `json:"id"`
+			Path               string `json:"p"`
+			PartSetIndex       int32  `json:"psi,omitempty"`
+			EffectPartSetIndex int32  `json:"epsi,omitempty"`
+			MinLevel           int32  `json:"lv,omitempty"`
+			Rarity             int32  `json:"rar"`
+			Durability         int32  `json:"dur,omitempty"`
+			EquipType          string `json:"et,omitempty"`
+			AttachType         string `json:"at,omitempty"`
+			CustomAni          string `json:"ani,omitempty"`
 		}
 		lst, lerr := catalog.ReadScript(a, "list/equipment.lst")
 		if lerr != nil {
@@ -89,6 +90,10 @@ func main() {
 				case "[part set index]":
 					if cells[i+1].Type == 0 {
 						m.PartSetIndex = cells[i+1].Value
+					}
+				case "[effect part set index]":
+					if cells[i+1].Type == 0 {
+						m.EffectPartSetIndex = cells[i+1].Value
 					}
 				case "[minimum level]":
 					if cells[i+1].Type == 0 {
@@ -159,6 +164,114 @@ func main() {
 		if verr = os.WriteFile(filepath.Join(*out, "valid_partsets.json"), validRaw, 0600); verr != nil {
 			log.Fatal(verr)
 		}
+		validAddEffects := map[int32]bool{}
+		if aelCells, aelErr := a.Tokens("etc/additionaleffectlist.etc"); aelErr == nil {
+			inEffect := false
+			inAnim := false
+			curID := int32(0)
+			animCount := 0
+			animOK := true
+			flushEffect := func() {
+				if inEffect && curID > 0 && animCount > 0 && animOK {
+					validAddEffects[curID] = true
+				}
+				inEffect = false
+				inAnim = false
+				curID = 0
+				animCount = 0
+				animOK = true
+			}
+			for i := 0; i < len(aelCells); i++ {
+				c := aelCells[i]
+				if c.Type == 3 {
+					switch c.Text {
+					case "[effect]":
+						flushEffect()
+						inEffect = true
+					case "[/effect]":
+						flushEffect()
+					case "[index]":
+						if inEffect && i+1 < len(aelCells) && aelCells[i+1].Type == 0 {
+							curID = aelCells[i+1].Value
+						}
+					case "[animation]":
+						if inEffect {
+							inAnim = true
+						}
+					case "[/animation]":
+						inAnim = false
+					default:
+						inAnim = false
+					}
+					continue
+				}
+				if inEffect && inAnim && c.Type == 6 {
+					aniPath := strings.ToLower(strings.TrimLeft(strings.ReplaceAll(c.Text, "\\", "/"), "/"))
+					if strings.HasSuffix(aniPath, ".ani") {
+						animCount++
+						if _, exists := a.FindFile(aniPath); !exists {
+							animOK = false
+						}
+					}
+				}
+			}
+			flushEffect()
+		}
+		validEffectPartSets := map[int32]bool{}
+		if eesCells, eesErr := a.Tokens("etc/equipmenteffectset.etc"); eesErr == nil {
+			for i := 0; i+2 < len(eesCells); i++ {
+				if eesCells[i].Type == 3 && eesCells[i].Text == "[effect equipment part set]" &&
+					eesCells[i+1].Type == 0 && eesCells[i+2].Type == 6 {
+					epsi := eesCells[i+1].Value
+					if epsi <= 0 {
+						continue
+					}
+					relPath := strings.ToLower(strings.TrimLeft(strings.ReplaceAll(eesCells[i+2].Text, "\\", "/"), "/"))
+					checkPath := relPath
+					if !strings.HasPrefix(checkPath, "equipment/") {
+						checkPath = "equipment/" + relPath
+					}
+					if _, exists := a.FindFile(checkPath); !exists {
+						continue
+					}
+					pCells, pErr := a.Tokens(checkPath)
+					if pErr != nil {
+						continue
+					}
+					ok := true
+					for j := 0; j < len(pCells); j++ {
+						if pCells[j].Type == 3 && pCells[j].Text == "[additional effect index]" {
+							for k := j + 1; k < len(pCells) && pCells[k].Type == 0; k++ {
+								if !validAddEffects[pCells[k].Value] {
+									ok = false
+									break
+								}
+							}
+							if !ok {
+								break
+							}
+						}
+					}
+					if ok {
+						validEffectPartSets[epsi] = true
+					}
+				}
+			}
+		}
+		validEffectPartSetIDs := make([]int32, 0, len(validEffectPartSets))
+		for epsi := range validEffectPartSets {
+			validEffectPartSetIDs = append(validEffectPartSetIDs, epsi)
+		}
+		sort.Slice(validEffectPartSetIDs, func(i, j int) bool {
+			return validEffectPartSetIDs[i] < validEffectPartSetIDs[j]
+		})
+		validEffRaw, veErr := json.Marshal(validEffectPartSetIDs)
+		if veErr != nil {
+			log.Fatal(veErr)
+		}
+		if veErr = os.WriteFile(filepath.Join(*out, "valid_effect_partsets.json"), validEffRaw, 0600); veErr != nil {
+			log.Fatal(veErr)
+		}
 		raw, merr := json.Marshal(rows)
 		if merr != nil {
 			log.Fatal(merr)
@@ -166,7 +279,7 @@ func main() {
 		if merr = os.WriteFile(filepath.Join(*out, "equip_meta.json"), raw, 0600); merr != nil {
 			log.Fatal(merr)
 		}
-		log.Printf("archive files=%d equip_meta=%d valid_partsets=%d output=%s", a.FileCount(), len(rows), len(validPartSetIDs), *out)
+		log.Printf("archive files=%d equip_meta=%d valid_partsets=%d valid_add_effects=%d valid_effect_partsets=%d output=%s", a.FileCount(), len(rows), len(validPartSetIDs), len(validAddEffects), len(validEffectPartSetIDs), *out)
 		return
 	}
 	var matches []pvf.File

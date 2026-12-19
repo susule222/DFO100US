@@ -107,10 +107,10 @@ func TestSeriaRoomEntryMapsEveryTownToItsSeriaRoom(t *testing.T) {
 
 	// 3. Dedicated Seria-room town (Silver Crown 1/1 -> 1/0, Behemoth 4/1 -> 4/0, Beast Central Park 51/1 -> 51/0).
 	for _, tc := range []struct {
-		level      byte
-		cur        storage.WorldPosition
-		wantTown   uint32
-		wantArea   uint32
+		level    byte
+		cur      storage.WorldPosition
+		wantTown uint32
+		wantArea uint32
 	}{
 		{10, storage.WorldPosition{Town: 1, Area: 1, X: 500, Y: 250}, 1, 0},
 		{50, storage.WorldPosition{Town: 4, Area: 1, X: 500, Y: 250}, 4, 0},
@@ -542,5 +542,135 @@ func TestDungeonAndLifeTownTransitions(t *testing.T) {
 	})
 	if err != nil || backSeria.Town != 38 || backSeria.Area != 1 || backSeria.Return == nil || backSeria.Return.Town != 38 || backSeria.Return.Area != 0 {
 		t.Fatalf("136/0 -> 38/1 failed: pos=%+v err=%v", backSeria, err)
+	}
+}
+
+func TestDockAndAirshipTeleportTransitions(t *testing.T) {
+	cat, err := catalog.LoadWorld("../../configs/us100/world.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDocks := []string{
+		"6/3", "11/1", "17/1", "22/3", "31/1", "40/4", "40/6",
+		"54/0", "54/1", "70/1", "76/0", "80/0", "92/0", "137/0", "139/0", "139/1",
+	}
+	for _, key := range wantDocks {
+		a, ok := cat.Areas[key]
+		if !ok {
+			t.Fatalf("missing expected dock area %s", key)
+		}
+		if !hasTeleportOption(a, "dock") {
+			t.Fatalf("area %s missing parsed dock teleport option: %+v", key, a.TeleportOptions)
+		}
+	}
+	if !hasTeleportOption(cat.Areas["76/0"], "airship") {
+		t.Fatalf("area 76/0 missing parsed airship teleport option: %+v", cat.Areas["76/0"].TeleportOptions)
+	}
+
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "dock_test.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	acctID, err := store.DevelopmentAccount(ctx, "dock-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Sailor",
+		ConfigVersion: cat.Source.Checksum,
+		State:         []byte(`{"level":65}`),
+	}, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completeQuest := func(qid uint16) {
+		t.Helper()
+		if _, err := store.AcceptQuest(ctx, acctID, role.ID, qid, cat.Source.Checksum, 1, 100, nil, 0, "test-model"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CommitQuestReward(ctx, acctID, role.ID, qid, cat.Source.Checksum, "test-model", "test-reward", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+			return cur.State, json.RawMessage(`{}`), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner := QuestAccess{Account: acctID, Character: role.ID}
+
+	proxSvc := Service{Store: store, Catalog: cat, Rules: Rules{RequirePortalProximity: true, PortalMargin: 32}}
+	noProxSvc := Service{Store: store, Catalog: cat, Rules: Rules{RequirePortalProximity: false, PortalMargin: 32}}
+
+	// Exact live captured transition: West Coast Port (40/4) -> Ghent Dock (6/3).
+	src40_4 := storage.WorldPosition{Town: 40, Area: 4, X: 528, Y: 209}
+	reqToGhent := protocol.AreaChangeRequest{
+		Town: 6, Area: 3, X: 1668, Y: 213, Flag: protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 40, PreviousArea: 4,
+	}
+
+	// 1. Missing required quest 3515 for 6/3 must still be refused.
+	if _, err := proxSvc.Transition(65, src40_4, reqToGhent, owner); err == nil {
+		t.Fatal("expected quest 3515 refusal when entering 6/3 via dock")
+	}
+
+	completeQuest(3515)
+
+	// 2. Level requirement for 6/3 (Lv.63) must still be enforced.
+	if _, err := proxSvc.Transition(50, src40_4, reqToGhent, owner); !errors.Is(err, ErrLevel) {
+		t.Fatalf("expected ErrLevel for Lv.50 dock travel to 6/3, got %v", err)
+	}
+
+	// 3. Valid dock travel succeeds under both RequirePortalProximity=true and false,
+	//    clears Return, and does NOT report IsSeriaRightPortalWarp.
+	for _, tc := range []struct {
+		name string
+		svc  Service
+	}{
+		{"proximity_on", proxSvc},
+		{"proximity_off", noProxSvc},
+	} {
+		got, err := tc.svc.Transition(65, src40_4, reqToGhent, owner)
+		if err != nil {
+			t.Fatalf("%s: 40/4 -> 6/3 dock travel failed: %v", tc.name, err)
+		}
+		if got.Town != 6 || got.Area != 3 || got.X != 1668 || got.Y != 213 || got.Return != nil {
+			t.Fatalf("%s: unexpected destination state: %+v", tc.name, got)
+		}
+		if tc.svc.IsSeriaRightPortalWarp(src40_4, reqToGhent) {
+			t.Fatalf("%s: dock travel must not trigger IsSeriaRightPortalWarp", tc.name)
+		}
+	}
+
+	// 4. Proximity check rejects dock warp when standing far from the dock trigger.
+	farPos := storage.WorldPosition{Town: 40, Area: 4, X: 20, Y: 400}
+	if _, err := proxSvc.Transition(65, farPos, reqToGhent, owner); err == nil {
+		t.Fatal("expected proximity refusal when standing far from dock")
+	}
+
+	// 5. Non-dock destination (39/0) is refused from a dock-only area (40/4).
+	if _, err := noProxSvc.Transition(65, src40_4, protocol.AreaChangeRequest{
+		Town: 39, Area: 0, X: 500, Y: 250, Flag: protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 40, PreviousArea: 4,
+	}, owner); err == nil {
+		t.Fatal("expected refusal for dock warp to non-dock destination 39/0")
+	}
+
+	// 6. Philasia airship (76/0 @ 1783,300) authorizes warp to non-dock destinations
+	//    (e.g. 6/0 or 40/6 with required level/quest).
+	srcAirship := storage.WorldPosition{Town: 76, Area: 0, X: 1783, Y: 300}
+	gotAir, err := proxSvc.Transition(95, srcAirship, protocol.AreaChangeRequest{
+		Town: 40, Area: 6, X: 1689, Y: 167, Flag: protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 76, PreviousArea: 0,
+	}, owner)
+	if err != nil || gotAir.Town != 40 || gotAir.Area != 6 || gotAir.Return != nil {
+		t.Fatalf("airship 76/0 -> 40/6 failed: pos=%+v err=%v", gotAir, err)
+	}
+	// Non-dock target from airship console (1/0 Silver Crown, Lv.1, no quest).
+	if _, err := proxSvc.Transition(95, srcAirship, protocol.AreaChangeRequest{
+		Town: 1, Area: 0, X: 500, Y: 250, Flag: protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 76, PreviousArea: 0,
+	}, owner); err != nil {
+		t.Fatalf("airship 76/0 -> 1/0 failed: %v", err)
 	}
 }

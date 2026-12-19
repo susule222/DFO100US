@@ -115,6 +115,7 @@ type worldSession struct {
 	legacyNativeTraceCount    uint16 // per connection; does not reset on role switch
 	loginCipherKey            uint32
 	hasLoginCipherKey         bool
+	channelType               uint32
 
 	ai *worldAIState
 }
@@ -163,6 +164,30 @@ func (w *worldSession) aiState() *worldAIState {
 	return w.ai
 }
 
+func (w *worldSession) dmarketSpawnPosition() storage.WorldPosition {
+	if w != nil && w.service != nil {
+		for _, area := range []uint32{1, 0} {
+			if a, ok := w.service.Catalog.Areas[catalog.AreaKey(90, area)]; ok {
+				for _, r := range a.Walkable {
+					if r[2] > 0 && r[3] > 0 {
+						cx := r[0] + r[2]/2
+						cy := r[1] + r[3]/2
+						if cx >= 0 && cy >= 0 && cx <= 65535 && cy <= 65535 {
+							return storage.WorldPosition{Town: 90, Area: area, X: uint16(cx), Y: uint16(cy)}
+						}
+					}
+				}
+				return storage.WorldPosition{Town: 90, Area: area, X: 600, Y: 320}
+			}
+		}
+	}
+	return storage.WorldPosition{Town: 90, Area: 1, X: 600, Y: 320}
+}
+
+func (w *worldSession) isDMarketSession() bool {
+	return w != nil && (w.channelType == 70 || w.state.Position.Town == 90)
+}
+
 func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition) error {
 	w.stopPixelNativeSelfTap()
 	w.stopWisdomNativeArcadeTap()
@@ -181,6 +206,18 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 	saved, e := w.service.Enter(ctx, w.account, role.ID, state.Level, spawn)
 	if e != nil {
 		return e
+	}
+	if w.channelType == 70 {
+		// Override to Avatar Market (Town 90) in memory only so normal-channel
+		// persisted coordinates are never clobbered.
+		saved.Position = w.dmarketSpawnPosition()
+	} else if saved.Position.Town == 90 {
+		// Recover automatically if a character ever had Town 90 persisted.
+		if healed, saveErr := w.service.Store.SaveWorld(ctx, w.account, role.ID, saved, spawn); saveErr == nil {
+			saved = healed
+		} else {
+			saved.Position = spawn
+		}
 	}
 	w.role, w.level, w.state = role, state.Level, saved
 	w.summerLastTick, w.summerSeason, w.summerLastStatus = time.Time{}, "", ""
@@ -258,6 +295,21 @@ func (w *worldSession) setTownAIView(active bool, town, area uint32) {
 	st.viewTown = town
 	st.viewArea = area
 	st.playerX, st.playerY = w.state.Position.X, w.state.Position.Y
+	st.mu.Unlock()
+}
+
+func (w *worldSession) delayTownAIArrival(d time.Duration) {
+	if w == nil || d <= 0 {
+		return
+	}
+	st := w.ai
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	if st.townAI != nil {
+		st.townAI.DelayNextArrival(time.Now().Add(d).UnixMilli())
+	}
 	st.mu.Unlock()
 }
 
@@ -393,7 +445,7 @@ func (w *worldSession) ensureAreaPOIsLocked(mgr *townAIManager, town, area uint3
 }
 
 func (w *worldSession) refreshTownAIForCurrentArea() []*townAIPlayer {
-	if w == nil {
+	if w == nil || w.isDMarketSession() {
 		return nil
 	}
 	p := w.state.Position
@@ -411,7 +463,7 @@ func (w *worldSession) refreshTownAIForCurrentArea() []*townAIPlayer {
 }
 
 func (w *worldSession) townAIUserInfoPackets() ([]outboundPacket, error) {
-	if w == nil {
+	if w == nil || w.isDMarketSession() {
 		return nil, nil
 	}
 	p := w.state.Position
@@ -427,7 +479,7 @@ func (w *worldSession) townAIUserInfoPackets() ([]outboundPacket, error) {
 }
 
 func (w *worldSession) tickTownAIMovement(now time.Time) []outboundPacket {
-	if w == nil {
+	if w == nil || w.isDMarketSession() {
 		return nil
 	}
 	st := w.ai
@@ -469,6 +521,9 @@ func (w *worldSession) questAccess() world.QuestAccess {
 func (w *worldSession) areaPayload() ([]byte, error) {
 	p := w.state.Position
 	player := protocol.AreaUser{ActorServerID: w.role.WireID, X: p.X, Y: p.Y, Flags: w.flags}
+	if w.isDMarketSession() {
+		return protocol.AreaUsers(p.Town, p.Area, []protocol.AreaUser{player})
+	}
 	walkable, isSeria := w.currentAreaWalkableAndSeria(p.Town, p.Area)
 	townCfg := w.aiPolicy().Town
 	st := w.aiState()
@@ -526,14 +581,25 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	saved, e := w.service.Store.SaveWorld(ctx, w.account, w.role.ID, old, next)
-	if e != nil {
-		return e
+	var saved storage.WorldState
+	var e error
+	if w.channelType == 70 || next.Town == 90 {
+		// Keep Avatar Market (Town 90) movement purely in memory so returning
+		// to a normal channel restores the character's normal town.
+		saved = old
+		saved.Position = next
+	} else {
+		saved, e = w.service.Store.SaveWorld(ctx, w.account, w.role.ID, old, next)
+		if e != nil {
+			return e
+		}
 	}
 	w.state = saved
-	w.setTownAIView(w.activeDungeon == nil && !w.selectingDungeon, saved.Position.Town, saved.Position.Area)
 	event(map[string]any{"kind": "world_position_saved", "character_id": w.role.ID, "position": next, "revision": saved.Revision, "request": id})
 	if id == 36 {
+		// Pause the Town AI background ticker while writing the area transition
+		// batch so NOTI 22/23/2 frames cannot interleave before NOTI 24.
+		w.setTownAIView(false, saved.Position.Town, saved.Position.Area)
 		if e = send(1, 36, protocol.AreaChangeSuccess()); e != nil {
 			return e
 		}
@@ -572,6 +638,8 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 				}
 			}
 		}
+		w.delayTownAIArrival(4 * time.Second)
+		w.setTownAIView(w.activeDungeon == nil && !w.selectingDungeon, saved.Position.Town, saved.Position.Area)
 		a := w.service.Catalog.Areas[catalog.AreaKey(next.Town, next.Area)]
 		event(map[string]any{"kind": "area_change_sent", "town": next.Town, "area": next.Area, "map": a.Map.Path, "sha256": a.Map.SHA256, "client_acceptance": "pending"})
 		if isSeriaWarp {
@@ -581,6 +649,8 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 				}
 			}
 		}
+	} else {
+		w.setTownAIView(w.activeDungeon == nil && !w.selectingDungeon, saved.Position.Town, saved.Position.Area)
 	}
 	if err := w.settleProximityObjectives(ctx, send, event); err != nil {
 		return err

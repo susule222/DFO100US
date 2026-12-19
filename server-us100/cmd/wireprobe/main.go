@@ -1299,6 +1299,7 @@ func main() {
 		listener net.Listener
 		serverID uint32
 		id       uint32
+		chType   uint32
 		name     string
 		banner   []byte
 	}
@@ -1333,7 +1334,7 @@ func main() {
 		event(map[string]any{"kind": "webauth_ready", "address": webauthAddr})
 	}
 
-	listeners := []channelListener{{listener: l, serverID: 1, id: 1, name: "LAN Local", banner: raw}}
+	listeners := []channelListener{{listener: l, serverID: 1, id: 1, chType: 22, name: "LAN Local", banner: raw}}
 	channelRefreshAddr := ""
 	channelEndpoints := map[string]string{}
 	if *channelRefreshFile != "" {
@@ -1370,7 +1371,7 @@ func main() {
 			}
 			endpoints[ch.ID] = ln.Addr().String()
 			channelEndpoints[strconv.FormatUint(uint64(ch.ID), 10)] = ln.Addr().String()
-			listeners = append(listeners, channelListener{listener: ln, serverID: cfg.ServerID, id: ch.ID, name: ch.Name, banner: banner})
+			listeners = append(listeners, channelListener{listener: ln, serverID: cfg.ServerID, id: ch.ID, chType: ch.Type, name: ch.Name, banner: banner})
 		}
 		cl, e := channelrefresh.ServeWithEndpoints(cfg, endpoints, l.Addr().String(), event)
 		if e != nil {
@@ -1430,7 +1431,7 @@ func main() {
 		log.Printf("town auction AI dummy market active (items=%d, 5%% commission, 1%% deposit)", len(auctionAIMarket.catalog.items))
 	}
 	var townAuctionRoleWriters sync.Map // one gateway session may mutate a pilot role at a time
-	serveConn := func(c net.Conn, serverID uint32, chID uint32, chName string, chRaw []byte) {
+	serveConn := func(c net.Conn, serverID uint32, chID uint32, chType uint32, chName string, chRaw []byte) {
 		defer c.Close()
 		var pilotRole int64
 		releasePilotRole := func() {
@@ -1489,7 +1490,7 @@ func main() {
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, expertJob: expertJobCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, aiPolicyPath: aiPolicyPath, lastSyncedAISig: events.LoadAIPolicyBestEffort(aiPolicyPath).Signature(), halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, ai: &worldAIState{}}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, expertJob: expertJobCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, channelType: chType, gateSet: gateSet, eventsPath: eventsPath, aiPolicyPath: aiPolicyPath, lastSyncedAISig: events.LoadAIPolicyBestEffort(aiPolicyPath).Signature(), halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, ai: &worldAIState{}}
 			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
 			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
 				ov := legacyPreviewPolicy
@@ -3738,6 +3739,32 @@ func main() {
 				}
 				continue
 			}
+			if worldState != nil && bootstrapped && verified && frame.Type == 1 && worldState.role.ID == selectedCharacterID && (frame.ID == protocol.CmdDMarketGoodsList || frame.ID == protocol.CmdDMarketGoodsProc || frame.ID == protocol.CmdDMarketGiveLike || frame.ID == protocol.CmdDMarketCheckRegCnt || frame.ID == protocol.CmdDMarketFindData) {
+				var plan []outboundPacket
+				var e error
+				switch frame.ID {
+				case protocol.CmdDMarketGoodsList:
+					plan, e = worldState.handleDMarketGoodsList(plaintext)
+				case protocol.CmdDMarketGoodsProc:
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					plan, e = worldState.handleDMarketGoodsProc(ctx, plaintext)
+					cancel()
+				case protocol.CmdDMarketGiveLike:
+					plan, e = worldState.handleDMarketGiveLike(plaintext)
+				case protocol.CmdDMarketCheckRegCnt:
+					plan, e = worldState.handleDMarketCheckRegCnt(plaintext)
+				case protocol.CmdDMarketFindData:
+					plan, e = worldState.handleDMarketFindData(plaintext)
+				}
+				if e != nil {
+					event(map[string]any{"kind": "dmarket_error", "character_id": worldState.role.ID, "id": frame.ID, "reason": e.Error()})
+					continue
+				}
+				if !sendPlanLogged(plan) {
+					return
+				}
+				continue
+			}
 			if worldState != nil && bootstrapped && (frame.ID == protocol.CmdTitleBookInsert || frame.ID == protocol.CmdTitleBookTake || frame.ID == protocol.CmdTitleBookQuestProgress || frame.ID == protocol.CmdTitleBookSkin) {
 				if !verified {
 					event(map[string]any{"kind": "titlebook_rejected", "id": frame.ID, "reason": "checksum failed"})
@@ -4080,6 +4107,11 @@ func main() {
 				}
 				if frame.ID == 42 || frame.ID == 132 {
 					worldState.selectingDungeon = false
+				}
+				if pending == nil && worldState.activeDungeon == nil && !worldState.selectingDungeon && (frame.ID == 42 || frame.ID == 132 || frame.ID == 72) {
+					pos := worldState.state.Position
+					worldState.delayTownAIArrival(4 * time.Second)
+					worldState.setTownAIView(true, pos.Town, pos.Area)
 				}
 				continue
 			}
@@ -4911,6 +4943,9 @@ func main() {
 				if characters != nil && characters.Store != nil {
 					packets = append(packets, npcFavorPacketsOnEntry(characters.Store, developmentAccount, role.ID, time.Now())...)
 				}
+				if worldState != nil && worldState.isDMarketSession() {
+					packets = append(packets, worldState.dmarketEntryPackets()...)
+				}
 				if body, ke := basicKeysOnEntry(characters.Store, developmentAccount); ke != nil {
 					event(map[string]any{"kind": "basic_keys_read_error", "error": ke.Error()})
 				} else if body != nil {
@@ -5410,7 +5445,7 @@ func main() {
 					}
 					return
 				}
-				go serveConn(c, cl.serverID, cl.id, cl.name, cl.banner)
+				go serveConn(c, cl.serverID, cl.id, cl.chType, cl.name, cl.banner)
 			}
 		}()
 	}

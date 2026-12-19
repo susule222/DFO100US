@@ -838,9 +838,14 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	st := w.aiState()
 	st.mu.Lock()
 	st.allies = nil
-	st.viewActive = true
+	// Keep Town AI movement ticker paused until the caller flushes the return
+	// batch (NOTI 23 -> aiInfos -> NOTI 24); main.go re-enables viewActive after writeBatchLocked.
+	st.viewActive = false
 	st.viewTown, st.viewArea = pos.Town, pos.Area
 	st.playerX, st.playerY = pos.X, pos.Y
+	if st.townAI != nil {
+		st.townAI.DelayNextArrival(time.Now().Add(4 * time.Second).UnixMilli())
+	}
 	st.mu.Unlock()
 	aiInfos, e := w.townAIUserInfoPackets()
 	if e != nil {

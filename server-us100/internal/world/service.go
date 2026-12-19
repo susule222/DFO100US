@@ -117,6 +117,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	}
 	adjacent := false
 	seriaWarp := false
+	dockOrAirshipWarp := false
 	seriaReturnCrossArea := false
 	atReturnWarp := src.SeriaReturnWarp && inReturnWarpBoundsWithMargin(src, old.X, old.Y, s.Rules.PortalMargin)
 	// Seria's Room right-side Warp Gate ("传送阵", CMD 36 Flag == 5, TailFlags[0] == 5 for
@@ -148,6 +149,19 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 			seriaWarp = true
 		}
 	}
+	// Dock ("dock") and Philasia Airship ("airship") world travel options
+	// declared under [teleport area option] in .map scripts.
+	if !adjacent {
+		if hasTeleportOption(dest, "dock") && nearTeleportOption(src, "dock", old.X, old.Y, s.Rules.PortalMargin, s.Rules.RequirePortalProximity) {
+			adjacent = true
+			dockOrAirshipWarp = true
+			next.Return = nil
+		} else if nearTeleportOption(src, "airship", old.X, old.Y, s.Rules.PortalMargin, s.Rules.RequirePortalProximity) {
+			adjacent = true
+			dockOrAirshipWarp = true
+			next.Return = nil
+		}
+	}
 	// A source Seria return warp targets the saved origin town (either the exact saved
 	// origin area or that town's Seria-door entry area such as area 0). Its bottom
 	// portal condition remains explicit.
@@ -177,7 +191,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	// (e.g. Elvengard 38/0 -> 38/3 lands inside return portal [207,134,120,40]
 	// slightly above walkable [207,165,120,30]). Clamp legitimate portal landings
 	// onto the nearest walkable point while still rejecting arbitrary far-out coordinates.
-	if !Walkable(dest, next.X, next.Y) && (seriaWarp || seriaReturnCrossArea || nearDestinationEntry(dest, next.X, next.Y)) {
+	if !Walkable(dest, next.X, next.Y) && (seriaWarp || dockOrAirshipWarp || seriaReturnCrossArea || nearDestinationEntry(dest, next.X, next.Y)) {
 		if sx, sy, ok := nearestWalkable(dest, int32(next.X), int32(next.Y)); ok {
 			next.X, next.Y = sx, sy
 		}
@@ -189,6 +203,32 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 		next.Return = &storage.WorldReturn{Town: old.Town, Area: old.Area, X: old.X, Y: old.Y}
 	}
 	return next, nil
+}
+
+func hasTeleportOption(a catalog.WorldArea, kind string) bool {
+	for _, opt := range a.TeleportOptions {
+		if opt.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func nearTeleportOption(a catalog.WorldArea, kind string, x, y, margin uint16, requireProx bool) bool {
+	found := false
+	for _, opt := range a.TeleportOptions {
+		if opt.Kind != kind {
+			continue
+		}
+		found = true
+		if !requireProx {
+			return true
+		}
+		if Contains([4]int32{opt.X - 120, opt.Y - 80, 240, 180}, x, y, margin) {
+			return true
+		}
+	}
+	return found && !requireProx
 }
 
 func isSeriaRightPortalRequest(src catalog.WorldArea, old storage.WorldPosition, r protocol.AreaChangeRequest, atReturnWarp bool) bool {

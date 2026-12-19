@@ -1798,6 +1798,13 @@ func (m *townAIManager) transferAIAcrossPortal(srcTown, srcArea uint32, ai *town
 	return outboundPacket{Name: "town_ai_leave_area", Kind: 0, ID: 23, Payload: payload}, true
 }
 
+// DelayNextArrival defers Pass-3 portal newcomers until untilMs (used after area transitions).
+func (m *townAIManager) DelayNextArrival(untilMs int64) {
+	if m != nil && untilMs > m.nextArrivalMs {
+		m.nextArrivalMs = untilMs
+	}
+}
+
 // TickMovement picks up to MaxMovingPerTick ready AI players in the player's current town area,
 // moves them naturally within the walkable bounds, and returns NOTI 22 UserMove frames.
 func (m *townAIManager) TickMovement(town, area uint32, walkable [][4]int32, isSeriaRoom bool, partyMembers []uint16, now time.Time) []outboundPacket {
