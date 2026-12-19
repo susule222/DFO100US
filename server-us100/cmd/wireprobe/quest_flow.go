@@ -162,6 +162,11 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 				w.pendingAppearanceSync = true
 			}
 		}
+		if result.Receipt.ExpertJob > 0 {
+			if noti := w.expertJobPromotionNoti(result.Role, result.Receipt.ExpertJob); len(noti) > 0 {
+				plan = append(plan, outboundPacket{"quest_expert_job_info_updated", 0, protocol.NotiExpertJobInfo, noti})
+			}
+		}
 	}
 	w.role, w.level = result.Role, experience[0]
 	if w.level > previousLevel {

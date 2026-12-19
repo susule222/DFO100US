@@ -11,13 +11,14 @@ const (
 )
 
 type SoulExtractionRequest struct {
+	Job      byte
 	ToolSlot uint16
 	ItemSlot uint16
 }
 
 // The native sender (0x143b2840e) sends one equipment per frame:
-// u8 expert job, u16 extractor slot, u8 target space, u16 target slot.
-// This handler implements Animator with targets in the ordinary bag only.
+// u8 expert job (1=Enchanter, 2=Alchemist, 4=Animator), u16 extractor slot,
+// u8 target space, u16 target slot.
 func DecodeSoulExtraction(p []byte) (SoulExtractionRequest, error) {
 	var req SoulExtractionRequest
 	if len(p) != 6 && len(p) != 16 {
@@ -28,9 +29,10 @@ func DecodeSoulExtraction(p []byte) (SoulExtractionRequest, error) {
 			return req, fmt.Errorf("nonzero expert extraction padding")
 		}
 	}
-	if p[0] != ExpertJobAnimator || p[3] != 0 {
+	if (p[0] != ExpertJobEnchanter && p[0] != ExpertJobAlchemist && p[0] != ExpertJobAnimator) || p[3] != 0 {
 		return req, fmt.Errorf("unsupported expert extraction job/space %d/%d", p[0], p[3])
 	}
+	req.Job = p[0]
 	req.ToolSlot = binary.LittleEndian.Uint16(p[1:3])
 	req.ItemSlot = binary.LittleEndian.Uint16(p[4:6])
 	if req.ToolSlot == 0 || req.ItemSlot == 0 || req.ToolSlot == req.ItemSlot {
@@ -48,7 +50,20 @@ type SoulExtractionReward struct {
 // The ACK 408 reader (0x1434a9950) reads the target bag space and removed
 // equipment slot, then (slot, template, absolute stack total) for each reward.
 func SoulExtractionSuccess(req SoulExtractionRequest, reward SoulExtractionReward) []byte {
+	return SoulExtractionRewardsSuccess(req, []SoulExtractionReward{reward})
+}
+
+func SoulExtractionRewardsSuccess(req SoulExtractionRequest, rewards []SoulExtractionReward) []byte {
+	n := len(rewards)
+	if n > 255 {
+		n = 255
+	}
 	p := add16([]byte{1, 0}, req.ItemSlot)
-	p = add16(append(p, 1), reward.Slot)
-	return add32(add32(p, reward.Template), reward.Total)
+	p = append(p, byte(n))
+	for i := 0; i < n; i++ {
+		p = add16(p, rewards[i].Slot)
+		p = add32(p, rewards[i].Template)
+		p = add32(p, rewards[i].Total)
+	}
+	return p
 }

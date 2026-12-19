@@ -48,9 +48,14 @@ type State struct {
 	CurrencySlot2     uint32             `json:"currency_slot2,omitempty"`
 	Advancement       byte               `json:"advancement"`
 	Awakening         byte               `json:"awakening,omitempty"`
-	ExpertJob         byte               `json:"expert_job,omitempty"`
-	ExpertJobExp      uint32             `json:"expert_job_exp,omitempty"`
-	SlotExpansionMask byte               `json:"slot_expansion_mask,omitempty"`
+	ExpertJob              byte               `json:"expert_job,omitempty"`
+	ExpertJobExp           uint32             `json:"expert_job_exp,omitempty"`
+	ExpertJobGiveupCount   byte               `json:"expert_job_giveup_count,omitempty"`
+	ExpertJobRecipes       []uint32           `json:"expert_job_recipes,omitempty"`
+	ExpertJobRarityRecipes []byte             `json:"expert_job_rarity_recipes,omitempty"`
+	ExpertJobShopLevel     uint32             `json:"expert_job_shop_level,omitempty"`
+	ExpertJobShopEndurance uint32             `json:"expert_job_shop_endurance,omitempty"`
+	SlotExpansionMask      byte               `json:"slot_expansion_mask,omitempty"`
 	Attributes        map[string]float32 `json:"attributes"`
 	InitialSkills     []int32            `json:"initial_skill_cells"`
 	// Only ranks bought above the natural level using an active Tactician contract.
@@ -312,7 +317,7 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 				}
 			}
 			partyFrame, partyReqFrame, weaponSkin = s.equippedTownSkins(role.AccountID, role.ID)
-			if expertJob == 0 && role.ID > 0 {
+			if expertJob == 0 && state.ExpertJobGiveupCount == 0 && role.ID > 0 {
 				expertJob = s.CompletedExpertJob(role.AccountID, role.ID)
 			}
 		}

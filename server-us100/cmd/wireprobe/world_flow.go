@@ -38,6 +38,7 @@ type worldSession struct {
 	vaults                    *inventory.VaultService
 	quests                    *quest.Service
 	titleBook                 *catalog.TitleBookCatalog
+	expertJob                 *catalog.ExpertJobCatalog
 	progression               *character.ProgressionService
 	loot                      *loot.Service
 	drops                     *loot.Session

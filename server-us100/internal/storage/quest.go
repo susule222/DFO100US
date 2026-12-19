@@ -242,3 +242,22 @@ func (s *Store) AbandonQuest(ctx context.Context, account, characterID int64, qi
 		return nil
 	})
 }
+
+// DeleteCharacterQuests removes the specified quest rows (accepted or completed)
+// for a character inside one transaction. Used by ExpertJob give-up ([clear quests]).
+func (s *Store) DeleteCharacterQuests(ctx context.Context, account, characterID int64, questIDs []uint16) error {
+	if len(questIDs) == 0 {
+		return nil
+	}
+	return s.db.Mutate(func(tx *db100.Tx) error {
+		if _, ok, e := charRowTx(tx, account, characterID, false); e != nil {
+			return e
+		} else if !ok {
+			return ErrNoRows
+		}
+		for _, qid := range questIDs {
+			tx.Delete("character_quests", questKey(characterID, qid))
+		}
+		return nil
+	})
+}

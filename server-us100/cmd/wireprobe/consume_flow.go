@@ -35,6 +35,9 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if w.expertJob != nil && w.expertJob.IsRecipeTemplate(r.Template) {
+		return w.tryLearnExpertJobRecipe(ctx, r, rawFrame)
+	}
 	key := ""
 	if len(rawFrame) > 0 {
 		key = fmt.Sprintf("consume44/%d/%x", w.role.ID, sha256.Sum256(rawFrame))

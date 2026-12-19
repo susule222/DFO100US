@@ -32,6 +32,7 @@ type entryPayloads struct {
 	Worn                                                                      []byte
 	TitleBookSpaces                                                           [protocol.TitleBookTabCount][]byte
 	TitleBookQuests                                                           []byte
+	ExpertJobInfo                                                             []byte
 	ItemLocks                                                                 []byte
 	AccountMaterials                                                          []byte
 	GeneralOptions                                                            []byte
@@ -129,6 +130,7 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"fatigue_sent", 0, 36, p.Fatigue},
 		{"fatigue_express_initialized", 0, protocol.NotiFatigueExpress, p.FatigueExpress},
 		{"titlebook_quests_restored", 0, protocol.NotiTitleBookQuests, p.TitleBookQuests},
+		{"expert_job_info_restored", 0, protocol.NotiExpertJobInfo, p.ExpertJobInfo},
 		{"auction_state_initialized", 0, protocol.NotiAuctionState, p.AuctionState},
 		{"completed_quests_restored", 0, 342, p.CompletedQuests},
 		{"available_quests_restored", 0, 21, p.AvailableQuests},

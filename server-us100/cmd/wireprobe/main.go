@@ -958,6 +958,10 @@ func main() {
 		log.Fatal("Wisdom isolated preview requires the same source game world and loot")
 	}
 	titleBookCatalog := catalog.LoadTitleBookCatalogBestEffort(*questCatalogFile)
+	expertJobCatalog := catalog.LoadExpertJobCatalogBestEffort(*questCatalogFile)
+	if expertJobCatalog != nil {
+		log.Printf("expert job catalog: loaded %d jobs, %d item meta entries", len(expertJobCatalog.Jobs), len(expertJobCatalog.ItemMeta))
+	}
 	responses := map[uint16][]byte{}
 	if *questCatalogFile != "" {
 		if worldService == nil {
@@ -1485,7 +1489,7 @@ func main() {
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, aiPolicyPath: aiPolicyPath, lastSyncedAISig: events.LoadAIPolicyBestEffort(aiPolicyPath).Signature(), halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, ai: &worldAIState{}}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, expertJob: expertJobCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, gateSet: gateSet, eventsPath: eventsPath, aiPolicyPath: aiPolicyPath, lastSyncedAISig: events.LoadAIPolicyBestEffort(aiPolicyPath).Signature(), halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, ai: &worldAIState{}}
 			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
 			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
 				ov := legacyPreviewPolicy
@@ -2418,6 +2422,49 @@ func main() {
 					event(map[string]any{"kind": p.Name, "character_id": selectedCharacterID, "id": p.ID})
 				}); e != nil {
 					event(map[string]any{"kind": "soul_extraction_write_error", "error": e.Error()})
+					return
+				}
+				continue
+			}
+			if frame.Type == 1 && (frame.ID == protocol.CmdExpertJobCraft || frame.ID == protocol.CmdExpertJobEnchantCraft || frame.ID == protocol.CmdExpertJobGiveUp || frame.ID == protocol.CmdExpertJobRepair || frame.ID == protocol.CmdExpertJobRepairSelf || frame.ID == protocol.CmdExpertJobUpgrade) && bootstrapped && verified && worldState != nil && worldState.role.ID == selectedCharacterID {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				var plan []outboundPacket
+				var errCode uint16
+				var e error
+				switch frame.ID {
+				case protocol.CmdExpertJobCraft:
+					plan, errCode, e = worldState.handleExpertJobCraft(ctx, plaintext, frame.Raw)
+				case protocol.CmdExpertJobEnchantCraft:
+					plan, errCode, e = worldState.handleExpertJobEnchantCraft(ctx, plaintext, frame.Raw)
+				case protocol.CmdExpertJobGiveUp:
+					plan, errCode, e = worldState.handleExpertJobGiveUp(ctx, frame.Raw)
+				case protocol.CmdExpertJobRepair:
+					plan, errCode, e = worldState.handleExpertJobRepair(ctx, frame.Raw, false)
+				case protocol.CmdExpertJobRepairSelf:
+					plan, errCode, e = worldState.handleExpertJobRepair(ctx, frame.Raw, true)
+				case protocol.CmdExpertJobUpgrade:
+					plan, errCode, e = worldState.handleExpertJobUpgrade(ctx, frame.Raw)
+				}
+				cancel()
+				if e != nil {
+					event(map[string]any{"kind": "expert_job_refused", "character_id": selectedCharacterID, "id": frame.ID, "code": errCode, "reason": e.Error()})
+					if sendPayload(1, frame.ID, protocol.ExpertJobCraftRefusal(errCode)) != nil {
+						return
+					}
+					continue
+				}
+				if len(plan) == 0 {
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "expert_job_encode_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": selectedCharacterID, "id": p.ID})
+				}); e != nil {
+					event(map[string]any{"kind": "expert_job_write_error", "id": frame.ID, "error": e.Error()})
 					return
 				}
 				continue
@@ -4743,6 +4790,9 @@ func main() {
 						plan.TitleBookQuests = tbQuests
 						entryTitleBookSkin = tbSkin
 					}
+				}
+				if expertJobCatalog != nil {
+					plan.ExpertJobInfo = prepareExpertJobEntry(expertJobCatalog, characters, developmentAccount, role)
 				}
 				if len(addition) > 0 {
 					plan.Skills, e = characters.EntrySkills(role)
