@@ -234,8 +234,13 @@ func TestDirectoryWithDistinctEndpoints(t *testing.T) {
 	}
 	// Deduplicated [dungeon] blocks: [granfloris] appears twice in Channels but once in Script.
 	script := c.Script()
-	if n := bytes.Count(script, []byte("`[granfloris]` `Gran Floris`")); n != 1 {
+	if n := bytes.Count(script, []byte("`[granfloris]` `格兰之森`")); n != 1 {
 		t.Fatalf("expected 1 [granfloris] dungeon block, got %d", n)
+	}
+	for _, want := range []string{"装扮市场 1", "决斗场第6季 1", "自由决斗场 1"} {
+		if !bytes.Contains(script, []byte("`"+want+"`")) {
+			t.Fatalf("expected special channel %q in script", want)
+		}
 	}
 }
 

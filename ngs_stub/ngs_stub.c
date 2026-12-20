@@ -3155,6 +3155,159 @@ static void patch_crash_diagnostics(void)
     }
 }
 
+typedef int (WINAPI *fn_MultiByteToWideChar)(UINT, DWORD, LPCCH, int, LPWSTR, int);
+static fn_MultiByteToWideChar g_orig_dfo_mb2wc = NULL;
+
+static int is_strict_cjk_utf8(const char *s, int cb)
+{
+    int len = 0;
+    int has_cjk3 = 0;
+    if (s == NULL || cb == 0) {
+        return 0;
+    }
+    if (cb < 0) {
+        while (s[len] != '\0') {
+            len++;
+            if (len > 4096) {
+                return 0;
+            }
+        }
+    } else {
+        len = cb;
+    }
+    for (int i = 0; i < len; i++) {
+        unsigned char u = (unsigned char)s[i];
+        if (u < 0x80) {
+            continue;
+        }
+        if ((u >= 0xE3 && u <= 0xE9) || u == 0xEF) {
+            if (i + 2 >= len) {
+                return 0;
+            }
+            unsigned char b1 = (unsigned char)s[i + 1];
+            unsigned char b2 = (unsigned char)s[i + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) {
+                return 0;
+            }
+            has_cjk3 = 1;
+            i += 2;
+            continue;
+        }
+        if ((u >= 0xE1 && u <= 0xEC) || u == 0xEE) {
+            if (i + 2 >= len) {
+                return 0;
+            }
+            unsigned char b1 = (unsigned char)s[i + 1];
+            unsigned char b2 = (unsigned char)s[i + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) {
+                return 0;
+            }
+            i += 2;
+            continue;
+        }
+        if (u == 0xED) {
+            if (i + 2 >= len) {
+                return 0;
+            }
+            unsigned char b1 = (unsigned char)s[i + 1];
+            unsigned char b2 = (unsigned char)s[i + 2];
+            if (b1 >= 0xA0 || (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) {
+                return 0;
+            }
+            i += 2;
+            continue;
+        }
+        return 0;
+    }
+    return has_cjk3;
+}
+
+static volatile LONG g_utf8_log_cnt = 0;
+static volatile LONG g_utf8_miss_cnt = 0;
+
+static int WINAPI hook_dfo_MultiByteToWideChar(UINT cp, DWORD flags, LPCCH src, int cb, LPWSTR dst, int cch)
+{
+    if ((cp == 437 || cp == 1252 || cp == CP_ACP || cp == CP_OEMCP) &&
+        src != NULL && cb != 0) {
+        if (is_strict_cjk_utf8(src, cb)) {
+            int r = g_orig_dfo_mb2wc(CP_UTF8, MB_ERR_INVALID_CHARS, src, cb, dst, cch);
+            if (r > 0) {
+                if (g_log != NULL && InterlockedIncrement(&g_utf8_log_cnt) <= 8) {
+                    EnterCriticalSection(&g_cs);
+                    fprintf(g_log, "channel-utf8: hit cp=%u cb=%d r=%d\n", cp, cb, r);
+                    fflush(g_log);
+                    LeaveCriticalSection(&g_cs);
+                }
+                return r;
+            }
+        } else if (cp == 437 && g_log != NULL && InterlockedCompareExchange(&g_utf8_miss_cnt, 0, 0) < 8) {
+            int scan = (cb < 0) ? 64 : (cb < 64 ? cb : 64);
+            int has_hi = 0;
+            int actual = 0;
+            for (int i = 0; i < scan; i++) {
+                if (cb < 0 && src[i] == '\0') {
+                    break;
+                }
+                actual++;
+                if ((unsigned char)src[i] >= 0x80) {
+                    has_hi = 1;
+                }
+            }
+            if (has_hi && InterlockedIncrement(&g_utf8_miss_cnt) <= 8) {
+                char hex[64];
+                int hpos = 0;
+                int dump = actual < 16 ? actual : 16;
+                for (int i = 0; i < dump && hpos + 3 < (int)sizeof(hex); i++) {
+                    hpos += sprintf(hex + hpos, "%02X ", (unsigned char)src[i]);
+                }
+                if (hpos > 0) {
+                    hex[hpos - 1] = '\0';
+                } else {
+                    hex[0] = '\0';
+                }
+                EnterCriticalSection(&g_cs);
+                fprintf(g_log, "channel-utf8: miss cp=%u cb=%d hex=%s\n", cp, cb, hex);
+                fflush(g_log);
+                LeaveCriticalSection(&g_cs);
+            }
+        }
+    }
+    return g_orig_dfo_mb2wc(cp, flags, src, cb, dst, cch);
+}
+
+static void patch_channel_utf8_mb2wc(void)
+{
+    int ok = install_x64_trampoline(
+        "kernelbase.dll",
+        "MultiByteToWideChar",
+        (void *)hook_dfo_MultiByteToWideChar,
+        (void **)&g_orig_dfo_mb2wc,
+        0
+    );
+    const char *which = "kernelbase.dll";
+    if (!ok) {
+        ok = install_x64_trampoline(
+            "kernel32.dll",
+            "MultiByteToWideChar",
+            (void *)hook_dfo_MultiByteToWideChar,
+            (void **)&g_orig_dfo_mb2wc,
+            0
+        );
+        which = "kernel32.dll";
+    }
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        if (ok) {
+            fprintf(g_log, "channel-utf8: trampoline hooked %s!MultiByteToWideChar (orig=%p)\n",
+                    which, (void *)g_orig_dfo_mb2wc);
+        } else {
+            fprintf(g_log, "channel-utf8: FAILED to trampoline hook MultiByteToWideChar\n");
+        }
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
 static void patch_game_startup_checks(int fast_channel_select, int skip_server_select, int ime_fix)
 {
     // US100 NGS 初始化成功判定：0x4EC40B7 的 je 0x4EC40E1 -> jmp，
@@ -3170,6 +3323,7 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_weapon_auto_unequip_guard();
     patch_partset_null_guard();
     patch_crash_diagnostics();
+    patch_channel_utf8_mb2wc();
 
     if (ime_fix) {
         // 美服客户端在 WM_SETFOCUS (0x38B775D) 与 WM_KEYDOWN (0x4FCB15C) 中直接调用
