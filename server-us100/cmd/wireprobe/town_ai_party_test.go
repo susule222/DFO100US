@@ -34,7 +34,7 @@ func TestTownAIRosterAppearanceMovementAndSeriaRoom(t *testing.T) {
 		if a.SeriaReturnWarp && seriaArea.Town == 0 {
 			seriaArea = a
 		}
-		if !a.SeriaReturnWarp && len(a.Walkable) > 0 && a.Walkable[0][2] >= 120 && a.Walkable[0][3] >= 40 && townArea.Town == 0 {
+		if !a.SeriaReturnWarp && a.Town != 90 && a.Town != 10 && len(a.Walkable) > 0 && a.Walkable[0][2] >= 120 && a.Walkable[0][3] >= 40 && townArea.Town == 0 {
 			townArea = a
 		}
 	}
@@ -877,7 +877,7 @@ func TestPartyTownAreaWarpLeaderAutoRestoreAndPreload(t *testing.T) {
 	var startArea, gateArea catalog.WorldArea
 	var startX, startY, gateX, gateY uint16
 	for _, a := range worldCat.Areas {
-		if len(a.Walkable) == 0 || a.SeriaReturnWarp || a.MinimumLevel > 5 || a.Kind == "[dungeon gate]" {
+		if len(a.Walkable) == 0 || a.SeriaReturnWarp || a.Town == 90 || a.Town == 10 || a.MinimumLevel > 5 || a.Kind == "[dungeon gate]" {
 			continue
 		}
 		sx := uint16(a.Walkable[0][0] + 10)
@@ -1047,7 +1047,7 @@ func TestPartyKickLastAIAndSelfLeavePlusSoloBootstrapCleanup(t *testing.T) {
 
 	var openArea catalog.WorldArea
 	for _, a := range worldCat.Areas {
-		if !a.SeriaReturnWarp && len(a.Walkable) > 0 && a.MinimumLevel <= 5 && a.Kind != "[dungeon gate]" {
+		if !a.SeriaReturnWarp && a.Town != 90 && a.Town != 10 && len(a.Walkable) > 0 && a.MinimumLevel <= 5 && a.Kind != "[dungeon gate]" {
 			openArea = a
 			break
 		}

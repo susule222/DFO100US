@@ -11,7 +11,10 @@ import (
 	"dfolan/internal/storage"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"time"
 )
 
@@ -1558,4 +1561,372 @@ func openRuneRandomBox(
 		outboundPacket{"rune_box_talisman_restored", 0, 13, talInv},
 	)
 	return saved, plan, box, chosen, destSlot, applied, nil
+}
+
+// cmd27Error carries an exact US100 ACK 27 failure code verified from DFO_unpacked.exe
+// (0x1434cccdd..0x1434ccd37) and dstr.dat:
+//   - 0x04 (4):  inventory slot full (767)
+//   - 0x0e (14): character level too low (766)
+//   - 0x11 (17): insufficient items / gold (765)
+//   - 0x13 (19): cannot open / break item (768)
+//   - 0x16 (22): gold overflow (2058)
+type cmd27Error struct {
+	code uint16
+	err  error
+}
+
+func (e *cmd27Error) Error() string { return e.err.Error() }
+func (e *cmd27Error) Unwrap() error { return e.err }
+
+func cmd27ErrorCode(err error) uint16 {
+	if err == nil {
+		return 0
+	}
+	var ce *cmd27Error
+	if errors.As(err, &ce) && ce.code != 0 {
+		return ce.code
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "full") {
+		return 4
+	}
+	return 0x13
+}
+
+func mapCmd27AddErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "full") {
+		return &cmd27Error{code: 4, err: err}
+	}
+	return err
+}
+
+// openCmd27Item is the unified CMD 27 (0x1b) handler for both [rune random box]
+// stackables and US100 legacy/pot stackables ([legacy], [upgradable legacy],
+// [stackable legacy], [apc legacy], [multi upgradable legacy*], [remodel lottery]).
+func openCmd27Item(
+	ctx context.Context,
+	store *storage.Store,
+	lootSvc *loot.Service,
+	account int64,
+	role storage.Character,
+	rawFrame []byte,
+	plaintext []byte,
+	nextRand func(uint32) uint32,
+) (storage.Character, []outboundPacket, uint32, uint32, uint16, bool, error) {
+	if store == nil || lootSvc == nil || lootSvc.Boosters == nil {
+		return role, nil, 0, 0, 0, false, &cmd27Error{code: 0x13, err: fmt.Errorf("pot service unavailable")}
+	}
+	if len(plaintext) != 2 && len(plaintext) != 8 {
+		return role, nil, 0, 0, 0, false, &cmd27Error{code: 0x13, err: fmt.Errorf("invalid CMD 27 length %d", len(plaintext))}
+	}
+	for _, b := range plaintext[2:] {
+		if b != 0 {
+			return role, nil, 0, 0, 0, false, &cmd27Error{code: 0x13, err: fmt.Errorf("unexpected CMD 27 padding")}
+		}
+	}
+	slot := binary.LittleEndian.Uint16(plaintext[:2])
+	bagNow, err := inventory.ReadBag(role.State)
+	if err != nil {
+		return role, nil, 0, 0, 0, false, &cmd27Error{code: 0x13, err: err}
+	}
+	var box uint32
+	for _, it := range bagNow.Items {
+		if it.Slot == slot && it.Amount >= 1 {
+			box = it.Template
+			break
+		}
+	}
+	if box == 0 {
+		return role, nil, 0, 0, 0, false, &cmd27Error{code: 0x11, err: fmt.Errorf("slot %d does not hold an item", slot)}
+	}
+	if _, isRune := lootSvc.Boosters.RuneRandomBoxes[box]; isRune {
+		saved, plan, b, aw, dest, applied, rerr := openRuneRandomBox(ctx, store, lootSvc, account, role, rawFrame, plaintext, nextRand)
+		if rerr != nil {
+			code := uint16(0x13)
+			if strings.Contains(strings.ToLower(rerr.Error()), "full") {
+				code = 4
+			}
+			return saved, plan, b, aw, dest, applied, &cmd27Error{code: code, err: rerr}
+		}
+		return saved, plan, b, aw, dest, applied, nil
+	}
+	return openLegacyPot(ctx, store, lootSvc, account, role, rawFrame, plaintext, nextRand)
+}
+
+// openLegacyPot handles CMD 27 (0x1b) for US100 pot/jar stackables whose weighted
+// pools live in PVF [int data] (e.g. 7772 小灯笼的古老袖珍罐(卡片)).
+// ACK 27 carries byte(1) + u16(potSlot) + [177]byte(awardRow), where stackable
+// quantity at awardRow[6:10] is the awarded DELTA (0x1434cc508 calls AddCount).
+func openLegacyPot(
+	ctx context.Context,
+	store *storage.Store,
+	lootSvc *loot.Service,
+	account int64,
+	role storage.Character,
+	rawFrame []byte,
+	plaintext []byte,
+	nextRand func(uint32) uint32,
+) (storage.Character, []outboundPacket, uint32, uint32, uint16, bool, error) {
+	if store == nil || lootSvc == nil || lootSvc.Boosters == nil {
+		return role, nil, 0, 0, 0, false, &cmd27Error{code: 0x13, err: fmt.Errorf("legacy pot service unavailable")}
+	}
+	if len(plaintext) != 2 && len(plaintext) != 8 {
+		return role, nil, 0, 0, 0, false, &cmd27Error{code: 0x13, err: fmt.Errorf("invalid CMD 27 length %d", len(plaintext))}
+	}
+	for _, b := range plaintext[2:] {
+		if b != 0 {
+			return role, nil, 0, 0, 0, false, &cmd27Error{code: 0x13, err: fmt.Errorf("unexpected CMD 27 padding")}
+		}
+	}
+	if nextRand == nil {
+		nextRand = cryptoRandUint32
+	}
+	slot := binary.LittleEndian.Uint16(plaintext[:2])
+	bagNow, err := inventory.ReadBag(role.State)
+	if err != nil {
+		return role, nil, 0, 0, 0, false, &cmd27Error{code: 0x13, err: err}
+	}
+	var box uint32
+	for _, it := range bagNow.Items {
+		if it.Slot == slot && it.Amount >= 1 {
+			box = it.Template
+			break
+		}
+	}
+	if box == 0 {
+		return role, nil, 0, 0, 0, false, &cmd27Error{code: 0x11, err: fmt.Errorf("slot %d does not hold an item", slot)}
+	}
+	pot, ok := lootSvc.Boosters.LegacyPots[box]
+	if !ok || len(pot.Pool) == 0 {
+		return role, nil, box, 0, 0, false, &cmd27Error{code: 0x13, err: fmt.Errorf("item %d is not a supported pot or rune random box", box)}
+	}
+	var cs character.State
+	_ = json.Unmarshal(role.State, &cs)
+	if pot.MinLevel > 0 && cs.Level < pot.MinLevel {
+		return role, nil, box, 0, 0, false, &cmd27Error{code: 0x0e, err: fmt.Errorf("level %d below minimum %d for pot %d", cs.Level, pot.MinLevel, box)}
+	}
+	if pot.GoldCost > 0 && bagNow.Gold < pot.GoldCost {
+		return role, nil, box, 0, 0, false, &cmd27Error{code: 0x11, err: fmt.Errorf("insufficient gold %d < %d for pot %d", bagNow.Gold, pot.GoldCost, box)}
+	}
+
+	chosen := pickCatalogEntry(pot.Pool, nextRand)
+	aw := catalogToBoosterAward(chosen, 1)
+
+	var (
+		destSlot     uint16
+		awardRow     [protocol.CurrentItemRecordSize]byte
+		needAvatar   bool
+		needCreature bool
+		needInsignia bool
+		needTalisman bool
+	)
+	key := fmt.Sprintf("legacypot27/%x", sha256.Sum256(rawFrame))
+	saved, applied, err := store.CommitCharacterEvent(ctx, account, role.ID, lootSvc.Catalog.Source.Checksum, key, "US224-legacy-pot-v1", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, e := inventory.ReadBag(cur.State)
+		if e != nil {
+			return nil, nil, e
+		}
+		if pot.GoldCost > 0 {
+			if b.Gold < pot.GoldCost {
+				return nil, nil, &cmd27Error{code: 0x11, err: fmt.Errorf("insufficient gold %d < %d for pot %d", b.Gold, pot.GoldCost, box)}
+			}
+			b.Gold -= pot.GoldCost
+		}
+		if e = deductBagSlot(&b, slot, box, 1); e != nil {
+			return nil, nil, &cmd27Error{code: 0x11, err: e}
+		}
+
+		switch {
+		case aw.Template == 0:
+			if uint64(b.Gold)+uint64(aw.Quantity) > math.MaxUint32 {
+				return nil, nil, &cmd27Error{code: 0x16, err: fmt.Errorf("gold overflow adding %d to %d", aw.Quantity, b.Gold)}
+			}
+			b.Gold += aw.Quantity
+			awardRow = protocol.OrdinaryItem(0, 0, aw.Quantity)
+		case aw.Avatar:
+			var slots []uint16
+			b, slots, e = b.AddAvatars([]uint32{aw.Template})
+			if e != nil {
+				return nil, nil, mapCmd27AddErr(e)
+			}
+			destSlot = slots[0]
+			awardRow = protocol.OrdinaryItem(destSlot, aw.Template, 1)
+			needAvatar = true
+		case aw.Creature:
+			var slots []uint16
+			b, slots, e = b.AddCreatures([]uint32{aw.Template})
+			if e != nil {
+				return nil, nil, mapCmd27AddErr(e)
+			}
+			destSlot = slots[0]
+			awardRow = protocol.OrdinaryItem(destSlot, aw.Template, 1)
+			needCreature = true
+		case aw.CreatureArtifact:
+			var slots []uint16
+			b, slots, e = b.AddCreatureArtifacts([]uint32{aw.Template})
+			if e != nil {
+				return nil, nil, mapCmd27AddErr(e)
+			}
+			destSlot = slots[0]
+			awardRow = protocol.OrdinaryItem(destSlot, aw.Template, 1)
+			needCreature = true
+		case aw.CreatureItem:
+			b, destSlot, e = b.AddCreatureItems(aw.Template, aw.Quantity)
+			if e != nil {
+				return nil, nil, mapCmd27AddErr(e)
+			}
+			awardRow = protocol.OrdinaryItem(destSlot, aw.Template, aw.Quantity)
+			needCreature = true
+		case aw.Insignia:
+			var slots []uint16
+			b, slots, e = b.AddInsignias([]uint32{aw.Template})
+			if e != nil {
+				return nil, nil, mapCmd27AddErr(e)
+			}
+			destSlot = slots[0]
+			awardRow = protocol.OrdinaryItem(destSlot, aw.Template, 1)
+			needInsignia = true
+		case aw.Gem:
+			b, destSlot, e = b.AddGems(aw.Template, aw.Quantity)
+			if e != nil {
+				return nil, nil, mapCmd27AddErr(e)
+			}
+			awardRow = protocol.OrdinaryItem(destSlot, aw.Template, aw.Quantity)
+			needInsignia = true
+		case aw.Talisman:
+			var slots []uint16
+			b, slots, e = b.AddTalismans([]uint32{aw.Template})
+			if e != nil {
+				return nil, nil, mapCmd27AddErr(e)
+			}
+			destSlot = slots[0]
+			for _, t := range b.Talismans {
+				if t.Slot == destSlot {
+					awardRow = inventory.EquipmentRow(t)
+					break
+				}
+			}
+			needTalisman = true
+		case aw.Rune:
+			var slots []uint16
+			b, slots, e = b.AddRunes(aw.Template, aw.Quantity)
+			if e != nil {
+				return nil, nil, mapCmd27AddErr(e)
+			}
+			destSlot = slots[0]
+			awardRow = protocol.OrdinaryItem(destSlot, aw.Template, aw.Quantity)
+			needTalisman = true
+		case aw.Equipment:
+			eqSlots := lootSvc.BagRules.EquipmentSlots
+			if eqSlots[0] == 0 {
+				eqSlots = [2]uint16{9, 64}
+			}
+			var slots []uint16
+			added := false
+			if lootSvc.Equipment != nil {
+				if nb, ns, eqErr := b.AddEquipment(lootSvc.Equipment, eqSlots, aw.Template, 1); eqErr == nil {
+					b = nb
+					slots = ns
+					added = true
+				}
+			}
+			if !added {
+				b, slots, e = b.AddRawEquipment(eqSlots, aw.Template, aw.Durability, 1)
+				if e != nil {
+					return nil, nil, mapCmd27AddErr(e)
+				}
+			}
+			destSlot = slots[0]
+			for i := range b.Equipment {
+				if b.Equipment[i].Slot == destSlot {
+					if pot.FixUpgrade > 0 {
+						b.Equipment[i].Upgrade = pot.FixUpgrade
+					}
+					awardRow = inventory.EquipmentRow(b.Equipment[i])
+					break
+				}
+			}
+		default:
+			local := catalog.LootCatalog{Source: lootSvc.Catalog.Source, Items: map[uint32]catalog.LootItem{}}
+			local.Items[aw.Template] = localCatalogEntryWithHint(lootSvc.Catalog, lootSvc.BagRules, aw.Template, aw.Quantity, aw.StackableType)
+			b, destSlot, e = b.Add(local, lootSvc.BagRules, aw.Template, aw.Quantity)
+			if e != nil {
+				return nil, nil, mapCmd27AddErr(e)
+			}
+			awardRow = protocol.OrdinaryItem(destSlot, aw.Template, aw.Quantity)
+		}
+
+		state, e := inventory.SaveBag(cur.State, b)
+		if e != nil {
+			return nil, nil, e
+		}
+		receipt, e := json.Marshal(map[string]any{
+			"slot":      slot,
+			"box":       box,
+			"award":     aw.Template,
+			"quantity":  aw.Quantity,
+			"dest_slot": destSlot,
+			"gold_cost": pot.GoldCost,
+		})
+		return state, receipt, e
+	})
+	if err != nil {
+		return role, nil, box, aw.Template, 0, false, err
+	}
+	bagAfter, err := inventory.ReadBag(saved.State)
+	if err != nil {
+		return saved, nil, box, aw.Template, destSlot, applied, err
+	}
+	inv, err := space0RestorePayload(store, account, bagAfter)
+	if err != nil {
+		return saved, nil, box, aw.Template, destSlot, applied, err
+	}
+	var plan []outboundPacket
+	if applied {
+		ack := make([]byte, 0, 3+protocol.CurrentItemRecordSize)
+		ack = append(ack, 1)
+		ack = binary.LittleEndian.AppendUint16(ack, slot)
+		ack = append(ack, awardRow[:]...)
+		plan = append(plan, outboundPacket{"legacy_pot_open_ack", 1, 27, ack})
+	}
+	plan = append(plan, outboundPacket{"legacy_pot_inventory_restored", 0, 13, inv})
+	if needAvatar {
+		avInv, aerr := protocol.US224AvatarRestoreWithEmblems(bagAfter.AvatarCapacity(), bagAfter.AvatarRows(), bagAfter.AvatarEmblemMap())
+		if aerr != nil {
+			return saved, nil, box, aw.Template, destSlot, applied, aerr
+		}
+		plan = append(plan, outboundPacket{"legacy_pot_avatar_restored", 0, 13, avInv})
+	}
+	if needCreature {
+		if entries := bagAfter.CreatureInfoEntries(); len(entries) > 0 {
+			plan = append(plan, outboundPacket{
+				"legacy_pot_creature_info_restored",
+				0,
+				protocol.NotiCreatureInfo,
+				protocol.CreatureInfoList(entries),
+			})
+		}
+		crInv, cerr := protocol.US224CreatureRestore(bagAfter.CreatureRows())
+		if cerr != nil {
+			return saved, nil, box, aw.Template, destSlot, applied, cerr
+		}
+		plan = append(plan, outboundPacket{"legacy_pot_creature_restored", 0, 13, crInv})
+	}
+	if needInsignia {
+		insInv, ierr := protocol.US224InsigniaRestore(bagAfter.InsigniaRows())
+		if ierr != nil {
+			return saved, nil, box, aw.Template, destSlot, applied, ierr
+		}
+		plan = append(plan, outboundPacket{"legacy_pot_insignia_restored", 0, 13, insInv})
+	}
+	if needTalisman {
+		talInv, terr := protocol.US224TalismanRestore(bagAfter.TalismanRows())
+		if terr != nil {
+			return saved, nil, box, aw.Template, destSlot, applied, terr
+		}
+		plan = append(plan, outboundPacket{"legacy_pot_talisman_restored", 0, 13, talInv})
+	}
+	return saved, plan, box, aw.Template, destSlot, applied, nil
 }

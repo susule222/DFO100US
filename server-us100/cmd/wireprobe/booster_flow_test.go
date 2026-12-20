@@ -4,10 +4,12 @@ import (
 	"context"
 	"dfolan/internal/catalog"
 	"dfolan/internal/db100"
+	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
 	"dfolan/internal/storage"
 	"encoding/binary"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 )
@@ -380,5 +382,222 @@ func TestOpenLinglongAndAttackEmblemBoxesRouteToEmblemTab(t *testing.T) {
 	}
 	if seen[490706359] != 1 || seen[490706338] < 1 || seen[490706386] != 1 {
 		t.Fatalf("unexpected emblem counts in emblem tab: %+v", seen)
+	}
+}
+
+func TestOpenLegacyPot7772CardPotViaCmd27(t *testing.T) {
+	if !observedGameRequest(27) {
+		t.Fatal("CMD 27 must be in observedGameRequest so pot opening stays decodable past BodySampleLimit")
+	}
+	s, svc, role := setupBoosterTestStore(t, []inventory.BagItem{
+		{Slot: 77, Template: 7772, Amount: 2},
+	})
+	// Set character level=100 (minimal test store starts with level 0).
+	if err := s.Database().Mutate(func(tx *db100.Tx) error {
+		var m map[string]any
+		if ok, e := tx.Get("characters", "48", &m); e != nil || !ok {
+			return e
+		}
+		st := m["state"].(map[string]any)
+		st["level"] = 100
+		return tx.Put("characters", "48", m)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	role, err = s.LiveCharacter(42, 48)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pot, ok := svc.Boosters.LegacyPots[7772]
+	if !ok || len(pot.Pool) < 100 {
+		t.Fatalf("expected 7772 in LegacyPots with >100 entries, got ok=%v len=%d", ok, len(pot.Pool))
+	}
+	poolSet := make(map[uint32]bool, len(pot.Pool))
+	for _, entry := range pot.Pool {
+		poolSet[entry.Template] = true
+	}
+	cmd27 := func(slot uint16) []byte {
+		p := make([]byte, 8)
+		binary.LittleEndian.PutUint16(p[0:2], slot)
+		return p
+	}
+	zeroRand := func(uint32) uint32 { return 0 }
+
+	// 1. Open first 7772 card pot from slot 77.
+	role1, plan1, box1, award1, dest1, applied1, err := openCmd27Item(
+		context.Background(), s, svc, 42, role, []byte("cmd27-7772-1"), cmd27(77), zeroRand,
+	)
+	if err != nil || !applied1 || box1 != 7772 {
+		t.Fatalf("open 7772 #1 failed: err=%v applied=%v box=%d", err, applied1, box1)
+	}
+	if !poolSet[award1] {
+		t.Fatalf("award %d not in 7772 pool", award1)
+	}
+	if dest1 < 233 || dest1 > 288 {
+		t.Fatalf("expected card reward in [material expert job] tab 233..288, got slot %d", dest1)
+	}
+	if len(plan1) != 2 || plan1[0].Kind != 1 || plan1[0].ID != 27 || len(plan1[0].Payload) != 3+protocol.CurrentItemRecordSize {
+		t.Fatalf("unexpected plan1: %+v", plan1)
+	}
+	ack1 := plan1[0].Payload
+	if ack1[0] != 1 || binary.LittleEndian.Uint16(ack1[1:3]) != 77 ||
+		binary.LittleEndian.Uint16(ack1[3:5]) != dest1 ||
+		binary.LittleEndian.Uint32(ack1[5:9]) != award1 ||
+		binary.LittleEndian.Uint32(ack1[9:13]) != 1 {
+		t.Fatalf("unexpected ACK 27 header #1: %x", ack1[:16])
+	}
+	if plan1[1].Kind != 0 || plan1[1].ID != 13 || plan1[1].Payload[0] != 0 {
+		t.Fatalf("expected Space 0 NOTI 13 restore, got %+v", plan1[1])
+	}
+
+	// 1b. Replay raw frame #1 while slot 77 still holds 1 pot -> idempotent (applied=false, no duplicate card).
+	role1Replay, _, _, _, _, applied1Replay, err := openCmd27Item(
+		context.Background(), s, svc, 42, role1, []byte("cmd27-7772-1"), cmd27(77), zeroRand,
+	)
+	if err != nil || applied1Replay {
+		t.Fatalf("expected idempotent replay #1 applied=false err=nil, got applied=%v err=%v", applied1Replay, err)
+	}
+	bag1Replay, _ := inventory.ReadBag(role1Replay.State)
+	var replay1Qty uint32
+	for _, it := range bag1Replay.Items {
+		if it.Template == award1 {
+			replay1Qty += it.Amount
+		}
+	}
+	if replay1Qty != 1 {
+		t.Fatalf("replay #1 duplicated card: got %d want 1", replay1Qty)
+	}
+
+	// 2. Open second 7772 rolling the SAME card: ACK 27 count MUST be delta (1), NOT post-stack total (2).
+	role2, plan2, _, award2, dest2, applied2, err := openCmd27Item(
+		context.Background(), s, svc, 42, role1, []byte("cmd27-7772-2"), cmd27(77), zeroRand,
+	)
+	if err != nil || !applied2 || award2 != award1 || dest2 != dest1 {
+		t.Fatalf("open 7772 #2 failed: err=%v applied=%v award=%d/%d dest=%d/%d", err, applied2, award2, award1, dest2, dest1)
+	}
+	ack2 := plan2[0].Payload
+	if gotDelta := binary.LittleEndian.Uint32(ack2[9:13]); gotDelta != 1 {
+		t.Fatalf("expected ACK 27 delta count 1, got %d", gotDelta)
+	}
+	bag2, err := inventory.ReadBag(role2.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cardQty uint32
+	for _, it := range bag2.Items {
+		if it.Slot == 77 {
+			t.Fatalf("expected slot 77 emptied, still holds %+v", it)
+		}
+		if it.Template == award1 && it.Slot == dest1 {
+			cardQty = it.Amount
+		}
+	}
+	if cardQty != 2 {
+		t.Fatalf("expected stacked card quantity 2 in slot %d, got %d", dest1, cardQty)
+	}
+
+	// 3. Re-sending frame #2 on now-empty slot 77 returns 0x11 and never duplicates the card.
+	_, _, _, _, _, applied3, err := openCmd27Item(
+		context.Background(), s, svc, 42, role2, []byte("cmd27-7772-2"), cmd27(77), zeroRand,
+	)
+	if err == nil || applied3 || cmd27ErrorCode(err) != 0x11 {
+		t.Fatalf("expected empty-slot refusal 0x11 applied=false, got err=%v code=%#x applied=%v", err, cmd27ErrorCode(err), applied3)
+	}
+}
+
+func TestOpenLegacyPotGoldCostEquipmentAndErrors(t *testing.T) {
+	s, svc, role := setupBoosterTestStore(t, []inventory.BagItem{
+		{Slot: 70, Template: 10160933, Amount: 1}, // goldCost=1,000,000, equipment reward
+		{Slot: 71, Template: 10093936, Amount: 1}, // goldCost=10,000, material 3311 x513
+		{Slot: 72, Template: 7000, Amount: 1},     // [legacy] 2-tuple, no gold cost
+	})
+	cmd27 := func(slot uint16) []byte {
+		p := make([]byte, 8)
+		binary.LittleEndian.PutUint16(p[0:2], slot)
+		return p
+	}
+	zeroRand := func(uint32) uint32 { return 0 }
+
+	// 0. Level 0 fails minimum level check with exact ACK 27 code 0x0e (14).
+	if _, _, _, _, _, _, err := openCmd27Item(context.Background(), s, svc, 42, role, []byte("cmd27-eq-lv0"), cmd27(70), zeroRand); err == nil || cmd27ErrorCode(err) != 0x0e {
+		t.Fatalf("expected cmd27ErrorCode 0x0e for level 0, got err=%v code=%#x", err, cmd27ErrorCode(err))
+	}
+
+	// Set character level=100.
+	if err := s.Database().Mutate(func(tx *db100.Tx) error {
+		var m map[string]any
+		if ok, e := tx.Get("characters", "48", &m); e != nil || !ok {
+			return e
+		}
+		st := m["state"].(map[string]any)
+		st["level"] = 100
+		return tx.Put("characters", "48", m)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	role, err = s.LiveCharacter(42, 48)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Insufficient gold for 10160933 returns exact ACK 27 code 0x11 (17).
+	_, _, _, _, _, _, err = openCmd27Item(context.Background(), s, svc, 42, role, []byte("cmd27-eq-poor"), cmd27(70), zeroRand)
+	if err == nil || cmd27ErrorCode(err) != 0x11 {
+		t.Fatalf("expected cmd27ErrorCode 0x11 for insufficient gold, got err=%v code=%#x", err, cmd27ErrorCode(err))
+	}
+
+	// Fund character with 1,500,000 gold.
+	role, _, err = s.CommitCharacterEvent(context.Background(), 42, role.ID, svc.Catalog.Source.Checksum, "fund-gold-legacy-pot", "test", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, e := inventory.ReadBag(cur.State)
+		if e != nil {
+			return nil, nil, e
+		}
+		b.Gold = 1_500_000
+		ns, e := inventory.SaveBag(cur.State, b)
+		return ns, json.RawMessage("{}"), e
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Open 10160933 -> deducts 1,000,000 gold and awards equipment in slots 9..64.
+	role, _, _, eqAward, eqSlot, applied, err := openCmd27Item(context.Background(), s, svc, 42, role, []byte("cmd27-eq-ok"), cmd27(70), zeroRand)
+	if err != nil || !applied {
+		t.Fatalf("open 10160933 failed: err=%v applied=%v", err, applied)
+	}
+	if eqSlot < 9 || eqSlot > 64 {
+		t.Fatalf("expected equipment slot 9..64, got %d (award %d)", eqSlot, eqAward)
+	}
+	bAfterEq, _ := inventory.ReadBag(role.State)
+	if bAfterEq.Gold != 500_000 {
+		t.Fatalf("expected gold 500000 after 10160933, got %d", bAfterEq.Gold)
+	}
+	if len(bAfterEq.Equipment) != 1 || bAfterEq.Equipment[0].Template != eqAward || bAfterEq.Equipment[0].Slot != eqSlot {
+		t.Fatalf("unexpected equipment bag after 10160933: %+v", bAfterEq.Equipment)
+	}
+
+	// 3. Open 10093936 -> deducts 10,000 gold and grants 3311 x513.
+	role, planMat, _, matAward, _, applied, err := openCmd27Item(context.Background(), s, svc, 42, role, []byte("cmd27-mat"), cmd27(71), zeroRand)
+	if err != nil || !applied || matAward != 3311 {
+		t.Fatalf("open 10093936 failed: err=%v applied=%v award=%d", err, applied, matAward)
+	}
+	if gotQty := binary.LittleEndian.Uint32(planMat[0].Payload[9:13]); gotQty != 513 {
+		t.Fatalf("expected ACK 27 quantity 513 for 10093936, got %d", gotQty)
+	}
+	bAfterMat, _ := inventory.ReadBag(role.State)
+	if bAfterMat.Gold != 490_000 {
+		t.Fatalf("expected gold 490000 after 10093936, got %d", bAfterMat.Gold)
+	}
+
+	// 4. Open [legacy] 2-tuple pot 7000 -> grants 1 item with no gold cost.
+	role, _, _, legAward, _, applied, err := openCmd27Item(context.Background(), s, svc, 42, role, []byte("cmd27-7000"), cmd27(72), zeroRand)
+	if err != nil || !applied || legAward == 0 {
+		t.Fatalf("open 7000 failed: err=%v applied=%v award=%d", err, applied, legAward)
+	}
+	bAfterLeg, _ := inventory.ReadBag(role.State)
+	if bAfterLeg.Gold != 490_000 {
+		t.Fatalf("expected gold unchanged at 490000 after 7000, got %d", bAfterLeg.Gold)
 	}
 }

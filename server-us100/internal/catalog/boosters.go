@@ -34,6 +34,18 @@ type BoosterBox struct {
 	Groups      [][]BoosterAward          `json:"g,omitempty"`  // for "bst"/"pkg": one weighted pick per group (len=1 => guaranteed)
 }
 
+// LegacyPot is a source-backed definition of one CMD 27 (0x1b) pot/jar stackable
+// ([legacy], [upgradable legacy], [stackable legacy], [apc legacy],
+// [multi upgradable legacy], [multi upgradable legacy bonus cera], [remodel lottery]).
+type LegacyPot struct {
+	Type       string         `json:"t,omitempty"`
+	GoldCost   uint32         `json:"g,omitempty"`
+	MinLevel   byte           `json:"ml,omitempty"`
+	FixUpgrade byte           `json:"fu,omitempty"`
+	HasFixUp   bool           `json:"hfu,omitempty"`
+	Pool       []BoosterAward `json:"p"`
+}
+
 // UnwrapSingleCeraWrapper resolves a deterministic single-reward [cera booster]
 // checkout wrapper chain (up to 4 hops) into its inner reward entry.
 // US100 DFO.exe cannot right-click [cera booster] stackables from the bag.
@@ -135,7 +147,7 @@ type StatusIncreaseRange struct {
 // StatusIncreaseItem maps a stackable with [increase status type] to its
 // EXP/level effect and optional [minimum level] / [maximum level] bounds.
 type StatusIncreaseItem struct {
-	Mode     string                `json:"m"`           // "exp_pct", "exp_table", "lv_table", "exp_flat"
+	Mode     string                `json:"m"` // "exp_pct", "exp_table", "lv_table", "exp_flat"
 	MinLevel byte                  `json:"min,omitempty"`
 	MaxLevel byte                  `json:"max,omitempty"`
 	Value    uint64                `json:"v,omitempty"` // percent for exp_pct, flat EXP for exp_flat
@@ -215,6 +227,7 @@ func (d *DNLCatalog) IsDNLInventoryRouted(id uint32) bool {
 type BoosterCatalog struct {
 	Source          pvf.ArchiveSnapshot           `json:"source"`
 	Boxes           map[uint32]BoosterBox         `json:"boxes"`
+	LegacyPots      map[uint32]LegacyPot          `json:"legacy_pots,omitempty"`
 	SkinItems       map[uint32]SkinStorageItem    `json:"skin_items,omitempty"`
 	CreatureEggs    map[uint32]uint32             `json:"creature_eggs,omitempty"`
 	RuneRandomBoxes map[uint32]RuneRandomBoxSpec  `json:"rune_random_boxes,omitempty"`
@@ -247,6 +260,9 @@ func LoadBoosters(filePath string) (*BoosterCatalog, error) {
 	}
 	if c.Boxes == nil {
 		c.Boxes = map[uint32]BoosterBox{}
+	}
+	if c.LegacyPots == nil {
+		c.LegacyPots = map[uint32]LegacyPot{}
 	}
 	if c.SkinItems == nil {
 		c.SkinItems = map[uint32]SkinStorageItem{}
@@ -293,6 +309,7 @@ func ImportBoosters(a *pvf.Archive) (*BoosterCatalog, error) {
 	cat := &BoosterCatalog{
 		Source:          a.Snapshot(),
 		Boxes:           map[uint32]BoosterBox{},
+		LegacyPots:      map[uint32]LegacyPot{},
 		SkinItems:       map[uint32]SkinStorageItem{},
 		CreatureEggs:    map[uint32]uint32{},
 		RuneRandomBoxes: map[uint32]RuneRandomBoxSpec{},
@@ -525,6 +542,15 @@ func ImportBoosters(a *pvf.Archive) (*BoosterCatalog, error) {
 		hasPkg := hasSection(s.Cells, "[package data]")
 		hasRand := hasSection(s.Cells, "[random item]") || hasSection(s.Cells, "[random]")
 
+		if _, isRune := cat.RuneRandomBoxes[id]; !isRune && !hasSel && !hasBst && !hasPkg && isLegacyPotType(stType) {
+			if pot, ok := parseLegacyPot(stType, s.Cells, eqPaths, stkPaths, classifyEquip); ok {
+				cat.LegacyPots[id] = pot
+				cat.TypeCounts[stType]++
+				cat.BoxTagStats["legacy_pot"]++
+				continue
+			}
+		}
+
 		if !hasSel && !hasBst && !hasPkg {
 			if hasRand && (stType == "[booster]" || stType == "[random]" || stType == "[multi booster]") {
 				cat.BoxTagStats["other:"+stType]++
@@ -586,8 +612,123 @@ func ImportBoosters(a *pvf.Archive) (*BoosterCatalog, error) {
 		}
 		cat.Boxes[id] = box
 	}
+	for id, pot := range cat.LegacyPots {
+		for i := range pot.Pool {
+			if pot.Pool[i].Template != 0 && pot.Pool[i].Kind == "" {
+				if st := stkTypes[pot.Pool[i].Template]; st != "" && st != "[throw]" && st != "[waste]" {
+					pot.Pool[i].StackableType = st
+				}
+			}
+		}
+		cat.LegacyPots[id] = pot
+	}
 
 	return cat, nil
+}
+
+func isLegacyPotType(stType string) bool {
+	switch strings.ToLower(stType) {
+	case "[legacy]",
+		"[upgradable legacy]",
+		"[stackable legacy]",
+		"[apc legacy]",
+		"[multi upgradable legacy]",
+		"[multi upgradable legacy bonus cera]",
+		"[remodel lottery]":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseLegacyPot(stType string, cells []pvf.Token, eqPaths, stkPaths map[uint32]string, classifyEquip func(uint32) boosterEquipMeta) (LegacyPot, bool) {
+	var rawToks []pvf.Token
+	if blks := extractSubBlocks(cells, "[int data]"); len(blks) > 0 {
+		for _, b := range blks {
+			rawToks = append(rawToks, b...)
+		}
+	} else {
+		rawToks = sectionCells(cells, "[int data]")
+	}
+	nums := intValues(rawToks)
+	if len(nums) < 2 {
+		return LegacyPot{}, false
+	}
+
+	lowType := strings.ToLower(stType)
+	stride := 3
+	if lowType == "[legacy]" || lowType == "[apc legacy]" {
+		stride = 2
+		if len(nums)%2 != 0 && len(nums)%3 == 0 {
+			stride = 3
+		}
+	} else {
+		if len(nums)%3 != 0 && len(nums)%2 == 0 {
+			stride = 2
+		}
+	}
+
+	var weighted []BoosterAward
+	var zeroWeight []BoosterAward
+	for i := 0; i+stride-1 < len(nums); i += stride {
+		tplRaw := nums[i]
+		wRaw := nums[i+1]
+		if tplRaw < 0 || wRaw < 0 {
+			continue
+		}
+		tpl := uint32(tplRaw)
+		if tpl != 0 {
+			_, isEq := eqPaths[tpl]
+			_, isStk := stkPaths[tpl]
+			if !isEq && !isStk {
+				continue
+			}
+		}
+		qty := uint32(1)
+		if stride == 3 && nums[i+2] > 0 {
+			qty = uint32(nums[i+2])
+		}
+		aw := BoosterAward{
+			Template: tpl,
+			Quantity: qty,
+			Weight:   uint32(wRaw),
+		}
+		if tpl != 0 {
+			classifyAward(&aw, "", eqPaths, stkPaths, classifyEquip)
+		}
+		if wRaw > 0 {
+			weighted = append(weighted, aw)
+		} else {
+			zeroWeight = append(zeroWeight, aw)
+		}
+	}
+
+	pool := weighted
+	if len(pool) == 0 {
+		for i := range zeroWeight {
+			zeroWeight[i].Weight = 1
+		}
+		pool = zeroWeight
+	}
+	if len(pool) == 0 {
+		return LegacyPot{}, false
+	}
+
+	pot := LegacyPot{
+		Type: stType,
+		Pool: pool,
+	}
+	if gc := sectionCells(cells, "[lottery use cost]"); len(gc) > 0 && gc[0].Type == 0 && gc[0].Value > 0 {
+		pot.GoldCost = uint32(gc[0].Value)
+	}
+	if mc := sectionCells(cells, "[minimum level]"); len(mc) > 0 && mc[0].Type == 0 && mc[0].Value > 0 {
+		pot.MinLevel = clampByteLevel(mc[0].Value)
+	}
+	if fc := sectionCells(cells, "[fix upgrade]"); len(fc) > 0 && fc[0].Type == 0 && fc[0].Value >= 0 {
+		pot.HasFixUp = true
+		pot.FixUpgrade = clampByteLevel(fc[0].Value)
+	}
+	return pot, true
 }
 
 func hasSection(cells []pvf.Token, tag string) bool {

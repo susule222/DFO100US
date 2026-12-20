@@ -2734,7 +2734,7 @@ func main() {
 				if len(plaintext) >= 2 {
 					slot = binary.LittleEndian.Uint16(plaintext)
 				}
-				saved, plan, box, award, destSlot, applied, err := openRuneRandomBox(
+				saved, plan, box, award, destSlot, applied, err := openCmd27Item(
 					context.Background(),
 					characters.Store,
 					lootService,
@@ -2745,11 +2745,8 @@ func main() {
 					nil,
 				)
 				if err != nil {
-					event(map[string]any{"kind": "rune_box_refused", "slot": slot, "reason": err.Error()})
-					code := uint16(4)
-					if err.Error() == "rune bag is full" || err.Error() == "talisman bag is full" {
-						code = 22
-					}
+					code := cmd27ErrorCode(err)
+					event(map[string]any{"kind": "cmd27_pot_refused", "slot": slot, "box": box, "code": code, "reason": err.Error()})
 					if sendPayload(1, 27, protocol.Refusal(code)) != nil {
 						return
 					}
@@ -2757,12 +2754,16 @@ func main() {
 				}
 				saved.WireID = worldState.role.WireID
 				worldState.role = saved
+				if applied {
+					plan = append(plan, worldState.checkTitleBookAfterItemUse(box, 1)...)
+					plan = append(plan, worldState.checkTitleBookServerConditions(context.Background())...)
+				}
 				for _, pkt := range plan {
 					if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
 						return
 					}
 				}
-				event(map[string]any{"kind": "rune_box_settled", "box": box, "award": award, "slot": slot, "dest_slot": destSlot, "applied": applied})
+				event(map[string]any{"kind": "cmd27_pot_settled", "box": box, "award": award, "slot": slot, "dest_slot": destSlot, "applied": applied})
 				continue
 			}
 
