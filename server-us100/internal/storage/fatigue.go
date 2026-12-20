@@ -243,3 +243,40 @@ func (s *Store) SetFatigueExpress(ctx context.Context, account, id int64, day st
 	}
 	return out.displayable(), nil
 }
+
+// RestoreFatigue reduces today's consumed fatigue by amount (clamped to 0) and
+// returns the updated FatigueState for NOTI 36 synchronization.
+func (s *Store) RestoreFatigue(ctx context.Context, account, id int64, day string, limit uint16, amount uint16, now time.Time) (FatigueState, error) {
+	var out FatigueState
+	if limit == 0 {
+		return out, errors.New("zero fatigue limit")
+	}
+	e := s.db.Mutate(func(tx *db100.Tx) error {
+		state, e := rolloverFatigueTx(tx, account, id, day, limit, now)
+		if e != nil {
+			return e
+		}
+		var r fatigueRow
+		if _, e = tx.Get("character_fatigue", idKey(id), &r); e != nil {
+			return e
+		}
+		if r.Used > int(state.Limit) {
+			r.Used = int(state.Limit)
+		}
+		r.Used -= int(amount)
+		if r.Used < 0 {
+			r.Used = 0
+		}
+		r.UpdatedAt = nowStamp()
+		if e = tx.Put("character_fatigue", idKey(id), r); e != nil {
+			return e
+		}
+		state.Used = uint16(r.Used)
+		out = state
+		return nil
+	})
+	if e != nil {
+		return out, e
+	}
+	return out.displayable(), nil
+}

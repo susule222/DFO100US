@@ -122,16 +122,17 @@ func UserInfoAdditionMarkerUS100(actorID uint16, exp uint64) ([]byte, error) {
 // hp/mp pair in the same two slots instead, so one run can tell them apart by
 // what the HUD shows.
 type EntryAdditionBlock struct {
-	Level      uint32 // +0 -> actor+0x50c (u32)
-	Experience uint64 // +4 -> actor+0x510 (u64)
-	Flag12     byte
-	Flag13     byte
-	Flag14     byte
-	Value15    byte
-	Value16    byte
-	Signed17   int8
-	Signed18   int8
-	Value19    uint32
+	Level             uint32 // +0 -> actor+0x50c (u32)
+	Experience        uint64 // +4 -> actor+0x510 (u64)
+	Flag12            byte
+	Flag13            byte
+	Flag14            byte
+	Value15           byte
+	Value16           byte
+	Signed17          int8
+	Signed18          int8
+	Value19           uint32
+	SlotExpansionMask byte
 }
 
 func (b EntryAdditionBlock) bytes() []byte {
@@ -142,6 +143,20 @@ func (b EntryAdditionBlock) bytes() []byte {
 	out[15], out[16] = b.Value15, b.Value16
 	out[17], out[18] = byte(b.Signed17), byte(b.Signed18)
 	binary.LittleEndian.PutUint32(out[19:], b.Value19)
+	return out
+}
+
+// mode3Bytes encodes the 29-byte (0x1d) fixed block read by NOTI 2 mode 3 at
+// 0x14380a4f8..0x14380a502 (`0x149477598`): unlike mode 1 (23B), mode 3 omits
+// Experience from this header (reading it after actorID in 0x143803970) and
+// includes 14 extra status/slot bytes (+11..+25) before Adventurer Fame (+25..+29).
+func (b EntryAdditionBlock) mode3Bytes() []byte {
+	out := make([]byte, 29)
+	binary.LittleEndian.PutUint32(out[0:], b.Level)
+	out[4], out[5], out[6] = b.Flag12, b.Flag13, b.Flag14
+	out[7], out[8] = b.Value15, b.Value16
+	out[9], out[10] = byte(b.Signed17), byte(b.Signed18)
+	binary.LittleEndian.PutUint32(out[25:], b.Value19)
 	return out
 }
 
@@ -366,28 +381,37 @@ func UserInfoAdditionStatsWithSkillsUS100(actorID uint16, block EntryAdditionBlo
 	return UserInfoAdditionWithWornUS224(actorID, block, blob, skills, nil)
 }
 
-func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224) ([]byte, error) {
+func userInfoAdditionHeaderAndGearUS224(mode byte, actorID uint16, blockBytes []byte, exp uint64, blob []byte, slotExpansionMask byte, worn []ActorWornUS224, equippedRunes []uint32) ([]byte, error) {
 	if actorID == 0 || actorID == 0xffff {
 		return nil, fmt.Errorf("invalid addition actor identity")
 	}
 	if len(blob) != EntryStatBlobUS100Size {
 		return nil, fmt.Errorf("stat record is %d bytes, want %d", len(blob), EntryStatBlobUS100Size)
 	}
-	p := append(add16([]byte{1}, 1), 0, 0)
-	p = append(p, block.bytes()...)
+	p := append(add16([]byte{mode}, 1), 0, 0)
+	p = append(p, blockBytes...)
 	p = add16(p, actorID)
 	// 143803970 consumes both halves of experience. The next field is the
-	// length read by 144e6eda0 at offset 38 from the start of the payload.
-	p = binary.LittleEndian.AppendUint64(p, block.Experience)
+	// length read by 144e6eda0 immediately after Experience.
+	p = binary.LittleEndian.AppendUint64(p, exp)
 	p = add32(p, uint32(len(blob)))
 	p = append(p, blob...)
-	p = append(p, 0) // actor status
-	var err error
-	p, err = appendActorWornUS224(p, worn)
+	p = append(p, slotExpansionMask) // [userInfo+0x1d8]: 0x01=SubEquip, 0x02=MagicStone, 0x10=Earring
+	return appendActorWornWithRunesUS224(p, worn, equippedRunes)
+}
+
+func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224) ([]byte, error) {
+	return UserInfoAdditionWithWornAndRunesUS224(actorID, block, blob, skills, worn, nil)
+}
+
+// UserInfoAdditionWithWornAndRunesUS224 encodes NOTI 2 mode 1 including worn items
+// (avatars, equipment, insignia+gems, talismans) and up to 9 socketed rune IDs.
+func UserInfoAdditionWithWornAndRunesUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, equippedRunes []uint32) ([]byte, error) {
+	p, err := userInfoAdditionHeaderAndGearUS224(1, actorID, block.bytes(), block.Experience, blob, block.SlotExpansionMask, worn, equippedRunes)
 	if err != nil {
 		return nil, err
 	}
-	p = append(add16(p, 0), 0) // switching inventory ID and count
+	p = append(add16(p, 0), 0) // switching inventory ID and count (0x143805c40)
 	p = add32(add32(p, 0), 0)
 	p = append(p, 0xff) // unset selected skill tree
 	for _, tree := range skills {
@@ -400,6 +424,38 @@ func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blo
 	p = append(p, 0, 0, 0, 0)   // creature, extended skills and flags
 	p = add32(add32(p, 0), 0)   // empty u32 list and scalar
 	return append(p, 0, 0), nil // final empty list and option byte
+}
+
+// UserInfoInspectMode3US224 encodes NOTI 2 mode 3 (0x1438028b6 -> 0x14380a470)
+// used when inspecting a character ("角色信息") from the town/party popup menu (CMD 8 mode 3).
+// Mode 3 reads a 29-byte fixed header block (mode3Bytes) before actorID and omits Mode 1's
+// 3-byte switching inventory header before the 0x143803050 / 0x143804430 / 0x143803410 sections.
+func UserInfoInspectMode3US224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, clubName string) ([]byte, error) {
+	return UserInfoInspectMode3WithRunesUS224(actorID, block, blob, skills, worn, nil, clubName)
+}
+
+// UserInfoInspectMode3WithRunesUS224 encodes NOTI 2 mode 3 with equipped talisman rune IDs.
+func UserInfoInspectMode3WithRunesUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, equippedRunes []uint32, clubName string) ([]byte, error) {
+	p, err := userInfoAdditionHeaderAndGearUS224(3, actorID, block.mode3Bytes(), block.Experience, blob, block.SlotExpansionMask, worn, equippedRunes)
+	if err != nil {
+		return nil, err
+	}
+	p = add32(add32(p, 0), 0) // 0x14380a7c4, 0x14380a7fe
+	p = append(p, 0xff)       // unset selected skill tree (0x143806530)
+	for _, tree := range skills {
+		p, err = appendEntrySkillTree(p, tree)
+		if err != nil {
+			return nil, err
+		}
+	}
+	p = append(p, 0)                    // creature flag (0x14380a880)
+	p = append(p, make([]byte, 17)...)  // 0x143803050: 3*u32 + 4*u8 + u8(0)
+	p = add32(p, 0)                     // 0x14380a8f6
+	p = append(add16(p, 0), 0, 0, 0, 0) // 0x143804430: u16(0) + u32(0)
+	p = appendWireString(p, clubName, 31)
+	p = append(p, 0, 0)      // 0x143804498, 0x1438044a7
+	p = add32(p, 0)          // 0x14380a910 extra u32 list count
+	return append(p, 0), nil // 0x1438034c9 option byte (0 = open inspect UI)
 }
 
 // EntryStatBlobUS100None is a record whose fields are all zero except the base

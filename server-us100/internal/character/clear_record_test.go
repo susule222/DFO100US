@@ -158,3 +158,53 @@ func TestClearPopulatesRankAndMonsterKillExp(t *testing.T) {
 		t.Fatalf("MonsterKillExp=%+v, want entities (0x101b, 0x103a) each %d", receipt.MonsterKillExp, wantPerKill)
 	}
 }
+
+func TestSaveDungeonDifficultyUnlockChain(t *testing.T) {
+	raw := json.RawMessage(`{"level":100,"experience":0}`)
+	// Normal B (50) < A (60): must NOT unlock Expert.
+	next, unlocked, err := saveDungeonDifficultyUnlock(raw, 22, 0, 50)
+	if err != nil || unlocked != 0 {
+		t.Fatalf("diff=0 rank=50 got unlocked=%d err=%v", unlocked, err)
+	}
+	// Normal A (60) -> Expert (2).
+	next, unlocked, err = saveDungeonDifficultyUnlock(next, 22, 0, 60)
+	if err != nil || unlocked != 2 {
+		t.Fatalf("diff=0 rank=60 got unlocked=%d err=%v, want 2", unlocked, err)
+	}
+	// Expert A (60) < S (80): must NOT unlock Master.
+	next, unlocked, err = saveDungeonDifficultyUnlock(next, 22, 1, 60)
+	if err != nil || unlocked != 0 {
+		t.Fatalf("diff=1 rank=60 got unlocked=%d err=%v", unlocked, err)
+	}
+	// Expert S (80) -> Master (3).
+	next, unlocked, err = saveDungeonDifficultyUnlock(next, 22, 1, 80)
+	if err != nil || unlocked != 3 {
+		t.Fatalf("diff=1 rank=80 got unlocked=%d err=%v, want 3", unlocked, err)
+	}
+	// Master S (80) < SSS (99): must NOT unlock King.
+	next, unlocked, err = saveDungeonDifficultyUnlock(next, 22, 2, 80)
+	if err != nil || unlocked != 0 {
+		t.Fatalf("diff=2 rank=80 got unlocked=%d err=%v", unlocked, err)
+	}
+	// Master SSS (99) -> King (4).
+	next, unlocked, err = saveDungeonDifficultyUnlock(next, 22, 2, 99)
+	if err != nil || unlocked != 4 {
+		t.Fatalf("diff=2 rank=99 got unlocked=%d err=%v, want 4", unlocked, err)
+	}
+	// King SSS (99) -> Slayer (5).
+	next, unlocked, err = saveDungeonDifficultyUnlock(next, 22, 3, 99)
+	if err != nil || unlocked != 5 {
+		t.Fatalf("diff=3 rank=99 got unlocked=%d err=%v, want 5", unlocked, err)
+	}
+	// Lower clear never downgrades Slayer (5).
+	_, unlocked, err = saveDungeonDifficultyUnlock(next, 22, 0, 80)
+	if err != nil || unlocked != 0 {
+		t.Fatalf("repeat lower clear unlocked=%d err=%v, want 0", unlocked, err)
+	}
+	var fields struct {
+		DungeonClearStates map[string]byte `json:"dungeon_clear_states"`
+	}
+	if err := json.Unmarshal(next, &fields); err != nil || fields.DungeonClearStates["22"] != 5 {
+		t.Fatalf("expected persisted state 5 for dungeon 22, got %+v err=%v", fields, err)
+	}
+}

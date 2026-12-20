@@ -25,7 +25,12 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		}
 		// The staged material remains on the ground until picked up. Never
 		// pay ordinary clear EXP, FP, cards, quest credit or simulator coins.
-		return w.legacyDungeonResult("wisdom")
+		plan, err := w.legacyDungeonResult("wisdom")
+		if err != nil {
+			return nil, err
+		}
+		plan = append(plan, w.onPassWisdomClear(time.Now())...)
+		return plan, nil
 	}
 	if w == nil || w.activeDungeon == nil || !w.activeDungeon.Completed() || !w.completionSent {
 		return nil, fmt.Errorf("result before committed boss completion")
@@ -132,6 +137,11 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	w.role, w.level = role, experience[0]
 	plan := []outboundPacket{{"dungeon_play_result", 0, 34, notice}, {"dungeon_clear_experience", 0, 37, experience}, {"dungeon_clear_reward", 0, 35, reward}}
 	if w.level > previousLevel {
+		if w.characters != nil {
+			if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
+				plan = append(plan, outboundPacket{"clear_levelup_skills_updated", 0, 19, skillsBody})
+			}
+		}
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
 		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	}
@@ -144,7 +154,24 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	}
 	plan = append(plan, w.onSummerDungeonClear(ctx, time.Now(), previousLevel)...)
 	w.onLotusProperClear(ctx, time.Now(), previousLevel)
-	plan = append(plan, w.onActivityClear(ctx)...)
+	clearSummary := dungeonClearSummary{
+		DungeonID:  w.activeDungeon.Definition.ID,
+		Difficulty: w.activeDungeon.Difficulty,
+		Rank:       receipt.Rank,
+		Grade:      receipt.Grade,
+		ElapsedMS:  receipt.Elapsed,
+		AllClear:   receipt.AllClear,
+	}
+	if receipt.UnlockedDifficultyState > 1 && w.dungeons != nil {
+		if permBody, err := protocol.DungeonPermissionUS([]protocol.DungeonPermissionRow{{
+			ID:    clearSummary.DungeonID,
+			State: receipt.UnlockedDifficultyState,
+		}}); err == nil {
+			plan = append(plan, outboundPacket{"dungeon_permission_updated", 0, 5, permBody})
+		}
+	}
+	plan = append(plan, w.onActivityClearWithResult(ctx, clearSummary)...)
+	plan = append(plan, w.checkTitleBookAfterDungeonResult(clearSummary)...)
 	clearExp := uint64(receipt.Base) + uint64(receipt.Score) + uint64(receipt.NeoExperience) + uint64(receipt.GrowthExperience) + uint64(receipt.MonsterExperience)
 	plan = append(plan, w.onAdventureDungeonClear(ctx, clearExp, time.Now())...)
 	return plan, nil

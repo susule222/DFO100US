@@ -150,3 +150,66 @@ func TestLegacyPassClearRequiresAssignedSourceAndExactDungeon(t *testing.T) {
 		t.Fatal("obsolete source could credit a dungeon ID as XP")
 	}
 }
+
+func TestLegacyPassClearRankRequirements(t *testing.T) {
+	// Event 802 DungeonClear_rankS requires rank >= 80 (S/SS/SSS).
+	r802 := catalog.LegacyPassRules{
+		Event: 802,
+		Levels: []catalog.LegacyPassLevel{
+			{Level: 1}, {Level: 2, XP: 100},
+		},
+		Missions: []catalog.LegacyPassMission{
+			{Group: blitzDaily, ID: 2, Kind: "DungeonClear_rankS", Target: 2, XP: 100},
+		},
+	}
+	var p802 LegacyPassProgress
+	if err := p802.Bind(r802, 9); err != nil {
+		t.Fatal(err)
+	}
+	assigned802 := []LegacyPassAssignment{{blitzDaily, 2, "today"}}
+	if err := p802.CreditDungeonClear(r802, 9, assigned802, "week", LegacyPassClear{DungeonID: 3, Rank: 60}); err != nil {
+		t.Fatal(err)
+	}
+	if got := p802.Missions[blitzDaily+"/today/2"].Count; got != 0 {
+		t.Fatalf("rank 60 unexpectedly credited DungeonClear_rankS: %d", got)
+	}
+	for _, rk := range []byte{DungeonRankS, DungeonRankSSS} {
+		if err := p802.CreditDungeonClear(r802, 9, assigned802, "week", LegacyPassClear{DungeonID: 3, Rank: rk}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := p802.Missions[blitzDaily+"/today/2"].Count; got != 2 {
+		t.Fatalf("expected 2 credits for S/SSS ranks, got %d", got)
+	}
+
+	// Event 516 sss_rank_clear requires rank >= 99 (SSS).
+	r516 := catalog.LegacyPassRules{
+		Event: 516,
+		Levels: []catalog.LegacyPassLevel{
+			{Level: 1}, {Level: 2, XP: 600},
+		},
+		Missions: []catalog.LegacyPassMission{
+			{Group: catalog.AradRoyalMissionGroup, ID: 9, Kind: "sss_rank_clear", Target: 1, XP: 600},
+		},
+	}
+	var p516 LegacyPassProgress
+	if err := p516.Unlock(r516, AradRoyalTrack); err != nil {
+		t.Fatal(err)
+	}
+	p516.RoyalCharacterID = 9
+	assigned516 := []LegacyPassAssignment{{catalog.AradRoyalMissionGroup, 9, "season"}}
+	for _, rk := range []byte{60, DungeonRankS, DungeonRankSS} {
+		if err := p516.CreditDungeonClear(r516, 9, assigned516, "week", LegacyPassClear{DungeonID: 3, Rank: rk}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := p516.Missions[catalog.AradRoyalMissionGroup+"/season/9"].Count; got != 0 || p516.XP != 0 {
+		t.Fatalf("non-SSS rank unexpectedly credited sss_rank_clear: %+v", p516)
+	}
+	if err := p516.CreditDungeonClear(r516, 9, assigned516, "week", LegacyPassClear{DungeonID: 3, Rank: DungeonRankSSS}); err != nil {
+		t.Fatal(err)
+	}
+	if got := p516.Missions[catalog.AradRoyalMissionGroup+"/season/9"].Count; got != 1 || p516.XP != 600 {
+		t.Fatalf("SSS rank did not credit sss_rank_clear: %+v", p516)
+	}
+}

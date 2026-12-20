@@ -193,3 +193,104 @@ func TestActorWornCombatModifiersAndStatusRefreshUS224(t *testing.T) {
 		t.Fatalf("SortLocked byte=%d want=1", modRaw[sortLockOffset])
 	}
 }
+
+func TestUserInfoInspectMode3US224Layout(t *testing.T) {
+	var stats [EntryStatBlobUS100Size]byte
+	worn := []ActorWornUS224{
+		{Slot: 12, Template: 100350001, Durability: 35, Upgrade: 10},
+		{Slot: 7, Template: 42613, Avatar: true},
+	}
+	m3, err := UserInfoInspectMode3US224(20032, EntryAdditionBlock{Level: 100, Experience: 99999, Value19: 15420}, stats[:], [2][]EntrySkill{}, worn, "CrimsonGunClub")
+	if err != nil {
+		t.Fatalf("UserInfoInspectMode3US224: %v", err)
+	}
+	stamped := WithUserInfoContext(m3, [2]byte{1, 20})
+	if stamped[0] != 3 || binary.LittleEndian.Uint16(stamped[1:3]) != 1 || stamped[3] != 1 || stamped[4] != 20 {
+		t.Fatalf("Mode 3 header mismatch: %x", stamped[:5])
+	}
+	// Mode 3 reads 29B fixed header block (5..34), then u16 actorID (34..36), u64 exp (36..44), u32 statLen (44..48).
+	if gotFame := binary.LittleEndian.Uint32(stamped[30:34]); gotFame != 15420 {
+		t.Fatalf("Mode 3 fame=%d want=15420", gotFame)
+	}
+	if binary.LittleEndian.Uint16(stamped[34:36]) != 20032 {
+		t.Fatalf("Mode 3 actorID=%d want=20032", binary.LittleEndian.Uint16(stamped[34:36]))
+	}
+	if gotExp := binary.LittleEndian.Uint64(stamped[36:44]); gotExp != 99999 {
+		t.Fatalf("Mode 3 exp=%d want=99999", gotExp)
+	}
+	if gotBlobLen := binary.LittleEndian.Uint32(stamped[44:48]); gotBlobLen != EntryStatBlobUS100Size {
+		t.Fatalf("Mode 3 statLen=%d want=%d", gotBlobLen, EntryStatBlobUS100Size)
+	}
+	// Mode 3 omits Mode 1's 3-byte switching inventory header: verify delta against exact section sizes.
+	// Prefix up to end of statBlob + status(1) = 5(hdr) + 29(block) + 2(actor) + 8(exp) + 4(len) + 89(blob) + 1(status) = 138.
+	// Worn: 1(count) + 99(weapon) + 107(avatar) + 13(appendActorWornUS224 shared tail) = 220.
+	// Tail: 8(2*u32) + 1(0xff) + 2(2*treeCount=0) + 1(creatureFlag) + 17(0x143803050) +
+	//       4(u32) + 6(0x143804430 hdr) + 4(strLen) + 14("CrimsonGunClub") + 2(u8+u8) + 4(u32) + 1(u8) = 64.
+	wantLen := 138 + 220 + 64
+	if len(stamped) != wantLen {
+		t.Fatalf("Mode 3 length=%d want=%d", len(stamped), wantLen)
+	}
+	if !bytes.Contains(stamped, []byte("CrimsonGunClub")) {
+		t.Fatalf("Mode 3 missing clubName string")
+	}
+}
+
+func TestActorWornWithInsigniaGemsTalismansAndRunes(t *testing.T) {
+	var stats [EntryStatBlobUS100Size]byte
+	gems := [FlagGemSocketCount]uint32{90053, 90023, 90033, 90073}
+	worn := []ActorWornUS224{
+		{Slot: 31, Template: 100380058, Upgrade: 7, FlagGems: gems},
+		{Slot: 33, Template: 100400736, RuneSockets: [3]byte{1, 3, 5}},
+		{Slot: 34, Template: 100400737, RuneSockets: [3]byte{1, 3, 5}},
+		{Slot: 35, Template: 100400738, RuneSockets: [3]byte{1, 3, 5}},
+	}
+	runes := []uint32{
+		10329448, 10329456, 10329452,
+		10329448, 10329456, 10329452,
+		10329448, 10329456, 10329452,
+		99999999, // extra 10th rune must be capped at 9
+	}
+
+	m1Base, err := UserInfoAdditionWithWornUS224(20032, EntryAdditionBlock{Level: 100}, stats[:], [2][]EntrySkill{}, worn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1Runes, err := UserInfoAdditionWithWornAndRunesUS224(20032, EntryAdditionBlock{Level: 100}, stats[:], [2][]EntrySkill{}, worn, runes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m1Runes) != len(m1Base)+9*4 {
+		t.Fatalf("Mode 1 with 9 runes len=%d, want %d (+36 bytes)", len(m1Runes), len(m1Base)+9*4)
+	}
+
+	m3Base, err := UserInfoInspectMode3US224(20032, EntryAdditionBlock{Level: 100}, stats[:], [2][]EntrySkill{}, worn, "TestClub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m3Runes, err := UserInfoInspectMode3WithRunesUS224(20032, EntryAdditionBlock{Level: 100}, stats[:], [2][]EntrySkill{}, worn, runes, "TestClub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m3Runes) != len(m3Base)+9*4 {
+		t.Fatalf("Mode 3 with 9 runes len=%d, want %d (+36 bytes)", len(m3Runes), len(m3Base)+9*4)
+	}
+
+	wantGems, ok := EncodeFlagGems(gems)
+	if !ok {
+		t.Fatal("EncodeFlagGems returned false")
+	}
+	if !bytes.Contains(m3Runes, wantGems[:]) {
+		t.Fatalf("Mode 3 missing encoded FlagGems %x", wantGems)
+	}
+	var wantRuneSeq [1 + 9*4]byte
+	wantRuneSeq[0] = 9
+	for i := 0; i < 9; i++ {
+		binary.LittleEndian.PutUint32(wantRuneSeq[1+i*4:], runes[i])
+	}
+	if !bytes.Contains(m3Runes, wantRuneSeq[:]) {
+		t.Fatalf("Mode 3 missing encoded 9-rune vector %x", wantRuneSeq)
+	}
+	if bytes.Contains(m3Runes, []byte{0x7f, 0x96, 0x98, 0x00}) { // 99999999 must not appear
+		t.Fatalf("Mode 3 included >9 rune")
+	}
+}

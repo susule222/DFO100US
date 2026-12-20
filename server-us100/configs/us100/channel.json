@@ -11,7 +11,8 @@
     "[stormpass]": "Storm Pass",
     "[Alfhlyra]": "Alfhlyra",
     "[north_myre]": "North Myre",
-    "[elven_guard]": "Elven Guard"
+    "[elven_guard]": "Elven Guard",
+    "[AvatarMarket]": "Avatar Market"
   },
   "Dungeons": {
     "[elven_guard]": [
@@ -125,7 +126,28 @@
       "Type": 22,
       "Area": "[elven_guard]",
       "SourceValues": [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    },
+    {
+      "ID": 90,
+      "Name": "Avatar Market 1",
+      "Type": 70,
+      "Area": "[AvatarMarket]",
+      "SourceValues": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    },
+    {
+      "ID": 71,
+      "Name": "Arena Season6 1",
+      "Type": 8,
+      "Area": "[none]",
+      "SourceValues": [0, 29, 0, 1, 1, 110, 0, 0, 0, 0, 0]
+    },
+    {
+      "ID": 72,
+      "Name": "Free Arena 1",
+      "Type": 13,
+      "Area": "[none]",
+      "SourceValues": [0, 29, 4, 1, 1, 110, 0, 0, 0, 0, 0]
     }
   ],
-  "CompatibilityNote": "US100 v2.24.0.124 regional channel list: Type 22 passes vtable+0x30 (0x143a563a0), vtable+0x20 (0x143005480) -> Tab 0 Regional Channels, and native auto-entry eligibility. ASCII names match client CP437 MultiByteToWideChar in 0x144f1d5e0."
+  "CompatibilityNote": "US100 v2.24.0.124 regional channel list: Type 22 passes vtable+0x30 (0x143a563a0), vtable+0x20 (0x143005480) -> Tab 0 Regional Channels, and native auto-entry eligibility. Type 8 (CHANNEL_INTEGRATED_PVP) and Type 13 (CHANNEL_INTEGRATED_FREEPVP) populate Tab 3 Arena Season 6. ASCII names match client CP437 MultiByteToWideChar in 0x144f1d5e0."
 }

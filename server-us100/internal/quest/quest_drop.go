@@ -1,8 +1,8 @@
 package quest
 
 import (
-	"crypto/sha256"
 	"context"
+	"crypto/sha256"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
@@ -59,7 +59,7 @@ func (s *Service) QuestDropsForPassiveObject(ctx context.Context, role storage.C
 func (s *Service) evaluateQuestDrops(ctx context.Context, role storage.Character, run *dungeon.Session, rules []QuestDropRule, pending map[uint32]uint32, salt uint64) ([]QuestDropAward, error) {
 	var inDungeon []QuestDropRule
 	for _, r := range rules {
-		if r.Dungeon == run.Definition.ID && int32(run.Difficulty) >= r.MinDifficulty {
+		if r.Dungeon == run.Definition.ID && meetsQuestDifficulty(run, r.MinDifficulty) {
 			inDungeon = append(inDungeon, r)
 		}
 	}

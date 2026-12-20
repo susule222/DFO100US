@@ -178,13 +178,27 @@ func (w *worldSession) selectWisdomEntry(r protocol.DungeonSelection, permit wis
 	if r.SSO != 0 || (r.Extra16 != 0 && r.Extra16 != 65535) || r.Extra32 != 0 || r.Tail0 != 0 || r.Tail1 != 0 {
 		return nil, nil, fmt.Errorf("unsupported Wisdom ordinary selection envelope")
 	}
+	if (w.soloPartyReady || w.hasAIParty()) && r.Party == 1 {
+		r.Party = 65535
+	}
 	e := w.wisdom.entry
 	run, start, err := prepareWisdomReplayRoom(e.catalog, e.spec, r, w.level)
 	if err != nil {
 		return nil, nil, err
 	}
+	if w.hasAIParty() {
+		w.setTownAIView(false, 0, 0)
+		w.aiState().leaderActor = 0
+		seed, serr := randomSeed()
+		if serr != nil {
+			return nil, nil, serr
+		}
+		if start, err = protocol.StartMapUS100(protocol.StartMapState{Position: run.Maze.Start, Seed: seed, Map: run.Room.Map, Monsters: w.appendAIAlliesForRoom(run.Monsters)}); err != nil {
+			return nil, nil, err
+		}
+	}
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
-	if w.soloPartyBootstrap {
+	if w.soloPartyBootstrap || w.hasAIParty() {
 		party, err := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
 		if err != nil {
 			return nil, nil, err

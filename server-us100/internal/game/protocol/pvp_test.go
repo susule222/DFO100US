@@ -1,0 +1,121 @@
+package protocol
+
+import (
+	"encoding/binary"
+	"testing"
+)
+
+func TestDecodeMakePvPRoomRequest(t *testing.T) {
+	name := "AI Duel"
+	buf := make([]byte, 0, 32)
+	buf = append(buf, 0)
+	var u32 [4]byte
+	binary.LittleEndian.PutUint32(u32[:], uint32(len(name)))
+	buf = append(buf, u32[:]...)
+	buf = append(buf, name...)
+	var u16 [2]byte
+	binary.LittleEndian.PutUint16(u16[:], 50000)
+	buf = append(buf, u16[:]...)
+	buf = append(buf, 0, 2, 1)
+
+	req, err := DecodeMakePvPRoomRequest(buf)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if req.Name != name || req.MapIndex != 50000 || req.RoomType != 2 || req.ArcadeDifficulty != 1 {
+		t.Fatalf("unexpected decoded request: %+v", req)
+	}
+}
+
+func TestEncodePvPRoomInfoNoti(t *testing.T) {
+	var seats [8]PvPSeat
+	seats[0] = PvPSeat{State: 1, ActorID: 42}
+	body := EncodePvPRoomInfoNoti([]PvPRoomInfo{{
+		RoomID:            1,
+		UseDefaultName:    false,
+		Name:              "Arena AI",
+		MaxUsers:          2,
+		State:             0,
+		MapIndex:          DefaultPvPMapIndex,
+		GameMode:          PvPModeArcadeAI,
+		Seats:             seats,
+		ExtraFlag:         0,
+		ArcadeStageOrDiff: 0,
+	}})
+	// 2 (count) + 2 (id) + 1 (flag) + 4 (len) + 8 (name) + 1 + 1 + 2 + 1 + 24 (seats) + 1 + 4 = 51
+	if len(body) != 51 {
+		t.Fatalf("got len %d, want 51", len(body))
+	}
+	if binary.LittleEndian.Uint16(body[0:2]) != 1 {
+		t.Fatalf("room count mismatch")
+	}
+	if binary.LittleEndian.Uint16(body[2:4]) != 1 {
+		t.Fatalf("room id mismatch")
+	}
+	if body[4] != 0 || binary.LittleEndian.Uint32(body[5:9]) != 8 || string(body[9:17]) != "Arena AI" {
+		t.Fatalf("room name encoding mismatch")
+	}
+	if body[17] != 2 || body[18] != 0 || binary.LittleEndian.Uint16(body[19:21]) != 50000 || body[21] != PvPModeArcadeAI {
+		t.Fatalf("room header mismatch")
+	}
+	if body[22] != 1 || binary.LittleEndian.Uint16(body[23:25]) != 42 {
+		t.Fatalf("seat 0 mismatch")
+	}
+}
+
+func TestPvPRecordAndAPCMatchingEncoders(t *testing.T) {
+	rec := EncodePvPRecordNoti(PvPRecord{Wins: 3, Losses: 1, RP: 850, Grade: 2, PvPExp: 120, WinStreak: 2})
+	if len(rec) != 21 {
+		t.Fatalf("record len=%d want 21", len(rec))
+	}
+	if binary.LittleEndian.Uint32(rec[8:12]) != 850 || rec[12] != 2 {
+		t.Fatalf("record field mismatch")
+	}
+	apc := EncodeAPCMatchingDataNoti(800, true)
+	if len(apc) != 5 || binary.LittleEndian.Uint32(apc[0:4]) != 800 || apc[4] != 1 {
+		t.Fatalf("apc matching data mismatch: %x", apc)
+	}
+	ackZero := EncodeRequestIntegratedMatchingAck(0, 0)
+	if len(ackZero) != 12 || ackZero[0] != 1 {
+		t.Fatalf("integrated matching zero ack mismatch: %x", ackZero)
+	}
+	ackMode := EncodeRequestIntegratedMatchingAck(1, 2)
+	if len(ackMode) != 4 || ackMode[0] != 1 || ackMode[1] != 1 || binary.LittleEndian.Uint16(ackMode[2:4]) != 2 {
+		t.Fatalf("integrated matching mode ack mismatch: %x", ackMode)
+	}
+	chAck := EncodePvPChannelInfoAck(900, []PvPChannelOccupancy{{ChannelID: 71, CurUsers: 12, MaxUsers: 300}})
+	if len(chAck) != 18 || chAck[0] != 1 || binary.LittleEndian.Uint32(chAck[1:5]) != 900 || chAck[5] != 1 {
+		t.Fatalf("channel info ack mismatch: %x", chAck)
+	}
+}
+
+func TestDecodeAPCPvPPackets(t *testing.T) {
+	startBuf := make([]byte, 13)
+	binary.LittleEndian.PutUint32(startBuf[0:4], 1296)
+	binary.LittleEndian.PutUint32(startBuf[4:8], 0)
+	startBuf[8] = 2
+	binary.LittleEndian.PutUint32(startBuf[9:13], 800)
+	st, err := DecodeAPCPvPStartRequest(startBuf)
+	if err != nil || st.AICharIndex != 1296 || st.GrowType != 2 || st.BaseRP != 800 {
+		t.Fatalf("start decode mismatch: %+v err=%v", st, err)
+	}
+
+	resBuf := []byte{0, 0, 75, 1, 0x20, 0x03, 0, 0}
+	res, err := DecodeAPCPvPResultRequest(resBuf)
+	if err != nil || res.ResultCode != 0 || res.PlayerHPPercent != 75 || res.APCRP != 800 {
+		t.Fatalf("result decode mismatch: %+v err=%v", res, err)
+	}
+
+	rndBuf := make([]byte, 13)
+	rndBuf[0] = 1
+	binary.LittleEndian.PutUint32(rndBuf[1:5], 1201)
+	rndBuf[5] = 2
+	rndBuf[6] = 5
+	binary.LittleEndian.PutUint32(rndBuf[7:11], 45)
+	rndBuf[11] = 0
+	rndBuf[12] = 1
+	rnd, err := DecodeArcadeRoundInfoRequest(rndBuf)
+	if err != nil || rnd.WinFlag != 1 || rnd.AICharIndex != 1201 || rnd.RoundNum != 2 || rnd.MaxRound != 5 || rnd.ElapsedSec != 45 {
+		t.Fatalf("round decode mismatch: %+v err=%v", rnd, err)
+	}
+}

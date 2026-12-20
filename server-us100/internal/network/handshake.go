@@ -3,6 +3,7 @@ package network
 import (
 	"dfolan/internal/game/dnfpb"
 	"dfolan/internal/game/wire"
+	"encoding/binary"
 	"fmt"
 	"time"
 )
@@ -61,6 +62,10 @@ func RegisterDefaultHandshake(r *Router, nowFn func() time.Time) {
 		return s.Send(KindCmd, dnfpb.CmdPrecheck, BuildPrecheckAck())
 	})
 	r.HandleCmd(dnfpb.CmdLogin, func(s *Session, pkt Packet) error {
-		return s.Send(KindCmd, dnfpb.CmdLogin, BuildLoginAck(nowFn()))
+		ack := BuildLoginAck(nowFn())
+		if len(ack) >= 8 {
+			s.SetLoginCipherKey(binary.LittleEndian.Uint32(ack[4:8]))
+		}
+		return s.Send(KindCmd, dnfpb.CmdLogin, ack)
 	})
 }

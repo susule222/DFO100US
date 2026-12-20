@@ -1199,6 +1199,164 @@ def battle_pass_state(username=None):
     return out
 
 
+def default_ai_policy(preset='default'):
+    if preset == 'max':
+        return {
+            'version': 1,
+            'auction': {
+                'enabled': True,
+                'target_listings': 20000,
+                'max_per_template': 10,
+                'buy_player_offers': True,
+                'buy_max_price_pct': 120,
+                'bot_turnover_enabled': True,
+            },
+            'town': {
+                'enabled': True,
+                'area_population': 20,
+                'movement_enabled': True,
+                'max_moving_per_tick': 5,
+                'min_level': 20,
+                'max_level': 100,
+            },
+        }
+    if preset == 'lively':
+        return {
+            'version': 1,
+            'auction': {
+                'enabled': True,
+                'target_listings': 2000,
+                'max_per_template': 5,
+                'buy_player_offers': True,
+                'buy_max_price_pct': 120,
+                'bot_turnover_enabled': True,
+            },
+            'town': {
+                'enabled': True,
+                'area_population': 15,
+                'movement_enabled': True,
+                'max_moving_per_tick': 4,
+                'min_level': 20,
+                'max_level': 100,
+            },
+        }
+    return {
+        'version': 1,
+        'auction': {
+            'enabled': True,
+            'target_listings': 520,
+            'max_per_template': 2,
+            'buy_player_offers': True,
+            'buy_max_price_pct': 120,
+            'bot_turnover_enabled': True,
+        },
+        'town': {
+            'enabled': True,
+            'area_population': 5,
+            'movement_enabled': True,
+            'max_moving_per_tick': 2,
+            'min_level': 20,
+            'max_level': 100,
+        },
+    }
+
+
+def _normalize_ai_policy(raw):
+    out = default_ai_policy('default')
+    if not isinstance(raw, dict):
+        return out
+    auc = raw.get('auction')
+    if isinstance(auc, dict):
+        if 'enabled' in auc:
+            out['auction']['enabled'] = bool(auc['enabled'])
+        if 'target_listings' in auc:
+            out['auction']['target_listings'] = max(0, min(20000, int(auc['target_listings'])))
+        if 'max_per_template' in auc:
+            out['auction']['max_per_template'] = max(1, min(50, int(auc['max_per_template'])))
+        if 'buy_player_offers' in auc:
+            out['auction']['buy_player_offers'] = bool(auc['buy_player_offers'])
+        if 'buy_max_price_pct' in auc:
+            out['auction']['buy_max_price_pct'] = max(80, min(200, int(auc['buy_max_price_pct'])))
+        if 'bot_turnover_enabled' in auc:
+            out['auction']['bot_turnover_enabled'] = bool(auc['bot_turnover_enabled'])
+    town = raw.get('town')
+    if isinstance(town, dict):
+        if 'enabled' in town:
+            out['town']['enabled'] = bool(town['enabled'])
+        if 'area_population' in town:
+            out['town']['area_population'] = max(0, min(30, int(town['area_population'])))
+        if 'movement_enabled' in town:
+            out['town']['movement_enabled'] = bool(town['movement_enabled'])
+        if 'max_moving_per_tick' in town:
+            out['town']['max_moving_per_tick'] = max(1, min(8, int(town['max_moving_per_tick'])))
+        if 'min_level' in town:
+            out['town']['min_level'] = max(1, min(100, int(town['min_level'])))
+        if 'max_level' in town:
+            out['town']['max_level'] = max(1, min(100, int(town['max_level'])))
+    return out
+
+
+def load_ai_policy(directory=None):
+    directory = DATA if directory is None else directory
+    p = directory / 'ai_policy.json'
+    if not p.is_file():
+        return default_ai_policy('default'), False
+    try:
+        raw = read(p)
+        out = _normalize_ai_policy(raw)
+        if out['town']['min_level'] > out['town']['max_level']:
+            out['town']['max_level'] = out['town']['min_level']
+        return out, True
+    except (OSError, ValueError, TypeError):
+        return default_ai_policy('default'), False
+
+
+def save_ai_policy(policy, directory=None):
+    directory = DATA if directory is None else directory
+    if not isinstance(policy, dict):
+        raise ValueError('无效的 AI 配置格式')
+    auc = policy.get('auction') or {}
+    town = policy.get('town') or {}
+    try:
+        min_lv = int(town.get('min_level', 20))
+        max_lv = int(town.get('max_level', 100))
+    except (TypeError, ValueError):
+        raise ValueError('城镇 AI 等级范围必须是整数')
+    if min_lv < 1 or max_lv > 100 or min_lv > max_lv:
+        raise ValueError('城镇 AI 等级范围无效：最低等级需 ≤ 最高等级（1..100）')
+    payload = _normalize_ai_policy(policy)
+    payload['version'] = 1
+    atomic(directory / 'ai_policy.json', payload)
+    return directory / 'ai_policy.json'
+
+
+def auction_market_stats():
+    tables = _load_db_tables()
+    offers = tables.get('us224_town_auction_offers', {}) or {}
+    now = int(time.time())
+    bot_count = 0
+    player_count = 0
+    categories = {}
+    for row in offers.values():
+        if not isinstance(row, dict):
+            continue
+        exp = int(row.get('expires_at', 0) or 0)
+        if exp > 0 and exp <= now:
+            continue
+        if row.get('is_bot'):
+            bot_count += 1
+            cat = int(row.get('category', 0) or 0)
+            categories[cat] = categories.get(cat, 0) + 1
+        else:
+            player_count += 1
+    return {
+        'total': bot_count + player_count,
+        'bot': bot_count,
+        'player': player_count,
+        'categories': categories,
+    }
+
+
 def client_up():
     return any(str(p.info['name']).lower()=='dfo.exe' for p in psutil.process_iter(['name']))
 

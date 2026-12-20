@@ -214,6 +214,12 @@ func TestExtendedEventCurrenciesMigrateToSpace2ASlots8To10(t *testing.T) {
 	if slot, ok := AradAdventureSpace2ASlot(50061818); !ok || slot != 11 {
 		t.Fatalf("AradAdventureSpace2ASlot(50061818) = (%d, %v), want (11, true)", slot, ok)
 	}
+	if slot, ok := AradAdventureSpace2ASlot(50009127); !ok || slot != 12 {
+		t.Fatalf("AradAdventureSpace2ASlot(50009127) = (%d, %v), want (12, true)", slot, ok)
+	}
+	if slot, ok := AradAdventureSpace2ASlot(50009126); !ok || slot != 13 {
+		t.Fatalf("AradAdventureSpace2ASlot(50009126) = (%d, %v), want (13, true)", slot, ok)
+	}
 	want := map[uint32]uint32{
 		10335315: 100, // slot 8
 		50061226: 10,  // slot 9

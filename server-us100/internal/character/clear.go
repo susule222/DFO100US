@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 )
 
@@ -23,8 +24,9 @@ type ClearReceipt struct {
 	MonsterExperience uint32
 	RankExperience    [4]uint32               `json:"rank_experience,omitempty"`
 	MonsterKillExp    []protocol.MonsterKillExp `json:"monster_kill_exp,omitempty"`
-	NeoExperience     uint32                  `json:"neo_experience,omitempty"`
-	GrowthExperience  uint32                  `json:"growth_experience,omitempty"`
+	NeoExperience           uint32                  `json:"neo_experience,omitempty"`
+	GrowthExperience        uint32                  `json:"growth_experience,omitempty"`
+	UnlockedDifficultyState byte                    `json:"unlocked_difficulty_state,omitempty"`
 }
 
 func (s *ProgressionService) Clear(ctx context.Context, role storage.Character, run *dungeon.Session, rank byte, now time.Time) (storage.Character, ClearReceipt, bool, error) {
@@ -52,7 +54,11 @@ func (s *ProgressionService) Clear(ctx context.Context, role storage.Character, 
 	}
 	expMult := s.expMultiplier(ctx, role, now, !run.Definition.NoFatigue)
 	saved, applied, e := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, s.Catalog.Source.Checksum, key, s.Rules.Model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
-		gain, e := progression.DungeonClear(s.Catalog, run.Definition, 0, rank)
+		diff := run.Difficulty
+		if int(diff) >= len(s.Catalog.DifficultyRates) {
+			diff = 0
+		}
+		gain, e := progression.DungeonClear(s.Catalog, run.Definition, diff, rank)
 		if e != nil {
 			return nil, nil, e
 		}
@@ -99,6 +105,10 @@ func (s *ProgressionService) Clear(ctx context.Context, role storage.Character, 
 		if e != nil {
 			return nil, nil, e
 		}
+		state, unlockedState, e := saveDungeonDifficultyUnlock(state, run.Definition.ID, diff, rank)
+		if e != nil {
+			return nil, nil, e
+		}
 		next.State = state
 		all := true
 		for _, room := range run.Maze.Rooms {
@@ -123,8 +133,9 @@ func (s *ProgressionService) Clear(ctx context.Context, role storage.Character, 
 			MonsterExperience: uint32(monsterTotal),
 			RankExperience:    rankExp,
 			MonsterKillExp:    killExp,
-			NeoExperience:     neoBonus,
-			GrowthExperience:  growthBonus,
+			NeoExperience:           neoBonus,
+			GrowthExperience:        growthBonus,
+			UnlockedDifficultyState: unlockedState,
 		})
 		return next.State, outcome, e
 	})
@@ -173,6 +184,62 @@ func saveClearRecord(raw json.RawMessage, dungeonID, elapsed uint32) (json.RawMe
 	fields["dungeon_best_times"], _ = json.Marshal(records)
 	out, err := json.Marshal(fields)
 	return out, best, improved, err
+}
+
+func saveDungeonDifficultyUnlock(raw json.RawMessage, dungeonID uint32, difficulty, rank byte) (json.RawMessage, byte, error) {
+	if dungeonID == 0 {
+		return raw, 0, nil
+	}
+	var candidate byte
+	switch difficulty {
+	case 0: // Normal A+ -> Expert (2)
+		if rank >= 60 {
+			candidate = 2
+		}
+	case 1: // Expert S+ -> Master (3)
+		if rank >= 80 {
+			candidate = 3
+		}
+	case 2: // Master SSS -> King (4)
+		if rank >= 99 {
+			candidate = 4
+		}
+	case 3: // King SSS -> Slayer (5)
+		if rank >= 99 {
+			candidate = 5
+		}
+	}
+	if candidate == 0 {
+		return raw, 0, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, 0, err
+	}
+	states := map[string]byte{}
+	if b := fields["dungeon_clear_states"]; len(b) > 0 {
+		if err := json.Unmarshal(b, &states); err != nil {
+			return nil, 0, err
+		}
+	}
+	if states == nil {
+		states = map[string]byte{}
+	}
+	key := strconv.FormatUint(uint64(dungeonID), 10)
+	cur := states[key]
+	if cur < 1 {
+		cur = 1
+	}
+	if candidate <= cur {
+		return raw, 0, nil
+	}
+	states[key] = candidate
+	fields["dungeon_clear_states"], _ = json.Marshal(states)
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return nil, 0, err
+	}
+	return out, candidate, nil
 }
 
 func clampUint32(v uint64) uint32 {

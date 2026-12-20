@@ -37,3 +37,68 @@ func TestUserAreaNativeReaderSequence(t *testing.T) {
 		t.Fatalf("seria return town refused %s", got)
 	}
 }
+
+func TestAreaChangeLiveSeriaSameTownWarpTail6(t *testing.T) {
+	p, err := hex.DecodeString("26000000000000005702fb00052600000001000600000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := DecodeAreaChangeRequest(p)
+	if err != nil {
+		t.Fatalf("DecodeAreaChangeRequest failed: %v", err)
+	}
+	if r.Town != 38 || r.Area != 0 || r.X != 599 || r.Y != 251 || r.Flag != 5 || r.PreviousTown != 38 || r.PreviousArea != 1 || r.TailFlags != [2]byte{6, 0} {
+		t.Fatalf("unexpected decoded request: %+v", r)
+	}
+	if !IsSeriaWarpTail(6) || !IsSeriaWarpTail(5) || IsSeriaWarpTail(0) {
+		t.Fatalf("IsSeriaWarpTail mismatch")
+	}
+}
+
+func TestUserMove(t *testing.T) {
+	p, err := UserMove(20001, 450, 260, 1, 0)
+	if err != nil {
+		t.Fatalf("UserMove: %v", err)
+	}
+	// actor=20001 (0x4e21 -> 21 4e), x=450 (0x01c2 -> c2 01), y=260 (0x0104 -> 04 01), motion=1, default speed=100 (0x0064 -> 64 00)
+	if got := hex.EncodeToString(p); got != "214ec2010401016400" {
+		t.Fatalf("UserMove = %s, want 214ec2010401016400", got)
+	}
+	if _, err := UserMove(0, 100, 100, 1, 100); err == nil {
+		t.Fatal("expected error for actor 0")
+	}
+}
+
+func TestAuraTeleportLiveCaptureAndReplies(t *testing.T) {
+	raw, err := hex.DecodeString("ffffffffffffffff280000000043073901050000000000000000000000000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := DecodeAuraTeleportRequest(raw)
+	if err != nil {
+		t.Fatalf("DecodeAuraTeleportRequest failed: %v", err)
+	}
+	if req.TargetActorID != 0xffffffff || req.TargetNPCID != 0xffffffff || req.Town != 40 || req.Area != 0 || req.X != 1859 || req.Y != 313 || req.Mode != 5 {
+		t.Fatalf("unexpected decoded solo aura teleport: %+v", req)
+	}
+	partyRaw, err := hex.DecodeString("214e0000ffffffffffffffffffffffffffff000000000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	partyReq, err := DecodeAuraTeleportRequest(partyRaw)
+	if err != nil {
+		t.Fatalf("DecodeAuraTeleportRequest party failed: %v", err)
+	}
+	if partyReq.TargetActorID != 20001 || partyReq.Town != 0xffffffff {
+		t.Fatalf("unexpected decoded party aura teleport: %+v", partyReq)
+	}
+	if _, err := DecodeAuraTeleportRequest(raw[:17]); err == nil {
+		t.Fatal("expected error for truncated aura teleport request")
+	}
+	if got := hex.EncodeToString(AuraTeleportSuccess()); got != "01" {
+		t.Fatalf("AuraTeleportSuccess = %s, want 01", got)
+	}
+	if got := hex.EncodeToString(AuraTeleportFailure(8, 0)); got != "00080000000000" {
+		t.Fatalf("AuraTeleportFailure(8, 0) = %s, want 00080000000000", got)
+	}
+}

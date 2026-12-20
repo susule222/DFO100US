@@ -582,7 +582,7 @@ class LauncherMainWindow(QMainWindow):
         side_layout.addSpacing(6)
 
         self.nav_btns: List[QPushButton] = []
-        self._nav_icon_names = ["login", "items", "abyss", "wardrobe", "mods", "character", "events"]
+        self._nav_icon_names = ["login", "items", "abyss", "wardrobe", "mods", "character", "events", "ai"]
         nav_titles = [
             " 登录与启动",
             " 物品可视化添加",
@@ -591,6 +591,7 @@ class LauncherMainWindow(QMainWindow):
             " Mod 工坊",
             " 角色属性",
             " 活动中心",
+            " 自定义 AI",
         ]
         for idx, (text, iname) in enumerate(zip(nav_titles, self._nav_icon_names)):
             btn = QPushButton(text)
@@ -656,6 +657,7 @@ class LauncherMainWindow(QMainWindow):
         self.stack.addWidget(self.build_mods())
         self.stack.addWidget(self.build_character())
         self.stack.addWidget(self.build_activities())
+        self.stack.addWidget(self.build_ai())
         main_layout.addWidget(self.stack, 1)
 
     def switch_page(self, index: int):

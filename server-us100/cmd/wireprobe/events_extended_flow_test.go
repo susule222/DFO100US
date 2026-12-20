@@ -17,6 +17,7 @@ import (
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
 	"dfolan/internal/storage"
+	"dfolan/internal/world"
 )
 
 func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
@@ -55,7 +56,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	bagRules := inventory.BagRules{
 		Source:            checksum,
 		EquipmentSlots:    [2]uint16{9, 64},
-		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
 		MissingStackLimit: 1000,
 	}
 	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
@@ -159,7 +160,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		protocol.NotiEv519PresentMintai: 72,
 		protocol.NotiEv599AttendanceWar: 14,
 		protocol.NotiEv615JarShop:       28,
-		protocol.NotiEv620WeeklyTime:     8,
+		protocol.NotiEv620WeeklyTime:    8,
 		protocol.NotiEv878Birthday17th:  164,
 		protocol.NotiAradPassMain:       protocol.AradPassStatusBytes,
 		protocol.NotiAradPassExtra:      protocol.AradPassAuxBytes,
@@ -171,8 +172,8 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 			gotNotis[p.ID] = len(p.Payload)
 		}
 		if p.Kind == 0 && p.ID == protocol.NotiEv514Valentine && len(p.Payload) == 38 {
-			if p.Payload[4] != 4 || p.Payload[5] != 0 || p.Payload[6] != 0xff {
-				t.Fatalf("unexpected initial NOTI 2168 bytes: rem=%d prog=%d last0=%#x", p.Payload[4], p.Payload[5], p.Payload[6])
+			if binary.LittleEndian.Uint16(p.Payload[0:2]) != 0 || p.Payload[4] != 5 || p.Payload[5] != 2 || p.Payload[6] != 0xff {
+				t.Fatalf("unexpected initial NOTI 2168 bytes: has=%d rem=%d clears=%d last0=%#x", binary.LittleEndian.Uint16(p.Payload[0:2]), p.Payload[4], p.Payload[5], p.Payload[6])
 			}
 		}
 		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) > 0 && p.Payload[0] != 2 {
@@ -343,7 +344,11 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		t.Fatalf("516 free claim failed: %v", err)
 	}
 	assertHasNoti14("516 free claim", pkts516)
-	// Test Event 516 daily PassCharTab reward (CMD 680 [516, 3] and CMD 681 [516, 5])
+	// Test Event 516 daily PassCharTab reward (CMD 680 [516, 3]) and Royal Rental Exclusive Equipment (CMD 681 [516, 6/5])
+	init516 := ev516StatusPacket(w.loadEventUIState(tCmd).Ext)
+	if len(init516.Payload) != protocol.AradPassStatusBytes || init516.Payload[750] != 1 || init516.Payload[751] != 1 {
+		t.Fatalf("expected initial Royal NOTI 2216 Trailer[302]=1 and Trailer[303]=1, got %v/%v", init516.Payload[750], init516.Payload[751])
+	}
 	cmd516Daily := make([]byte, 8)
 	binary.LittleEndian.PutUint32(cmd516Daily[0:4], 516)
 	binary.LittleEndian.PutUint32(cmd516Daily[4:8], 3)
@@ -355,22 +360,122 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	var saw516DailyFlags bool
 	for _, p := range pkts516Daily {
 		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
-			if p.Payload[448] == 1 && p.Payload[750] == 1 {
+			if p.Payload[448] == 1 && p.Payload[750] == 1 && p.Payload[751] == 1 {
 				saw516DailyFlags = true
 			}
 		}
 	}
 	if !saw516DailyFlags {
-		t.Fatalf("expected NOTI 2216 Trailer[0]=1 and Trailer[302]=1 after daily claim, got %+v", pkts516Daily)
+		t.Fatalf("expected NOTI 2216 Trailer[0]=1 while keeping Trailer[302]=1, Trailer[303]=1 after daily claim, got %+v", pkts516Daily)
 	}
-	// Duplicate claim via CMD 681 [516, 5] on same day must be idempotent (no second NOTI 14)
-	pkts516DailyDup, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 5)[:8], tCmd)
+	// Duplicate daily claim via CMD 680 [516, 3] on same day must be idempotent (no second NOTI 14).
+	pkts516DailyDup, err := w.handleEventCommand(ctx, protocol.CmdEventAction, cmd516Daily, tCmd)
 	if err != nil {
 		t.Fatalf("516 daily dup failed: %v", err)
 	}
 	for _, p := range pkts516DailyDup {
 		if p.Kind == 0 && p.ID == 14 {
 			t.Fatalf("516 duplicate daily claim unexpectedly emitted NOTI 14: %+v", pkts516DailyDup)
+		}
+	}
+	// Sending repeat action [516, 5] before initial claim must be ignored (no NOTI 14, keep Trailer[302]=1, Trailer[303]=1).
+	pkts516RentEarlyRepeat, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 5)[:8], tCmd)
+	if err != nil {
+		t.Fatalf("516 early repeat rental failed: %v", err)
+	}
+	var sawEarlyStatus bool
+	for _, p := range pkts516RentEarlyRepeat {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("516 early repeat rental unexpectedly emitted NOTI 14: %+v", pkts516RentEarlyRepeat)
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
+			if p.Payload[750] == 1 && p.Payload[751] == 1 {
+				sawEarlyStatus = true
+			}
+		}
+	}
+	if !sawEarlyStatus {
+		t.Fatalf("expected NOTI 2216 Trailer[302]=1 Trailer[303]=1 after ignored early repeat rental, got %+v", pkts516RentEarlyRepeat)
+	}
+	// First Royal Rental claim via CMD 681 [516, 6] AFTER daily reward is already claimed must grant all 4 rental boxes
+	// and switch Trailer[302]=1, Trailer[303]=0 ("重新接收 (1/1)").
+	pkts516Rent1, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 6)[:8], tCmd)
+	if err != nil {
+		t.Fatalf("516 first rental claim failed: %v", err)
+	}
+	assertHasNoti14("516 first rental claim", pkts516Rent1)
+	var sawRent1Status bool
+	for _, p := range pkts516Rent1 {
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
+			if p.Payload[448] == 1 && p.Payload[750] == 1 && p.Payload[751] == 0 {
+				sawRent1Status = true
+			}
+		}
+	}
+	if !sawRent1Status {
+		t.Fatalf("expected NOTI 2216 Trailer[302]=1 Trailer[303]=0 after first rental claim, got %+v", pkts516Rent1)
+	}
+	// Duplicate initial action [516, 6] (e.g. double-click) must NOT consume the repeat rental slot.
+	pkts516RentDupInitial, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 6)[:8], tCmd)
+	if err != nil {
+		t.Fatalf("516 duplicate initial rental failed: %v", err)
+	}
+	var sawDupInitStatus bool
+	for _, p := range pkts516RentDupInitial {
+		if p.Kind == 0 && p.ID == 14 {
+			t.Fatalf("516 duplicate initial rental unexpectedly emitted NOTI 14: %+v", pkts516RentDupInitial)
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
+			if p.Payload[750] == 1 && p.Payload[751] == 0 {
+				sawDupInitStatus = true
+			}
+		}
+	}
+	if !sawDupInitStatus {
+		t.Fatalf("expected NOTI 2216 Trailer[302]=1 Trailer[303]=0 preserved after duplicate initial rental, got %+v", pkts516RentDupInitial)
+	}
+	// Second (repeat) Royal Rental claim via CMD 681 [516, 5] must grant all 4 boxes again and exhaust (Trailer[302]=0, Trailer[303]=0).
+	pkts516Rent2, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, 5)[:8], tCmd)
+	if err != nil {
+		t.Fatalf("516 repeat rental claim failed: %v", err)
+	}
+	assertHasNoti14("516 repeat rental claim", pkts516Rent2)
+	var sawRent2Status bool
+	for _, p := range pkts516Rent2 {
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain && len(p.Payload) == protocol.AradPassStatusBytes {
+			if p.Payload[750] == 0 && p.Payload[751] == 0 {
+				sawRent2Status = true
+			}
+		}
+	}
+	if !sawRent2Status {
+		t.Fatalf("expected NOTI 2216 Trailer[302]=0 Trailer[303]=0 after repeat rental claim, got %+v", pkts516Rent2)
+	}
+	bagRent, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatalf("ReadBag after rental claims failed: %v", err)
+	}
+	for _, wantTpl := range []uint32{10318417, 10319254, 10318548, 10319255} {
+		var gotQty uint32
+		for _, it := range bagRent.Items {
+			if it.Template == wantTpl {
+				gotQty += it.Amount
+			}
+		}
+		if gotQty != 2 {
+			t.Fatalf("expected template %d total qty=2 after initial+repeat rental, got %d", wantTpl, gotQty)
+		}
+	}
+	// Third rental attempt via CMD 681 [516, 5] or [516, 6] must emit zero NOTI 14 packets.
+	for _, act := range []uint32{5, 6} {
+		pkts516RentDup, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, act)[:8], tCmd)
+		if err != nil {
+			t.Fatalf("516 exhausted rental (%d) failed: %v", act, err)
+		}
+		for _, p := range pkts516RentDup {
+			if p.Kind == 0 && p.ID == 14 {
+				t.Fatalf("516 exhausted rental (%d) unexpectedly emitted NOTI 14: %+v", act, pkts516RentDup)
+			}
 		}
 	}
 	pkts802, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(802, 0, 0), tCmd)
@@ -447,6 +552,22 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	}
 	if p516Plus := ev516StatusPacket(stPass.Ext); p516Plus.Payload[0] != 1 {
 		t.Fatalf("expected 516 Plus Prefix[0]=1, got %d", p516Plus.Payload[0])
+	} else if p516Plus.Payload[750] != 0 || p516Plus.Payload[751] != 0 {
+		t.Fatalf("expected non-Royal 516 Plus Trailer[302..303]=0/0, got %d/%d", p516Plus.Payload[750], p516Plus.Payload[751])
+	}
+	stPass.Ext.Ev516RentalCount = 0
+	stPass.Ext.Ev516RentalClaimed = false
+	_ = w.saveEventUIState(stPass)
+	for _, act := range []uint32{5, 6} {
+		pktsNonRoyalRent, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(516, act)[:8], tCmd)
+		if err != nil {
+			t.Fatalf("non-Royal 516 rental (%d) err: %v", act, err)
+		}
+		for _, p := range pktsNonRoyalRent {
+			if p.Kind == 0 && p.ID == 14 {
+				t.Fatalf("non-Royal 516 rental (%d) unexpectedly granted NOTI 14", act)
+			}
+		}
 	}
 	pkts802PaidOK, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(802, 1, 1), tCmd)
 	if err != nil {
@@ -789,7 +910,7 @@ func TestEv511MusicFestivalTier2AndEncoreFlow(t *testing.T) {
 	bagRules := inventory.BagRules{
 		Source:            checksum,
 		EquipmentSlots:    [2]uint16{9, 64},
-		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
 		MissingStackLimit: 1000,
 	}
 	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
@@ -961,5 +1082,1298 @@ func TestEv511MusicFestivalTier2AndEncoreFlow(t *testing.T) {
 	}
 	if !sawNextWeek2132 {
 		t.Fatalf("missing NOTI 2132 on next-week login")
+	}
+}
+
+func TestAradPassMileageExpPurchaseAndStatusFields(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev516_mileage.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev516-mileage-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AddAccountMileage(ctx, acctID, 1428, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "PassHero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	bagRules := inventory.BagRules{
+		Source:         checksum,
+		EquipmentSlots: [2]uint16{9, 64},
+		Slots:          map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+	}
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
+
+	// Seed 4 clears on Normal mission 1 (goal=4, xp=300) before init packet inspection.
+	stInit := w.loadEventUIState(now)
+	stInit.Ext.Ev516MissionCounts[0] = 4
+	_ = w.saveEventUIState(stInit)
+	p0 := ev516StatusPacket(stInit.Ext)
+	s0, err := protocol.DecodeAradPassStatus(p0.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s0.BuyableMileageEXP() != 50000 {
+		t.Fatalf("initial BuyableMileageEXP = %d, want 50000", s0.BuyableMileageEXP())
+	}
+	if g, c := s0.WeeklyEXP(); g != 300 || c != protocol.AradPassWeeklyGainableXP {
+		t.Fatalf("initial WeeklyEXP = (%d, %d), want (300, %d)", g, c, protocol.AradPassWeeklyGainableXP)
+	}
+	if binary.LittleEndian.Uint16(s0.First[0][3:5]) != 30 || binary.LittleEndian.Uint16(s0.First[0][5:7]) != 1 {
+		t.Fatalf("expected First[0] accumXP/10=30 clears=1, got %x", s0.First[0])
+	}
+
+	// Purchase 10 units (250 Mileage -> +1000 Pass EXP). Must emit ACK 681 -> NOTI 524 -> NOTI 2216.
+	pkts, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(protocol.EventIDAradPass, 3, 10), now)
+	if err != nil || len(pkts) != 3 {
+		t.Fatalf("CMD 681 [516, 3, 10] failed: pkts=%d err=%v", len(pkts), err)
+	}
+	if pkts[0].Kind != 1 || pkts[0].ID != protocol.CmdEventQuery || pkts[0].Payload[0] != 1 {
+		t.Fatalf("unexpected pkts[0]: %+v", pkts[0])
+	}
+	if pkts[1].Kind != 0 || pkts[1].ID != protocol.NotiMileageUpdate {
+		t.Fatalf("expected NOTI 524 before NOTI 2216, got pkts[1]=%+v", pkts[1])
+	}
+	if pkts[2].Kind != 0 || pkts[2].ID != protocol.NotiAradPassMain {
+		t.Fatalf("expected NOTI 2216 as pkts[2], got pkts[2]=%+v", pkts[2])
+	}
+	bal, err := store.AccountMileage(ctx, acctID)
+	if err != nil || bal != 1178 {
+		t.Fatalf("remaining mileage = %d (err=%v), want 1178", bal, err)
+	}
+	s1, err := protocol.DecodeAradPassStatus(pkts[2].Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lv, xp := s1.LevelProgress(); lv != 2 || xp != 1000 {
+		t.Fatalf("after buy LevelProgress = (%d, %d), want (2, 1000)", lv, xp)
+	}
+	if s1.BuyableMileageEXP() != 49000 {
+		t.Fatalf("after buy BuyableMileageEXP = %d, want 49000", s1.BuyableMileageEXP())
+	}
+
+	// Insufficient mileage: 50 units costs 1250 (> 1178 remaining). Must fail without modifying balances or EXP.
+	if _, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(protocol.EventIDAradPass, 3, 50), now); err == nil {
+		t.Fatal("expected purchase exceeding mileage balance to be refused")
+	}
+	balAfterFail, _ := store.AccountMileage(ctx, acctID)
+	stAfterFail := w.loadEventUIState(now)
+	if balAfterFail != 1178 || stAfterFail.Ext.Ev516XP != 1000 {
+		t.Fatalf("state mutated on refused purchase: bal=%d xp=%d", balAfterFail, stAfterFail.Ext.Ev516XP)
+	}
+
+	// Near Lv50 cap (49900 EXP -> max 1 unit allowed; 2 units must fail; buying 1 sets BuyableMileageEXP=0).
+	stCap := w.loadEventUIState(now)
+	stCap.Ext.Ev516XP = 49900
+	_ = w.saveEventUIState(stCap)
+	if _, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(protocol.EventIDAradPass, 3, 2), now); err == nil {
+		t.Fatal("expected purchase exceeding remaining pass EXP cap to be refused")
+	}
+	pktsCap, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(protocol.EventIDAradPass, 3, 1), now)
+	if err != nil || len(pktsCap) != 3 {
+		t.Fatalf("final 1-unit purchase failed: pkts=%d err=%v", len(pktsCap), err)
+	}
+	sCap, err := protocol.DecodeAradPassStatus(pktsCap[2].Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lv, xp := sCap.LevelProgress(); lv != 50 || xp != 50000 || sCap.BuyableMileageEXP() != 0 {
+		t.Fatalf("at max EXP expected (lv=50, xp=50000, buyable=0), got (%d, %d, %d)", lv, xp, sCap.BuyableMileageEXP())
+	}
+}
+
+func TestEvent502NewbiePartyCountersAndClaims(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev502.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev502-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Ev502Hero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{
+		ev502WeeklyRewardItem: {ID: ev502WeeklyRewardItem, Kind: "stackable", StackableType: "[booster]", StackLimit: 100},
+	}}
+	lootCat.Source.Checksum = checksum
+
+	pol := events.DefaultActive()
+	rawPol, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evPath := filepath.Join(dir, "events.json")
+	if err := os.WriteFile(evPath, rawPol, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Catalog: lootCat, BagRules: bagRules, Store: store},
+		eventsPath: evPath,
+	}
+
+	// 1. Initial login emits NOTI 1872 (19 bytes) with userFlag=0, coin0=0, coin1=0, weeklyLogin=1.
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
+	initPkts := w.interactiveEventInitPackets(events.DefaultActive(), t0)
+	var init1872 []byte
+	for _, p := range initPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiEv502NewbieParty {
+			init1872 = p.Payload
+		}
+	}
+	if len(init1872) != 19 || init1872[0] != 0 ||
+		binary.LittleEndian.Uint32(init1872[1:5]) != 0 ||
+		binary.LittleEndian.Uint32(init1872[5:9]) != 0 ||
+		binary.LittleEndian.Uint32(init1872[9:13]) != 1 ||
+		binary.LittleEndian.Uint32(init1872[13:17]) != 0 {
+		t.Fatalf("unexpected initial NOTI 1872: %x", init1872)
+	}
+
+	// 2. Dungeon clear increments coin0 (+2 -> 50009127), coin1 (+2 -> 50009126), weeklyDungeon (+1),
+	//    stores both currencies exclusively in Space 0x2a, and emits NOTI 1872.
+	clearPkts := w.onInteractiveEventClear(t0.Add(time.Minute))
+	var clear1872 []byte
+	for _, p := range clearPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiEv502NewbieParty {
+			clear1872 = p.Payload
+		}
+	}
+	if len(clear1872) != 19 ||
+		binary.LittleEndian.Uint32(clear1872[1:5]) != 2 ||
+		binary.LittleEndian.Uint32(clear1872[5:9]) != 2 ||
+		binary.LittleEndian.Uint32(clear1872[13:17]) != 1 {
+		t.Fatalf("unexpected clear NOTI 1872: %x", clear1872)
+	}
+	liveRole, err := store.LiveCharacter(acctID, role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagAfterClear, err := inventory.ReadBag(liveRole.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bagAfterClear.Space2A[ev502WarmGreetingItem] != 2 || bagAfterClear.Space2A[ev502BuddingSproutItem] != 2 {
+		t.Fatalf("expected 50009127=2 and 50009126=2 in Space2A, got Space2A=%+v", bagAfterClear.Space2A)
+	}
+	for _, it := range bagAfterClear.Items {
+		if it.Template == ev502WarmGreetingItem || it.Template == ev502BuddingSproutItem {
+			t.Fatalf("expected Event 502 coins in Space2A only, found %+v in Space 0 Items", it)
+		}
+	}
+
+	// 3. Weekly cap at 300 stops adding beyond 300.
+	stCap := w.loadEventUIState(t0)
+	stCap.Ext.Ev502Coin0 = 299
+	stCap.Ext.Ev502Coin1 = 300
+	stCap.Ext.Ev502DungeonClears = 29
+	stCap.Ext.Ev502LoginDays = 3
+	if err := w.saveEventUIState(stCap); err != nil {
+		t.Fatal(err)
+	}
+	capPkts := w.onInteractiveEventClear(t0.Add(2 * time.Minute))
+	var cap1872 []byte
+	for _, p := range capPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiEv502NewbieParty {
+			cap1872 = p.Payload
+		}
+	}
+	if binary.LittleEndian.Uint32(cap1872[1:5]) != 300 ||
+		binary.LittleEndian.Uint32(cap1872[5:9]) != 300 ||
+		binary.LittleEndian.Uint32(cap1872[13:17]) != 30 {
+		t.Fatalf("expected capped NOTI 1872 (300, 300, 30), got %x", cap1872)
+	}
+
+	// 4. CMD 680 [502, 0] and [502, 1] grant 50009128 idempotently once targets are reached.
+	make502Cmd := func(missionIdx uint32) []byte {
+		b := make([]byte, 44)
+		binary.LittleEndian.PutUint32(b[0:4], uint32(protocol.EventIDNewbieParty))
+		binary.LittleEndian.PutUint32(b[4:8], missionIdx)
+		return b
+	}
+	for _, idx := range []uint32{0, 1} {
+		pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, make502Cmd(idx), t0)
+		if err != nil {
+			t.Fatalf("CMD 680 [502, %d] err: %v", idx, err)
+		}
+		var sawNoti14 bool
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == 14 {
+				sawNoti14 = true
+			}
+		}
+		if !sawNoti14 {
+			t.Fatalf("expected CMD 680 [502, %d] to emit NOTI 14", idx)
+		}
+		dupPkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, make502Cmd(idx), t0)
+		if err != nil {
+			t.Fatalf("duplicate CMD 680 [502, %d] err: %v", idx, err)
+		}
+		for _, p := range dupPkts {
+			if p.Kind == 0 && p.ID == 14 {
+				t.Fatalf("duplicate CMD 680 [502, %d] unexpectedly emitted NOTI 14", idx)
+			}
+		}
+	}
+	stFinal := w.loadEventUIState(t0)
+	if !stFinal.Ext.Ev502LoginClaimed || !stFinal.Ext.Ev502DungeonClaimed {
+		t.Fatalf("expected both weekly claim flags set, got login=%v dungeon=%v", stFinal.Ext.Ev502LoginClaimed, stFinal.Ext.Ev502DungeonClaimed)
+	}
+
+	// 5. Weekly rollover resets coin0, coin1, loginDays (to 1 for new day), clears, and claim flags.
+	nextWeek := t0.AddDate(0, 0, 7)
+	rollPkts := w.interactiveEventInitPackets(events.DefaultActive(), nextWeek)
+	var roll1872 []byte
+	for _, p := range rollPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiEv502NewbieParty {
+			roll1872 = p.Payload
+		}
+	}
+	if len(roll1872) != 19 ||
+		binary.LittleEndian.Uint32(roll1872[1:5]) != 0 ||
+		binary.LittleEndian.Uint32(roll1872[5:9]) != 0 ||
+		binary.LittleEndian.Uint32(roll1872[9:13]) != 1 ||
+		binary.LittleEndian.Uint32(roll1872[13:17]) != 0 ||
+		roll1872[17] != 0 || roll1872[18] != 0 {
+		t.Fatalf("unexpected weekly reset NOTI 1872: %x", roll1872)
+	}
+}
+
+func TestEv514ValentineCountersAndDailyRollover(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev514.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev514-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Ev514Hero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	items := map[uint32]catalog.LootItem{}
+	for _, id := range ev514LotteryPool {
+		items[id] = catalog.LootItem{ID: id, Kind: "stackable", StackableType: "[booster]", StackLimit: 100}
+	}
+	for _, id := range ev514AccumRewards {
+		items[id] = catalog.LootItem{ID: id, Kind: "stackable", StackableType: "[booster]", StackLimit: 100}
+	}
+	lootCat := catalog.LootCatalog{Items: items}
+	lootCat.Source.Checksum = checksum
+
+	pol := events.DefaultActive()
+	rawPol, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evPath := filepath.Join(dir, "events.json")
+	if err := os.WriteFile(evPath, rawPol, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Catalog: lootCat, BagRules: bagRules, Store: store},
+		eventsPath: evPath,
+	}
+
+	findNoti2168 := func(pkts []outboundPacket) ([]byte, bool) {
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == protocol.NotiEv514Valentine && len(p.Payload) == 38 {
+				return p.Payload, true
+			}
+		}
+		return nil, false
+	}
+	assert2168 := func(label string, p []byte, wantDraws, wantPts uint16, wantRemDaily, wantRemClears byte) {
+		t.Helper()
+		if len(p) != 38 {
+			t.Fatalf("%s: NOTI 2168 len=%d, want 38", label, len(p))
+		}
+		gotDraws := binary.LittleEndian.Uint16(p[0:2])
+		gotPts := binary.LittleEndian.Uint16(p[2:4])
+		if gotDraws != wantDraws || gotPts != wantPts || p[4] != wantRemDaily || p[5] != wantRemClears {
+			t.Fatalf("%s: NOTI 2168 draws=%d pts=%d remDaily=%d remClears=%d, want (%d,%d,%d,%d)",
+				label, gotDraws, gotPts, p[4], p[5], wantDraws, wantPts, wantRemDaily, wantRemClears)
+		}
+	}
+	countBagItems := func(tpls []uint32) uint32 {
+		t.Helper()
+		set := make(map[uint32]bool, len(tpls))
+		for _, id := range tpls {
+			set[id] = true
+		}
+		curBag, berr := inventory.ReadBag(w.role.State)
+		if berr != nil {
+			t.Fatal(berr)
+		}
+		var n uint32
+		for _, it := range curBag.Items {
+			if set[it.Template] {
+				n += it.Amount
+			}
+		}
+		return n
+	}
+
+	// 1. Fresh day init emits NOTI 2168 with hasCount=0, points=0, remDaily=5 (5/5), remClears=2 (2/2), lastRewards=0xff.
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.Local)
+	initPkts := w.interactiveEventInitPackets(pol, t0)
+	pInit, ok := findNoti2168(initPkts)
+	if !ok {
+		t.Fatalf("missing initial NOTI 2168")
+	}
+	assert2168("fresh_day_init", pInit, 0, 0, 5, 2)
+	if pInit[6] != 0xff {
+		t.Fatalf("fresh_day_init: p[6]=%#x, want 0xff", pInit[6])
+	}
+
+	// 2. Clears 1..10 count down remainingClears 2->1->2 per 2 clears until daily limit 5 is reached.
+	p1, ok := findNoti2168(w.onInteractiveEventClear(t0.Add(time.Minute)))
+	if !ok {
+		t.Fatalf("clear 1 missing NOTI 2168")
+	}
+	assert2168("clear_1", p1, 0, 0, 5, 1)
+
+	p2, ok := findNoti2168(w.onInteractiveEventClear(t0.Add(2 * time.Minute)))
+	if !ok {
+		t.Fatalf("clear 2 missing NOTI 2168")
+	}
+	assert2168("clear_2", p2, 1, 0, 4, 2)
+
+	var p9 []byte
+	for i := 3; i <= 9; i++ {
+		var found bool
+		p9, found = findNoti2168(w.onInteractiveEventClear(t0.Add(time.Duration(i) * time.Minute)))
+		if !found {
+			t.Fatalf("clear %d missing NOTI 2168", i)
+		}
+	}
+	assert2168("clear_9", p9, 4, 0, 1, 1)
+
+	p10, ok := findNoti2168(w.onInteractiveEventClear(t0.Add(10 * time.Minute)))
+	if !ok {
+		t.Fatalf("clear 10 missing NOTI 2168")
+	}
+	assert2168("clear_10", p10, 5, 0, 0, 0)
+
+	// 3. Clear 11 past daily cap does not grant a 6th draw or wrap p[4]/p[5].
+	if _, found := findNoti2168(w.onInteractiveEventClear(t0.Add(11 * time.Minute))); found {
+		t.Fatalf("clear 11 past daily cap should not emit NOTI 2168 update")
+	}
+	pCheckCap, ok := findNoti2168(w.interactiveEventInitPackets(pol, t0.Add(12*time.Minute)))
+	if !ok {
+		t.Fatalf("re-init after clear 11 missing NOTI 2168")
+	}
+	assert2168("after_clear_11_cap", pCheckCap, 5, 0, 0, 0)
+
+	// 4. 5x draw (CMD 1964 action=0, arg=5) returns 5 valid reward slots <8, 0xff padding, and 5 chocolate boxes.
+	make514Cmd := func(action uint32, arg byte) []byte {
+		b := make([]byte, 18)
+		binary.LittleEndian.PutUint32(b[13:17], action)
+		b[17] = arg
+		return b
+	}
+	draw5Pkts, err := w.handleEv514ValentineCommand(ctx, make514Cmd(0, 5), t0.Add(13*time.Minute))
+	if err != nil {
+		t.Fatalf("5x draw failed: %v", err)
+	}
+	pDraw5, ok := findNoti2168(draw5Pkts)
+	if !ok {
+		t.Fatalf("5x draw missing NOTI 2168")
+	}
+	assert2168("after_5x_draw", pDraw5, 0, 5, 0, 0)
+	for i := 0; i < 5; i++ {
+		if pDraw5[6+i] >= 8 {
+			t.Fatalf("after_5x_draw: p[%d]=%d, want <8", 6+i, pDraw5[6+i])
+		}
+	}
+	for i := 5; i < 16; i++ {
+		if pDraw5[6+i] != 0xff {
+			t.Fatalf("after_5x_draw: p[%d]=%#x, want 0xff", 6+i, pDraw5[6+i])
+		}
+	}
+	if got := countBagItems(ev514LotteryPool); got != 5 {
+		t.Fatalf("after_5x_draw: bag chocolates=%d, want 5", got)
+	}
+
+	// 5. Day rollover preserves unspent draws earned on day+1 into day+2.
+	t1 := t0.AddDate(0, 0, 1)
+	for i := 0; i < 4; i++ {
+		_ = w.onInteractiveEventClear(t1.Add(time.Duration(i) * time.Minute))
+	}
+	t2 := t0.AddDate(0, 0, 2)
+	pRoll, ok := findNoti2168(w.interactiveEventInitPackets(pol, t2))
+	if !ok {
+		t.Fatalf("day+2 rollover missing NOTI 2168")
+	}
+	assert2168("day2_rollover_preserves_draws", pRoll, 2, 5, 5, 2)
+
+	// 6. Draw 1 -> claim 6-point emoticon -> draw 1 more same day: draw key sequence avoids collision after points drop.
+	d1Pkts, err := w.handleEv514ValentineCommand(ctx, make514Cmd(0, 1), t2.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("day+2 draw 1 failed: %v", err)
+	}
+	pD1, ok := findNoti2168(d1Pkts)
+	if !ok {
+		t.Fatalf("day+2 draw 1 missing NOTI 2168")
+	}
+	assert2168("day2_after_draw1", pD1, 1, 6, 5, 2)
+	if got := countBagItems(ev514LotteryPool); got != 6 {
+		t.Fatalf("day2_after_draw1: bag chocolates=%d, want 6", got)
+	}
+
+	claimPkts, err := w.handleEv514ValentineCommand(ctx, make514Cmd(1, 0), t2.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("day+2 emoticon claim failed: %v", err)
+	}
+	pClaim, ok := findNoti2168(claimPkts)
+	if !ok || pClaim[22] != 1 {
+		t.Fatalf("day+2 emoticon claim missing NOTI 2168 with p[22]==1")
+	}
+	assert2168("day2_after_emoticon_claim", pClaim, 1, 0, 5, 2)
+	if got := countBagItems(ev514AccumRewards[:1]); got != 1 {
+		t.Fatalf("day2_after_emoticon_claim: bag emoticon=%d, want 1", got)
+	}
+
+	d2Pkts, err := w.handleEv514ValentineCommand(ctx, make514Cmd(0, 1), t2.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("day+2 draw 2 failed: %v", err)
+	}
+	pD2, ok := findNoti2168(d2Pkts)
+	if !ok {
+		t.Fatalf("day+2 draw 2 missing NOTI 2168")
+	}
+	assert2168("day2_after_draw2", pD2, 0, 1, 5, 2)
+	if got := countBagItems(ev514LotteryPool); got != 7 {
+		t.Fatalf("day2_after_draw2: bag chocolates=%d, want 7 (draw seq key collided?)", got)
+	}
+}
+
+func TestPassSRankAndSSSRankClearProgressAndGateStates(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "srank_pass.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "srank-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0,"dungeon_clear_states":{"22":4}}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "SRankHero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+	now := time.Date(2026, 12, 11, 15, 0, 0, 0, time.Local)
+	_ = w.interactiveEventInitPackets(pol, now)
+
+	// 1. Sub-S clear (Rank=60): must increment general clears but NOT S+ (516 Normal[1], 802 Daily[1], 802 Season[3]) or SSS (516 Royal[2]).
+	_ = w.onInteractiveEventClearWithResult(now.Add(time.Minute), dungeonClearSummary{DungeonID: 22, Rank: 60})
+	stA := w.loadEventUIState(now.Add(time.Minute))
+	if stA.Ext.Ev516MissionCounts[0] != 1 || stA.Ext.Ev516MissionCounts[1] != 0 || stA.Ext.Ev516MissionCounts[2] != 1 {
+		t.Fatalf("sub-S Ev516MissionCounts=%v, want [1 0 1 ...]", stA.Ext.Ev516MissionCounts)
+	}
+	if stA.Ext.Ev516RoyalMissionCounts[0] != 1 || stA.Ext.Ev516RoyalMissionCounts[2] != 0 {
+		t.Fatalf("sub-S Ev516RoyalMissionCounts=%v, want [1 0 0 0]", stA.Ext.Ev516RoyalMissionCounts)
+	}
+	if stA.Ext.Ev802DailyCounts[1] != 0 || stA.Ext.Ev802SeasonCounts[3] != 0 {
+		t.Fatalf("sub-S Ev802 S+ counts=%d/%d, want 0/0", stA.Ext.Ev802DailyCounts[1], stA.Ext.Ev802SeasonCounts[3])
+	}
+
+	// 2. Three S-rank clears (Rank=80): completes 516 Normal ID 2 (3/3 -> clears=1, accumXP/10=10), 802 Daily[1]=2/2 (claimable state=1), 802 Season[3]=3/3, while Royal[2] stays 0.
+	var last516, last802 []byte
+	for i := 0; i < 3; i++ {
+		pkts := w.onInteractiveEventClearWithResult(now.Add(time.Duration(2+i)*time.Minute), dungeonClearSummary{DungeonID: 22, Rank: 80})
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == protocol.NotiAradPassMain {
+				last516 = p.Payload
+			}
+			if p.Kind == 0 && p.ID == protocol.NotiNewCharacterPass {
+				last802 = p.Payload
+			}
+		}
+	}
+	s516, err := protocol.DecodeAradPassStatus(last516)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cnt := binary.LittleEndian.Uint16(s516.First[1][1:3]); cnt != 3 {
+		t.Fatalf("516 Normal[1] (S+ mission) count=%d, want 3", cnt)
+	}
+	if xp10 := binary.LittleEndian.Uint16(s516.First[1][3:5]); xp10 != 10 {
+		t.Fatalf("516 Normal[1] accumXP/10=%d, want 10 (100 XP)", xp10)
+	}
+	if clears := binary.LittleEndian.Uint16(s516.First[1][5:7]); clears != 1 {
+		t.Fatalf("516 Normal[1] clears=%d, want 1", clears)
+	}
+	if rCnt := binary.LittleEndian.Uint16(s516.Second[2][1:3]); rCnt != 0 {
+		t.Fatalf("516 Royal[2] (sss_rank_clear) count=%d after S clears, want 0", rCnt)
+	}
+	s802, err := protocol.DecodeNewCharacterPassStatus(last802)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cnt := binary.LittleEndian.Uint32(s802.First[1][4:8]); cnt != 2 {
+		t.Fatalf("802 Daily[1] (DungeonClear_rankS) count=%d, want 2", cnt)
+	}
+	if state := binary.LittleEndian.Uint32(s802.First[1][8:12]); state != 1 {
+		t.Fatalf("802 Daily[1] (DungeonClear_rankS) state=%d, want 1 (claimable)", state)
+	}
+	if scnt := binary.LittleEndian.Uint32(s802.Third[3][4:8]); scnt != 3 {
+		t.Fatalf("802 Season[3] (DungeonClear_rankS) count=%d, want 3", scnt)
+	}
+
+	// 3. Maxed Ev516XP (50000) + SSS clear (Rank=99): must still increment Normal[1] and Royal[2] and emit NOTI 2216.
+	stMax := w.loadEventUIState(now.Add(10 * time.Minute))
+	stMax.Ext.Ev516XP = protocol.AradPassMaxXP
+	if err := w.saveEventUIState(stMax); err != nil {
+		t.Fatal(err)
+	}
+	pktsSSS := w.onInteractiveEventClearWithResult(now.Add(11*time.Minute), dungeonClearSummary{DungeonID: 22, Rank: 99})
+	var saw516AfterSSS []byte
+	for _, p := range pktsSSS {
+		if p.Kind == 0 && p.ID == protocol.NotiAradPassMain {
+			saw516AfterSSS = p.Payload
+		}
+	}
+	if len(saw516AfterSSS) != protocol.AradPassStatusBytes {
+		t.Fatalf("expected NOTI 2216 emitted even when Ev516XP==50000")
+	}
+	sSSS, err := protocol.DecodeAradPassStatus(saw516AfterSSS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binary.LittleEndian.Uint16(sSSS.First[1][1:3]) != 4 || binary.LittleEndian.Uint16(sSSS.Second[2][1:3]) != 1 {
+		t.Fatalf("unexpected counts after SSS clear at max XP: First[1]=%x Second[2]=%x", sSSS.First[1], sSSS.Second[2])
+	}
+
+	// 4. Persisted dungeon_clear_states is decoded by characterDungeonClearStates.
+	states := characterDungeonClearStates(w.role.State)
+	if states[22] != 4 {
+		t.Fatalf("characterDungeonClearStates[22]=%d, want 4", states[22])
+	}
+}
+
+func TestAradAndBlitzPassAllMissionHooks(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "all_pass_hooks.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "all-pass-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":25,"experience":0,"advancement":1}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "PassAllHero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		level:      25,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+	now := time.Date(2026, 12, 11, 16, 0, 0, 0, time.Local)
+	_ = w.interactiveEventInitPackets(pol, now)
+
+	// 1. Wisdom clear x3 -> Ev516MissionCounts[3] == 3 (clears=1, accumXP/10=5) & Ev516RoyalMissionCounts[0] == 3.
+	var last516 []byte
+	for i := 0; i < 3; i++ {
+		pkts := w.onPassWisdomClear(now.Add(time.Duration(i+1) * time.Minute))
+		if len(pkts) != 1 || pkts[0].ID != protocol.NotiAradPassMain {
+			t.Fatalf("wisdom clear %d unexpected packets: %+v", i+1, pkts)
+		}
+		last516 = pkts[0].Payload
+	}
+	s516, err := protocol.DecodeAradPassStatus(last516)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cnt := binary.LittleEndian.Uint16(s516.First[3][1:3]); cnt != 3 {
+		t.Fatalf("516 Normal[3] (Wisdom) count=%d, want 3", cnt)
+	}
+	if xp10 := binary.LittleEndian.Uint16(s516.First[3][3:5]); xp10 != 5 {
+		t.Fatalf("516 Normal[3] accumXP/10=%d, want 5", xp10)
+	}
+	if clears := binary.LittleEndian.Uint16(s516.First[3][5:7]); clears != 1 {
+		t.Fatalf("516 Normal[3] clears=%d, want 1", clears)
+	}
+	if r0 := binary.LittleEndian.Uint16(s516.Second[0][1:3]); r0 != 3 {
+		t.Fatalf("516 Royal[0] count=%d after 3 wisdom clears, want 3", r0)
+	}
+
+	// 2. Seria right portal warp predicate + onPassSeriaPortalWarp -> Ev516MissionCounts[4] == 1 (clears=1, accumXP/10=5).
+	wsSvc := &world.Service{
+		Catalog: catalog.WorldCatalog{Areas: map[string]catalog.WorldArea{
+			catalog.AreaKey(38, 1): {
+				Town:             38,
+				Area:             1,
+				SeriaReturnWarp:  true,
+				Walkable:         [][4]int32{{400, 100, 1000, 400}},
+				ReturnWarpBounds: [][4]int32{{470, 320, 150, 40}},
+			},
+		}},
+	}
+	seriaPos := storage.WorldPosition{Town: 38, Area: 1, X: 900, Y: 200}
+	if !wsSvc.IsSeriaRightPortalWarp(seriaPos, protocol.AreaChangeRequest{Town: 40, Area: 0, Flag: protocol.AreaChangeFlagSeriaWarp, TailFlags: [2]byte{5, 0}}) {
+		t.Fatal("expected IsSeriaRightPortalWarp true for right portal warp")
+	}
+	bottomPos := storage.WorldPosition{Town: 38, Area: 1, X: 500, Y: 330}
+	if wsSvc.IsSeriaRightPortalWarp(bottomPos, protocol.AreaChangeRequest{Town: 40, Area: 0, Flag: protocol.AreaChangeFlagSeriaWarp, TailFlags: [2]byte{0, 0}}) {
+		t.Fatal("expected IsSeriaRightPortalWarp false for bottom-door exit")
+	}
+	pktsWarp := w.onPassSeriaPortalWarp(now.Add(4 * time.Minute))
+	s516Warp, err := protocol.DecodeAradPassStatus(pktsWarp[0].Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binary.LittleEndian.Uint16(s516Warp.First[4][1:3]) != 1 ||
+		binary.LittleEndian.Uint16(s516Warp.First[4][3:5]) != 5 ||
+		binary.LittleEndian.Uint16(s516Warp.First[4][5:7]) != 1 {
+		t.Fatalf("unexpected 516 Normal[4] (Seria portal) row: %x", s516Warp.First[4])
+	}
+
+	// 3. Gold card flip x3 -> 516 Normal[5] count=3 clears=1 accumXP/10=5 AND 802 Weekly[4] count=3 state=1.
+	var last516GC, last802GC []byte
+	for i := 0; i < 3; i++ {
+		pkts := w.onPassGoldCardFlip(now.Add(time.Duration(5+i) * time.Minute))
+		if len(pkts) != 2 {
+			t.Fatalf("gold card %d expected 2 packets (516+802), got %d", i+1, len(pkts))
+		}
+		last516GC = pkts[0].Payload
+		last802GC = pkts[1].Payload
+	}
+	s516GC, _ := protocol.DecodeAradPassStatus(last516GC)
+	if binary.LittleEndian.Uint16(s516GC.First[5][1:3]) != 3 ||
+		binary.LittleEndian.Uint16(s516GC.First[5][3:5]) != 5 ||
+		binary.LittleEndian.Uint16(s516GC.First[5][5:7]) != 1 {
+		t.Fatalf("unexpected 516 Normal[5] (Gold Card) row: %x", s516GC.First[5])
+	}
+	s802GC, _ := protocol.DecodeNewCharacterPassStatus(last802GC)
+	if binary.LittleEndian.Uint32(s802GC.Second[4][4:8]) != 3 || binary.LittleEndian.Uint32(s802GC.Second[4][8:12]) != 1 {
+		t.Fatalf("unexpected 802 Weekly[4] (Gold Card) row: %x", s802GC.Second[4])
+	}
+
+	// 4. Dungeon clears x3 -> 516 Normal[6] (UseSkill), Normal[7] (KillMonster), Royal[3] (Awakening), 802 Season[6] (UseSkill).
+	var last516Clr, last802Clr []byte
+	for i := 0; i < 3; i++ {
+		pkts := w.onInteractiveEventClearWithResult(now.Add(time.Duration(10+i)*time.Minute), dungeonClearSummary{DungeonID: 22, Rank: 90})
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == protocol.NotiAradPassMain {
+				last516Clr = p.Payload
+			}
+			if p.Kind == 0 && p.ID == protocol.NotiNewCharacterPass {
+				last802Clr = p.Payload
+			}
+		}
+	}
+	s516Clr, _ := protocol.DecodeAradPassStatus(last516Clr)
+	for _, slot := range []int{6, 7} {
+		if binary.LittleEndian.Uint16(s516Clr.First[slot][1:3]) != 3 ||
+			binary.LittleEndian.Uint16(s516Clr.First[slot][3:5]) != 10 ||
+			binary.LittleEndian.Uint16(s516Clr.First[slot][5:7]) != 1 {
+			t.Fatalf("unexpected 516 Normal[%d] row: %x", slot, s516Clr.First[slot])
+		}
+	}
+	if binary.LittleEndian.Uint16(s516Clr.Second[3][1:3]) != 3 {
+		t.Fatalf("expected 516 Royal[3] count=3, got %x", s516Clr.Second[3])
+	}
+	s802Clr, _ := protocol.DecodeNewCharacterPassStatus(last802Clr)
+	if binary.LittleEndian.Uint32(s802Clr.Third[6][4:8]) != 1 {
+		t.Fatalf("expected 802 Season[6] count=1, got %x", s802Clr.Third[6])
+	}
+
+	// 5. Disassembly of 100 items -> 516 Royal[1] count=100 accumXP/10=60 clears=1 (+600 XP) & Ev878Progress[11]==1.
+	xpBeforeDJ := w.loadEventUIState(now).Ext.Ev516XP
+	pktsDJ := w.onPassDisjoint(100, now.Add(15*time.Minute))
+	if len(pktsDJ) != 2 || pktsDJ[0].ID != protocol.NotiAradPassMain || pktsDJ[1].ID != protocol.NotiEv878Birthday17th {
+		t.Fatalf("unexpected disjoint pass packets: %+v", pktsDJ)
+	}
+	s516DJ, _ := protocol.DecodeAradPassStatus(pktsDJ[0].Payload)
+	if binary.LittleEndian.Uint16(s516DJ.Second[1][1:3]) != 100 ||
+		binary.LittleEndian.Uint16(s516DJ.Second[1][3:5]) != 60 ||
+		binary.LittleEndian.Uint16(s516DJ.Second[1][5:7]) != 1 {
+		t.Fatalf("unexpected 516 Royal[1] (disjoint) row: %x", s516DJ.Second[1])
+	}
+	stDJ := w.loadEventUIState(now.Add(15 * time.Minute))
+	if stDJ.Ext.Ev516XP != xpBeforeDJ+600 || stDJ.Ext.Ev878Progress[11] != 1 {
+		t.Fatalf("unexpected post-disjoint state xp=%d (want %d) ev878[11]=%d", stDJ.Ext.Ev516XP, xpBeforeDJ+600, stDJ.Ext.Ev878Progress[11])
+	}
+
+	// 6. Monster kill x150 -> emits NOTI 2104 only on the 150th kill, Weekly[2] count=150 state=1.
+	var emittedOn150 []byte
+	for i := 1; i <= 150; i++ {
+		pkts := w.onPassMonsterKill(now.Add(16 * time.Minute))
+		if i < 150 && len(pkts) != 0 {
+			t.Fatalf("kill %d unexpectedly emitted packet before 150", i)
+		}
+		if i == 150 {
+			if len(pkts) != 1 || pkts[0].ID != protocol.NotiNewCharacterPass {
+				t.Fatalf("kill 150 unexpected packets: %+v", pkts)
+			}
+			emittedOn150 = pkts[0].Payload
+		}
+	}
+	s802Kill, _ := protocol.DecodeNewCharacterPassStatus(emittedOn150)
+	if binary.LittleEndian.Uint32(s802Kill.Second[2][4:8]) != 150 || binary.LittleEndian.Uint32(s802Kill.Second[2][8:12]) != 1 {
+		t.Fatalf("unexpected 802 Weekly[2] (Kill_Monster) row: %x", s802Kill.Second[2])
+	}
+
+	// 7. Blitz Pass Season milestones: character selection (Season[0]==1) and Lv>=30 (Season[5]==1).
+	if _, _, err := w.handleCharacterSelectEventCommand(protocol.CmdEventQuery, makeEventCMD(protocol.EventIDNewCharacterPass, 1, 7), now.Add(17*time.Minute)); err != nil {
+		t.Fatalf("blitz char select failed: %v", err)
+	}
+	w.level = 30
+	lvlPkts := w.onInteractiveEventLevelUp(now.Add(18 * time.Minute))
+	var sawLvl802 bool
+	for _, p := range lvlPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiNewCharacterPass {
+			s802Lvl, _ := protocol.DecodeNewCharacterPassStatus(p.Payload)
+			if binary.LittleEndian.Uint32(s802Lvl.Third[0][4:8]) == 1 &&
+				binary.LittleEndian.Uint32(s802Lvl.Third[4][4:8]) == 1 &&
+				binary.LittleEndian.Uint32(s802Lvl.Third[5][4:8]) == 1 {
+				sawLvl802 = true
+			}
+		}
+	}
+	if !sawLvl802 {
+		t.Fatalf("expected NOTI 2104 with Season[0]=1, Season[4]=1, Season[5]=1 on Lv30 levelup, got %+v", lvlPkts)
+	}
+}
+
+func TestEv516IndividualRoyalTrackClaim(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev516_royal_claim.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev516-royal-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "RoyalPassHero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+	now := time.Date(2026, 12, 11, 17, 0, 0, 0, time.Local)
+
+	st := w.loadEventUIState(now)
+	st.Ext.Ev516TierSet = true
+	st.Ext.Ev516Tier = 2
+	st.Ext.Ev516XP = ev516LevelXP[19] // Lv.20
+	if err := w.saveEventUIState(st); err != nil {
+		t.Fatalf("saveEventUIState: %v", err)
+	}
+
+	makeClaim16 := func(track, lv uint32) []byte {
+		var p [16]byte
+		binary.LittleEndian.PutUint32(p[0:4], protocol.EventIDAradPass)
+		binary.LittleEndian.PutUint32(p[4:8], track)
+		binary.LittleEndian.PutUint32(p[8:12], lv)
+		return p[:]
+	}
+	assertPackets := func(label string, pkts []outboundPacket) protocol.AradPassStatus {
+		t.Helper()
+		var hasAck, hasInv bool
+		var status *protocol.AradPassStatus
+		for _, p := range pkts {
+			if p.Kind == 1 && p.ID == protocol.CmdEventAction && p.Name == "event_516_claim_ack" {
+				hasAck = true
+			}
+			if p.Kind == 0 && p.ID == 14 && p.Name == "activity_reward_inventory" {
+				hasInv = true
+			}
+			if p.Kind == 0 && p.ID == protocol.NotiAradPassMain {
+				decoded, derr := protocol.DecodeAradPassStatus(p.Payload)
+				if derr != nil {
+					t.Fatalf("%s decode NOTI 2216: %v", label, derr)
+				}
+				status = &decoded
+			}
+		}
+		if !hasAck || !hasInv || status == nil {
+			t.Fatalf("%s missing expected packets (ack=%v inv=%v status=%v): %+v", label, hasAck, hasInv, status != nil, pkts)
+		}
+		return *status
+	}
+
+	// 1. Live 16-byte CMD 680 [516, 2, 10]: claims only Royal slot 1 (Lv.10: 10338325 x3).
+	pkts10, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeClaim16(2, 10), now)
+	if err != nil {
+		t.Fatalf("CMD 680 [516, 2, 10] err: %v", err)
+	}
+	s10 := assertPackets("royal Lv.10", pkts10)
+	if c1, err := s10.RewardClaimed(protocol.LegacyPassRewardSlot{Track: 2, Slot: 1}); err != nil || !c1 {
+		t.Fatalf("royal slot 1 expected claimed: c1=%v err=%v", c1, err)
+	}
+	if c2, err := s10.RewardClaimed(protocol.LegacyPassRewardSlot{Track: 2, Slot: 2}); err != nil || c2 {
+		t.Fatalf("royal slot 2 must remain unclaimed after Lv.10 claim: c2=%v err=%v", c2, err)
+	}
+	if got := w.loadEventUIState(now).Ext.Ev516RoyalMask; got != (uint64(1) << 1) {
+		t.Fatalf("expected Ev516RoyalMask=%#x, got %#x", uint64(1)<<1, got)
+	}
+
+	// 2. Claim Royal Lv.20 individually: CMD 680 [516, 2, 20] -> grants 10338249 x1 and sets slot 2.
+	pkts20, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeClaim16(2, 20), now)
+	if err != nil {
+		t.Fatalf("CMD 680 [516, 2, 20] err: %v", err)
+	}
+	s20 := assertPackets("royal Lv.20", pkts20)
+	if c2, err := s20.RewardClaimed(protocol.LegacyPassRewardSlot{Track: 2, Slot: 2}); err != nil || !c2 {
+		t.Fatalf("royal slot 2 expected claimed: c2=%v err=%v", c2, err)
+	}
+	if got, want := w.loadEventUIState(now).Ext.Ev516RoyalMask, uint64((1<<1)|(1<<2)); got != want {
+		t.Fatalf("expected Ev516RoyalMask=%#x, got %#x", want, got)
+	}
+
+	// 3. Bump XP to Lv.30 and send batch CMD 680 [516, 2, 0] -> claims Royal slot 3 (10338327 x1).
+	st30 := w.loadEventUIState(now)
+	st30.Ext.Ev516XP = ev516LevelXP[29]
+	if err := w.saveEventUIState(st30); err != nil {
+		t.Fatalf("saveEventUIState Lv.30: %v", err)
+	}
+	pktsBatch, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeClaim16(2, 0), now)
+	if err != nil {
+		t.Fatalf("CMD 680 [516, 2, 0] err: %v", err)
+	}
+	s30 := assertPackets("royal batch Lv.30", pktsBatch)
+	if c3, err := s30.RewardClaimed(protocol.LegacyPassRewardSlot{Track: 2, Slot: 3}); err != nil || !c3 {
+		t.Fatalf("royal slot 3 expected claimed: c3=%v err=%v", c3, err)
+	}
+	if got, want := w.loadEventUIState(now).Ext.Ev516RoyalMask, uint64((1<<1)|(1<<2)|(1<<3)); got != want {
+		t.Fatalf("expected Ev516RoyalMask=%#x, got %#x", want, got)
+	}
+
+	// Verify granted item quantities in character bag.
+	reloaded, err := store.LiveCharacter(acctID, role.ID)
+	if err != nil {
+		t.Fatalf("LiveCharacter: %v", err)
+	}
+	bag, err := inventory.ReadBag(reloaded.State)
+	if err != nil {
+		t.Fatalf("ReadBag: %v", err)
+	}
+	counts := map[uint32]uint32{}
+	for _, it := range bag.Items {
+		counts[it.Template] += it.Amount
+	}
+	if counts[10338325] != 3 || counts[10338249] != 1 || counts[10338327] != 1 {
+		t.Fatalf("unexpected Royal bag counts: got %+v, want {10338325:3 10338249:1 10338327:1}", counts)
+	}
+}
+
+func TestEvent519DreamcatcherRepeatableCraft(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev519.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev519-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "MintaiHero",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[booster]": {65, 120}, "[material]": {121, 176}},
+		MissingStackLimit: 1000,
+	}
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+	now := time.Date(2026, 12, 17, 12, 20, 0, 0, time.Local)
+	day := w.activityDay(now)
+
+	// Seed slots 0..7 as completed so repeatable slot 8 (dreamcatcher) is unlocked.
+	st := w.loadEventUIState(now)
+	for i := 0; i < 8; i++ {
+		st.Ext.Ev519Progress[i] = 150
+		st.Ext.Ev519Made[i] = 1
+		st.Ext.Ev519MilestoneMask[i] = 0x7
+	}
+	if err := w.saveEventUIState(st); err != nil {
+		t.Fatalf("saveEventUIState: %v", err)
+	}
+	if _, err := w.grantActivityReward(ctx, "ev519_seed_mat:1", "us100-ev519-mat-v1", 0, ev519MaterialItem, 325, 0, day, 0); err != nil {
+		t.Fatalf("grantActivityReward seed failed: %v", err)
+	}
+
+	makeCmd519 := func(slotIdx, count uint32) []byte {
+		var p [16]byte
+		binary.LittleEndian.PutUint32(p[0:4], uint32(protocol.EventIDPresentForMintai))
+		binary.LittleEndian.PutUint32(p[4:8], slotIdx)
+		binary.LittleEndian.PutUint32(p[8:12], count)
+		return p[:]
+	}
+	decodeNoti2224 := func(label string, pkts []outboundPacket) (ackOK, hasSpace2A, hasRewardInv bool, prog8, made8 uint32) {
+		t.Helper()
+		var gotNoti bool
+		for _, p := range pkts {
+			if p.Kind == 1 && p.ID == protocol.CmdEventQuery && len(p.Payload) > 0 && p.Payload[0] == 1 {
+				ackOK = true
+			}
+			if p.Kind == 0 && p.ID == 14 && p.Name == "event_space2a_material_consumed" {
+				hasSpace2A = true
+			}
+			if p.Kind == 0 && p.ID == 14 && p.Name == "activity_reward_inventory" {
+				hasRewardInv = true
+			}
+			if p.Kind == 0 && p.ID == protocol.NotiEv519PresentMintai && len(p.Payload) == 72 {
+				gotNoti = true
+				prog8 = binary.LittleEndian.Uint32(p.Payload[32:36])
+				made8 = binary.LittleEndian.Uint32(p.Payload[68:72])
+			}
+		}
+		if !gotNoti {
+			t.Fatalf("%s: missing NOTI 2224: %+v", label, pkts)
+		}
+		return
+	}
+	bagCounts := func() (mat uint32, reward uint32) {
+		t.Helper()
+		b, err := inventory.ReadBag(w.role.State)
+		if err != nil {
+			t.Fatalf("ReadBag: %v", err)
+		}
+		mat = bagTemplateTotal(b, ev519MaterialItem)
+		reward = bagTemplateTotal(b, ev519SlotTiers[8][0].Reward.Template)
+		return
+	}
+
+	// Craft #1: CMD 681 [519, 8, 0] -> consumes 100, progress[8]=0, made[8]=1, mat=225, reward=1.
+	pkts1, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #1 failed: %v", err)
+	}
+	ack1, s2a1, rew1, p1, m1 := decodeNoti2224("craft #1", pkts1)
+	if !ack1 || !s2a1 || !rew1 || p1 != 0 || m1 != 1 {
+		t.Fatalf("craft #1 unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack1, s2a1, rew1, p1, m1)
+	}
+	if mat, rew := bagCounts(); mat != 225 || rew != 1 {
+		t.Fatalf("craft #1 bag counts: mat=%d rew=%d, want 225/1", mat, rew)
+	}
+
+	// Craft #2: CMD 681 [519, 8, 0] -> must NOT refuse as duplicate key; consumes 100, made[8]=2, mat=125, reward=2.
+	pkts2, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #2 failed: %v", err)
+	}
+	ack2, s2a2, rew2, p2, m2 := decodeNoti2224("craft #2", pkts2)
+	if !ack2 || !s2a2 || !rew2 || p2 != 0 || m2 != 2 {
+		t.Fatalf("craft #2 unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack2, s2a2, rew2, p2, m2)
+	}
+	if mat, rew := bagCounts(); mat != 125 || rew != 2 {
+		t.Fatalf("craft #2 bag counts: mat=%d rew=%d, want 125/2", mat, rew)
+	}
+
+	// Craft #3 partial (40) + auto-complete (0 fills remaining 60): made[8]=3, mat=25, reward=3.
+	pkts3a, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 40), now)
+	if err != nil {
+		t.Fatalf("craft #3 partial failed: %v", err)
+	}
+	ack3a, s2a3a, rew3a, p3a, m3a := decodeNoti2224("craft #3 partial", pkts3a)
+	if !ack3a || !s2a3a || rew3a || p3a != 40 || m3a != 2 {
+		t.Fatalf("craft #3 partial unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack3a, s2a3a, rew3a, p3a, m3a)
+	}
+	if mat, rew := bagCounts(); mat != 85 || rew != 2 {
+		t.Fatalf("craft #3 partial bag counts: mat=%d rew=%d, want 85/2", mat, rew)
+	}
+
+	pkts3b, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #3 complete failed: %v", err)
+	}
+	ack3b, s2a3b, rew3b, p3b, m3b := decodeNoti2224("craft #3 complete", pkts3b)
+	if !ack3b || !s2a3b || !rew3b || p3b != 0 || m3b != 3 {
+		t.Fatalf("craft #3 complete unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack3b, s2a3b, rew3b, p3b, m3b)
+	}
+	if mat, rew := bagCounts(); mat != 25 || rew != 3 {
+		t.Fatalf("craft #3 complete bag counts: mat=%d rew=%d, want 25/3", mat, rew)
+	}
+
+	// Partial auto-fill when owned (25) < remaining (100): consumes 25, progress[8]=25, mat=0.
+	pkts4a, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #4 partial auto-fill failed: %v", err)
+	}
+	ack4a, s2a4a, rew4a, p4a, m4a := decodeNoti2224("craft #4 partial", pkts4a)
+	if !ack4a || !s2a4a || rew4a || p4a != 25 || m4a != 3 {
+		t.Fatalf("craft #4 partial unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack4a, s2a4a, rew4a, p4a, m4a)
+	}
+	if mat, rew := bagCounts(); mat != 0 || rew != 3 {
+		t.Fatalf("craft #4 partial bag counts: mat=%d rew=%d, want 0/3", mat, rew)
+	}
+
+	// Insufficient materials (0 owned): must refuse with event_519_no_mat without burning the idempotency key.
+	pktsNoMat, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #4 no-mat check failed: %v", err)
+	}
+	if len(pktsNoMat) == 0 || pktsNoMat[0].Name != "event_519_no_mat" || pktsNoMat[0].Payload[0] != 0 {
+		t.Fatalf("expected event_519_no_mat refusal, got %+v", pktsNoMat)
+	}
+
+	// Grant 75 more and retry CMD 681 [519, 8, 0]: must succeed and finish craft #4.
+	if _, err := w.grantActivityReward(ctx, "ev519_seed_mat:2", "us100-ev519-mat-v1", 0, ev519MaterialItem, 75, 0, day, 0); err != nil {
+		t.Fatalf("grantActivityReward top-up failed: %v", err)
+	}
+	pkts4b, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeCmd519(8, 0), now)
+	if err != nil {
+		t.Fatalf("craft #4 retry failed: %v", err)
+	}
+	ack4b, s2a4b, rew4b, p4b, m4b := decodeNoti2224("craft #4 retry", pkts4b)
+	if !ack4b || !s2a4b || !rew4b || p4b != 0 || m4b != 4 {
+		t.Fatalf("craft #4 retry unexpected: ack=%v s2a=%v rew=%v prog8=%d made8=%d", ack4b, s2a4b, rew4b, p4b, m4b)
+	}
+	if mat, rew := bagCounts(); mat != 0 || rew != 4 {
+		t.Fatalf("craft #4 retry bag counts: mat=%d rew=%d, want 0/4", mat, rew)
 	}
 }

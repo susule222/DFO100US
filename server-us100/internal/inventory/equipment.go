@@ -13,7 +13,10 @@ import (
 )
 
 type EquipmentDefinition struct {
-	RewardOnly   bool `json:"reward_only,omitempty"`
+	RewardOnly   bool   `json:"reward_only,omitempty"`
+	Nameless     bool   `json:"nameless,omitempty"`
+	NonDrop      bool   `json:"non_drop,omitempty"`
+	Name         string `json:"name,omitempty"`
 	ID           uint32
 	Path, SHA256 string
 	Fields       map[string][]pvf.Token
@@ -77,11 +80,98 @@ func (c *EquipmentCatalog) Durability(id uint32) (uint16, bool) {
 }
 
 // isNonDropRewardPath reports whether an equipment path belongs to jumping,
-// PvP, dummy, temporary, or trial sets that should not drop as dungeon card/monster loot.
+// PvP, dummy, temporary, trial, event, PC-bang, rental, or growing sets that
+// should not drop as dungeon card/monster loot.
 func isNonDropRewardPath(path string) bool {
-	lower := strings.ToLower(path)
-	for _, kw := range []string{"jumping", "pvp", "dummy", "temp", "trial"} {
+	lower := strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
+	for _, kw := range []string{
+		"jumping", "pvp", "dummy", "temp", "trial",
+		"event", "pcbang", "pc_bang", "pcroom", "pc_room", "rental",
+		"growing", "growth", "grow_", "_grow", "phoenix", "test_", "/dfo/",
+		"chn_", "jpn_", "twn_", "apc_", "tower_of_despair",
+	} {
 		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+var nonDropNameSubstrings = []string{
+	// Event / limited / trial / tournament
+	"[活动]", "(活动)", "活动]", "活动项链", "活动手镯", "活动戒指", "活动武器",
+	"[event]", "(event)", "[大赛用]", "[限量版]", "[限量]",
+	"[期限]", "(期限)", "[期限 ", "（限时）", "(限时)", "[限时]",
+	"[试]", "[试制品]", "(先行体验)", "[体验]", "(体验)", "[试用]",
+	// PC bang / rental
+	"[网吧]", "(网吧)", "网吧", "pc房", "pc room", "pcbang", "pc bang", "[pc방]",
+	"[租赁]", "(租赁)", "[租借]", "(租借)", "[租借活动]", "[租赁活动]", "[rental]", "(rental)",
+	// Growing / Dragon / Phoenix
+	"[成长型]", "成长型", "成长的冒险家", "成长冒险者", "成长武器", "成长项链", "成长手镯", "成长戒指",
+	"成长布", "成长皮", "成长轻", "成长光", "成长重", "成长板", "[growing]", "growing ",
+	"龙跃", "[1星]", "[2星]", "[3星]", "[4星]", "[5星]", "[6星]", "[7星]",
+	"凤凰独特", "凤凰拳", "凤凰之", "凤凰护", "凤凰长", "凤凰太", "凤凰巨", "凤凰短", "凤凰钝",
+	"凤凰光", "凤凰左", "凤凰步", "凤凰手", "凤凰弩", "凤凰炮", "凤凰矛", "凤凰棍", "凤凰魔",
+	"凤凰法", "凤凰扫", "凤凰十", "凤凰念", "凤凰图", "凤凰镰", "凤凰战", "凤凰匕", "凤凰双",
+	"凤凰权", "凤凰苦", "凤凰暗", "凤凰源", "phoenix",
+	// PvP / quest / test / APC / placeholder
+	"[决斗场]", "决斗场", "[任务]", "[测试]", "测试用", "qa测试", "测试传承",
+	"[apc专用]", "(apc专用)", "apc专用", "(apc)", "[???]",
+}
+
+func isNonDropEquipmentName(name string) bool {
+	if strings.TrimSpace(name) == "" {
+		return false
+	}
+	lower := strings.ToLower(name)
+	for _, kw := range nonDropNameSubstrings {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonDropEquipment(r EquipmentDefinition, fame *FameCatalog) bool {
+	if r.Nameless || r.NonDrop || isNonDropRewardPath(r.Path) || isNonDropEquipmentName(r.Name) {
+		return true
+	}
+	if _, ok := neoRental.Rows[r.ID]; ok {
+		return true
+	}
+	if att := r.Fields["[attach type]"]; len(att) > 0 {
+		if att[0].Text == "[trade delete]" || att[0].Text == "[account]" {
+			return true
+		}
+	}
+	if len(r.Fields["[Rental Service]"]) > 0 ||
+		len(r.Fields["[equipment grow]"]) > 0 ||
+		len(r.Fields["[usable period]"]) > 0 ||
+		len(r.Fields["[expiration date]"]) > 0 ||
+		len(r.Fields["[item growtype]"]) > 0 {
+		return true
+	}
+	for _, tok := range r.Fields["[impossible contents]"] {
+		switch strings.ToLower(tok.Text) {
+		case "disjoint", "upgrade", "amplify upgrade", "separate upgrade", "charac cargo", "event":
+			return true
+		}
+	}
+	for _, tok := range r.Fields["[item category]"] {
+		cat := strings.ToLower(tok.Text)
+		for _, kw := range []string{"event", "pcbang", "rental", "pvp", "dummy", "growing", "growth", "quest"} {
+			if strings.Contains(cat, kw) {
+				return true
+			}
+		}
+	}
+	if fame != nil {
+		if meta, ok := fame.Entries[r.ID]; ok && len(meta.LinearRanges) > 0 {
+			return true
+		}
+	}
+	if m := r.Fields["[minimum level]"]; len(m) == 1 && m[0].Type == 0 && m[0].Value == 1 {
+		if g := r.Fields["[grade]"]; len(g) == 1 && g[0].Type == 0 && g[0].Value >= 15 {
 			return true
 		}
 	}
@@ -107,6 +197,14 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 		}
 		c.index[r.ID] = r
 	}
+	famePath := resolveFameCatalogPath(path)
+	if famePath != "" {
+		fc, ferr := LoadFameCatalog(famePath, "")
+		if ferr != nil {
+			return nil, ferr
+		}
+		c.fame = fc
+	}
 	// Project the drop pool once. Basic is the same acceptance test the award
 	// path uses, so nothing enters the pool that could later fail to be
 	// granted; gear it rejects stays undroppable rather than being guessed at.
@@ -116,7 +214,8 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 		"[ring]": true, "[support]": true, "[magic stone]": true, "[earring]": true,
 	}
 	for _, r := range c.Rows {
-		if rd, err := c.Reward(r.ID); err == nil && !isNonDropRewardPath(r.Path) {
+		nonDrop := isNonDropEquipment(r, c.fame)
+		if rd, err := c.Reward(r.ID); err == nil && !nonDrop {
 			kindTok := ""
 			if k := r.Fields["[equipment type]"]; len(k) > 0 {
 				kindTok = k[0].Text
@@ -143,7 +242,7 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 			}
 		}
 		durability, err := c.Basic(r.ID)
-		if err != nil || r.RewardOnly {
+		if err != nil || r.RewardOnly || nonDrop {
 			continue
 		}
 		grade, rarity := r.Fields["[grade]"], r.Fields["[rarity]"]
@@ -173,15 +272,51 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 	if err := c.includeNeoRentals(); err != nil {
 		return nil, err
 	}
-	famePath := filepath.Join(filepath.Dir(path), "fame.generated.json.gz")
-	if _, statErr := os.Stat(famePath); statErr == nil {
-		fc, ferr := LoadFameCatalog(famePath, "")
-		if ferr != nil {
-			return nil, ferr
-		}
-		c.fame = fc
-	}
 	return &c, nil
+}
+
+func resolveFameCatalogPath(equipmentPath string) string {
+	candidates := []string{
+		filepath.Join(filepath.Dir(equipmentPath), "fame.generated.json.gz"),
+		filepath.Join("configs", "us100", "fame.generated.json.gz"),
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		candidates = append(candidates,
+			filepath.Join(filepath.Dir(exe), "..", "configs", "us100", "fame.generated.json.gz"),
+			filepath.Join(filepath.Dir(exe), "configs", "us100", "fame.generated.json.gz"),
+		)
+	}
+	candidates = append(candidates,
+		filepath.Join("server-us100", "configs", "us100", "fame.generated.json.gz"),
+		filepath.Join("..", "..", "configs", "us100", "fame.generated.json.gz"),
+	)
+	for _, cand := range candidates {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+// LoadFameFile loads or overrides the FameCatalog backing CNFameSystem lookups.
+func (c *EquipmentCatalog) LoadFameFile(famePath string) error {
+	if c == nil || famePath == "" {
+		return nil
+	}
+	fc, err := LoadFameCatalog(famePath, "")
+	if err != nil {
+		return err
+	}
+	c.fame = fc
+	return nil
+}
+
+// FameEntryCount returns the number of entries in the loaded FameCatalog.
+func (c *EquipmentCatalog) FameEntryCount() int {
+	if c == nil || c.fame == nil {
+		return 0
+	}
+	return len(c.fame.Entries)
 }
 
 type MagicSealOption struct {
@@ -216,6 +351,8 @@ type BagEquipment struct {
 	CreatureEXP             uint32                              `json:"creature_exp,omitempty"`
 	CreatureName            string                              `json:"creature_name,omitempty"`
 	Upgrade                 byte                                `json:"upgrade,omitempty"`
+	SeparateUpgrade         byte                                `json:"separate_upgrade,omitempty"`
+	SafeUpgradeBonus        uint32                              `json:"safe_upgrade_bonus,omitempty"`
 	EnchantCard             uint32                              `json:"enchant_card,omitempty"`
 	EnchantUpgrade          byte                                `json:"enchant_upgrade,omitempty"`
 	RandomTitleEnchantIndex uint16                              `json:"random_title_enchant_index,omitempty"`
@@ -261,6 +398,19 @@ func (c *EquipmentCatalog) IsTalisman(id uint32) bool {
 		}
 	}
 	return IsTalismanTemplate(id)
+}
+
+// IsWeapon reports whether template id is a weapon ([equipment type] == [weapon]).
+func (c *EquipmentCatalog) IsWeapon(id uint32) bool {
+	if c != nil {
+		if def, ok := c.index[id]; ok {
+			if k := def.Fields["[equipment type]"]; len(k) > 0 && k[0].Text == "[weapon]" {
+				return true
+			}
+			return false
+		}
+	}
+	return false
 }
 
 // AvatarEmblems returns the avatar's 5-slot emblem socket array (or zero when unset).
@@ -310,6 +460,23 @@ func (c *EquipmentCatalog) Meta(id uint32) (minLevel, rarity int32, ok bool) {
 		rarity = rr[0].Value
 	}
 	return minLevel, rarity, true
+}
+
+// EffectiveMeta returns (effectiveMinLevel, rarity, ok) for an equipment or
+// avatar template, scaling [level linear ability] growth gear to charLevel.
+func (c *EquipmentCatalog) EffectiveMeta(id uint32, charLevel byte) (minLevel, rarity int32, ok bool) {
+	if c == nil || id == 0 {
+		return 0, 0, false
+	}
+	meta, found := c.fameMetaStruct(id)
+	if !found {
+		return 0, 0, false
+	}
+	effLv := effectiveMinLevel(meta, int32(charLevel))
+	if effLv < meta.MinLevel {
+		effLv = meta.MinLevel
+	}
+	return effLv, meta.Rarity, true
 }
 
 // Reward accepts the gear a quest or an operator hands out. It keeps every
@@ -379,6 +546,9 @@ func EquipmentRow(i BagEquipment) [protocol.CurrentItemRecordSize]byte {
 		r[19] = i.AmplifyType
 		binary.LittleEndian.PutUint16(r[20:], i.AmplifyValue)
 	}
+	if i.SeparateUpgrade != 0 {
+		r[protocol.SeparateUpgradeRowOffset] = i.SeparateUpgrade
+	}
 	if rawGems, hasGems := protocol.EncodeFlagGems(i.FlagGems); hasGems {
 		copy(r[protocol.FlagGemsRowOffset:protocol.FlagGemsRowOffset+len(rawGems)], rawGems[:])
 	}
@@ -404,6 +574,32 @@ func EquipmentRow(i BagEquipment) [protocol.CurrentItemRecordSize]byte {
 	}
 	if i.SortLocked {
 		r[protocol.ItemSortLockOffset] = 1
+	}
+	return r
+}
+
+// AuctionEquipmentRow encodes an equipment item record using the Auction Hall's
+// stItemInfo layout verified at 0x14391a9e0 in DFO_unpacked.exe (distinct from
+// NOTI 13 inventory rows):
+//
+//	+0x00 u16 0, +0x02 u32 template, +0x06 u8 upgrade (& 0x1f), +0x07 u32 data,
+//	+0x0b u16 durability, +0x0d u32 enchantCard, +0x11 u8 amplifyType,
+//	+0x12 u16 amplifyValue, +0x41 u8 enchantUpgrade, +0x43 u8 separateUpgrade.
+func AuctionEquipmentRow(i BagEquipment) [protocol.CurrentItemRecordSize]byte {
+	r := protocol.OrdinaryItem(0, i.Template, 0)
+	r[6] = i.EffectiveUpgrade() & 0x1f
+	binary.LittleEndian.PutUint32(r[7:11], i.CreatureID)
+	binary.LittleEndian.PutUint16(r[0x0b:0x0d], i.Durability)
+	if i.EnchantCard != 0 {
+		binary.LittleEndian.PutUint32(r[0x0d:0x11], i.EnchantCard)
+		r[0x41] = i.EnchantUpgrade
+	}
+	if i.AmplifyType != 0 {
+		r[0x11] = i.AmplifyType
+		binary.LittleEndian.PutUint16(r[0x12:0x14], i.AmplifyValue)
+	}
+	if i.SeparateUpgrade != 0 {
+		r[0x43] = i.SeparateUpgrade
 	}
 	return r
 }

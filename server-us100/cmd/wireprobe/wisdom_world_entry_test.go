@@ -441,7 +441,7 @@ func verifyWisdomPaidRoomToPickup(t *testing.T, w *worldSession, run *dungeon.Se
 		t.Fatal("paid terminal allowed a room refresh to reset the clear announcement")
 	}
 	wire := spawn[0].Payload
-	rowSize := 4 + protocol.CurrentItemRecordSize + 4 + 2 + 2
+	rowSize := protocol.US224SceneDropRecordSize
 	if len(wire) != 4+rowSize+4 || binary.LittleEndian.Uint16(wire) != fixture.Instance ||
 		binary.LittleEndian.Uint16(wire[2:]) != 1 || binary.LittleEndian.Uint32(wire[4:]) != object ||
 		binary.LittleEndian.Uint32(wire[10:]) != catalog.WisdomCrystalFragment ||

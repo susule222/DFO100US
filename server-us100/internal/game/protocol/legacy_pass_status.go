@@ -14,9 +14,16 @@ const (
 )
 
 const (
-	aradStatusTrailerStart = 448
-	aradPassLevelOffset    = 4
-	aradPassXPOffset       = 5
+	aradStatusTrailerStart          = 448
+	aradPassLevelOffset             = 4
+	aradPassXPOffset                = 5
+	aradPassWeeklyGainedXPOffset    = 9
+	aradPassWeeklyCapXPOffset       = 13
+	aradPassBuyableMileageXPOffset  = 17
+	AradPassWeeklyGainableXP uint32 = 7150
+	AradPassMileageCostPerUnit uint32 = 25
+	AradPassMileageXPPerUnit uint32 = 100
+	AradPassMaxXP            uint32 = 50000
 )
 
 // The two 30×7 vectors are consumed separately at 0x14048A603 and
@@ -69,6 +76,28 @@ func (s *AradPassStatus) SetLevelProgress(level byte, cumulativeXP uint32) error
 	s.Prefix[aradPassLevelOffset] = level
 	binary.LittleEndian.PutUint32(s.Prefix[aradPassXPOffset:], cumulativeXP)
 	return nil
+}
+
+// WeeklyEXP reads Prefix[9:13] (gained, 0x140489450) and Prefix[13:17] (cap, 0x1404893a0)
+// rendered at the top-right of the Arad Pass Missions tab (`remainExpLeft` / `remainExp`).
+func (s AradPassStatus) WeeklyEXP() (gained, cap uint32) {
+	return binary.LittleEndian.Uint32(s.Prefix[aradPassWeeklyGainedXPOffset:]),
+		binary.LittleEndian.Uint32(s.Prefix[aradPassWeeklyCapXPOffset:])
+}
+
+func (s *AradPassStatus) SetWeeklyEXP(gained, cap uint32) {
+	binary.LittleEndian.PutUint32(s.Prefix[aradPassWeeklyGainedXPOffset:], gained)
+	binary.LittleEndian.PutUint32(s.Prefix[aradPassWeeklyCapXPOffset:], cap)
+}
+
+// BuyableMileageEXP reads Prefix[17:21] (+0x911, getter 0x140489270), which feeds
+// `BuyableExp` and the `BuyPassExp` popup upper limit.
+func (s AradPassStatus) BuyableMileageEXP() uint32 {
+	return binary.LittleEndian.Uint32(s.Prefix[aradPassBuyableMileageXPOffset:])
+}
+
+func (s *AradPassStatus) SetBuyableMileageEXP(exp uint32) {
+	binary.LittleEndian.PutUint32(s.Prefix[aradPassBuyableMileageXPOffset:], exp)
 }
 
 // LegacyPassRewardSlot is an index in the source reward table's first integer

@@ -96,6 +96,7 @@ type Index struct {
 	ByDungeon         map[uint32][]uint16
 	ByAnyDungeon      []uint16
 	ByMonster         map[uint32][]uint16
+	ByMonsterDungeon  map[uint32][]uint16
 	ByWildcardDungeon map[uint32][]uint16
 	ByAnyMonster      []uint16
 	ByEnemyDungeon    map[uint32][]uint16
@@ -208,6 +209,7 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 		ByClearMap:        map[uint32][]uint16{},
 		ByDungeon:         make(map[uint32][]uint16),
 		ByMonster:         make(map[uint32][]uint16),
+		ByMonsterDungeon:  make(map[uint32][]uint16),
 		ByWildcardDungeon: make(map[uint32][]uint16),
 		ByEnemyDungeon:    make(map[uint32][]uint16),
 		ByEnemyMonster:    make(map[uint32][]uint16),
@@ -296,7 +298,7 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 			data := cells(d.Script.Cells, tag)
 			for _, v := range data {
 				_, ok := c.Quests[uint32(v.Value)]
-				if v.Type != 0 || v.Value <= 0 || v.Value >= 40000 || (tag == "[main quest]" && (!ok || len(data) != 1)) {
+				if v.Type != 0 || v.Value <= 0 || v.Value >= 40000 || (tag == "[main quest]" && (!ok || (e.Links.Parent != 0 && e.Links.Parent != uint16(v.Value)))) {
 					e.Unverified = tag
 					break
 				}
@@ -320,6 +322,16 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 					mob := d.ObjectiveCells[i+2].Value
 					if mob > 0 {
 						x.ByMonster[uint32(mob)] = appendUniqueU16(x.ByMonster[uint32(mob)], uint16(id))
+						if dun == -1 {
+							di := cells(d.Script.Cells, "[dungeon info]")
+							for j := 0; j+1 < len(di); j += 2 {
+								if di[j].Type == 0 && di[j].Value > 0 {
+									x.ByMonsterDungeon[uint32(di[j].Value)] = appendUniqueU16(x.ByMonsterDungeon[uint32(di[j].Value)], uint16(id))
+								}
+							}
+						} else if dun > 0 && d.ObjectiveCells[i+3].Value <= 3 {
+							x.ByMonsterDungeon[uint32(dun)] = appendUniqueU16(x.ByMonsterDungeon[uint32(dun)], uint16(id))
+						}
 					} else if dun > 0 {
 						x.ByWildcardDungeon[uint32(dun)] = appendUniqueU16(x.ByWildcardDungeon[uint32(dun)], uint16(id))
 					} else if len(e.LimitDungeons) > 0 {

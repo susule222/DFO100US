@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -316,23 +318,77 @@ func (p Policy) Sanitize() Policy {
 	return p
 }
 
-// Load reads events.json from path. Missing files return Neutral() with nil error.
-func Load(path string) (Policy, error) {
+type statCacheEntry[T any] struct {
+	modTime time.Time
+	size    int64
+	val     T
+}
+
+type statJSONCache[T any] struct {
+	mu      sync.RWMutex
+	entries map[string]statCacheEntry[T]
+	defFn   func() T
+	normFn  func(T) T
+}
+
+func (c *statJSONCache[T]) load(path string) (T, error) {
 	if path == "" {
-		return Neutral(), nil
+		return c.defFn(), nil
 	}
-	b, err := os.ReadFile(path)
+	clean := filepath.Clean(path)
+	st, err := os.Stat(clean)
 	if os.IsNotExist(err) {
-		return Neutral(), nil
+		c.mu.RLock()
+		_, has := c.entries[clean]
+		c.mu.RUnlock()
+		if has {
+			c.mu.Lock()
+			delete(c.entries, clean)
+			c.mu.Unlock()
+		}
+		return c.defFn(), nil
 	}
 	if err != nil {
-		return Neutral(), err
+		return c.defFn(), err
 	}
-	p := Neutral()
-	if err = json.Unmarshal(b, &p); err != nil {
-		return Neutral(), err
+
+	c.mu.RLock()
+	entry, ok := c.entries[clean]
+	c.mu.RUnlock()
+	if ok && entry.size == st.Size() && entry.modTime.Equal(st.ModTime()) && time.Since(st.ModTime()) > 100*time.Millisecond {
+		return entry.val, nil
 	}
-	return p.Sanitize(), nil
+
+	b, err := os.ReadFile(clean)
+	if os.IsNotExist(err) {
+		return c.defFn(), nil
+	}
+	if err != nil {
+		return c.defFn(), err
+	}
+	val := c.defFn()
+	if err = json.Unmarshal(b, &val); err != nil {
+		return c.defFn(), err
+	}
+	val = c.normFn(val)
+
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[string]statCacheEntry[T])
+	}
+	c.entries[clean] = statCacheEntry[T]{modTime: st.ModTime(), size: st.Size(), val: val}
+	c.mu.Unlock()
+	return val, nil
+}
+
+var eventPolicyCache = &statJSONCache[Policy]{
+	defFn:  Neutral,
+	normFn: func(p Policy) Policy { return p.Sanitize() },
+}
+
+// Load reads events.json from path using a stat-backed cache. Missing files return Neutral() with nil error.
+func Load(path string) (Policy, error) {
+	return eventPolicyCache.load(path)
 }
 
 // LoadBestEffort reads events.json, returning Neutral() on any error or absence.

@@ -95,7 +95,11 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 	if s != nil {
 		fame = s.Equipment.BagAdventurerFameAtLevel(bag, int32(state.Level))
 	}
-	block := protocol.EntryAdditionBlock{Level: uint32(state.Level), Experience: state.Experience, Value19: fame}
+	slotMask := state.SlotExpansionMask
+	if s != nil {
+		slotMask |= s.CompletedSlotExpansionMask(role.AccountID, role.ID)
+	}
+	block := protocol.EntryAdditionBlock{Level: uint32(state.Level), Experience: state.Experience, Value19: fame, SlotExpansionMask: slotMask}
 	worn := make([]protocol.ActorWornUS224, 0, len(bag.WornAvatars)+len(bag.Worn))
 	for _, item := range bag.WornAvatars {
 		if item.Slot >= 12 || item.Template == 0 || item.Template == 0xffffffff {

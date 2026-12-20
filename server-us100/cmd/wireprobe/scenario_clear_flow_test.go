@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"dfolan/internal/catalog"
+	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/character"
 	"dfolan/internal/db100"
 	"dfolan/internal/dungeon"
@@ -311,5 +312,82 @@ func TestInDungeonCinematicQuestInteractionAllowed(t *testing.T) {
 	// Town [meet npc] quest 3161 must still be refused inside a dungeon.
 	if _, err := w.questInteraction(makeCmd33Check(3161)); err == nil {
 		t.Fatal("expected town meet-npc quest 3161 to be refused while inside an active dungeon")
+	}
+}
+
+// TestQuest3447DestroyObjectClearConditionCompletesAndCredits verifies that
+// Dungeon 7156 (Quest 3447 [condition under clear]) completes when passive
+// object 69292 from [clear condition] [destroy object] is destroyed in 70185,
+// emitting NOTI 291 + NOTI 31 and settling Quest 3447.
+func TestQuest3447DestroyObjectClearConditionCompletesAndCredits(t *testing.T) {
+	w, ctx := setupScenarioTestWorld(t, 63, []uint16{3446}, 3447)
+
+	def, err := catalog.ParseDungeon(7156, catalog.ScriptRecord{
+		Path: "dungeon/cataclysm/act9/distortional_dimension.dgn",
+		Cells: []pvf.Token{
+			{Type: 3, Text: "[minimum required level]"}, {Type: 0, Value: 54},
+			{Type: 3, Text: "[basis level]"}, {Type: 0, Value: 57},
+			{Type: 3, Text: "[maze info]"},
+			{Type: 3, Text: "[quest connection]"}, {Type: 0, Value: 0}, {Type: 0, Value: 3447}, {Type: 0, Value: -1},
+			{Type: 3, Text: "[clear condition]"},
+			{Type: 3, Text: "[destroy object]"}, {Type: 0, Value: 69292}, {Type: 0, Value: 1},
+			{Type: 3, Text: "[/clear condition]"},
+			{Type: 3, Text: "[size]"}, {Type: 0, Value: 2}, {Type: 0, Value: 1},
+			{Type: 3, Text: "[map specification]"},
+			{Type: 6, Text: "map"}, {Type: 0, Value: 0}, {Type: 0, Value: 0}, {Type: 0, Value: 70184},
+			{Type: 6, Text: "boss"}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 70185},
+			{Type: 3, Text: "[/map specification]"},
+			{Type: 3, Text: "[start map]"}, {Type: 0, Value: 0}, {Type: 0, Value: 0}, {Type: 3, Text: "[/start map]"},
+			{Type: 3, Text: "[boss map]"}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 3, Text: "[/boss map]"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ParseDungeon(7156): %v", err)
+	}
+	w.dungeons.Dungeons[7156] = def
+	w.dungeons.Maps[70184] = catalog.ScriptRecord{}
+	w.dungeons.Maps[70185] = catalog.ScriptRecord{
+		Cells: []pvf.Token{
+			{Type: 3, Text: "[passive object]"},
+			{Type: 0, Value: 709}, {Type: 0, Value: 100}, {Type: 0, Value: 100}, {Type: 0, Value: 0},
+			{Type: 0, Value: 69292}, {Type: 0, Value: 476}, {Type: 0, Value: 234}, {Type: 0, Value: 0},
+			{Type: 3, Text: "[/passive object]"},
+		},
+	}
+
+	s, err := dungeon.Select(*w.dungeons, protocol.DungeonSelection{ID: 7156}, 63, map[uint16]bool{3447: true})
+	if err != nil {
+		t.Fatalf("select dungeon 7156 q3447: %v", err)
+	}
+	s.Loaded = true
+	s, err = s.Move(*w.dungeons, [2]byte{1, 0})
+	if err != nil {
+		t.Fatalf("move to boss room 70185: %v", err)
+	}
+	s.Loaded = true
+	w.activeDungeon = s
+
+	// Breaking an unrelated passive object acknowledges without completing or crediting Q3447.
+	decorPlan, err := w.monsterDeath(makeCmd39Death(709, 65535))
+	if err != nil {
+		t.Fatalf("decorative object 709 death failed: %v", err)
+	}
+	if !hasPacket(decorPlan, 1, 39) || hasPacket(decorPlan, 0, 31) {
+		t.Fatalf("decorative object 709 should ack without clearing dungeon: %+v", decorPlan)
+	}
+	if prog, ok := questProgressInActive(t, ctx, w.quests, w.role, 3447); !ok || prog != 1 {
+		t.Fatalf("expected quest 3447 progress=1 before 69292 destroyed, got ok=%v progress=%d", ok, prog)
+	}
+
+	// Destroying clear-condition object 69292 settles Q3447 and emits NOTI 291 + NOTI 31.
+	plan, err := w.monsterDeath(makeCmd39Death(69292, 65535))
+	if err != nil {
+		t.Fatalf("clear-condition object 69292 death failed: %v", err)
+	}
+	if !hasPacket(plan, 1, 39) || !hasPacket(plan, 0, 291) || !hasPacket(plan, 0, 31) {
+		t.Fatalf("expected CMD39 ack + NOTI291 + NOTI31 for D7156/Q3447, got %+v", plan)
+	}
+	if prog, ok := questProgressInActive(t, ctx, w.quests, w.role, 3447); !ok || prog != 0 {
+		t.Fatalf("expected quest 3447 progress=0 after clear, got ok=%v progress=%d", ok, prog)
 	}
 }

@@ -107,10 +107,10 @@ func TestSeriaRoomEntryMapsEveryTownToItsSeriaRoom(t *testing.T) {
 
 	// 3. Dedicated Seria-room town (Silver Crown 1/1 -> 1/0, Behemoth 4/1 -> 4/0, Beast Central Park 51/1 -> 51/0).
 	for _, tc := range []struct {
-		level      byte
-		cur        storage.WorldPosition
-		wantTown   uint32
-		wantArea   uint32
+		level    byte
+		cur      storage.WorldPosition
+		wantTown uint32
+		wantArea uint32
 	}{
 		{10, storage.WorldPosition{Town: 1, Area: 1, X: 500, Y: 250}, 1, 0},
 		{50, storage.WorldPosition{Town: 4, Area: 1, X: 500, Y: 250}, 4, 0},
@@ -318,6 +318,31 @@ func TestSeriaRoomWarpGateTransitions(t *testing.T) {
 		}
 	}
 
+	// Live capture regression: character standing at the entry door (38/1, Return=39/0)
+	// uses the Warp Gate ("传送阵") to teleport to 38/0 (艾尔文防线), which sends TailFlags[0]=6.
+	liveSvc := svc
+	liveSvc.Rules.RequirePortalProximity = false // configs/world-probe.json live policy
+	doorPos := storage.WorldPosition{Town: 38, Area: 1, X: 544, Y: 311, Return: &storage.WorldReturn{Town: 39, Area: 0, X: 631, Y: 267}}
+	gotSameTown, err := liveSvc.Transition(48, doorPos, protocol.AreaChangeRequest{
+		Town:         38,
+		Area:         0,
+		X:            599,
+		Y:            251,
+		Flag:         protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 38,
+		PreviousArea: 1,
+		TailFlags:    [2]byte{protocol.AreaChangeTailSeriaWarpSameTown, 0},
+	}, owner)
+	if err != nil {
+		t.Fatalf("same-town warp from door failed: %v", err)
+	}
+	if gotSameTown.Town != 38 || gotSameTown.Area != 0 || gotSameTown.Return != nil {
+		t.Fatalf("same-town warp unexpected pos: %+v", gotSameTown)
+	}
+	if !Walkable(cat.Areas[catalog.AreaKey(38, 0)], gotSameTown.X, gotSameTown.Y) {
+		t.Fatalf("same-town warp landed outside walkable: %+v", gotSameTown)
+	}
+
 	// 2. Level requirement still enforced on Warp Gate (Lv.1 cannot warp to Lv.17 Elvenmere).
 	if _, err := svc.Transition(1, seriaGatePos, protocol.AreaChangeRequest{
 		Town: 38, Area: 7, X: 467, Y: 286, Flag: protocol.AreaChangeFlagSeriaWarp, PreviousTown: 38, PreviousArea: 1,
@@ -466,5 +491,217 @@ func TestSeriaReturnTownAndBottomExit(t *testing.T) {
 	// 4. SeriaReturnTown fails outside Seria's Room.
 	if _, err := s.SeriaReturnTown(storage.WorldPosition{Town: 40, Area: 0, X: 541, Y: 180}); err == nil {
 		t.Fatal("expected SeriaReturnTown error outside Seria's Room")
+	}
+}
+
+func TestDungeonAndLifeTownTransitions(t *testing.T) {
+	cat := catalog.WorldCatalog{
+		Areas: map[string]catalog.WorldArea{
+			"38/1": {
+				Town: 38, Area: 1, Kind: "[gate]",
+				MapPath:         "map/cataclysm/town/elvengard/new_seria_room.map",
+				SeriaReturnWarp: true,
+				Imports:         []string{"map/common/(r)gate_seria.map"},
+				Walkable:        [][4]int32{{190, 216, 240, 130}, {468, 144, 155, 220}},
+			},
+			"136/0": {
+				Town: 136, Area: 0, Kind: "[normal]", MinimumLevel: 1,
+				Walkable: [][4]int32{{80, 98, 2680, 470}},
+			},
+			"150/0": {
+				Town: 150, Area: 0, Kind: "[normal]", MinimumLevel: 1,
+				Walkable: [][4]int32{{11, 195, 1200, 580}},
+			},
+		},
+	}
+	svc := Service{Catalog: cat, Rules: Rules{RequirePortalProximity: true, PortalMargin: 120}}
+
+	// Enter 136/0 from Ah-yi's position in Seria's Room (far from the right warp gate).
+	seriaAyi := storage.WorldPosition{
+		Town: 38, Area: 1, X: 225, Y: 225,
+		Return: &storage.WorldReturn{Town: 38, Area: 0, X: 561, Y: 234},
+	}
+	inTown, err := svc.Transition(19, seriaAyi, protocol.AreaChangeRequest{
+		Town: 136, Area: 0, X: 330, Y: 200, PreviousTown: 38, PreviousArea: 1,
+	})
+	if err != nil || inTown.Town != 136 || inTown.Area != 0 || inTown.X != 330 || inTown.Y != 200 {
+		t.Fatalf("38/1 -> 136/0 failed: pos=%+v err=%v", inTown, err)
+	}
+
+	// Switch between 136/0 and 150/0.
+	inLandmark, err := svc.Transition(19, inTown, protocol.AreaChangeRequest{
+		Town: 150, Area: 0, X: 400, Y: 300, PreviousTown: 136, PreviousArea: 0,
+	})
+	if err != nil || inLandmark.Town != 150 || inLandmark.Area != 0 {
+		t.Fatalf("136/0 -> 150/0 failed: pos=%+v err=%v", inLandmark, err)
+	}
+
+	// Return from 136/0 to Seria's Room (38/1) via Seria Gate portal preserves prior Seria return town (38/0).
+	backSeria, err := svc.Transition(19, inTown, protocol.AreaChangeRequest{
+		Town: 38, Area: 1, X: 561, Y: 234, PreviousTown: 136, PreviousArea: 0,
+	})
+	if err != nil || backSeria.Town != 38 || backSeria.Area != 1 || backSeria.Return == nil || backSeria.Return.Town != 38 || backSeria.Return.Area != 0 {
+		t.Fatalf("136/0 -> 38/1 failed: pos=%+v err=%v", backSeria, err)
+	}
+}
+
+func TestDockAndAirshipTeleportTransitions(t *testing.T) {
+	cat, err := catalog.LoadWorld("../../configs/us100/world.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDocks := []string{
+		"6/3", "11/1", "17/1", "22/3", "31/1", "40/4", "40/6",
+		"54/0", "54/1", "70/1", "76/0", "80/0", "92/0", "137/0", "139/0", "139/1",
+	}
+	for _, key := range wantDocks {
+		a, ok := cat.Areas[key]
+		if !ok {
+			t.Fatalf("missing expected dock area %s", key)
+		}
+		if !hasTeleportOption(a, "dock") {
+			t.Fatalf("area %s missing parsed dock teleport option: %+v", key, a.TeleportOptions)
+		}
+	}
+	if !hasTeleportOption(cat.Areas["76/0"], "airship") {
+		t.Fatalf("area 76/0 missing parsed airship teleport option: %+v", cat.Areas["76/0"].TeleportOptions)
+	}
+
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "dock_test.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	acctID, err := store.DevelopmentAccount(ctx, "dock-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Sailor",
+		ConfigVersion: cat.Source.Checksum,
+		State:         []byte(`{"level":65}`),
+	}, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completeQuest := func(qid uint16) {
+		t.Helper()
+		if _, err := store.AcceptQuest(ctx, acctID, role.ID, qid, cat.Source.Checksum, 1, 100, nil, 0, "test-model"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CommitQuestReward(ctx, acctID, role.ID, qid, cat.Source.Checksum, "test-model", "test-reward", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+			return cur.State, json.RawMessage(`{}`), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner := QuestAccess{Account: acctID, Character: role.ID}
+
+	proxSvc := Service{Store: store, Catalog: cat, Rules: Rules{RequirePortalProximity: true, PortalMargin: 32}}
+	noProxSvc := Service{Store: store, Catalog: cat, Rules: Rules{RequirePortalProximity: false, PortalMargin: 32}}
+
+	// Exact live captured transition: West Coast Port (40/4) -> Ghent Dock (6/3).
+	src40_4 := storage.WorldPosition{Town: 40, Area: 4, X: 528, Y: 209}
+	reqToGhent := protocol.AreaChangeRequest{
+		Town: 6, Area: 3, X: 1668, Y: 213, Flag: protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 40, PreviousArea: 4,
+	}
+
+	// 1. Missing required quest 3515 for 6/3 must still be refused.
+	if _, err := proxSvc.Transition(65, src40_4, reqToGhent, owner); err == nil {
+		t.Fatal("expected quest 3515 refusal when entering 6/3 via dock")
+	}
+
+	completeQuest(3515)
+
+	// 2. Level requirement for 6/3 (Lv.63) must still be enforced.
+	if _, err := proxSvc.Transition(50, src40_4, reqToGhent, owner); !errors.Is(err, ErrLevel) {
+		t.Fatalf("expected ErrLevel for Lv.50 dock travel to 6/3, got %v", err)
+	}
+
+	// 3. Valid dock travel succeeds under both RequirePortalProximity=true and false,
+	//    clears Return, and does NOT report IsSeriaRightPortalWarp.
+	for _, tc := range []struct {
+		name string
+		svc  Service
+	}{
+		{"proximity_on", proxSvc},
+		{"proximity_off", noProxSvc},
+	} {
+		got, err := tc.svc.Transition(65, src40_4, reqToGhent, owner)
+		if err != nil {
+			t.Fatalf("%s: 40/4 -> 6/3 dock travel failed: %v", tc.name, err)
+		}
+		if got.Town != 6 || got.Area != 3 || got.X != 1668 || got.Y != 213 || got.Return != nil {
+			t.Fatalf("%s: unexpected destination state: %+v", tc.name, got)
+		}
+		if tc.svc.IsSeriaRightPortalWarp(src40_4, reqToGhent) {
+			t.Fatalf("%s: dock travel must not trigger IsSeriaRightPortalWarp", tc.name)
+		}
+	}
+
+	// 4. Proximity check rejects dock warp when standing far from the dock trigger.
+	farPos := storage.WorldPosition{Town: 40, Area: 4, X: 20, Y: 400}
+	if _, err := proxSvc.Transition(65, farPos, reqToGhent, owner); err == nil {
+		t.Fatal("expected proximity refusal when standing far from dock")
+	}
+
+	// 5. Non-dock destination (39/0) is refused from a dock-only area (40/4).
+	if _, err := noProxSvc.Transition(65, src40_4, protocol.AreaChangeRequest{
+		Town: 39, Area: 0, X: 500, Y: 250, Flag: protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 40, PreviousArea: 4,
+	}, owner); err == nil {
+		t.Fatal("expected refusal for dock warp to non-dock destination 39/0")
+	}
+
+	// 6. Philasia airship (76/0 @ 1783,300) authorizes warp to non-dock destinations
+	//    (e.g. 6/0 or 40/6 with required level/quest).
+	srcAirship := storage.WorldPosition{Town: 76, Area: 0, X: 1783, Y: 300}
+	gotAir, err := proxSvc.Transition(95, srcAirship, protocol.AreaChangeRequest{
+		Town: 40, Area: 6, X: 1689, Y: 167, Flag: protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 76, PreviousArea: 0,
+	}, owner)
+	if err != nil || gotAir.Town != 40 || gotAir.Area != 6 || gotAir.Return != nil {
+		t.Fatalf("airship 76/0 -> 40/6 failed: pos=%+v err=%v", gotAir, err)
+	}
+	// Non-dock target from airship console (1/0 Silver Crown, Lv.1, no quest).
+	if _, err := proxSvc.Transition(95, srcAirship, protocol.AreaChangeRequest{
+		Town: 1, Area: 0, X: 500, Y: 250, Flag: protocol.AreaChangeFlagSeriaWarp,
+		PreviousTown: 76, PreviousArea: 0,
+	}, owner); err != nil {
+		t.Fatalf("airship 76/0 -> 1/0 failed: %v", err)
+	}
+}
+
+func TestAuraTeleportCrossTownClampAndLevelRefusal(t *testing.T) {
+	cat := catalog.WorldCatalog{
+		Areas: map[string]catalog.WorldArea{
+			catalog.AreaKey(38, 1): {
+				Town: 38, Area: 1, SeriaReturnWarp: true,
+				Walkable: [][4]int32{{100, 100, 600, 300}},
+			},
+			catalog.AreaKey(40, 0): {
+				Town: 40, Area: 0, MinimumLevel: 20,
+				Walkable: [][4]int32{{1000, 200, 800, 200}},
+			},
+		},
+	}
+	svc := Service{Catalog: cat, Rules: Rules{RequirePortalProximity: true, PortalMargin: 48}}
+	old := storage.WorldPosition{Town: 38, Area: 1, X: 400, Y: 250}
+
+	// Slightly off-walkable coordinate (1859, 313) must clamp onto [1000, 200, 800, 200].
+	got, err := svc.AuraTeleport(50, old, 40, 0, 1859, 313)
+	if err != nil {
+		t.Fatalf("AuraTeleport cross-town failed: %v", err)
+	}
+	if got.Town != 40 || got.Area != 0 || !Walkable(cat.Areas[catalog.AreaKey(40, 0)], got.X, got.Y) {
+		t.Fatalf("unexpected clamped aura teleport position: %+v", got)
+	}
+
+	// Level requirement refusal must return ErrLevel.
+	if _, err := svc.AuraTeleport(10, old, 40, 0, 1200, 300); !errors.Is(err, ErrLevel) {
+		t.Fatalf("expected ErrLevel for level 10 -> 40/0 (min 20), got %v", err)
 	}
 }

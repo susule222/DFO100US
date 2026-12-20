@@ -278,9 +278,10 @@ func (w *worldSession) selectSpacetimeDungeon(r protocol.DungeonSelection, now t
 	policy := w.eventPolicy()
 	season, stage, active := w.spacetimeSeason(policy, now)
 	pos := w.state.Position
+	partyAllowed := r.Party == 0 || ((w.soloPartyReady || w.hasAIParty()) && (r.Party == 1 || r.Party == 65535))
 	if !active || !w.selectingDungeon || r.ID != permit.id || w.spacetime.fixtures[r.ID] == 0 || permit.actor != w.role.ID ||
 		permit.season != season || permit.stage != stage || pos.Town != permit.origin.Town || pos.Area != permit.origin.Area ||
-		pos.X != permit.origin.X || pos.Y != permit.origin.Y || !now.Before(permit.expires) || r.Difficulty != 0 || r.Party != 0 {
+		pos.X != permit.origin.X || pos.Y != permit.origin.Y || !now.Before(permit.expires) || r.Difficulty != 0 || !partyAllowed {
 		return nil, nil, fmt.Errorf("spacetime selection has no matching native gate")
 	}
 	if err := w.spacetimeTown(); err != nil {
@@ -299,12 +300,13 @@ func (w *worldSession) selectSpacetimeDungeon(r protocol.DungeonSelection, now t
 	if err != nil {
 		return nil, nil, err
 	}
-	start, err := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: s.Monsters})
+	w.setTownAIView(false, 0, 0)
+	start, err := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: w.appendAIAlliesForRoom(s.Monsters)})
 	if err != nil {
 		return nil, nil, err
 	}
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
-	if w.soloPartyBootstrap {
+	if w.soloPartyBootstrap || w.hasAIParty() {
 		party, err := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
 		if err != nil {
 			return nil, nil, err

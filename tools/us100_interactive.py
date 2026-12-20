@@ -346,6 +346,7 @@ def main():
             '-skill-catalog', str(CFG_US100 / 'skills.generated.json'),
             '-channel-refresh-config', str(CFG_US100 / 'channel.json' if (CFG_US100 / 'channel.json').is_file() else CFG_BASE / 'channel.local34.json'),
             '-quest-equipment-catalog', str(atelier/'equipment.json' if atelier else CFG_US100/'equipment.generated.json'),
+            '-fame-catalog', str(CFG_US100 / 'fame.generated.json.gz'),
             '-equipment-wear-rules', str(CFG_US100 / 'rules.wear.json'),
             '-account-options', str(CFG_BASE / 'account-options.current35.json'),
             '-tutorial-routes', str(TUTORIAL / 'routes.json'),

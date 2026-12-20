@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"dfolan/internal/catalog"
+	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/character"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
@@ -12,6 +14,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -311,9 +314,49 @@ func TestSelectDungeonAtFailureLeavesActiveDungeonCatalogUntouched(t *testing.T)
 
 	if _, _, err := w.selectDungeonAt(makeSelectDungeonPayload(targetID), now); !errors.Is(err, storage.ErrFatigueExhausted) {
 		t.Fatalf("expected ErrFatigueExhausted, got %v", err)
+	} else {
+		plan := w.dungeonSelectRefusalPlan(err)
+		if len(plan) != 2 || plan[0].Kind != 0 || plan[0].ID != 9 || plan[1].Kind != 1 || plan[1].ID != 16 ||
+			!bytes.Equal(plan[1].Payload, []byte{0x00, 0x16, 0x00, 0x00}) {
+			t.Fatalf("fatigue refusal plan mismatch: %+v", plan)
+		}
 	}
 	if w.activeDungeonCatalog != sentinel {
 		t.Fatalf("selectDungeonAt failure modified activeDungeonCatalog: got %p, want sentinel %p", w.activeDungeonCatalog, sentinel)
+	}
+}
+
+func TestDungeonSelectRefusalCodeAndFatiguePlan(t *testing.T) {
+	w, _ := setupScenarioTestWorld(t, 100, nil, 0)
+
+	cases := []struct {
+		name string
+		err  error
+		want uint16
+	}{
+		{"fatigue", storage.ErrFatigueExhausted, protocol.DungeonSelectErrFatigue},
+		{"daily", fmt.Errorf("daily entry limit reached"), protocol.DungeonSelectErrDailyLimit},
+		{"ticket", fmt.Errorf("missing admission ticket"), protocol.DungeonSelectErrMaterial},
+		{"stones", fmt.Errorf("insufficient wisdom stones"), protocol.DungeonSelectErrMaterial},
+		{"level", fmt.Errorf("character level too low"), protocol.DungeonSelectErrLevelTooLow},
+		{"other", fmt.Errorf("dungeon not eligible"), protocol.DungeonSelectErrIneligible},
+	}
+	for _, tc := range cases {
+		if got := dungeonSelectRefusalCode(tc.err); got != tc.want {
+			t.Fatalf("%s: dungeonSelectRefusalCode = %#x, want %#x", tc.name, got, tc.want)
+		}
+	}
+
+	fatiguePlan := w.dungeonSelectRefusalPlan(storage.ErrFatigueExhausted)
+	if len(fatiguePlan) != 2 || fatiguePlan[0].ID != 9 || fatiguePlan[1].ID != 16 ||
+		!bytes.Equal(fatiguePlan[1].Payload, []byte{0x00, 0x16, 0x00, 0x00}) {
+		t.Fatalf("fatigue refusal plan = %+v, want [NOTI 9, ACK 16 (00160000)]", fatiguePlan)
+	}
+
+	otherPlan := w.dungeonSelectRefusalPlan(fmt.Errorf("dungeon not eligible"))
+	if len(otherPlan) != 1 || otherPlan[0].ID != 16 ||
+		!bytes.Equal(otherPlan[0].Payload, []byte{0x00, 0x13, 0x00, 0x00}) {
+		t.Fatalf("non-fatigue refusal plan = %+v, want [ACK 16 (00130000)]", otherPlan)
 	}
 }
 
@@ -455,5 +498,458 @@ func TestPVFDungeonFallbackSettlementRetryPropagatesOverlay(t *testing.T) {
 			}
 			break
 		}
+	}
+}
+
+func TestGoldCavePVFFallbackTeam120RoomMove(t *testing.T) {
+	pvfPath := discoverInnerPVF(filepath.Join("..", "..", "configs", "us100", "dungeons.generated.json"))
+	if pvfPath == "" {
+		t.Skip("local inner PVF archive not present; skipping Gold Cave fallback test")
+	}
+
+	w, _ := setupScenarioTestWorld(t, 40, []uint16{3248, 3258}, 3259)
+	dir := filepath.Join("..", "..", "configs", "us100")
+	wc, err := catalog.LoadWorld(filepath.Join(dir, "world.generated.json"))
+	if err != nil {
+		t.Fatalf("load world: %v", err)
+	}
+	w.service = &world.Service{Store: w.quests.Store, Catalog: wc}
+	resolver := newPVFDungeonResolver(pvfPath)
+	if resolver == nil {
+		t.Fatalf("expected non-nil resolver for %s", pvfPath)
+	}
+	w.dungeonPVF = resolver
+
+	// Place character at a gate whose worldmap allows dungeon 153 (Gold Cave).
+	var foundArea *catalog.WorldArea
+	for _, area := range wc.Areas {
+		if area.Kind != "[dungeon gate]" || area.Worldmap == 0 || len(area.Walkable) == 0 {
+			continue
+		}
+		for _, node := range w.dungeons.Gates[area.Worldmap] {
+			if node.Dungeon == 153 {
+				a := area
+				foundArea = &a
+				break
+			}
+		}
+		if foundArea != nil {
+			break
+		}
+	}
+	if foundArea == nil {
+		t.Skip("no gate node for dungeon 153 found in world catalog")
+	}
+	w.state.Position.Town = foundArea.Town
+	w.state.Position.Area = foundArea.Area
+	w.state.Position.X = uint16(foundArea.Walkable[0][0])
+	w.state.Position.Y = uint16(foundArea.Walkable[0][1])
+
+	// Verify CheckEntryRoute passes on both Gold Cave maze 0 (free, nil) and maze 1 (Q3259: 70093..70100 with team 120).
+	ovFree, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, 153, nil)
+	if err != nil {
+		t.Fatalf("ResolveForSelection(153, free) failed: %v", err)
+	}
+	defFree := ovFree.Dungeons[153]
+	mazeFree, err := dungeon.EntryMaze(defFree, func(uint16) bool { return false })
+	if err != nil {
+		t.Fatalf("EntryMaze(153, free) failed: %v", err)
+	}
+	if err := dungeon.CheckEntryRoute(*ovFree, defFree, *mazeFree); err != nil {
+		t.Fatalf("Gold Cave maze 0 CheckEntryRoute failed: %v", err)
+	}
+
+	ovQ, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, 153, map[uint16]bool{3259: true})
+	if err != nil {
+		t.Fatalf("ResolveForSelection(153, Q3259) failed: %v", err)
+	}
+	defQ := ovQ.Dungeons[153]
+	mazeQ, err := dungeon.EntryMaze(defQ, func(q uint16) bool { return q == 3259 })
+	if err != nil {
+		t.Fatalf("EntryMaze(153, Q3259) failed: %v", err)
+	}
+	if err := dungeon.CheckEntryRoute(*ovQ, defQ, *mazeQ); err != nil {
+		t.Fatalf("Gold Cave maze %d (quest=%d) CheckEntryRoute failed: %v", mazeQ.Index, mazeQ.Quest, err)
+	}
+
+	// With quest 3259 accepted, selectDungeonAt selects maze 1 (start 0,1 -> 70093);
+	// clear (0,1) and move to (1,1) = map 70094 (which contains [monster team] 120).
+	sess, _, err := w.selectDungeonAt(makeSelectDungeonPayload(153), time.Now())
+	if err != nil {
+		t.Fatalf("selectDungeonAt(153) failed: %v", err)
+	}
+	if sess.Room.Map != 70093 {
+		t.Fatalf("unexpected Gold Cave Q3259 start map = %d, want 70093", sess.Room.Map)
+	}
+	sess.Loaded = true
+	w.activeDungeon = sess
+	for _, m := range sess.Monsters {
+		if !m.NonCombat {
+			if _, err := sess.ConfirmDeath(uint32(m.Entity), w.role.WireID, w.role.WireID); err != nil {
+				t.Fatalf("ConfirmDeath(%d) failed: %v", m.Entity, err)
+			}
+		}
+	}
+	moveBody := make([]byte, 144)
+	moveBody[0], moveBody[1] = 1, 1
+	moved, plan, err := w.moveDungeonRoom(moveBody)
+	if err != nil {
+		t.Fatalf("moveDungeonRoom(70093 -> 70094 team=120) failed: %v", err)
+	}
+	if moved.Room.Map != 70094 {
+		t.Fatalf("moved room map = %d, want 70094", moved.Room.Map)
+	}
+	if !hasPacket(plan, 1, 45) || !hasPacket(plan, 0, 29) {
+		t.Fatalf("expected ACK 45 + NOTI 29, got %+v", plan)
+	}
+}
+
+func TestDungeon154Q3265LayeredBossChainCompletes(t *testing.T) {
+	pvfPath := discoverInnerPVF(filepath.Join("..", "..", "configs", "us100", "dungeons.generated.json"))
+	if pvfPath == "" {
+		t.Skip("local inner PVF archive not present; skipping Dungeon 154 Q3265 layered boss test")
+	}
+
+	w, _ := setupScenarioTestWorld(t, 40, []uint16{3248, 3264}, 3265)
+	dir := filepath.Join("..", "..", "configs", "us100")
+	wc, err := catalog.LoadWorld(filepath.Join(dir, "world.generated.json"))
+	if err != nil {
+		t.Fatalf("load world: %v", err)
+	}
+	w.service = &world.Service{Store: w.quests.Store, Catalog: wc}
+	resolver := newPVFDungeonResolver(pvfPath)
+	if resolver == nil {
+		t.Fatalf("expected non-nil resolver for %s", pvfPath)
+	}
+	w.dungeonPVF = resolver
+
+	var foundArea *catalog.WorldArea
+	for _, area := range wc.Areas {
+		if area.Kind != "[dungeon gate]" || area.Worldmap == 0 || len(area.Walkable) == 0 {
+			continue
+		}
+		for _, node := range w.dungeons.Gates[area.Worldmap] {
+			if node.Dungeon == 154 {
+				a := area
+				foundArea = &a
+				break
+			}
+		}
+		if foundArea != nil {
+			break
+		}
+	}
+	if foundArea == nil {
+		t.Skip("no gate node for dungeon 154 found in world catalog")
+	}
+	w.state.Position.Town = foundArea.Town
+	w.state.Position.Area = foundArea.Area
+	w.state.Position.X = uint16(foundArea.Walkable[0][0])
+	w.state.Position.Y = uint16(foundArea.Walkable[0][1])
+
+	ov, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, 154, map[uint16]bool{3265: true})
+	if err != nil {
+		t.Fatalf("ResolveForSelection(154, Q3265) failed: %v", err)
+	}
+	def := ov.Dungeons[154]
+	maze, err := dungeon.EntryMaze(def, func(q uint16) bool { return q == 3265 })
+	if err != nil || maze.Index != 4 {
+		t.Fatalf("EntryMaze(154, Q3265) = maze %+v err=%v, want index 4", maze, err)
+	}
+	var bossRoom catalog.DungeonRoom
+	for _, r := range maze.Rooms {
+		if r.X == 1 && r.Y == 0 {
+			bossRoom = r
+			break
+		}
+	}
+	if !bossRoom.Boss || bossRoom.Map != 70138 || len(bossRoom.LayeredMaps) != 3 ||
+		bossRoom.LayeredMaps[0] != 70172 || bossRoom.LayeredMaps[1] != 70173 || bossRoom.LayeredMaps[2] != 70174 {
+		t.Fatalf("unexpected D154 Maze 4 boss room: %+v", bossRoom)
+	}
+	for _, mid := range []uint32{70137, 70138, 70172, 70173, 70174} {
+		if _, ok := ov.Maps[mid]; !ok {
+			t.Fatalf("expected map %d in ResolveForSelection overlay", mid)
+		}
+	}
+
+	sess, _, err := w.selectDungeonAt(makeSelectDungeonPayload(154), time.Now())
+	if err != nil {
+		t.Fatalf("selectDungeonAt(154) failed: %v", err)
+	}
+	if sess.Room.Map != 70137 {
+		t.Fatalf("start map = %d, want 70137", sess.Room.Map)
+	}
+	sess.Loaded = true
+	w.activeDungeon = sess
+
+	// Clear room (0,0) and move normally to (1,0) = 70138 (LayerMode=0).
+	for _, m := range sess.Monsters {
+		if !m.NonCombat {
+			if _, err := sess.ConfirmDeath(uint32(m.Entity), w.role.WireID, w.role.WireID); err != nil {
+				t.Fatalf("ConfirmDeath(%d) failed: %v", m.Entity, err)
+			}
+		}
+	}
+	moveNormal := make([]byte, 144)
+	moveNormal[0], moveNormal[1], moveNormal[10] = 1, 0, 0
+	next, plan, err := w.moveDungeonRoom(moveNormal)
+	if err != nil {
+		t.Fatalf("move (0,0)->(1,0) failed: %v", err)
+	}
+	if next.Room.Map != 70138 || !next.Room.Boss {
+		t.Fatalf("unexpected room after (0,0)->(1,0): %+v", next.Room)
+	}
+	var noti29 []byte
+	for _, pkt := range plan {
+		if pkt.ID == 29 {
+			noti29 = pkt.Payload
+		}
+	}
+	if len(noti29) < 3 || noti29[2] != 0 {
+		t.Fatalf("normal room move NOTI 29 layerMode = %v, want 0", noti29)
+	}
+	next.Loaded = true
+	w.activeDungeon = next
+
+	// Layered [CHANGE MAP] chain: 70138 -> 70172 -> 70173 -> 70174 (even with live scenery monsters).
+	wantLayers := []struct {
+		mapID     uint32
+		minMobs   int
+		dummyBoss uint32
+	}{
+		{mapID: 70172, minMobs: 8},
+		{mapID: 70173, minMobs: 6},
+		{mapID: 70174, minMobs: 1, dummyBoss: 109012352},
+	}
+	moveLayered := make([]byte, 144)
+	moveLayered[0], moveLayered[1], moveLayered[10] = 1, 0, 1
+	for i, want := range wantLayers {
+		moved, lplan, err := w.moveDungeonRoom(moveLayered)
+		if err != nil {
+			t.Fatalf("layered move #%d (-> %d) failed: %v", i+1, want.mapID, err)
+		}
+		if moved.Room.Map != want.mapID || len(moved.Monsters) < want.minMobs {
+			t.Fatalf("layered move #%d room=%d monsters=%d, want map=%d minMobs=%d", i+1, moved.Room.Map, len(moved.Monsters), want.mapID, want.minMobs)
+		}
+		var lnoti []byte
+		for _, pkt := range lplan {
+			if pkt.ID == 29 {
+				lnoti = pkt.Payload
+			}
+		}
+		if len(lnoti) < 3 || lnoti[2] != 1 {
+			t.Fatalf("layered move #%d NOTI 29 layerMode = %v, want 1", i+1, lnoti)
+		}
+		if i < len(wantLayers)-1 {
+			moved.Loaded = true
+		}
+		w.activeDungeon = moved
+	}
+	if _, _, err := w.moveDungeonRoom(moveLayered); err == nil {
+		t.Fatalf("4th layered move beyond LayeredMaps unexpectedly succeeded")
+	}
+
+	// Dummy boss 109012352 self-destructs on 70174 via stay_4.act BEFORE CMD 37
+	// arrives, sending CMD 39 with killer = actor WireID while Loaded == false.
+	var bossEntity uint16
+	for _, m := range w.activeDungeon.Monsters {
+		if m.Template == 109012352 && protocol.IsBossRank(m.Rank) && m.NonCombat {
+			bossEntity = m.Entity
+			break
+		}
+	}
+	if bossEntity == 0 {
+		t.Fatalf("expected non-combat dummy boss 109012352 in 70174, got %+v", w.activeDungeon.Monsters)
+	}
+	deathBody := make([]byte, 64)
+	binary.LittleEndian.PutUint32(deathBody[0:4], uint32(bossEntity))
+	binary.LittleEndian.PutUint16(deathBody[4:6], w.role.WireID)
+	deathPlan, err := w.monsterDeathAt(deathBody, time.Now())
+	if err != nil {
+		t.Fatalf("pre-load monsterDeathAt dummy boss failed: %v", err)
+	}
+	if !hasPacket(deathPlan, 0, 38) {
+		t.Fatalf("expected NOTI 38 on pre-load dummy boss death, got %+v", deathPlan)
+	}
+	if !w.activeDungeon.Dead[bossEntity] || w.activeDungeon.Completed() {
+		t.Fatalf("unexpected pre-load state: dead=%t completed=%t", w.activeDungeon.Dead[bossEntity], w.activeDungeon.Completed())
+	}
+
+	// CMD 37 loading-complete settles the pending boss completion immediately.
+	loadPlan, err := w.finishDungeonLoading(make([]byte, 16))
+	if err != nil {
+		t.Fatalf("finishDungeonLoading 70174 failed: %v", err)
+	}
+	if !w.activeDungeon.Loaded || !w.activeDungeon.Completed() {
+		t.Fatalf("expected Loaded && Completed after CMD 37, got loaded=%t completed=%t", w.activeDungeon.Loaded, w.activeDungeon.Completed())
+	}
+	if !hasPacket(loadPlan, 0, 30) || !hasPacket(loadPlan, 0, 291) || !hasPacket(loadPlan, 0, 31) {
+		t.Fatalf("expected NOTI 30 + NOTI 291 + NOTI 31 on 70174 CMD 37 completion, got %+v", loadPlan)
+	}
+	active, err := w.quests.Active(context.Background(), w.role)
+	if err != nil {
+		t.Fatalf("quests.Active failed: %v", err)
+	}
+	var settled3265 bool
+	for _, q := range active {
+		if q.ID == 3265 && q.Progress == 0 {
+			settled3265 = true
+		}
+	}
+	if !settled3265 {
+		t.Fatalf("expected Q3265 progress=0 after clearing 70174, got %+v", active)
+	}
+}
+
+func TestDungeon51HamelinQ3344MultiBossMazeEntryAndClear(t *testing.T) {
+	pvfPath := discoverInnerPVF(filepath.Join("..", "..", "configs", "us100", "dungeons.generated.json"))
+	if pvfPath == "" {
+		t.Skip("local inner PVF archive not present; skipping Dungeon 51 live PVF test")
+	}
+
+	w, _ := setupScenarioTestWorld(t, 59, nil, 0)
+	resolver := newPVFDungeonResolver(pvfPath)
+	if resolver == nil {
+		t.Fatalf("expected non-nil resolver for %s", pvfPath)
+	}
+
+	// 1. Quest 3344 route (Maze 4, [boss map] 3 0 4 0 3 0).
+	overlay3344, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, 51, map[uint16]bool{3344: true})
+	if err != nil {
+		t.Fatalf("ResolveForSelection(D51, Q3344) failed: %v", err)
+	}
+	def51 := overlay3344.Dungeons[51]
+	chosen3344, err := dungeon.EntryMaze(def51, func(q uint16) bool { return q == 3344 })
+	if err != nil {
+		t.Fatalf("EntryMaze(D51, Q3344) failed: %v", err)
+	}
+	if len(chosen3344.Pending) != 0 || chosen3344.Index != 4 || chosen3344.Start != ([2]byte{0, 0}) || chosen3344.Boss != ([2]byte{3, 0}) {
+		t.Fatalf("unexpected D51 Q3344 maze: index=%d start=%v boss=%v pending=%v", chosen3344.Index, chosen3344.Start, chosen3344.Boss, chosen3344.Pending)
+	}
+	var bossMap uint32
+	for _, rm := range chosen3344.Rooms {
+		if rm.X == 3 && rm.Y == 0 {
+			bossMap = rm.Map
+			if !rm.Boss {
+				t.Fatalf("expected room (3,0) to have Boss=true: %+v", rm)
+			}
+		}
+	}
+	if bossMap != 76329 {
+		t.Fatalf("expected Q3344 boss room map 76329, got %d", bossMap)
+	}
+	if err := dungeon.CheckEntryRoute(*overlay3344, def51, *chosen3344); err != nil {
+		t.Fatalf("CheckEntryRoute(D51, Q3344) failed: %v", err)
+	}
+
+	// 2. Free route (Maze 0, [boss map] 1 0 1 1 2 0).
+	overlayFree, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, 51, map[uint16]bool{})
+	if err != nil {
+		t.Fatalf("ResolveForSelection(D51, free) failed: %v", err)
+	}
+	chosenFree, err := dungeon.EntryMaze(overlayFree.Dungeons[51], func(uint16) bool { return false })
+	if err != nil {
+		t.Fatalf("EntryMaze(D51, free) failed: %v", err)
+	}
+	if len(chosenFree.Pending) != 0 || chosenFree.Index != 0 {
+		t.Fatalf("unexpected D51 free maze: index=%d pending=%v", chosenFree.Index, chosenFree.Pending)
+	}
+	if err := dungeon.CheckEntryRoute(*overlayFree, overlayFree.Dungeons[51], *chosenFree); err != nil {
+		t.Fatalf("CheckEntryRoute(D51, free) failed: %v", err)
+	}
+}
+
+func TestMoveDungeonRoomLayeredFlashbackReturnEmitsLayerMode2Revisit(t *testing.T) {
+	w, _ := setupScenarioTestWorld(t, 60, nil, 0)
+	dcat := catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{
+			148: {
+				ID:         148,
+				BasisLevel: 56,
+				Mazes: []catalog.DungeonMaze{{
+					Index: 3,
+					Quest: 3444,
+					Start: [2]byte{3, 1},
+					Boss:  [2]byte{3, 2},
+					Rooms: []catalog.DungeonRoom{
+						{X: 3, Y: 1, Map: 53653},
+						{X: 3, Y: 2, Map: 53654, Boss: true, LayeredMaps: []uint32{53662}},
+					},
+				}},
+			},
+		},
+		Maps: map[uint32]catalog.ScriptRecord{
+			53653: {},
+			53654: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 107004988}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 390}, {Type: 0, Value: 257}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[boss]"},
+				},
+			},
+			53662: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 65018}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 390}, {Type: 0, Value: 257}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+				},
+			},
+		},
+	}
+	w.dungeons = &dcat
+	sess, err := dungeon.Select(dcat, protocol.DungeonSelection{ID: 148}, 60, map[uint16]bool{3444: true})
+	if err != nil {
+		t.Fatalf("dungeon.Select(148): %v", err)
+	}
+	sess.Loaded = true
+	w.activeDungeon = sess
+
+	// Enter base boss room (3, 2) = 53654 (LayerMode=0, roomFlag=1).
+	moveBase := make([]byte, 144)
+	moveBase[0], moveBase[1], moveBase[10] = 3, 2, 0
+	next, _, err := w.moveDungeonRoom(moveBase)
+	if err != nil {
+		t.Fatalf("moveDungeonRoom -> 53654: %v", err)
+	}
+	next.Loaded = true
+	w.activeDungeon = next
+
+	// First layered [CHANGE MAP]: 53654 -> 53662 (LayerMode=1, roomFlag=1).
+	moveLayered := make([]byte, 144)
+	moveLayered[0], moveLayered[1], moveLayered[10] = 3, 2, 1
+	next, plan1, err := w.moveDungeonRoom(moveLayered)
+	if err != nil {
+		t.Fatalf("moveDungeonRoom layered #1 -> 53662: %v", err)
+	}
+	if next.Room.Map != 53662 || next.LayerStep != 1 {
+		t.Fatalf("after layered #1: map=%d step=%d, want 53662 step 1", next.Room.Map, next.LayerStep)
+	}
+	var noti1 []byte
+	for _, pkt := range plan1 {
+		if pkt.ID == 29 {
+			noti1 = pkt.Payload
+		}
+	}
+	if len(noti1) <= 14 || noti1[2] != 1 || noti1[13] != 1 {
+		t.Fatalf("layered #1 NOTI 29 unexpected: len=%d bytes[0..14]=%x, want LayerMode=1 roomFlag=1", len(noti1), noti1[:min(len(noti1), 14)])
+	}
+	next.Loaded = true
+	w.activeDungeon = next
+
+	// Second layered [CHANGE MAP]: 53662 -> base 53654 (LayerMode=2, roomFlag=0, len=16).
+	next, plan2, err := w.moveDungeonRoom(moveLayered)
+	if err != nil {
+		t.Fatalf("moveDungeonRoom layered #2 return -> 53654: %v", err)
+	}
+	if next.Room.Map != 53654 || next.LayerStep != 0 {
+		t.Fatalf("after layered #2: map=%d step=%d, want 53654 step 0", next.Room.Map, next.LayerStep)
+	}
+	var noti2 []byte
+	for _, pkt := range plan2 {
+		if pkt.ID == 29 {
+			noti2 = pkt.Payload
+		}
+	}
+	if len(noti2) != 16 || noti2[0] != 3 || noti2[1] != 2 || noti2[2] != 2 || noti2[13] != 0 || noti2[14] != 0 || noti2[15] != 0 {
+		t.Fatalf("layered #2 NOTI 29 = %x (len=%d), want 16-byte LayerMode=2 roomFlag=0", noti2, len(noti2))
 	}
 }

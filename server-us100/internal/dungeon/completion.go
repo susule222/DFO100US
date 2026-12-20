@@ -19,9 +19,51 @@ func (s *Session) bossMonsterCount() int {
 	return n
 }
 
+func (s *Session) hasEnemyBoss() bool {
+	for _, m := range s.Monsters {
+		if protocol.IsBossRank(m.Rank) && m.Team != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) hasCombatEnemyBoss() bool {
+	for _, m := range s.Monsters {
+		if protocol.IsBossRank(m.Rank) && !m.NonCombat && m.Team != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) hasEnemyAIBoss() bool {
+	for _, m := range s.Monsters {
+		if protocol.IsAICharacterRank(m.Rank) && protocol.IsBossRank(m.Rank) && !m.NonCombat && m.Team != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) ignoreBossForCompletion(m protocol.DungeonMonster, enemyBoss, combatEnemyBoss, enemyAIBoss bool) bool {
+	if enemyBoss && m.Team == 0 {
+		return true
+	}
+	// Off-screen [dummy] [boss] placeholders (e.g. Template 1 Goblin.mob in
+	// 1st Awakening 7123 map 53546, or Template 70216 in Q3482 map 91519) never
+	// die when the real enemy AI character boss (Rank=8) is defeated.
+	// Preserves Lorien 76126 ([displayhuntdummy] 75099) and D17 57970 (63821)
+	// which have no enemy AI boss and template != 1.
+	if combatEnemyBoss && m.NonCombat && (m.Template == 1 || enemyAIBoss) {
+		return true
+	}
+	return false
+}
+
 func (s *Session) hasCombatMonster() bool {
 	for _, m := range s.Monsters {
-		if !m.NonCombat {
+		if !m.NonCombat && !m.SpecialPassiveObject && !IsRidableMonster(m.Template) {
 			return true
 		}
 	}
@@ -48,7 +90,7 @@ func (s *Session) BossCheck(r protocol.BossCheckRequest, actor uint16) error {
 			break
 		}
 	}
-	if !found && s.bossMonsterCount() == 0 && (s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0) {
+	if !found && s.bossMonsterCount() == 0 && (s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0 || s.Definition.Tournament) {
 		// Boss rooms whose boss is an enemy [ai character] ([monster] [boss]) or
 		// spawned by a layered [CHANGE MAP] overlay assign the boss entity client-side.
 		if s.DynamicBosses == nil {
@@ -85,13 +127,20 @@ func (s *Session) tryComplete() {
 		return
 	}
 	bossCount := s.bossMonsterCount()
+	enemyBoss := s.hasEnemyBoss()
+	combatEnemyBoss := s.hasCombatEnemyBoss()
+	enemyAIBoss := s.hasEnemyAIBoss()
 	if s.completionTarget != 0 {
 		if !s.Dead[s.completionTarget] {
 			return
 		}
 		// Cinematic display bosses remain in NOTI29 and require their own death
 		// report for final completion, even though they do not block ordinary doors.
+		// Friendly Team==0 bosses (ally NPCs / dummies) remain alive when enemy bosses exist.
 		for _, m := range s.Monsters {
+			if s.ignoreBossForCompletion(m, enemyBoss, combatEnemyBoss, enemyAIBoss) {
+				continue
+			}
 			if protocol.IsBossRank(m.Rank) && !s.Dead[m.Entity] {
 				return
 			}
@@ -102,17 +151,36 @@ func (s *Session) tryComplete() {
 	// Scenario boss rooms whose bosses are all [dummy]/[displayhuntdummy]/team0
 	// or killed by a cutscene script (killer=0xFFFF / Unowned) never emit CMD 117
 	// because the client only sends BossCheck when an actor kills a real boss.
-	// Complete once every source boss in the room has been confirmed dead.
+	// Complete once every enemy-team source boss (or Team==0 boss if no enemy boss exists)
+	// in the room has been confirmed dead.
 	if bossCount > 0 {
+		// 3rd/Neo Awakening room_for_memory2.dgn (100000194) transitions from
+		// 100000355 to layered finale 100000442 (Room_For_Memory3.act destroys
+		// dummy 107009972); never complete prematurely on layer 0.
+		if s.Definition.ID == 100000194 && s.LayerStep < len(s.Room.LayeredMaps) {
+			return
+		}
+		scriptDestroyedDummyBoss := false
+		for _, m := range s.Monsters {
+			if protocol.IsBossRank(m.Rank) && m.NonCombat && s.Dead[m.Entity] && s.Unowned[m.Entity] {
+				scriptDestroyedDummyBoss = true
+				break
+			}
+		}
 		for _, m := range s.Monsters {
 			if !protocol.IsBossRank(m.Rank) {
+				continue
+			}
+			if s.ignoreBossForCompletion(m, enemyBoss, combatEnemyBoss, enemyAIBoss) {
 				continue
 			}
 			if !s.Dead[m.Entity] {
 				return
 			}
-			if !m.NonCombat && !s.Unowned[m.Entity] {
-				// A player-killed combat boss must still pass through BossCheck (CMD 117).
+			if !m.NonCombat && !s.Unowned[m.Entity] && !scriptDestroyedDummyBoss {
+				// A player-killed combat boss must still pass through BossCheck (CMD 117)
+				// unless the room's end-of-boss cutscene script destroyed a [dummy] [boss]
+				// (killer=0xFFFF), in which case the client never emits CMD 117.
 				return
 			}
 		}
@@ -129,7 +197,7 @@ func (s *Session) tryComplete() {
 	// Boss rooms whose boss is a script-destroyed enemy [ai character] ([monster] [boss])
 	// or layered-map dummy boss (killer=0xFFFF, so no CMD 117 is sent) complete once
 	// a dynamic boss death has been confirmed and any source combat mobs are cleared.
-	if !s.Definition.Tutorial && (s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0) && s.RoomCleared() {
+	if !s.Definition.Tutorial && (s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0 || s.Definition.Tournament) && s.RoomCleared() {
 		for entity := range s.DynamicEntities {
 			if s.Dead[entity] && s.Unowned[entity] {
 				s.completed = true
@@ -147,6 +215,32 @@ func (s *Session) CompletePassiveBossRoom() bool {
 		return false
 	}
 	if s.bossMonsterCount() > 0 || s.EnemyAIBossCount > 0 || len(s.Room.LayeredMaps) > 0 || s.hasCombatMonster() {
+		return false
+	}
+	s.completed = true
+	return true
+}
+
+// CompleteDestroyObjectCondition completes a non-tutorial dungeon whose source
+// [maze info] defines [clear condition] [destroy object] targets once every
+// required passive object template has reached its destroy count (e.g. D7156
+// Q3447 map 70185 object 69292, sealforest Q3449 layered map 70350 object
+// 69292, D26 Q3214 map 53536 object 80459).
+func (s *Session) CompleteDestroyObjectCondition() bool {
+	if s == nil || !s.Loaded || s.Definition.Tutorial || s.completed || s.Definition.IsLostLand() || len(s.Maze.ClearDestroyObjects) == 0 {
+		return false
+	}
+	hasValidReq := false
+	for _, req := range s.Maze.ClearDestroyObjects {
+		if req.Template == 0 || req.Count <= 0 {
+			continue
+		}
+		hasValidReq = true
+		if s.DestroyedPassiveObjects[req.Template] < req.Count {
+			return false
+		}
+	}
+	if !hasValidReq {
 		return false
 	}
 	s.completed = true

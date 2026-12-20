@@ -12,6 +12,8 @@ import (
 	"dfolan/internal/quest"
 	"dfolan/internal/storage"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -31,6 +33,22 @@ func (w *worldSession) dungeonGate(p []byte) ([]outboundPacket, error) {
 	return w.dungeonGateAt(p, time.Now())
 }
 
+func (w *worldSession) ensurePlayerIsAIPartyLeaderPlan() []outboundPacket {
+	if !w.hasAIParty() {
+		return nil
+	}
+	st := w.aiState()
+	if st.leaderActor == 0 {
+		return nil
+	}
+	st.leaderActor = 0
+	pkts, err := w.townPartyRestorePackets()
+	if err != nil {
+		return nil
+	}
+	return pkts
+}
+
 func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket, error) {
 	if w == nil || w.role.ID == 0 {
 		return nil, fmt.Errorf("dungeon gate without selected character")
@@ -43,10 +61,20 @@ func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket,
 	w.spacetimePermit = spacetimeGatePermit{}
 	if isSpacetimeRoute(requested) {
 		w.halloweenPermit = halloweenGatePermit{}
-		return w.openSpacetimeGate(requested, now)
+		leadReset := w.ensurePlayerIsAIPartyLeaderPlan()
+		plan, err := w.openSpacetimeGate(requested, now)
+		if err != nil || len(leadReset) == 0 {
+			return plan, err
+		}
+		return append(leadReset, plan...), nil
 	}
 	if isHalloweenForest(requested) {
-		return w.openHalloweenGate(requested, now)
+		leadReset := w.ensurePlayerIsAIPartyLeaderPlan()
+		plan, err := w.openHalloweenGate(requested, now)
+		if err != nil || len(leadReset) == 0 {
+			return plan, err
+		}
+		return append(leadReset, plan...), nil
 	}
 	w.halloweenPermit = halloweenGatePermit{}
 	// The town gate sends zero. The client's own tutorial sender (146cce650)
@@ -64,7 +92,12 @@ func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket,
 	if w.gateSet.EnterSelect {
 		w.primeWisdomEntryPermit(now)
 	}
-	return w.enterSelectPlan(), nil
+	leadReset := w.ensurePlayerIsAIPartyLeaderPlan()
+	plan := w.enterSelectPlan()
+	if len(leadReset) > 0 {
+		return append(leadReset, plan...), nil
+	}
+	return plan, nil
 }
 
 func (w *worldSession) checkTownGate() error {
@@ -228,13 +261,18 @@ func (w *worldSession) gatePackets() gatePacketParts {
 	// keeps the highest state per dungeon — so the rows are sorted before they
 	// are encoded, which is also why the sort below is not a bug.
 	rows := make([]protocol.DungeonPermissionRow, 0, 64)
+	states := characterDungeonClearStates(w.role.State)
 	seen := map[uint32]bool{}
 	add := func(id uint32) {
 		if id == 0 || seen[id] {
 			return
 		}
 		seen[id] = true
-		rows = append(rows, protocol.DungeonPermissionRow{ID: id, State: 1})
+		state := byte(1)
+		if unlocked := states[id]; unlocked > state && unlocked <= 5 {
+			state = unlocked
+		}
+		rows = append(rows, protocol.DungeonPermissionRow{ID: id, State: state})
 	}
 	worldmap := w.selectWorldmapDungeons()
 	for _, id := range worldmap {
@@ -294,10 +332,15 @@ func (w *worldSession) gatePackets() gatePacketParts {
 	}
 	if w.gateSet.PartyPreload {
 		// S0/0009 with dungeon_id 0: the reference sends it while the selection
-		// UI is up so the local party slot is already warm. Our packet is the
-		// solo PARTY_INFO block; the select path also sends it, which is harmless
-		// because the client keeps the newest snapshot.
-		if party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx); e != nil {
+		// UI is up so the local party slot is already warm. When grouped with AI,
+		// preserve the active AI party roster instead of overwriting it with solo NOTI 9.
+		if w.hasAIParty() {
+			if pkts, e := w.townPartyRestorePackets(); e != nil {
+				log.Printf("dungeon enter-select AI party preload unavailable: %v", e)
+			} else {
+				parts.party = pkts
+			}
+		} else if party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx); e != nil {
 			log.Printf("dungeon enter-select party preload unavailable: %v", e)
 		} else {
 			parts.party = []outboundPacket{{"dungeon_party_preloaded", 0, 9, party}}
@@ -359,12 +402,41 @@ func (w *worldSession) sourceGateRows() []protocol.DungeonPermissionRow {
 		}
 	}
 	rows := gateRowsWithResolver(w.dungeons, w.dungeonPVF, w.gateWorldmap(), w.level, status)
+	states := characterDungeonClearStates(w.role.State)
+	for i := range rows {
+		if unlocked := states[rows[i].ID]; unlocked > rows[i].State && unlocked <= 5 {
+			rows[i].State = unlocked
+		}
+	}
 	if w.wisdomEntryOffered() && status[catalog.WisdomDungeonQuest] == "completed" &&
 		!slices.ContainsFunc(rows, func(r protocol.DungeonPermissionRow) bool { return r.ID == catalog.WisdomDungeonID }) {
-		rows = append(rows, protocol.DungeonPermissionRow{ID: catalog.WisdomDungeonID, State: 1})
+		state := byte(1)
+		if unlocked := states[catalog.WisdomDungeonID]; unlocked > state && unlocked <= 5 {
+			state = unlocked
+		}
+		rows = append(rows, protocol.DungeonPermissionRow{ID: catalog.WisdomDungeonID, State: state})
 		sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
 	}
 	return rows
+}
+
+func characterDungeonClearStates(raw json.RawMessage) map[uint32]byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	var payload struct {
+		DungeonClearStates map[string]byte `json:"dungeon_clear_states"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil || len(payload.DungeonClearStates) == 0 {
+		return nil
+	}
+	out := make(map[uint32]byte, len(payload.DungeonClearStates))
+	for k, v := range payload.DungeonClearStates {
+		if id, err := strconv.ParseUint(k, 10, 32); err == nil && id > 0 && v > 1 {
+			out[uint32(id)] = v
+		}
+	}
+	return out
 }
 
 func (w *worldSession) sourceGatePermissions() []outboundPacket {
@@ -567,10 +639,13 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	if e := w.checkTownGate(); e != nil {
 		return nil, nil, e
 	}
-	if w.soloPartyReady && r.Party == 1 {
-		// This connection owns the single-member bootstrap party. The dungeon
-		// domain remains solo; never normalize arbitrary party IDs.
+	if (w.soloPartyReady || w.hasAIParty()) && r.Party == 1 {
+		// This connection owns the bootstrap/AI party. The dungeon engine
+		// domain runs solo with local CAICharacter allies; never normalize arbitrary party IDs.
 		r.Party = 65535
+	}
+	if w.hasAIParty() {
+		w.aiState().leaderActor = 0
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -630,13 +705,14 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	}
 	w.addHalloweenWisp(s, now)
 	campfirePackets := w.addCampfireEmber(s, now)
+	w.setTownAIView(false, 0, 0)
 	w.dungeonStatusSynced = false
-	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: s.Monsters})
+	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: w.appendAIAlliesForRoomWithContext(s.Monsters, 1, s.Definition.BasisLevel)})
 	if e != nil {
 		return nil, nil, e
 	}
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
-	if w.soloPartyBootstrap {
+	if w.soloPartyBootstrap || w.hasAIParty() {
 		party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
 		if e != nil {
 			return nil, nil, e
@@ -729,13 +805,15 @@ func (w *worldSession) finishDungeonLoading(p []byte) ([]outboundPacket, error) 
 		if creatureUpdate != nil {
 			plan = append(plan, *creatureUpdate)
 		}
-		if charged {
-			spent := fp.LastCharged
-			if spent == 0 {
-				spent = 1
-			}
-			plan = append(plan, w.onInteractiveEventFatigue(time.Now(), spent)...)
+		if charged && fp.LastCharged > 0 {
+			plan = append(plan, w.onInteractiveEventFatigue(time.Now(), fp.LastCharged)...)
 		}
+	}
+	w.activeDungeon.MarkLoaded()
+	if completed, err := w.completeDungeon(); err != nil {
+		return nil, err
+	} else if len(completed) > 0 {
+		plan = append(plan, completed...)
 	}
 	return plan, nil
 }
@@ -756,6 +834,23 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	if e != nil {
 		return nil, e
 	}
+	pos := w.state.Position
+	st := w.aiState()
+	st.mu.Lock()
+	st.allies = nil
+	// Keep Town AI movement ticker paused until the caller flushes the return
+	// batch (NOTI 23 -> aiInfos -> NOTI 24); main.go re-enables viewActive after writeBatchLocked.
+	st.viewActive = false
+	st.viewTown, st.viewArea = pos.Town, pos.Area
+	st.playerX, st.playerY = pos.X, pos.Y
+	if st.townAI != nil {
+		st.townAI.DelayNextArrival(time.Now().Add(4 * time.Second).UnixMilli())
+	}
+	st.mu.Unlock()
+	aiInfos, e := w.townAIUserInfoPackets()
+	if e != nil {
+		return nil, e
+	}
 	area, e := w.areaPayload()
 	if e != nil {
 		return nil, e
@@ -772,7 +867,28 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	w.stopWisdomNativeArcadeTap()
 	w.wisdomEntryPermit, w.wisdomEntryRun = wisdomEntryPermit{}, ""
 	w.wisdomTerminalPickup, w.wisdomTerminalArcade = nil, nil
-	plan := []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}, {"dungeon_return_users", 0, 24, area}}
+	plan := []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}}
+	plan = append(plan, aiInfos...)
+	plan = append(plan, outboundPacket{"dungeon_return_users", 0, 24, area})
+	if w.pendingAppearanceSync && w.characters != nil && w.role.WireID != 0 && w.role.WireID != 0xffff && w.role.Name != "" {
+		w.pendingAppearanceSync = false
+		if appearanceBody, aerr := w.characters.EntryBasicProbe(w.role, w.channelCtx); aerr == nil {
+			plan = append(plan, outboundPacket{"dungeon_return_appearance_updated", 0, 2, appearanceBody})
+		}
+		if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
+			plan = append(plan, outboundPacket{"dungeon_return_awakening_skills_updated", 0, 19, skillsBody})
+		}
+	}
+	if partyPkts, perr := w.townPartyRestorePackets(); perr != nil {
+		return nil, perr
+	} else if len(partyPkts) > 0 {
+		plan = append(plan, partyPkts...)
+	} else if (w.soloPartyBootstrap || w.soloPartyReady) && w.role.WireID != 0 && w.role.WireID != 0xffff {
+		w.soloPartyReady = false
+		if disband, derr := protocol.PartyDisbandInfoContext(1, w.channelCtx); derr == nil {
+			plan = append(plan, outboundPacket{Name: "solo_party_disbanded", Kind: 0, ID: 9, Payload: disband})
+		}
+	}
 	if w.activeDungeon != nil && w.activeDungeon.CampfireSpawned {
 		plan = append(plan, w.halloweenDailySync(time.Now())...)
 	}
@@ -865,6 +981,17 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 	if e != nil {
 		return nil, e
 	}
+	st := w.aiState()
+	st.mu.Lock()
+	if _, isAlly := st.allies[uint16(r.Entity)]; isAlly {
+		delete(st.allies, uint16(r.Entity))
+		st.mu.Unlock()
+		return nil, nil
+	}
+	if _, isAllyKiller := st.allies[r.Killer]; isAllyKiller {
+		r.Killer = w.role.WireID
+	}
+	st.mu.Unlock()
 	// v2.24 reports the authored self-destructing passive object by template
 	// (13099), killer FFFF. It is not a spawned monster entity and pays no
 	// monster XP, drops, or room-clear credit.
@@ -891,6 +1018,10 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 				}
 				credited = changed
 				if changed {
+					if _, rerr := w.quests.RefreshLedger(ctx, w.role); rerr != nil {
+						cancel()
+						return nil, rerr
+					}
 					active, err := w.quests.Active(ctx, w.role)
 					if err != nil {
 						cancel()
@@ -921,7 +1052,8 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 				}
 				cancel()
 			}
-			if !w.nativeLegacyDungeonRun() && (credited || (w.quests != nil && w.quests.HasPassiveObjectTarget(w.activeDungeon, r.Entity))) && w.activeDungeon.CompletePassiveBossRoom() {
+			if !w.nativeLegacyDungeonRun() && (w.activeDungeon.CompleteDestroyObjectCondition() ||
+				((credited || (w.quests != nil && w.quests.HasPassiveObjectTarget(w.activeDungeon, r.Entity))) && w.activeDungeon.CompletePassiveBossRoom())) {
 				completed, err := w.completeDungeon()
 				if err != nil {
 					return nil, err
@@ -968,6 +1100,9 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			return nil, err
 		}
 		if changed {
+			if _, rerr := w.quests.RefreshLedger(ctx, w.role); rerr != nil {
+				return nil, rerr
+			}
 			active, err := w.quests.Active(ctx, w.role)
 			if err != nil {
 				return nil, err
@@ -1075,6 +1210,11 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 		w.level = p[0]
 		plan = append(plan, outboundPacket{"monster_experience_updated", 0, 37, p})
 		if w.level > previousLevel {
+			if w.characters != nil {
+				if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
+					plan = append(plan, outboundPacket{"monster_levelup_skills_updated", 0, 19, skillsBody})
+				}
+			}
 			plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
 		}
 		if w.quests != nil && w.level != previousLevel {
@@ -1168,10 +1308,11 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	if w.wisdomTerminalSettled() {
 		return nil, nil, fmt.Errorf("settled Wisdom terminal must exit to town, not reopen a room")
 	}
-	xy, e := protocol.DecodeMoveDungeonRoom(p)
+	moveReq, e := protocol.DecodeMoveDungeonRoomRequest(p)
 	if e != nil {
 		return nil, nil, e
 	}
+	xy := moveReq.Target
 	wisdomMove := w.nativeWisdomEntryRun()
 	source := w.dungeons
 	if w.nativeHalloweenRun() {
@@ -1186,7 +1327,34 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	} else if w.activeDungeonCatalog != nil && w.activeDungeonCatalog.Dungeons[w.activeDungeon.Definition.ID].ID != 0 {
 		source = w.activeDungeonCatalog
 	}
-	next, e := w.activeDungeon.Move(*source, xy)
+	if moveReq.Layered && xy == [2]byte{w.activeDungeon.Room.X, w.activeDungeon.Room.Y} {
+		var nextMapID uint32
+		if w.activeDungeon.LayerStep < len(w.activeDungeon.Room.LayeredMaps) {
+			nextMapID = w.activeDungeon.Room.LayeredMaps[w.activeDungeon.LayerStep]
+		} else if w.activeDungeon.LayerStep > 0 {
+			for _, r := range w.activeDungeon.Maze.Rooms {
+				if [2]byte{r.X, r.Y} == xy {
+					nextMapID = r.Map
+					break
+				}
+			}
+		}
+		if nextMapID != 0 {
+			if _, ok := source.Maps[nextMapID]; !ok && w.dungeonPVF != nil {
+				if rec, err := w.dungeonPVF.lookupMap(nextMapID); err == nil {
+					cloned := *source
+					mapsCopy := make(map[uint32]catalog.ScriptRecord, len(source.Maps)+1)
+					for k, v := range source.Maps {
+						mapsCopy[k] = v
+					}
+					mapsCopy[nextMapID] = rec
+					cloned.Maps = mapsCopy
+					source = &cloned
+				}
+			}
+		}
+	}
+	next, e := w.activeDungeon.MoveWithMode(*source, xy, moveReq.Layered)
 	if e != nil {
 		return nil, nil, e
 	}
@@ -1216,7 +1384,28 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	// takes that branch, and a body shorter than the reader expects aborts the
 	// entry. Until the revisit path is measured, every room is sent as a first
 	// load, which is the shape the first room already uses.
-	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, Seed: seed, Map: next.Room.Map, Monsters: next.LivingMonsters()})
+	var layerMode byte
+	var revisit bool
+	if next.LayerStep > w.activeDungeon.LayerStep {
+		layerMode = 1
+	} else if next.LayerStep < w.activeDungeon.LayerStep && next.Room.X == w.activeDungeon.Room.X && next.Room.Y == w.activeDungeon.Room.Y {
+		layerMode = 2
+		_, revisit = w.activeDungeon.Visited[next.Room.Map]
+	}
+	entryDir := 1
+	switch {
+	case next.Room.X > w.activeDungeon.Room.X:
+		entryDir = 1
+	case next.Room.X < w.activeDungeon.Room.X:
+		entryDir = -1
+	case next.Room.X == w.activeDungeon.Room.X && next.Room.Y != w.activeDungeon.Room.Y:
+		entryDir = 0
+	}
+	var monsters []protocol.DungeonMonster
+	if !revisit {
+		monsters = w.appendAIAlliesForRoomWithContext(next.LivingMonsters(), entryDir, next.Definition.BasisLevel)
+	}
+	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Revisit: revisit, Seed: seed, Map: next.Room.Map, Monsters: monsters})
 	if e != nil {
 		return nil, nil, e
 	}
@@ -1244,4 +1433,48 @@ func (w *worldSession) toggleFatigueExpress(ctx context.Context, p []byte, now t
 		{"fatigue_express_ack", 1, protocol.CmdFatigueExpress, protocol.FatigueExpressAck(true, 0)},
 		{"fatigue_express_updated", 0, protocol.NotiFatigueExpress, protocol.FatigueExpressStatus(fp.Express, 100)},
 	}, fp.Express, nil
+}
+
+func dungeonSelectRefusalCode(err error) uint16 {
+	if errors.Is(err, storage.ErrFatigueExhausted) {
+		return protocol.DungeonSelectErrFatigue
+	}
+	if err == nil {
+		return protocol.DungeonSelectErrIneligible
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "daily"):
+		return protocol.DungeonSelectErrDailyLimit
+	case strings.Contains(lower, "ticket") || strings.Contains(lower, "material") || strings.Contains(lower, "stone"):
+		return protocol.DungeonSelectErrMaterial
+	case strings.Contains(lower, "level"):
+		return protocol.DungeonSelectErrLevelTooLow
+	default:
+		return protocol.DungeonSelectErrIneligible
+	}
+}
+
+func (w *worldSession) dungeonSelectRefusalPlan(err error) []outboundPacket {
+	code := dungeonSelectRefusalCode(err)
+	var plan []outboundPacket
+	if code == protocol.DungeonSelectErrFatigue && w != nil && w.role.WireID != 0 && w.role.WireID != 65535 {
+		// MinimalGate omits NOTI 9 during CMD 15, leaving client party slot 0 NULL
+		// on fresh logins; send SoloPartyInfoContext first so ACK 16 (0x16, slot 0)
+		// resolves the local character and displays DSTR 49061.
+		if party, perr := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx); perr == nil {
+			plan = append(plan, outboundPacket{
+				Name:    "dungeon_fatigue_party_bootstrap",
+				Kind:    0,
+				ID:      9,
+				Payload: party,
+			})
+		}
+	}
+	return append(plan, outboundPacket{
+		Name:    "dungeon_select_refused",
+		Kind:    1,
+		ID:      16,
+		Payload: protocol.DungeonSelectRefused(code, 0),
+	})
 }

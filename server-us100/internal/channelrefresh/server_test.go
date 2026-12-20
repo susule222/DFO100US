@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -196,16 +197,24 @@ func TestDirectoryWithDistinctEndpoints(t *testing.T) {
 		t.Fatalf("expected multiple US100 channels, got %d", len(c.Channels))
 	}
 	endpoints := map[uint32]string{}
+	var normalCount, dmarketCount, pvpCount, freePvpCount int
 	for i, ch := range c.Channels {
-		if ch.Type != 22 {
-			t.Fatalf("US100 channel %d (%s) must have Type 22, got %d", ch.ID, ch.Name, ch.Type)
+		switch {
+		case ch.Type == 22:
+			normalCount++
+		case ch.Type == 70 && ch.Area == "[AvatarMarket]":
+			dmarketCount++
+		case ch.Type == 8 && ch.Area == "[none]":
+			pvpCount++
+		case ch.Type == 13 && ch.Area == "[none]":
+			freePvpCount++
+		default:
+			t.Fatalf("US100 channel %d (%s) has unexpected Type %d Area %q", ch.ID, ch.Name, ch.Type, ch.Area)
 		}
-		endpoints[ch.ID] = "127.0.0.2:" + string(rune('0'+i))
+		endpoints[ch.ID] = net.JoinHostPort("127.0.0.2", strconv.Itoa(2000+i))
 	}
-	// Use explicit valid ports.
-	endpoints = map[uint32]string{}
-	for i, ch := range c.Channels {
-		endpoints[ch.ID] = net.JoinHostPort("127.0.0.2", string([]byte{byte('2'), byte('0'), byte('0'), byte('0' + i)}))
+	if normalCount == 0 || dmarketCount == 0 || pvpCount == 0 || freePvpCount == 0 {
+		t.Fatalf("expected normal (Type 22), AvatarMarket (Type 70), Integrated PvP (Type 8), and Free PvP (Type 13) channels, got normal=%d dmarket=%d pvp=%d freepvp=%d", normalCount, dmarketCount, pvpCount, freePvpCount)
 	}
 	d, err := c.DirectoryWithEndpoints(endpoints, "127.0.0.2:19999")
 	if err != nil {

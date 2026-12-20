@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"testing"
 )
 
@@ -95,5 +96,117 @@ func TestDecodePurifyAndInvestAmplify(t *testing.T) {
 	ack205 := InvestAmplifyOptionSuccess(2, 81, 0, 9, 3, 45, 5)
 	if len(ack205) != 14 || ack205[0] != 1 || ack205[1] != 2 || ack205[10] != 3 || binary.LittleEndian.Uint16(ack205[11:13]) != 45 || ack205[13] != 5 {
 		t.Fatalf("unexpected ACK 205: %x", ack205)
+	}
+}
+
+func TestDecodeLiveCmd80AccountCubeSafeAndInsignia(t *testing.T) {
+	live, err := hex.DecodeString("0000120053a7fa056f01ffff0b0000003f3f3f3f202d203f3f3f3fffffffff00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := DecodeUpgradeItem(live)
+	if err != nil {
+		t.Fatalf("DecodeUpgradeItem(live): %v", err)
+	}
+	if req.Mode != 0 || req.TargetSpace != 0 || req.TargetSlot != 18 || req.TargetTemplate != 100312915 || req.TicketSlot != 367 || req.ProtectSlot != 0xffff || req.ExtraFlag != 0 {
+		t.Fatalf("unexpected live CMD 80 decode: %+v", req)
+	}
+
+	// Safe Reinforce on Insignia space 0x25 with ExtraFlag=1
+	var safe []byte
+	safe = append(safe, 0, InsigniaSpace)
+	safe = add16(safe, 2)
+	safe = add32(safe, 100380017)
+	safe = add16(safe, 25)
+	safe = add16(safe, 0xffff)
+	safe = add32(safe, 4)
+	safe = append(safe, []byte("Flag")...)
+	safe = add16(safe, 0xffff)
+	safe = add16(safe, 0xffff)
+	safe = append(safe, 1)
+	for len(safe)%8 != 0 {
+		safe = append(safe, 0)
+	}
+	reqSafe, err := DecodeUpgradeItem(safe)
+	if err != nil {
+		t.Fatalf("DecodeUpgradeItem(safe insignia): %v", err)
+	}
+	if reqSafe.TargetSpace != InsigniaSpace || reqSafe.ExtraFlag != 1 || reqSafe.TicketSlot != 25 {
+		t.Fatalf("unexpected safe insignia decode: %+v", reqSafe)
+	}
+}
+
+func TestDecodeAndEncodeSeparateUpgradeAndRemodel(t *testing.T) {
+	// CMD 430 (Refining Furnace)
+	var p430 []byte
+	p430 = append(p430, 3)
+	p430 = add16(p430, 12)
+	p430 = add32(p430, 100050792)
+	p430 = add16(p430, 40)
+	p430 = add32(p430, 6)
+	p430 = append(p430, []byte("Weapon")...)
+	p430 = append(p430, 0)
+	for len(p430)%8 != 0 {
+		p430 = append(p430, 0)
+	}
+	req430, err := DecodeSeparateUpgrade(p430)
+	if err != nil {
+		t.Fatalf("DecodeSeparateUpgrade: %v", err)
+	}
+	if req430.TargetSpace != 3 || req430.TargetSlot != 12 || req430.TargetTemplate != 100050792 || req430.MaterialSlot != 40 || req430.ItemName != "Weapon" {
+		t.Fatalf("unexpected CMD 430 decode: %+v", req430)
+	}
+
+	ack430 := SeparateUpgradeSuccess(SeparateUpgradeResult{
+		MaterialSlot:      40,
+		MaterialRemaining: 120,
+		OldLevel:          4,
+		Outcome:           0,
+		NewLevel:          5,
+		TargetSpace:       3,
+		TargetSlot:        12,
+	})
+	if len(ack430) != 13 || ack430[0] != 1 || binary.LittleEndian.Uint16(ack430[1:3]) != 40 ||
+		binary.LittleEndian.Uint32(ack430[3:7]) != 120 || ack430[7] != 4 || ack430[8] != 0 ||
+		ack430[9] != 5 || ack430[10] != 3 || binary.LittleEndian.Uint16(ack430[11:13]) != 12 {
+		t.Fatalf("unexpected ACK 430 bytes: %x", ack430)
+	}
+
+	// CMD 1734 (Equipment Modification)
+	p1734 := append([]byte{0}, byte(9), 0)
+	p1734 = add32(p1734, 100301467)
+	p1734 = add16(p1734, 50)
+	for len(p1734)%8 != 0 {
+		p1734 = append(p1734, 0)
+	}
+	req1734, err := DecodeRemodelItem(p1734)
+	if err != nil {
+		t.Fatalf("DecodeRemodelItem: %v", err)
+	}
+	if req1734.TargetSpace != 0 || req1734.TargetSlot != 9 || req1734.TargetTemplate != 100301467 || req1734.MaterialSlot != 50 {
+		t.Fatalf("unexpected CMD 1734 decode: %+v", req1734)
+	}
+
+	// Outcome == 3 with 1 break bonus return item
+	ack1734 := UpgradeItemSuccess(UpgradeItemResult{
+		Mode:            0,
+		TicketSlot:      50,
+		TicketRemaining: 3,
+		ProtectSlot:     0xffff,
+		OldLevel:        5,
+		Outcome:         3,
+		NewLevel:        0,
+		TargetSpace:     0,
+		TargetSlot:      9,
+		AuxSlot:         0xffff,
+		ReturnItems: []UpgradeReturnItem{
+			{Slot: 50, Template: 10313659, Amount: 3},
+		},
+	})
+	if len(ack1734) != 50 || ack1734[12] != 3 || ack1734[17] != 1 ||
+		binary.LittleEndian.Uint16(ack1734[18:20]) != 50 ||
+		binary.LittleEndian.Uint32(ack1734[20:24]) != 10313659 ||
+		binary.LittleEndian.Uint32(ack1734[24:28]) != 3 {
+		t.Fatalf("unexpected ACK 1734 destroy payload (%d bytes): %x", len(ack1734), ack1734)
 	}
 }

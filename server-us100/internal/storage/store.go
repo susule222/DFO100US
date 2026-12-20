@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dfolan/internal/db100"
@@ -57,6 +58,12 @@ func LoadConfig(path string) (Config, error) {
 
 type Store struct {
 	db *db100.DB
+
+	auctionCacheMu     sync.RWMutex
+	auctionCacheRev    uint64
+	auctionCacheInit   bool
+	auctionCacheOffers []TownAuctionOffer
+	auctionCacheBots   map[int64]int
 }
 
 // Database exposes the raw db100 handle for the validation harness, which

@@ -511,7 +511,7 @@ func main() {
 					rr.Fields = map[string][]cell{}
 					blocks(ts, func(k string, v []cell) {
 						switch k {
-						case "[equipment type]", "[attach type]", "[durability]", "[rarity]", "[usable job]", "[grow type]", "[minimum level]", "[maximum level]", "[grade]", "[physical attack]", "[physical defense]", "[magical attack]", "[magical defense]", "[equipment physical attack]", "[equipment physical defense]", "[equipment magical attack]", "[equipment magical defense]", "[anti evil]":
+						case "[equipment type]", "[attach type]", "[durability]", "[rarity]", "[usable job]", "[grow type]", "[minimum level]", "[maximum level]", "[grade]", "[physical attack]", "[physical defense]", "[magical attack]", "[magical defense]", "[equipment physical attack]", "[equipment physical defense]", "[equipment magical attack]", "[equipment magical defense]", "[anti evil]", "[Rental Service]", "[equipment grow]", "[usable period]", "[impossible contents]", "[item growtype]", "[item category]", "[expiration date]", "[creation rate]":
 							if _, ok := rr.Fields[k]; !ok {
 								rr.Fields[k] = v
 							}

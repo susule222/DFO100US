@@ -353,6 +353,27 @@ def _draw_icon(p: QPainter, name: str, s: float, active: bool, dark_fg: bool) ->
         p.setPen(Qt.NoPen)
         p.drawEllipse(QPointF(s * 0.78, s * 0.22), s * 0.06, s * 0.06)
 
+    elif name == 'ai':
+        # Geometric AI core emblem: octagonal frame + linked nodes
+        ring_r = s * 0.35
+        p.setPen(pen)
+        p.setBrush(QColor(255, 210, 80, 38) if active else QColor(190, 155, 85, 20))
+        p.drawEllipse(QPointF(c, c), ring_r, ring_r)
+        p.setPen(QPen(QColor('#fff7d1') if active else QColor('#d6bd82'), max(1.0, s * 0.045)))
+        for ang_deg in (-90, -15, 60, 135, 210):
+            ang = math.radians(ang_deg)
+            nx = c + s * 0.34 * math.cos(ang)
+            ny = c + s * 0.34 * math.sin(ang)
+            p.drawLine(QPointF(c, c), QPointF(nx, ny))
+        p.setBrush(fill)
+        p.drawEllipse(QPointF(c, c), s * 0.14, s * 0.14)
+        p.setPen(Qt.NoPen)
+        for ang_deg in (-90, 30, 150):
+            ang = math.radians(ang_deg)
+            nx = c + s * 0.36 * math.cos(ang)
+            ny = c + s * 0.36 * math.sin(ang)
+            p.drawEllipse(QPointF(nx, ny), s * 0.065, s * 0.065)
+
 
 @lru_cache(maxsize=128)
 def render_pixmap(name: str, size: int = 20, active: bool = True, dark_fg: bool = False) -> QPixmap:

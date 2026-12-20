@@ -58,10 +58,12 @@ func DungeonClear(c catalog.Progression, d catalog.DungeonDefinition, difficulty
 			index++
 		}
 	}
-	// Compatibility90 awards no score bonus when the table has no row for
-	// this index. It must not wrap or invent a high-rank multiplier.
-	if index > 0 && index <= len(c.ClearRankRates) {
-		score := math.Floor(gain * sourceDecimal(c.ClearRankRates[index-1]))
+	if index > 0 && len(c.ClearRankRates) > 0 {
+		rateIdx := index - 1
+		if rateIdx >= len(c.ClearRankRates) {
+			rateIdx = len(c.ClearRankRates) - 1
+		}
+		score := math.Floor(gain * sourceDecimal(c.ClearRankRates[rateIdx]))
 		if math.IsNaN(score) || math.IsInf(score, 0) || score < 0 || score+gain > math.MaxUint32 {
 			return out, fmt.Errorf("clear score experience overflow")
 		}

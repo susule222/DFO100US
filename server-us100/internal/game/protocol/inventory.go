@@ -17,6 +17,11 @@ const ItemSortLockOffset = 0x55
 // and 0x141405d76 -> 0x14391db40 reads [decoded+0xe4+idx] for idx=0..2.
 const TalismanRuneSocketsOffset = 0x67
 
+// SeparateUpgradeRowOffset is the byte offset within the 0xb1-byte US224
+// item row that maps to genuineUpgrade (separate upgrade / refining level +0..+8).
+// Verified from DFO_unpacked.exe NOTI 13 logger at 0x1434fca44 and decoder 0x14391b5eb.
+const SeparateUpgradeRowOffset = 0x4c
+
 // Specialized US224 inventory spaces verified from DFO_unpacked.exe (0x143a88660..0x143a886fa):
 //   - CreatureSpace (0x07): cap 0x110 (272 slots: 0..159 creatures/eggs, 160..215 artifacts, 216..271 creature items)
 //   - InsigniaSpace (0x25): cap 0x70  (112 slots: 0..55 insignias [flag], 56..111 gems [flag gem])
@@ -155,6 +160,63 @@ func LevelUpTicketSuccess(slot uint16, container byte, expGain uint64, spGain, t
 
 // LevelUpTicketRefused encodes ACK 410 failure (result=0, u16 errorCode), verified at 0x1434bc9d0.
 func LevelUpTicketRefused(code uint16) []byte {
+	return add16([]byte{0}, code)
+}
+
+// CmdUseIncreaseStatus is CMD 30 (0x1e), sent by DFO_unpacked.exe (0x143b36c20)
+// when using an [increase status type] stackable (e.g. 50062068 EXP bottle):
+//   u16 slot (Space 0 bag slot), u8 count (1..100 for Shift+Right-Click auto-open).
+const (
+	CmdUseIncreaseStatus  uint16 = 30
+	IncreaseStatusTypeSP  byte   = 0
+	IncreaseStatusTypeExp byte   = 1
+	IncreaseStatusTypeTP  byte   = 0x12
+)
+
+type IncreaseStatusRequest struct {
+	Slot  uint16
+	Count byte
+}
+
+// DecodeIncreaseStatus decodes CMD 30 (u16 slot, u8 count + zero padding).
+func DecodeIncreaseStatus(p []byte) (IncreaseStatusRequest, error) {
+	if len(p) != 3 && len(p) != 8 && len(p) != 16 {
+		return IncreaseStatusRequest{}, fmt.Errorf("increase status request requires 3, 8, or 16 bytes, got %d", len(p))
+	}
+	for _, b := range p[3:] {
+		if b != 0 {
+			return IncreaseStatusRequest{}, fmt.Errorf("unexpected increase status padding")
+		}
+	}
+	count := p[2]
+	if count == 0 || count > 100 {
+		return IncreaseStatusRequest{}, fmt.Errorf("invalid increase status count %d", count)
+	}
+	return IncreaseStatusRequest{
+		Slot:  binary.LittleEndian.Uint16(p[:2]),
+		Count: count,
+	}, nil
+}
+
+// IncreaseStatusExpSuccess encodes ACK 30 (0x1e) for statusType=1 (EXP),
+// verified at DFO_unpacked.exe 0x1434b11f0..0x1434b1857 (exact 24 bytes):
+//   u8 result=1, u16 slot, u8 statusType=1, u32 expGain, u16 spGain, u16 tpGain,
+//   u32 newLevel, u64 newTotalExp.
+func IncreaseStatusExpSuccess(slot uint16, expGain uint32, spGain, tpGain uint16, newLevel uint32, newTotalExp uint64) []byte {
+	out := make([]byte, 24)
+	out[0] = 1
+	binary.LittleEndian.PutUint16(out[1:3], slot)
+	out[3] = IncreaseStatusTypeExp
+	binary.LittleEndian.PutUint32(out[4:8], expGain)
+	binary.LittleEndian.PutUint16(out[8:10], spGain)
+	binary.LittleEndian.PutUint16(out[10:12], tpGain)
+	binary.LittleEndian.PutUint32(out[12:16], newLevel)
+	binary.LittleEndian.PutUint64(out[16:24], newTotalExp)
+	return out
+}
+
+// IncreaseStatusRefused encodes ACK 30 failure (u8 0, u16 errorCode).
+func IncreaseStatusRefused(code uint16) []byte {
 	return add16([]byte{0}, code)
 }
 
@@ -520,7 +582,10 @@ func MonsterDeathDrops(entity uint16, drops []SceneDrop) ([]byte, error) {
 			return nil, fmt.Errorf("duplicate scene drop")
 		}
 		seen[d.Object] = true
-		v, e := OrdinarySceneDropRecord(d)
+		// DFO.exe NOTI 38 (0x1434e68b0 -> 0x1434e6e6d) consumes u32 Object,
+		// 0xb1-byte item row, u16 Sentinel, and u16 Owner (185 bytes total for
+		// non-avatar drops).
+		v, e := US224SceneDropRecord(d)
 		if e != nil {
 			return nil, e
 		}

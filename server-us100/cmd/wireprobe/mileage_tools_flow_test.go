@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -120,8 +121,17 @@ func TestMileageShopAllCatalogPurchasesAndDeliverySpaces(t *testing.T) {
 				t.Fatalf("product %d (Rename Card 25) should deliver to Space 7 CreatureItems, got %+v", pid, bag.CreatureItems)
 			}
 		} else {
-			if len(bag.Items) != 1 || bag.Items[0].Template != l.Template {
-				t.Fatalf("product %d should deliver to Space 0 Items, got %+v", pid, bag.Items)
+			wantTpl := l.Template
+			wantQty := l.Quantity
+			if wantQty == 0 {
+				wantQty = 1
+			}
+			if inner, mult, unwrapped := inventory.UnwrapMileageShopWrapper(wantTpl); unwrapped {
+				wantTpl = inner
+				wantQty *= mult
+			}
+			if len(bag.Items) != 1 || bag.Items[0].Template != wantTpl || bag.Items[0].Amount != wantQty {
+				t.Fatalf("product %d should deliver unwrapped (%d x%d) to Space 0 Items, got %+v", pid, wantTpl, wantQty, bag.Items)
 			}
 		}
 	}
@@ -306,10 +316,10 @@ func TestAvatarOptionChangeHandler(t *testing.T) {
 		},
 	})
 	req := make([]byte, 16)
-	binary.LittleEndian.PutUint16(req[0:], 3)
-	binary.LittleEndian.PutUint32(req[2:], 501550001)
-	binary.LittleEndian.PutUint16(req[6:], 72)
-	binary.LittleEndian.PutUint32(req[8:], 10307650)
+	binary.LittleEndian.PutUint16(req[0:], 72)
+	binary.LittleEndian.PutUint32(req[2:], 10307650)
+	binary.LittleEndian.PutUint16(req[6:], 3)
+	binary.LittleEndian.PutUint32(req[8:], 501550001)
 	req[12] = 7
 
 	plan, code, err := ws.handleAvatarOptionChange(req, append([]byte{0x01, 0xc3, 0x01, 0x01}, req...))
@@ -322,6 +332,26 @@ func TestAvatarOptionChangeHandler(t *testing.T) {
 	}
 	if !bytes.Equal(plan[1].Payload, []byte{1, 3, 0, 7}) {
 		t.Fatalf("expected ACK 451 01030007, got %x", plan[1].Payload)
+	}
+
+	// Live capture regression: 2660452 (Rare Avatar Option Change Cube) x8 at slot 80 -> avatar 42603 at slot 48 -> option 4.
+	wsLive, _ := newMileageToolTestSession(t, inventory.Bag{
+		Items: []inventory.BagItem{{Slot: 80, Template: 2660452, Amount: 8}},
+		Avatars: []inventory.BagEquipment{
+			{Slot: 48, Template: 42603, Durability: 0},
+		},
+	})
+	reqLive := []byte{0x50, 0x00, 0x64, 0x98, 0x28, 0x00, 0x30, 0x00, 0x6b, 0xa6, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00}
+	planLive, codeLive, errLive := wsLive.handleAvatarOptionChange(reqLive, append([]byte{0x01, 0xc3, 0x01, 0x02}, reqLive...))
+	if errLive != nil || codeLive != 0 || len(planLive) != 3 {
+		t.Fatalf("handleAvatarOptionChange(live) failed: code=0x%x err=%v plan=%d", codeLive, errLive, len(planLive))
+	}
+	bagLive, _ := inventory.ReadBag(wsLive.role.State)
+	if len(bagLive.Items) != 1 || bagLive.Items[0].Amount != 7 || bagLive.Avatars[0].Durability != 4 {
+		t.Fatalf("unexpected live avatar option change state: items=%+v av=%+v", bagLive.Items, bagLive.Avatars)
+	}
+	if !bytes.Equal(planLive[1].Payload, []byte{1, 0x30, 0x00, 0x04}) {
+		t.Fatalf("expected ACK 451 01300004, got %x", planLive[1].Payload)
 	}
 }
 
@@ -530,4 +560,335 @@ func TestEquipmentTextureChangeNPCLegendarySoulAccountMaterial(t *testing.T) {
 			t.Fatalf("locked equipment check mutated bag: items=%+v eq=%+v", bag.Items, bag.Equipment)
 		}
 	})
+}
+
+func TestMileageShopAllBoxesOpenClassifyAndUsable(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Existing already-purchased Mileage Shop wrappers saved in DB auto-unwrap on ReadBag.
+	legacyState, err := inventory.SaveBag(json.RawMessage("{}"), inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Items: []inventory.BagItem{
+			{Slot: 83, Template: 590704706, Amount: 1},
+			{Slot: 84, Template: 590704678, Amount: 1},
+			{Slot: 85, Template: 590704679, Amount: 2},
+			{Slot: 86, Template: 10326027, Amount: 1},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := inventory.ReadBag(legacyState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bySlot := map[uint16]inventory.BagItem{}
+	for _, it := range migrated.Items {
+		bySlot[it.Slot] = it
+	}
+	if bySlot[83].Template != 590704684 || bySlot[83].Amount != 1 {
+		t.Fatalf("slot 83 migration mismatch: %+v", bySlot[83])
+	}
+	if bySlot[84].Template != 590701345 || bySlot[84].Amount != 21 {
+		t.Fatalf("slots 84+85 merged migration mismatch: slot84=%+v all=%+v", bySlot[84], migrated.Items)
+	}
+	if bySlot[86].Template != 10325997 || bySlot[86].Amount != 1 {
+		t.Fatalf("slot 86 migration mismatch: %+v", bySlot[86])
+	}
+
+	// Setup full booster + wear catalogs like production wireprobe.
+	s, svc, role := setupBoosterTestStore(t, nil)
+	eqCat, err := inventory.LoadEquipmentCatalog("../../configs/us100/equipment.generated.json", svc.BagRules.Source)
+	if err != nil {
+		t.Fatalf("LoadEquipmentCatalog: %v", err)
+	}
+	wearRules, err := inventory.LoadWearRules("../../configs/us100/rules.wear.json", svc.BagRules.Source)
+	if err != nil {
+		t.Fatalf("LoadWearRules: %v", err)
+	}
+	chars, err := catalog.LoadCharacters("../../configs/us100/characters.generated.json")
+	if err != nil {
+		t.Fatalf("LoadCharacters: %v", err)
+	}
+	registerInventoryLookups(svc.Boosters, eqCat)
+	t.Cleanup(func() {
+		inventory.RegisterOrdinaryEquipmentLookup(nil)
+		inventory.RegisterOrdinaryEquipmentDurabilityLookup(nil)
+	})
+	wearSvc := &inventory.WearService{
+		Store:       s,
+		Catalog:     eqCat,
+		Professions: chars,
+		BagRules:    svc.BagRules,
+		Rules:       wearRules,
+	}
+
+	seedSingle := func(t *testing.T, items []inventory.BagItem) storage.Character {
+		t.Helper()
+		b := inventory.Bag{Version: "ordinary-bag-v1", Items: items}
+		r, _, serr := s.CommitCharacterEvent(ctx, 42, role.ID, svc.BagRules.Source, t.Name()+"-seed", "test-seed", func(c storage.Character) (json.RawMessage, json.RawMessage, error) {
+			st, e := inventory.SaveBag(c.State, b)
+			return st, json.RawMessage("{}"), e
+		})
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		return r
+	}
+	clientCmd160Cat := func(slot, count uint16, dim0, dim1 byte, chosen ...uint32) []byte {
+		p := make([]byte, 8+len(chosen)*4)
+		binary.LittleEndian.PutUint16(p[0:2], slot)
+		binary.LittleEndian.PutUint16(p[2:4], count)
+		p[6] = dim0
+		p[7] = dim1
+		for i, c := range chosen {
+			binary.LittleEndian.PutUint32(p[8+i*4:12+i*4], c)
+		}
+		return p
+	}
+
+	// 2. [M] 忠实材料袋 (590701345):
+	//    - Soul drop (weight=0 -> 10100115 普通灵魂 x3) routes to AccountMaterials & fixed Space 0 slot 369.
+	//    - Material drop (near tail -> 10325889 共鸣的先兆水晶) routes to Space 0 Material tab (121..176).
+	t.Run("faithful material pouch soul and material routing", func(t *testing.T) {
+		r := seedSingle(t, []inventory.BagItem{{Slot: 84, Template: 590701345, Amount: 11}})
+		var plan []outboundPacket
+		r, plan, _, award, qty, _, err := openBoosterBox(ctx, s, nil, svc, 42, r, []byte("pouch-soul"), cmd160Plain(84, 1, 0), func(total uint32) uint32 { return 0 })
+		if err != nil || award != inventory.CommonSoulID || qty != 3 {
+			t.Fatalf("pouch soul open: award=%d qty=%d err=%v", award, qty, err)
+		}
+		bag, _ := inventory.ReadBag(r.State)
+		for _, it := range bag.Items {
+			if it.Slot >= 121 && it.Slot <= 176 && it.Template == inventory.CommonSoulID {
+				t.Fatalf("soul must NOT be in ordinary Material slots 121..176: %+v", it)
+			}
+		}
+		acctMats, err := s.AccountMaterials(42)
+		if err != nil || acctMats[inventory.CommonSoulID] != 3 {
+			t.Fatalf("AccountMaterials CommonSoul = %+v, err=%v", acctMats, err)
+		}
+		// Verify NOTI 13 Space 0 includes fixed AccountSoulSlotStart (369).
+		var invPkt []byte
+		for _, pkt := range plan {
+			if pkt.ID == 13 {
+				invPkt = pkt.Payload
+				break
+			}
+		}
+		if len(invPkt) < 7 {
+			t.Fatalf("missing NOTI 13 restore packet")
+		}
+		if !bytes.Contains(invPkt, func() []byte {
+			row := protocol.OrdinaryItem(inventory.AccountSoulSlotStart, inventory.CommonSoulID, 3)
+			return row[:0xb1]
+		}()) {
+			t.Fatalf("NOTI 13 Space 0 restore missing CommonSoul at fixed slot 369")
+		}
+
+		// Second roll near end of table -> 10325889 共鸣的先兆水晶 -> Space 0 Material tab (121..176).
+		r, _, _, award2, _, _, err := openBoosterBox(ctx, s, nil, svc, 42, r, []byte("pouch-mat"), cmd160Plain(84, 1, 0), func(total uint32) uint32 { return total - 1 })
+		if err != nil || award2 == 0 || inventory.IsAccountCubeOrSoul(award2) {
+			t.Fatalf("expected non-soul material award, got %d err=%v", award2, err)
+		}
+		bag2, _ := inventory.ReadBag(r.State)
+		foundMat := false
+		for _, it := range bag2.Items {
+			if it.Template == award2 && it.Slot >= 121 && it.Slot <= 176 {
+				foundMat = true
+				break
+			}
+		}
+		if !foundMat {
+			t.Fatalf("expected material %d in slots 121..176, got %+v", award2, bag2.Items)
+		}
+	})
+
+	// 3. [M] 独特符文选择箱 (590704684 -> 590704685 -> Rune 10612974 in Space 0x2b 80..319).
+	t.Run("unique rune selection box chain", func(t *testing.T) {
+		r := seedSingle(t, []inventory.BagItem{{Slot: 83, Template: 590704684, Amount: 1}})
+		r, _, _, award1, _, _, err := openBoosterBox(ctx, s, nil, svc, 42, r, []byte("rune-l1"), clientCmd160Cat(83, 1, 0, 0, 590704685), nil)
+		if err != nil || award1 != 590704685 {
+			t.Fatalf("rune box L1: award=%d err=%v", award1, err)
+		}
+		bag1, _ := inventory.ReadBag(r.State)
+		var subSlot uint16
+		for _, it := range bag1.Items {
+			if it.Template == 590704685 {
+				subSlot = it.Slot
+				break
+			}
+		}
+		if subSlot < 65 || subSlot > 120 {
+			t.Fatalf("expected sub-box 590704685 in Consumables 65..120, got slot=%d", subSlot)
+		}
+		r, plan, _, award2, _, _, err := openBoosterBox(ctx, s, nil, svc, 42, r, []byte("rune-l2"), clientCmd160Cat(subSlot, 1, 0, 0, 10612974), nil)
+		if err != nil || award2 != 10612974 {
+			t.Fatalf("rune box L2: award=%d err=%v", award2, err)
+		}
+		bag2, _ := inventory.ReadBag(r.State)
+		if len(bag2.Runes) != 1 || bag2.Runes[0].Template != 10612974 || bag2.Runes[0].Slot < inventory.RuneSlotStart {
+			t.Fatalf("expected rune 10612974 in Space 0x2b bag.Runes, got %+v", bag2.Runes)
+		}
+		hasSpace2BRestore := false
+		for _, pkt := range plan {
+			if pkt.ID == 13 && len(pkt.Payload) > 0 && pkt.Payload[0] == protocol.TalismanSpace {
+				hasSpace2BRestore = true
+				break
+			}
+		}
+		if !hasSpace2BRestore {
+			t.Fatalf("expected Space 0x2b NOTI 13 sync after opening rune box")
+		}
+	})
+
+	// 4. [M] 卡佩拉的污点护符选择箱 (590704701 -> Talisman 100401044 in Space 0x2b 0..79).
+	t.Run("capella talisman selection box", func(t *testing.T) {
+		r := seedSingle(t, []inventory.BagItem{{Slot: 83, Template: 590704701, Amount: 1}})
+		r, plan, _, award, _, _, err := openBoosterBox(ctx, s, nil, svc, 42, r, []byte("talisman-open"), clientCmd160Cat(83, 1, 0, 0, 100401044), nil)
+		if err != nil || award != 100401044 {
+			t.Fatalf("talisman box open: award=%d err=%v", award, err)
+		}
+		bag, _ := inventory.ReadBag(r.State)
+		if len(bag.Talismans) != 1 || bag.Talismans[0].Template != 100401044 || bag.Talismans[0].RuneSockets == [3]byte{} {
+			t.Fatalf("expected talisman 100401044 with rune sockets in bag.Talismans, got %+v", bag.Talismans)
+		}
+		hasSpace2BRestore := false
+		for _, pkt := range plan {
+			if pkt.ID == 13 && len(pkt.Payload) > 0 && pkt.Payload[0] == protocol.TalismanSpace {
+				hasSpace2BRestore = true
+				break
+			}
+		}
+		if !hasSpace2BRestore {
+			t.Fatalf("expected Space 0x2b NOTI 13 sync after opening talisman box")
+		}
+	})
+
+	// 5. [M] 胜·深渊之鳞武器自选礼盒 (10325997 -> Weapon 101040551) & [M] 深渊之鳞装备选择箱 (10325991 -> 10325993 -> Armor 100270604).
+	t.Run("abyss equipment boxes to Equipment tab and wearable", func(t *testing.T) {
+		r := seedSingle(t, []inventory.BagItem{
+			{Slot: 83, Template: 10325997, Amount: 1},
+			{Slot: 84, Template: 10325991, Amount: 1},
+		})
+		// Open Weapon box.
+		r, _, _, wpn, _, _, err := openBoosterBox(ctx, s, nil, svc, 42, r, []byte("abyss-wpn"), clientCmd160Cat(83, 1, 0, 0, 101040551), nil)
+		if err != nil || wpn != 101040551 {
+			t.Fatalf("abyss weapon open: %d err=%v", wpn, err)
+		}
+		// Open Armor/Accessory parent box -> 10325993 -> 100270604.
+		r, _, _, subBox, _, _, err := openBoosterBox(ctx, s, nil, svc, 42, r, []byte("abyss-armor-l1"), clientCmd160Cat(84, 1, 0, 0, 10325993), nil)
+		if err != nil || subBox != 10325993 {
+			t.Fatalf("abyss equip L1: %d err=%v", subBox, err)
+		}
+		bag1, _ := inventory.ReadBag(r.State)
+		var armorSubSlot uint16
+		for _, it := range bag1.Items {
+			if it.Template == 10325993 {
+				armorSubSlot = it.Slot
+				break
+			}
+		}
+		if armorSubSlot < 65 || armorSubSlot > 120 {
+			t.Fatalf("expected sub-box 10325993 in Consumables, got slot=%d", armorSubSlot)
+		}
+		r, _, _, arm, _, _, err := openBoosterBox(ctx, s, nil, svc, 42, r, []byte("abyss-armor-l2"), clientCmd160Cat(armorSubSlot, 1, 0, 0, 100270604), nil)
+		if err != nil || arm != 100270604 {
+			t.Fatalf("abyss armor L2: %d err=%v", arm, err)
+		}
+		bag2, _ := inventory.ReadBag(r.State)
+		if len(bag2.Equipment) != 2 || bag2.Equipment[0].Durability != 48 || bag2.Equipment[1].Durability != 25 {
+			t.Fatalf("expected weapon+armor in bag.Equipment with PVF durability (48, 25), got %+v", bag2.Equipment)
+		}
+		// Equip weapon (slot 9 -> worn slot 12) and armor (slot 10 -> worn slot 15) via WearService!
+		if _, _, err = wearSvc.Move(ctx, r, "wear-abyss-wpn", protocol.ItemMoveRequest{SourceList: 0, SourceSlot: 9, Count: 1, DestinationList: 3, DestinationSlot: 12, Selection: 0xffffffff}); err != nil {
+			t.Fatalf("WearService failed to equip Abyss weapon 101040551: %v", err)
+		}
+		r, _ = s.LiveCharacter(42, role.ID)
+		if _, _, err = wearSvc.Move(ctx, r, "wear-abyss-arm", protocol.ItemMoveRequest{SourceList: 0, SourceSlot: 10, Count: 1, DestinationList: 3, DestinationSlot: 15, Selection: 0xffffffff}); err != nil {
+			t.Fatalf("WearService failed to equip Abyss armor 100270604: %v", err)
+		}
+	})
+
+	// 6. [M] 冒险宝石兑换券 (10316617 -> 10316410 x1, 10316618 -> 10316410 x10) in Space 0x2a + NOTI 14.
+	t.Run("adventure gem voucher to Space 0x2a", func(t *testing.T) {
+		r := seedSingle(t, []inventory.BagItem{
+			{Slot: 83, Template: 10316617, Amount: 1},
+			{Slot: 84, Template: 10316618, Amount: 1},
+		})
+		r, plan1, _, gem1, qty1, _, err := openBoosterBox(ctx, s, nil, svc, 42, r, []byte("gem-1"), cmd160Plain(83, 1, 0), nil)
+		if err != nil || gem1 != 10316410 || qty1 != 1 {
+			t.Fatalf("gem x1 open: gem=%d qty=%d err=%v", gem1, qty1, err)
+		}
+		r, plan2, _, gem2, qty2, _, err := openBoosterBox(ctx, s, nil, svc, 42, r, []byte("gem-10"), cmd160Plain(84, 1, 0), nil)
+		if err != nil || gem2 != 10316410 || qty2 != 10 {
+			t.Fatalf("gem x10 open: gem=%d qty=%d err=%v", gem2, qty2, err)
+		}
+		bag, _ := inventory.ReadBag(r.State)
+		if bag.Space2A[10316410] != 11 {
+			t.Fatalf("Space2A[10316410] = %d, want 11", bag.Space2A[10316410])
+		}
+		for _, it := range bag.Items {
+			if it.Template == 10316410 {
+				t.Fatalf("Adventure Gem 10316410 must never sit in Space 0 Items: %+v", it)
+			}
+		}
+		checkSpace2ANoti := func(plan []outboundPacket) bool {
+			for _, p := range plan {
+				if p.ID == 14 && len(p.Payload) > 0 && p.Payload[0] == protocol.DanjiInventorySpace {
+					return true
+				}
+			}
+			return false
+		}
+		if !checkSpace2ANoti(plan1) || !checkSpace2ANoti(plan2) {
+			t.Fatalf("expected NOTI 14 space 0x2a update after opening adventure gem vouchers (p1=%d p2=%d)", len(plan1), len(plan2))
+		}
+	})
+
+	_ = fmt.Sprint(0)
+}
+
+func TestReadBagUnwrapMileageWrapperUnsortedNoCollision(t *testing.T) {
+	raw, err := json.Marshal(map[string]any{"inventory": inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Items: []inventory.BagItem{
+			{Slot: 121, Template: 10326026, Amount: 1},  // wrapper outside 65..120 -> 10325991, appears BEFORE slot 65
+			{Slot: 122, Template: 590704679, Amount: 1}, // wrapper x10 outside 65..120 -> 590701345, appears BEFORE slot 66
+			{Slot: 65, Template: 999000001, Amount: 1},
+			{Slot: 66, Template: 590701345, Amount: 2},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bag, err := inventory.ReadBag(raw)
+	if err != nil {
+		t.Fatalf("ReadBag failed: %v", err)
+	}
+	seenSlots := map[uint16]bool{}
+	var slot65, slot66, unwrappedBox inventory.BagItem
+	for _, it := range bag.Items {
+		if seenSlots[it.Slot] {
+			t.Fatalf("duplicate Space 0 slot %d after ReadBag unwrap: %+v", it.Slot, bag.Items)
+		}
+		seenSlots[it.Slot] = true
+		if it.Slot == 65 {
+			slot65 = it
+		}
+		if it.Slot == 66 {
+			slot66 = it
+		}
+		if it.Template == 10325991 {
+			unwrappedBox = it
+		}
+	}
+	if slot65.Template != 999000001 || slot65.Amount != 1 {
+		t.Fatalf("slot 65 clobbered: %+v", slot65)
+	}
+	if slot66.Template != 590701345 || slot66.Amount != 12 {
+		t.Fatalf("slot 66 merged amount = (%d, %d), want (590701345, 12)", slot66.Template, slot66.Amount)
+	}
+	if unwrappedBox.Slot != 67 || unwrappedBox.Amount != 1 {
+		t.Fatalf("unwrapped 10325991 placed at %+v, want slot 67 amount 1", unwrappedBox)
+	}
 }

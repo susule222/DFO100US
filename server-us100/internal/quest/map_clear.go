@@ -35,7 +35,7 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 				matched = true
 			case "[clear a dungeon]":
 				for i := 0; i+1 < len(d.ObjectiveCells); i += 2 {
-					if uint32(d.ObjectiveCells[i].Value) == run.Definition.ID && int32(run.Difficulty) >= d.ObjectiveCells[i+1].Value {
+					if uint32(d.ObjectiveCells[i].Value) == run.Definition.ID && meetsQuestDifficulty(run, d.ObjectiveCells[i+1].Value) {
 						matched = true
 						break
 					}
@@ -46,7 +46,7 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 					if d.Kind == "[condition under clear]" && len(d.ObjectiveCells) == 2 && minDiff > 5 {
 						minDiff = -1
 					}
-					if int32(run.Difficulty) >= minDiff {
+					if meetsQuestDifficulty(run, minDiff) {
 						matched = true
 					}
 				}
@@ -71,7 +71,7 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 			c := d.ObjectiveCells
 			var slotMask uint8
 			for slot, i := 0, 0; i+4 < len(c) && slot < storage.QuestTriggerMaxSlots; slot, i = slot+1, i+5 {
-				if uint32(c[i].Value) == run.Definition.ID && int32(run.Difficulty) >= c[i+1].Value {
+				if uint32(c[i].Value) == run.Definition.ID && meetsQuestDifficulty(run, c[i+1].Value) {
 					slotMask |= uint8(1 << uint(slot))
 				}
 			}
@@ -84,11 +84,43 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 			}
 		}
 	}
+	// [hunt monster] quests bound to a dungeon boss (e.g. Halidom weapon letters
+	// with [-1, -1, bossID, N] + [dungeon info], or boss-scale scenario swaps)
+	// cannot match by monster template when Scenario Mode replaces the room/boss
+	// or clears via passive object. Fall back to 1 credit per run clear only when
+	// targetMob was not already killed directly in this run.
+	if huntDuns := x.ByMonsterDungeon[run.Definition.ID]; len(huntDuns) > 0 {
+		var matching []uint16
+		for _, id := range huntDuns {
+			d := s.Catalog.Quests[uint32(id)]
+			c := d.ObjectiveCells
+			if len(c) < 4 {
+				continue
+			}
+			minDiff := c[1].Value
+			targetMob := c[2].Value
+			if !meetsQuestDifficulty(run, minDiff) {
+				continue
+			}
+			if targetMob > 0 && run.HasKilledTemplate(uint32(targetMob)) {
+				continue
+			}
+			if c[0].Value > 0 && uint32(c[0].Value) == run.Definition.ID && run.Maze.Quest == 0 {
+				continue
+			}
+			matching = append(matching, id)
+		}
+		if len(matching) > 0 {
+			if _, err := s.Store.RecordQuestHuntDungeonClear(ctx, role.AccountID, role.ID, run.RunID, run.Definition.ID, source, HuntMonster, matching); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for _, mapID := range run.ClearedMaps() {
 		var eligible []uint16
 		for _, id := range x.ByClearMap[mapID] {
 			c := s.Catalog.Quests[uint32(id)].ObjectiveCells
-			if len(c) == 2 && int32(run.Difficulty) < c[1].Value {
+			if len(c) == 2 && !meetsQuestDifficulty(run, c[1].Value) {
 				continue
 			}
 			eligible = append(eligible, id)
@@ -97,6 +129,9 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 			run.RunID, mapID, source, SingleClearMap, eligible); err != nil {
 			return nil, err
 		}
+	}
+	if _, err := s.RefreshLedger(ctx, role); err != nil {
+		return nil, err
 	}
 	return s.Active(ctx, role)
 }

@@ -6,6 +6,7 @@ import (
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
 	"encoding/json"
+	"errors"
 	"time"
 )
 
@@ -18,6 +19,15 @@ func (w *worldSession) chargeDungeonRoomFatigue(ctx context.Context, now time.Ti
 		next, pet, e = inventory.GrowEquippedCreature(state, spent)
 		return next, e
 	})
+	if errors.Is(err, storage.ErrFatigueExhausted) {
+		// Once inside a dungeon, subsequent rooms at 0 FP remain enterable at 0 cost
+		// and are recorded as 0-cost in the ledger so mid-run refills do not retroactively charge.
+		fp, _, err = w.fatigue.EnterRoom(ctx, w.account, w.role.ID, d.RunID, d.Room.Map, true, now)
+		if err != nil {
+			return fp, false, nil, err
+		}
+		return fp, false, nil, nil
+	}
 	if err != nil || next == nil {
 		return fp, charged, nil, err
 	}

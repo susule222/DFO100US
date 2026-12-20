@@ -3,6 +3,7 @@ package quest
 import (
 	"context"
 	"dfolan/internal/catalog"
+	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/character"
 	"dfolan/internal/db100"
 	"dfolan/internal/dungeon"
@@ -95,11 +96,14 @@ func TestAllNonEpicQuestsUnblocked(t *testing.T) {
 	if len(blocked) > 0 {
 		t.Fatalf("expected all non-epic non-creature quests to be unblocked, still blocked (%d): %v", len(blocked), blocked)
 	}
-	for _, want := range []uint32{355, 2702, 6423, 7017, 13036, 12476, 13031, 13747} {
+	for _, want := range []uint32{355, 2702, 3511, 6423, 7017, 13036, 12476, 13031, 13747} {
 		en := idx.Entries[want]
 		if en == nil || !en.Implemented || !en.RewardUsable || !en.GrowUsable || en.Unverified != "" {
 			t.Fatalf("expected non-epic quest %d unblocked, got %+v", want, en)
 		}
+	}
+	if en3511 := idx.Entries[3511]; en3511 == nil || en3511.Links.Parent != 3492 || !slices.Contains(idx.ByClearMap[91577], 3511) {
+		t.Fatalf("expected quest 3511 parent=3492 and ByClearMap[91577] registration, got entry=%+v clearMap=%v", en3511, idx.ByClearMap[91577])
 	}
 	for _, expired := range []uint32{9644, 9649, 9700, 8568, 9590, 9690} {
 		en := idx.Entries[expired]
@@ -223,7 +227,14 @@ func TestNonEpicQuestLifecycleEndToEnd(t *testing.T) {
 	if err != nil || !fin649.Applied {
 		t.Fatalf("Finish 649 failed: err=%v applied=%v", err, fin649.Applied)
 	}
+	if fin649.Receipt.SlotExpansionMask != character.SlotExpansionSubEquip {
+		t.Fatalf("expected Q649 receipt SlotExpansionMask=%#x, got %#x", character.SlotExpansionSubEquip, fin649.Receipt.SlotExpansionMask)
+	}
 	role = fin649.Role
+	var subState character.State
+	if err := json.Unmarshal(role.State, &subState); err != nil || subState.SlotExpansionMask != character.SlotExpansionSubEquip {
+		t.Fatalf("expected persisted SlotExpansionMask=%#x after Q649, got %#x err=%v", character.SlotExpansionSubEquip, subState.SlotExpansionMask, err)
+	}
 
 	// 3. [side] + [custom multi condition] + [reward type]=[tp] (Q2674) -> [mission] [clear multi quest] (Q355).
 	if qs, err := svc.Accept(ctx, role, 2674); err != nil || qs.Progress != 0 {
@@ -761,5 +772,506 @@ func TestQuest355AlbertStealSkillSoloPvE(t *testing.T) {
 	}
 	if slices.Contains(adv2, 3146) {
 		t.Fatalf("non-PvP ClearNamedQuest Q3146 must not auto-settle without children completed")
+	}
+}
+
+func TestLettersFromUnknownScenarioAndNormalClearNoDoubleCount(t *testing.T) {
+	ctx := context.Background()
+	store, svc, prof, progSvc, qc := setupNonEpicQuestHarness(t)
+	accID, err := store.DevelopmentAccount(ctx, "letters_unknown_tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0 := prof.Professions[0]
+	newLv47 := func(name string, slot int) storage.Character {
+		st := character.State{
+			Level:         47,
+			Experience:    progSvc.Catalog.Thresholds[45],
+			Advancement:   5,
+			SourceSHA256:  p0.RawSHA256,
+			Attributes:    p0.InitialAttributes,
+			InitialSkills: p0.InitialSkills,
+		}
+		raw, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err = inventory.SaveBag(raw, inventory.Bag{Version: "ordinary-bag-v1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := store.CreateCharacter(ctx, storage.Character{
+			AccountID:     accID,
+			Name:          name,
+			Profession:    0,
+			ConfigVersion: qc.Source.Checksum,
+			State:         raw,
+		}, slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	role := newLv47("ScenarioGhost47", 17)
+	qs3921, err := svc.Accept(ctx, role, 3921)
+	if err != nil {
+		t.Fatalf("Accept 3921: %v", err)
+	}
+	if qs3921.Progress != 2 || qs3921.ProgressModel != HuntMonster {
+		t.Fatalf("Accept 3921 unexpected state: %+v", qs3921)
+	}
+	qs2948, err := svc.Accept(ctx, role, 2948)
+	if err != nil {
+		t.Fatalf("Accept 2948: %v", err)
+	}
+	if qs2948.Progress != 2 || qs2948.ProgressModel != HuntMonster {
+		t.Fatalf("Accept 2948 unexpected state: %+v", qs2948)
+	}
+
+	findProgress := func(active []protocol.ActiveQuest, id uint16) uint32 {
+		for _, q := range active {
+			if q.ID == id {
+				return q.Progress
+			}
+		}
+		t.Fatalf("quest Q%d missing from active list %+v", id, active)
+		return 0
+	}
+
+	// Scenario clear #1 in Golden Mine (Q3259): spawns boss 66417 instead of 65026.
+	scenRun1 := &dungeon.Session{
+		RunID:      "00000000000000000000000000000c01",
+		Loaded:     true,
+		Definition: catalog.DungeonDefinition{ID: 153},
+		Maze:       catalog.DungeonMaze{Quest: 3259},
+		Room:       catalog.DungeonRoom{Map: 70100, Boss: true},
+		Monsters:   []protocol.DungeonMonster{{Entity: 4096, Template: 66417, Rank: 3}},
+		Dead:       map[uint16]bool{4096: true},
+	}
+	if err := scenRun1.BossCheck(protocol.BossCheckRequest{Actor: role.WireID, Target: 4096}, role.WireID); err != nil {
+		t.Fatalf("BossCheck scenRun1: %v", err)
+	}
+	if changed, err := svc.MonsterKilled(ctx, role, scenRun1, 4096); err != nil || changed {
+		t.Fatalf("MonsterKilled 66417 unexpected changed=%v err=%v", changed, err)
+	}
+	active, err := svc.MapClear(ctx, role, scenRun1, qc.Source.Checksum)
+	if err != nil {
+		t.Fatalf("MapClear scenRun1: %v", err)
+	}
+	if got := findProgress(active, 3921); got != 1 {
+		t.Fatalf("Q3921 progress after scenRun1 = %d, want 1", got)
+	}
+	// Duplicate MapClear on the same RunID must remain idempotent.
+	active, err = svc.MapClear(ctx, role, scenRun1, qc.Source.Checksum)
+	if err != nil {
+		t.Fatalf("duplicate MapClear scenRun1: %v", err)
+	}
+	if got := findProgress(active, 3921); got != 1 {
+		t.Fatalf("Q3921 progress after duplicate scenRun1 = %d, want 1", got)
+	}
+
+	// Scenario clear #2 in Golden Mine (Q3260): clears via passive object without killing 65026.
+	scenRun2 := &dungeon.Session{
+		RunID:      "00000000000000000000000000000c02",
+		Loaded:     true,
+		Definition: catalog.DungeonDefinition{ID: 153},
+		Maze:       catalog.DungeonMaze{Quest: 3260},
+		Room:       catalog.DungeonRoom{Map: 70107, Boss: true},
+	}
+	if !scenRun2.CompletePassiveBossRoom() {
+		t.Fatalf("CompletePassiveBossRoom scenRun2 failed")
+	}
+	active, err = svc.MapClear(ctx, role, scenRun2, qc.Source.Checksum)
+	if err != nil {
+		t.Fatalf("MapClear scenRun2: %v", err)
+	}
+	if got := findProgress(active, 3921); got != 0 {
+		t.Fatalf("Q3921 progress after scenRun2 = %d, want 0", got)
+	}
+	fin3921, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: 3921, Option: 1, RewardSelection: 0})
+	if err != nil || !fin3921.Applied {
+		t.Fatalf("Finish 3921 failed: err=%v applied=%v", err, fin3921.Applied)
+	}
+	var gotHalidom bool
+	for _, it := range fin3921.Receipt.Items {
+		if it.Template == 101010775 {
+			gotHalidom = true
+		}
+	}
+	if !gotHalidom {
+		t.Fatalf("expected Q3921 Swordman Halidom reward 101010775, got %+v", fin3921.Receipt.Items)
+	}
+	role = fin3921.Role
+
+	// Scenario clear in Charnak Ridge (D40, Q3283) must decrement Q2948 even if
+	// RecordQuestDungeonClear was already recorded on the same RunID.
+	scenRun3 := &dungeon.Session{
+		RunID:      "00000000000000000000000000000c03",
+		Loaded:     true,
+		Definition: catalog.DungeonDefinition{ID: 40},
+		Maze:       catalog.DungeonMaze{Quest: 3283},
+		Room:       catalog.DungeonRoom{Map: 92010, Boss: true},
+		Monsters:   []protocol.DungeonMonster{{Entity: 4096, Template: 50085, Rank: 3}},
+		Dead:       map[uint16]bool{4096: true},
+	}
+	if err := scenRun3.BossCheck(protocol.BossCheckRequest{Actor: role.WireID, Target: 4096}, role.WireID); err != nil {
+		t.Fatalf("BossCheck scenRun3: %v", err)
+	}
+	if _, err := store.RecordQuestDungeonClear(ctx, role.AccountID, role.ID, scenRun3.RunID, scenRun3.Definition.ID, qc.Source.Checksum, ClearDungeon, nil); err != nil {
+		t.Fatalf("pre-record ClearDungeon ledger: %v", err)
+	}
+	active, err = svc.MapClear(ctx, role, scenRun3, qc.Source.Checksum)
+	if err != nil {
+		t.Fatalf("MapClear scenRun3: %v", err)
+	}
+	if got := findProgress(active, 2948); got != 1 {
+		t.Fatalf("Q2948 progress after scenRun3 = %d, want 1", got)
+	}
+
+	// Normal clear in Golden Mine killing exact boss 65026 must decrement only once
+	// (MonsterKilled credits 2 -> 1; MapClear skips fallback via HasKilledTemplate).
+	roleB := newLv47("NormalGhost47", 18)
+	if _, err := svc.Accept(ctx, roleB, 3921); err != nil {
+		t.Fatalf("Accept 3921 roleB: %v", err)
+	}
+	normalRun := &dungeon.Session{
+		RunID:      "00000000000000000000000000000c04",
+		Loaded:     true,
+		Definition: catalog.DungeonDefinition{ID: 153},
+		Maze:       catalog.DungeonMaze{Quest: 0},
+		Room:       catalog.DungeonRoom{Map: 58863, Boss: true},
+		Monsters:   []protocol.DungeonMonster{{Entity: 4096, Template: 65026, Rank: 3}},
+		Dead:       map[uint16]bool{4096: true},
+	}
+	if err := normalRun.BossCheck(protocol.BossCheckRequest{Actor: roleB.WireID, Target: 4096}, roleB.WireID); err != nil {
+		t.Fatalf("BossCheck normalRun: %v", err)
+	}
+	if changed, err := svc.MonsterKilled(ctx, roleB, normalRun, 4096); err != nil || !changed {
+		t.Fatalf("MonsterKilled 65026 roleB failed: changed=%v err=%v", changed, err)
+	}
+	activeB, err := svc.MapClear(ctx, roleB, normalRun, qc.Source.Checksum)
+	if err != nil {
+		t.Fatalf("MapClear normalRun roleB: %v", err)
+	}
+	if got := findProgress(activeB, 3921); got != 1 {
+		t.Fatalf("Q3921 normal clear double-counted: progress=%d, want 1", got)
+	}
+}
+
+func TestDuplicateMainQuestParent3511(t *testing.T) {
+	ctx := context.Background()
+	store, svc, prof, progSvc, qc := setupNonEpicQuestHarness(t)
+	idx := svc.Index()
+
+	en3511 := idx.Entries[3511]
+	if en3511 == nil || en3511.Unverified != "" || !en3511.Implemented || !en3511.RewardUsable || en3511.Links.Parent != 3492 {
+		t.Fatalf("expected US100 quest 3511 verified with parent 3492, got %+v", en3511)
+	}
+	if !slices.Contains(idx.ByClearMap[91577], 3511) {
+		t.Fatalf("expected quest 3511 indexed under ByClearMap[91577], got %v", idx.ByClearMap[91577])
+	}
+	for _, missingParentQ := range []uint32{3879, 3880} {
+		if en := idx.Entries[missingParentQ]; en == nil || en.Unverified != "[main quest]" {
+			t.Fatalf("expected missing-parent quest %d to remain unverified with [main quest], got %+v", missingParentQ, en)
+		}
+	}
+
+	// Synthetic catalog: distinct conflicting [main quest] parents must stay unverified.
+	q3491 := qc.Quests[3491]
+	q3492 := qc.Quests[3492]
+	q3511 := qc.Quests[3511]
+	conflictCells := make([]pvf.Token, 0, len(q3511.Script.Cells))
+	replacedFirst := false
+	for i := 0; i < len(q3511.Script.Cells); i++ {
+		c := q3511.Script.Cells[i]
+		if c.Type == 3 && c.Text == "[main quest]" && i+1 < len(q3511.Script.Cells) {
+			conflictCells = append(conflictCells, c)
+			next := q3511.Script.Cells[i+1]
+			if !replacedFirst {
+				replacedFirst = true
+			} else {
+				next.Value = 3491
+			}
+			conflictCells = append(conflictCells, next)
+			i++
+			continue
+		}
+		conflictCells = append(conflictCells, c)
+	}
+	qConflict := q3511
+	qConflict.Script.Cells = conflictCells
+	synIdx := BuildIndex(catalog.QuestCatalog{
+		Source: qc.Source,
+		Quests: map[uint32]catalog.QuestDefinition{
+			3491: q3491,
+			3492: q3492,
+			3511: qConflict,
+		},
+	})
+	if en := synIdx.Entries[3511]; en == nil || en.Unverified != "[main quest]" {
+		t.Fatalf("expected conflicting [main quest] parents [3492, 3491] to stay unverified, got %+v", en)
+	}
+
+	// Accept Q3492 -> Q3511 end-to-end on a Lv.60 character with Q3491 completed.
+	accID, err := store.DevelopmentAccount(ctx, "q3511_tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0 := prof.Professions[0]
+	initState := character.State{
+		Level:         60,
+		Experience:    progSvc.Catalog.Thresholds[59],
+		Advancement:   1,
+		SourceSHA256:  p0.RawSHA256,
+		Attributes:    p0.InitialAttributes,
+		InitialSkills: p0.InitialSkills,
+	}
+	rawState, err := json.Marshal(initState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "Q3511Runner",
+		Profession:    0,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put("character_quests", fmt.Sprintf("%d/%d", role.ID, 3491), map[string]any{
+			"character_id":   role.ID,
+			"quest_id":       3491,
+			"config_version": qc.Source.Checksum,
+			"status":         "completed",
+			"completed_at":   "2026-12-18T00:00:00Z",
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st3492, err := svc.Accept(ctx, role, 3492)
+	if err != nil {
+		t.Fatalf("Accept 3492 failed: %v", err)
+	}
+	if st3492.ID != 3492 || st3492.Status != "accepted" {
+		t.Fatalf("unexpected Q3492 state: %+v", st3492)
+	}
+	st3511, err := svc.Accept(ctx, role, 3511)
+	if err != nil {
+		t.Fatalf("Accept 3511 failed: %v", err)
+	}
+	if st3511.ID != 3511 || st3511.Status != "accepted" {
+		t.Fatalf("unexpected Q3511 state: %+v", st3511)
+	}
+}
+
+func TestSingleDifficultyHuntQuestsQ674AndQ675AndSlotExpansion(t *testing.T) {
+	ctx := context.Background()
+	store, svc, prof, progSvc, qc := setupNonEpicQuestHarness(t)
+	dgs, err := catalog.LoadDungeons(filepath.Join("..", "..", "configs", "us100", "dungeons.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d82, ok := dgs.Dungeons[82]
+	if !ok || !d82.SingleDifficulty() {
+		t.Fatalf("expected Dungeon 82 in dungeons.generated.json with SingleDifficulty()=true, ok=%v", ok)
+	}
+	d163Single := catalog.DungeonDefinition{
+		ID: 163,
+		Script: catalog.ScriptRecord{
+			Cells: []pvf.Token{
+				{Type: 3, Text: "[difficulty size]"},
+				{Type: 0, Value: 1},
+			},
+		},
+	}
+	if !d163Single.SingleDifficulty() {
+		t.Fatal("expected d163Single.SingleDifficulty()=true")
+	}
+
+	accID, err := store.DevelopmentAccount(ctx, "q674_q675_tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0 := prof.Professions[0]
+	initState := character.State{
+		Level:         95,
+		Experience:    progSvc.Catalog.Thresholds[93],
+		Advancement:   1,
+		SourceSHA256:  p0.RawSHA256,
+		Attributes:    p0.InitialAttributes,
+		InitialSkills: p0.InitialSkills,
+	}
+	rawState, err := json.Marshal(initState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bag := inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Gold:    500000,
+		Items: []inventory.BagItem{
+			{Slot: 120, Template: 3033, Amount: 100},
+			{Slot: 121, Template: 3036, Amount: 100},
+			{Slot: 122, Template: 3034, Amount: 100},
+			{Slot: 123, Template: 3035, Amount: 100},
+		},
+	}
+	rawState, err = inventory.SaveBag(rawState, bag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "SlotQuestRunner",
+		Profession:    0,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, qid := range []uint16{674, 675} {
+		if _, err := svc.Accept(ctx, role, qid); err != nil {
+			t.Fatalf("Accept %d: %v", qid, err)
+		}
+	}
+
+	// Negative case: multi-difficulty dungeon (no [difficulty size] 1) at Difficulty 0 must NOT credit Q674/Q675.
+	multiRun163 := &dungeon.Session{
+		RunID:      "00000000000000000000000000000163",
+		Difficulty: 0,
+		Loaded:     true,
+		Definition: catalog.DungeonDefinition{ID: 163},
+		Room:       catalog.DungeonRoom{Map: 95079},
+		Monsters:   []protocol.DungeonMonster{{Entity: 4096, Template: 63021}},
+		Dead:       map[uint16]bool{4096: true},
+		Unowned:    map[uint16]bool{},
+	}
+	if changed, err := svc.MonsterKilled(ctx, role, multiRun163, 4096); err != nil || changed {
+		t.Fatalf("multi-difficulty diff=0 must not credit Q674: changed=%v err=%v", changed, err)
+	}
+
+	// Positive case 1: Q674 (Dungeon 163) with SingleDifficulty() at Difficulty 0 credits 63021, 59018, 59046 -> progress 0.
+	run163 := &dungeon.Session{
+		RunID:      "11111111111111111111111111110163",
+		Difficulty: 0,
+		Loaded:     true,
+		Definition: d163Single,
+		Room:       catalog.DungeonRoom{Map: 95079},
+		Monsters: []protocol.DungeonMonster{
+			{Entity: 4096, Template: 63021},
+			{Entity: 4097, Template: 59018},
+			{Entity: 4098, Template: 59046},
+		},
+		Dead:    map[uint16]bool{4096: true, 4097: true, 4098: true},
+		Unowned: map[uint16]bool{},
+	}
+	for _, ent := range []uint16{4096, 4097, 4098} {
+		changed, err := svc.MonsterKilled(ctx, role, run163, ent)
+		if err != nil || !changed {
+			t.Fatalf("Q674 single-diff kill entity=%d failed: changed=%v err=%v", ent, changed, err)
+		}
+	}
+
+	// Positive case 2: Q675 (Dungeon 82 from dungeons.generated.json) at Difficulty 0 credits 61710, 56503, 56502 -> progress 0.
+	run82 := &dungeon.Session{
+		RunID:      "22222222222222222222222222220082",
+		Difficulty: 0,
+		Loaded:     true,
+		Definition: d82,
+		Room:       catalog.DungeonRoom{Map: 95125},
+		Monsters: []protocol.DungeonMonster{
+			{Entity: 4096, Template: 61710},
+			{Entity: 4097, Template: 56503},
+			{Entity: 4098, Template: 56502},
+		},
+		Dead:    map[uint16]bool{4096: true, 4097: true, 4098: true},
+		Unowned: map[uint16]bool{},
+	}
+	for _, ent := range []uint16{4096, 4097, 4098} {
+		changed, err := svc.MonsterKilled(ctx, role, run82, ent)
+		if err != nil || !changed {
+			t.Fatalf("Q675 single-diff kill entity=%d failed: changed=%v err=%v", ent, changed, err)
+		}
+	}
+
+	active, err := svc.Active(ctx, role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range active {
+		if (a.ID == 674 || a.ID == 675) && a.Progress != 0 {
+			t.Fatalf("expected Q%d progress=0 after killing all 3 targets, got %#x", a.ID, a.Progress)
+		}
+	}
+
+	// Finish Q674 -> Q649 (Sub-Equipment = 0x01) and Q675 -> Q650 (Magic Stone = 0x02).
+	for _, qid := range []uint16{674, 675} {
+		fin, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: qid, Option: 1, RewardSelection: 65535})
+		if err != nil || !fin.Applied {
+			t.Fatalf("Finish Q%d failed: err=%v applied=%v", qid, err, fin.Applied)
+		}
+		role = fin.Role
+	}
+	for _, pair := range []struct {
+		qid  uint16
+		bit  byte
+		mask byte
+	}{
+		{649, character.SlotExpansionSubEquip, character.SlotExpansionSubEquip},
+		{650, character.SlotExpansionMagicStone, character.SlotExpansionSubEquip | character.SlotExpansionMagicStone},
+	} {
+		if _, err := svc.Accept(ctx, role, pair.qid); err != nil {
+			t.Fatalf("Accept Q%d: %v", pair.qid, err)
+		}
+		if _, err := svc.RefreshLedger(ctx, role); err != nil {
+			t.Fatal(err)
+		}
+		fin, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: pair.qid, Option: 1, RewardSelection: 65535})
+		if err != nil || !fin.Applied {
+			t.Fatalf("Finish Q%d failed: err=%v applied=%v", pair.qid, err, fin.Applied)
+		}
+		if fin.Receipt.SlotExpansionMask != pair.bit {
+			t.Fatalf("Q%d receipt SlotExpansionMask=%#x, want %#x", pair.qid, fin.Receipt.SlotExpansionMask, pair.bit)
+		}
+		role = fin.Role
+		var st character.State
+		if err := json.Unmarshal(role.State, &st); err != nil || st.SlotExpansionMask != pair.mask {
+			t.Fatalf("after Q%d persisted SlotExpansionMask=%#x, want %#x (err=%v)", pair.qid, st.SlotExpansionMask, pair.mask, err)
+		}
+	}
+
+	// Pre-complete Q2635 and accept/finish Q2636 (Earring = 0x10 -> total 0x13).
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put("character_quests", fmt.Sprintf("%d/%d", role.ID, 2635), map[string]any{
+			"character_id":   role.ID,
+			"quest_id":       2635,
+			"config_version": qc.Source.Checksum,
+			"status":         "completed",
+			"completed_at":   "2026-12-18T00:00:00Z",
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Accept(ctx, role, 2636); err != nil {
+		t.Fatalf("Accept Q2636: %v", err)
+	}
+	if _, err := svc.RefreshLedger(ctx, role); err != nil {
+		t.Fatal(err)
+	}
+	fin2636, err := svc.Finish(ctx, role, protocol.QuestSubmitRequest{ID: 2636, Option: 1, RewardSelection: 65535})
+	if err != nil || !fin2636.Applied {
+		t.Fatalf("Finish Q2636 failed: err=%v applied=%v", err, fin2636.Applied)
+	}
+	if fin2636.Receipt.SlotExpansionMask != character.SlotExpansionEarring {
+		t.Fatalf("Q2636 receipt SlotExpansionMask=%#x, want %#x", fin2636.Receipt.SlotExpansionMask, character.SlotExpansionEarring)
+	}
+	var finalState character.State
+	if err := json.Unmarshal(fin2636.Role.State, &finalState); err != nil || finalState.SlotExpansionMask != 0x13 {
+		t.Fatalf("after Q2636 persisted SlotExpansionMask=%#x, want 0x13 (err=%v)", finalState.SlotExpansionMask, err)
 	}
 }

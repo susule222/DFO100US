@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"dfolan/internal/catalog"
 	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
@@ -37,6 +38,7 @@ type extendedEventState struct {
 	Ev514Points      uint16 `json:"ev514_points,omitempty"`
 	Ev514DungeonProg byte   `json:"ev514_dungeon_prog,omitempty"`
 	Ev514AccumMask   uint8  `json:"ev514_accum_mask,omitempty"`
+	Ev514DrawSeq     uint32 `json:"ev514_draw_seq,omitempty"`
 
 	// Event 518: Himan Stella New Song Growth Roadmap
 	Ev518Purchased [32]uint32 `json:"ev518_purchased,omitempty"`
@@ -70,19 +72,21 @@ type extendedEventState struct {
 	Ev852Purchased [32]uint32 `json:"ev852_purchased,omitempty"`
 
 	// Event 516: New Arad Pass
-	Ev516XP            uint32    `json:"ev516_xp,omitempty"`
-	Ev516TierSet       bool      `json:"ev516_tier_set,omitempty"`
-	Ev516Tier          uint8     `json:"ev516_tier,omitempty"` // 0=Free, 1=Plus, 2=Royal
-	Ev516RoyalSelector uint32    `json:"ev516_royal_selector,omitempty"`
-	Ev516RoyalSelected bool      `json:"ev516_royal_selected,omitempty"`
-	Ev516RoyalChanged  bool      `json:"ev516_royal_changed,omitempty"`
-	Ev516DailyDay      string    `json:"ev516_daily_day,omitempty"`
-	Ev516DailyClaimed  bool      `json:"ev516_daily_claimed,omitempty"`
-	Ev516RentalClaimed bool      `json:"ev516_rental_claimed,omitempty"`
-	Ev516FreeMask      uint64    `json:"ev516_free_mask,omitempty"`
-	Ev516PlusMask      uint64    `json:"ev516_plus_mask,omitempty"`
-	Ev516RoyalMask     uint64    `json:"ev516_royal_mask,omitempty"`
-	Ev516MissionCounts [8]uint16 `json:"ev516_mission_counts,omitempty"`
+	Ev516XP                 uint32    `json:"ev516_xp,omitempty"`
+	Ev516TierSet            bool      `json:"ev516_tier_set,omitempty"`
+	Ev516Tier               uint8     `json:"ev516_tier,omitempty"` // 0=Free, 1=Plus, 2=Royal
+	Ev516RoyalSelector      uint32    `json:"ev516_royal_selector,omitempty"`
+	Ev516RoyalSelected      bool      `json:"ev516_royal_selected,omitempty"`
+	Ev516RoyalChanged       bool      `json:"ev516_royal_changed,omitempty"`
+	Ev516DailyDay           string    `json:"ev516_daily_day,omitempty"`
+	Ev516DailyClaimed       bool      `json:"ev516_daily_claimed,omitempty"`
+	Ev516RentalClaimed      bool      `json:"ev516_rental_claimed,omitempty"`
+	Ev516RentalCount        uint8     `json:"ev516_rental_count,omitempty"` // 0=unclaimed, 1=initial claimed (1 repeat left), 2=exhausted
+	Ev516FreeMask           uint64    `json:"ev516_free_mask,omitempty"`
+	Ev516PlusMask           uint64    `json:"ev516_plus_mask,omitempty"`
+	Ev516RoyalMask          uint64    `json:"ev516_royal_mask,omitempty"`
+	Ev516MissionCounts      [8]uint16 `json:"ev516_mission_counts,omitempty"`
+	Ev516RoyalMissionCounts [4]uint16 `json:"ev516_royal_mission_counts,omitempty"`
 
 	// Event 802: New Character / Blitz Pass
 	Ev802XP           uint32     `json:"ev802_xp,omitempty"`
@@ -106,6 +110,17 @@ type extendedEventState struct {
 	Ev620ClaimedWeeks   byte   `json:"ev620_claimed_weeks,omitempty"`
 	Ev620ClaimedMask    byte   `json:"ev620_claimed_mask,omitempty"`
 	Ev620ClaimedWeekKey string `json:"ev620_claimed_week_key,omitempty"`
+
+	// Event 502: Newbie Party / Always Welcome! Season 5 (NewbiePartyEventScript.evt)
+	Ev502WeekKey        string `json:"ev502_week_key,omitempty"`
+	Ev502LastLoginDay   string `json:"ev502_last_login_day,omitempty"`
+	Ev502Coin0          uint32 `json:"ev502_coin0,omitempty"`          // 50009127 热情问候 (cap 300/week)
+	Ev502Coin1          uint32 `json:"ev502_coin1,omitempty"`          // 50009126 萌芽嫩芽 (cap 300/week)
+	Ev502LoginDays      uint32 `json:"ev502_login_days,omitempty"`     // weekly login mission (target 3)
+	Ev502DungeonClears  uint32 `json:"ev502_dungeon_clears,omitempty"` // weekly proper dungeon mission (target 30)
+	Ev502LoginClaimed   bool   `json:"ev502_login_claimed,omitempty"`
+	Ev502DungeonClaimed bool   `json:"ev502_dungeon_claimed,omitempty"`
+	Ev502DropSeq        uint32 `json:"ev502_drop_seq,omitempty"`
 }
 
 type ev615JarEntry struct {
@@ -127,18 +142,25 @@ type ev519TierReward struct {
 }
 
 const (
-	ev599DailyTargetSec   uint32 = 1800
-	ev599WeekdayTargetSec uint32 = 3600
-	ev620WeeklyTargetSec  uint32 = 7200
-	ev511FlyerItem        uint32 = 50061837
-	ev511TicketItem       uint32 = 50061818
-	ev511EncoreFlyerCost  uint32 = 4
-	ev511MaxProgress      int16  = 20
-	ev511Tier2Threshold   int16  = 15
-	ev511CooldownMaxUses  int16  = 30
-	ev518CoinItem         uint32 = 10335315
-	ev519MaterialItem     uint32 = 50009379
-	ev320GiftItem         uint32 = 590004319
+	ev599DailyTargetSec    uint32 = 1800
+	ev599WeekdayTargetSec  uint32 = 3600
+	ev620WeeklyTargetSec   uint32 = 7200
+	ev511FlyerItem         uint32 = 50061837
+	ev511TicketItem        uint32 = 50061818
+	ev511EncoreFlyerCost   uint32 = 4
+	ev511MaxProgress       int16  = 20
+	ev511Tier2Threshold    int16  = 15
+	ev511CooldownMaxUses   int16  = 30
+	ev518CoinItem          uint32 = 10335315
+	ev519MaterialItem      uint32 = 50009379
+	ev320GiftItem          uint32 = 590004319
+	ev502WarmGreetingItem  uint32 = 50009127
+	ev502BuddingSproutItem uint32 = 50009126
+	ev502WeeklyRewardItem  uint32 = 50009128
+	ev502WeeklyCoinLimit   uint32 = 300
+	ev502ClearCoinGrant    uint32 = 2
+	ev502LoginTarget       uint32 = 3
+	ev502DungeonTarget     uint32 = 30
 )
 
 // ev511VariousBuffBySlot maps Event 511 UI buff slots 1..14 to etc/variousbufflist.etc IDs (351..364).
@@ -169,9 +191,15 @@ func ev511NormalizeBuffSlot(raw int16) int16 {
 	return 0
 }
 
+const (
+	// Event 514 (ValentineAndWhiteDay.evt): 2 clears per draw, max 5 daily draws
+	ev514DailyLimit    byte = 5
+	ev514ClearsPerGift byte = 2
+)
+
 var (
 	// Event 514 (ValentineAndWhiteDay.evt): 8 lottery rewards & 8 cumulative rewards (6 pts each)
-	ev514LotteryPool = []uint32{50062056, 50062057, 50062058, 50062059, 50062060, 50062061, 50062062, 50062063}
+	ev514LotteryPool  = []uint32{50062056, 50062057, 50062058, 50062059, 50062060, 50062061, 50062062, 50062063}
 	ev514AccumRewards = []uint32{50062077, 50062078, 50062079, 50062080, 50062081, 50062082, 50062084, 50062083}
 
 	// Event 518 (HimanStellaNewSong.evt): exact 32-node costs, limits, prerequisites, and rewards
@@ -224,8 +252,8 @@ var (
 	}
 
 	// Event 599 (AttendanceWarEvent.evt): weekday index 0=Sun..6=Sat -> reward template
-	ev599DailyReward     = eventRewardItem{Template: 10331880, Count: 1}
-	ev599WeekdayRewards  = [7]uint32{10331884, 10331885, 10331886, 10331887, 10331881, 10331882, 10331883}
+	ev599DailyReward    = eventRewardItem{Template: 10331880, Count: 1}
+	ev599WeekdayRewards = [7]uint32{10331884, 10331885, 10331886, 10331887, 10331881, 10331882, 10331883}
 
 	// Event 615 (JarShopEvent.evt): coin + weighted pools (0..3) + draw count milestones (5/15/30/45/60)
 	ev615CoinItem uint32 = 50061226
@@ -315,6 +343,11 @@ var (
 	}
 	ev516RoyalRewards = [5]eventRewardItem{
 		{10338325, 3}, {10338249, 1}, {10338327, 1}, {10338326, 1}, {10338249, 1},
+	}
+	// Event 516 [royalpass first reward] (01-newaradpassevent.evt):
+	// Growth Epic Set Box, Royal Title Box, Royal Rare Clone Avatar Box, Royal Creature Box.
+	ev516RoyalRentalRewards = [4]eventRewardItem{
+		{10318417, 1}, {10319254, 1}, {10318548, 1}, {10319255, 1},
 	}
 
 	// Event 802 (NewCharacterPassEvent.evt): 40 levels & 2 tracks (Free/Paid)
@@ -475,8 +508,7 @@ func (w *worldSession) initExtendedEventState(st *persistedEventUIState, day, we
 	}
 	if st.Ext.Ev514LastDay != day {
 		st.Ext.Ev514LastDay = day
-		st.Ext.Ev514DailyDraws = 1
-		st.Ext.Ev514DailyEarned = 1
+		st.Ext.Ev514DailyEarned = 0
 		st.Ext.Ev514DungeonProg = 0
 	}
 	if st.Ext.Ev599LastDay != day {
@@ -492,6 +524,22 @@ func (w *worldSession) initExtendedEventState(st *persistedEventUIState, day, we
 	if st.Ext.Ev620WeekKey != week {
 		st.Ext.Ev620WeekKey = week
 		st.Ext.Ev620OnlineSec = 0
+	}
+	if st.Ext.Ev502WeekKey != week {
+		st.Ext.Ev502WeekKey = week
+		st.Ext.Ev502LastLoginDay = ""
+		st.Ext.Ev502Coin0 = 0
+		st.Ext.Ev502Coin1 = 0
+		st.Ext.Ev502LoginDays = 0
+		st.Ext.Ev502DungeonClears = 0
+		st.Ext.Ev502LoginClaimed = false
+		st.Ext.Ev502DungeonClaimed = false
+	}
+	if st.Ext.Ev502LastLoginDay != day {
+		st.Ext.Ev502LastLoginDay = day
+		if st.Ext.Ev502LoginDays < ev502LoginTarget {
+			st.Ext.Ev502LoginDays++
+		}
 	}
 	if st.Ext.Ev802LastDay != day {
 		st.Ext.Ev802LastDay = day
@@ -510,11 +558,23 @@ func (w *worldSession) initExtendedEventState(st *persistedEventUIState, day, we
 	}
 	if w != nil && len(w.role.State) > 0 {
 		var rs struct {
-			Level int `json:"level"`
+			Level       int  `json:"level"`
+			Advancement byte `json:"advancement"`
 		}
-		if json.Unmarshal(w.role.State, &rs) == nil && rs.Level >= 17 && st.Ext.Ev878Progress[1] == 0 {
-			st.Ext.Ev878Progress[1] = 1
+		if json.Unmarshal(w.role.State, &rs) == nil {
+			if rs.Level >= 17 && st.Ext.Ev878Progress[1] == 0 {
+				st.Ext.Ev878Progress[1] = 1
+			}
+			if rs.Level >= 30 && st.Ext.Ev802SeasonCounts[5] == 0 {
+				st.Ext.Ev802SeasonCounts[5] = 1
+			}
+			if rs.Advancement > 0 && st.Ext.Ev802SeasonCounts[4] == 0 {
+				st.Ext.Ev802SeasonCounts[4] = 1
+			}
 		}
+	}
+	if st.Ext.Ev802RoleSelected && st.Ext.Ev802SeasonCounts[0] == 0 {
+		st.Ext.Ev802SeasonCounts[0] = 1
 	}
 }
 
@@ -585,6 +645,16 @@ func ev516EffectiveTier(ext extendedEventState) byte {
 	return ext.Ev516Tier
 }
 
+func ev516EffectiveRentalCount(ext extendedEventState) uint8 {
+	if ext.Ev516RentalCount > 0 {
+		return ext.Ev516RentalCount
+	}
+	if ext.Ev516RentalClaimed {
+		return 2
+	}
+	return 0
+}
+
 func ev802EffectivePaid(ext extendedEventState) bool {
 	if !ext.Ev802PaidSet {
 		return true
@@ -596,18 +666,47 @@ func passSyncSignature(ext extendedEventState) string {
 	return fmt.Sprintf("%d:%d:%v:%d", ev516EffectiveTier(ext), ext.Ev516XP, ev802EffectivePaid(ext), ext.Ev802XP)
 }
 
+func ev516BuyableMileageXP(xp uint32) uint32 {
+	if xp >= protocol.AradPassMaxXP {
+		return 0
+	}
+	return ((protocol.AradPassMaxXP - xp + 99) / 100) * 100
+}
+
 func ev516StatusPacket(ext extendedEventState) outboundPacket {
 	var s protocol.AradPassStatus
 	s.Prefix[0] = ev516EffectiveTier(ext)
 	_ = s.SetLevelProgress(ev516Level(ext.Ev516XP), ext.Ev516XP)
 	normalIDs := [8]byte{1, 2, 17, 18, 19, 20, 3, 4}
+	normalGoals := [8]uint16{4, 3, 3, 3, 1, 3, 3, 3}
+	normalXPs := [8]uint32{300, 100, 50, 50, 50, 50, 100, 100}
+	var weeklyGained uint32
 	for i, id := range normalIDs {
 		s.First[i][0] = id
-		binary.LittleEndian.PutUint16(s.First[i][1:3], ext.Ev516MissionCounts[i])
+		cnt := ext.Ev516MissionCounts[i]
+		binary.LittleEndian.PutUint16(s.First[i][1:3], cnt)
+		clears := cnt / normalGoals[i]
+		accumXP := uint32(clears) * normalXPs[i]
+		binary.LittleEndian.PutUint16(s.First[i][3:5], uint16(accumXP/10))
+		binary.LittleEndian.PutUint16(s.First[i][5:7], clears)
+		weeklyGained += accumXP
 	}
+	if weeklyGained > protocol.AradPassWeeklyGainableXP {
+		weeklyGained = protocol.AradPassWeeklyGainableXP
+	}
+	s.SetWeeklyEXP(weeklyGained, protocol.AradPassWeeklyGainableXP)
+	s.SetBuyableMileageEXP(ev516BuyableMileageXP(ext.Ev516XP))
 	royalIDs := [4]byte{1, 3, 9, 10}
+	royalGoals := [4]uint16{100, 100, 20, 20}
+	royalXPs := [4]uint32{600, 600, 600, 600}
 	for i, id := range royalIDs {
 		s.Second[i][0] = id
+		cnt := ext.Ev516RoyalMissionCounts[i]
+		binary.LittleEndian.PutUint16(s.Second[i][1:3], cnt)
+		clears := cnt / royalGoals[i]
+		accumXP := uint32(clears) * royalXPs[i]
+		binary.LittleEndian.PutUint16(s.Second[i][3:5], uint16(accumXP/10))
+		binary.LittleEndian.PutUint16(s.Second[i][5:7], clears)
 	}
 	for slot := byte(1); slot <= 25; slot++ {
 		if (ext.Ev516FreeMask & (uint64(1) << slot)) != 0 {
@@ -623,8 +722,17 @@ func ev516StatusPacket(ext extendedEventState) outboundPacket {
 		}
 	}
 	if ext.Ev516DailyClaimed {
-		s.Trailer[0] = 1   // track=3 slot=1 (0xac0): hide DailyReward_Activate & show check_00
-		s.Trailer[302] = 1 // 0xbee: disable royalDailyRewardBtn as already claimed today
+		s.Trailer[0] = 1 // track=3 slot=1 (0xac0): hide DailyReward_Activate & show check_00
+	}
+	if ev516EffectiveTier(ext) >= 2 {
+		switch ev516EffectiveRentalCount(ext) {
+		case 0:
+			s.Trailer[302] = 1 // 0xbee: remaining rental claim count (enabled)
+			s.Trailer[303] = 1 // 0xbef: first-time receive ("接收" -> CMD 681 [516, 6])
+		case 1:
+			s.Trailer[302] = 1 // 0xbee: remaining repeat claim count (enabled)
+			s.Trailer[303] = 0 // 0xbef: repeat receive ("重新接收 (1/1)" -> CMD 681 [516, 5])
+		}
 	}
 	raw := s.Encode()
 	return outboundPacket{"event_516_arad_pass_status", 0, protocol.NotiAradPassMain, raw[:]}
@@ -689,6 +797,9 @@ func (w *worldSession) applyBlitzCharacterSelection(st *persistedEventUIState, c
 	}
 	st.Ext.Ev802SelectedNode = sel
 	st.Ext.Ev802RoleSelected = true
+	if st.Ext.Ev802SeasonCounts[0] == 0 {
+		st.Ext.Ev802SeasonCounts[0] = 1
+	}
 	_ = w.saveEventUIState(*st)
 	return []outboundPacket{
 		{"event_802_select_ack", 1, cmdID, protocol.EventActionSuccess(protocol.EventIDNewCharacterPass, [10]uint32{1, sel})},
@@ -824,12 +935,20 @@ func ev511VariousBuffRemovePacket(buffSlot int16) (outboundPacket, bool) {
 
 func ev514StatusPacket(ext extendedEventState, lastRewards [8]byte) outboundPacket {
 	remainingDaily := byte(0)
-	if ext.Ev514DailyEarned < 5 {
-		remainingDaily = 5 - ext.Ev514DailyEarned
+	if ext.Ev514DailyEarned < ev514DailyLimit {
+		remainingDaily = ev514DailyLimit - ext.Ev514DailyEarned
+	}
+	remainingClears := byte(0)
+	if remainingDaily > 0 {
+		if ext.Ev514DungeonProg < ev514ClearsPerGift {
+			remainingClears = ev514ClearsPerGift - ext.Ev514DungeonProg
+		} else {
+			remainingClears = ev514ClearsPerGift
+		}
 	}
 	return outboundPacket{
 		"event_514_valentine_status", 0, protocol.NotiEv514Valentine,
-		protocol.Ev514ValentineStatus(ext.Ev514DailyDraws, ext.Ev514Points, remainingDaily, ext.Ev514DungeonProg, lastRewards, ext.Ev514AccumMask),
+		protocol.Ev514ValentineStatus(ext.Ev514DailyDraws, ext.Ev514Points, remainingDaily, remainingClears, lastRewards, ext.Ev514AccumMask),
 	}
 }
 
@@ -880,6 +999,21 @@ func ev615StatusPacket(ext extendedEventState) outboundPacket {
 	return outboundPacket{
 		"event_615_jar_shop_status", 0, protocol.NotiEv615JarShop,
 		protocol.Ev615JarShopStatus(mask, ext.Ev615FreeUsed, ext.Ev615TotalDraws, ext.Ev615MilestoneMask),
+	}
+}
+
+func ev502StatusPacket(ext extendedEventState) outboundPacket {
+	return outboundPacket{
+		"event_502_newbie_party_status", 0, protocol.NotiEv502NewbieParty,
+		protocol.Ev502NewbiePartyStatus(
+			0,
+			ext.Ev502Coin0,
+			ext.Ev502Coin1,
+			ext.Ev502LoginDays,
+			ext.Ev502DungeonClears,
+			ext.Ev502LoginClaimed,
+			ext.Ev502DungeonClaimed,
+		),
 	}
 }
 
@@ -944,6 +1078,7 @@ func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedE
 		ev599StatusPacket(st.Ext),
 		ev615StatusPacket(st.Ext),
 		ev620StatusPacket(st.Ext),
+		ev502StatusPacket(st.Ext),
 		outboundPacket{"event_878_17th_birthday_status", 0, protocol.NotiEv878Birthday17th, protocol.Ev878Birthday17thStatus(1, st.Ext.Ev878Progress, st.Ext.Ev878Claimed)},
 		ev516StatusPacket(st.Ext),
 		ev516AuxPacket(st.Ext),
@@ -952,7 +1087,7 @@ func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedE
 	return out
 }
 
-func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState) []outboundPacket {
+func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState, clear dungeonClearSummary) []outboundPacket {
 	var out []outboundPacket
 	// 511 Music Festival: preparation progress (+1 per clear up to 20), milestone rewards, flyers & cooldown run counter
 	emit511Status := false
@@ -991,9 +1126,9 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState) []ou
 		}
 	}
 	// 514 Valentine: 2 clears -> +1 daily draw (cap 5 earned/day)
-	if st.Ext.Ev514DailyEarned < 5 {
+	if st.Ext.Ev514DailyEarned < ev514DailyLimit {
 		st.Ext.Ev514DungeonProg++
-		if st.Ext.Ev514DungeonProg >= 2 {
+		if st.Ext.Ev514DungeonProg >= ev514ClearsPerGift {
 			st.Ext.Ev514DungeonProg = 0
 			st.Ext.Ev514DailyEarned++
 			st.Ext.Ev514DailyDraws++
@@ -1030,16 +1165,49 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState) []ou
 		"event_878_17th_birthday_status", 0, protocol.NotiEv878Birthday17th,
 		protocol.Ev878Birthday17thStatus(1, st.Ext.Ev878Progress, st.Ext.Ev878Claimed),
 	})
-	// 516 Arad Pass (+100 EXP & mission count)
-	if st.Ext.Ev516XP < 50000 {
-		st.Ext.Ev516XP += 100
-		if st.Ext.Ev516XP > 50000 {
-			st.Ext.Ev516XP = 50000
+	// 516 Arad Pass (+100 EXP & normal/royal mission counts)
+	addEv516PassXP(&st.Ext, 100)
+	st.Ext.Ev516MissionCounts[0]++
+	if clear.Rank >= dungeonRankS {
+		st.Ext.Ev516MissionCounts[1]++
+		if st.Ext.Ev516MissionCounts[1]%3 == 0 {
+			addEv516PassXP(&st.Ext, 100)
 		}
-		st.Ext.Ev516MissionCounts[0]++
-		out = append(out, ev516StatusPacket(st.Ext))
 	}
-	// 802 Blitz Pass (+100 EXP & daily/weekly dungeon counts)
+	st.Ext.Ev516MissionCounts[2]++
+	if st.Ext.Ev516MissionCounts[2]%3 == 0 {
+		addEv516PassXP(&st.Ext, 50)
+	}
+	if clear.DungeonID == catalog.WisdomDungeonID || (w != nil && w.activeDungeon != nil && w.activeDungeon.HasHellRoom) {
+		st.Ext.Ev516MissionCounts[3]++
+		if st.Ext.Ev516MissionCounts[3]%3 == 0 {
+			addEv516PassXP(&st.Ext, 50)
+		}
+	}
+	st.Ext.Ev516MissionCounts[6]++
+	if st.Ext.Ev516MissionCounts[6]%3 == 0 {
+		addEv516PassXP(&st.Ext, 100)
+	}
+	st.Ext.Ev516MissionCounts[7]++
+	if st.Ext.Ev516MissionCounts[7]%3 == 0 {
+		addEv516PassXP(&st.Ext, 100)
+	}
+	st.Ext.Ev516RoyalMissionCounts[0]++
+	if st.Ext.Ev516RoyalMissionCounts[0]%100 == 0 {
+		addEv516PassXP(&st.Ext, 600)
+	}
+	if clear.Rank >= dungeonRankSSS {
+		st.Ext.Ev516RoyalMissionCounts[2]++
+		if st.Ext.Ev516RoyalMissionCounts[2]%20 == 0 {
+			addEv516PassXP(&st.Ext, 600)
+		}
+	}
+	st.Ext.Ev516RoyalMissionCounts[3]++
+	if st.Ext.Ev516RoyalMissionCounts[3]%20 == 0 {
+		addEv516PassXP(&st.Ext, 600)
+	}
+	out = append(out, ev516StatusPacket(st.Ext))
+	// 802 Blitz Pass (+100 EXP & daily/weekly/season dungeon counts)
 	if st.Ext.Ev802XP < 20700 {
 		st.Ext.Ev802XP += 100
 		if st.Ext.Ev802XP > 20700 {
@@ -1049,14 +1217,169 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState) []ou
 	if st.Ext.Ev802DailyCounts[0] < 2 {
 		st.Ext.Ev802DailyCounts[0]++
 	}
+	if clear.Rank >= dungeonRankS && st.Ext.Ev802DailyCounts[1] < 2 {
+		st.Ext.Ev802DailyCounts[1]++
+	}
 	if st.Ext.Ev802DailyCounts[2] < 2 {
 		st.Ext.Ev802DailyCounts[2]++
 	}
 	if st.Ext.Ev802WeeklyCounts[1] < 10 {
 		st.Ext.Ev802WeeklyCounts[1]++
 	}
+	if st.Ext.Ev802WeeklyCounts[3] < 10 {
+		st.Ext.Ev802WeeklyCounts[3]++
+	}
+	if st.Ext.Ev802SeasonCounts[2] < 10 {
+		st.Ext.Ev802SeasonCounts[2]++
+	}
+	if clear.Rank >= dungeonRankS && st.Ext.Ev802SeasonCounts[3] < 3 {
+		st.Ext.Ev802SeasonCounts[3]++
+	}
+	if st.Ext.Ev802SeasonCounts[6] < 1 {
+		st.Ext.Ev802SeasonCounts[6] = 1
+	}
 	out = append(out, ev802StatusPacket(st.Ext))
+	// 502 Newbie Party (Always Welcome! Season 5): advance weekly proper dungeon clears,
+	// award Warm Greetings (50009127) & Budding Sprout (50009126) up to 300/week each,
+	// and push NOTI 1872 so both HUD badges refresh immediately.
+	if st.Ext.Ev502DungeonClears < ev502DungeonTarget {
+		st.Ext.Ev502DungeonClears++
+	}
+	var addCoin0, addCoin1 uint32
+	if st.Ext.Ev502Coin0 < ev502WeeklyCoinLimit {
+		addCoin0 = ev502ClearCoinGrant
+		if rem := ev502WeeklyCoinLimit - st.Ext.Ev502Coin0; addCoin0 > rem {
+			addCoin0 = rem
+		}
+		st.Ext.Ev502Coin0 += addCoin0
+	}
+	if st.Ext.Ev502Coin1 < ev502WeeklyCoinLimit {
+		addCoin1 = ev502ClearCoinGrant
+		if rem := ev502WeeklyCoinLimit - st.Ext.Ev502Coin1; addCoin1 > rem {
+			addCoin1 = rem
+		}
+		st.Ext.Ev502Coin1 += addCoin1
+	}
+	if (addCoin0 > 0 || addCoin1 > 0) && w != nil && w.characters != nil && w.loot != nil && w.role.ID != 0 {
+		now := time.Now()
+		day := w.activityDay(now)
+		ctx := context.Background()
+		seq := st.Ext.Ev502DropSeq + 1
+		st.Ext.Ev502DropSeq = seq
+		if addCoin0 > 0 {
+			if pkts, err := w.grantActivityReward(ctx, fmt.Sprintf("ev502_clear_coin0:%s:%d", st.Ext.Ev502WeekKey, seq), "us100-ev502-coin-v1", 0, ev502WarmGreetingItem, addCoin0, 0, day, 0); err == nil {
+				out = append(out, pkts...)
+			}
+		}
+		if addCoin1 > 0 {
+			if pkts, err := w.grantActivityReward(ctx, fmt.Sprintf("ev502_clear_coin1:%s:%d", st.Ext.Ev502WeekKey, seq), "us100-ev502-coin-v1", 0, ev502BuddingSproutItem, addCoin1, 0, day, 0); err == nil {
+				out = append(out, pkts...)
+			}
+		}
+	}
+	out = append(out, ev502StatusPacket(st.Ext))
 	return out
+}
+
+func addEv516PassXP(ext *extendedEventState, delta uint32) {
+	if ext == nil || delta == 0 || ext.Ev516XP >= protocol.AradPassMaxXP {
+		return
+	}
+	ext.Ev516XP += delta
+	if ext.Ev516XP > protocol.AradPassMaxXP {
+		ext.Ev516XP = protocol.AradPassMaxXP
+	}
+}
+
+func (w *worldSession) extendedEventsActive() bool {
+	return w != nil && w.account != 0 && w.characters != nil && w.eventPolicy().Extra.ExtendedEventsEnabled
+}
+
+func (w *worldSession) onPassWisdomClear(now time.Time) []outboundPacket {
+	if !w.extendedEventsActive() {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	st.Ext.Ev516MissionCounts[3]++
+	if st.Ext.Ev516MissionCounts[3]%3 == 0 {
+		addEv516PassXP(&st.Ext, 50)
+	}
+	st.Ext.Ev516RoyalMissionCounts[0]++
+	if st.Ext.Ev516RoyalMissionCounts[0]%100 == 0 {
+		addEv516PassXP(&st.Ext, 600)
+	}
+	_ = w.saveEventUIState(st)
+	return []outboundPacket{ev516StatusPacket(st.Ext)}
+}
+
+func (w *worldSession) onPassSeriaPortalWarp(now time.Time) []outboundPacket {
+	if !w.extendedEventsActive() {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	st.Ext.Ev516MissionCounts[4]++
+	addEv516PassXP(&st.Ext, 50)
+	_ = w.saveEventUIState(st)
+	return []outboundPacket{ev516StatusPacket(st.Ext)}
+}
+
+func (w *worldSession) onPassGoldCardFlip(now time.Time) []outboundPacket {
+	if !w.extendedEventsActive() {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	st.Ext.Ev516MissionCounts[5]++
+	if st.Ext.Ev516MissionCounts[5]%3 == 0 {
+		addEv516PassXP(&st.Ext, 50)
+	}
+	if st.Ext.Ev802WeeklyCounts[4] < 3 {
+		st.Ext.Ev802WeeklyCounts[4]++
+	}
+	_ = w.saveEventUIState(st)
+	return []outboundPacket{ev516StatusPacket(st.Ext), ev802StatusPacket(st.Ext)}
+}
+
+func (w *worldSession) onPassDisjoint(itemCount uint16, now time.Time) []outboundPacket {
+	if itemCount == 0 || !w.extendedEventsActive() {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	prevClears := st.Ext.Ev516RoyalMissionCounts[1] / 100
+	if uint32(st.Ext.Ev516RoyalMissionCounts[1])+uint32(itemCount) > 0xffff {
+		st.Ext.Ev516RoyalMissionCounts[1] = 0xffff
+	} else {
+		st.Ext.Ev516RoyalMissionCounts[1] += itemCount
+	}
+	newClears := st.Ext.Ev516RoyalMissionCounts[1] / 100
+	if newClears > prevClears {
+		addEv516PassXP(&st.Ext, uint32(newClears-prevClears)*600)
+	}
+	out := []outboundPacket{ev516StatusPacket(st.Ext)}
+	if st.Ext.Ev878Progress[11] < ev878MissionGoals[11] {
+		st.Ext.Ev878Progress[11] = ev878MissionGoals[11]
+		out = append(out, outboundPacket{
+			"event_878_17th_birthday_status", 0, protocol.NotiEv878Birthday17th,
+			protocol.Ev878Birthday17thStatus(1, st.Ext.Ev878Progress, st.Ext.Ev878Claimed),
+		})
+	}
+	_ = w.saveEventUIState(st)
+	return out
+}
+
+func (w *worldSession) onPassMonsterKill(now time.Time) []outboundPacket {
+	if !w.extendedEventsActive() {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	if st.Ext.Ev802WeeklyCounts[2] >= 150 {
+		return nil
+	}
+	st.Ext.Ev802WeeklyCounts[2]++
+	_ = w.saveEventUIState(st)
+	if st.Ext.Ev802WeeklyCounts[2] == 150 {
+		return []outboundPacket{ev802StatusPacket(st.Ext)}
+	}
+	return nil
 }
 
 func (w *worldSession) handleEv514ValentineCommand(ctx context.Context, plaintext []byte, now time.Time) ([]outboundPacket, error) {
@@ -1094,7 +1417,8 @@ func (w *worldSession) handleEv514ValentineCommand(ctx context.Context, plaintex
 			last[i] = byte(slotIdx)
 			st.Ext.Ev514DailyDraws--
 			st.Ext.Ev514Points++
-			key := fmt.Sprintf("ev514_lotto:%s:%d:%d", day, st.Ext.Ev514Points, i)
+			st.Ext.Ev514DrawSeq++
+			key := fmt.Sprintf("ev514_lotto:seq:%d", st.Ext.Ev514DrawSeq)
 			pkts, gerr := w.grantActivityReward(ctx, key, "us100-ev514-lotto-v1", 0, ev514LotteryPool[slotIdx], 1, 0, day, 0)
 			if gerr != nil {
 				return nil, gerr
@@ -1382,6 +1706,9 @@ func (w *worldSession) handleExtendedEventCommand(
 					count = remaining
 				}
 				matKey := fmt.Sprintf("ev519_mat:%d:%d", slotIdx, st.Ext.Ev519Progress[slotIdx]+count)
+				if slotIdx == 8 {
+					matKey = fmt.Sprintf("ev519_mat:8:%d:%d", st.Ext.Ev519Made[8], st.Ext.Ev519Progress[8]+count)
+				}
 				matPkts, paid, cerr := w.consumeBagMaterial(ctx, matKey, "us100-ev519-mat-v1", ev519MaterialItem, count)
 				if cerr != nil {
 					return nil, true, cerr
@@ -1606,16 +1933,63 @@ func (w *worldSession) handleExtendedEventCommand(
 		if pkts, handled, selErr := w.applyAradRoyalSelection(st, cmdID, plaintext); handled {
 			return pkts, true, selErr
 		}
+		if buyCount, err := protocol.DecodeAradPassMileageBuy(cmdID, plaintext); err == nil {
+			maxUnits := ev516BuyableMileageXP(st.Ext.Ev516XP) / protocol.AradPassMileageXPPerUnit
+			if buyCount == 0 || buyCount > maxUnits {
+				return nil, true, fmt.Errorf("arad pass mileage exp purchase exceeds remaining cap (%d > %d)", buyCount, maxUnits)
+			}
+			cost := int64(buyCount) * int64(protocol.AradPassMileageCostPerUnit)
+			prevMileage, nextMileage, serr := w.characters.Store.SpendAccountMileage(ctx, w.account, cost)
+			if serr != nil {
+				return nil, true, serr
+			}
+			st.Ext.Ev516XP += buyCount * protocol.AradPassMileageXPPerUnit
+			if st.Ext.Ev516XP > protocol.AradPassMaxXP {
+				st.Ext.Ev516XP = protocol.AradPassMaxXP
+			}
+			_ = w.saveEventUIState(*st)
+			w.lastSyncedMileage = nextMileage
+			daily := w.dailyMileage(ctx, now)
+			return []outboundPacket{
+				{"event_516_mileage_buy_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{3, buyCount})},
+				{"event_516_mileage_spent", 0, protocol.NotiMileageUpdate, protocol.MileageUpdate(protocol.MileageReasonShop, clampU32(prevMileage), clampU32(nextMileage), daily)},
+				ev516StatusPacket(st.Ext),
+			}, true, nil
+		}
+		if act, err := protocol.DecodeAradPassUIAction(cmdID, plaintext); err == nil &&
+			cmdID == protocol.CmdEventQuery && (act.Action == 5 || act.Action == 6) {
+			cnt := ev516EffectiveRentalCount(st.Ext)
+			wantAction := (cnt == 0 && act.Action == 6) || (cnt == 1 && act.Action == 5)
+			if ev516EffectiveTier(st.Ext) >= 2 && wantAction {
+				nextCnt := cnt + 1
+				for i, item := range ev516RoyalRentalRewards {
+					pkts, gerr := grantItem(fmt.Sprintf("ev516_rental:%d:%d", nextCnt, i), "us100-ev516-rental-v1", item)
+					if gerr != nil {
+						return nil, true, gerr
+					}
+					out = append(out, pkts...)
+				}
+				st.Ext.Ev516RentalCount = nextCnt
+				if nextCnt >= 2 {
+					st.Ext.Ev516RentalClaimed = true
+				}
+				_ = w.saveEventUIState(*st)
+			}
+			out = append(out,
+				outboundPacket{"event_516_rental_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{act.Action, 0})},
+				ev516StatusPacket(st.Ext),
+				ev516AuxPacket(st.Ext),
+			)
+			return out, true, nil
+		}
 		isDailyClaim := cmdID == protocol.CmdEventAction && arg(0) == 3
 		dailyIdx := arg(1)
 		dailyAct := arg(0)
-		if act, err := protocol.DecodeAradPassUIAction(cmdID, plaintext); err == nil {
-			if (cmdID == protocol.CmdEventAction && act.Action == 3) ||
-				(cmdID == protocol.CmdEventQuery && (act.Action == 5 || act.Action == 6)) {
-				isDailyClaim = true
-				dailyAct = act.Action
-				dailyIdx = act.Index
-			}
+		if act, err := protocol.DecodeAradPassUIAction(cmdID, plaintext); err == nil &&
+			cmdID == protocol.CmdEventAction && act.Action == 3 {
+			isDailyClaim = true
+			dailyAct = act.Action
+			dailyIdx = act.Index
 		}
 		if isDailyClaim {
 			if !st.Ext.Ev516DailyClaimed {
@@ -1672,7 +2046,7 @@ func (w *worldSession) handleExtendedEventCommand(
 					}
 					for slot := uint32(1); slot <= 5; slot++ {
 						reqLv := slot * 10
-						if uint32(lv) >= reqLv && (st.Ext.Ev516RoyalMask&(uint64(1)<<slot)) == 0 {
+						if (targetLv == 0 || reqLv == targetLv) && uint32(lv) >= reqLv && (st.Ext.Ev516RoyalMask&(uint64(1)<<slot)) == 0 {
 							pkts, err := grantItem(fmt.Sprintf("ev516_claim:2:%d", slot), "us100-ev516-reward-v1", ev516RoyalRewards[slot-1])
 							if err != nil {
 								return err
@@ -1763,6 +2137,35 @@ func (w *worldSession) handleExtendedEventCommand(
 			{"event_802_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{arg(0), arg(1)})},
 			ev802StatusPacket(st.Ext),
 		}, true, nil
+
+	case uint32(protocol.EventIDNewbieParty): // 502
+		missionIdx := arg(0)
+		switch missionIdx {
+		case 0:
+			if st.Ext.Ev502LoginDays >= ev502LoginTarget && !st.Ext.Ev502LoginClaimed {
+				pkts, err := grantItem(fmt.Sprintf("ev502_weekly_login:%s", st.Ext.Ev502WeekKey), "us100-ev502-weekly-v1", eventRewardItem{ev502WeeklyRewardItem, 1})
+				if err != nil {
+					return nil, true, err
+				}
+				out = append(out, pkts...)
+				st.Ext.Ev502LoginClaimed = true
+			}
+		case 1:
+			if st.Ext.Ev502DungeonClears >= ev502DungeonTarget && !st.Ext.Ev502DungeonClaimed {
+				pkts, err := grantItem(fmt.Sprintf("ev502_weekly_dungeon:%s", st.Ext.Ev502WeekKey), "us100-ev502-weekly-v1", eventRewardItem{ev502WeeklyRewardItem, 1})
+				if err != nil {
+					return nil, true, err
+				}
+				out = append(out, pkts...)
+				st.Ext.Ev502DungeonClaimed = true
+			}
+		}
+		_ = w.saveEventUIState(*st)
+		out = append([]outboundPacket{
+			{"event_502_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{missionIdx})},
+			ev502StatusPacket(st.Ext),
+		}, out...)
+		return out, true, nil
 	}
 
 	return nil, false, nil

@@ -24,6 +24,20 @@ func TestDecodeMoveDungeonRoom(t *testing.T) {
 		if xy, err := DecodeMoveDungeonRoom(p); err != nil || xy != [2]byte{1, 1} {
 			t.Fatalf("move with %d bytes: xy=%v err=%v", len(p), xy, err)
 		}
+		if req, err := DecodeMoveDungeonRoomRequest(p); err != nil || req.Target != [2]byte{1, 1} || req.Layered {
+			t.Fatalf("DecodeMoveDungeonRoomRequest(%d bytes p[10]=0) = %+v err=%v", len(p), req, err)
+		}
+	}
+	layered := append([]byte(nil), body...)
+	layered[10] = 1
+	if req, err := DecodeMoveDungeonRoomRequest(layered); err != nil || req.Target != [2]byte{1, 1} || !req.Layered {
+		t.Fatalf("DecodeMoveDungeonRoomRequest(p[10]=1) = %+v err=%v", req, err)
+	}
+	if pkt, err := StartMapUS100(StartMapState{Position: [2]byte{1, 0}, LayerMode: 1, Map: 70172}); err != nil || len(pkt) < 3 || pkt[2] != 1 {
+		t.Fatalf("StartMapUS100(LayerMode=1) failed: len=%d p[2]=%v err=%v", len(pkt), pkt[2], err)
+	}
+	if _, err := StartMapUS100(StartMapState{Position: [2]byte{1, 0}, LayerMode: 3, Map: 70172}); err == nil {
+		t.Fatalf("StartMapUS100(LayerMode=3) unexpectedly succeeded")
 	}
 	body[10] = 2
 	legacy[155] = 1
@@ -285,5 +299,99 @@ func TestDungeonInfoEventObjects(t *testing.T) {
 		if withEmber[i] != 0 {
 			t.Fatalf("trailing byte %d = %#x, want 0", i, withEmber[i])
 		}
+	}
+}
+
+func TestStartMapUS100ArbitraryTeams(t *testing.T) {
+	body, err := StartMapUS100(StartMapState{
+		Position: [2]byte{1, 1},
+		Seed:     12345,
+		Map:      70094,
+		Monsters: []DungeonMonster{
+			{SourceIndex: 0, Entity: 0x1000, Template: 63515, Level: 39, Rank: 0, Team: 120},
+			{SourceIndex: 1, Entity: 0x1001, Template: 68002, Level: 39, Rank: 0, Team: 130},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartMapUS100 with Team 120/130 failed: %v", err)
+	}
+	// Header 18 bytes + count (1) + 2*25 bytes + trailer 4 bytes = 73 bytes.
+	if len(body) != 73 {
+		t.Fatalf("StartMapUS100 len = %d, want 73", len(body))
+	}
+	// Row 0 Team at offset 19 + 20 = 39..43 -> 120 (0x78000000).
+	// Row 1 Team at offset 19 + 25 + 20 = 64..68 -> 130 (0x82000000).
+	if got := hex.EncodeToString(body[39:43]); got != "78000000" {
+		t.Fatalf("row 0 team bytes = %s, want 78000000", got)
+	}
+	if got := hex.EncodeToString(body[64:68]); got != "82000000" {
+		t.Fatalf("row 1 team bytes = %s, want 82000000", got)
+	}
+}
+
+func TestDungeonSelectRefusedUS100(t *testing.T) {
+	got := DungeonSelectRefused(DungeonSelectErrFatigue, 0)
+	want := []byte{0x00, 0x16, 0x00, 0x00}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("DungeonSelectRefused(fatigue, 0) = %x, want %x", got, want)
+	}
+	daily := DungeonSelectRefused(DungeonSelectErrDailyLimit, 2)
+	wantDaily := []byte{0x00, 0xf6, 0x00, 0x02}
+	if !bytes.Equal(daily, wantDaily) {
+		t.Fatalf("DungeonSelectRefused(daily, 2) = %x, want %x", daily, wantDaily)
+	}
+}
+
+func TestStartMapUS100SpecialPassiveObjectAttachment(t *testing.T) {
+	body, err := StartMapUS100(StartMapState{
+		Position:  [2]byte{1, 2},
+		LayerMode: 1,
+		Seed:      0x8d2280b5,
+		Map:       76384,
+		Monsters: []DungeonMonster{
+			{SourceIndex: 0, Entity: 0x101a, Template: 1, Level: 50, Rank: 0, Team: 100},
+			{SourceIndex: 0, Entity: 0x101b, Template: 56716, Level: 49, Rank: 0, Team: 100, SpecialPassiveObject: true, SpecialPassiveObjectIndex: 0},
+			{SourceIndex: 0, Entity: 0x101c, Template: 56717, Level: 50, Rank: 0, Team: 100, SpecialPassiveObject: true, SpecialPassiveObjectIndex: 2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartMapUS100 failed: %v", err)
+	}
+	// Header: 18 bytes + 1 byte monster count (3) + 3*25 bytes + 4 bytes trailer = 98 bytes.
+	if len(body) != 98 {
+		t.Fatalf("StartMapUS100 len = %d, want 98", len(body))
+	}
+	// Each US100 monster row is 25 bytes; [level, rank, extra, spoFlag, spoIndex] sit at bytes 15..19.
+	if got := body[19+15 : 19+20]; !bytes.Equal(got, []byte{50, 0, 0, 0, 0xff}) {
+		t.Fatalf("row 0 flags = %x, want 32000000ff", got)
+	}
+	if got := body[19+25+15 : 19+25+20]; !bytes.Equal(got, []byte{49, 0, 0, 1, 0x00}) {
+		t.Fatalf("row 1 SPO flags = %x, want 3100000100", got)
+	}
+	if got := body[19+50+15 : 19+50+20]; !bytes.Equal(got, []byte{50, 0, 0, 1, 0x02}) {
+		t.Fatalf("row 2 SPO flags = %x, want 3200000102", got)
+	}
+}
+
+func TestStartMapUS100LayerReturnRevisitLayout(t *testing.T) {
+	body, err := StartMapUS100(StartMapState{
+		Position:  [2]byte{3, 2},
+		LayerMode: 2,
+		Revisit:   true,
+		Seed:      0x11223344,
+		Map:       53654,
+	})
+	if err != nil {
+		t.Fatalf("StartMapUS100 revisit failed: %v", err)
+	}
+	want := []byte{
+		3, 2, 2,
+		0x44, 0x33, 0x22, 0x11,
+		0, 0,
+		1, 0, 0, 0,
+		0, 0, 0,
+	}
+	if !bytes.Equal(body, want) {
+		t.Fatalf("StartMapUS100 revisit = %x (len=%d), want %x (len=%d)", body, len(body), want, len(want))
 	}
 }

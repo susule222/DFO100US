@@ -51,19 +51,28 @@ func TestMileageToolsWireCodecs(t *testing.T) {
 		t.Fatalf("EquipmentTextureChangeSuccess = %x, want 01", ack)
 	}
 
-	// CMD 451 Avatar Option Change
+	// CMD 451 Avatar Option Change ([0..1] ticketSlot, [2..5] ticketTpl, [6..7] avatarSlot, [8..11] avatarTpl, [12] option)
 	req451 := make([]byte, 16)
-	binary.LittleEndian.PutUint16(req451[0:], 3)
-	binary.LittleEndian.PutUint32(req451[2:], 501550001)
-	binary.LittleEndian.PutUint16(req451[6:], 72)
-	binary.LittleEndian.PutUint32(req451[8:], 10307650)
+	binary.LittleEndian.PutUint16(req451[0:], 72)
+	binary.LittleEndian.PutUint32(req451[2:], 10307650)
+	binary.LittleEndian.PutUint16(req451[6:], 3)
+	binary.LittleEndian.PutUint32(req451[8:], 501550001)
 	req451[12] = 7
 	got451, err := DecodeAvatarOptionChange(req451)
 	if err != nil {
 		t.Fatalf("DecodeAvatarOptionChange failed: %v", err)
 	}
-	if got451.AvatarSlot != 3 || got451.TicketSlot != 72 || got451.SelectedOption != 7 {
+	if got451.AvatarSlot != 3 || got451.AvatarTemplate != 501550001 || got451.TicketSlot != 72 || got451.TicketTemplate != 10307650 || got451.SelectedOption != 7 {
 		t.Fatalf("unexpected 451 decode: %+v", got451)
+	}
+	// Live US100 capture (50006498280030006ba6000004000000): cube 2660452 at bag slot 80 -> avatar 42603 at avatar slot 48 -> option 4.
+	live451 := []byte{0x50, 0x00, 0x64, 0x98, 0x28, 0x00, 0x30, 0x00, 0x6b, 0xa6, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00}
+	gotLive, err := DecodeAvatarOptionChange(live451)
+	if err != nil {
+		t.Fatalf("DecodeAvatarOptionChange(live) failed: %v", err)
+	}
+	if gotLive.TicketSlot != 80 || gotLive.TicketTemplate != 2660452 || gotLive.AvatarSlot != 48 || gotLive.AvatarTemplate != 42603 || gotLive.SelectedOption != 4 {
+		t.Fatalf("unexpected live 451 decode: %+v", gotLive)
 	}
 	if ack := AvatarOptionChangeSuccess(3, 7); !bytes.Equal(ack, []byte{1, 3, 0, 7}) {
 		t.Fatalf("AvatarOptionChangeSuccess = %x, want 01030007", ack)

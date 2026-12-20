@@ -18,4 +18,7 @@ func TestObservedQuestRequest(t *testing.T) {
 	if hex.EncodeToString(QuestAccepted(3145, 0)) != "01490c0000000000" {
 		t.Fatal("native accept reader sequence")
 	}
+	if got := hex.EncodeToString(QuestRequestRefused()); got != "001300" {
+		t.Fatalf("QuestRequestRefused() = %s, want 001300", got)
+	}
 }

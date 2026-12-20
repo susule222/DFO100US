@@ -106,6 +106,8 @@ type VaultItem struct {
 	IsEquipment             bool                                `json:"is_equipment,omitempty"`
 	Durability              uint16                              `json:"durability,omitempty"`
 	Upgrade                 byte                                `json:"upgrade,omitempty"`
+	SeparateUpgrade         byte                                `json:"separate_upgrade,omitempty"`
+	SafeUpgradeBonus        uint32                              `json:"safe_upgrade_bonus,omitempty"`
 	EnchantCard             uint32                              `json:"enchant_card,omitempty"`
 	EnchantUpgrade          byte                                `json:"enchant_upgrade,omitempty"`
 	RandomTitleEnchantIndex uint16                              `json:"random_title_enchant_index,omitempty"`
@@ -140,6 +142,8 @@ func (v VaultItem) toBagEquipment(slot uint16) BagEquipment {
 		Template:                v.Template,
 		Durability:              v.Durability,
 		Upgrade:                 v.Upgrade,
+		SeparateUpgrade:         v.SeparateUpgrade,
+		SafeUpgradeBonus:        v.SafeUpgradeBonus,
 		EnchantCard:             v.EnchantCard,
 		EnchantUpgrade:          v.EnchantUpgrade,
 		RandomTitleEnchantIndex: v.RandomTitleEnchantIndex,
@@ -168,6 +172,8 @@ func vaultItemFromEquipment(slot uint16, eq BagEquipment) VaultItem {
 		IsEquipment:             true,
 		Durability:              eq.Durability,
 		Upgrade:                 eq.Upgrade,
+		SeparateUpgrade:         eq.SeparateUpgrade,
+		SafeUpgradeBonus:        eq.SafeUpgradeBonus,
 		EnchantCard:             eq.EnchantCard,
 		EnchantUpgrade:          eq.EnchantUpgrade,
 		RandomTitleEnchantIndex: eq.RandomTitleEnchantIndex,

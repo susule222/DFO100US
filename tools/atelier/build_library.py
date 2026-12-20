@@ -24,6 +24,24 @@ SPECIAL_EQUIP_KINDS={'[creature]','[artifact red]','[artifact blue]','[artifact 
 SPECIAL_STACKABLE_KINDS={'[creature]','[creature expitem]','[feed]','[flag gem]','[rune]','[avatar emblem]'}
 SLOT_ZH=dict(zip('skin shoes pants coat belt neck face hair cap weapon aura'.split(),
                  '肤色 鞋子 下装 上衣 腰部 胸部 脸部 头发 帽子 武器装扮 光环'.split()))
+_AUCTION_PLACEHOLDER_NAME_RE = re.compile(r'^(name_\d+|.*dummy.*|test[\s_\d]*|temp[\s_\d]*|\d+|_+|\.+|-+)$', re.IGNORECASE)
+
+
+def _is_auction_nameless(vals, name: str, img: str) -> bool:
+    if not any((v or '').strip() for v in vals):
+        return True
+    s = (name or '').strip()
+    if not s or _AUCTION_PLACEHOLDER_NAME_RE.match(s):
+        return True
+    sl = s.lower()
+    if 'dummy' in sl or '더미' in s or '테스트' in s:
+        return True
+    il = (img or '').strip().lower()
+    if not il or 'emblem_test' in il:
+        return True
+    return False
+
+
 def dump(obj):return json.dumps(obj,ensure_ascii=False,separators=(',',':'))
 
 
@@ -112,12 +130,20 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
                 name=live_name
             else:
                 name=vals[-1] if vals else (ref if ref and not ref.startswith('<') else Path(path).stem)
+            nameless=_is_auction_nameless(vals, name, r.get('Img', ''))
             slot=SLOTS.get(k,'');jobs=list(dict.fromkeys(r.get('Jobs',[])))
             cat=('时装-'+SLOT_ZH[slot] if slot else TYPES.get(k.strip('[]').replace(' ','_'),k.strip('[]') or '未解析')) if g=='equipment' else {
                 '[material]':'材料','[quest]':'任务道具','[throw]':'投掷物','[waste]':'消耗品'}.get(k,k.strip('[]') or '未解析')
             mode=int(i in old and old[i][1]==path)
             if not mode and i not in stackids and g=='equipment' and i not in basegear and valid_gear(r,wear):
-                out.write(','+dump(dict(ID=i,Path=path,SHA256=r['SHA'],Fields=r['Fields'],reward_only=True)));extra+=1;mode=2
+                eq_row=dict(ID=i,Path=path,SHA256=r['SHA'],Fields=r['Fields'],reward_only=True)
+                if name:
+                    eq_row['name']=name
+                if nameless:
+                    eq_row['nameless']=True
+                if _is_non_drop_equipment(r, vals, name, nameless):
+                    eq_row['non_drop']=True
+                out.write(','+dump(eq_row));extra+=1;mode=2
             if not mode and i not in stackids and g=='equipment' and (k in SPECIAL_EQUIP_KINDS or k in SLOTS) and not r.get('Error') and i>0:
                 mode=2
             if not mode and g=='stackable' and k in groups and not r.get('Error') and i not in basegear and i>0 and r.get('Limit',0)>=0:
@@ -126,6 +152,8 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
                         reward_only=True,Weight=0,Rarity=max(0,r['Rarity']),Script=dict(path=path,sha256=r['SHA'],cells=[]))
                     ns+=1
                 mode=2
+            if g=='stackable' and nameless and str(i) in loot['items']:
+                loot['items'][str(i)]['nameless']=True
             if not mode and g=='stackable' and k in SPECIAL_STACKABLE_KINDS and not r.get('Error') and i not in basegear and i>0 and r.get('Limit',0)>=0:
                 mode=2
             rarity_num=r['Rarity']
@@ -554,6 +582,56 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
     if activate:
         core.atomic(rt.DATA/'current.json',meta)
     return meta
+
+
+_NON_DROP_PATH_TOKENS = (
+    'jumping', 'pvp', 'dummy', 'temp', 'trial', 'event',
+    'pcbang', 'pc_bang', 'pcroom', 'pc_room', 'rental',
+    'growing', 'growth', 'chn_', 'jpn_', 'twn_', 'apc_',
+    'tower_of_despair',
+)
+_NON_DROP_NAME_TAGS = (
+    '[活动]', '(活动)', '[event]', '(event)',
+    '[网吧]', '网吧', '[pcbang]', '[pc방]',
+    '[期限]', '（限时）', '(限时)', '[限时]',
+    '[租赁]', '租借', '[rental]',
+    '[成长型]', '成长型', '[成长]',
+    '[决斗场]', '[pvp]', '[任务]', '[quest]',
+    '[试]', '[试炼]', '[trial]', '先行体验',
+    '测试用', '[dummy]', 'dummy', '[大赛用]', '[e] ',
+)
+_NON_DROP_PRESENCE_FIELDS = (
+    '[Rental Service]', '[equipment grow]', '[usable period]',
+    '[expiration date]', '[item growtype]',
+)
+_NON_DROP_IMPOSSIBLE_TAGS = frozenset({'disjoint', 'event'})
+_NON_DROP_CATEGORY_TOKENS = ('event', 'pcbang', 'rental', 'pvp', 'dummy', 'growing', 'growth', 'quest')
+
+
+def _is_non_drop_equipment(r: dict, vals, name: str, nameless: bool) -> bool:
+    if nameless:
+        return True
+    path_lower = str(r.get('Path', '')).lower()
+    if any(tok in path_lower for tok in _NON_DROP_PATH_TOKENS):
+        return True
+    raw_names = ' '.join([name or '', *(vals or ())]).lower()
+    if any(tag in raw_names for tag in _NON_DROP_NAME_TAGS) or raw_names.strip().startswith('[e]'):
+        return True
+    fields = r.get('Fields') or {}
+    for k in _NON_DROP_PRESENCE_FIELDS:
+        if fields.get(k):
+            return True
+    for tok in fields.get('[attach type]') or ():
+        if str(tok.get('text', '')).lower() == '[trade delete]':
+            return True
+    for tok in fields.get('[impossible contents]') or ():
+        if str(tok.get('text', '')).lower() in _NON_DROP_IMPOSSIBLE_TAGS:
+            return True
+    for tok in fields.get('[item category]') or ():
+        txt = str(tok.get('text', '')).lower()
+        if any(c in txt for c in _NON_DROP_CATEGORY_TOKENS):
+            return True
+    return False
 
 
 def main():

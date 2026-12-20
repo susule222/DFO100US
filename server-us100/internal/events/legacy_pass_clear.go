@@ -14,11 +14,18 @@ type LegacyPassAssignment struct {
 	Period string
 }
 
+const (
+	DungeonRankS   byte = 80
+	DungeonRankSS  byte = 90
+	DungeonRankSSS byte = 99
+)
+
 // LegacyPassClear describes a standard, durably settled run. Event dungeons
 // and uncommitted clients must not be converted into this record.
 type LegacyPassClear struct {
 	DungeonID        uint32
 	Proper, Scenario bool
+	Rank             byte
 }
 
 // CreditDungeonClear updates only assigned source rows with a verified
@@ -55,8 +62,12 @@ func (p *LegacyPassProgress) CreditDungeonClear(r catalog.LegacyPassRules, actor
 			matched = clear.Proper
 		case r.Event == 516 && m.Kind == "scenario_clear":
 			matched = clear.Scenario
+		case r.Event == 516 && m.Kind == "sss_rank_clear":
+			matched = clear.Rank >= DungeonRankSSS
 		case r.Event == 802 && m.Kind == "DungeonClear_ProperLevel":
 			matched = clear.Proper
+		case r.Event == 802 && m.Kind == "DungeonClear_rankS":
+			matched = clear.Rank >= DungeonRankS
 		case r.Event == 802 && m.Group == catalog.NewCharacterPassSeasonGroup && m.Kind == "DungeonClear_Index":
 			if len(m.Extra) != 3 || m.XP != 0 || m.Extra[1] == 0 || m.Extra[2] != 0 {
 				return fmt.Errorf("invalid pass dungeon condition")

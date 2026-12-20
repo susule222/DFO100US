@@ -340,10 +340,10 @@ func (c *EquipmentCatalog) wornEquipmentFame(item BagEquipment, charLevel int32)
 	}
 	var fame uint32
 	if v, found := lookupFameTable(meta.TableKind, meta.TableKey); found {
-		upg := ordinaryUpgradeBonus(item.Slot, effLv, meta.Rarity, item.EffectiveUpgrade(), item.AmplifyType != 0, 0)
+		upg := ordinaryUpgradeBonus(item.Slot, effLv, meta.Rarity, item.EffectiveUpgrade(), item.AmplifyType != 0, item.SeparateUpgrade)
 		fame = addSignedFame(v+upg, meta.AddFame)
 	} else {
-		fame = addSignedFame(OrdinaryEquipmentFameEx(item.Slot, effLv, meta.Rarity, item.EffectiveUpgrade(), item.AmplifyType != 0, 0), meta.AddFame)
+		fame = addSignedFame(OrdinaryEquipmentFameEx(item.Slot, effLv, meta.Rarity, item.EffectiveUpgrade(), item.AmplifyType != 0, item.SeparateUpgrade), meta.AddFame)
 	}
 	return fame
 }
@@ -437,9 +437,12 @@ func (c *EquipmentCatalog) fameMetaStruct(template uint32) (FameMeta, bool) {
 			if !found {
 				return fm, true
 			}
-			// Merge PVF fame tags (e.g. LinearRanges, TableKind, AddFame) stripped from equipment.generated.json.
+			// Merge PVF fame tags (e.g. Rarity, LinearRanges, TableKind, AddFame) stripped from equipment.generated.json.
 			if out.MinLevel == 0 && fm.MinLevel > 0 {
 				out.MinLevel = fm.MinLevel
+			}
+			if out.Rarity == 0 && fm.Rarity > 0 {
+				out.Rarity = fm.Rarity
 			}
 			if out.TableKind == FameTableNone && fm.TableKind != FameTableNone {
 				out.TableKind = fm.TableKind
@@ -571,6 +574,55 @@ func InsigniaFame(rarity int32) uint32 {
 	a := insigniaFameCoeffA[rarity]
 	b := insigniaFameCoeffB[rarity]
 	return uint32(a*float32(8.0)*b + float32(161.0))
+}
+
+// EquipmentItemFame computes the client Adventurer Fame of one auction/inventory
+// equipment item using its PVF [equipment type] slot mapping at reference level 100.
+func (c *EquipmentCatalog) EquipmentItemFame(item BagEquipment) uint32 {
+	if c == nil || item.Template == 0 {
+		return 0
+	}
+	def, ok := c.index[item.Template]
+	if !ok {
+		return 0
+	}
+	kind := def.Fields["[equipment type]"]
+	if len(kind) == 0 {
+		return 0
+	}
+	var slot uint16
+	switch kind[0].Text {
+	case "[weapon]":
+		slot = 12
+	case "[title name]":
+		slot = 13
+	case "[coat]":
+		slot = 14
+	case "[shoulder]":
+		slot = 15
+	case "[pants]":
+		slot = 16
+	case "[shoes]":
+		slot = 17
+	case "[waist]":
+		slot = 18
+	case "[amulet]":
+		slot = 19
+	case "[wrist]":
+		slot = 20
+	case "[ring]":
+		slot = 21
+	case "[support]":
+		slot = 22
+	case "[magic stone]":
+		slot = 23
+	case "[earring]":
+		slot = 25
+	default:
+		return 0
+	}
+	item.Slot = slot
+	return c.wornEquipmentFame(item, 100)
 }
 
 // AvatarFame implements CNFameSystem::GetAvatarFame (0x1453ce550 + 0x1453d2ad4)

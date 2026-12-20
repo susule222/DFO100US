@@ -40,6 +40,13 @@ type ActorWornUS224 struct {
 }
 
 func appendActorWornUS224(p []byte, worn []ActorWornUS224) ([]byte, error) {
+	return appendActorWornWithRunesUS224(p, worn, nil)
+}
+
+// appendActorWornWithRunesUS224 encodes all worn slots (0..35) plus the trailing
+// equipped rune ID vector (0..9 entries: [0..2] for slot 33, [3..5] for slot 34,
+// [6..8] for slot 35, consumed by DFO_unpacked.exe 0x1434ebe6f -> 0x1414061c0).
+func appendActorWornWithRunesUS224(p []byte, worn []ActorWornUS224, equippedRunes []uint32) ([]byte, error) {
 	var used [36]bool // 0x1434eae7b: cmp rcx, 0x24 (all 36 worn slots 0..35)
 	if len(worn) > len(used) {
 		return nil, fmt.Errorf("too many equipped items")
@@ -136,5 +143,14 @@ func appendActorWornUS224(p []byte, worn []ActorWornUS224) ([]byte, error) {
 		p = add32(append(p, 0), 0)
 		p = add32(append(p, 0), 0)
 	}
-	return append(p, make([]byte, 4+1+8)...), nil // shared tail after all rows
+	p = add32(p, 0) // 0x1434ebe20
+	runeCount := len(equippedRunes)
+	if runeCount > 9 {
+		runeCount = 9
+	}
+	p = append(p, byte(runeCount))
+	for i := 0; i < runeCount; i++ {
+		p = add32(p, equippedRunes[i])
+	}
+	return append(p, make([]byte, 8)...), nil // 0x1434ebfb1: u64(0)
 }

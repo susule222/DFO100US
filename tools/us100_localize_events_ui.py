@@ -2465,104 +2465,30 @@ def _patch_367_kitty_rental_0(im: Image.Image) -> Image.Image:
 
 
 def _patch_500_forge_cal_0(im: Image.Image) -> Image.Image:
-    # 20200709_forgeofsouls_calendar.img #0 (332x473)
-    patch_rect(
-        im, (38, 12, 294, 56), "灵魂之铁砧",
-        bg_mode="edge_v", bg_pad=2, max_size=30,
-        fill=(255, 206, 68, 255), stroke_fill=(92, 24, 8, 255), stroke_width=3,
-    )
-    patch_rect(
-        im, (96, 58, 236, 76), "长期开放",
-        bg_mode="solid", bg_color=(42, 24, 18, 255), max_size=12,
-        fill=(248, 226, 178, 255),
-    )
-    patch_rect(
-        im, (144, 102, 314, 198),
-        "听说从天而降的巨大\n灵魂之铁砧了吗？\n伴随铁砧降落的灵魂石\n能让武器变得更强！\n要不要来试试看？",
-        bg_mode="solid", bg_color=(22, 16, 14, 255), max_size=12,
-        fill=(236, 198, 168, 255), align="left", bold=False, line_spacing=3,
-    )
-    patch_rect(
-        im, (162, 230, 296, 264), "凯丽的灵魂强化礼盒",
-        bg_mode="solid", bg_color=(24, 18, 14, 255), max_size=13,
-        fill=(236, 198, 116, 255),
-    )
-    patch_rect(
-        im, (156, 322, 304, 342), "每日限领 1 次",
-        bg_mode="solid", bg_color=(24, 18, 14, 255), max_size=12,
-        fill=(226, 210, 188, 255),
-    )
-    patch_rect(
-        im, (24, 432, 310, 464), "提取灵魂之石并应用于武器！",
-        bg_mode="solid", bg_color=(20, 16, 14, 255), max_size=13,
-        fill=(128, 232, 118, 255),
-    )
+    from fix_event500_ui_l10n import patch_forge_cal_0
+    res = patch_forge_cal_0(im)
+    im.paste(res)
     return im
 
 
 def _patch_500_forge_cal_1(im: Image.Image) -> Image.Image:
-    # 20200709_forgeofsouls_calendar.img #1 (333x380)
-    patch_rect(
-        im, (38, 12, 294, 56), "灵魂之铁砧",
-        bg_mode="edge_v", bg_pad=2, max_size=30,
-        fill=(255, 206, 68, 255), stroke_fill=(92, 24, 8, 255), stroke_width=3,
-    )
-    patch_rect(
-        im, (96, 58, 236, 76), "长期开放",
-        bg_mode="solid", bg_color=(42, 24, 18, 255), max_size=12,
-        fill=(248, 226, 178, 255),
-    )
-    patch_rect(
-        im, (86, 100, 316, 160),
-        "通过不断锻造可提取变换之灵魂石，\n可自由选择强化或锻造作为提取方式。",
-        bg_mode="solid", bg_color=(22, 16, 14, 255), max_size=12,
-        fill=(236, 198, 168, 255), align="left", bold=False, line_spacing=4,
-    )
+    from fix_event500_ui_l10n import patch_forge_cal_1
+    res = patch_forge_cal_1(im)
+    im.paste(res)
     return im
 
 
 def _patch_500_forge_main_0(im: Image.Image) -> Image.Image:
-    # 20200709_forgeofsouls.img #0 (382x441) — keep Kiri portrait x <= 72!
-    patch_rect(
-        im, (76, 10, 336, 52), "灵魂之铁砧",
-        bg_mode="edge_v", bg_pad=2, max_size=30,
-        fill=(255, 206, 68, 255), stroke_fill=(92, 24, 8, 255), stroke_width=3,
-    )
-    patch_rect(
-        im, (100, 356, 282, 374), "合成灵魂",
-        bg_mode="solid", bg_color=(28, 24, 20, 255), max_size=13,
-        fill=(232, 214, 184, 255),
-    )
+    from fix_event500_ui_l10n import patch_forge_main_0
+    res = patch_forge_main_0(im)
+    im.paste(res)
     return im
 
 
 def _patch_500_forge_main_2(im: Image.Image) -> Image.Image:
-    # 20200709_forgeofsouls.img #2 (382x530)
-    patch_rect(
-        im, (76, 10, 336, 52), "灵魂之铁砧",
-        bg_mode="edge_v", bg_pad=2, max_size=30,
-        fill=(255, 206, 68, 255), stroke_fill=(92, 24, 8, 255), stroke_width=3,
-    )
-    patch_rect(
-        im, (100, 252, 282, 270), "所需材料",
-        bg_mode="solid", bg_color=(28, 24, 20, 255), max_size=13,
-        fill=(232, 214, 184, 255),
-    )
-    patch_rect(
-        im, (100, 312, 282, 330), "活动任务",
-        bg_mode="solid", bg_color=(28, 24, 20, 255), max_size=13,
-        fill=(232, 214, 184, 255),
-    )
-    patch_rect(
-        im, (62, 424, 320, 444), "重复任务（强化）",
-        bg_mode="solid", bg_color=(28, 24, 20, 255), max_size=13,
-        fill=(232, 214, 184, 255),
-    )
-    patch_rect(
-        im, (20, 502, 362, 524), "完成重复任务后，奖励将通过邮件发放。",
-        bg_mode="solid", bg_color=(22, 18, 16, 255), max_size=11,
-        fill=(216, 198, 174, 255), bold=False,
-    )
+    from fix_event500_ui_l10n import patch_forge_main_2
+    res = patch_forge_main_2(im)
+    im.paste(res)
     return im
 
 

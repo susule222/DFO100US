@@ -2,6 +2,7 @@ package dungeon
 
 import (
 	"dfolan/internal/catalog"
+	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/game/protocol"
 	"testing"
 )
@@ -496,5 +497,339 @@ func TestMultiBossRoomAcceptsSubsequentRealBossCheck(t *testing.T) {
 	}
 	if !s.Completed() || s.CompletionTarget() != mons[0].Entity {
 		t.Fatalf("expected completion with first boss target %x, got completed=%v target=%x", mons[0].Entity, s.Completed(), s.CompletionTarget())
+	}
+}
+
+func TestMixedTeamZeroAndEnemyBossRoomsComplete(t *testing.T) {
+	c := loadUS100Dungeons(t)
+
+	// 1. Quest 3335 Map 76231 exact replay: friendly Team=0 Michelle (75067) + enemy Team=100 DungeonClear dummy (75100).
+	{
+		bossRoom := catalog.DungeonRoom{X: 1, Y: 0, Map: 76231, Boss: true}
+		mons := []protocol.DungeonMonster{
+			{Entity: 0x1000, SourceIndex: 0, Template: 75067, Level: 46, Rank: 3, Team: 0, NonCombat: true},
+			{Entity: 0x1001, SourceIndex: 1, Template: 75100, Level: 46, Rank: 3, Team: 100, NonCombat: true},
+		}
+		s := &Session{
+			Definition: catalog.DungeonDefinition{ID: 61, BasisLevel: 46},
+			Maze:       catalog.DungeonMaze{Index: 3, Quest: 3335, Boss: [2]byte{1, 0}, Rooms: []catalog.DungeonRoom{bossRoom}},
+			Room:       bossRoom,
+			Monsters:   mons,
+			Loaded:     true,
+			Dead:       map[uint16]bool{},
+			Visited:    map[uint32][]protocol.DungeonMonster{76231: mons},
+		}
+		if _, err := s.ConfirmDeath(0x1001, 10, 10); err != nil {
+			t.Fatalf("confirm death of 75100 failed: %v", err)
+		}
+		if !s.Completed() {
+			t.Fatal("expected Quest 3335 map 76231 to complete without killing friendly Team=0 boss 75067")
+		}
+		if s.CompletionTarget() != 0 {
+			t.Fatalf("expected CompletionTarget=0 for dummy boss room 76231, got %d", s.CompletionTarget())
+		}
+		found76231 := false
+		for _, id := range s.ClearedMaps() {
+			if id == 76231 {
+				found76231 = true
+				break
+			}
+		}
+		if !found76231 {
+			t.Fatalf("ClearedMaps %v missing 76231", s.ClearedMaps())
+		}
+	}
+
+	// 2. Quest 3440 Map 53625 real US100 catalog replay: Team=0 dummy boss (1) + Team=100 real boss (107003964).
+	{
+		var d catalog.DungeonDefinition
+		var maze catalog.DungeonMaze
+		var bossRoom catalog.DungeonRoom
+		found := false
+		for _, def := range c.Dungeons {
+			for _, m := range def.Mazes {
+				if m.Quest != 3440 {
+					continue
+				}
+				for _, r := range m.Rooms {
+					if r.Map == 53625 {
+						d = def
+						maze = m
+						bossRoom = r
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if !found {
+			t.Fatal("Q3440 map 53625 missing from US100 catalog")
+		}
+		mons, err := fixedMonsters(c.Maps[53625], d.BasisLevel)
+		if err != nil {
+			t.Fatalf("parse map 53625: %v", err)
+		}
+		var enemyBoss uint16
+		for _, m := range mons {
+			if protocol.IsBossRank(m.Rank) && m.Team != 0 {
+				enemyBoss = m.Entity
+				break
+			}
+		}
+		if enemyBoss == 0 {
+			t.Fatalf("expected enemy boss in map 53625, got %+v", mons)
+		}
+		s := &Session{
+			Definition: d,
+			Maze:       maze,
+			Room:       bossRoom,
+			Monsters:   mons,
+			Loaded:     true,
+			Dead:       map[uint16]bool{},
+			Visited:    map[uint32][]protocol.DungeonMonster{53625: mons},
+		}
+		s.applyRoomMeta(c.Maps[53625])
+		if err := s.BossCheck(protocol.BossCheckRequest{Actor: 10, Target: enemyBoss}, 10); err != nil {
+			t.Fatalf("BossCheck 53625: %v", err)
+		}
+		if _, err := s.ConfirmDeath(uint32(enemyBoss), 10, 10); err != nil {
+			t.Fatalf("ConfirmDeath 53625: %v", err)
+		}
+		if !s.Completed() || s.CompletionTarget() != enemyBoss {
+			t.Fatalf("expected Q3440 map 53625 to complete with target %x without killing Team=0 dummy boss, got completed=%v target=%x",
+				enemyBoss, s.Completed(), s.CompletionTarget())
+		}
+	}
+}
+
+func TestLayeredFlashbackReturnToBaseBossRoomCompletes(t *testing.T) {
+	maze := catalog.DungeonMaze{
+		Index: 3,
+		Quest: 3444,
+		Start: [2]byte{3, 1},
+		Boss:  [2]byte{3, 2},
+		Rooms: []catalog.DungeonRoom{
+			{X: 3, Y: 1, Map: 53647},
+			{X: 3, Y: 2, Map: 53654, Boss: true, LayeredMaps: []uint32{53662}},
+		},
+	}
+	dcat := catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{
+			148: {ID: 148, BasisLevel: 56, Mazes: []catalog.DungeonMaze{maze}},
+		},
+		Maps: map[uint32]catalog.ScriptRecord{
+			53647: {},
+			53654: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 107004988}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 390}, {Type: 0, Value: 257}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[boss]"},
+					{Type: 0, Value: 65019}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 232}, {Type: 0, Value: 220}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+				},
+			},
+			53662: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 65018}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 390}, {Type: 0, Value: 257}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+				},
+			},
+		},
+	}
+
+	sess, err := Select(dcat, protocol.DungeonSelection{ID: 148}, 60, map[uint16]bool{3444: true})
+	if err != nil {
+		t.Fatalf("Select(148): %v", err)
+	}
+	sess.Loaded = true
+
+	// Layered move on non-layered start room (3, 1) must still fail.
+	if _, err := sess.MoveWithMode(dcat, [2]byte{3, 1}, true); err == nil {
+		t.Fatal("MoveWithMode(layered=true) on room without LayeredMaps unexpectedly succeeded")
+	}
+
+	// Move normally into base boss room 53654.
+	sess, err = sess.MoveWithMode(dcat, [2]byte{3, 2}, false)
+	if err != nil {
+		t.Fatalf("MoveWithMode to 53654: %v", err)
+	}
+	if sess.Room.Map != 53654 || sess.LayerStep != 0 {
+		t.Fatalf("expected base boss room 53654 layer 0, got map=%d step=%d", sess.Room.Map, sess.LayerStep)
+	}
+	var bossEntity uint16
+	for _, m := range sess.Monsters {
+		if m.Template == 107004988 && protocol.IsBossRank(m.Rank) {
+			bossEntity = m.Entity
+		}
+	}
+	if bossEntity == 0 {
+		t.Fatalf("missing boss 107004988 in 53654: %+v", sess.Monsters)
+	}
+	baseCount := len(sess.Monsters)
+	sess.Loaded = true
+
+	// First layered [CHANGE MAP]: 53654 -> 53662.
+	sess, err = sess.MoveWithMode(dcat, [2]byte{3, 2}, true)
+	if err != nil {
+		t.Fatalf("first MoveWithMode(layered=true) -> 53662: %v", err)
+	}
+	if sess.Room.Map != 53662 || sess.LayerStep != 1 {
+		t.Fatalf("expected layered map 53662 step 1, got map=%d step=%d", sess.Room.Map, sess.LayerStep)
+	}
+	sess.Loaded = true
+
+	// Second layered [CHANGE MAP]: 53662 -> return to base 53654 with original boss entity.
+	sess, err = sess.MoveWithMode(dcat, [2]byte{3, 2}, true)
+	if err != nil {
+		t.Fatalf("second MoveWithMode(layered=true) return -> 53654: %v", err)
+	}
+	if sess.Room.Map != 53654 || sess.LayerStep != 0 || len(sess.Monsters) != baseCount {
+		t.Fatalf("unexpected returned room: map=%d step=%d monsters=%d want=%d", sess.Room.Map, sess.LayerStep, len(sess.Monsters), baseCount)
+	}
+	var returnedBossEntity uint16
+	for _, m := range sess.Monsters {
+		if m.Template == 107004988 && protocol.IsBossRank(m.Rank) {
+			returnedBossEntity = m.Entity
+		}
+	}
+	if returnedBossEntity != bossEntity {
+		t.Fatalf("returned boss entity = %#x, want original %#x", returnedBossEntity, bossEntity)
+	}
+	sess.Loaded = true
+
+	if err := sess.BossCheck(protocol.BossCheckRequest{Actor: 10, Target: bossEntity}, 10); err != nil {
+		t.Fatalf("BossCheck(%#x): %v", bossEntity, err)
+	}
+	if _, err := sess.ConfirmDeath(uint32(bossEntity), 10, 10); err != nil {
+		t.Fatalf("ConfirmDeath(%#x): %v", bossEntity, err)
+	}
+	if !sess.Completed() {
+		t.Fatal("expected dungeon session to complete after killing base boss on return")
+	}
+	cleared := map[uint32]bool{}
+	for _, id := range sess.ClearedMaps() {
+		cleared[id] = true
+	}
+	if !cleared[53654] || !cleared[53662] {
+		t.Fatalf("ClearedMaps = %v, want both 53654 and 53662", sess.ClearedMaps())
+	}
+}
+
+func TestDestroyObjectClearConditionCompletesWithLayeredAndMultiCount(t *testing.T) {
+	// 1. Single-object destroy condition (like D7156 Q3447 map 70185 object 69292).
+	mazeSingle := catalog.DungeonMaze{
+		Index:               0,
+		Quest:               3447,
+		Start:               [2]byte{0, 0},
+		Boss:                [2]byte{1, 0},
+		ClearDestroyObjects: []catalog.DestroyObjectClearCondition{{Template: 69292, Count: 1}},
+		Rooms: []catalog.DungeonRoom{
+			{X: 0, Y: 0, Map: 70184},
+			{X: 1, Y: 0, Map: 70185, Boss: true},
+		},
+	}
+	dcatSingle := catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{
+			7156: {ID: 7156, BasisLevel: 57, Mazes: []catalog.DungeonMaze{mazeSingle}},
+		},
+		Maps: map[uint32]catalog.ScriptRecord{
+			70184: {},
+			70185: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[passive object]"},
+					{Type: 0, Value: 709}, {Type: 0, Value: 100}, {Type: 0, Value: 100}, {Type: 0, Value: 0},
+					{Type: 0, Value: 69292}, {Type: 0, Value: 476}, {Type: 0, Value: 234}, {Type: 0, Value: 0},
+					{Type: 3, Text: "[/passive object]"},
+				},
+			},
+		},
+	}
+	sess, err := Select(dcatSingle, protocol.DungeonSelection{ID: 7156}, 63, map[uint16]bool{3447: true})
+	if err != nil {
+		t.Fatalf("Select(7156): %v", err)
+	}
+	sess.Loaded = true
+	sess, err = sess.MoveWithMode(dcatSingle, [2]byte{1, 0}, false)
+	if err != nil {
+		t.Fatalf("MoveWithMode(1,0): %v", err)
+	}
+	sess.Loaded = true
+	if _, ok := sess.ConfirmPassiveObjectDeath(709, 65535); !ok {
+		t.Fatal("expected decorative object 709 confirmation")
+	}
+	if sess.CompleteDestroyObjectCondition() || sess.Completed() {
+		t.Fatal("decorative object 709 must not complete D7156")
+	}
+	if _, ok := sess.ConfirmPassiveObjectDeath(69292, 65535); !ok {
+		t.Fatal("expected target object 69292 confirmation")
+	}
+	if !sess.CompleteDestroyObjectCondition() || !sess.Completed() {
+		t.Fatal("destroying 69292 must complete D7156 via CompleteDestroyObjectCondition")
+	}
+
+	// 2. Layered boss room & multi-count condition across MoveWithMode (like sealforest Q3449).
+	mazeLayered := catalog.DungeonMaze{
+		Index:               0,
+		Quest:               3449,
+		Start:               [2]byte{5, 0},
+		Boss:                [2]byte{6, 0},
+		ClearDestroyObjects: []catalog.DestroyObjectClearCondition{{Template: 69292, Count: 2}},
+		Rooms: []catalog.DungeonRoom{
+			{X: 5, Y: 0, Map: 70191},
+			{X: 6, Y: 0, Map: 70192, Boss: true, LayeredMaps: []uint32{70350}},
+		},
+	}
+	dcatLayered := catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{
+			7157: {ID: 7157, BasisLevel: 58, Mazes: []catalog.DungeonMaze{mazeLayered}},
+		},
+		Maps: map[uint32]catalog.ScriptRecord{
+			70191: {},
+			70192: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[passive object]"},
+					{Type: 0, Value: 69292}, {Type: 0, Value: 580}, {Type: 0, Value: 218}, {Type: 0, Value: 0},
+					{Type: 3, Text: "[/passive object]"},
+				},
+			},
+			70350: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[passive object]"},
+					{Type: 0, Value: 69292}, {Type: 0, Value: 580}, {Type: 0, Value: 218}, {Type: 0, Value: 0},
+					{Type: 3, Text: "[/passive object]"},
+				},
+			},
+		},
+	}
+	sess2, err := Select(dcatLayered, protocol.DungeonSelection{ID: 7157}, 63, map[uint16]bool{3449: true})
+	if err != nil {
+		t.Fatalf("Select(7157): %v", err)
+	}
+	sess2.Loaded = true
+	sess2, err = sess2.MoveWithMode(dcatLayered, [2]byte{6, 0}, false)
+	if err != nil {
+		t.Fatalf("MoveWithMode(6,0): %v", err)
+	}
+	sess2.Loaded = true
+	if _, ok := sess2.ConfirmPassiveObjectDeath(69292, 65535); !ok {
+		t.Fatal("first 69292 destruction failed")
+	}
+	if sess2.CompleteDestroyObjectCondition() || sess2.Completed() {
+		t.Fatal("expected Count=2 condition not to complete after 1 death")
+	}
+	sess2, err = sess2.MoveWithMode(dcatLayered, [2]byte{6, 0}, true)
+	if err != nil {
+		t.Fatalf("MoveWithMode(6,0 layered): %v", err)
+	}
+	sess2.Loaded = true
+	if _, ok := sess2.ConfirmPassiveObjectDeath(69292, 65535); !ok {
+		t.Fatal("second 69292 destruction on layered map failed")
+	}
+	if !sess2.CompleteDestroyObjectCondition() || !sess2.Completed() {
+		t.Fatal("expected layered room + preserved count=2 destroy condition to complete")
 	}
 }

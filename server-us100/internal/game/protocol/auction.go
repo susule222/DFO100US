@@ -9,14 +9,18 @@ import (
 // Town handlers are registered at 0x1434cf91c..0x1434cf9bd. Raid bid
 // is registered at 0x14079f94d, independently of the town Hall.
 const (
-	CmdAuctionPriceInfo   uint16 = 182
-	CmdAuctionListItem    uint16 = 183
-	CmdAuctionCancel      uint16 = 184
-	CmdAuctionPurchase    uint16 = 185
+	CmdAuctionPriceInfo      uint16 = 182
+	CmdAuctionListItem       uint16 = 183
+	CmdAuctionCancel         uint16 = 184
+	CmdAuctionPurchase       uint16 = 185
 	CmdAuctionSearch         uint16 = 186
+	CmdAuctionCategoryBrowse uint16 = 187
 	CmdAuctionSellerList     uint16 = 188
 	CmdAuctionBidList        uint16 = 189
 	CmdAuctionPurchaseQty    uint16 = 334
+	CmdAuctionBookmarkAdd    uint16 = 1837 // 0x72d
+	CmdAuctionBookmarkDel    uint16 = 1838 // 0x72e
+	CmdAuctionHistoryList    uint16 = 1839 // 0x72f
 	CmdAuctionBulkBuy        uint16 = 1840 // 0x730
 	CmdAuctionQuickSearch    uint16 = 1841 // 0x731
 	CmdAuctionCategorySearch uint16 = 1842 // 0x732
@@ -32,13 +36,15 @@ const (
 	AuctionBadRequest     uint16 = 0x99 // DSTR 60119
 	RaidAuctionNotRunning uint16 = 19   // DSTR 100002489
 
-	auctionSearchFixedSize = 74 // includes three u16 filters written by 0x144845692
+	auctionSearchFixedSize    = 74 // includes three u16 filters written by 0x144845692
+	auctionCategoryBrowseSize = 76 // 0x1448370e0..0x14483723c
 )
 
 func IsAuctionCommand(id uint16) bool {
 	switch id {
 	case CmdAuctionPriceInfo, CmdAuctionListItem, CmdAuctionCancel, CmdAuctionPurchase,
-		CmdAuctionSearch, CmdAuctionSellerList, CmdAuctionBidList, CmdAuctionPurchaseQty,
+		CmdAuctionSearch, CmdAuctionCategoryBrowse, CmdAuctionSellerList, CmdAuctionBidList,
+		CmdAuctionPurchaseQty, CmdAuctionBookmarkAdd, CmdAuctionBookmarkDel, CmdAuctionHistoryList,
 		CmdAuctionBulkBuy, CmdAuctionQuickSearch, CmdAuctionCategorySearch, CmdAuctionBulkQuote,
 		CmdRaidAuctionBid:
 		return true
@@ -74,8 +80,15 @@ func ValidateAuctionRequest(id uint16, p []byte) error {
 			return fmt.Errorf("short auction search: %d", len(p))
 		}
 		size, alignment = auctionSearchFixedSize+8*int(p[6]), 16
-	case CmdAuctionSellerList, CmdAuctionBidList:
+	case CmdAuctionCategoryBrowse:
+		size, alignment = auctionCategoryBrowseSize, 16
+	case CmdAuctionSellerList, CmdAuctionBidList, CmdAuctionHistoryList:
 		size, alignment = 0, 8
+	case CmdAuctionBookmarkAdd, CmdAuctionBookmarkDel:
+		if !auctionBody(p, 4, 8) && !auctionBody(p, 4, 16) {
+			return fmt.Errorf("invalid auction command %d body: %d bytes, expected 4 before padding", id, len(p))
+		}
+		return nil
 	case CmdAuctionCancel:
 		size, alignment = 8, 16
 	case CmdAuctionPurchase:
@@ -128,10 +141,12 @@ func AuctionPriceInfo(item, refPrice uint32, priceHist, volumeHist [6]uint32) []
 // ACK 189: u16 row count + 0x108-byte rows.
 func AuctionEmptyList(id uint16) []byte {
 	switch id {
-	case CmdAuctionSearch:
+	case CmdAuctionSearch, CmdAuctionCategoryBrowse:
 		return []byte{1, 0, 0, 0, 0, 0, 0}
 	case CmdAuctionSellerList, CmdAuctionBidList:
 		return []byte{1, 0, 0}
+	case CmdAuctionHistoryList:
+		return []byte{1, 0}
 	default:
 		return nil
 	}

@@ -21,8 +21,8 @@ type Frame struct {
 }
 
 func ReadClient(r io.Reader) (Frame, error) {
-	header := make([]byte, ClientHeaderSize)
-	if _, err := io.ReadFull(r, header); err != nil {
+	var header [ClientHeaderSize]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return Frame{}, err
 	}
 	size := binary.LittleEndian.Uint32(header[3:7])
@@ -33,7 +33,7 @@ func ReadClient(r io.Reader) (Frame, error) {
 		return Frame{}, fmt.Errorf("invalid frame type %d", header[0])
 	}
 	raw := make([]byte, int(size))
-	copy(raw, header)
+	copy(raw, header[:])
 	if _, err := io.ReadFull(r, raw[ClientHeaderSize:]); err != nil {
 		return Frame{}, err
 	}

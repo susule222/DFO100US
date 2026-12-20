@@ -332,6 +332,77 @@ func buildContractRefreshPackets(ctx context.Context, store *storage.Store, fati
 	return out, nil
 }
 
+// openPackageBox510 handles CMD 510 (0x1fe) for all non-selection PVF
+// [cera booster] / [cera package] / [usable cera package] items in BoosterCatalog
+// as well as bagged directContractItem packages, reusing openBoosterBox and
+// translating the leading ACK 160 into exact 3-byte ACK 510 on first application.
+func openPackageBox510(
+	ctx context.Context,
+	store *storage.Store,
+	fatigue *character.FatigueService,
+	lootSvc *loot.Service,
+	account int64,
+	role storage.Character,
+	rawFrame []byte,
+	slot uint16,
+	nextRand func(uint32) uint32,
+) (storage.Character, []outboundPacket, uint32, bool, bool, error) {
+	if store == nil || lootSvc == nil {
+		return role, nil, 0, false, false, nil
+	}
+	key := fmt.Sprintf("booster160/%x", sha256.Sum256(rawFrame))
+	if rawRec, rerr := store.CharacterEventReceipt(ctx, account, role.ID, key); rerr == nil {
+		var rec struct {
+			Slot   uint16         `json:"slot"`
+			Box    uint32         `json:"box"`
+			Awards []boosterAward `json:"awards"`
+		}
+		if json.Unmarshal(rawRec, &rec) == nil && rec.Box != 0 {
+			saved, lerr := store.LiveCharacter(account, role.ID)
+			if lerr != nil {
+				return role, nil, rec.Box, false, true, lerr
+			}
+			saved, plan, outBox, _, _, applied, ferr := finalizeBoosterPackets(ctx, store, fatigue, account, saved, rec.Box, slot, rec.Awards, false, nil, false, false, false, false)
+			return saved, plan, outBox, applied, true, ferr
+		}
+	}
+	bag, err := inventory.ReadBag(role.State)
+	if err != nil {
+		return role, nil, 0, false, false, nil
+	}
+	var box uint32
+	for _, it := range bag.Items {
+		if it.Slot == slot && it.Amount > 0 {
+			box = it.Template
+			break
+		}
+	}
+	if box == 0 || box == neoShopSale.Template {
+		return role, nil, 0, false, false, nil
+	}
+	_, _, isContract := directContractItem(box)
+	inCatalog := false
+	if lootSvc.Boosters != nil {
+		if cbox, ok := lootSvc.Boosters.Boxes[box]; ok && cbox.Mode != "sel" {
+			inCatalog = true
+		}
+	}
+	if !isContract && !inCatalog {
+		return role, nil, 0, false, false, nil
+	}
+	synth160 := make([]byte, 8)
+	binary.LittleEndian.PutUint16(synth160[0:2], slot)
+	synth160[2] = 1
+	saved, plan, outBox, _, _, applied, err := openBoosterBox(ctx, store, fatigue, lootSvc, account, role, rawFrame, synth160, nextRand)
+	if err != nil {
+		return role, nil, outBox, false, true, err
+	}
+	if applied && len(plan) > 0 && plan[0].Kind == 1 && plan[0].ID == 160 {
+		plan[0] = outboundPacket{"package_open_ack", 1, 510, binary.LittleEndian.AppendUint16([]byte{1}, slot)}
+	}
+	return saved, plan, outBox, applied, true, nil
+}
+
 // openBoosterBox handles CMD 160 for Neo boxes (590005791, 590005785, 50002547),
 // all DANJI [booster] and [booster selection] boxes, and bagged contract boosters.
 func openBoosterBox(
@@ -551,7 +622,26 @@ func openBoosterBox(
 		}
 	}
 
+	if lootSvc.Boosters != nil {
+		for i, a := range awards {
+			if isCeraEventBox(a.Template) {
+				continue
+			}
+			if _, _, isContract := directContractItem(a.Template); isContract {
+				continue
+			}
+			if inner, ok := lootSvc.Boosters.UnwrapSingleCeraWrapper(a.Template); ok {
+				q := a.Quantity
+				if q == 0 {
+					q = 1
+				}
+				awards[i] = catalogToBoosterAward(inner, q)
+			}
+		}
+	}
+
 	contractDays := map[byte]int64{}
+	charSlotDelta := 0
 	var avatarIDs []uint32
 	var creatureIDs []uint32
 	var artifactIDs []uint32
@@ -562,8 +652,16 @@ func openBoosterBox(
 	var runeAwards []boosterAward
 	var equipAwards []boosterAward
 	var bagAwards []boosterAward
+	var dnlAwards []boosterAward
+	accountMatDeltas := map[uint32]int64{}
+	var dnlCat *catalog.DNLCatalog
+	if lootSvc.Boosters != nil {
+		dnlCat = lootSvc.Boosters.DNL
+	}
 	for _, a := range awards {
 		switch {
+		case a.Template == protocol.DNLSealTemplate || (dnlCat != nil && dnlCat.IsDNLInventoryRouted(a.Template)):
+			dnlAwards = append(dnlAwards, a)
 		case a.Avatar || inventory.IsAvatarTemplate(a.Template):
 			for i := uint32(0); i < a.Quantity; i++ {
 				avatarIDs = append(avatarIDs, a.Template)
@@ -595,6 +693,14 @@ func openBoosterBox(
 		default:
 			if kind, days, ok := directContractItem(a.Template); ok {
 				contractDays[kind] += days * int64(a.Quantity)
+			} else if step, ok := characterSlotExpandStep(a.Template); ok {
+				qty := int(a.Quantity)
+				if qty < 1 {
+					qty = 1
+				}
+				charSlotDelta += step * qty
+			} else if inventory.IsAccountCubeOrSoul(a.Template) {
+				accountMatDeltas[a.Template] += int64(a.Quantity)
 			} else {
 				bagAwards = append(bagAwards, a)
 			}
@@ -602,7 +708,18 @@ func openBoosterBox(
 	}
 
 	key := fmt.Sprintf("booster160/%x", sha256.Sum256(rawFrame))
-	saved, applied, err := store.CommitCharacterEvent(ctx, account, role.ID, lootSvc.Catalog.Source.Checksum, key, "US224-danji-booster-v1", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+	if charSlotDelta > 0 {
+		if _, recErr := store.CharacterEventReceipt(ctx, account, role.ID, key); recErr != nil {
+			curCap, capErr := store.AccountCharacterCapacity(account, storage.DefaultBaseCharacterSlots)
+			if capErr != nil {
+				return role, nil, box, awards[0].Template, 0, false, capErr
+			}
+			if curCap+charSlotDelta > storage.MaxTotalCharacterSlots {
+				return role, nil, box, awards[0].Template, 0, false, fmt.Errorf("character slots already at maximum")
+			}
+		}
+	}
+	applyBag := func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
 		b, e := inventory.ReadBag(cur.State)
 		if e != nil {
 			return nil, nil, e
@@ -700,7 +817,22 @@ func openBoosterBox(
 		}
 		receipt, e := json.Marshal(map[string]any{"slot": slot, "box": box, "count": openCount, "awards": awards})
 		return state, receipt, e
-	})
+	}
+	var (
+		saved   storage.Character
+		applied bool
+	)
+	if len(accountMatDeltas) > 0 {
+		saved, _, applied, err = store.CommitCharacterEventWithMaterialDeltas(ctx, account, role.ID, lootSvc.Catalog.Source.Checksum, key, "US224-danji-booster-v1", func(cur storage.Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+			state, receipt, e := applyBag(cur)
+			if e != nil {
+				return nil, nil, nil, e
+			}
+			return state, receipt, accountMatDeltas, nil
+		})
+	} else {
+		saved, applied, err = store.CommitCharacterEvent(ctx, account, role.ID, lootSvc.Catalog.Source.Checksum, key, "US224-danji-booster-v1", applyBag)
+	}
 	if err != nil {
 		return role, nil, box, 0, 0, false, err
 	}
@@ -713,13 +845,27 @@ func openBoosterBox(
 			changedKinds[k] = true
 		}
 	}
-	return finalizeBoosterPackets(
+	if applied && charSlotDelta > 0 {
+		if _, _, err = store.ExpandAccountCharacterSlots(ctx, account, storage.DefaultBaseCharacterSlots, charSlotDelta); err != nil {
+			return saved, nil, box, 0, 0, false, err
+		}
+	}
+	savedOut, planOut, retBox, firstAward, firstQty, retApplied, retErr := finalizeBoosterPackets(
 		ctx, store, fatigue, account, saved, box, slot, awards, applied, changedKinds,
 		len(avatarIDs) > 0,
 		len(creatureIDs) > 0 || len(artifactIDs) > 0 || len(creatureItemAwards) > 0,
 		len(insigniaIDs) > 0 || len(gemAwards) > 0,
 		len(talismanIDs) > 0 || len(runeAwards) > 0,
 	)
+	if retErr == nil && charSlotDelta > 0 {
+		planOut = appendCharacterSlotExpandPacket(planOut, store, account)
+	}
+	if retErr == nil && len(dnlAwards) > 0 {
+		if dnlPkts, derr := creditDNLInventoryAwards(store, account, savedOut.ID, dnlCat, dnlAwards, applied); derr == nil && len(dnlPkts) > 0 {
+			planOut = append(planOut, dnlPkts...)
+		}
+	}
+	return savedOut, planOut, retBox, firstAward, firstQty, retApplied, retErr
 }
 
 func catalogToBoosterAward(a catalog.BoosterAward, mult uint32) boosterAward {
@@ -1142,6 +1288,21 @@ func finalizeBoosterPackets(
 		firstAward, firstQty = awards[0].Template, awards[0].Quantity
 	}
 	return saved, plan, box, firstAward, firstQty, applied, nil
+}
+
+func appendCharacterSlotExpandPacket(plan []outboundPacket, store *storage.Store, account int64) []outboundPacket {
+	if store == nil || account <= 0 {
+		return plan
+	}
+	if totalSlots, err := store.AccountCharacterCapacity(account, storage.DefaultBaseCharacterSlots); err == nil {
+		return append(plan, outboundPacket{
+			Name:    "character_slots_expanded",
+			Kind:    0,
+			ID:      66,
+			Payload: protocol.CharacterSlotExpandNoti(byte(totalSlots)),
+		})
+	}
+	return plan
 }
 
 func pvfJobTagForProfession(prof byte) string {

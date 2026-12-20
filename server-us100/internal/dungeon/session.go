@@ -17,26 +17,28 @@ type Session struct {
 	Definition catalog.DungeonDefinition
 	Maze       catalog.DungeonMaze
 	Room       catalog.DungeonRoom
+	LayerStep  int
 	Monsters   []protocol.DungeonMonster
 	Loaded     bool
 	Dead       map[uint16]bool
 	// Unowned marks a monster this character did not kill. It dies and the
 	// room clears, but it pays no loot and no experience.
-	Unowned          map[uint16]bool
-	Visited          map[uint32][]protocol.DungeonMonster
-	NextEntity       uint16
-	HasHellRoom      bool
-	HellRoom         [2]byte
-	PassiveObjects   map[uint32]int
-	EnemyAICount     int
-	EnemyAIBossCount int
-	DynamicEntities  map[uint16]bool
-	DynamicBosses    map[uint16]bool
-	NextPassiveSeq       uint16
-	CampfireSpawned      bool
-	EventMonsterPosCount int
-	completionTarget     uint16
-	completed            bool
+	Unowned                 map[uint16]bool
+	Visited                 map[uint32][]protocol.DungeonMonster
+	NextEntity              uint16
+	HasHellRoom             bool
+	HellRoom                [2]byte
+	PassiveObjects          map[uint32]int
+	DestroyedPassiveObjects map[uint32]int
+	EnemyAICount            int
+	EnemyAIBossCount        int
+	DynamicEntities         map[uint16]bool
+	DynamicBosses           map[uint16]bool
+	NextPassiveSeq          uint16
+	CampfireSpawned         bool
+	EventMonsterPosCount    int
+	completionTarget        uint16
+	completed               bool
 }
 
 // AssignRandomHell picks a non-start combat room as a native NOTI 28 Random Hell
@@ -105,10 +107,10 @@ func Select(c catalog.DungeonCatalog, r protocol.DungeonSelection, level byte, a
 	if d.Tutorial || r.Difficulty > 5 {
 		return nil, fmt.Errorf("unsupported dungeon option")
 	}
-	// Only the plain solo page has been recovered for the expanded catalog.
-	// Never reinterpret a practice/special selection as an ordinary run.
-	if _, expanded := c.Expanded[r.ID]; expanded && (r.EntryOption != 0 || r.Mode2 != 0 || r.SSO != 0 || r.Difficulty != 0) {
-		return nil, fmt.Errorf("special mode or difficulty not verified for dungeon %d", r.ID)
+	// Never reinterpret a practice/special selection as an ordinary run;
+	// ordinary difficulty tiers (0..5) remain permitted on expanded routes.
+	if _, expanded := c.Expanded[r.ID]; expanded && (r.EntryOption != 0 || r.Mode2 != 0 || r.SSO != 0) {
+		return nil, fmt.Errorf("special mode not verified for dungeon %d", r.ID)
 	}
 	// The Stage3 body carries no quest id, so the maze is the one a currently
 	// accepted quest connects to; the reference's start-room resolver does the
@@ -192,6 +194,7 @@ func newSession(c catalog.DungeonCatalog, d catalog.DungeonDefinition, chosen ca
 	s.Monsters = monsters
 	s.Dead = map[uint16]bool{}
 	s.Visited = map[uint32][]protocol.DungeonMonster{s.Room.Map: monsters}
+	s.DestroyedPassiveObjects = map[uint32]int{}
 	s.NextEntity = uint16(4096 + len(monsters))
 	s.NextPassiveSeq = 0xF000
 	s.applyRoomMeta(script)
@@ -277,6 +280,27 @@ func (s *Session) HasMonster(entity uint16) bool {
 	return false
 }
 
+// HasKilledTemplate reports whether any monster with the given template ID was
+// confirmed dead during this dungeon run.
+func (s *Session) HasKilledTemplate(template uint32) bool {
+	if s == nil || template == 0 {
+		return false
+	}
+	for _, monsters := range s.Visited {
+		for _, m := range monsters {
+			if m.Template == template && s.Dead[m.Entity] {
+				return true
+			}
+		}
+	}
+	for _, m := range s.Monsters {
+		if m.Template == template && s.Dead[m.Entity] {
+			return true
+		}
+	}
+	return false
+}
+
 // HasPassiveObject reports whether template appears in the current room's
 // source [passive object] / [special passive object] lists.
 func (s *Session) HasPassiveObject(template uint32) bool {
@@ -296,15 +320,22 @@ func (s *Session) ConfirmPassiveObjectDeath(template uint32, killer uint16) (uin
 	}
 	seq := s.NextPassiveSeq
 	s.NextPassiveSeq++
+	if s.DestroyedPassiveObjects == nil {
+		s.DestroyedPassiveObjects = map[uint32]int{}
+	}
+	s.DestroyedPassiveObjects[template]++
 	return seq, true
 }
 
 func (s *Session) ConfirmDeath(entity uint32, killer, actor uint16) (bool, error) {
-	if s == nil || !s.Loaded || actor == 0 || actor == 65535 {
+	if s == nil || actor == 0 || actor == 65535 {
 		return false, fmt.Errorf("death does not belong to loaded solo actor")
 	}
 	for _, m := range s.Monsters {
 		if uint32(m.Entity) == entity {
+			if !s.Loaded && !m.NonCombat {
+				return false, fmt.Errorf("death does not belong to loaded solo actor")
+			}
 			// killerFFFF means the client attributes the death to nobody.
 			// Live capture 20260912T001341 shows the whole boss room report
 			// six deaths inside three milliseconds: 0x1015, 0x1019 and 0x101a
@@ -318,10 +349,13 @@ func (s *Session) ConfirmDeath(entity uint32, killer, actor uint16) (bool, error
 			// A death with no killer is therefore accepted and clears the
 			// room, but it stays unowned: no loot, no experience. A foreign
 			// killer that names some other actor is still refused.
-			unowned := killer == 65535
-			if killer != actor && !unowned {
+			// Likewise, a pre-load NonCombat dummy self-destruction (e.g.
+			// 70174 questdummy5.mob before CMD 37) is accepted as unowned
+			// and settles once MarkLoaded confirms CMD 37.
+			if killer != actor && killer != 65535 {
 				return false, fmt.Errorf("foreign combat killer")
 			}
+			unowned := killer == 65535 || !s.Loaded
 			if s.Dead[m.Entity] {
 				return false, nil
 			}
@@ -336,6 +370,9 @@ func (s *Session) ConfirmDeath(entity uint32, killer, actor uint16) (bool, error
 			return true, nil
 		}
 	}
+	if !s.Loaded {
+		return false, fmt.Errorf("death does not belong to loaded solo actor")
+	}
 	// Enemy [ai character] rows ([monster] / [boss]) and layered [CHANGE MAP]
 	// overlays are spawned locally by the client with entity IDs outside
 	// s.Monsters. Accept their death reports when the current source room
@@ -343,7 +380,7 @@ func (s *Session) ConfirmDeath(entity uint32, killer, actor uint16) (bool, error
 	// dynamic boss check for that entity.
 	if entity > 0 && entity < 65535 {
 		eid := uint16(entity)
-		if (s.DynamicBosses != nil && s.DynamicBosses[eid]) || s.EnemyAICount > 0 || len(s.Room.LayeredMaps) > 0 {
+		if (s.DynamicBosses != nil && s.DynamicBosses[eid]) || s.EnemyAICount > 0 || len(s.Room.LayeredMaps) > 0 || s.Definition.Tournament {
 			unowned := killer == 65535
 			if killer != actor && !unowned {
 				return false, fmt.Errorf("foreign combat killer")
@@ -368,49 +405,100 @@ func (s *Session) ConfirmDeath(entity uint32, killer, actor uint16) (bool, error
 	}
 	return false, fmt.Errorf("monster absent from current source room")
 }
+
+// MarkLoaded marks the current room loaded after CMD 37 and evaluates boss
+// completion in case a NonCombat dummy boss self-destructed during room load.
+func (s *Session) MarkLoaded() {
+	if s == nil {
+		return
+	}
+	s.Loaded = true
+	s.tryComplete()
+}
+
 func (s *Session) RoomCleared() bool {
 	if s == nil || !s.Loaded {
 		return false
 	}
 	for _, m := range s.Monsters {
-		if !m.NonCombat && !m.CanPass && !s.Dead[m.Entity] {
+		if !m.NonCombat && !m.CanPass && !m.SpecialPassiveObject && !IsRidableMonster(m.Template) && !s.Dead[m.Entity] {
 			return false
 		}
 	}
 	return true
 }
 func (s *Session) Move(c catalog.DungeonCatalog, target [2]byte) (*Session, error) {
+	return s.MoveWithMode(c, target, false)
+}
+
+func (s *Session) MoveWithMode(c catalog.DungeonCatalog, target [2]byte, layered bool) (*Session, error) {
 	if s.Completed() || s.completionTarget != 0 {
 		return nil, fmt.Errorf("boss completion is pending or already accepted")
 	}
-	if !s.Loaded || (!s.Definition.MoveEvenEnemy && !s.RoomCleared()) {
+	if !s.Loaded {
 		return nil, fmt.Errorf("current room not loaded or still has live enemies")
 	}
-	dx, dy := int(target[0])-int(s.Room.X), int(target[1])-int(s.Room.Y)
-	if dx*dx+dy*dy != 1 && !s.Definition.AllowsWarp([2]byte{s.Room.X, s.Room.Y}, target) {
-		return nil, fmt.Errorf("target is not adjacent")
-	}
-	var room *catalog.DungeonRoom
-	for _, r := range s.Maze.Rooms {
-		if [2]byte{r.X, r.Y} == target {
-			v := r
-			room = &v
-			break
-		}
-	}
-	if room == nil {
-		return nil, fmt.Errorf("target absent from source maze")
-	}
 	next := *s
-	next.Room = *room
+	if layered && target == [2]byte{s.Room.X, s.Room.Y} {
+		// Flashback/event [CHANGE MAP] layered transitions advance even while
+		// scenery combat monsters remain alive in the previous layer, and a final
+		// [CHANGE MAP] returns from the layered overlay back to the base room.
+		if s.LayerStep < len(s.Room.LayeredMaps) {
+			next.LayerStep = s.LayerStep + 1
+			next.Room.Map = s.Room.LayeredMaps[s.LayerStep]
+		} else if s.LayerStep > 0 {
+			// Return from the final layered flashback/cutscene map back to the base
+			// room (e.g. D148 Q3444 Prison1: 53654 -> 53662 -> 53654).
+			var baseRoom *catalog.DungeonRoom
+			for _, r := range s.Maze.Rooms {
+				if [2]byte{r.X, r.Y} == target {
+					v := r
+					baseRoom = &v
+					break
+				}
+			}
+			if baseRoom == nil {
+				return nil, fmt.Errorf("target absent from source maze")
+			}
+			next.Room = *baseRoom
+			next.LayerStep = 0
+		} else {
+			return nil, fmt.Errorf("no remaining layered map for room")
+		}
+	} else {
+		if !s.Definition.MoveEvenEnemy && !s.RoomCleared() {
+			return nil, fmt.Errorf("current room not loaded or still has live enemies")
+		}
+		dx, dy := int(target[0])-int(s.Room.X), int(target[1])-int(s.Room.Y)
+		if dx*dx+dy*dy != 1 && !s.Definition.AllowsWarp([2]byte{s.Room.X, s.Room.Y}, target) {
+			return nil, fmt.Errorf("target is not adjacent")
+		}
+		var room *catalog.DungeonRoom
+		for _, r := range s.Maze.Rooms {
+			if [2]byte{r.X, r.Y} == target {
+				v := r
+				room = &v
+				break
+			}
+		}
+		if room == nil {
+			return nil, fmt.Errorf("target absent from source maze")
+		}
+		next.Room = *room
+		next.LayerStep = 0
+	}
 	next.Loaded = false
 	next.Visited = map[uint32][]protocol.DungeonMonster{}
 	for id, m := range s.Visited {
 		next.Visited[id] = m
 	}
-	monsters, seen := next.Visited[room.Map]
+	next.DestroyedPassiveObjects = make(map[uint32]int, len(s.DestroyedPassiveObjects))
+	for tpl, cnt := range s.DestroyedPassiveObjects {
+		next.DestroyedPassiveObjects[tpl] = cnt
+	}
+	monsters, seen := next.Visited[next.Room.Map]
 	if !seen {
-		script, ok := c.Maps[room.Map]
+		script, ok := c.Maps[next.Room.Map]
 		if !ok {
 			return nil, fmt.Errorf("target map not imported")
 		}
@@ -426,10 +514,10 @@ func (s *Session) Move(c catalog.DungeonCatalog, target [2]byte) (*Session, erro
 			monsters[i].Entity = next.NextEntity
 			next.NextEntity++
 		}
-		next.Visited[room.Map] = monsters
+		next.Visited[next.Room.Map] = monsters
 	}
 	next.Monsters = monsters
-	if script, ok := c.Maps[room.Map]; ok {
+	if script, ok := c.Maps[next.Room.Map]; ok {
 		next.applyRoomMeta(script)
 	} else {
 		next.PassiveObjects = nil
@@ -575,9 +663,10 @@ func fixedMonsters(script catalog.ScriptRecord, basis uint32) ([]protocol.Dungeo
 		}
 		out = append(out, protocol.DungeonMonster{Entity: uint16(4096 + len(out)), SourceIndex: uint32(len(out)), Level: byte(level), Template: uint32(v[0]), Rank: rank, Team: 100, NonCombat: nonCombat, SourceTail: [2]int32{v[6], v[7]}, SpawnX: v[3]})
 	}
-	// Source teams are parallel to monster rows. Team0 supplies friendly
-	// cinematic actors in this route; team100 supplies enemies. Never remove
-	// either from the spawn list: client scripts address their source index.
+	// Source teams are parallel to monster rows. DNF maps use arbitrary
+	// non-negative faction IDs (e.g. 0 for friendly allies, 100/110/120/150/
+	// 151/200 for hostile or rival monster factions). Team 0 is NonCombat; any
+	// positive team ID is hostile to team 0 and passed through verbatim to NOTI 29.
 	var teams []int32
 	active = false
 	for _, cell := range c {
@@ -588,7 +677,7 @@ func fixedMonsters(script catalog.ScriptRecord, basis uint32) ([]protocol.Dungeo
 		if !active {
 			continue
 		}
-		if cell.Type != 0 || (cell.Value != 0 && cell.Value != 50 && cell.Value != 100 && cell.Value != 110 && cell.Value != 150 && cell.Value != 151 && cell.Value != 200) {
+		if cell.Type != 0 || cell.Value < 0 {
 			return nil, fmt.Errorf("unresolved monster team")
 		}
 		teams = append(teams, cell.Value)
@@ -667,6 +756,97 @@ func fixedMonsters(script catalog.ScriptRecord, basis uint32) ([]protocol.Dungeo
 			Team:        team,
 			NonCombat:   nonCombat,
 		})
+	}
+	// Parse [special passive object] entries (0x14511be70..0x14511bfad + 0x145129c00..0x145129f90)
+	// so the client receives NOTI 29 monster attachments (flag=1, index=spoIdx) for [monster]
+	// children inside ElevatorSummon (1112) and similar scripted passive objects.
+	var spoCells []int
+	active = false
+	for i := range c {
+		if c[i].Type == 3 {
+			active = c[i].Text == "[special passive object]"
+			continue
+		}
+		if active {
+			spoCells = append(spoCells, i)
+		}
+	}
+	spoIdx := 0
+	for i := 0; i+5 <= len(spoCells); {
+		validHeader := true
+		for j := 0; j < 5; j++ {
+			if c[spoCells[i+j]].Type != 0 {
+				validHeader = false
+				break
+			}
+		}
+		if !validHeader {
+			break
+		}
+		childCount := int(c[spoCells[i+4]].Value)
+		i += 5
+		if childCount < 0 {
+			break
+		}
+		malformed := false
+		for k := 0; k < childCount && i < len(spoCells); k++ {
+			tag := c[spoCells[i]]
+			if tag.Type != 6 {
+				malformed = true
+				break
+			}
+			i++
+			if tag.Text == "[hellparty]" {
+				for i < len(spoCells) {
+					tok := c[spoCells[i]]
+					i++
+					if tok.Type == 6 && tok.Text == "[/hellparty]" {
+						break
+					}
+				}
+				continue
+			}
+			if i+5 > len(spoCells) {
+				malformed = true
+				break
+			}
+			var v [5]int32
+			for j := range v {
+				tok := c[spoCells[i+j]]
+				if tok.Type != 0 {
+					malformed = true
+					break
+				}
+				v[j] = tok.Value
+			}
+			if malformed {
+				break
+			}
+			i += 5
+			if tag.Text == "[monster]" && spoIdx < 128 && len(out) < 255 {
+				templateID, rawLevel, probNum := v[0], v[1], v[2]
+				if templateID > 0 && probNum > 0 {
+					lvl := int64(rawLevel)
+					if lvl < 1 || lvl > 255 {
+						lvl = int64(aiLevel)
+					}
+					out = append(out, protocol.DungeonMonster{
+						Entity:                    uint16(4096 + len(out)),
+						SourceIndex:               0,
+						Level:                     byte(lvl),
+						Template:                  uint32(templateID),
+						Rank:                      0,
+						Team:                      100,
+						SpecialPassiveObject:      true,
+						SpecialPassiveObjectIndex: int8(spoIdx),
+					})
+				}
+			}
+		}
+		if malformed {
+			break
+		}
+		spoIdx++
 	}
 	return out, nil
 }

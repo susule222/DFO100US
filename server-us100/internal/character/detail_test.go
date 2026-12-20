@@ -177,3 +177,36 @@ func TestEntryAdditionStatsUS100IncludesAllWornAvatarsAndSpecialSlots(t *testing
 		t.Fatalf("mode-1 payload mismatch: got %d bytes, want %d bytes", len(got), len(want))
 	}
 }
+
+func TestEntryAdditionStatsUS100IncludesSlotExpansionMask(t *testing.T) {
+	role := storage.Character{
+		ID: 48, WireID: 1, Profession: 0,
+		State: json.RawMessage(`{
+			"level":70,"experience":100,"attributes":{"[hp max]":416.5,"[mp max]":293.2},
+			"slot_expansion_mask":19
+		}`),
+	}
+	got, err := (&Service{}).EntryAdditionStatsUS100(role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBlob := protocol.EntryStatBlobUS100{HPMax: 4165, MPMax: 2932, BasePercent: 100}.Bytes()
+	want, err := protocol.UserInfoAdditionWithWornUS224(
+		1,
+		protocol.EntryAdditionBlock{Level: 70, Experience: 100, SlotExpansionMask: 0x13},
+		wantBlob,
+		[2][]protocol.EntrySkill{},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("mode-1 slot expansion mismatch: got %x want %x", got, want)
+	}
+	// actorStatusOffset: mode(1)+count(2)+ctx(2)+block(23)+actor(2)+exp(8)+blobLen(4)+blob(89) = 131
+	const actorStatusOffset = 1 + 2 + 2 + 23 + 2 + 8 + 4 + protocol.EntryStatBlobUS100Size
+	if got[actorStatusOffset] != 0x13 {
+		t.Fatalf("expected SlotExpansionMask=0x13 at offset %d, got %#x", actorStatusOffset, got[actorStatusOffset])
+	}
+}

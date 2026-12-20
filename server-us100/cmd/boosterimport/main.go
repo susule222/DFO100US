@@ -29,6 +29,6 @@ func main() {
 	if info != nil {
 		size = info.Size()
 	}
-	log.Printf("boosters source=%s total=%d size=%d bytes tag_stats=%v type_counts=%v",
-		c.Source.Checksum, len(c.Boxes), size, c.BoxTagStats, c.TypeCounts)
+	log.Printf("boosters source=%s total=%d status_items=%d fatigue_potions=%d size=%d bytes tag_stats=%v type_counts=%v",
+		c.Source.Checksum, len(c.Boxes), len(c.StatusItems), len(c.FatiguePotions), size, c.BoxTagStats, c.TypeCounts)
 }

@@ -144,24 +144,34 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 			}
 		}
 	}
+	previousLevel := w.level
 	plan = append(plan, outboundPacket{"quest_experience", 0, 37, experience}, outboundPacket{"quest_triggers_updated", 0, 291, triggers}, outboundPacket{"completed_quests_updated", 0, 342, completed})
 	if w.characters != nil {
-		if result.Receipt.Awakening > 0 || result.Receipt.TP > 0 {
+		if result.Receipt.Awakening > 0 || result.Receipt.TP > 0 || experience[0] > previousLevel {
 			if skillsBody, serr := w.characters.EntrySkills(result.Role); serr == nil {
 				plan = append(plan, outboundPacket{"quest_awakening_skills_updated", 0, 19, skillsBody})
 			}
 		}
-		if (result.Receipt.Awakening > 0 || result.Receipt.ExpertJob > 0) && w.activeDungeon == nil && !w.selectingDungeon && result.Role.WireID != 0 && result.Role.WireID != 0xffff && result.Role.Name != "" {
-			if appearanceBody, aerr := w.characters.EntryBasicProbe(result.Role, w.channelCtx); aerr == nil {
-				plan = append(plan, outboundPacket{"quest_awakening_appearance_updated", 0, 2, appearanceBody})
+		if result.Receipt.Awakening > 0 || result.Receipt.ExpertJob > 0 {
+			if w.activeDungeon == nil && !w.selectingDungeon && result.Role.WireID != 0 && result.Role.WireID != 0xffff && result.Role.Name != "" {
+				w.pendingAppearanceSync = false
+				if appearanceBody, aerr := w.characters.EntryBasicProbe(result.Role, w.channelCtx); aerr == nil {
+					plan = append(plan, outboundPacket{"quest_awakening_appearance_updated", 0, 2, appearanceBody})
+				}
+			} else {
+				w.pendingAppearanceSync = true
+			}
+		}
+		if result.Receipt.ExpertJob > 0 {
+			if noti := w.expertJobPromotionNoti(result.Role, result.Receipt.ExpertJob); len(noti) > 0 {
+				plan = append(plan, outboundPacket{"quest_expert_job_info_updated", 0, protocol.NotiExpertJobInfo, noti})
 			}
 		}
 	}
-	previousLevel := w.level
 	w.role, w.level = result.Role, experience[0]
 	if w.level > previousLevel {
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
-	} else if result.Receipt.Awakening > 0 {
+	} else if result.Receipt.Awakening > 0 || result.Receipt.SlotExpansionMask != 0 {
 		plan = append(plan, w.levelUpStatusPackets()...)
 	}
 	plan = append(plan, w.onInteractiveEventQuestFinish(time.Now())...)
@@ -172,6 +182,28 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	}
 	plan = append(plan, outboundPacket{"available_quests_updated", 0, 21, available})
 	return plan, nil
+}
+
+func validQuestCheckFields(fields []byte) bool {
+	if len(fields) < 2 {
+		return false
+	}
+	allZero := func(b []byte) bool {
+		for _, v := range b {
+			if v != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	switch fields[0] {
+	case 0:
+		return allZero(fields[1:])
+	case 0x10, 0x20, 0x40:
+		return fields[1] <= 1 && allZero(fields[2:])
+	default:
+		return false
+	}
 }
 
 func (w *worldSession) availableQuestPayload(ctx context.Context) ([]byte, error) {
@@ -191,15 +223,16 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 	if w == nil || w.role.ID == 0 || w.quests == nil {
 		return nil, fmt.Errorf("NPC interaction requires an owned town character")
 	}
-	// US100 sends the short, 8-byte check on NPC dialogue as well as
-	// the 16-byte form. Both carry the same ID and zero reserved fields.
+	// US100 SendQuestCheck (DFO_unpacked.exe 0x1433ec010 @ 0x1433ec076..0x1433ec0ad)
+	// sends either 8 or 16 bytes:
+	//   - p[4:] == 0 when r8b == 0xff (no sub-slot flag)
+	//   - p[4] in {0x10, 0x20, 0x40}, p[5] in {0, 1}, p[6:] == 0 for sub-slot checks
+	//     such as [seek n meet npc] (live Q3610 capture: 21001a0e10000000).
 	if (len(p) != 8 && len(p) != 16) || binary.LittleEndian.Uint16(p) != 33 {
 		return nil, fmt.Errorf("unsupported quest check request")
 	}
-	for _, v := range p[4:] {
-		if v != 0 {
-			return nil, fmt.Errorf("unsupported quest check fields")
-		}
+	if !validQuestCheckFields(p[4:]) {
+		return nil, fmt.Errorf("unsupported quest check fields")
 	}
 	id := binary.LittleEndian.Uint16(p[2:])
 	if isSpacetimeQuest(id) {
@@ -254,7 +287,10 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		if w.activeDungeon != nil {
 			return nil, fmt.Errorf("NPC interaction requires an owned town character")
 		}
-		if !npcPresentInArea(en.NPC) {
+		// Client fn 0x1431aad37 sends sub-slot flag 0x10/0x20/0x40 (live Q3269 capture
+		// 2100c50c10000000 at Town 41/1) as soon as required quest items are held, without
+		// standing in the target NPC's area; SettleSeekAndMeetNPC still verifies bag items.
+		if p[4] == 0 && !npcPresentInArea(en.NPC) {
 			return nil, fmt.Errorf("quest NPC is absent from current source area")
 		}
 		if e := w.quests.SettleSeekAndMeetNPC(ctx, w.role, id); e != nil {
@@ -278,6 +314,11 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		// Dungeon-tracked quests (such as [clear map] on boss/cutscene clear)
 		// also emit CMD 33 as a client sync probe; ignore quietly without error.
 		return nil, nil
+	}
+	if en.Model != quest.ClearNamedQuest {
+		if _, err := w.quests.RefreshLedger(ctx, w.role); err != nil {
+			return nil, err
+		}
 	}
 	active, e := w.quests.Active(ctx, w.role)
 	if e != nil {
@@ -309,4 +350,20 @@ func (w *worldSession) refreshInventoryQuestTriggers(ctx context.Context) ([]byt
 		return nil, err
 	}
 	return w.mergedQuestTriggers(active)
+}
+
+type questRefusalKey struct {
+	Quest  uint16
+	Town   uint32
+	Area   uint32
+	Reason string
+}
+
+func recordQuestInteractionRefusal(counts map[questRefusalKey]int, key questRefusalKey) (int, bool) {
+	if counts == nil {
+		return 1, true
+	}
+	counts[key]++
+	total := counts[key]
+	return total, total == 1 || total%50 == 0
 }

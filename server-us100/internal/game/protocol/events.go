@@ -32,6 +32,7 @@ const (
 	NotiEv388MissionDaily    uint16 = 1784
 	NotiEv392OneDayPlan      uint16 = 1789
 	NotiEv500SoulAnvil       uint16 = 1870 // 0x74e: Event 500 Forge of Souls state (0x140d1d3e0)
+	NotiEv500UpgradeNotice   uint16 = 1871 // 0x74f: Event 500 high-level upgrade notice (0x140d1d810)
 	NotiEv602RiaCubeLab      uint16 = 1949
 	NotiEv614Melody          uint16 = 2134
 	NotiEv512DungeonMining   uint16 = 2155
@@ -39,6 +40,7 @@ const (
 	NotiEv619DailyCheck      uint16 = 2161
 	NotiEv515EverydayConnect uint16 = 2215
 	NotiEv520ReverseHotTime  uint16 = 2222
+	NotiEv500AuraEffect      uint16 = 2253 // 0x8cd: Event 500 weapon resonance character aura (0x140d1d7b0)
 	NotiEventGiftReset       uint16 = 2272 // 0x8e0: full reset + load of event gift states (0x142fad6c0)
 	NotiEv4189CapsuleDraw    uint16 = 2338 // 0x922: Event 4189 CapsuleDrawEvent state (0x1401f3e80)
 )
@@ -514,6 +516,32 @@ func Ev500SoulAnvilStatusWithResonance(accumCount uint32, slots [3]Ev500SlotStat
 	p[47] = res.Slot
 	binary.LittleEndian.PutUint32(p[48:52], uint32(len(nameBytes)))
 	copy(p[52:52+len(nameBytes)], nameBytes)
+	return p
+}
+
+// Ev500UpgradeNotice encodes NOTI 1871 (0x74f, 5 bytes, handler 0x140d1d810):
+//   - [0]:    bool success (0 = failure notice 0x10321 showing level+1; 1 = success notice 0x10320)
+//   - [1..2]: u16 actorServerID (role WireID)
+//   - [3..4]: u16 level (on failure client increments by 1; pass curLv on failure, nextLv on success)
+func Ev500UpgradeNotice(success bool, actorServerID uint16, level uint16) []byte {
+	p := make([]byte, 5)
+	if success {
+		p[0] = 1
+	}
+	binary.LittleEndian.PutUint16(p[1:3], actorServerID)
+	binary.LittleEndian.PutUint16(p[3:5], level)
+	return p
+}
+
+// Ev500AuraEffect encodes NOTI 2253 (0x8cd, 3 bytes, handler 0x140d1d7b0):
+//   - [0]:    bool active (0 = remove Soul Stone aura; 1 = attach Soul Stone aura)
+//   - [1..2]: u16 actorServerID (role WireID)
+func Ev500AuraEffect(active bool, actorServerID uint16) []byte {
+	p := make([]byte, 3)
+	if active {
+		p[0] = 1
+	}
+	binary.LittleEndian.PutUint16(p[1:3], actorServerID)
 	return p
 }
 

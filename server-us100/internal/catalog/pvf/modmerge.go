@@ -554,10 +554,20 @@ func (a *Archive) replaceBothStringPools(names, newStrA, newStrW []byte) ([]byte
 	return out, nil
 }
 
-func (a *Archive) appendHSrm(origHashes []byte, added []fileItem, pb *poolBuilder) ([]byte, error) {
-	if len(added) == 0 {
-		return origHashes, nil
-	}
+type hsrmIndex struct {
+	pairs        []uint64
+	idxs         []uint32
+	inIdxs       map[uint32]struct{}
+	replacements map[uint64]uint64
+	ensured      map[uint64]struct{}
+	dirty        bool
+}
+
+func packHSrmPair(nameOff, pathOff int) uint64 {
+	return uint64(uint32(nameOff)) | (uint64(uint32(pathOff)) << 32)
+}
+
+func loadHSrmIndex(origHashes []byte) (*hsrmIndex, error) {
 	hashes := bytes.Clone(origHashes)
 	decryptProtected("HSrm", hashes)
 	if len(hashes) < 8 {
@@ -565,48 +575,235 @@ func (a *Archive) appendHSrm(origHashes []byte, added []fileItem, pb *poolBuilde
 	}
 	n := readInt32(hashes[:4])
 	p := 4 + n*8
+	if n < 0 || p+4 > len(hashes) {
+		return nil, fmt.Errorf("invalid HSrm pair count")
+	}
 	m := readInt32(hashes[p : p+4])
-	if n < 0 || m < 0 || p+4+m*4 != len(hashes) {
+	if m < 0 || p+4+m*4 != len(hashes) {
 		return nil, fmt.Errorf("invalid HSrm layout")
 	}
 
-	// Copy existing pairs and append new (nameOff, pathOff) pairs.
-	pairs := make([]byte, (n+len(added))*8)
-	copy(pairs, hashes[4:p])
-	for i, it := range added {
-		off := (n + i) * 8
-		binary.LittleEndian.PutUint32(pairs[off:], uint32(it.nameOffset))
-		binary.LittleEndian.PutUint32(pairs[off+4:], uint32(it.pathOffset))
+	pairs := make([]uint64, n)
+	for i := 0; i < n; i++ {
+		pairs[i] = binary.LittleEndian.Uint64(hashes[4+i*8:])
 	}
-
-	// Copy existing sorted unique filename offsets and binary-insert any new unique filenames.
-	idxs := make([]uint32, m, m+len(added))
+	idxs := make([]uint32, m)
+	inIdxs := make(map[uint32]struct{}, m)
 	for i := 0; i < m; i++ {
-		idxs[i] = binary.LittleEndian.Uint32(hashes[p+4+i*4:])
+		v := binary.LittleEndian.Uint32(hashes[p+4+i*4:])
+		idxs[i] = v
+		inIdxs[v] = struct{}{}
 	}
-	for _, it := range added {
-		name := pb.resolve(it.nameOffset)
-		pos := sort.Search(len(idxs), func(i int) bool {
-			return pb.resolve(int(idxs[i])) >= name
-		})
-		if pos < len(idxs) && pb.resolve(int(idxs[pos])) == name {
-			continue
-		}
-		idxs = append(idxs, 0)
-		copy(idxs[pos+1:], idxs[pos:])
-		idxs[pos] = uint32(it.nameOffset)
+	return &hsrmIndex{
+		pairs:        pairs,
+		idxs:         idxs,
+		inIdxs:       inIdxs,
+		replacements: map[uint64]uint64{},
+		ensured:      map[uint64]struct{}{},
+	}, nil
+}
+
+func (h *hsrmIndex) hasIdx(off uint32) bool {
+	_, ok := h.inIdxs[off]
+	return ok
+}
+
+func (h *hsrmIndex) canonicalOffset(s string, pb *poolBuilder) uint32 {
+	pos := sort.Search(len(h.idxs), func(i int) bool {
+		return pb.resolve(int(h.idxs[i])) >= s
+	})
+	if pos < len(h.idxs) && pb.resolve(int(h.idxs[pos])) == s {
+		return h.idxs[pos]
+	}
+	off := uint32(pb.addString(s))
+	h.idxs = append(h.idxs, 0)
+	copy(h.idxs[pos+1:], h.idxs[pos:])
+	h.idxs[pos] = off
+	h.inIdxs[off] = struct{}{}
+	h.dirty = true
+	return off
+}
+
+func (h *hsrmIndex) canonicalPathOffsets(rel string, pb *poolBuilder) (nameOff int, pathOff int) {
+	dir := path.Dir(rel)
+	base := path.Base(rel)
+	nameOff = int(h.canonicalOffset(base, pb))
+	if dir == "." || dir == "" {
+		return nameOff, -1
+	}
+	return nameOff, int(h.canonicalOffset(dir, pb))
+}
+
+func (h *hsrmIndex) ensurePair(nameOff, pathOff int) {
+	k := packHSrmPair(nameOff, pathOff)
+	h.ensured[k] = struct{}{}
+	h.dirty = true
+}
+
+func (h *hsrmIndex) replacePair(oldName, oldPath, newName, newPath int) {
+	oldK := packHSrmPair(oldName, oldPath)
+	newK := packHSrmPair(newName, newPath)
+	if oldK == newK {
+		return
+	}
+	h.replacements[oldK] = newK
+	h.dirty = true
+}
+
+func (h *hsrmIndex) applyPendingPairs() {
+	if len(h.replacements) == 0 && len(h.ensured) == 0 {
+		return
+	}
+	needed := make(map[uint64]struct{}, len(h.ensured)+len(h.replacements))
+	for k := range h.ensured {
+		needed[k] = struct{}{}
+	}
+	for _, newK := range h.replacements {
+		needed[newK] = struct{}{}
 	}
 
-	out := make([]byte, 4+len(pairs)+4+len(idxs)*4)
-	binary.LittleEndian.PutUint32(out[0:4], uint32(n+len(added)))
-	copy(out[4:4+len(pairs)], pairs)
-	offM := 4 + len(pairs)
-	binary.LittleEndian.PutUint32(out[offM:offM+4], uint32(len(idxs)))
-	for i, v := range idxs {
+	present := make(map[uint64]struct{}, len(needed))
+	var replaceIndices []int
+	for i, k := range h.pairs {
+		if _, ok := needed[k]; ok {
+			present[k] = struct{}{}
+		}
+		if _, ok := h.replacements[k]; ok {
+			replaceIndices = append(replaceIndices, i)
+		}
+	}
+
+	remove := map[int]struct{}{}
+	for _, i := range replaceIndices {
+		oldK := h.pairs[i]
+		newK := h.replacements[oldK]
+		if _, exists := present[newK]; exists {
+			remove[i] = struct{}{}
+		} else {
+			h.pairs[i] = newK
+			present[newK] = struct{}{}
+		}
+	}
+	if len(remove) > 0 {
+		dst := h.pairs[:0]
+		for i, k := range h.pairs {
+			if _, drop := remove[i]; !drop {
+				dst = append(dst, k)
+			}
+		}
+		h.pairs = dst
+	}
+
+	var missing []uint64
+	for k := range needed {
+		if _, exists := present[k]; !exists {
+			missing = append(missing, k)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Slice(missing, func(i, j int) bool { return missing[i] < missing[j] })
+		h.pairs = append(h.pairs, missing...)
+	}
+
+	clear(h.replacements)
+	clear(h.ensured)
+}
+
+func (h *hsrmIndex) encode() []byte {
+	h.applyPendingPairs()
+	out := make([]byte, 4+len(h.pairs)*8+4+len(h.idxs)*4)
+	binary.LittleEndian.PutUint32(out[0:4], uint32(len(h.pairs)))
+	for i, k := range h.pairs {
+		binary.LittleEndian.PutUint64(out[4+i*8:], k)
+	}
+	offM := 4 + len(h.pairs)*8
+	binary.LittleEndian.PutUint32(out[offM:offM+4], uint32(len(h.idxs)))
+	for i, v := range h.idxs {
 		binary.LittleEndian.PutUint32(out[offM+4+i*4:], v)
 	}
 	decryptProtected("HSrm", out)
-	return out, nil
+	return out
+}
+
+// VerifyNativeHSrmLookup checks that DFO.exe's exact HSrm path lookup
+// (0x145AA1A00 -> 0x145AA16E0 -> 0x145AA0BB0) resolves every requested path to
+// its canonical string-pool offsets in idxs, matching fileTable and HSrm pairs.
+func (a *Archive) VerifyNativeHSrmLookup(relPaths []string) error {
+	if a.format != FormatDFO20260901 || len(relPaths) == 0 {
+		return nil
+	}
+	hashOffset := headerSize + len(a.items)*fileItemSize
+	nameOffset := hashOffset + a.header.hashSize
+	hashes := bytes.Clone(a.data[hashOffset:nameOffset])
+	decryptProtected("HSrm", hashes)
+	if len(hashes) < 8 {
+		return fmt.Errorf("short HSrm section")
+	}
+	n := readInt32(hashes[:4])
+	p := 4 + n*8
+	if n < 0 || p+4 > len(hashes) {
+		return fmt.Errorf("invalid HSrm pair count")
+	}
+	m := readInt32(hashes[p : p+4])
+	if m < 0 || p+4+m*4 != len(hashes) {
+		return fmt.Errorf("invalid HSrm layout")
+	}
+	idxs := make([]uint32, m)
+	for i := 0; i < m; i++ {
+		idxs[i] = binary.LittleEndian.Uint32(hashes[p+4+i*4:])
+	}
+	lookupIdx := func(s string) (uint32, bool) {
+		pos := sort.Search(len(idxs), func(i int) bool {
+			return a.resolveString(int(idxs[i])) >= s
+		})
+		if pos < len(idxs) && a.resolveString(int(idxs[pos])) == s {
+			return idxs[pos], true
+		}
+		return 0, false
+	}
+
+	wantPairs := make(map[uint64]string, len(relPaths))
+	for _, rawRel := range relPaths {
+		rel := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(rawRel), "\\", "/"), "/"))
+		idx, ok := a.findIndexExact(rel)
+		if !ok {
+			return fmt.Errorf("native HSrm verify: missing fileTable entry for %s", rel)
+		}
+		base := path.Base(rel)
+		canonBase, ok := lookupIdx(base)
+		if !ok {
+			return fmt.Errorf("native HSrm verify: base %q not in HSrm idxs for %s", base, rel)
+		}
+		dir := path.Dir(rel)
+		canonDir := uint32(0xFFFFFFFF)
+		if dir != "." && dir != "" {
+			canonDir, ok = lookupIdx(dir)
+			if !ok {
+				return fmt.Errorf("native HSrm verify: dir %q not in HSrm idxs for %s", dir, rel)
+			}
+		}
+		it := a.items[idx]
+		if uint32(it.nameOffset) != canonBase || uint32(it.pathOffset) != canonDir {
+			return fmt.Errorf("native HSrm verify: %s fileTable=(0x%x,0x%x) != canonical=(0x%x,0x%x)",
+				rel, uint32(it.nameOffset), uint32(it.pathOffset), canonBase, canonDir)
+		}
+		k := packHSrmPair(int(canonBase), int(canonDir))
+		wantPairs[k] = rel
+	}
+
+	for i := 0; i < n && len(wantPairs) > 0; i++ {
+		k := binary.LittleEndian.Uint64(hashes[4+i*8:])
+		delete(wantPairs, k)
+	}
+	if len(wantPairs) > 0 {
+		missing := make([]string, 0, len(wantPairs))
+		for _, rel := range wantPairs {
+			missing = append(missing, rel)
+		}
+		sort.Strings(missing)
+		return fmt.Errorf("native HSrm verify: missing canonical (name,dir) pair(s) in HSrm: %s", strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 // MergeModPlan merges one or more 90JP-style PVF mod layers into a new verified inner PVF.
@@ -634,6 +831,17 @@ func (a *Archive) MergeModPlan(plan MergePlan, output string) (MergeReport, erro
 		byPath[norm] = append(byPath[norm], l)
 	}
 	sort.Strings(paths)
+
+	// Compute section boundaries and load HSrm before processing layers so added
+	// files reuse canonical string-pool offsets from HSrm idxs.
+	oldFileTableEnd := headerSize + len(a.items)*fileItemSize
+	oldHashOffset := oldFileTableEnd
+	oldNameOffset := oldHashOffset + a.header.hashSize
+	oldGroupOffset := oldNameOffset + a.header.nameSize
+	hsrm, err := loadHSrmIndex(a.data[oldHashOffset:oldNameOffset])
+	if err != nil {
+		return MergeReport{}, fmt.Errorf("load HSrm: %w", err)
+	}
 
 	pb := newPoolBuilder(a.strA, a.strW)
 	replacements := map[int][]byte{}
@@ -707,18 +915,15 @@ func (a *Archive) MergeModPlan(plan MergePlan, output string) (MergeReport, erro
 			byGroup[a.items[idx].chunkIndex] = nil
 			report.ReplacedFiles++
 		} else {
-			dir := path.Dir(rel)
-			if dir == "." {
-				dir = ""
-			}
-			base := path.Base(rel)
+			nameOff, pathOff := hsrm.canonicalPathOffsets(rel, pb)
+			hsrm.ensurePair(nameOff, pathOff)
 			addedSpecs = append(addedSpecs, newFileSpec{
 				relPath:  rel,
 				data:     data,
 				dataType: dataType,
 				item: fileItem{
-					nameOffset: pb.addASCII(base),
-					pathOffset: pb.addASCII(dir),
+					nameOffset: nameOff,
+					pathOffset: pathOff,
 					dataSize:   len(data),
 					dataType:   dataType,
 				},
@@ -726,12 +931,6 @@ func (a *Archive) MergeModPlan(plan MergePlan, output string) (MergeReport, erro
 			report.AddedFiles++
 		}
 	}
-
-	// Build updated file table (existing items + newly added items).
-	oldFileTableEnd := headerSize + len(a.items)*fileItemSize
-	oldHashOffset := oldFileTableEnd
-	oldNameOffset := oldHashOffset + a.header.hashSize
-	oldGroupOffset := oldNameOffset + a.header.nameSize
 
 	for i, it := range a.items {
 		if _, ok := byGroup[it.chunkIndex]; ok {
@@ -786,27 +985,37 @@ func (a *Archive) MergeModPlan(plan MergePlan, output string) (MergeReport, erro
 		}
 	}
 
-	// Build updated HSrm & string pools.
+	// Build updated file table (existing items + self-repair + newly added items).
 	addedItems := make([]fileItem, len(addedSpecs))
 	for i, s := range addedSpecs {
 		addedItems[i] = s.item
 	}
-	newHashes, err := a.appendHSrm(a.data[oldHashOffset:oldNameOffset], addedItems, pb)
-	if err != nil {
-		return MergeReport{}, fmt.Errorf("update HSrm: %w", err)
-	}
-	newNames := a.data[oldNameOffset:oldGroupOffset]
-	if len(pb.strA) != len(a.strA) || len(pb.strW) != len(a.strW) {
-		newNames, err = a.replaceBothStringPools(newNames, pb.strA, pb.strW)
-		if err != nil {
-			return MergeReport{}, fmt.Errorf("update string pools: %w", err)
-		}
-	}
-
 	totalFiles := len(a.items) + len(addedItems)
 	totalGroups := len(a.groups) + len(newChunks)
 	fileTableBytes := make([]byte, totalFiles*fileItemSize)
 	copy(fileTableBytes, a.data[headerSize:oldFileTableEnd])
+
+	var repairedPaths []string
+	for i, it := range a.items {
+		okN := hsrm.hasIdx(uint32(it.nameOffset))
+		okP := it.pathOffset == -1 || hsrm.hasIdx(uint32(it.pathOffset))
+		if okN && okP {
+			continue
+		}
+		baseStr := pb.resolve(it.nameOffset)
+		canonName := int(hsrm.canonicalOffset(baseStr, pb))
+		canonPath := -1
+		dirStr := ""
+		if it.pathOffset != -1 {
+			dirStr = pb.resolve(it.pathOffset)
+			canonPath = int(hsrm.canonicalOffset(dirStr, pb))
+		}
+		rec := fileTableBytes[i*fileItemSize:]
+		binary.LittleEndian.PutUint32(rec[0:4], uint32(canonName))
+		binary.LittleEndian.PutUint32(rec[4:8], uint32(canonPath))
+		hsrm.replacePair(it.nameOffset, it.pathOffset, canonName, canonPath)
+		repairedPaths = append(repairedPaths, joinArchivePath(dirStr, baseStr))
+	}
 	for i, it := range addedItems {
 		rec := fileTableBytes[(len(a.items)+i)*fileItemSize:]
 		binary.LittleEndian.PutUint32(rec[0:4], uint32(it.nameOffset))
@@ -815,6 +1024,19 @@ func (a *Archive) MergeModPlan(plan MergePlan, output string) (MergeReport, erro
 		binary.LittleEndian.PutUint32(rec[12:16], uint32(it.dataOffset))
 		binary.LittleEndian.PutUint32(rec[16:20], uint32(it.dataSize))
 		binary.LittleEndian.PutUint32(rec[20:24], uint32(it.dataType))
+	}
+
+	// Build updated HSrm & string pools.
+	newHashes := a.data[oldHashOffset:oldNameOffset]
+	if hsrm.dirty {
+		newHashes = hsrm.encode()
+	}
+	newNames := a.data[oldNameOffset:oldGroupOffset]
+	if len(pb.strA) != len(a.strA) || len(pb.strW) != len(a.strW) {
+		newNames, err = a.replaceBothStringPools(newNames, pb.strA, pb.strW)
+		if err != nil {
+			return MergeReport{}, fmt.Errorf("update string pools: %w", err)
+		}
 	}
 
 	// Recompress modified existing groups and build full groups table.
@@ -966,11 +1188,17 @@ func (a *Archive) MergeModPlan(plan MergePlan, output string) (MergeReport, erro
 	if built.FileCount() != totalFiles {
 		return MergeReport{}, fmt.Errorf("read-back file count mismatch: want %d got %d", totalFiles, built.FileCount())
 	}
+	verifyPaths := make([]string, 0, len(expectedCheck)+len(repairedPaths))
 	for rel, want := range expectedCheck {
 		got, err := built.ReadRaw(rel)
 		if err != nil || !bytes.Equal(got, want) {
 			return MergeReport{}, fmt.Errorf("read-back verify failed for %s: %v", rel, err)
 		}
+		verifyPaths = append(verifyPaths, rel)
+	}
+	verifyPaths = append(verifyPaths, repairedPaths...)
+	if err := built.VerifyNativeHSrmLookup(verifyPaths); err != nil {
+		return MergeReport{}, fmt.Errorf("read-back %w", err)
 	}
 
 	report.Output = output

@@ -253,3 +253,269 @@ func TestTitleBookSwapBackSyncsQuestCompletion(t *testing.T) {
 		t.Fatalf("expected QuestRemaining[6501] deleted after swap-back")
 	}
 }
+
+func TestTitleBookTakeAndInsertEmitAdventurerFame(t *testing.T) {
+	w, _, _ := setupTitleBookTestSession(t)
+	w.role.WireID = 77
+	lootCat, err := catalog.LoadLoot(filepath.Join("..", "..", "configs", "us100", "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog(filepath.Join("..", "..", "configs", "us100", "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.characters.Equipment = eqCat
+
+	// Unlock 26652 (quest 6536 -> tab=1 slot=4).
+	unlockReq := make([]byte, 16)
+	binary.LittleEndian.PutUint32(unlockReq[0:4], 6536)
+	binary.LittleEndian.PutUint16(unlockReq[4:6], 1)
+	if _, err := w.handleTitleBookQuestProgress(unlockReq); err != nil {
+		t.Fatalf("unlock 6536: %v", err)
+	}
+
+	findFamePkt := func(pkts []outboundPacket) (uint32, bool) {
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == protocol.AdventurerFameNotiID && len(p.Payload) == 8 {
+				return binary.LittleEndian.Uint32(p.Payload[4:8]), true
+			}
+		}
+		return 0, false
+	}
+
+	// Equip title via CMD 405 -> must emit NOTI 2264 with > 0 fame.
+	takeReq := make([]byte, 24)
+	binary.LittleEndian.PutUint32(takeReq[0:4], 3)
+	binary.LittleEndian.PutUint32(takeReq[4:8], uint32(protocol.WornTitleSlot))
+	binary.LittleEndian.PutUint32(takeReq[8:12], 26652)
+	binary.LittleEndian.PutUint32(takeReq[12:16], 1)
+	binary.LittleEndian.PutUint32(takeReq[16:20], 4)
+	takePkts, err := w.handleTitleBookTake(takeReq, []byte("fame-take"))
+	if err != nil {
+		t.Fatalf("handleTitleBookTake: %v", err)
+	}
+	fameOnEquip, ok := findFamePkt(takePkts)
+	if !ok || fameOnEquip == 0 || fameOnEquip != eqCat.AdventurerFame(w.role.State) {
+		t.Fatalf("expected NOTI 2264 with >0 fame on title take, got ok=%v fame=%d pkts=%+v", ok, fameOnEquip, takePkts)
+	}
+
+	// Unequip title via CMD 404 -> must emit NOTI 2264 dropping fame back to 0.
+	insPkts, err := w.handleTitleBookInsert(takeReq, []byte("fame-insert"))
+	if err != nil {
+		t.Fatalf("handleTitleBookInsert: %v", err)
+	}
+	fameOnRemove, ok := findFamePkt(insPkts)
+	if !ok || fameOnRemove != 0 {
+		t.Fatalf("expected NOTI 2264 with 0 fame on title insert, got ok=%v fame=%d pkts=%+v", ok, fameOnRemove, insPkts)
+	}
+}
+
+func TestTitleBookConditionUnderClearAfterDungeonResult(t *testing.T) {
+	w, _, store := setupTitleBookTestSession(t)
+	w.role.WireID = 12
+	w.level = 100
+
+	// 1. Over time limit (> 600s) must NOT complete Q6558 (dungeon=64, sub_type=0, limit=600s).
+	slowPkts := w.checkTitleBookAfterDungeonResult(dungeonClearSummary{
+		DungeonID: 64,
+		ElapsedMS: 650_000,
+		Rank:      99,
+	})
+	st := loadTitleBook(store, w.account, w.role.ID)
+	if st.CompletedQuests[6558] || len(slowPkts) != 0 {
+		t.Fatalf("slow clear unexpectedly progressed/unlocked Q6558: completed=%v pkts=%+v", st.CompletedQuests[6558], slowPkts)
+	}
+
+	// 2. Within time limit (<= 600s) completes Q6558 and sub_type=6 dungeon clear completes Q6559 (dungeon=63).
+	fastPkts := w.checkTitleBookAfterDungeonResult(dungeonClearSummary{
+		DungeonID: 64,
+		ElapsedMS: 120_000,
+		Rank:      80,
+	})
+	st = loadTitleBook(store, w.account, w.role.ID)
+	if !st.CompletedQuests[6558] || len(fastPkts) == 0 {
+		t.Fatalf("expected Q6558 unlocked on <=600s clear, completed=%v pkts=%+v", st.CompletedQuests[6558], fastPkts)
+	}
+
+	_ = w.checkTitleBookAfterDungeonResult(dungeonClearSummary{
+		DungeonID: 63,
+		ElapsedMS: 120_000,
+		Rank:      80,
+	})
+	st = loadTitleBook(store, w.account, w.role.ID)
+	if st.QuestRemaining[6559][0] == 0 {
+		// Q6559 target is 50 clears; after 1 clear remaining must be 49.
+		t.Fatalf("expected Q6559 QuestRemaining decremented after clear, got %+v completed=%v", st.QuestRemaining[6559], st.CompletedQuests[6559])
+	}
+}
+
+func TestTitleBookUseItemLiveProgressAndDeleteTypeFiltering(t *testing.T) {
+	w, _, store := setupTitleBookTestSession(t)
+	w.level = 71
+
+	// 1. DeleteType=1 (manual discard) must NOT credit Q6532 ([use item] 3037).
+	discardPkts := w.checkTitleBookAfterDelete([]protocol.DeleteItemEntry{
+		{DeleteType: 1, Slot: 367, Template: inventory.ClearCubeFragmentID, Count: 10},
+	}, true)
+	if len(discardPkts) != 0 {
+		t.Fatalf("manual discard unexpectedly progressed Q6532: %+v", discardPkts)
+	}
+
+	// 2. DeleteType=2 (cube skill consumption) decrements Q6532 (10000 -> 9998) and emits ACK 409 live sync.
+	cubePkts := w.checkTitleBookAfterDelete([]protocol.DeleteItemEntry{
+		{DeleteType: 2, Slot: 367, Template: inventory.ClearCubeFragmentID, Count: 2},
+	}, true)
+	if len(cubePkts) != 1 || cubePkts[0].ID != protocol.CmdTitleBookQuestProgress || cubePkts[0].Payload[0] != 1 {
+		t.Fatalf("expected live ACK 409 progress sync for Q6532, got %+v", cubePkts)
+	}
+	if qid := binary.LittleEndian.Uint32(cubePkts[0].Payload[1:5]); qid != 6532 {
+		t.Fatalf("ACK 409 qid = %d, want 6532", qid)
+	}
+	if rem0 := binary.LittleEndian.Uint16(cubePkts[0].Payload[5:7]); rem0 != 9998 {
+		t.Fatalf("ACK 409 rem0 = %d, want 9998", rem0)
+	}
+	st := loadTitleBook(store, w.account, w.role.ID)
+	if st.QuestRemaining[6532][0] != 9998 || st.CompletedQuests[6532] {
+		t.Fatalf("unexpected Q6532 state: rem=%+v completed=%v", st.QuestRemaining[6532], st.CompletedQuests[6532])
+	}
+
+	// 3. Replaying applied=false must not double-credit.
+	if replayPkts := w.checkTitleBookAfterDelete([]protocol.DeleteItemEntry{
+		{DeleteType: 2, Slot: 367, Template: inventory.ClearCubeFragmentID, Count: 2},
+	}, false); len(replayPkts) != 0 {
+		t.Fatalf("replay unexpectedly credited Q6532: %+v", replayPkts)
+	}
+
+	// 4. Consumable HP/MP potion use progresses Q6575 (obj=[3, 1000, 1, 1055, 1, 1089, 1], chk=1000)
+	// and Q6532 unlocks cleanly via NOTI 346 once remaining reaches 0.
+	potPkts := w.checkTitleBookAfterItemUse(1000, 5)
+	if len(potPkts) != 1 || potPkts[0].ID != protocol.CmdTitleBookQuestProgress || binary.LittleEndian.Uint32(potPkts[0].Payload[1:5]) != 6575 {
+		t.Fatalf("expected ACK 409 for Q6575, got %+v", potPkts)
+	}
+	unlockPkts := w.checkTitleBookAfterItemUse(inventory.ClearCubeFragmentID, 9998)
+	if len(unlockPkts) != 1 || unlockPkts[0].ID != protocol.NotiTitleBookUnlock {
+		t.Fatalf("expected NOTI 346 unlock for Q6532, got %+v", unlockPkts)
+	}
+	st = loadTitleBook(store, w.account, w.role.ID)
+	if !st.CompletedQuests[6532] || !st.hasItem(1, 0) || st.Items[1][0].Template != 26648 {
+		t.Fatalf("expected Q6532 completed and item 26648 in tab 1 slot 0, got completed=%v item=%+v", st.CompletedQuests[6532], st.Items[1][0])
+	}
+}
+
+func TestTitleBookAmplifyAndGetItemEvaluators(t *testing.T) {
+	w, _, store := setupTitleBookTestSession(t)
+	w.level = 71
+	lootCat, err := catalog.LoadLoot(filepath.Join("..", "..", "configs", "us100", "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog(filepath.Join("..", "..", "configs", "us100", "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.characters.Equipment = eqCat
+
+	// 1. Failure (outcome=1) on Common (10000, rarity=0) must NOT progress Q6589 (rarity >= 2).
+	if pkts := w.checkTitleBookAfterUpgrade(10000, 1, 5, 5); len(pkts) != 0 {
+		t.Fatalf("common failure unexpectedly progressed Q6589: %+v", pkts)
+	}
+
+	// 2. Failure (outcome=1) on Rare+ (100322469, rarity=6) progresses Q6589 (20 -> 19) with ACK 409.
+	failPkts := w.checkTitleBookAfterUpgrade(100322469, 1, 7, 7)
+	if len(failPkts) != 1 || failPkts[0].ID != protocol.CmdTitleBookQuestProgress || binary.LittleEndian.Uint32(failPkts[0].Payload[1:5]) != 6589 {
+		t.Fatalf("expected ACK 409 for Q6589, got %+v", failPkts)
+	}
+
+	// 3. Success (outcome=0) to +10 on Rare+ progresses Q6590 (30 -> 29).
+	plus10Pkts := w.checkTitleBookAfterUpgrade(100322469, 0, 9, 10)
+	if len(plus10Pkts) != 1 || plus10Pkts[0].ID != protocol.CmdTitleBookQuestProgress || binary.LittleEndian.Uint32(plus10Pkts[0].Payload[1:5]) != 6590 {
+		t.Fatalf("expected ACK 409 for Q6590, got %+v", plus10Pkts)
+	}
+
+	// 4. Success (outcome=0) to +15 unlocks Q6591 (TargetCount=1 -> NOTI 346) and progresses Q6590.
+	plus15Pkts := w.checkTitleBookAfterUpgrade(100322469, 0, 14, 15)
+	st := loadTitleBook(store, w.account, w.role.ID)
+	if !st.CompletedQuests[6591] || len(plus15Pkts) < 2 {
+		t.Fatalf("expected Q6591 unlocked and Q6590 progressed, completed=%v pkts=%+v", st.CompletedQuests[6591], plus15Pkts)
+	}
+
+	// 5. [get item] Q6542 (chk=100, sub=2, obj=[0,0,-1]) progresses by 1 and unlocks at 100.
+	get1 := w.checkTitleBookAfterItemGet(3037, 1)
+	if len(get1) != 1 || get1[0].ID != protocol.CmdTitleBookQuestProgress || binary.LittleEndian.Uint32(get1[0].Payload[1:5]) != 6542 {
+		t.Fatalf("expected ACK 409 for Q6542, got %+v", get1)
+	}
+	getRest := w.checkTitleBookAfterItemGet(3037, 99)
+	st = loadTitleBook(store, w.account, w.role.ID)
+	if !st.CompletedQuests[6542] || len(getRest) != 1 || getRest[0].ID != protocol.NotiTitleBookUnlock {
+		t.Fatalf("expected Q6542 unlocked via NOTI 346, completed=%v pkts=%+v", st.CompletedQuests[6542], getRest)
+	}
+}
+
+func TestTitleBookEquippedAvatarsGrowthGearAndSeekingWildcards(t *testing.T) {
+	w, _, store := setupTitleBookTestSession(t)
+	ctx := context.Background()
+	lootCat, err := catalog.LoadLoot(filepath.Join("..", "..", "configs", "us100", "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog(filepath.Join("..", "..", "configs", "us100", "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.characters.Equipment = eqCat
+
+	// Seed character at Lv.71 with:
+	// - 8 Rare avatars in WornAvatars (satisfies Q6582 [equipped item] sub=1)
+	// - 22 more avatars in Avatars -> total 30 (satisfies Q6581 [seeking] [-7, 30])
+	// - 4 creatures in Creatures + 1 in Worn slot 26 -> total 5 (satisfies Q6583 [seeking] sub=25 [-7, 5])
+	// - 11 slots of Lv1-105 growth Epic gear (100210958, g:[1,105]) in Worn (satisfies Q6566 minLv>=50)
+	rareAvatars := []uint32{42601, 42603, 42605, 42607, 42609, 42611, 42613, 42615}
+	saved, _, err := store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, "seed-gear-avatars-creatures", "test-seed", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		var cs character.State
+		if err := json.Unmarshal(cur.State, &cs); err != nil {
+			return nil, nil, err
+		}
+		cs.Level = 71
+		stateLv, err := json.Marshal(cs)
+		if err != nil {
+			return nil, nil, err
+		}
+		bag, err := inventory.ReadBag(stateLv)
+		if err != nil {
+			return nil, nil, err
+		}
+		for i, tpl := range rareAvatars {
+			bag.WornAvatars = append(bag.WornAvatars, inventory.BagEquipment{Slot: uint16(i), Template: tpl})
+		}
+		for i := 0; i < 22; i++ {
+			bag.Avatars = append(bag.Avatars, inventory.BagEquipment{Slot: uint16(i), Template: 39165})
+		}
+		for i := 0; i < 4; i++ {
+			bag.Creatures = append(bag.Creatures, inventory.BagEquipment{Slot: uint16(i), Template: 500990710})
+		}
+		bag.Worn = append(bag.Worn, inventory.BagEquipment{Slot: inventory.WornCreatureSlot, Template: 500990710})
+		for _, slot := range []uint16{12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23} {
+			bag.Worn = append(bag.Worn, inventory.BagEquipment{Slot: slot, Template: 100210958})
+		}
+		nextState, err := inventory.SaveBag(stateLv, bag)
+		return nextState, json.RawMessage(`{"ok":true}`), err
+	})
+	if err != nil {
+		t.Fatalf("seed gear/avatars/creatures: %v", err)
+	}
+	saved.WireID = 77
+	w.role = saved
+	w.level = 71
+
+	pkts := w.checkTitleBookServerConditions(ctx)
+	if len(pkts) == 0 {
+		t.Fatalf("expected NOTI 346 unlocks for Q6566/Q6581/Q6582/Q6583")
+	}
+	st := loadTitleBook(store, w.account, w.role.ID)
+	for _, wantQ := range []uint32{6565, 6566, 6568, 6581, 6582, 6583} {
+		if !st.CompletedQuests[wantQ] {
+			t.Fatalf("expected Q%d unlocked, completed=%+v", wantQ, st.CompletedQuests)
+		}
+	}
+}

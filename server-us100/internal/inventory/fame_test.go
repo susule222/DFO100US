@@ -3,6 +3,7 @@ package inventory
 import (
 	"dfolan/internal/catalog"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -168,5 +169,53 @@ func TestBagAdventurerFameCharacter48LoadoutAndFullSystems(t *testing.T) {
 	wantExtra := OrdinaryEquipmentFame(14, 100, 2, 0) + 43 + 169 + 185 + 46
 	if got := gear.BagAdventurerFameAtLevel(extraBag, 100); got != wantExtra {
 		t.Fatalf("extra systems fame=%d want=%d", got, wantExtra)
+	}
+}
+
+func TestLoadEquipmentCatalogFromIsolatedAtelierDirLoadsFameFallback(t *testing.T) {
+	cfg := filepath.Join("..", "..", "configs", "us100")
+	loot, err := catalog.LoadLoot(filepath.Join(cfg, "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqBytes, err := os.ReadFile(filepath.Join(cfg, "equipment.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate -quest-equipment-catalog pointing to runtime/atelier-data/<hash>/equipment.json (no fame.generated.json.gz beside it).
+	isoDir := t.TempDir()
+	isoEq := filepath.Join(isoDir, "equipment.json")
+	if err := os.WriteFile(isoEq, eqBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gear, err := LoadEquipmentCatalog(isoEq, loot.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gear.FameEntryCount() < 100000 {
+		t.Fatalf("expected fallback fame.generated.json.gz loaded (>100000 entries), got %d", gear.FameEntryCount())
+	}
+
+	// Verify swapping title 500330547 (491 fame) -> Royal Arad Pass Limited Title 100332587 (731 fame) yields +240 fame.
+	bagOld := Bag{Worn: []BagEquipment{{Slot: 13, Template: 500330547}}}
+	bagNew := Bag{Worn: []BagEquipment{{Slot: 13, Template: 100332587}}}
+	oldFame := gear.BagAdventurerFameAtLevel(bagOld, 46)
+	newFame := gear.BagAdventurerFameAtLevel(bagNew, 46)
+	if oldFame != 491 || newFame != 731 || newFame-oldFame != 240 {
+		t.Fatalf("title fame mismatch: old=%d (want 491) new=%d (want 731)", oldFame, newFame)
+	}
+
+	// Verify Lv.105 Mythic (100060787, addFame=1146 -> 580+1146), Lv.100 Growth Epic (100080927), and Creature (500990710 = 731) all contribute.
+	fullBag := Bag{
+		Worn: []BagEquipment{
+			{Slot: 13, Template: 100332587}, // 731
+			{Slot: 14, Template: 100080927}, // Lv.46 rarity 4 linear [1..100] -> tier 10
+			{Slot: 15, Template: 100060787}, // Lv.105 rarity 7 addFame=1146
+			{Slot: 26, Template: 500990710, CreatureID: 1},
+		},
+	}
+	wantFull := uint32(731) + OrdinaryEquipmentFame(14, 46, 4, 0) + OrdinaryEquipmentFame(15, 105, 7, 0) + 1146 + 731
+	if got := gear.BagAdventurerFameAtLevel(fullBag, 46); got != wantFull {
+		t.Fatalf("fullBag fame=%d want=%d", got, wantFull)
 	}
 }

@@ -1,0 +1,2621 @@
+{
+  "source": "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69",
+  "profession_sha256": {
+    "0": "4a65abca7d4501d2d19652f1e68839da3c7ac52094596c31867ff1cdf2ba30a4",
+    "1": "d6c175f861542b78fecfb4e73745a6ce889938553e59de70a6fe5a8d926350f3",
+    "2": "2b0b021d8a42fedfbc60e449e2e9fc2a4b3623adc688c722dfb215ef929500e3",
+    "3": "acd708cdfcb2656279fb55c3abfda074074421f10654a824cfc099e2f3e3aa29",
+    "4": "af79ba6d64f9d417b7946835027041f0549422d46ef3ee33c425a6095b10fb3d",
+    "5": "b638b169993bb15ff7daf17e3ba41d74a58d539c83acbf8f7fc52788ddbde7f7",
+    "6": "e226e711e7be1ed2bad14b2dd42407fbb4c37eb662dc1b15a14b705d7a8b2dc7",
+    "7": "46f58089a340c06acadf8ebd874934c6be9fe64d9272427d34c9ad157309d466",
+    "8": "3724bf5cd51c09e207394935e5ab53e4e36988236bbdbbabdfaa40646a478862",
+    "9": "cd839687b7d020cbbef3d6d1fee7335faac39cc815ac6e69fa3ebc3acadc29e0",
+    "10": "873e5da624871067f93cc1a60957ae409c366b796a83ce81da17ccb54c987494",
+    "11": "a467e24643bcf6259a02d6d0206254c29a03371e884259c960c0f47b5125bef9",
+    "12": "a47b93ef4cb41527829cfe4fb239c9ebd5ea3ba4f09081683c169af0742e79a4",
+    "13": "6b7562eef1127077793c9f2de5607887e44f823d2f6f7c80e85d9403db794c62",
+    "14": "dcc16fa5a90cf15eaac48eb14f1162357c742ed218a0108d9d5eace2860323a8",
+    "15": "1d9996a78555e25b95aac2301238536333ceec534667af7b1449c36adbcc6506"
+  },
+  "grants": [
+    {
+      "job": 0,
+      "advancement": 1,
+      "id": 37,
+      "sha256": "c81d8caeea047c581f03cdbb66d4bc362e0a36f8b179fe763d32a53d2e4074f8"
+    },
+    {
+      "job": 0,
+      "advancement": 1,
+      "id": 86,
+      "sha256": "022d72f993c601e79b67b408d26f53d403bd5c0131c7c2c047e430b14e2924f0"
+    },
+    {
+      "job": 0,
+      "advancement": 1,
+      "id": 94,
+      "sha256": "e0d564d414e044656423e2647275ef40ca1b62a7ac586914c6bbe7a83d9383f2"
+    },
+    {
+      "job": 0,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "dab0931683f835d3647354d653e3fc1a939510c58d5def18890f73cc2bdf9cf9"
+    },
+    {
+      "job": 0,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 0,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 0,
+      "advancement": 2,
+      "id": 29,
+      "sha256": "e361942782a4d969378d83fc6338442c6ff02daea34d9022b81377be79ceb678"
+    },
+    {
+      "job": 0,
+      "advancement": 2,
+      "id": 87,
+      "sha256": "6b590ed788bb76eab98d0249feffc04e11b14c259d158910caf1a3f4e1021888"
+    },
+    {
+      "job": 0,
+      "advancement": 2,
+      "id": 93,
+      "sha256": "be3a45e054f9ac3a1965cc3a6ec2825f6bbc0a55e7e15443c1317351407136aa"
+    },
+    {
+      "job": 0,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "dab0931683f835d3647354d653e3fc1a939510c58d5def18890f73cc2bdf9cf9"
+    },
+    {
+      "job": 0,
+      "advancement": 2,
+      "id": 232,
+      "sha256": "f4f234973ddfef288f01ae244f1d6507278fe82c9d026562e8107a01dd02b500"
+    },
+    {
+      "job": 0,
+      "advancement": 2,
+      "id": 262,
+      "sha256": "02c00749369942ce78534231cdd39d956d04f79db7fb5fdd556d9eab96836bb0"
+    },
+    {
+      "job": 0,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "b8583160c3d668b205f4b7c1ae3b0a504dc672b4a616b52e4a903b8f8aeba552"
+    },
+    {
+      "job": 0,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 0,
+      "advancement": 3,
+      "id": 10,
+      "sha256": "90b90c5b1d2d55660f3a941757ecdb41aff6d89ac88a5c4e4fa2471e68749911"
+    },
+    {
+      "job": 0,
+      "advancement": 3,
+      "id": 56,
+      "sha256": "36cffb9da8965b42127890eced47f3d7fad51dbdd146fc9b707cbbbba732d8c4"
+    },
+    {
+      "job": 0,
+      "advancement": 3,
+      "id": 85,
+      "sha256": "b3f5e0f378c4bc1045b6451193a80e7ad6ed2a0098c292867f54b704c00cf396"
+    },
+    {
+      "job": 0,
+      "advancement": 3,
+      "id": 149,
+      "sha256": "b98e01ce66a892486f55d5c8148adcf48a6f10d6c9e9a08a00cfa10c3542305c"
+    },
+    {
+      "job": 0,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "dab0931683f835d3647354d653e3fc1a939510c58d5def18890f73cc2bdf9cf9"
+    },
+    {
+      "job": 0,
+      "advancement": 3,
+      "id": 248,
+      "sha256": "a849666077a4f25e47757a437b38ac46ab8a480a82ecb358a03f1403aa5e5b30"
+    },
+    {
+      "job": 0,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "8d9f23d2ed5fccdb905c9eed49ebc7317061a14aa025b070bcbfb5c555e82433"
+    },
+    {
+      "job": 0,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 0,
+      "advancement": 4,
+      "id": 55,
+      "sha256": "5a78f3eb38f79293044efaf9520cc013ffd749fe22dacdf9b1ccb8825bd20f11"
+    },
+    {
+      "job": 0,
+      "advancement": 4,
+      "id": 61,
+      "sha256": "263a9e4d124afe7837122041bd65f0984ab1ee8605ecdf9159dc91c3934d9940"
+    },
+    {
+      "job": 0,
+      "advancement": 4,
+      "id": 88,
+      "sha256": "28b80c1fd0d35bf27ae9988261395cc34a3a2f3f581a713592db832fb39fc213"
+    },
+    {
+      "job": 0,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "dab0931683f835d3647354d653e3fc1a939510c58d5def18890f73cc2bdf9cf9"
+    },
+    {
+      "job": 0,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "899e591db6a1916ff55d305fc88a866efa0727d9389b049820314b8deed1f38e"
+    },
+    {
+      "job": 0,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 0,
+      "advancement": 5,
+      "id": 197,
+      "sha256": "dab0931683f835d3647354d653e3fc1a939510c58d5def18890f73cc2bdf9cf9"
+    },
+    {
+      "job": 0,
+      "advancement": 5,
+      "id": 281,
+      "sha256": "d627a780fb8814ce98d42b1d8c7e6cacf67673413f3197584557b87cc620f5af"
+    },
+    {
+      "job": 0,
+      "advancement": 5,
+      "id": 297,
+      "sha256": "8f42e0a6a1f25c0162634799949b3c78d0c071fcd4a949ce96d20d573f4bfabb"
+    },
+    {
+      "job": 0,
+      "advancement": 5,
+      "id": 305,
+      "sha256": "f372d9cd0172551b8f9fe132443885cf406d519f1e94d6f2210dae5c91d52d5c"
+    },
+    {
+      "job": 0,
+      "advancement": 5,
+      "id": 495,
+      "sha256": "586126ad1eea2b6b6860d08bf6182a63dfc89323c9495794ffbe8f946649624f"
+    },
+    {
+      "job": 0,
+      "advancement": 5,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 1,
+      "advancement": 1,
+      "id": 29,
+      "sha256": "06754dcb22ec10fd62d56c94f013bc665f1a46dbffad5baec41db7be2b9649e9"
+    },
+    {
+      "job": 1,
+      "advancement": 1,
+      "id": 35,
+      "sha256": "11799fb0c94ce37323957b4a56e5b3cb1868d3be988d3ed177f8f60c3e636103"
+    },
+    {
+      "job": 1,
+      "advancement": 1,
+      "id": 67,
+      "sha256": "d6ec8602365c517e9b3f48bf09e70a21cafa3d5a504ed951f045e209038b7581"
+    },
+    {
+      "job": 1,
+      "advancement": 1,
+      "id": 97,
+      "sha256": "bc3c84c8844257f61e0e3bc05c1ff40f36ad545f8748740724fb3a151167c4bc"
+    },
+    {
+      "job": 1,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "020ec9adced6ee12145105cdf4f4595f5c3e25b0e61e4965f62a0fd616ecb364"
+    },
+    {
+      "job": 1,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 1,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 1,
+      "advancement": 2,
+      "id": 56,
+      "sha256": "17b6e441fff21cc2174cef1775dd119f49ec21f2048167fbb466bbcfdcb39a57"
+    },
+    {
+      "job": 1,
+      "advancement": 2,
+      "id": 71,
+      "sha256": "59a55ff22e16202c1daf1d650c6beddd77553e99f1f44a96e89d44c411c10cbd"
+    },
+    {
+      "job": 1,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "020ec9adced6ee12145105cdf4f4595f5c3e25b0e61e4965f62a0fd616ecb364"
+    },
+    {
+      "job": 1,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 1,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 1,
+      "advancement": 3,
+      "id": 32,
+      "sha256": "de7d7bc4d43e5a46d3c912f65c8f94cca0abc3af57f2917353a5b70a4b2288f7"
+    },
+    {
+      "job": 1,
+      "advancement": 3,
+      "id": 33,
+      "sha256": "66d04596661441f4f1ec26c049996eedcf6677af4f678aec8ac468f3a4fd5718"
+    },
+    {
+      "job": 1,
+      "advancement": 3,
+      "id": 64,
+      "sha256": "23149074aa4133926befb0fac3ac277ed9a3ed86cfc75bfd46dab6cb1d4c1564"
+    },
+    {
+      "job": 1,
+      "advancement": 3,
+      "id": 73,
+      "sha256": "52be3547548d4c9f554548b45d9d078dfc025734a239a8461105f38ba45e0604"
+    },
+    {
+      "job": 1,
+      "advancement": 3,
+      "id": 114,
+      "sha256": "7c5cdc36be864b543693b740953911271d2227b5eb8de96a51c5d4bf887f73cf"
+    },
+    {
+      "job": 1,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "020ec9adced6ee12145105cdf4f4595f5c3e25b0e61e4965f62a0fd616ecb364"
+    },
+    {
+      "job": 1,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "0848ed9fe194dd42525414afdd2bd582d9f883c3ae189269fedfec3c098d4957"
+    },
+    {
+      "job": 1,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 1,
+      "advancement": 4,
+      "id": 55,
+      "sha256": "914d29091ad6baf8781fdfe477f1d3396969e25bb4d0428dd898140ebae00622"
+    },
+    {
+      "job": 1,
+      "advancement": 4,
+      "id": 57,
+      "sha256": "2b9f6b71891054e1d1c29b22d791eea07ec5379fc134f0d7f110e0b7da95b4bc"
+    },
+    {
+      "job": 1,
+      "advancement": 4,
+      "id": 63,
+      "sha256": "9bc20d1b88494b07cde1204af9cc1b151123b6a694b9be27a162dcde6cebc06c"
+    },
+    {
+      "job": 1,
+      "advancement": 4,
+      "id": 107,
+      "sha256": "d9186e46c61c13db181828757620cf85c78a1e4cc79a7a588a9f8c1c7e448865"
+    },
+    {
+      "job": 1,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "020ec9adced6ee12145105cdf4f4595f5c3e25b0e61e4965f62a0fd616ecb364"
+    },
+    {
+      "job": 1,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "97bea30a49a66caef8ccd731fc97037662883e75d009ae3e05a2a8190fc8519b"
+    },
+    {
+      "job": 1,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 2,
+      "advancement": 1,
+      "id": 55,
+      "sha256": "be2350ae0b887f8e0d7e24985ea65047a698b3c704e3971be189f73392ac445e"
+    },
+    {
+      "job": 2,
+      "advancement": 1,
+      "id": 64,
+      "sha256": "6cb58d4748e17f8c4f52be58761eacb86a7a22eb5704042379ad61844c1e915f"
+    },
+    {
+      "job": 2,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "5349797f1666e3cc4c454b75e652e63a42f2ebdb0372a4860d62619a5994c472"
+    },
+    {
+      "job": 2,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 2,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 2,
+      "advancement": 2,
+      "id": 44,
+      "sha256": "2eb2d7782208c9a4deef4152918ff315155e6b54945e69a14bf08a2ca97c43dd"
+    },
+    {
+      "job": 2,
+      "advancement": 2,
+      "id": 54,
+      "sha256": "79c2d99e94fd2eff6bf3f80b4eac84d5a2c21571f1cd1f75751b6d9ec02a1737"
+    },
+    {
+      "job": 2,
+      "advancement": 2,
+      "id": 92,
+      "sha256": "6a68c79accdee1fbf4693e1b05b161b427f38b126f0349a01820363b6504c995"
+    },
+    {
+      "job": 2,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "5349797f1666e3cc4c454b75e652e63a42f2ebdb0372a4860d62619a5994c472"
+    },
+    {
+      "job": 2,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 2,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 2,
+      "advancement": 3,
+      "id": 67,
+      "sha256": "6043f440df25b2ad7d6332a24cb1ae6ca6e55103f2ae98ff9b448c9693d1d164"
+    },
+    {
+      "job": 2,
+      "advancement": 3,
+      "id": 91,
+      "sha256": "0600afa02ecad6aa62a4b35f7d4af0c43a9060aa53a0a7da79cece7e7737a4d4"
+    },
+    {
+      "job": 2,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "5349797f1666e3cc4c454b75e652e63a42f2ebdb0372a4860d62619a5994c472"
+    },
+    {
+      "job": 2,
+      "advancement": 3,
+      "id": 256,
+      "sha256": "bbe622019d61ebca0948422ee1d0f98fa5bbbdb210a2b272ff600887894973eb"
+    },
+    {
+      "job": 2,
+      "advancement": 3,
+      "id": 262,
+      "sha256": "5dcbac15bcc0a7a3b334124f8ab2a5debb93a65edf3517e4dfe210a652e6585f"
+    },
+    {
+      "job": 2,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "8d9f23d2ed5fccdb905c9eed49ebc7317061a14aa025b070bcbfb5c555e82433"
+    },
+    {
+      "job": 2,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 2,
+      "advancement": 4,
+      "id": 61,
+      "sha256": "840a0da46ae1c73fd40821cda7a4feb6e18626be4fe8f40dd931eae4f9bf6829"
+    },
+    {
+      "job": 2,
+      "advancement": 4,
+      "id": 70,
+      "sha256": "f1d59fb89ac80307478cabff59501e2216b24a306fc581ad624dd52ff6861c09"
+    },
+    {
+      "job": 2,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "5349797f1666e3cc4c454b75e652e63a42f2ebdb0372a4860d62619a5994c472"
+    },
+    {
+      "job": 2,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "4e57734db6886dcf549e72e9467ceb0ec974a51ccdffc3a8f04e1f75a12fe61d"
+    },
+    {
+      "job": 2,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 2,
+      "advancement": 5,
+      "id": 356,
+      "sha256": "f1be50cb6f782f70492699aa8d6f7f4bcd9f0fe7676bf2f0f4b025ef0e1f0cde"
+    },
+    {
+      "job": 2,
+      "advancement": 5,
+      "id": 357,
+      "sha256": "d3e593b98e24dcea8c4861bb90e78fa8de1471e0496e609c4fb46de60fce7b29"
+    },
+    {
+      "job": 2,
+      "advancement": 5,
+      "id": 374,
+      "sha256": "c8d22fdc3d50a58efd0e5e3ff52e1b0d5afb65da80aaac577b7ebfd35f8236c2"
+    },
+    {
+      "job": 2,
+      "advancement": 5,
+      "id": 379,
+      "sha256": "ebfc035a300e845e98c0cc13c45c0aaf380ceaca084c3b488b71eb7623c682f4"
+    },
+    {
+      "job": 2,
+      "advancement": 5,
+      "id": 400,
+      "sha256": "3545848269c81953a403cb950d64382fc46d46d6645467f4a5ca2ec7714c691e"
+    },
+    {
+      "job": 2,
+      "advancement": 5,
+      "id": 495,
+      "sha256": "e9b2db7e9325c669b031fd251ed122c4c4b62b6c4ae4b23f96204a565f8a58c4"
+    },
+    {
+      "job": 2,
+      "advancement": 5,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 3,
+      "advancement": 1,
+      "id": 33,
+      "sha256": "baa567b8e8241605e51e3135d76a9040aa319ccd5f9ea9e28ca4efa7eb966ef7"
+    },
+    {
+      "job": 3,
+      "advancement": 1,
+      "id": 74,
+      "sha256": "6d627e7c3fb3f829266aa89075cd1e4ba12c55784506f09996e52dae5c8d0990"
+    },
+    {
+      "job": 3,
+      "advancement": 1,
+      "id": 107,
+      "sha256": "470c9c9dc9e40556a9097df15350fdc645af930b151a30a035a3213dffdb7f44"
+    },
+    {
+      "job": 3,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "932f0da73081233c4609bd5061088369768043fbc57153805d1ca3be7a01e41b"
+    },
+    {
+      "job": 3,
+      "advancement": 1,
+      "id": 317,
+      "sha256": "ae6a4df7d57ec49d81415d42a8672d943421d846931f87d64154c545e00d5f3f"
+    },
+    {
+      "job": 3,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "99c6815431ec16b69d69a4508d84d2e091ee7f29529082ebdf18bc53f7ab5da0"
+    },
+    {
+      "job": 3,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 3,
+      "advancement": 2,
+      "id": 21,
+      "sha256": "cb96676a6b76f4e8c5ca6d7cdc0d18026ed0416f5c3e47d182fe5c41f83d6371"
+    },
+    {
+      "job": 3,
+      "advancement": 2,
+      "id": 22,
+      "sha256": "e4e9026c1962c06b26465354bccdf98537e89aa5a93a24f77e8deab414ac8d19"
+    },
+    {
+      "job": 3,
+      "advancement": 2,
+      "id": 23,
+      "sha256": "9a6ae674e8d64353585da92629c97e52f98fb6b2b9676fbc8057e5d4c1e7c89f"
+    },
+    {
+      "job": 3,
+      "advancement": 2,
+      "id": 24,
+      "sha256": "1076aa7b44ccf253fc260257059478d5739e719a0caea9086fa2321322f074cc"
+    },
+    {
+      "job": 3,
+      "advancement": 2,
+      "id": 82,
+      "sha256": "c91b4ce98ce9fa3f1654f8e607ec85c5ce34f675ad0ef370e32ec80a47fb3d2d"
+    },
+    {
+      "job": 3,
+      "advancement": 2,
+      "id": 108,
+      "sha256": "5a88566a7ff906ee8f29429e56aeb3c27b90dc00699493131faa713f1e7d50c3"
+    },
+    {
+      "job": 3,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "932f0da73081233c4609bd5061088369768043fbc57153805d1ca3be7a01e41b"
+    },
+    {
+      "job": 3,
+      "advancement": 2,
+      "id": 314,
+      "sha256": "af42a8dac1bd999e9240ad90d3c8cf349750f65653585e16341a10f18b7e5dbf"
+    },
+    {
+      "job": 3,
+      "advancement": 2,
+      "id": 405,
+      "sha256": "dafb03a6d50db3e1727c8fb48934add96828b1a42b0e8eaef99cef5b0dea6345"
+    },
+    {
+      "job": 3,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 3,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 1,
+      "sha256": "0f8775143ee28cf83505beb6b91c03b4d75f83aa042d5772764ce44b85ae7357"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 39,
+      "sha256": "67f8d6ddeb90ea5dbaf61d8b9b4f9a8b2434178d28060f33d52067ae3d247b88"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 60,
+      "sha256": "f159107639bf5f5e079d06f92bb5996eafa864c9fc1d09241d2d6b5b12608335"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 67,
+      "sha256": "b66d2edaab5d54422966580432a5bb60e0a7110db347b14929e647e256aedd72"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 83,
+      "sha256": "94b7b03d92a559ae605ff2ce8120330dff9d6b421f96735cf381db79e9a1d060"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 128,
+      "sha256": "c004ad47a286cc61bda6b1b45661081450ee7545f66d5a7ba2461e5ace3a3de4"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 130,
+      "sha256": "d83562f2859ed299d5fae71fac9f267512c1c4f8c494eecae9b303839035d81f"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "932f0da73081233c4609bd5061088369768043fbc57153805d1ca3be7a01e41b"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 247,
+      "sha256": "4c2afe951e1e8b54d29d161020d395501dbaebfcc7603904cf9e1604719ec958"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 300,
+      "sha256": "4a08afcf7b531d9772dbd9655e4d64f7ff1717e3c26fae567731bf860686c95f"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 301,
+      "sha256": "b18e92d7a9ef14e2e78ae775a052514b29997a0a56a0110076a8ec0fe8a2d360"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 303,
+      "sha256": "c8e8b36d4c6bdb096c6ae6dae647d859103133056dd1b9c9393a6e3cd8bbb045"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 305,
+      "sha256": "23ae6b4f0b69aebe189086412fd45c2902efb94703755000cfae96a5a02292d8"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 319,
+      "sha256": "7f4d0d7c46cb014125f3c657689a691c61b5d88cca58d64e1cf27ea1d5aafe42"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 397,
+      "sha256": "0f1be75df4ffa4840ede10ff9f465301659c4c2541e9afb1f792401e90eb7841"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "8d9f23d2ed5fccdb905c9eed49ebc7317061a14aa025b070bcbfb5c555e82433"
+    },
+    {
+      "job": 3,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 3,
+      "advancement": 4,
+      "id": 91,
+      "sha256": "500dea243065fc0b188dbbf1d595d59a8eabeedb5bb39e094f0a81c4e5a625d7"
+    },
+    {
+      "job": 3,
+      "advancement": 4,
+      "id": 93,
+      "sha256": "ef44fa9d234fb92c55e6dce32525fa23449ddc96d674bb5227725e73e4cae3a7"
+    },
+    {
+      "job": 3,
+      "advancement": 4,
+      "id": 102,
+      "sha256": "df4943daeba764204c3ae64bd7e8ec9f0a0c0007d648d6b6ffa1353f1262b84d"
+    },
+    {
+      "job": 3,
+      "advancement": 4,
+      "id": 109,
+      "sha256": "3d6d0c46ecd74c5fddfda79d9e0b324fa08a28807a571b06f7e4b946b9a03459"
+    },
+    {
+      "job": 3,
+      "advancement": 4,
+      "id": 167,
+      "sha256": "e248edf17d6a6572e32ea8aca3e74cdc4bd3c9165250ed3ba177ff2af42b88cd"
+    },
+    {
+      "job": 3,
+      "advancement": 4,
+      "id": 195,
+      "sha256": "ed46afcef68e82f8278340e29e38834e37cca92c8e211e197f3e3bacf42ec739"
+    },
+    {
+      "job": 3,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "932f0da73081233c4609bd5061088369768043fbc57153805d1ca3be7a01e41b"
+    },
+    {
+      "job": 3,
+      "advancement": 4,
+      "id": 199,
+      "sha256": "adc149c6eed8b77c74c56d1b38490ce5af6e902e5cd893ff608882c6e1705640"
+    },
+    {
+      "job": 3,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "899e591db6a1916ff55d305fc88a866efa0727d9389b049820314b8deed1f38e"
+    },
+    {
+      "job": 3,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 3,
+      "advancement": 5,
+      "id": 197,
+      "sha256": "932f0da73081233c4609bd5061088369768043fbc57153805d1ca3be7a01e41b"
+    },
+    {
+      "job": 3,
+      "advancement": 5,
+      "id": 343,
+      "sha256": "4c0f6d9b895f5b6a9e519b4a561f59436d8b5cbbc9ebdb5d485e789db8c1641d"
+    },
+    {
+      "job": 3,
+      "advancement": 5,
+      "id": 364,
+      "sha256": "f19bd758b3e8080457d51a61aece55c67ebfbcc40ebc294e1d9f2e4a05cbd089"
+    },
+    {
+      "job": 3,
+      "advancement": 5,
+      "id": 368,
+      "sha256": "9fb6a336038af15aec21b2130e72141aaf6f1be4abb74337b97a9c4d044deee9"
+    },
+    {
+      "job": 3,
+      "advancement": 5,
+      "id": 495,
+      "sha256": "e9b2db7e9325c669b031fd251ed122c4c4b62b6c4ae4b23f96204a565f8a58c4"
+    },
+    {
+      "job": 3,
+      "advancement": 5,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 4,
+      "advancement": 1,
+      "id": 34,
+      "sha256": "1173744085c2096366f7e1b146ffa0463fc1a50b7bd1ce7cf2d78e86c0888f1f"
+    },
+    {
+      "job": 4,
+      "advancement": 1,
+      "id": 54,
+      "sha256": "17cc578c9e54beec250bbf1c815565de0bbd167b840d6857511e603e417182ff"
+    },
+    {
+      "job": 4,
+      "advancement": 1,
+      "id": 84,
+      "sha256": "3b9def9a2a7aa9072a3b593ab5572e23823a92a62baf2bba2a48732e574f67ef"
+    },
+    {
+      "job": 4,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "c2aac758e1a599977f92ac2fa9dc11b047b9b903828dbb0e9b4f9fa414dac2e9"
+    },
+    {
+      "job": 4,
+      "advancement": 1,
+      "id": 263,
+      "sha256": "978ef8d18ad352a83cf59388741ac95d55eb02e42b951ff1a35647ba41576c1a"
+    },
+    {
+      "job": 4,
+      "advancement": 1,
+      "id": 300,
+      "sha256": "bf45fab7c549479b7ce602b787ddddb60779337b224593a6a185a92e1cbf9c33"
+    },
+    {
+      "job": 4,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 4,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 4,
+      "advancement": 2,
+      "id": 29,
+      "sha256": "28d0270e3abc6f0e947801710477e084ca3407e899a8951ee060dff9c1f7b90a"
+    },
+    {
+      "job": 4,
+      "advancement": 2,
+      "id": 90,
+      "sha256": "9d7710dee0414d18f0873beedc51198b9ad7f5b39858bb964bd84e9952a649a0"
+    },
+    {
+      "job": 4,
+      "advancement": 2,
+      "id": 91,
+      "sha256": "c07c78304b6defd34d510b5548dbd57b463d133acdc7fc04e5e1eb4f94f3a9d1"
+    },
+    {
+      "job": 4,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "c2aac758e1a599977f92ac2fa9dc11b047b9b903828dbb0e9b4f9fa414dac2e9"
+    },
+    {
+      "job": 4,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 4,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 4,
+      "advancement": 3,
+      "id": 67,
+      "sha256": "fa51f4f601f26122d723fcd26ca51f56a9ffd5705420b965f3629d3a87ed7ba7"
+    },
+    {
+      "job": 4,
+      "advancement": 3,
+      "id": 68,
+      "sha256": "a6648770ac6795b1223a726e188fb70f97c72bf32a34f93bd013aba2af76e81e"
+    },
+    {
+      "job": 4,
+      "advancement": 3,
+      "id": 92,
+      "sha256": "c8908d618afc6d80209cd19741a357fa8fe53819cb39af7b946a1116472b8566"
+    },
+    {
+      "job": 4,
+      "advancement": 3,
+      "id": 93,
+      "sha256": "78ec500f65ecf7de62b362e3eacd4f2c12fffcc7efe424cda9a00ecb3162621e"
+    },
+    {
+      "job": 4,
+      "advancement": 3,
+      "id": 96,
+      "sha256": "4e2efe4d9cb23f28206a90252c4764f9f3290b2e0397b7f3ac5cb77a6aa9fc9d"
+    },
+    {
+      "job": 4,
+      "advancement": 3,
+      "id": 136,
+      "sha256": "335f79b2c6a7a748cc68cb6dbf55af9cb76283ce1027a177be9966e42bf6cea8"
+    },
+    {
+      "job": 4,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "c2aac758e1a599977f92ac2fa9dc11b047b9b903828dbb0e9b4f9fa414dac2e9"
+    },
+    {
+      "job": 4,
+      "advancement": 3,
+      "id": 222,
+      "sha256": "9380ca1b9f5cb2ffb66b9b4eb9f46c98dbcf3de30e62657b6d2f483e54751db0"
+    },
+    {
+      "job": 4,
+      "advancement": 3,
+      "id": 257,
+      "sha256": "6ef579a2dc48164a5ed4286bc969b1918da82609abaab92bfcda0da5d3f5cae6"
+    },
+    {
+      "job": 4,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "8d9f23d2ed5fccdb905c9eed49ebc7317061a14aa025b070bcbfb5c555e82433"
+    },
+    {
+      "job": 4,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 4,
+      "advancement": 4,
+      "id": 119,
+      "sha256": "8556e9ddc700e39aa47311df8b37a4aca3e9074c95febdcbf91585a64ed2b2d0"
+    },
+    {
+      "job": 4,
+      "advancement": 4,
+      "id": 120,
+      "sha256": "4c9edc98187184e696004d07016ff6dab613640eb2581f3d85dd4551cf66d298"
+    },
+    {
+      "job": 4,
+      "advancement": 4,
+      "id": 126,
+      "sha256": "0963bc348d757c8d13284bdd93bed0809573dfd4a5afeb948b267dc95637ada1"
+    },
+    {
+      "job": 4,
+      "advancement": 4,
+      "id": 135,
+      "sha256": "cdc11f0425d3c4b01ba3b16cf54dbcac3c29901c855cd90e51e38afa81c8d039"
+    },
+    {
+      "job": 4,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "c2aac758e1a599977f92ac2fa9dc11b047b9b903828dbb0e9b4f9fa414dac2e9"
+    },
+    {
+      "job": 4,
+      "advancement": 4,
+      "id": 252,
+      "sha256": "c3223e2fe0619f059e874a39f2819c84a59bccb02310e146ff4fb173a888abea"
+    },
+    {
+      "job": 4,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "4e57734db6886dcf549e72e9467ceb0ec974a51ccdffc3a8f04e1f75a12fe61d"
+    },
+    {
+      "job": 4,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 5,
+      "advancement": 1,
+      "id": 55,
+      "sha256": "1b20b746e2a8f08bfe063931ce47d8f96186a8bafb8c0fc1cd3e6b3c58f6677f"
+    },
+    {
+      "job": 5,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "1b38a5ffd9fec7af0f0f5ef80c87908514860ebb1c41887935bcaf73cdfe96b1"
+    },
+    {
+      "job": 5,
+      "advancement": 1,
+      "id": 233,
+      "sha256": "e08a926742bb42ac90c10f06439e331d0faa8d72451fb6b6873609a163c06294"
+    },
+    {
+      "job": 5,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 5,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 5,
+      "advancement": 2,
+      "id": 44,
+      "sha256": "38c5b1ddcee5b7a547ba7b7d0e8509163c385318186190fe4961b89deef5648b"
+    },
+    {
+      "job": 5,
+      "advancement": 2,
+      "id": 92,
+      "sha256": "a27e992c6f8a4606e8fcbfc840849176631814b9bf7de77c2909a17b54e18e58"
+    },
+    {
+      "job": 5,
+      "advancement": 2,
+      "id": 97,
+      "sha256": "a31c9f32264f0b930b0a85c8de2670b7dce0aa29b668ff663bb6e2b16a7aa8d2"
+    },
+    {
+      "job": 5,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "1b38a5ffd9fec7af0f0f5ef80c87908514860ebb1c41887935bcaf73cdfe96b1"
+    },
+    {
+      "job": 5,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 5,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 5,
+      "advancement": 3,
+      "id": 91,
+      "sha256": "7e9a818055cd90df38f2dd77f70be17a1fe72a056ed62b4acbbd1423e1cf2244"
+    },
+    {
+      "job": 5,
+      "advancement": 3,
+      "id": 96,
+      "sha256": "5525e9fe05fea6d7fa2dfa61cc4f472c3ce1b9167ab16a0bcda951bd8c97d594"
+    },
+    {
+      "job": 5,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "1b38a5ffd9fec7af0f0f5ef80c87908514860ebb1c41887935bcaf73cdfe96b1"
+    },
+    {
+      "job": 5,
+      "advancement": 3,
+      "id": 262,
+      "sha256": "cf8d8eb30fdb92f62b6efaf6dbce56b8c3a3267f5badbaa634da6511b448c8a4"
+    },
+    {
+      "job": 5,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "8d9f23d2ed5fccdb905c9eed49ebc7317061a14aa025b070bcbfb5c555e82433"
+    },
+    {
+      "job": 5,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 5,
+      "advancement": 4,
+      "id": 61,
+      "sha256": "849b7b7e184f526b4d0905786d5649565454a5f48690ed27a833f4d31b51433c"
+    },
+    {
+      "job": 5,
+      "advancement": 4,
+      "id": 98,
+      "sha256": "3838965222241b00b13f000caa9dc4137b9daddaf96b0006abe30d26bb5b8ce1"
+    },
+    {
+      "job": 5,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "1b38a5ffd9fec7af0f0f5ef80c87908514860ebb1c41887935bcaf73cdfe96b1"
+    },
+    {
+      "job": 5,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "4e57734db6886dcf549e72e9467ceb0ec974a51ccdffc3a8f04e1f75a12fe61d"
+    },
+    {
+      "job": 5,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 6,
+      "advancement": 1,
+      "id": 57,
+      "sha256": "4f81ba1f883fc600abf1934a7764d9fd826f3ff742c61aa55740e396bfecb25b"
+    },
+    {
+      "job": 6,
+      "advancement": 1,
+      "id": 61,
+      "sha256": "d24d9745de8ca115cbe826a0f2c4a4eac924c6921119675ee48ee6a7490ab695"
+    },
+    {
+      "job": 6,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "e6f7f5ef1c65ead8e74217f00a2ddb541f3b86cffb8cb4f12f311799674042b5"
+    },
+    {
+      "job": 6,
+      "advancement": 1,
+      "id": 277,
+      "sha256": "2485a642c8287949e140b3e63755363c2187b2f3df181c5ddb7e7f162d79095f"
+    },
+    {
+      "job": 6,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 6,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 6,
+      "advancement": 2,
+      "id": 59,
+      "sha256": "7e27d910beb6a56f1b2dc3991a4e45f948bee94dbef0dfc4610eea3e9751dc2a"
+    },
+    {
+      "job": 6,
+      "advancement": 2,
+      "id": 62,
+      "sha256": "f2f248a5c4bb6c212b66ad0a32eed5d35d08597ef490513439cfdc986021345f"
+    },
+    {
+      "job": 6,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "e6f7f5ef1c65ead8e74217f00a2ddb541f3b86cffb8cb4f12f311799674042b5"
+    },
+    {
+      "job": 6,
+      "advancement": 2,
+      "id": 261,
+      "sha256": "a4478cc8e2ae68dec94cbfabfb2c88cf52dc4fbb7883bd4bed1b4234e09bd76b"
+    },
+    {
+      "job": 6,
+      "advancement": 2,
+      "id": 262,
+      "sha256": "55ef248a56f1661dd280759241ef0c2a4dd8aa2421c3049593309d7d1d69c72b"
+    },
+    {
+      "job": 6,
+      "advancement": 2,
+      "id": 263,
+      "sha256": "210c9b057826305a26e01cf9a69127e24c28ccaa80c8a57dedec3c946d20cb73"
+    },
+    {
+      "job": 6,
+      "advancement": 2,
+      "id": 273,
+      "sha256": "35994c92dff0b5225ea0961ba53c2e583e87734d5bca755e905f81064163b29e"
+    },
+    {
+      "job": 6,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 6,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 6,
+      "advancement": 3,
+      "id": 63,
+      "sha256": "5cc6c36e9111ff2fefe4388fbedf07d36095f9bad1673ce07d82118e79fd06a8"
+    },
+    {
+      "job": 6,
+      "advancement": 3,
+      "id": 73,
+      "sha256": "d8c85a467a000a92f8b3f3d0b98dd2fdc5307a63b9fcd44d490d7fd0b965cfb7"
+    },
+    {
+      "job": 6,
+      "advancement": 3,
+      "id": 82,
+      "sha256": "774f17e0ec73bfe92e4ff9744d0253b162ecaf9a81740e57e6dc2d8a487f32cc"
+    },
+    {
+      "job": 6,
+      "advancement": 3,
+      "id": 97,
+      "sha256": "2cf21982b90208153ebbce03af58cb99f472d457f6cd86ab072a829090c8ecaa"
+    },
+    {
+      "job": 6,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "e6f7f5ef1c65ead8e74217f00a2ddb541f3b86cffb8cb4f12f311799674042b5"
+    },
+    {
+      "job": 6,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "8d9f23d2ed5fccdb905c9eed49ebc7317061a14aa025b070bcbfb5c555e82433"
+    },
+    {
+      "job": 6,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 6,
+      "advancement": 4,
+      "id": 64,
+      "sha256": "60cd84901ad7f7dcbed2fe5db79cbb2464ed349f3760a69fe17db2fac3668142"
+    },
+    {
+      "job": 6,
+      "advancement": 4,
+      "id": 114,
+      "sha256": "de3fc45b534e98137e555f1853e50894425d9bd4bb924de466868bd0b77d97e3"
+    },
+    {
+      "job": 6,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "e6f7f5ef1c65ead8e74217f00a2ddb541f3b86cffb8cb4f12f311799674042b5"
+    },
+    {
+      "job": 6,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "899e591db6a1916ff55d305fc88a866efa0727d9389b049820314b8deed1f38e"
+    },
+    {
+      "job": 6,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 7,
+      "advancement": 1,
+      "id": 29,
+      "sha256": "06754dcb22ec10fd62d56c94f013bc665f1a46dbffad5baec41db7be2b9649e9"
+    },
+    {
+      "job": 7,
+      "advancement": 1,
+      "id": 35,
+      "sha256": "11799fb0c94ce37323957b4a56e5b3cb1868d3be988d3ed177f8f60c3e636103"
+    },
+    {
+      "job": 7,
+      "advancement": 1,
+      "id": 67,
+      "sha256": "c8ae996db7dc6b770d3584afb0e248a171d5a975e078abcb4e28f70d46cfe421"
+    },
+    {
+      "job": 7,
+      "advancement": 1,
+      "id": 97,
+      "sha256": "bc3c84c8844257f61e0e3bc05c1ff40f36ad545f8748740724fb3a151167c4bc"
+    },
+    {
+      "job": 7,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "47c21ca8b9c2310c690239087f370ac74fb12d7fe4baa04034d9261a60a8b51a"
+    },
+    {
+      "job": 7,
+      "advancement": 1,
+      "id": 242,
+      "sha256": "21346dc06c592873541d3518910d36194971624d1ebb9b7cde3bad967ecbf781"
+    },
+    {
+      "job": 7,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 7,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 7,
+      "advancement": 2,
+      "id": 41,
+      "sha256": "e6501aa987cc6f3d06a0edb35897ae8a03826bce086789d5938e5600784e9981"
+    },
+    {
+      "job": 7,
+      "advancement": 2,
+      "id": 56,
+      "sha256": "9e2d062e5c99a9d63f1e9b77ad624549986a766f0ea421b0c5ad020d4bc86c91"
+    },
+    {
+      "job": 7,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "47c21ca8b9c2310c690239087f370ac74fb12d7fe4baa04034d9261a60a8b51a"
+    },
+    {
+      "job": 7,
+      "advancement": 2,
+      "id": 281,
+      "sha256": "8bfec811ad81e198e156c773c2ae233a5452da4db6aa4cdcbbf7fe9693995995"
+    },
+    {
+      "job": 7,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 7,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 7,
+      "advancement": 3,
+      "id": 32,
+      "sha256": "21c6c67065451aad30e4929201a120dc0afa1aa2c6fe6f382e8d3f3cc2cdc5e9"
+    },
+    {
+      "job": 7,
+      "advancement": 3,
+      "id": 33,
+      "sha256": "7ec8b1c08d365254140cbef23ebca29de0e43ef134302938609828f6006a6ff1"
+    },
+    {
+      "job": 7,
+      "advancement": 3,
+      "id": 73,
+      "sha256": "8d91a2f29ecd20f72f4ff0211b96ef0211b25289bd114df4267cacdaac5268ef"
+    },
+    {
+      "job": 7,
+      "advancement": 3,
+      "id": 105,
+      "sha256": "8f21110a02343232fcedc9d0cabc653946054c812e267b93a247cd418ba70304"
+    },
+    {
+      "job": 7,
+      "advancement": 3,
+      "id": 110,
+      "sha256": "8789c849a9eb050527a221dd8789079c4e4080a76c516fe4768b8bffdf04c8d4"
+    },
+    {
+      "job": 7,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "47c21ca8b9c2310c690239087f370ac74fb12d7fe4baa04034d9261a60a8b51a"
+    },
+    {
+      "job": 7,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "8d9f23d2ed5fccdb905c9eed49ebc7317061a14aa025b070bcbfb5c555e82433"
+    },
+    {
+      "job": 7,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 7,
+      "advancement": 4,
+      "id": 55,
+      "sha256": "80f9ff0fd920987120f9bc102ac2002012e40bd132d939255572960fe2d47d3b"
+    },
+    {
+      "job": 7,
+      "advancement": 4,
+      "id": 57,
+      "sha256": "f87bef34ed651a2d6d7e505838f0c760ddf4d57b4b2d625becc05fd3e36ebed4"
+    },
+    {
+      "job": 7,
+      "advancement": 4,
+      "id": 63,
+      "sha256": "c488cd3a7dc4f7048025adee181968ee50be6ecea8cb54c09e4445a634d13d2c"
+    },
+    {
+      "job": 7,
+      "advancement": 4,
+      "id": 64,
+      "sha256": "9cf7e1ae0d4cee99a339cb0ba5a21d756d9c751101802eacff4b0987b78d9ddf"
+    },
+    {
+      "job": 7,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "47c21ca8b9c2310c690239087f370ac74fb12d7fe4baa04034d9261a60a8b51a"
+    },
+    {
+      "job": 7,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "10d2637d52f526b177ddd5644b4576fac2e3e5110baec6bdb5168a4b91faa399"
+    },
+    {
+      "job": 7,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 8,
+      "advancement": 1,
+      "id": 36,
+      "sha256": "5848ea9c19293fdbf0f85f4099d976a41ede4169c125e49336ed4d7da5e2c157"
+    },
+    {
+      "job": 8,
+      "advancement": 1,
+      "id": 49,
+      "sha256": "58392bd9fe4100235039d3305b241d591e4f66a4dd94c9a12822a2440fa5464b"
+    },
+    {
+      "job": 8,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "f0d2ca0958f7769b0181901c04c894f466756de4bd3c54f94a7bf59a98490902"
+    },
+    {
+      "job": 8,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 8,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 8,
+      "advancement": 2,
+      "id": 35,
+      "sha256": "1165b35eb137640f40c39397085005642a9f7f816bc25f8fa83ff39022b13255"
+    },
+    {
+      "job": 8,
+      "advancement": 2,
+      "id": 37,
+      "sha256": "cbd4e1350db2860245619620b08602934344eb9f37b9619e1482457e27e859fd"
+    },
+    {
+      "job": 8,
+      "advancement": 2,
+      "id": 48,
+      "sha256": "41d55fddc1306d20a272f3574107be3e8f660b89cb3da848f0222485b2f7a699"
+    },
+    {
+      "job": 8,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "f0d2ca0958f7769b0181901c04c894f466756de4bd3c54f94a7bf59a98490902"
+    },
+    {
+      "job": 8,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "500ea265637bc1a92981d1e10c603cd750f01260caf773c56b139a64244035ba"
+    },
+    {
+      "job": 8,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 8,
+      "advancement": 3,
+      "id": 112,
+      "sha256": "25ab54df501f428ff3a16b222ad3b90bb36728692a2e5bd4e6399f8dcbf46aca"
+    },
+    {
+      "job": 8,
+      "advancement": 3,
+      "id": 114,
+      "sha256": "a0d9bb97134dc20f8727cd9fe0991240c078d6cded7bb522e1428a54735738a4"
+    },
+    {
+      "job": 8,
+      "advancement": 3,
+      "id": 127,
+      "sha256": "f8f8b70c6e7e94afd818134c28d6e6339a8f592832b30879052c2ed000415e30"
+    },
+    {
+      "job": 8,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "f0d2ca0958f7769b0181901c04c894f466756de4bd3c54f94a7bf59a98490902"
+    },
+    {
+      "job": 8,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "d918e55c3ea377be846920da9651d1edaca7201dee39ff1c3edc58c923234dae"
+    },
+    {
+      "job": 8,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 8,
+      "advancement": 4,
+      "id": 71,
+      "sha256": "352ecbcc2fd0fe36244d36332a743067a4dfeb38c82bc63a11feb28b15d0c5dc"
+    },
+    {
+      "job": 8,
+      "advancement": 4,
+      "id": 82,
+      "sha256": "b18eef464dc766aaf209d98e8b768df64050f8d30071eadf96a6b46b86198442"
+    },
+    {
+      "job": 8,
+      "advancement": 4,
+      "id": 131,
+      "sha256": "6d287e926c28429213155512a48ad61902af0f2427a9e208a7ea6053f67896be"
+    },
+    {
+      "job": 8,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "f0d2ca0958f7769b0181901c04c894f466756de4bd3c54f94a7bf59a98490902"
+    },
+    {
+      "job": 8,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "eae71c6465f12a22e7c24101fb2760ef6aaa723ecdf66df09d9f44e48a9b5b22"
+    },
+    {
+      "job": 8,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 8,
+      "advancement": 5,
+      "id": 88,
+      "sha256": "bb8b4c6c46163c41be1b013a5cced9dd887f75250863ccb9cc5d479a7694a7cf"
+    },
+    {
+      "job": 8,
+      "advancement": 5,
+      "id": 89,
+      "sha256": "357e13e8e896cda0c070bc5a4c43cadfe65c76c7d46aca3e6080258316dcd161"
+    },
+    {
+      "job": 8,
+      "advancement": 5,
+      "id": 91,
+      "sha256": "97d1f38fea0ead03d98db6fd5393e13a959f7126f5401110bd242d9df86657d6"
+    },
+    {
+      "job": 8,
+      "advancement": 5,
+      "id": 108,
+      "sha256": "e38ea67457880aef8d318cdd1d66d229e18981adf07b1406af0dbebeae6ad4e7"
+    },
+    {
+      "job": 8,
+      "advancement": 5,
+      "id": 132,
+      "sha256": "1844e0de9e35707abda06210a6f237c5297dfca4d3f3dd35a3e06e900bcc8995"
+    },
+    {
+      "job": 8,
+      "advancement": 5,
+      "id": 197,
+      "sha256": "f0d2ca0958f7769b0181901c04c894f466756de4bd3c54f94a7bf59a98490902"
+    },
+    {
+      "job": 8,
+      "advancement": 5,
+      "id": 495,
+      "sha256": "586126ad1eea2b6b6860d08bf6182a63dfc89323c9495794ffbe8f946649624f"
+    },
+    {
+      "job": 8,
+      "advancement": 5,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 9,
+      "advancement": 0,
+      "id": 263,
+      "sha256": "a09add0c8bb204415eed030aacf57ec7d56efe2e1e15bf90b3fbee9aa122409e"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 251,
+      "sha256": "8f598bec35f83855a94030af0ae17e230d731011558ed0d319404066ffaaf76e"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 252,
+      "sha256": "6cfbaaa9465b861e656c0996ca0cff8f1618d767c92742a0975b6390a026d43e"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 253,
+      "sha256": "ea9bf2c83d1a7977929fe49d073b8d7d645d6cc3b78e5187e4c7c47ce38923e2"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 255,
+      "sha256": "c888fe5bd73bc4ee269130e6aa66f2c8e41c16795b8d52e78b14d36b4d6b81c9"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 257,
+      "sha256": "e5aaf2ee26ba698fc027994395057578ba17be164851a1e41c837b1cdcee01ed"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 259,
+      "sha256": "17fed1d41df7610720ef30d038aa846a4f5df03314e98c53130eedd5d198ce0d"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 261,
+      "sha256": "189d9635ff89c93b8a1a522fa6dab1e10f9bd99cb046579dbadff8537bffcee7"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 265,
+      "sha256": "28a4ecba91a5431263a13d3be98eadca043896ec2867d6a7ddd75afb917a1eb5"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 268,
+      "sha256": "3f50773cbef1c3180763a608b0f82084797149d056af0c535fa9b002d0f1473f"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 276,
+      "sha256": "5ca89d96f6214f8e9c3cce52f58a70cfb7b5989f90c9297729387d5c50741bb3"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 408,
+      "sha256": "24ec0cb1788035069358799c32dc6ffb987d50fc23615c4cb0ebfb11b07d0d63"
+    },
+    {
+      "job": 10,
+      "advancement": 0,
+      "id": 410,
+      "sha256": "275ea0eab8a801643c44bcbab5d0e139929b62ec802c1235e474e8105a8e4a6a"
+    },
+    {
+      "job": 11,
+      "advancement": 1,
+      "id": 16,
+      "sha256": "6aec7c7a8b00f21d02188e7e0926a28cebaf9cc934a2d64e33b5e2a12be087c4"
+    },
+    {
+      "job": 11,
+      "advancement": 1,
+      "id": 22,
+      "sha256": "399f9bddde7452f6d17e9815b77cc7ee8fc19bc99d22584bbc3ed52b819d0817"
+    },
+    {
+      "job": 11,
+      "advancement": 1,
+      "id": 54,
+      "sha256": "5f48b0c00bedb1d88f06c21878cac9942ce3da6616def65226230e968d5b5605"
+    },
+    {
+      "job": 11,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "896bd25a1e703fe66955418405be9acd9c6a75f72260ddb20ade42ed4d823d35"
+    },
+    {
+      "job": 11,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 11,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 11,
+      "advancement": 2,
+      "id": 24,
+      "sha256": "1a564d39f33278805140c4c35ef16028c93022a770503adb29c7b8f83b8bb1f8"
+    },
+    {
+      "job": 11,
+      "advancement": 2,
+      "id": 74,
+      "sha256": "1b102c730a50dc2387a0f25dd0f700ed494fad82e4e799baf069d1be84d1c201"
+    },
+    {
+      "job": 11,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "896bd25a1e703fe66955418405be9acd9c6a75f72260ddb20ade42ed4d823d35"
+    },
+    {
+      "job": 11,
+      "advancement": 2,
+      "id": 198,
+      "sha256": "86264915fa5ee6036264aac2701d00654cf590b7a97c7225d3f5fbe9304317bc"
+    },
+    {
+      "job": 11,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 11,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 11,
+      "advancement": 3,
+      "id": 19,
+      "sha256": "edc15df035b67eb45913674207c56d669f3e8dba91e352a6b9f88211d943552a"
+    },
+    {
+      "job": 11,
+      "advancement": 3,
+      "id": 23,
+      "sha256": "99408dbc9058caec3db0a48eb23d587ba6510a9d033ddf6b01e5ce08429371e9"
+    },
+    {
+      "job": 11,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "896bd25a1e703fe66955418405be9acd9c6a75f72260ddb20ade42ed4d823d35"
+    },
+    {
+      "job": 11,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "8d9f23d2ed5fccdb905c9eed49ebc7317061a14aa025b070bcbfb5c555e82433"
+    },
+    {
+      "job": 11,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 11,
+      "advancement": 4,
+      "id": 25,
+      "sha256": "4ebd30f29657f811a0dc03d9187b5f9cac3bdb227d0e772f8beeed29f6292fb8"
+    },
+    {
+      "job": 11,
+      "advancement": 4,
+      "id": 73,
+      "sha256": "08e861e8b49b9192a589248d68701ac33d2475aaff511514d4ecf6075bece3f2"
+    },
+    {
+      "job": 11,
+      "advancement": 4,
+      "id": 81,
+      "sha256": "ce0bd6c18880d48798235659c73cd062af7428ebb86fef065c62f0fdc0ee91d6"
+    },
+    {
+      "job": 11,
+      "advancement": 4,
+      "id": 83,
+      "sha256": "637c727dfe2c61ca1999d7b5255e079c22889e5ba840b1a5cb63017cc697f3f8"
+    },
+    {
+      "job": 11,
+      "advancement": 4,
+      "id": 95,
+      "sha256": "74707449be668b9d72f63e3a5dbe3dcb309e897918e777efa1ef740c112a9768"
+    },
+    {
+      "job": 11,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "896bd25a1e703fe66955418405be9acd9c6a75f72260ddb20ade42ed4d823d35"
+    },
+    {
+      "job": 11,
+      "advancement": 4,
+      "id": 251,
+      "sha256": "eb532379a3a92d2e53d6ad5ae10de230401c30697dd0e7852f8ed4bff69604aa"
+    },
+    {
+      "job": 11,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "899e591db6a1916ff55d305fc88a866efa0727d9389b049820314b8deed1f38e"
+    },
+    {
+      "job": 11,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 11,
+      "advancement": 5,
+      "id": 272,
+      "sha256": "d05f8f2d69057e2698b2f42f1ecd22924a3fda4006674a049ecf777eb5bcb704"
+    },
+    {
+      "job": 11,
+      "advancement": 5,
+      "id": 273,
+      "sha256": "57188abe0f7334f2889e202d679bc80f4701d9e4daad74ee7b76eadaf879fda8"
+    },
+    {
+      "job": 11,
+      "advancement": 5,
+      "id": 291,
+      "sha256": "09a2c1070d866e929b40304b070f21a0437e132178b407e73a0e2b4b2e9df2bc"
+    },
+    {
+      "job": 11,
+      "advancement": 5,
+      "id": 495,
+      "sha256": "586126ad1eea2b6b6860d08bf6182a63dfc89323c9495794ffbe8f946649624f"
+    },
+    {
+      "job": 11,
+      "advancement": 5,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 12,
+      "advancement": 1,
+      "id": 13,
+      "sha256": "04d4f61b4949c8017bb1b2a3a78f3c89deb13034c4c662c409fd5ab695eda715"
+    },
+    {
+      "job": 12,
+      "advancement": 1,
+      "id": 22,
+      "sha256": "1054db2e2718b4b648d947903fc03997c7d9efd96b081dd584ca96dc87c0ae0b"
+    },
+    {
+      "job": 12,
+      "advancement": 1,
+      "id": 39,
+      "sha256": "b44ceb745126c65e88089c103f7cde201629ea0fed3dee26340bce3f38a49386"
+    },
+    {
+      "job": 12,
+      "advancement": 1,
+      "id": 51,
+      "sha256": "19d1c56d79f78d0c76fed46710bf8df79d5859cb6a4d771a1104f1714011e5ce"
+    },
+    {
+      "job": 12,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "c696e66616b4b4e3a198a620790965e30dd3a1dd75e01efc19c9ceadf7d584c6"
+    },
+    {
+      "job": 12,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 12,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 13,
+      "sha256": "04d4f61b4949c8017bb1b2a3a78f3c89deb13034c4c662c409fd5ab695eda715"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 61,
+      "sha256": "e17cb0daa74578185de53e0ad2b35caead065cc2a1d5668d4499a5880305ce53"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 62,
+      "sha256": "32289583aca7f5237639cb2cac0d8adead39edac40f83bce2e50f29b55872898"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 73,
+      "sha256": "e2cfa027528cf496d322e52e3db8b72e4006adcfdc4809abf52651e0c8a3cd3e"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 76,
+      "sha256": "5de3944176bb47b4a3bfa0c013e85529110a6eac352e82b86eb19ada03f1a4ba"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 77,
+      "sha256": "8b7671748971a20f494ab37c20e0358b29983ba239d66e4a25b02215066bd87c"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 82,
+      "sha256": "1df730b1048999f92f11f43e4b67290ecad4883600dc1d2090785fb23589a319"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 89,
+      "sha256": "c525a6089fb1f765e0b8ab4a3e871133210ff8e518a1a49b7c95df1402d35192"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 90,
+      "sha256": "7fd9e0d78a0edd8fc5365f88abe15ae960afe2f08fa082ff4e18616ee4107fb6"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "c696e66616b4b4e3a198a620790965e30dd3a1dd75e01efc19c9ceadf7d584c6"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 12,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 12,
+      "advancement": 3,
+      "id": 121,
+      "sha256": "30cc3c9817dddb7a3e24a5cbd724aaa5e9c42742ddc9fc8e8e1028d58019ffa8"
+    },
+    {
+      "job": 12,
+      "advancement": 3,
+      "id": 147,
+      "sha256": "c364bc3c56715c47471eee1f87afd0fddbdf113727e7f00bc27fe953cb7f1abb"
+    },
+    {
+      "job": 12,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "c696e66616b4b4e3a198a620790965e30dd3a1dd75e01efc19c9ceadf7d584c6"
+    },
+    {
+      "job": 12,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "8d9f23d2ed5fccdb905c9eed49ebc7317061a14aa025b070bcbfb5c555e82433"
+    },
+    {
+      "job": 12,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 12,
+      "advancement": 4,
+      "id": 125,
+      "sha256": "80beebe11fe0114ea8e5d2080b25f6721c7e180de8434b709da6682791bd9feb"
+    },
+    {
+      "job": 12,
+      "advancement": 4,
+      "id": 126,
+      "sha256": "10458e54f932827264e6b85c85359d7d5e4f78bd6f4d3f9fd35fc8655733184f"
+    },
+    {
+      "job": 12,
+      "advancement": 4,
+      "id": 128,
+      "sha256": "7de4851603b3507b3510ca2f7269d8a50b45340501a3837156158c8699ed83a3"
+    },
+    {
+      "job": 12,
+      "advancement": 4,
+      "id": 144,
+      "sha256": "e8938e3bc46bc7a1c3baaa7dd75b6a7a1d6931dc0b875eacc15dd9c3ddd52026"
+    },
+    {
+      "job": 12,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "c696e66616b4b4e3a198a620790965e30dd3a1dd75e01efc19c9ceadf7d584c6"
+    },
+    {
+      "job": 12,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "899e591db6a1916ff55d305fc88a866efa0727d9389b049820314b8deed1f38e"
+    },
+    {
+      "job": 12,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 13,
+      "advancement": 1,
+      "id": 40,
+      "sha256": "e3a974be59bc5f6c29c8abb401647879584d8465d9c0b10fa793df6865a0f01d"
+    },
+    {
+      "job": 13,
+      "advancement": 1,
+      "id": 52,
+      "sha256": "d4c6c816efcc4576cc8f39a26cc2cdca0d20b1fee0a200918848110ba497e6d6"
+    },
+    {
+      "job": 13,
+      "advancement": 1,
+      "id": 58,
+      "sha256": "9cd3335e1e91fa8f8cb9a0dee8f48ce6a165f2497cd235337f3bbb1a55b68fea"
+    },
+    {
+      "job": 13,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "dd6ff4c2ea18ce914da8d0331ab7b79ea4406fae9051e69ebc2b4c2d56b5f5ed"
+    },
+    {
+      "job": 13,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 13,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 13,
+      "advancement": 2,
+      "id": 21,
+      "sha256": "ea3d7edf3bf89672320355cc05ba22e8fa2fb0b834ad0f75c424ee826a2be1fa"
+    },
+    {
+      "job": 13,
+      "advancement": 2,
+      "id": 24,
+      "sha256": "3460655589d6e2204d914de7fde8c04e149f4af561412715760020987e134812"
+    },
+    {
+      "job": 13,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "dd6ff4c2ea18ce914da8d0331ab7b79ea4406fae9051e69ebc2b4c2d56b5f5ed"
+    },
+    {
+      "job": 13,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 13,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 13,
+      "advancement": 3,
+      "id": 69,
+      "sha256": "09f7aa7c251ea1a51cf7f9ddc97408889f932179ff16483e252c49534c5e3a98"
+    },
+    {
+      "job": 13,
+      "advancement": 3,
+      "id": 70,
+      "sha256": "24bf42d688ddbce8a4489b9dffbacb89e4d49ec787b3a984133f884c737d9257"
+    },
+    {
+      "job": 13,
+      "advancement": 3,
+      "id": 86,
+      "sha256": "17d74674e045d4e94c731a8a0c5c907ddf982b13ca2d6f72188c980287d55264"
+    },
+    {
+      "job": 13,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "dd6ff4c2ea18ce914da8d0331ab7b79ea4406fae9051e69ebc2b4c2d56b5f5ed"
+    },
+    {
+      "job": 13,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "7af9c1fd701eb1c2ef604e74093c1174181775b73f29847fcddcbde11da76364"
+    },
+    {
+      "job": 13,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 13,
+      "advancement": 4,
+      "id": 87,
+      "sha256": "dec313584b485ebca82f48e339cf0d21e3c4ef7f917eaf86c969d27b4311bf67"
+    },
+    {
+      "job": 13,
+      "advancement": 4,
+      "id": 89,
+      "sha256": "79103643d103bffbc9159755b1ef26a60abc766b357a3d00da192bb56cdd7ea7"
+    },
+    {
+      "job": 13,
+      "advancement": 4,
+      "id": 103,
+      "sha256": "126bab2c0253336226749e4805fcbbe8dcd05d8305e8486affb6494cc995a145"
+    },
+    {
+      "job": 13,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "dd6ff4c2ea18ce914da8d0331ab7b79ea4406fae9051e69ebc2b4c2d56b5f5ed"
+    },
+    {
+      "job": 13,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "03c4247ea771a8b974ce3c9fa18f2f25f0abbae4e38bdd546f810b290ef112c6"
+    },
+    {
+      "job": 13,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 14,
+      "advancement": 1,
+      "id": 13,
+      "sha256": "2a51c79edf01a35dd2fefeb4ab4a37b3c3c054c6a7b6c4d5fba3530a37466119"
+    },
+    {
+      "job": 14,
+      "advancement": 1,
+      "id": 18,
+      "sha256": "259d8b2493d55425d144c9f421a2d89a2b7f412f899d5798654132ae50d04b30"
+    },
+    {
+      "job": 14,
+      "advancement": 1,
+      "id": 19,
+      "sha256": "640f9e11932983fb58be85c35311e1a07f8683911a4c58c1176fed47d9f42d75"
+    },
+    {
+      "job": 14,
+      "advancement": 1,
+      "id": 33,
+      "sha256": "bf3b696db8f9c653a1f1f7c1ed98540180685d470cb99b10c063c870d9ab36ac"
+    },
+    {
+      "job": 14,
+      "advancement": 1,
+      "id": 107,
+      "sha256": "c68dafb3342e8a3cce294560068e02969ed1aa406702ff88c9792acce51bfdee"
+    },
+    {
+      "job": 14,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "efb19538f3e5323d092f10f29226013ea749a3c92cd6a78f5120e045e27a1d09"
+    },
+    {
+      "job": 14,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 14,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 14,
+      "advancement": 2,
+      "id": 37,
+      "sha256": "73f4628cccdd1a2332e4b52bd944e51d896734e9ee4f97f8a8af01b2ed58187f"
+    },
+    {
+      "job": 14,
+      "advancement": 2,
+      "id": 51,
+      "sha256": "60fe9038df12fa394e259e877ae3508cfead8cb9f8c9eefd6436f5007a8df804"
+    },
+    {
+      "job": 14,
+      "advancement": 2,
+      "id": 86,
+      "sha256": "4fd7a10a2f2ef97ca27241324abd970567928a07eefd9d83bb3f9f50e5dbad77"
+    },
+    {
+      "job": 14,
+      "advancement": 2,
+      "id": 88,
+      "sha256": "9bb211723de9bf563f8d44371c9cbda0c0c78826de6fd8b7471c1fe1316a1892"
+    },
+    {
+      "job": 14,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "efb19538f3e5323d092f10f29226013ea749a3c92cd6a78f5120e045e27a1d09"
+    },
+    {
+      "job": 14,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 14,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 14,
+      "advancement": 3,
+      "id": 54,
+      "sha256": "9d3725858f81f9f9d0c453e2fbee8698ddd22fb4cf14a037dc128ebaaeae1654"
+    },
+    {
+      "job": 14,
+      "advancement": 3,
+      "id": 64,
+      "sha256": "a8e76153619ce4597d335ea877a45ccd0b027885d09c76f5c22fa348c92ddf06"
+    },
+    {
+      "job": 14,
+      "advancement": 3,
+      "id": 84,
+      "sha256": "02ae717869b2cd9dd180d1a5b58df5057334b9d4a675817c5a058e54ed8a48c0"
+    },
+    {
+      "job": 14,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "efb19538f3e5323d092f10f29226013ea749a3c92cd6a78f5120e045e27a1d09"
+    },
+    {
+      "job": 14,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "5ed2296dfd6febd9fb362fadd95ab111e44c817c062403aae09482fd58e81433"
+    },
+    {
+      "job": 14,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 14,
+      "advancement": 4,
+      "id": 77,
+      "sha256": "5be6a93093c5bde6d1d559e0c5e5f820aded230dae3048d0eaf47c97c29100a2"
+    },
+    {
+      "job": 14,
+      "advancement": 4,
+      "id": 85,
+      "sha256": "4d4c7875139db743e95fe0ed80905085d61b9f97b5a9e93dccb3f0386f446937"
+    },
+    {
+      "job": 14,
+      "advancement": 4,
+      "id": 108,
+      "sha256": "c92f55b2c5a36a0608e3664b4715235d9682b5e85fd0102f1236ce3edbbd6e2c"
+    },
+    {
+      "job": 14,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "efb19538f3e5323d092f10f29226013ea749a3c92cd6a78f5120e045e27a1d09"
+    },
+    {
+      "job": 14,
+      "advancement": 4,
+      "id": 259,
+      "sha256": "b3eec4da7fa73a7c5aa7e7ad6cedf05dd399808c940d4d68f30c98462690d79d"
+    },
+    {
+      "job": 14,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "899e591db6a1916ff55d305fc88a866efa0727d9389b049820314b8deed1f38e"
+    },
+    {
+      "job": 14,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 15,
+      "advancement": 1,
+      "id": 55,
+      "sha256": "c8035f8759d182a800543ae92124019bb13640c8a2e28a1fd3274f1e2b13e806"
+    },
+    {
+      "job": 15,
+      "advancement": 1,
+      "id": 56,
+      "sha256": "9b29f130a68d8c49257fe1663689f3cf8ebb247a476d4e575dca1604c0669954"
+    },
+    {
+      "job": 15,
+      "advancement": 1,
+      "id": 72,
+      "sha256": "ee135bd3d7d7d0b9138b957b03741d9a91de400e506994a6815af24f4d4e6484"
+    },
+    {
+      "job": 15,
+      "advancement": 1,
+      "id": 197,
+      "sha256": "ef3c1ca11d9f416c34b0d583c44bc7c3334ddd0552b2742a43ae889a9aeba908"
+    },
+    {
+      "job": 15,
+      "advancement": 1,
+      "id": 491,
+      "sha256": "21a87b31a0f8e7abff357c630395e545efd8d9291fefb42891fd65aa4f5a9c95"
+    },
+    {
+      "job": 15,
+      "advancement": 1,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 15,
+      "advancement": 2,
+      "id": 12,
+      "sha256": "b7544fe75f46eb7bf857285a88e6248efb3921bcd557c22ce282af38050d55bc"
+    },
+    {
+      "job": 15,
+      "advancement": 2,
+      "id": 47,
+      "sha256": "e7d0c82b7c05870a50d5821d4f0ba094202d190e1c6df4970a8149cb18e123e0"
+    },
+    {
+      "job": 15,
+      "advancement": 2,
+      "id": 197,
+      "sha256": "ef3c1ca11d9f416c34b0d583c44bc7c3334ddd0552b2742a43ae889a9aeba908"
+    },
+    {
+      "job": 15,
+      "advancement": 2,
+      "id": 492,
+      "sha256": "c804360f808c713681192b528636c3a971c8956ce6822116f2ef18cf25bc06fe"
+    },
+    {
+      "job": 15,
+      "advancement": 2,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 15,
+      "advancement": 3,
+      "id": 19,
+      "sha256": "ae37ebe45eec3488b40bc6561d470c3d95187def59e93ada1de0a19b3c84f6e6"
+    },
+    {
+      "job": 15,
+      "advancement": 3,
+      "id": 20,
+      "sha256": "0dc3dfa68bd6ee54940e28d8bacd873a8ddcdd70e51b4aa80a00b3c6b18f1f5d"
+    },
+    {
+      "job": 15,
+      "advancement": 3,
+      "id": 34,
+      "sha256": "ae36a491266563c939e48b4ccdc6a7a84ef23548590df771ab446de142f30192"
+    },
+    {
+      "job": 15,
+      "advancement": 3,
+      "id": 197,
+      "sha256": "ef3c1ca11d9f416c34b0d583c44bc7c3334ddd0552b2742a43ae889a9aeba908"
+    },
+    {
+      "job": 15,
+      "advancement": 3,
+      "id": 493,
+      "sha256": "8d9f23d2ed5fccdb905c9eed49ebc7317061a14aa025b070bcbfb5c555e82433"
+    },
+    {
+      "job": 15,
+      "advancement": 3,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    },
+    {
+      "job": 15,
+      "advancement": 4,
+      "id": 79,
+      "sha256": "bb6e95eae3b42e8623ad3fa82d36113bb05b602f014dd2a13ccf5d3fff51b51c"
+    },
+    {
+      "job": 15,
+      "advancement": 4,
+      "id": 80,
+      "sha256": "296452c0a23cdc4917a1448710e6d55867c0f7f95f122474f1dd643ae8f041ae"
+    },
+    {
+      "job": 15,
+      "advancement": 4,
+      "id": 94,
+      "sha256": "15e21915da3acfdfbed057de306fbc66b113312924712f757625c8724ab4c115"
+    },
+    {
+      "job": 15,
+      "advancement": 4,
+      "id": 197,
+      "sha256": "ef3c1ca11d9f416c34b0d583c44bc7c3334ddd0552b2742a43ae889a9aeba908"
+    },
+    {
+      "job": 15,
+      "advancement": 4,
+      "id": 494,
+      "sha256": "899e591db6a1916ff55d305fc88a866efa0727d9389b049820314b8deed1f38e"
+    },
+    {
+      "job": 15,
+      "advancement": 4,
+      "id": 501,
+      "sha256": "adf32af3cadda67248587f8a495d037d1b01f3774684133eb23cfde1f7aaf7a5"
+    }
+  ]
+}

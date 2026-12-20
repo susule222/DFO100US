@@ -53,6 +53,14 @@ func TestPremiumDirectEveryListing(t *testing.T) {
 			if len(bag.Items) != 0 || json.Unmarshal(delivery, &ds) != nil || len(ds) != 1 || ds[0].ContractKind != term.Kind || ds[0].Days != term.Days || ds[0].Slot != nil {
 				t.Fatalf("wrong activation %d", id)
 			}
+		} else if step, ok := characterSlotExpandStep(l.Template); ok {
+			var ds []struct {
+				Expand int  `json:"character_slot_expand"`
+				Slot   *int `json:"slot"`
+			}
+			if len(bag.Items) != 0 || json.Unmarshal(delivery, &ds) != nil || len(ds) != 1 || ds[0].Expand != step || ds[0].Slot != nil {
+				t.Fatalf("wrong character slot activation %d: items=%d delivery=%s", id, len(bag.Items), delivery)
+			}
 		} else if len(bag.Items) != 1 || bag.Items[0].Template != l.Template || bag.Items[0].Amount != 1 {
 			t.Fatalf("wrong delivery %d", id)
 		}
@@ -317,8 +325,8 @@ func TestMileageShopOrdersDeliveryAndBalances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bag.Items) != 1 || bag.Items[0].Template != 590704678 {
-		t.Fatalf("expected 590704678 in bag.Items, got %+v", bag.Items)
+	if len(bag.Items) != 1 || bag.Items[0].Template != 590701345 || bag.Items[0].Amount != 1 {
+		t.Fatalf("expected unwrapped 590701345 x1 in bag.Items, got %+v", bag.Items)
 	}
 	if len(bag.CreatureItems) != 1 || bag.CreatureItems[0].Template != 25 {
 		t.Fatalf("expected template 25 in bag.CreatureItems, got %+v", bag.CreatureItems)
@@ -433,7 +441,7 @@ func TestMileageShopAllPageItemsAvatarsAndMultiCart(t *testing.T) {
 	for _, it := range bagAfterItems.Items {
 		gotTemplates[it.Template] = true
 	}
-	for _, wantTpl := range []uint32{10326026, 10307645, 10307650, 10316413, 10316414, 50020670} {
+	for _, wantTpl := range []uint32{10325991, 10307645, 10307650, 10316617, 10316618, 50020670} {
 		if !gotTemplates[wantTpl] {
 			t.Fatalf("missing Page 2 delivered template %d in bag.Items", wantTpl)
 		}

@@ -566,7 +566,7 @@ func (s *Store) enqueueLegacyPassClaims(ctx context.Context, flow LegacyPassFlow
 	track, level uint32, prepare func(events.LegacyPassProgress) error,
 ) (out []LegacyPassRewardMail, created int, err error) {
 	blitz := flow.Rules.Event == 802
-	if (!blitz && flow.Rules.Event != 516) || track > 2 || (track == 2 && (blitz || level != 0)) {
+	if (!blitz && flow.Rules.Event != 516) || track > 2 || (track == 2 && blitz) {
 		return nil, 0, events.ErrLegacyPassClaim
 	}
 	scope, key, _, err := legacyPassMailScope(flow, account, actor, now, track, 1)

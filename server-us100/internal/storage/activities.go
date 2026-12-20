@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -9,6 +10,8 @@ import (
 
 	"dfolan/internal/db100"
 )
+
+var ErrInsufficientMileage = errors.New("insufficient account mileage")
 
 // ActivityProgress persists per-character daily challenge, weekly dungeon,
 // lifetime clear/kill counters (Adventure Club), and one-time/daily activity claims.
@@ -162,6 +165,31 @@ func (s *Store) AddAccountMileage(ctx context.Context, account, delta int64, day
 		return nil
 	})
 	return added, total, err
+}
+
+// SpendAccountMileage atomically debits Mileage from an account when balance >= cost.
+func (s *Store) SpendAccountMileage(ctx context.Context, account, cost int64) (prev uint64, remaining uint64, err error) {
+	if account <= 0 || cost <= 0 {
+		return 0, 0, fmt.Errorf("invalid mileage spend: account=%d cost=%d", account, cost)
+	}
+	err = s.db.Mutate(func(tx *db100.Tx) error {
+		cur, e := currencyRowTx(tx, account)
+		if e != nil {
+			return e
+		}
+		if cur.Mileage < cost {
+			return ErrInsufficientMileage
+		}
+		prev = uint64(cur.Mileage)
+		cur.Mileage -= cost
+		cur.UpdatedAt = nowStamp()
+		if e = tx.Put("account_currency", idKey(account), cur); e != nil {
+			return e
+		}
+		remaining = uint64(cur.Mileage)
+		return nil
+	})
+	return prev, remaining, err
 }
 
 // LoadActivityProgress reads the stored daily/weekly/lifetime progress for a character.

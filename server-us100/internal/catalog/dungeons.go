@@ -13,12 +13,17 @@ type DungeonRoom struct {
 	Boss        bool
 	LayeredMaps []uint32 `json:"layered_maps,omitempty"`
 }
+type DestroyObjectClearCondition struct {
+	Template uint32 `json:"template"`
+	Count    int    `json:"count"`
+}
 type DungeonMaze struct {
-	Index             byte   `json:"index"`
-	Quest             uint16 `json:"quest"`
-	Size, Start, Boss [2]byte
-	Rooms             []DungeonRoom `json:"rooms"`
-	Pending           []string      `json:"pending,omitempty"`
+	Index               byte   `json:"index"`
+	Quest               uint16 `json:"quest"`
+	Size, Start, Boss   [2]byte
+	Rooms               []DungeonRoom                 `json:"rooms"`
+	ClearDestroyObjects []DestroyObjectClearCondition `json:"clear_destroy_objects,omitempty"`
+	Pending             []string                      `json:"pending,omitempty"`
 }
 type DungeonWarp struct {
 	From [2]int8 `json:"from"`
@@ -33,12 +38,26 @@ type DungeonDefinition struct {
 	MoveEvenEnemy            bool          `json:"move_even_enemy,omitempty"`
 	MovableEvenBossDie       bool          `json:"movable_even_boss_die,omitempty"`
 	DontKillMobWhenBossDie   bool          `json:"dont_kill_mob_when_boss_die,omitempty"`
+	Tournament               bool          `json:"tournament,omitempty"`
 	Warps                    []DungeonWarp `json:"warps,omitempty"`
 	Mazes                    []DungeonMaze `json:"mazes"`
 }
 
 func (d DungeonDefinition) IsLostLand() bool {
 	return d.DungeonType == "lost land"
+}
+
+// SingleDifficulty reports whether the dungeon script declares `[difficulty size] 1`,
+// meaning only difficulty 0 (Normal) can be entered by the client.
+func (d DungeonDefinition) SingleDifficulty() bool {
+	cells := d.Script.Cells
+	for i := 0; i+1 < len(cells); i++ {
+		if cells[i].Type == 3 && cells[i].Text == "[difficulty size]" &&
+			cells[i+1].Type == 0 && cells[i+1].Value == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func (d DungeonDefinition) AllowsWarp(from, to [2]byte) bool {
@@ -72,6 +91,21 @@ func dungeonPair(c []pvf.Token) (r [2]byte, e error) {
 		r[i] = byte(v.Value)
 	}
 	return r, nil
+}
+
+func dungeonPairs(c []pvf.Token) ([][2]byte, error) {
+	if len(c) < 2 || len(c)%2 != 0 {
+		return nil, fmt.Errorf("coordinate pair required")
+	}
+	out := make([][2]byte, 0, len(c)/2)
+	for i := 0; i < len(c); i += 2 {
+		p, err := dungeonPair(c[i : i+2])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 func parseDungeonWarps(cells []pvf.Token) []DungeonWarp {
 	var warps []DungeonWarp
@@ -112,6 +146,47 @@ func parseDungeonWarps(cells []pvf.Token) []DungeonWarp {
 	return warps
 }
 
+func parseClearDestroyObjects(cells []pvf.Token) []DestroyObjectClearCondition {
+	var out []DestroyObjectClearCondition
+	indexByTemplate := map[uint32]int{}
+	inClearCondition := false
+	inDestroyObject := false
+	for i := 0; i < len(cells); i++ {
+		if cells[i].Type == 3 {
+			switch cells[i].Text {
+			case "[clear condition]":
+				inClearCondition = true
+				inDestroyObject = false
+			case "[/clear condition]":
+				inClearCondition = false
+				inDestroyObject = false
+			case "[destroy object]":
+				inDestroyObject = inClearCondition
+			default:
+				inDestroyObject = false
+			}
+			continue
+		}
+		if inClearCondition && inDestroyObject && cells[i].Type == 0 && i+1 < len(cells) && cells[i+1].Type == 0 {
+			tplVal := cells[i].Value
+			cntVal := cells[i+1].Value
+			i++
+			if tplVal <= 0 || cntVal <= 0 {
+				continue
+			}
+			tpl := uint32(tplVal)
+			cnt := int(cntVal)
+			if idx, ok := indexByTemplate[tpl]; ok {
+				out[idx].Count += cnt
+			} else {
+				indexByTemplate[tpl] = len(out)
+				out = append(out, DestroyObjectClearCondition{Template: tpl, Count: cnt})
+			}
+		}
+	}
+	return out
+}
+
 func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 	d := DungeonDefinition{ID: id, Script: s}
 	for _, pair := range []struct {
@@ -140,6 +215,7 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 		{"[move map even enemy]", &d.MoveEvenEnemy},
 		{"[movable even boss die]", &d.MovableEvenBossDie},
 		{"[dont kill mob when boss die]", &d.DontKillMobWhenBossDie},
+		{"[tournament dungeon]", &d.Tournament},
 	} {
 		v := sectionCells(s.Cells, pair.name)
 		if len(v) == 1 && v[0].Type == 0 && v[0].Value == 1 {
@@ -161,7 +237,10 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 		if len(d.Mazes) >= 256 {
 			return d, fmt.Errorf("too many mazes")
 		}
-		m := DungeonMaze{Index: byte(len(d.Mazes))}
+		m := DungeonMaze{
+			Index:               byte(len(d.Mazes)),
+			ClearDestroyObjects: parseClearDestroyObjects(c),
+		}
 		q := sectionCells(c, "[quest connection]")
 		if len(q) > 0 {
 			if len(q) != 3 || q[0].Type != 0 || q[0].Value != 0 || q[1].Type != 0 || q[1].Value < 1 || q[1].Value > 65535 || q[2].Type != 0 || q[2].Value < -1 {
@@ -170,21 +249,38 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 				m.Quest = uint16(q[1].Value)
 			}
 		}
-		for _, p := range []struct {
-			name string
-			dst  *[2]byte
-		}{{"[size]", &m.Size}, {"[start map]", &m.Start}, {"[boss map]", &m.Boss}} {
-			v, e := dungeonPair(sectionCells(c, p.name))
-			if e != nil {
-				m.Pending = append(m.Pending, p.name+": "+e.Error())
-			} else {
-				*p.dst = v
-			}
+		hasBoss := false
+		if v, e := dungeonPair(sectionCells(c, "[size]")); e != nil {
+			m.Pending = append(m.Pending, "[size]: "+e.Error())
+		} else {
+			m.Size = v
+		}
+		var startCandidates, bossCandidates [][2]byte
+		if v, e := dungeonPairs(sectionCells(c, "[start map]")); e != nil {
+			m.Pending = append(m.Pending, "[start map]: "+e.Error())
+		} else {
+			startCandidates = v
+			m.Start = v[0]
+		}
+		if v, e := dungeonPairs(sectionCells(c, "[boss map]")); e != nil {
+			m.Pending = append(m.Pending, "[boss map]: "+e.Error())
+		} else {
+			bossCandidates = v
+			m.Boss = v[0]
+			hasBoss = true
 		}
 		nodes := sectionCells(c, "[map specification]")
 		if len(nodes) == 0 {
-			m.Pending = append(m.Pending, "unsupported room specification")
+			if mapID := tournamentMapID(id); d.Tournament && mapID != 0 && hasBoss && m.Start[0] < m.Size[0] && m.Start[1] < m.Size[1] {
+				m.Rooms = append(m.Rooms, DungeonRoom{X: m.Start[0], Y: m.Start[1], Map: mapID, Boss: true})
+			} else {
+				m.Pending = append(m.Pending, "unsupported room specification")
+			}
 		} else {
+			var order [][2]byte
+			seenXY := map[[2]byte]bool{}
+			normalByXY := map[[2]byte]uint32{}
+			bossByXY := map[[2]byte]uint32{}
 			layeredByXY := map[[2]byte][]uint32{}
 			validSpec := true
 			for j := 0; j < len(nodes); {
@@ -215,12 +311,73 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 					validSpec = false
 					break
 				}
-				if label.Text == "layered" {
+				switch label.Text {
+				case "layered":
 					layeredByXY[xy] = append(layeredByXY[xy], mapIDs...)
-				} else {
-					m.Rooms = append(m.Rooms, DungeonRoom{X: xy[0], Y: xy[1], Map: mapIDs[0], Boss: label.Text == "boss"})
+				case "map":
+					if !seenXY[xy] {
+						seenXY[xy] = true
+						order = append(order, xy)
+					}
+					if _, exists := normalByXY[xy]; !exists {
+						normalByXY[xy] = mapIDs[0]
+					}
+				case "boss":
+					if !seenXY[xy] {
+						seenXY[xy] = true
+						order = append(order, xy)
+					}
+					if _, exists := bossByXY[xy]; !exists {
+						bossByXY[xy] = mapIDs[0]
+					}
 				}
 				j = k
+			}
+			if validSpec {
+				if hasBoss && len(bossCandidates) > 1 {
+					picked := false
+					for _, cand := range bossCandidates {
+						if _, ok := bossByXY[cand]; ok {
+							m.Boss = cand
+							picked = true
+							break
+						}
+					}
+					if !picked {
+						for _, cand := range bossCandidates {
+							if seenXY[cand] {
+								m.Boss = cand
+								break
+							}
+						}
+					}
+				}
+				if len(startCandidates) > 1 {
+					for _, cand := range startCandidates {
+						if seenXY[cand] {
+							m.Start = cand
+							break
+						}
+					}
+				}
+				for _, xy := range order {
+					var mapID uint32
+					var isBoss bool
+					if hasBoss && xy == m.Boss {
+						isBoss = true
+						if id, ok := bossByXY[xy]; ok {
+							mapID = id
+						} else {
+							mapID = normalByXY[xy]
+						}
+					} else if id, ok := normalByXY[xy]; ok {
+						mapID = id
+					} else {
+						mapID = bossByXY[xy]
+						isBoss = true
+					}
+					m.Rooms = append(m.Rooms, DungeonRoom{X: xy[0], Y: xy[1], Map: mapID, Boss: isBoss})
+				}
 			}
 			if validSpec && len(layeredByXY) > 0 {
 				attached := map[[2]byte]bool{}
@@ -245,6 +402,23 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 		return d, fmt.Errorf("no source maze")
 	}
 	return d, nil
+}
+
+func tournamentMapID(dungeonID uint32) uint32 {
+	switch dungeonID {
+	case 120:
+		return 17100 // Map/Tournament/yellowdragon_00.map
+	case 121:
+		return 17101 // Map/Tournament/bluedragon_00.map
+	case 122:
+		return 17102 // Map/Tournament/blackdragon_00.map
+	case 123:
+		return 95265 // Map/Tournament/r_yellowdragon_00.map (2nd Awakening step 3)
+	case 124:
+		return 95266 // Map/Tournament/r_bluedragon_00.map (2nd Awakening step 5)
+	default:
+		return 0
+	}
 }
 func ImportDungeons(a *pvf.Archive, ids []uint32) (DungeonCatalog, error) {
 	return importDungeons(a, ids, ParseDungeon)
@@ -283,18 +457,26 @@ func importDungeons(a *pvf.Archive, ids []uint32, parse func(uint32, ScriptRecor
 		out.Dungeons[id] = d
 		for _, m := range d.Mazes {
 			for _, r := range m.Rooms {
-				if _, ok := out.Maps[r.Map]; ok {
-					continue
+				mapIDs := make([]uint32, 0, 1+len(r.LayeredMaps))
+				mapIDs = append(mapIDs, r.Map)
+				mapIDs = append(mapIDs, r.LayeredMaps...)
+				for _, mapID := range mapIDs {
+					if mapID == 0 {
+						continue
+					}
+					if _, ok := out.Maps[mapID]; ok {
+						continue
+					}
+					name, ok := indices[1][mapID]
+					if !ok {
+						return out, fmt.Errorf("unknown map %d", mapID)
+					}
+					s, e := ResolveScript(a, name)
+					if e != nil {
+						return out, e
+					}
+					out.Maps[mapID] = s
 				}
-				name, ok := indices[1][r.Map]
-				if !ok {
-					return out, fmt.Errorf("unknown map %d", r.Map)
-				}
-				s, e := ResolveScript(a, name)
-				if e != nil {
-					return out, e
-				}
-				out.Maps[r.Map] = s
 			}
 		}
 	}
@@ -319,6 +501,19 @@ func LoadDungeons(path string) (DungeonCatalog, error) {
 		parsed, e := ParseDungeon(id, d.Script)
 		if e != nil {
 			return c, e
+		}
+		for i := range parsed.Mazes {
+			if len(parsed.Mazes[i].Pending) != 0 {
+				continue
+			}
+			for _, r := range parsed.Mazes[i].Rooms {
+				if r.Map != 0 {
+					if _, ok := c.Maps[r.Map]; !ok {
+						parsed.Mazes[i].Pending = append(parsed.Mazes[i].Pending, "missing imported map")
+						break
+					}
+				}
+			}
 		}
 		c.Dungeons[id] = parsed
 		if routes, ok := c.Expanded[id]; ok {

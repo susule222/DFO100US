@@ -148,6 +148,47 @@ func (d LearningDefinition) ForAdvancementAwakening(adv, awakening int) bool {
 func (d LearningDefinition) ForAdvancement(adv int) bool {
 	return d.ForAdvancementAwakening(adv, 0)
 }
+func (d LearningDefinition) stealParams() (pct, levelAdd int, enabled bool) {
+	vals := d.Ints("[steel learning skill]")
+	if len(vals) < 4 || vals[0] == 0 {
+		return 0, 0, false
+	}
+	return vals[2], vals[3], true
+}
+
+// IsStealSkill reports whether adv/awakening treats this skill as a Steal Skill
+// per DFO_unpacked.exe (0x143ee85b0): [steel learning skill][0] != 0 and adv is
+// excluded from [skill fitness growtype] (and [skill fitness second growtype] when awakened).
+func (d LearningDefinition) IsStealSkill(adv, awakening int) bool {
+	if _, _, ok := d.stealParams(); !ok {
+		return false
+	}
+	for _, g := range d.Ints("[skill fitness growtype]") {
+		if g == adv {
+			return false
+		}
+	}
+	if awakening > 0 {
+		for _, g := range d.Ints("[skill fitness second growtype]") {
+			if g == adv {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func applyStealCost(baseCost, pct int) int {
+	if pct <= 0 {
+		return baseCost
+	}
+	scaled := int(float32(pct) * float32(0.01) * float32(baseCost))
+	if scaled < 1 {
+		return 1
+	}
+	return scaled
+}
+
 func (d LearningDefinition) rankNeed(rank int) int {
 	req := d.Ints("[required level]")
 	need := 1
@@ -162,6 +203,16 @@ func (d LearningDefinition) rankNeed(rank int) int {
 	}
 	return need
 }
+
+func (d LearningDefinition) rankNeedFor(adv, awakening, rank int) int {
+	need := d.rankNeed(rank)
+	if d.IsStealSkill(adv, awakening) {
+		_, levelAdd, _ := d.stealParams()
+		need += levelAdd
+	}
+	return need
+}
+
 func (d LearningDefinition) CostWithAwakening(level, advancement, awakening, target int, known map[uint16]byte) (int, bool, error) {
 	if advancement < 0 || advancement > 5 || awakening < 0 || awakening > 3 || target < 1 || target > 255 || !d.ForAdvancementAwakening(advancement, awakening) {
 		return 0, false, fmt.Errorf("unsupported skill advancement/level")
@@ -188,11 +239,15 @@ func (d LearningDefinition) CostWithAwakening(level, advancement, awakening, tar
 	if price < 0 {
 		return 0, false, fmt.Errorf("skill learning fields unavailable")
 	}
+	if !isTP && d.IsStealSkill(advancement, awakening) {
+		pct, _, _ := d.stealParams()
+		price = applyStealCost(price, pct)
+	}
 	limit := max[0]
 	if gc := d.growCap(advancement, awakening); gc > 0 && gc < limit {
 		limit = gc
 	}
-	need := d.rankNeed(target)
+	need := d.rankNeedFor(advancement, awakening, target)
 	if target > limit || level < need {
 		return 0, false, fmt.Errorf("character level does not allow skill rank")
 	}

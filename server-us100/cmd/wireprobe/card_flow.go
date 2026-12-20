@@ -250,7 +250,14 @@ func (w *worldSession) grantPaidCard(index byte) ([]outboundPacket, error) {
 	}
 	w.role = role
 	w.paidCardReceipt = &receipt
-	return w.cardGrantPackets(ctx, prevBag, role, w.cardPlan.PaidItems, applied, outboundPacket{"card_selection_ack", 1, 71, w.cardSnapshot()})
+	plan, e := w.cardGrantPackets(ctx, prevBag, role, w.cardPlan.PaidItems, applied, outboundPacket{"card_selection_ack", 1, 71, w.cardSnapshot()})
+	if e != nil {
+		return nil, e
+	}
+	if applied {
+		plan = append(plan, w.onPassGoldCardFlip(time.Now())...)
+	}
+	return plan, nil
 }
 func (w *worldSession) cardPick(p []byte) ([]outboundPacket, error) {
 	if e := w.cardsReady(); e != nil {

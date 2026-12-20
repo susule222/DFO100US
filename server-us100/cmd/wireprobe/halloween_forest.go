@@ -181,8 +181,9 @@ func (w *worldSession) selectHalloweenDungeon(r protocol.DungeonSelection, now t
 	permit := w.halloweenPermit
 	w.halloweenPermit = halloweenGatePermit{}
 	season, ok := w.halloweenSeason(now)
+	partyAllowed := r.Party == 0 || ((w.soloPartyReady || w.hasAIParty()) && (r.Party == 1 || r.Party == 65535))
 	if !ok || w.activeDungeon != nil || !w.selectingDungeon || !isHalloweenForest(r.ID) ||
-		permit.dungeon != r.ID || permit.season != season || !now.Before(permit.expires) || r.Difficulty != 0 || r.Party != 0 {
+		permit.dungeon != r.ID || permit.season != season || !now.Before(permit.expires) || r.Difficulty != 0 || !partyAllowed {
 		return nil, nil, fmt.Errorf("Halloween selection has no matching native gate")
 	}
 	room, err := w.halloweenSeriaRoom()
@@ -197,12 +198,13 @@ func (w *worldSession) selectHalloweenDungeon(r protocol.DungeonSelection, now t
 	if err != nil {
 		return nil, nil, err
 	}
-	start, err := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: s.Monsters})
+	w.setTownAIView(false, 0, 0)
+	start, err := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: w.appendAIAlliesForRoom(s.Monsters)})
 	if err != nil {
 		return nil, nil, err
 	}
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
-	if w.soloPartyBootstrap {
+	if w.soloPartyBootstrap || w.hasAIParty() {
 		party, err := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
 		if err != nil {
 			return nil, nil, err

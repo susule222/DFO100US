@@ -55,7 +55,7 @@ func WithUserInfoContext(payload []byte, context [2]byte) []byte {
 		if len(out) >= 3 {
 			out[1], out[2] = context[0], context[1]
 		}
-	case 0, 1, 6:
+	case 0, 1, 3, 6:
 		if len(out) >= 5 {
 			out[3], out[4] = context[0], context[1]
 		}
@@ -157,12 +157,12 @@ func UserInfoBasicProbe(s EntryBasicProbe) ([]byte, error) {
 	}
 
 	// Exact US100 (2.24) tail consumed by 0x14380849e..0x143809e00 (117 bytes).
-	p = add32(p, 0)              // 0x14380849e -> [tmp+0x268]
-	p = append(p, 0, 0, 0, 0)    // 0x1438084bc, 0x1438084db, 0x1438084fa, 0x14380850c
-	p = add32(add32(p, 0), 0)    // 0x143808516, 0x143808550
-	p = append(p, 0)             // 0x143808594
-	p = add32(p, 0)              // 0x1438085d4
-	p = append(p, 0) // 0x143808618 -> [tmp+0x344]
+	p = add32(p, 0)           // 0x14380849e -> [tmp+0x268]
+	p = append(p, 0, 0, 0, 0) // 0x1438084bc, 0x1438084db, 0x1438084fa, 0x14380850c
+	p = add32(add32(p, 0), 0) // 0x143808516, 0x143808550
+	p = append(p, 0)          // 0x143808594
+	p = add32(p, 0)           // 0x1438085d4
+	p = append(p, 0)          // 0x143808618 -> [tmp+0x344]
 	creatureName := s.CreatureName
 	if len(creatureName) >= 31 {
 		creatureName = creatureName[:30]
@@ -172,32 +172,32 @@ func UserInfoBasicProbe(s EntryBasicProbe) ([]byte, error) {
 		creatureActive = 1
 	}
 	p = append(addName(add32(p, s.CreatureTemplate), creatureName), creatureActive) // 0x143803320: u32 + str + u8 (1=>[userInfo+0x358]=0 fed/visible)
-	p = append(p, s.NeoPremiumKind)         // 0x143805930: u8 ([userInfo+0x430]=kind, [userInfo+0x35c]=kind!=0)
-	p = add32(add32(p, 0), 0)               // 0x143808645, 0x14380865e
-	p = add16(add32(addName(p, ""), 0), 0)  // 0x143803e00: str + u32 + u16
-	p = add32(p, 0)                         // 0x143808680
-	p = append(p, 1, 0, 0)                  // 0x1438086da ([tmp+0x370]=1), 0x1438086ff, 0x14380870e
-	p = add32(append(p, s.ExpertJob), s.ExpertJobExp) // 0x143803b10: u8 expertJob + u32 expertJobExp
-	p = append(p, 0)                        // 0x14380877d
-	p = add32(add32(p, 0), 0)               // 0x143808787, 0x1438087b8
-	p = add16(p, 0)                         // 0x1438087d2
-	p = add16(append(p, 0, 0), 0)           // 0x143803f90: u8 + u8 + u16
-	p = append(add32(p, 0), make([]byte, 8)...) // 0x1438087f5 u32 + 0x143808804 raw8
-	p = append(p, 1)                            // 0x14380ace0: native initialized flag 1 ([tmp+0x371]=1)
-	p = add32(p, 0)                             // 0x1438093a0
-	p = append(p, 0)                            // 0x1438093b4
-	p = add16(p, 0)                             // 0x1438093d7
+	p = append(p, s.NeoPremiumKind)                                                 // 0x143805930: u8 ([userInfo+0x430]=kind, [userInfo+0x35c]=kind!=0)
+	p = add32(add32(p, 0), 0)                                                       // 0x143808645, 0x14380865e
+	p = add16(add32(addName(p, ""), 0), 0)                                          // 0x143803e00: str + u32 + u16
+	p = add32(p, 0)                                                                 // 0x143808680
+	p = append(p, 1, 0, 0)                                                          // 0x1438086da ([tmp+0x370]=1), 0x1438086ff, 0x14380870e
+	p = add32(append(p, s.ExpertJob), s.ExpertJobExp)                               // 0x143803b10: u8 expertJob + u32 expertJobExp
+	p = append(p, 0)                                                                // 0x14380877d
+	p = add32(add32(p, 0), 0)                                                       // 0x143808787, 0x1438087b8
+	p = add16(p, 0)                                                                 // 0x1438087d2
+	p = add16(append(p, 0, 0), 0)                                                   // 0x143803f90: u8 + u8 + u16
+	p = append(add32(p, 0), make([]byte, 8)...)                                     // 0x1438087f5 u32 + 0x143808804 raw8
+	p = append(p, 1)                                                                // 0x14380ace0: native initialized flag 1 ([tmp+0x371]=1)
+	p = add32(p, 0)                                                                 // 0x1438093a0
+	p = append(p, 0)                                                                // 0x1438093b4
+	p = add16(p, 0)                                                                 // 0x1438093d7
 	serverGroup := s.Context[0]
 	if serverGroup == 0 {
 		serverGroup = 1
 	}
-	p = append(p, serverGroup)                  // 0x143809405 -> 0x1418434d0 ([actor+0x4ac] / [userInfo+0x3d4] serverGroup)
-	p = append(add16(p, 0), 0)                  // 0x143805890: u16 + u8 ([info+0x3c4]=0)
-	p = add16(p, 0)                             // 0x1438094f0
-	p = append(p, 0xff)                         // 0x143804240: native unset sentinel
-	p = append(p, 0, 0, 0)                      // 0x14380953a, 0x14380955e, 0x143809582
-	p = add32(p, 0)                             // 0x143809c72
-	p = append(p, 0, 0, 0, 0, 0, 0)             // 0x143809c9b, 0x143809cc8, 0x143809d8d..0x143809e00
+	p = append(p, serverGroup)      // 0x143809405 -> 0x1418434d0 ([actor+0x4ac] / [userInfo+0x3d4] serverGroup)
+	p = append(add16(p, 0), 0)      // 0x143805890: u16 + u8 ([info+0x3c4]=0)
+	p = add16(p, 0)                 // 0x1438094f0
+	p = append(p, 0xff)             // 0x143804240: native unset sentinel
+	p = append(p, 0, 0, 0)          // 0x14380953a, 0x14380955e, 0x143809582
+	p = add32(p, 0)                 // 0x143809c72
+	p = append(p, 0, 0, 0, 0, 0, 0) // 0x143809c9b, 0x143809cc8, 0x143809d8d..0x143809e00
 	return p, nil
 }
 
@@ -210,8 +210,9 @@ type NameHistoryEntry struct {
 }
 
 // UserInfoNameHistory encodes US100 (2.24) NOTI 2 mode 5:
-//   u8 mode(5), u16 outerCount(1), u8 flag(0), u16 actorID, u8 entryCount,
-//   entryCount * [u32 nameLen + nameBytes (<31B per 0x144e6eec0), u8 serverGroup, u32 unixTime].
+//
+//	u8 mode(5), u16 outerCount(1), u8 flag(0), u16 actorID, u8 entryCount,
+//	entryCount * [u32 nameLen + nameBytes (<31B per 0x144e6eec0), u8 serverGroup, u32 unixTime].
 func UserInfoNameHistory(actorID uint16, entries []NameHistoryEntry) ([]byte, error) {
 	if actorID == 0 || actorID == 0xffff {
 		return nil, fmt.Errorf("invalid name history actor id")

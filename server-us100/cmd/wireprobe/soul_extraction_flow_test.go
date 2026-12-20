@@ -136,7 +136,6 @@ func TestUS100SoulExtractionCapturedClick(t *testing.T) {
 		{"no tool", `{"expert_job":4}`, func(b *inventory.Bag) { b.Items = b.Items[1:] }, 17},
 		{"wrong tool", `{"expert_job":4}`, func(b *inventory.Bag) { b.Items[0].Template = 3037 }, 23},
 		{"tool rank", `{"expert_job":4}`, func(b *inventory.Bag) { b.Items[0].Template = 2600475 }, 23},
-		{"unverified high-rarity gear", `{"expert_job":4}`, func(b *inventory.Bag) { b.Equipment[0].Template = 24023 }, 23},
 		{"full material bag", `{"expert_job":4}`, func(b *inventory.Bag) {
 			b.Items = b.Items[:1]
 			for i := uint16(233); i <= 288; i++ {

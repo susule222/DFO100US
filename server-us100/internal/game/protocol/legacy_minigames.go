@@ -95,12 +95,26 @@ type AradPassClaimIntent struct {
 
 func DecodeAradPassClaimIntent(cmd uint16, p []byte) (AradPassClaimIntent, error) {
 	a, err := DecodeAradPassUIAction(cmd, p)
-	if err != nil || cmd != 680 || a.Action > 2 || (a.Action == 2 && a.Index != 0) {
+	if err != nil || cmd != 680 || a.Action > 2 {
 		return AradPassClaimIntent{}, fmt.Errorf("unsupported Arad Pass claim")
 	}
-	// 0x14054CF03/2B/3A: category 0/2/1, always with index 0.
-	// 0x14054C2B9: category 0/1, display index (first visible level + row).
+	// 0x14054CF03/2B/3A: category 0/2/1, always with index 0 (batch).
+	// Individual per-row claims use display levels on all three tracks (0/1/2, e.g., [516, 2, 10] for Royal Lv.10).
 	return AradPassClaimIntent{Track: a.Action, Level: a.Index}, nil
+}
+
+// DecodeAradPassMileageBuy reads the BuyPassExp popup confirmation CMD 681 [516, 3, buyCount]
+// (0x140c0e4a6..0x140c0e505), padded to 16 bytes for cipher slot 9.
+func DecodeAradPassMileageBuy(cmd uint16, p []byte) (count uint32, err error) {
+	if cmd != CmdEventQuery || !legacyEventQuerySize(p, 12) ||
+		binary.LittleEndian.Uint32(p) != EventIDAradPass || binary.LittleEndian.Uint32(p[4:]) != 3 {
+		return 0, fmt.Errorf("invalid Arad Pass mileage EXP purchase command")
+	}
+	count = binary.LittleEndian.Uint32(p[8:])
+	if count == 0 || count > 500 {
+		return 0, fmt.Errorf("invalid Arad Pass mileage EXP purchase count %d", count)
+	}
+	return count, nil
 }
 
 // DecodeBlitzLevelClaim is CMD680 [802, track, display level], confirmed

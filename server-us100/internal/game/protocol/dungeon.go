@@ -150,20 +150,6 @@ func EnterDungeonSelectionUS100(dungeonIDs []uint16) ([]byte, error) {
 // the padded tail is unchanged from the runs that reached the transition.
 const enterSelectUS100BodyLength = 48
 
-// EnterDungeonSelectionReferenceUS is the 90 US reference's NOTI27 body, kept for
-// reference only — it is NOT what this client reads (see
-// EnterDungeonSelectionUS100 above for the shape this client's reader takes).
-func EnterDungeonSelectionReferenceUS() []byte {
-	p := add32(add32(nil, 1), 0) // mode 1, reserved 0
-	p = append(p, 0)             // no blocked hell-quest members
-	p = append(p, 0, 0)          // list2 count, list3 count
-	p = add32(p, 0)              // field_a
-	p = add16(add16(p, 0), 0)    // field_b, field_c
-	p = add32(p, 0)              // field_d
-	p = append(p, 0, 0)          // flag_e, n4 (must stay < 4)
-	return add16(p, 0)           // field_f
-}
-
 // EnterDungeonSelection is the zero-filled NOTI27 body that opens this client's
 // dungeon selection screen. Its shape is the 2.38 one and its content is
 // deliberately empty: every count the client's reader consumes is zero, so the
@@ -242,6 +228,24 @@ func DecodeDungeonSelection(p []byte) (r DungeonSelection, e error) {
 // is the separate CANCEL_ITEMTRADE message.
 func DungeonSelectAckUS100() []byte { return []byte{1} }
 
+// Verified from DFO_unpacked.exe ACK 16 failure switch (0x1434832a0, table 0x143486998 / 0x143486b84).
+const (
+	DungeonSelectErrLevelTooLow uint16 = 0x000e // 14: DSTR 46710 (level too low)
+	DungeonSelectErrMaterial    uint16 = 0x0011 // 17: DSTR 31363 (insufficient material/gold)
+	DungeonSelectErrIneligible  uint16 = 0x0013 // 19: DSTR 727 (ineligible to select dungeon)
+	DungeonSelectErrFatigue     uint16 = 0x0016 // 22: DSTR 49061 ("%s的疲劳度不足 (%d)，无法进入地下城。")
+	DungeonSelectErrDailyLimit  uint16 = 0x00f6 // 246: DSTR 40110 (daily entry limit reached)
+)
+
+// DungeonSelectRefused encodes ACK 16 failure for US v2.24 (0x143481810 -> 0x1434832a0):
+//
+//	u8  0 (fail)
+//	u16 errorCode
+//	u8  partySlot (consumed at 0x143483338..0x143483347; 0 = solo/leader slot)
+func DungeonSelectRefused(code uint16, partySlot byte) []byte {
+	return append(Refusal(code), partySlot)
+}
+
 // NotiDungeonDailyEnterCount is S0/0219 (537, 0x1434f2e40): updates per-dungeon
 // remaining character and account daily entry counts shown in the selection
 // tooltip (GlobalString 0xbb8a) and checked before CMD 16.
@@ -300,21 +304,25 @@ func DungeonInfo(s DungeonInfoState) []byte {
 }
 
 type DungeonMonster struct {
-	Entity              uint16
-	SourceIndex         uint32
-	Level               byte
-	Template            uint32
-	Rank                byte     // Original map parser1471e92ac..9368: normal0, champion1, super2, boss3.
-	Team                uint32   // Current actor affiliation: source team0 friendly, default100 enemy.
-	NonCombat           bool     // Source team0/dummy; still spawned for native cinematic scripts.
-	CanPass             bool     // NOTI 29 trailing byte (0x1434e2e27 -> [entry+0x48] -> 0x143c68960 SetCanPass); room gates open even while alive (0x143df87e6).
-	SourceTail          [2]int32 // Map row fields6/7, retained separately from spawn count.
-	SpawnX              int32    `json:"-"` // Map [monster] X coordinate; local only, not written to NOTI 29.
-	HalloweenWispSeason string   `json:"-"` // Local spawn provenance; not written to NOTI 29.
-	CampfireEmber       bool     `json:"-"` // Local Event 157 EventObject (500000292) marker; not written to NOTI 29.
+	Entity                    uint16
+	SourceIndex               uint32
+	Level                     byte
+	Template                  uint32
+	Rank                      byte     // Original map parser1471e92ac..9368: normal0, champion1, super2, boss3.
+	Team                      uint32   // Current actor affiliation: source team0 friendly, default100 enemy.
+	NonCombat                 bool     // Source team0/dummy; still spawned for native cinematic scripts.
+	CanPass                   bool     // NOTI 29 trailing byte (0x1434e2e27 -> [entry+0x48] -> 0x143c68960 SetCanPass); room gates open even while alive (0x143df87e6).
+	SourceTail                [2]int32 // Map row fields6/7, retained separately from spawn count.
+	SpawnX                    int32    `json:"-"` // Map [monster] X coordinate; local only, not written to NOTI 29.
+	HalloweenWispSeason       string   `json:"-"` // Local spawn provenance; not written to NOTI 29.
+	CampfireEmber             bool     `json:"-"` // Local Event 157 EventObject (500000292) marker; not written to NOTI 29.
+	SpecialPassiveObject      bool     // NOTI 29 byte [rbp-0x7c] -> [entry+0x18]; attaches monster to [special passive object] (0x143b68a20).
+	SpecialPassiveObjectIndex int8     // NOTI 29 int8 [rbp-0x7d] -> [entry+0x1c]; 0-based [special passive object] index when SpecialPassiveObject is true (wire default -1 = 0xFF).
 }
 type StartMapState struct {
 	Position  [2]byte
+	LayerMode byte
+	Revisit   bool
 	Seed, Map uint32
 	Monsters  []DungeonMonster
 }
@@ -327,10 +335,17 @@ func StartMapUS100(s StartMapState) ([]byte, error) {
 	if s.Map == 0 {
 		return nil, fmt.Errorf("invalid start map")
 	}
-	p := []byte{s.Position[0], s.Position[1], 0}
+	if s.LayerMode > 2 {
+		return nil, fmt.Errorf("invalid layer mode %d", s.LayerMode)
+	}
+	p := []byte{s.Position[0], s.Position[1], s.LayerMode}
 	p = add32(p, s.Seed)
 	p = append(p, 0, 0)
 	p = add32(p, 1)
+	if s.Revisit {
+		p = append(p, 0)            // Revisit flag 0 (0x1434e2c5f -> 0x1434e32ad; 0x143b6494e reuses cached CMap; 0x1434e3d2a restores player visibility)
+		return append(p, 0, 0), nil // No extra groups (0x1434e32f3); solo party slot 0 (0x1434e33bb).
+	}
 	p = append(p, 1) // First load of this room
 	p = add32(p, s.Map)
 	// US100 reads two u16 fields and one byte before the source map index.
@@ -387,7 +402,7 @@ func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byt
 	p = append(p, byte(len(monsters)))
 	seen := make(map[uint16]bool, len(monsters))
 	for _, m := range monsters {
-		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || (m.Rank > 3 && !IsAICharacterRank(m.Rank)) || (m.Team != 0 && m.Team != 50 && m.Team != 100 && m.Team != 110 && m.Team != 150 && m.Team != 151 && m.Team != 200) {
+		if m.Entity == 0 || m.Entity == 65535 || seen[m.Entity] || m.Level == 0 || m.Template == 0 || (m.Rank > 3 && !IsAICharacterRank(m.Rank)) {
 			return nil, fmt.Errorf("invalid monster identity")
 		}
 		seen[m.Entity] = true
@@ -395,7 +410,13 @@ func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byt
 		p = add32(p, m.SourceIndex)
 		p = add16(p, m.Entity)
 		p = add32(p, m.Template)
-		p = append(p, m.Level, m.Rank, 0, 0, 255)
+		var spoFlag byte
+		spoIndex := byte(0xFF)
+		if m.SpecialPassiveObject {
+			spoFlag = 1
+			spoIndex = byte(m.SpecialPassiveObjectIndex)
+		}
+		p = append(p, m.Level, m.Rank, 0, spoFlag, spoIndex)
 		p = add32(p, m.Team)
 		var canPass byte
 		if m.CanPass {
@@ -433,20 +454,33 @@ func MonsterDeathConfirmed(entity uint16) []byte {
 	return append(add16(add16(nil, entity), 0), 0, 0, 255, 0)
 }
 
-func DecodeMoveDungeonRoom(p []byte) ([2]byte, error) {
+type MoveDungeonRoomRequest struct {
+	Target  [2]byte
+	Layered bool
+}
+
+func DecodeMoveDungeonRoomRequest(p []byte) (MoveDungeonRoomRequest, error) {
 	// Both clients put the target maze coordinates and transition flag in
-	// the same prefix. Only the target is used by the room traversal rules.
+	// the same prefix.
 	switch len(p) {
 	case 144: // US 2.24.0.124, observed on the Mirkwood (0,1) -> (1,1) exit
 	case 160: // 2.38 writes 155 bytes before block padding
 		if err := padding(p[155:], 16); err != nil {
-			return [2]byte{}, err
+			return MoveDungeonRoomRequest{}, err
 		}
 	default:
-		return [2]byte{}, fmt.Errorf("unexpected room move length %d", len(p))
+		return MoveDungeonRoomRequest{}, fmt.Errorf("unexpected room move length %d", len(p))
 	}
 	if p[10] > 1 {
-		return [2]byte{}, fmt.Errorf("invalid room transition flag")
+		return MoveDungeonRoomRequest{}, fmt.Errorf("invalid room transition flag")
 	}
-	return [2]byte{p[0], p[1]}, nil
+	return MoveDungeonRoomRequest{
+		Target:  [2]byte{p[0], p[1]},
+		Layered: p[10] == 1,
+	}, nil
+}
+
+func DecodeMoveDungeonRoom(p []byte) ([2]byte, error) {
+	req, err := DecodeMoveDungeonRoomRequest(p)
+	return req.Target, err
 }

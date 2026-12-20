@@ -66,17 +66,38 @@ func PreparePackets(keys []byte, packets []OutboundPacket) ([]PreparedPacket, er
 	return prepared, nil
 }
 
-// WritePrepared writes each prepared frame in order to w and invokes sent after each write.
+// WritePrepared coalesces prepared frames into a single Write call and invokes sent after writing.
 func WritePrepared(w io.Writer, packets []PreparedPacket, sent func(PreparedPacket)) error {
-	for _, pkt := range packets {
-		if _, err := w.Write(pkt.Frame); err != nil {
+	switch len(packets) {
+	case 0:
+		return nil
+	case 1:
+		if _, err := w.Write(packets[0].Frame); err != nil {
 			return err
 		}
 		if sent != nil {
-			sent(pkt)
+			sent(packets[0])
 		}
+		return nil
+	default:
+		total := 0
+		for _, pkt := range packets {
+			total += len(pkt.Frame)
+		}
+		buf := make([]byte, 0, total)
+		for _, pkt := range packets {
+			buf = append(buf, pkt.Frame...)
+		}
+		if _, err := w.Write(buf); err != nil {
+			return err
+		}
+		if sent != nil {
+			for _, pkt := range packets {
+				sent(pkt)
+			}
+		}
+		return nil
 	}
-	return nil
 }
 
 // DecodeFrame converts a wire.Frame into a Packet and optionally decrypts its body.

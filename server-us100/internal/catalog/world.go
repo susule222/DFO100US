@@ -15,31 +15,38 @@ type Portal struct {
 	Area   uint32   `json:"area"`
 }
 
+type TeleportAreaOption struct {
+	Kind string `json:"kind"`
+	X    int32  `json:"x"`
+	Y    int32  `json:"y"`
+}
+
 type WorldArea struct {
-	Town             uint32         `json:"town"`
-	Area             uint32         `json:"area"`
-	MapPath          string         `json:"map_path"`
-	MinimumLevel     uint32         `json:"minimum_level"`
-	Kind             string         `json:"kind"`
+	Town         uint32 `json:"town"`
+	Area         uint32 `json:"area"`
+	MapPath      string `json:"map_path"`
+	MinimumLevel uint32 `json:"minimum_level"`
+	Kind         string `json:"kind"`
 	// Worldmap is the id written after a "[dungeon gate]" marker, which is the
 	// map screen this gate opens. Zero for areas that are not gates.
-	Worldmap         uint32         `json:"worldmap,omitempty"`
-	Definition       []pvf.Token    `json:"definition"`
-	Map              ScriptRecord   `json:"map"`
-	ImportedScripts  []ScriptRecord `json:"imported_scripts,omitempty"`
-	SeriaReturnWarp  bool           `json:"seria_return_warp,omitempty"`
-	ReturnWarpBounds [][4]int32     `json:"return_warp_bounds,omitempty"`
-	Walkable         [][4]int32     `json:"walkable"`
-	Portals          []Portal       `json:"portals"`
-	Imports          []string       `json:"imports,omitempty"`
-	Pending          []string       `json:"pending,omitempty"`
+	Worldmap         uint32               `json:"worldmap,omitempty"`
+	Definition       []pvf.Token          `json:"definition"`
+	Map              ScriptRecord         `json:"map"`
+	ImportedScripts  []ScriptRecord       `json:"imported_scripts,omitempty"`
+	SeriaReturnWarp  bool                 `json:"seria_return_warp,omitempty"`
+	ReturnWarpBounds [][4]int32           `json:"return_warp_bounds,omitempty"`
+	Walkable         [][4]int32           `json:"walkable"`
+	Portals          []Portal             `json:"portals"`
+	TeleportOptions  []TeleportAreaOption `json:"teleport_options,omitempty"`
+	Imports          []string             `json:"imports,omitempty"`
+	Pending          []string             `json:"pending,omitempty"`
 }
 
 type WorldCatalog struct {
-	Source       pvf.ArchiveSnapshot  `json:"source"`
-	TownIndex    ScriptRecord         `json:"town_index"`
-	Towns        []ScriptRecord       `json:"towns"`
-	Areas        map[string]WorldArea `json:"areas"`
+	Source    pvf.ArchiveSnapshot  `json:"source"`
+	TownIndex ScriptRecord         `json:"town_index"`
+	Towns     []ScriptRecord       `json:"towns"`
+	Areas     map[string]WorldArea `json:"areas"`
 	// Worldmaps maps a worldmap id to the dungeon ids its own map screen
 	// lists, read from list/worldmap.lst and each worldmap script. The
 	// dungeon gate's permission rows must be this set: the reference records
@@ -446,6 +453,39 @@ func augmentAreaGeometry(area *WorldArea) {
 			area.Portals = append(area.Portals, p)
 		}
 	}
+	seenOpt := make(map[TeleportAreaOption]bool, len(area.TeleportOptions))
+	for _, opt := range area.TeleportOptions {
+		seenOpt[opt] = true
+	}
+	for _, opt := range parseTeleportAreaOptions(cells) {
+		if !seenOpt[opt] {
+			seenOpt[opt] = true
+			area.TeleportOptions = append(area.TeleportOptions, opt)
+		}
+	}
+}
+
+func parseTeleportAreaOptions(cells []pvf.Token) []TeleportAreaOption {
+	var out []TeleportAreaOption
+	for i := 0; i < len(cells); i++ {
+		if cells[i].Type != 3 || cells[i].Text != "[teleport area option]" {
+			continue
+		}
+		i++
+		for ; i < len(cells); i++ {
+			if cells[i].Type == 3 && cells[i].Text == "[/teleport area option]" {
+				break
+			}
+			if cells[i].Type == 6 && i+2 < len(cells) && cells[i+1].Type == 0 && cells[i+2].Type == 0 {
+				kind := strings.ToLower(strings.TrimSpace(cells[i].Text))
+				if kind != "" {
+					out = append(out, TeleportAreaOption{Kind: kind, X: cells[i+1].Value, Y: cells[i+2].Value})
+				}
+				i += 2
+			}
+		}
+	}
+	return out
 }
 
 func parseSectionRectsSkippingNested(cells []pvf.Token, startTag, endTag string, width int) [][]int32 {

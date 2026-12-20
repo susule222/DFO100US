@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 )
@@ -45,9 +46,8 @@ func TestDecodeUseStackableRejectsMalformed(t *testing.T) {
 	}
 }
 
-// Handler 14529fd70 reads u16, u8, u32, u32 after the framework consumes the
-// success flag, so a success body is the flag plus eleven bytes; the failure
-// path reads u8, u32, u32, so nine.
+// Handler 0x1434cd300 (ACK 44) reads u16, u8, u32 instance, u32 template on
+// success (flag + 11 bytes), and u8, u32 instance, u32 template on failure (flag + 9 bytes).
 func TestUseStackableAcknowledgementWidths(t *testing.T) {
 	r := UseStackableRequest{Slot: 3, List: 0, Instance: 0x907, Template: 0x459}
 	ok, e := UseStackableSuccess(r)
@@ -70,6 +70,15 @@ func TestUseStackableAcknowledgementWidths(t *testing.T) {
 	}
 	if bad[0] != 0 {
 		t.Fatal("failure flag is set")
+	}
+	if bad[1] != r.List {
+		t.Fatalf("failure list=%d, want %d", bad[1], r.List)
+	}
+	if got := binary.LittleEndian.Uint32(bad[2:6]); got != 0x907 {
+		t.Fatalf("failure instance=0x%x, want 0x907", got)
+	}
+	if got := binary.LittleEndian.Uint32(bad[6:10]); got != 0x459 {
+		t.Fatalf("failure template=0x%x, want 0x459", got)
 	}
 	if _, e = UseStackableSuccess(UseStackableRequest{Slot: 3}); e == nil {
 		t.Fatal("acknowledged an item identity of zero")

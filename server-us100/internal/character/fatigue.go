@@ -70,6 +70,9 @@ func (s *FatigueService) State(ctx context.Context, account, id int64, now time.
 func (s *FatigueService) SetExpress(ctx context.Context, account, id int64, enabled bool, now time.Time) (storage.FatigueState, error) {
 	return s.Store.SetFatigueExpress(ctx, account, id, s.day(now), s.effectiveLimit(now), enabled, now)
 }
+func (s *FatigueService) Restore(ctx context.Context, account, id int64, amount uint16, now time.Time) (storage.FatigueState, error) {
+	return s.Store.RestoreFatigue(ctx, account, id, s.day(now), s.effectiveLimit(now), amount, now)
+}
 func (s *FatigueService) EnterRoom(ctx context.Context, account, id int64, run string, room uint32, exempt bool, now time.Time) (storage.FatigueState, bool, error) {
 	return s.EnterRoomWithStateUpdate(ctx, account, id, run, room, exempt, now, nil)
 }
