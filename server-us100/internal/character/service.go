@@ -55,6 +55,8 @@ type State struct {
 	ExpertJobRarityRecipes []byte             `json:"expert_job_rarity_recipes,omitempty"`
 	ExpertJobShopLevel     uint32             `json:"expert_job_shop_level,omitempty"`
 	ExpertJobShopEndurance uint32             `json:"expert_job_shop_endurance,omitempty"`
+	SkillStyleExpanded     bool               `json:"skill_style_expanded,omitempty"`
+	ActiveSkillTree        byte               `json:"active_skill_tree,omitempty"`
 	SlotExpansionMask      byte               `json:"slot_expansion_mask,omitempty"`
 	Attributes        map[string]float32 `json:"attributes"`
 	InitialSkills     []int32            `json:"initial_skill_cells"`
@@ -337,6 +339,8 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 		NeoPremiumKind:       neoPremiumKind,
 		ExpertJob:            expertJob,
 		ExpertJobExp:         expertJobExp,
+		SkillStyleExpanded:   state.SkillStyleExpanded,
+		ActiveSkillTree:      state.ActiveSkillTree,
 		Character: protocol.CharacterRow{
 			Name:        role.Name,
 			Profession:  role.Profession,

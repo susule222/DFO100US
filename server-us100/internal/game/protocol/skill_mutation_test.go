@@ -17,7 +17,7 @@ func TestNativeMutationsAndUnlock(t *testing.T) {
 	for _, r := range []struct {
 		name string
 		body []byte
-	}{{"skill_mutation_28", SkillMoveSuccess(SkillMove{0, 1, 3})[1:]}, {"skill_mutation_29", buy[1:]}, {"delete_1", DeleteCharacterSuccess(2)[1:]}} {
+	}{{"skill_mutation_28", SkillMoveSuccess(SkillMove{Tree: 0, From: 1, To: 3})[1:]}, {"skill_mutation_29", buy[1:]}, {"delete_1", DeleteCharacterSuccess(2)[1:]}} {
 		p, e := os.ReadFile("testdata/native_" + r.name + ".json")
 		if e != nil {
 			t.Fatal(e)

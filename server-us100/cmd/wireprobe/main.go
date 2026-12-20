@@ -2811,6 +2811,14 @@ func main() {
 						return
 					}
 				}
+				if applied {
+					for _, pkt := range worldState.skillStyleLicensePackets(context.Background()) {
+						if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
+							return
+						}
+						event(map[string]any{"kind": pkt.Name, "id": pkt.ID, "character_id": selectedCharacterID})
+					}
+				}
 				event(map[string]any{"kind": "child_box_settled", "box": box, "award": award, "quantity": quantity, "slot": slot, "applied": applied})
 				continue
 			}
@@ -3187,6 +3195,12 @@ func main() {
 						return
 					}
 				}
+				for _, pkt := range worldState.skillStyleLicensePackets(context.Background()) {
+					if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
+						return
+					}
+					event(map[string]any{"kind": pkt.Name, "id": pkt.ID, "character_id": selectedCharacterID})
+				}
 				// Purchase is already committed. Refresh the same authoritative
 				// counters as character entry, without granting or consuming FP.
 				if changed[storage.NeoPremiumPlusKind] && fatigueService != nil {
@@ -3437,7 +3451,7 @@ func main() {
 				}
 				continue
 			}
-			if characters != nil && bootstrapped && frame.Type == 1 && (frame.ID == 28 || frame.ID == 29 || frame.ID == 331 || frame.ID == protocol.CmdSkillInit || frame.ID == protocol.CmdUseRightChangeGrowType || frame.ID == protocol.CmdReGrowupChange || frame.ID == protocol.CmdChangeGrowType) {
+			if characters != nil && bootstrapped && frame.Type == 1 && (frame.ID == 28 || frame.ID == 29 || frame.ID == 331 || frame.ID == protocol.CmdSkillTreeSwitch || frame.ID == protocol.CmdSkillInit || frame.ID == protocol.CmdUseRightChangeGrowType || frame.ID == protocol.CmdReGrowupChange || frame.ID == protocol.CmdChangeGrowType) {
 				if !verified {
 					continue
 				}
@@ -4624,6 +4638,13 @@ func main() {
 					}
 				}
 				if *entryBasicProbe {
+					if unlockedRole, slot, remaining, unlocked, uerr := characters.ApplySkillStyleLicense(context.Background(), role); uerr != nil {
+						event(map[string]any{"kind": "skill_style_license_error", "character_id": role.ID, "reason": uerr.Error()})
+					} else if unlocked {
+						unlockedRole.WireID = role.WireID
+						role = unlockedRole
+						event(map[string]any{"kind": "skill_style_unlocked", "character_id": role.ID, "slot": slot, "remaining": remaining})
+					}
 					basic, e = characters.EntryBasicProbe(role, channelCtx)
 					if e != nil {
 						event(map[string]any{"kind": "entry_basic_error", "error": e.Error()})

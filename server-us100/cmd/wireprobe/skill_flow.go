@@ -8,6 +8,7 @@ import (
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/storage"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -56,6 +57,12 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 			saved, applied, e = cs.MoveSkill(ctx, w.role, key, r)
 		}
 		if e == nil {
+			if r.Selected {
+				var st character.State
+				if json.Unmarshal(saved.State, &st) == nil && st.SkillStyleExpanded && st.ActiveSkillTree == 1 {
+					r.Tree = 1
+				}
+			}
 			body = protocol.SkillMoveSuccess(r)
 			// The book also contains projected rank-zero slots. Refresh their
 			// positions after transferring a learned skill across the bar edge.
@@ -71,6 +78,22 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 			body, e = cs.LearningResponse(saved, r)
 			ackOnly = e == nil && applied && cs.AshenFirstRankAckOnly(saved, r)
 		}
+	case protocol.CmdSkillTreeSwitch:
+		curTree, err := protocol.DecodeSkillTreeSwitch(p)
+		if err != nil {
+			return []outboundPacket{{"skill_tree_switch_refused", 1, protocol.CmdSkillTreeSwitch, protocol.SkillTreeSwitchRefusal(protocol.SkillTreeSwitchErrGeneric)}}, nil
+		}
+		var newTree byte
+		saved, newTree, _, err = cs.SwitchSkillTree(ctx, w.role, key, curTree)
+		if err != nil {
+			code := protocol.SkillTreeSwitchErrGeneric
+			if errors.Is(err, character.ErrSkillStyleNotExpanded) {
+				code = protocol.SkillTreeSwitchErrNotAllowed
+			}
+			return []outboundPacket{{"skill_tree_switch_refused", 1, protocol.CmdSkillTreeSwitch, protocol.SkillTreeSwitchRefusal(code)}}, nil
+		}
+		w.role = saved
+		return []outboundPacket{{"skill_tree_switch_ack", 1, protocol.CmdSkillTreeSwitch, protocol.SkillTreeSwitchSuccess(newTree)}}, nil
 	case protocol.CmdSkillInit:
 		var tree byte
 		tree, _, e = protocol.DecodeSkillInit(p)

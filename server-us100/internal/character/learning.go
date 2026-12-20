@@ -148,14 +148,18 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 		if e := json.Unmarshal(current.State, &state); e != nil {
 			return nil, nil, e
 		}
-		known, e := s.effectiveSkillRanks(current, state, int(req.Tree))
+		tree, e := resolveSkillTree(state, req.Tree, req.Selected)
+		if e != nil {
+			return nil, nil, e
+		}
+		known, e := s.effectiveSkillRanks(current, state, int(tree))
 		if e != nil {
 			return nil, nil, e
 		}
 		seen := map[uint16]bool{}
 		floorState := state
 		floorState.LearnedSkills = [2]map[uint16]byte{}
-		floor, e := s.effectiveSkillRanks(current, floorState, int(req.Tree))
+		floor, e := s.effectiveSkillRanks(current, floorState, int(tree))
 		if e != nil {
 			return nil, nil, e
 		}
@@ -163,8 +167,8 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 		if end > time.Now().Unix() {
 			level += 5
 		}
-		sp := int(state.SkillPoints[req.Tree])
-		tp := int(state.TechniquePoints[req.Tree])
+		sp := int(state.SkillPoints[tree])
+		tp := int(state.TechniquePoints[tree])
 		changes := map[uint16]byte{}
 		var newlyLearned []uint16
 		for _, v := range req.Entries {
@@ -188,7 +192,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 					if err != nil {
 						return nil, nil, err
 					}
-					if req.Tree == 0 {
+					if tree == 0 {
 						delete(state.TacticianRanks[v.ID], lv)
 						if len(state.TacticianRanks[v.ID]) == 0 {
 							delete(state.TacticianRanks, v.ID)
@@ -223,7 +227,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 						return nil, nil, fmt.Errorf("not enough SP")
 					}
 				}
-				if req.Tree == 0 && level > int(state.Level) && int(state.Level) < d.rankNeedFor(int(state.Advancement), int(state.Awakening), lv) {
+				if tree == 0 && level > int(state.Level) && int(state.Level) < d.rankNeedFor(int(state.Advancement), int(state.Awakening), lv) {
 					if state.TacticianRanks == nil {
 						state.TacticianRanks = map[uint16]map[int]int{}
 					}
@@ -242,18 +246,18 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 		if len(changes) == 0 {
 			return nil, nil, fmt.Errorf("empty learning request")
 		}
-		if state.LearnedSkills[req.Tree] == nil {
-			state.LearnedSkills[req.Tree] = map[uint16]byte{}
+		if state.LearnedSkills[tree] == nil {
+			state.LearnedSkills[tree] = map[uint16]byte{}
 		}
 		for id, lv := range changes {
 			if lv == 0 {
-				delete(state.LearnedSkills[req.Tree], id)
-				delete(state.SkillSlots[req.Tree], id)
+				delete(state.LearnedSkills[tree], id)
+				delete(state.SkillSlots[tree], id)
 			} else {
-				state.LearnedSkills[req.Tree][id] = lv
+				state.LearnedSkills[tree][id] = lv
 			}
 		}
-		postKnown, e := s.effectiveSkillRanks(current, state, int(req.Tree))
+		postKnown, e := s.effectiveSkillRanks(current, state, int(tree))
 		if e != nil {
 			return nil, nil, e
 		}
@@ -271,16 +275,16 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 				}
 			}
 		}
-		state.SkillPoints[req.Tree] = uint16(sp)
-		state.TechniquePoints[req.Tree] = uint16(tp)
-		rows, e := s.skillRows(current, state, int(req.Tree))
+		state.SkillPoints[tree] = uint16(sp)
+		state.TechniquePoints[tree] = uint16(tp)
+		rows, e := s.skillRows(current, state, int(tree))
 		if e != nil {
 			return nil, nil, e
 		}
 		s.placeNewShortcuts(current.Profession, rows, newlyLearned)
-		state.SkillSlots[req.Tree] = map[uint16]uint16{}
+		state.SkillSlots[tree] = map[uint16]uint16{}
 		for _, v := range rows {
-			state.SkillSlots[req.Tree][v.ID] = v.Slot
+			state.SkillSlots[tree][v.ID] = v.Slot
 		}
 		p, e := mergeSkillState(current.State, state)
 		if e != nil {
@@ -328,7 +332,11 @@ func (s *Service) MoveSkill(ctx context.Context, role storage.Character, key str
 		if e := json.Unmarshal(current.State, &state); e != nil {
 			return nil, nil, e
 		}
-		rows, e := s.skillRows(current, state, int(req.Tree))
+		tree, e := resolveSkillTree(state, req.Tree, req.Selected)
+		if e != nil {
+			return nil, nil, e
+		}
+		rows, e := s.skillRows(current, state, int(tree))
 		if e != nil {
 			return nil, nil, e
 		}
@@ -355,7 +363,7 @@ func (s *Service) MoveSkill(ctx context.Context, role storage.Character, key str
 		if to != 0 {
 			slots[to] = uint16(req.From)
 		}
-		state.SkillSlots[req.Tree] = slots
+		state.SkillSlots[tree] = slots
 		p, e := mergeSkillState(current.State, state)
 		if e != nil {
 			return nil, nil, e
@@ -371,7 +379,11 @@ func (s *Service) LearningResponse(role storage.Character, req protocol.SkillPur
 	if e := json.Unmarshal(role.State, &state); e != nil {
 		return nil, e
 	}
-	rows, e := s.skillRows(role, state, int(req.Tree))
+	tree, e := resolveSkillTree(state, req.Tree, req.Selected)
+	if e != nil {
+		return nil, e
+	}
+	rows, e := s.skillRows(role, state, int(tree))
 	if e != nil {
 		return nil, e
 	}
@@ -390,5 +402,5 @@ func (s *Service) LearningResponse(role storage.Character, req protocol.SkillPur
 		}
 		changed = append(changed, row)
 	}
-	return protocol.SkillPurchaseSuccess(req.Tree, state.SkillPoints[req.Tree], state.TechniquePoints[req.Tree], changed)
+	return protocol.SkillPurchaseSuccess(tree, state.SkillPoints[tree], state.TechniquePoints[tree], changed)
 }

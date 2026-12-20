@@ -5,19 +5,23 @@ import (
 	"fmt"
 )
 
-type SkillMove struct{ Tree, From, To byte }
+type SkillMove struct {
+	Tree, From, To byte
+	Selected       bool
+}
 
 func DecodeSkillMove(p []byte) (SkillMove, error) {
 	var r SkillMove
 	if len(p) < 7 {
 		return r, fmt.Errorf("short skill move")
 	}
-	// Tree FF means selected tree zero.
-	r = SkillMove{p[0], p[1], p[2]}
+	// Tree FF means the currently active skill tree.
+	r = SkillMove{Tree: p[0], From: p[1], To: p[2]}
 	if r.Tree == 255 {
 		r.Tree = 0
+		r.Selected = true
 	}
-	if r.Tree != 0 || int32(binary.LittleEndian.Uint32(p[3:])) != -1 {
+	if r.Tree > 1 || int32(binary.LittleEndian.Uint32(p[3:])) != -1 {
 		return r, fmt.Errorf("unsupported skill move context")
 	}
 	// US100 appends a zero mode byte before the digest; older drags use
@@ -34,8 +38,9 @@ type SkillPurchaseEntry struct {
 	Refund, Delta byte
 }
 type SkillPurchase struct {
-	Tree    byte
-	Entries []SkillPurchaseEntry
+	Tree     byte
+	Selected bool
+	Entries  []SkillPurchaseEntry
 }
 
 func DecodeSkillPurchase(p []byte) (SkillPurchase, error) {
@@ -46,10 +51,11 @@ func DecodeSkillPurchase(p []byte) (SkillPurchase, error) {
 	r.Tree = p[0]
 	if r.Tree == 255 {
 		r.Tree = 0
+		r.Selected = true
 	}
 	n := int(p[1])
 	end := 2 + n*4
-	if r.Tree != 0 || n == 0 || n > 128 || len(p) < end+1 {
+	if r.Tree > 1 || n == 0 || n > 128 || len(p) < end+1 {
 		return r, fmt.Errorf("unsupported skill purchase")
 	}
 	for i := 2; i < end; i += 4 {
