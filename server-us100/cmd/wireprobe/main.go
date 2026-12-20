@@ -3735,6 +3735,23 @@ func main() {
 				}
 				continue
 			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdEpicWishSave {
+				if !verified {
+					event(map[string]any{"kind": "epic_wish_save_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, e := worldState.handleEpicWishSave(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "epic_wish_save_error", "character_id": worldState.role.ID, "reason": e.Error()})
+				}
+				for _, packet := range plan {
+					if se := sendPayload(packet.Kind, packet.ID, packet.Payload); se != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
 			if worldState != nil && bootstrapped && frame.ID == protocol.CmdEmoticonKeywordSave {
 				if !verified {
 					event(map[string]any{"kind": "emoticon_keyword_save_rejected", "reason": "checksum failed"})
@@ -5039,6 +5056,9 @@ func main() {
 					entryBoosters = lootService.Boosters
 				}
 				packets = append(packets, skinStoragePacketsOnEntry(characters.Store, entryBoosters, developmentAccount, role.ID)...)
+				if pkt, err := epicWishListPacket("epic_wish_list_restored", role.State); err == nil {
+					packets = append(packets, pkt)
+				}
 				if len(entryTitleBookSkin) > 0 {
 					packets = append(packets, outboundPacket{"titlebook_skin_restored", 1, protocol.CmdTitleBookSkin, entryTitleBookSkin})
 				}

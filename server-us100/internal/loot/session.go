@@ -24,6 +24,7 @@ type Session struct {
 	Abyss              *AbyssRule
 	GlobalDrop         *GlobalDropPolicy
 	HellParty          *events.HellPartyPolicy
+	WishEpics          []uint32 // character's Epic Wish templates (rarity 4 bias)
 	DropMultiplier     float64
 	GoldMultiplier     float64
 	UnstableRiftActive bool
@@ -93,6 +94,49 @@ func (s *Session) PlaceScriptedTerminalDrop(d *dungeon.Session, report uint16, a
 	}
 	s.terminalDrop, s.terminalReport, s.terminalResult = true, report, a
 	return append([]protocol.SceneDrop(nil), s.terminalRows...), nil
+}
+
+// WishEpicReplaceChance is the percentage chance for a non-wished rarity-4
+// (epic) equipment drop to be replaced by one of the character's wished epics.
+const WishEpicReplaceChance = 25
+
+func (s *Session) applyWishBias(result *Outcome) {
+	if s.Equipment == nil || len(s.WishEpics) == 0 {
+		return
+	}
+	var cands []uint32
+	inCands := make(map[uint32]bool, len(s.WishEpics))
+	for _, id := range s.WishEpics {
+		if id == 0 || inCands[id] {
+			continue
+		}
+		_, rar, ok := s.Equipment.Meta(id)
+		if !ok || rar != 4 {
+			continue
+		}
+		if _, err := s.Equipment.Reward(id); err != nil {
+			continue
+		}
+		inCands[id] = true
+		cands = append(cands, id)
+	}
+	if len(cands) == 0 {
+		return
+	}
+	rng := RNG{Seed: result.NextSeed}
+	for i, a := range result.Awards {
+		if s.stackable(a.Template) {
+			continue
+		}
+		_, rar, ok := s.Equipment.Meta(a.Template)
+		if !ok || rar != 4 || inCands[a.Template] {
+			continue
+		}
+		if rng.Next(100) < WishEpicReplaceChance {
+			result.Awards[i].Template = cands[rng.Next(uint32(len(cands)))]
+		}
+	}
+	result.NextSeed = rng.Seed
 }
 
 func (s *Session) usesSceneRewardCatalog() bool {
@@ -303,6 +347,7 @@ func (s *Session) DeathWithExtra(d *dungeon.Session, entity uint16, extra []Awar
 		s.GlobalDrop.apply(d, monster, s.Equipment, s.Catalog, &result)
 		s.applyHellPartyDrop(d, monster, &result)
 		s.Abyss.bonus(d.Room.Map, &result)
+		s.applyWishBias(&result)
 	}
 	for _, a := range extra {
 		if a.Template == 0 || a.Amount == 0 {
