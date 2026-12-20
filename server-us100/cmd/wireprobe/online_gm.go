@@ -560,16 +560,8 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			}
 			event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
 		}
-		interactiveTicks := append(w.onInteractiveEventTick(pol, now), w.syncSummerAttendance(pol, now, false)...)
-		interactiveTicks = append(interactiveTicks, w.syncLotus(pol, now, false)...)
-		interactiveTicks = append(interactiveTicks, w.syncSpacetimeStatus(pol, now, false)...)
-		interactiveTicks = append(interactiveTicks, w.wisdomTickPackets(now)...)
-		interactiveTicks = append(interactiveTicks, w.pollHalloweenDaily(now)...)
-		for _, pkt := range interactiveTicks {
-			if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
-				return err
-			}
-			event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
+		if err = w.tickInteractiveEvents(now, send, event); err != nil {
+			return err
 		}
 	}
 	if w.aiPolicyPath != "" {

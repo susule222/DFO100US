@@ -1528,6 +1528,9 @@ func main() {
 			worldState.legacyPassMailFlows = legacyPassMailFlows
 			defer func() {
 				globalPartyP2P().RemoveSession(worldState)
+				if worldState.role.ID != 0 {
+					_ = worldState.tickInteractiveEvents(time.Now(), nil, nil)
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
 				if err := worldState.stopWisdom(ctx); err != nil {
@@ -1727,12 +1730,20 @@ func main() {
 		connReader := bufio.NewReaderSize(c, 32*1024)
 		var notice chan struct{}
 		var input <-chan gmInput
+		var eventTickC <-chan time.Time
 		if *gmDir != "" {
 			notice = make(chan struct{}, 1)
+			defer gm.bind(notice, 0, 0)
+		}
+		if *gmDir != "" || worldState != nil {
 			stop := make(chan struct{})
 			defer close(stop)
-			defer gm.bind(notice, 0, 0)
 			input = gmReadFrames(connReader, stop)
+		}
+		if worldState != nil {
+			eventTick := time.NewTicker(30 * time.Second)
+			defer eventTick.Stop()
+			eventTickC = eventTick.C
 		}
 		for {
 			publishSnap()
@@ -1746,6 +1757,14 @@ func main() {
 					if selectedCharacterID != 0 {
 						if err := worldState.syncGrantedBag(developmentAccount, selectedCharacterID, sendPayload, event); err != nil {
 							event(map[string]any{"kind": "gm_inventory_update_error", "character_id": selectedCharacterID, "error": err.Error()})
+							return
+						}
+					}
+					continue
+				case tickNow := <-eventTickC:
+					if selectedCharacterID != 0 && bootstrapped && worldState != nil {
+						if err := worldState.tickInteractiveEvents(tickNow, sendPayload, event); err != nil {
+							event(map[string]any{"kind": "interactive_event_tick_error", "character_id": selectedCharacterID, "error": err.Error()})
 							return
 						}
 					}

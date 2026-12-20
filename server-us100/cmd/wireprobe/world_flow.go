@@ -260,6 +260,9 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 			saved.Position = spawn
 		}
 	}
+	if w.role.ID != 0 && !w.summerLastTick.IsZero() {
+		w.syncSummerAttendance(w.eventPolicy(), time.Now(), false)
+	}
 	w.role, w.level, w.state = role, state.Level, saved
 	w.arena = nil
 	w.summerLastTick, w.summerSeason, w.summerLastStatus = time.Time{}, "", ""

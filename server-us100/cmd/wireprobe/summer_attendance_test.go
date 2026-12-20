@@ -356,3 +356,139 @@ func TestSummerAttendanceNativeFlow(t *testing.T) {
 		}
 	})
 }
+
+func TestSummerAttendanceContinuousSessionWithoutGMPolls(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "isolated.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.DevelopmentAccount(ctx, "summer-continuous")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	init, err := inventory.SaveBag(json.RawMessage(`{"level":100}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seasonClock := time.FixedZone("continuous season", 8*60*60)
+	seasonStart := time.Date(2026, 12, 17, 6, 0, 0, 0, seasonClock)
+	end := seasonStart.AddDate(0, 0, 56)
+	pol := events.Neutral()
+	pol.SummerAttendance = events.SummerAttendancePolicy{
+		Enabled: true, StartsAt: seasonStart.Format(time.RFC3339), EndsAt: end.Format(time.RFC3339),
+	}
+	evPath := filepath.Join(dir, "events.json")
+	raw, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(evPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	lootCat := catalog.LootCatalog{}
+	lootCat.Source.Checksum = checksum
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID: account, Name: "SummerNoGM", ConfigVersion: checksum, State: init,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = uint16(role.ID)
+	w := &worldSession{
+		account: account, role: role, eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot: &loot.Service{
+			Store: store, Catalog: lootCat,
+			BagRules: inventory.BagRules{
+				Source: checksum, MissingStackLimit: 1000,
+				Slots:       map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+				SlotAliases: map[string]string{"[booster]": "[throw]", "[etc]": "[throw]"},
+			},
+		},
+	}
+
+	// 1. Login + 4 optimal clears spaced 5 minutes apart without intermediate GM polls,
+	//    then wait 6 more minutes and click ClaimDaily (total 26m online + 4*1m = 30m).
+	w.interactiveEventInitPackets(pol, seasonStart)
+	for i := 1; i <= 4; i++ {
+		at := seasonStart.Add(time.Duration(i*5) * time.Minute)
+		if _, _, _, _, err := w.updateSummerAttendance(ctx, pol, at, "opt-run-"+string(rune('0'+i)), nil); err != nil {
+			t.Fatalf("clear %d failed: %v", i, err)
+		}
+	}
+	st, err := store.SummerAttendance(account, seasonStart)
+	if err != nil || st.OnlineSeconds != 1200 || st.ProperClears != 4 || st.EligibleSeconds() != 1440 {
+		t.Fatalf("expected full 20m online + 4 clears without GM polls, got %+v err=%v", st, err)
+	}
+	claimAt := seasonStart.Add(26 * time.Minute)
+	pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(uint32(protocol.EventIDSummerAttendance), 1), claimAt)
+	if err != nil || len(pkts) != 3 || pkts[0].Payload[0] != 1 {
+		t.Fatalf("continuous session claim failed: pkts=%+v err=%v", pkts, err)
+	}
+	if pkts[1].ID != 2130 || pkts[1].Payload[8] != 1 || pkts[1].Payload[9] != 1 || pkts[1].Payload[10] != 1 {
+		t.Fatalf("unexpected post-claim NOTI 2130: %+v", pkts[1])
+	}
+	if p := pkts[2].Payload; pkts[2].ID != 14 || len(p) != 3+0xb1 ||
+		binary.LittleEndian.Uint32(p[5:]) != events.SummerDailyBox || binary.LittleEndian.Uint32(p[9:]) != 1 {
+		t.Fatalf("unexpected reward inventory packet: %+v", pkts[2])
+	}
+	// After claiming, tickInteractiveEvents emits zero duplicate NOTI 2130 packets.
+	var postClaim []uint16
+	if err := w.tickInteractiveEvents(claimAt.Add(time.Minute), func(_ byte, id uint16, _ []byte) error {
+		postClaim = append(postClaim, id)
+		return nil
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(postClaim) != 0 {
+		t.Fatalf("expected no duplicate packets after claim, got %v", postClaim)
+	}
+
+	// 2. Next day 06:00 rollover resets online_seconds to 0 without crediting offline time,
+	//    then 30s tickInteractiveEvents accrues to 1800s and stops emitting once capped.
+	day2 := seasonStart.AddDate(0, 0, 1)
+	if p := w.syncSummerAttendance(pol, day2, false); len(p) != 1 || p[0].ID != 2130 {
+		t.Fatalf("expected day rollover status packet, got %+v", p)
+	}
+	st, err = store.SummerAttendance(account, seasonStart)
+	if err != nil || st.OnlineSeconds != 0 || st.ProperClears != 0 || st.ClaimedToday {
+		t.Fatalf("expected offline reset on day 2, got %+v err=%v", st, err)
+	}
+	var ticksSent int
+	for step := 1; step <= 60; step++ {
+		if err := w.tickInteractiveEvents(day2.Add(time.Duration(step*30)*time.Second), func(_ byte, id uint16, _ []byte) error {
+			if id == 2130 {
+				ticksSent++
+			}
+			return nil
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ticksSent != 60 {
+		t.Fatalf("expected 60 status updates across 30 minutes of 30s ticks, got %d", ticksSent)
+	}
+	st, err = store.SummerAttendance(account, seasonStart)
+	if err != nil || st.OnlineSeconds != 1800 || st.EligibleSeconds() != 1800 {
+		t.Fatalf("expected 1800s after 30m ticks, got %+v err=%v", st, err)
+	}
+	ticksSent = 0
+	if err := w.tickInteractiveEvents(day2.Add(31*time.Minute), func(_ byte, id uint16, _ []byte) error {
+		if id == 2130 {
+			ticksSent++
+		}
+		return nil
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ticksSent != 0 {
+		t.Fatalf("expected zero packets once 1800s cap reached, got %d", ticksSent)
+	}
+}

@@ -35,9 +35,10 @@ func (w *worldSession) updateSummerAttendance(
 	if w.summerSeason != season || from.IsZero() || events.SummerAttendanceDay(start, from) != day {
 		from = now
 	}
-	// Bound delayed polling; do not credit time while a process was stalled.
-	if now.Sub(from) > time.Minute {
-		from = now.Add(-time.Minute)
+	// Bound delayed polling (matching advanceOnlineEventTime) without dropping
+	// continuous play time between clears or ticks.
+	if now.Sub(from) > time.Hour {
+		from = now.Add(-time.Hour)
 	}
 	var role storage.Character
 	change := func(s *events.SummerAttendanceState, newClear bool) (uint32, bool) {
@@ -99,6 +100,29 @@ func (w *worldSession) syncSummerAttendance(policy events.Policy, now time.Time,
 	}
 	w.summerLastStatus = string(pkt.Payload)
 	return []outboundPacket{pkt}
+}
+
+func (w *worldSession) tickInteractiveEvents(now time.Time, send func(byte, uint16, []byte) error, event func(map[string]any)) error {
+	if w == nil || w.role.ID == 0 || (w.eventsPath == "" && w.wisdom == nil && !w.legacyBatchPreview) {
+		return nil
+	}
+	pol := w.eventPolicy()
+	interactiveTicks := append(w.onInteractiveEventTick(pol, now), w.syncSummerAttendance(pol, now, false)...)
+	interactiveTicks = append(interactiveTicks, w.syncLotus(pol, now, false)...)
+	interactiveTicks = append(interactiveTicks, w.syncSpacetimeStatus(pol, now, false)...)
+	interactiveTicks = append(interactiveTicks, w.wisdomTickPackets(now)...)
+	interactiveTicks = append(interactiveTicks, w.pollHalloweenDaily(now)...)
+	for _, pkt := range interactiveTicks {
+		if send != nil {
+			if err := send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+				return err
+			}
+		}
+		if event != nil {
+			event(map[string]any{"kind": pkt.Name, "character_id": w.role.ID, "id": pkt.ID})
+		}
+	}
+	return nil
 }
 
 // US100 does not yet expose its exact per-area Optimal Level table server-side.
