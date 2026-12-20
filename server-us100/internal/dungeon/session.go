@@ -421,7 +421,7 @@ func (s *Session) RoomCleared() bool {
 		return false
 	}
 	for _, m := range s.Monsters {
-		if !m.NonCombat && !m.CanPass && !m.SpecialPassiveObject && !s.Dead[m.Entity] {
+		if !m.NonCombat && !m.CanPass && !m.SpecialPassiveObject && !IsRidableMonster(m.Template) && !s.Dead[m.Entity] {
 			return false
 		}
 	}
