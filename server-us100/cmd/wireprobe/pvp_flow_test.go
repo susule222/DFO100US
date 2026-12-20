@@ -1,0 +1,184 @@
+package main
+
+import (
+	"context"
+	"dfolan/internal/catalog"
+	"dfolan/internal/catalog/pvf"
+	"dfolan/internal/character"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
+	"dfolan/internal/storage"
+	"dfolan/internal/world"
+	"encoding/binary"
+	"encoding/json"
+	"path/filepath"
+	"testing"
+)
+
+func setupTestArenaSession(t *testing.T, chType uint32, startGold uint32) (*worldSession, *storage.Store) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "arena.db")
+	ctx := context.Background()
+	st, err := storage.Open(ctx, storage.Config{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if err := st.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatalf("MigrateCharacterEvents: %v", err)
+	}
+	acctID, err := st.DevelopmentAccount(ctx, "arena-tester")
+	if err != nil {
+		t.Fatalf("DevelopmentAccount: %v", err)
+	}
+	const testChecksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	cat := catalog.WorldCatalog{
+		Source: pvf.ArchiveSnapshot{Checksum: testChecksum},
+		Areas: map[string]catalog.WorldArea{
+			catalog.AreaKey(38, 1): {Town: 38, Area: 1, SeriaReturnWarp: true, Walkable: [][4]int32{{0, 0, 1000, 600}}},
+			catalog.AreaKey(10, 0): {Town: 10, Area: 0, Walkable: [][4]int32{{127, 223, 890, 136}}},
+			catalog.AreaKey(10, 1): {Town: 10, Area: 1, Walkable: [][4]int32{{259, 346, 1100, 134}}},
+		},
+	}
+	worldSvc := &world.Service{Store: st, Catalog: cat}
+	baseState, _ := json.Marshal(character.State{Level: 100, Advancement: 1})
+	baseState, _ = inventory.SaveBag(baseState, inventory.Bag{Version: "ordinary-bag-v1", Gold: startGold})
+	role, err := st.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "ArenaFighter",
+		Profession:    0,
+		ConfigVersion: testChecksum,
+		State:         baseState,
+	}, 10)
+	if err != nil {
+		t.Fatalf("CreateCharacter: %v", err)
+	}
+	ws := &worldSession{
+		service:     worldSvc,
+		characters:  &character.Service{Store: st},
+		account:     acctID,
+		channelType: chType,
+	}
+	spawn := storage.WorldPosition{Town: 38, Area: 1, X: 500, Y: 300}
+	if err := ws.enter(role, spawn); err != nil {
+		t.Fatalf("ws.enter: %v", err)
+	}
+	return ws, st
+}
+
+func TestArenaChannelEphemeralTown10AndRecovery(t *testing.T) {
+	ws, st := setupTestArenaSession(t, 8, 10000)
+	if ws.state.Position.Town != 10 || ws.state.Position.Area != 1 {
+		t.Fatalf("expected Arena spawn in Town 10 Area 1, got %+v", ws.state.Position)
+	}
+	if ws.state.Position.X != 809 || ws.state.Position.Y != 413 {
+		t.Fatalf("expected center of walkable rect (809,413), got (%d,%d)", ws.state.Position.X, ws.state.Position.Y)
+	}
+	// Normal channel must still see Town 38 persisted (never clobbered by Arena entry).
+	wsNormal, err := st.LoadWorld(context.Background(), ws.account, ws.role.ID, storage.WorldPosition{Town: 38, Area: 1, X: 500, Y: 300}, ws.role.ConfigVersion)
+	if err != nil {
+		t.Fatalf("store.LoadWorld: %v", err)
+	}
+	if wsNormal.Position.Town != 38 {
+		t.Fatalf("Arena entry clobbered persisted town: got %d want 38", wsNormal.Position.Town)
+	}
+}
+
+func TestArenaEntryPacketsRespectSwindlerGuard(t *testing.T) {
+	ws, _ := setupTestArenaSession(t, 8, 10000)
+
+	t.Setenv("DFO_ARENA_SWINDLER_ENABLED", "0")
+	pktsDisabled := ws.arenaEntryPackets()
+	var sawRecord, sawCounts, sawAPCDisabled bool
+	for _, pkt := range pktsDisabled {
+		switch pkt.ID {
+		case protocol.NotiPvPRecord:
+			sawRecord = len(pkt.Payload) == 21
+		case protocol.NotiIntegrateMatchingUserCount:
+			sawCounts = len(pkt.Payload) >= 5
+		case protocol.NotiAPCMatchingData:
+			sawAPCDisabled = len(pkt.Payload) == 5 && pkt.Payload[4] == 0
+		}
+	}
+	if !sawRecord || !sawCounts || !sawAPCDisabled {
+		t.Fatalf("disabled: expected record=%v counts=%v apc(disabled)=%v", sawRecord, sawCounts, sawAPCDisabled)
+	}
+
+	t.Setenv("DFO_ARENA_SWINDLER_ENABLED", "1")
+	pktsEnabled := ws.arenaEntryPackets()
+	var sawAPCEnabled bool
+	for _, pkt := range pktsEnabled {
+		if pkt.ID == protocol.NotiAPCMatchingData {
+			sawAPCEnabled = len(pkt.Payload) == 5 && pkt.Payload[4] == 1
+		}
+	}
+	if !sawAPCEnabled {
+		t.Fatalf("enabled: expected apc(enabled)=true")
+	}
+}
+
+func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
+	t.Setenv("DFO_ARENA_SWINDLER_ENABLED", "1")
+	ws, st := setupTestArenaSession(t, 8, 1000)
+
+	// 1. Integrated matching fulfills immediately with an AI Duel room (mode 10).
+	matchOut, err := ws.handleRequestIntegratedMatching([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	if err != nil {
+		t.Fatalf("handleRequestIntegratedMatching: %v", err)
+	}
+	var sawAck512, sawNoti41 bool
+	for _, pkt := range matchOut {
+		if pkt.Kind == 1 && pkt.ID == protocol.CmdRequestIntegratedMatching && pkt.Payload[0] == 1 {
+			sawAck512 = true
+		}
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomInfo {
+			sawNoti41 = true
+		}
+	}
+	if !sawAck512 || !sawNoti41 {
+		t.Fatalf("expected ACK 512 and NOTI 41 room info: ack=%v noti41=%v", sawAck512, sawNoti41)
+	}
+
+	// 2. Start & Win Hidden APC AI Duel.
+	startBuf := make([]byte, 13)
+	binary.LittleEndian.PutUint32(startBuf[0:4], 1296)
+	binary.LittleEndian.PutUint32(startBuf[9:13], 800)
+	if _, err := ws.handleAPCPvPStart(startBuf); err != nil {
+		t.Fatalf("handleAPCPvPStart: %v", err)
+	}
+	endBuf := []byte{0, 0, 80, 1, 0x20, 0x03, 0, 0} // player win, apcRP=800
+	endOut, err := ws.handleAPCPvPEnd(protocol.CmdAPCPvPDie, endBuf)
+	if err != nil {
+		t.Fatalf("handleAPCPvPEnd: %v", err)
+	}
+	var sawEnd, sawRec, sawResult bool
+	for _, pkt := range endOut {
+		switch pkt.ID {
+		case protocol.NotiEndPvP:
+			sawEnd = true
+		case protocol.NotiPvPRecord:
+			sawRec = binary.LittleEndian.Uint32(pkt.Payload[0:4]) == 1 && binary.LittleEndian.Uint32(pkt.Payload[8:12]) == 825
+		case protocol.NotiEndPvPResult:
+			sawResult = true
+		}
+	}
+	if !sawEnd || !sawRec || !sawResult {
+		t.Fatalf("expected end=%v rec(1W/825RP)=%v result=%v", sawEnd, sawRec, sawResult)
+	}
+
+	// Confirm reward gold persisted in character bag.
+	role, err := st.LiveCharacter(ws.account, ws.role.ID)
+	if err != nil {
+		t.Fatalf("st.LiveCharacter: %v", err)
+	}
+	bag, err := inventory.ReadBag(role.State)
+	if err != nil {
+		t.Fatalf("ReadBag: %v", err)
+	}
+	if bag.Gold != 1000+arenaWinGold {
+		t.Fatalf("gold mismatch: got %d want %d", bag.Gold, 1000+arenaWinGold)
+	}
+}

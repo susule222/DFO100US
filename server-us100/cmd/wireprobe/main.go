@@ -4239,6 +4239,88 @@ func main() {
 				}
 				continue
 			}
+			if worldState != nil && bootstrapped && frame.Type == 1 && frame.ID == protocol.CmdAuraTeleport {
+				if !verified {
+					event(map[string]any{"kind": "world_rejected", "id": frame.ID, "error": "checksum rejected"})
+					continue
+				}
+				if worldState.activeDungeon != nil {
+					_ = sendPayload(1, protocol.CmdAuraTeleport, protocol.AuraTeleportFailure(4, 0))
+					event(map[string]any{"kind": "aura_teleport_refused", "id": frame.ID, "reason": "in dungeon"})
+					continue
+				}
+				if e := worldState.handleAuraTeleport(plaintext, sendPayload, event); e != nil {
+					event(map[string]any{"kind": "aura_teleport_error", "id": frame.ID, "error": e.Error()})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.Type == 1 {
+				var arenaFn func() ([]outboundPacket, error)
+				switch frame.ID {
+				case protocol.CmdMakePvPRoom:
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handleMakePvPRoom(plaintext) }
+				case protocol.CmdAPCPvPStart:
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handleAPCPvPStart(plaintext) }
+				case protocol.CmdAPCPvPDie, protocol.CmdAPCPvPTimeOut:
+					id := frame.ID
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handleAPCPvPEnd(id, plaintext) }
+				case protocol.CmdArcadeModePvPRoundInfo:
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handleArcadeRoundInfo(plaintext) }
+				case protocol.CmdRequestIntegratedMatching:
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handleRequestIntegratedMatching(plaintext) }
+				case protocol.CmdCancelIntegratedMatching:
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handleCancelIntegratedMatching(plaintext) }
+				case protocol.CmdPvPChannelInfo:
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handlePvPChannelInfo(plaintext) }
+				case protocol.CmdIntegrateMatchingUserCnt:
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handleIntegrateMatchingUserCount(plaintext) }
+				case protocol.CmdEnterPvPRoom,
+					protocol.CmdSetPvPSeatState,
+					protocol.CmdSetPvPReadyState,
+					protocol.CmdSetPvPTeamMode,
+					protocol.CmdDiePvPCharacter,
+					protocol.CmdPvPTimeOut,
+					protocol.CmdEndPvPResult,
+					protocol.CmdResPvPRank,
+					protocol.CmdSetPvPMapIndex,
+					protocol.CmdPvPHeartBeat,
+					protocol.CmdPvPRequestFight,
+					protocol.CmdRequestMatch,
+					protocol.CmdCompleteLoadPvP,
+					protocol.CmdConnectP2PPvP,
+					protocol.CmdMatchingDungeonExit,
+					protocol.CmdColosseumPurchaseTicket,
+					protocol.CmdColosseumUpdateReward,
+					protocol.CmdPvPRoomForSimulation,
+					protocol.CmdPvPSeasonReward,
+					protocol.CmdCheckPvPPrivateChar,
+					protocol.CmdSetPvPUserState,
+					protocol.CmdArcadePvPDataCopy,
+					protocol.CmdUsagePvPFatigue,
+					protocol.CmdPvPFatigueReward,
+					protocol.CmdChangePvPPrivateToNormal:
+					id := frame.ID
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handlePvPSimpleAck(id, plaintext) }
+				}
+				if arenaFn != nil {
+					if !verified {
+						event(map[string]any{"kind": "arena_rejected", "id": frame.ID, "error": "checksum rejected"})
+						continue
+					}
+					arenaOut, arenaErr := arenaFn()
+					if arenaErr != nil {
+						event(map[string]any{"kind": "arena_request_error", "id": frame.ID, "error": arenaErr.Error()})
+						continue
+					}
+					for _, pkt := range arenaOut {
+						if sendErr := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); sendErr != nil {
+							event(map[string]any{"kind": "arena_response_error", "id": frame.ID, "error": sendErr.Error()})
+							break
+						}
+					}
+					continue
+				}
+			}
 			if questService != nil && bootstrapped && frame.ID == 33 && worldState != nil && verified {
 				plan, e := worldState.questInteraction(plaintext)
 				if e != nil {
@@ -4945,6 +5027,9 @@ func main() {
 				}
 				if worldState != nil && worldState.isDMarketSession() {
 					packets = append(packets, worldState.dmarketEntryPackets()...)
+				}
+				if worldState != nil && worldState.isArenaSession() {
+					packets = append(packets, worldState.arenaEntryPackets()...)
 				}
 				if body, ke := basicKeysOnEntry(characters.Store, developmentAccount); ke != nil {
 					event(map[string]any{"kind": "basic_keys_read_error", "error": ke.Error()})

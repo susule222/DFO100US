@@ -205,6 +205,41 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	return next, nil
 }
 
+// AuraTeleport validates and clamps a CMD 462 Aura Avatar teleport destination
+// without requiring portal adjacency from the source area.
+func (s *Service) AuraTeleport(level byte, old storage.WorldPosition, town, area uint32, x, y uint16, owner ...QuestAccess) (storage.WorldPosition, error) {
+	dest, exists := s.Catalog.Areas[catalog.AreaKey(town, area)]
+	if !exists {
+		return old, errors.New("unknown destination area")
+	}
+	if uint32(level) < dest.MinimumLevel {
+		return old, ErrLevel
+	}
+	next := storage.WorldPosition{Town: town, Area: area, X: x, Y: y}
+	if !Walkable(dest, next.X, next.Y) {
+		if sx, sy, ok := nearestWalkable(dest, int32(next.X), int32(next.Y)); ok {
+			next.X, next.Y = sx, sy
+		} else {
+			for _, r := range dest.Walkable {
+				if r[2] >= 0 && r[3] >= 0 {
+					cx, cy := r[0]+r[2]/2, r[1]+r[3]/2
+					if cx >= 0 && cy >= 0 && cx <= 65535 && cy <= 65535 {
+						next.X, next.Y = uint16(cx), uint16(cy)
+						break
+					}
+				}
+			}
+		}
+	}
+	if e := s.ValidatePosition(level, next, owner...); e != nil {
+		return old, e
+	}
+	if dest.SeriaReturnWarp && !isDungeonAndLifeTown(old.Town) {
+		next.Return = &storage.WorldReturn{Town: old.Town, Area: old.Area, X: old.X, Y: old.Y}
+	}
+	return next, nil
+}
+
 func hasTeleportOption(a catalog.WorldArea, kind string) bool {
 	for _, opt := range a.TeleportOptions {
 		if opt.Kind == kind {

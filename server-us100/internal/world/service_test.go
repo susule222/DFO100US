@@ -674,3 +674,34 @@ func TestDockAndAirshipTeleportTransitions(t *testing.T) {
 		t.Fatalf("airship 76/0 -> 1/0 failed: %v", err)
 	}
 }
+
+func TestAuraTeleportCrossTownClampAndLevelRefusal(t *testing.T) {
+	cat := catalog.WorldCatalog{
+		Areas: map[string]catalog.WorldArea{
+			catalog.AreaKey(38, 1): {
+				Town: 38, Area: 1, SeriaReturnWarp: true,
+				Walkable: [][4]int32{{100, 100, 600, 300}},
+			},
+			catalog.AreaKey(40, 0): {
+				Town: 40, Area: 0, MinimumLevel: 20,
+				Walkable: [][4]int32{{1000, 200, 800, 200}},
+			},
+		},
+	}
+	svc := Service{Catalog: cat, Rules: Rules{RequirePortalProximity: true, PortalMargin: 48}}
+	old := storage.WorldPosition{Town: 38, Area: 1, X: 400, Y: 250}
+
+	// Slightly off-walkable coordinate (1859, 313) must clamp onto [1000, 200, 800, 200].
+	got, err := svc.AuraTeleport(50, old, 40, 0, 1859, 313)
+	if err != nil {
+		t.Fatalf("AuraTeleport cross-town failed: %v", err)
+	}
+	if got.Town != 40 || got.Area != 0 || !Walkable(cat.Areas[catalog.AreaKey(40, 0)], got.X, got.Y) {
+		t.Fatalf("unexpected clamped aura teleport position: %+v", got)
+	}
+
+	// Level requirement refusal must return ErrLevel.
+	if _, err := svc.AuraTeleport(10, old, 40, 0, 1200, 300); !errors.Is(err, ErrLevel) {
+		t.Fatalf("expected ErrLevel for level 10 -> 40/0 (min 20), got %v", err)
+	}
+}

@@ -116,6 +116,7 @@ type worldSession struct {
 	loginCipherKey            uint32
 	hasLoginCipherKey         bool
 	channelType               uint32
+	arena                     *arenaSessionState
 
 	ai *worldAIState
 }
@@ -188,6 +189,42 @@ func (w *worldSession) isDMarketSession() bool {
 	return w != nil && (w.channelType == 70 || w.state.Position.Town == 90)
 }
 
+func isPvPChannelType(chType uint32) bool {
+	switch chType {
+	case 4, 5, 7, 8, 9, 10, 13, 14, 20, 31, 34, 35:
+		return true
+	}
+	return false
+}
+
+func (w *worldSession) isArenaSession() bool {
+	return w != nil && (isPvPChannelType(w.channelType) || w.state.Position.Town == 10)
+}
+
+func (w *worldSession) arenaSpawnPosition() storage.WorldPosition {
+	if w != nil && w.service != nil {
+		for _, area := range []uint32{1, 0} {
+			if a, ok := w.service.Catalog.Areas[catalog.AreaKey(10, area)]; ok {
+				for _, r := range a.Walkable {
+					if r[2] > 0 && r[3] > 0 {
+						cx := r[0] + r[2]/2
+						cy := r[1] + r[3]/2
+						if cx >= 0 && cy >= 0 && cx <= 65535 && cy <= 65535 {
+							return storage.WorldPosition{Town: 10, Area: area, X: uint16(cx), Y: uint16(cy)}
+						}
+					}
+				}
+				return storage.WorldPosition{Town: 10, Area: area, X: 809, Y: 413}
+			}
+		}
+	}
+	return storage.WorldPosition{Town: 10, Area: 1, X: 809, Y: 413}
+}
+
+func (w *worldSession) isEphemeralTownPosition(town uint32) bool {
+	return w != nil && (w.channelType == 70 || town == 90 || isPvPChannelType(w.channelType) || town == 10)
+}
+
 func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition) error {
 	w.stopPixelNativeSelfTap()
 	w.stopWisdomNativeArcadeTap()
@@ -211,8 +248,12 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 		// Override to Avatar Market (Town 90) in memory only so normal-channel
 		// persisted coordinates are never clobbered.
 		saved.Position = w.dmarketSpawnPosition()
-	} else if saved.Position.Town == 90 {
-		// Recover automatically if a character ever had Town 90 persisted.
+	} else if isPvPChannelType(w.channelType) {
+		// Override to Arena Lobby (Town 10) in memory only so normal-channel
+		// persisted coordinates are never clobbered.
+		saved.Position = w.arenaSpawnPosition()
+	} else if saved.Position.Town == 90 || saved.Position.Town == 10 {
+		// Recover automatically if a character ever had Town 90 or Town 10 persisted.
 		if healed, saveErr := w.service.Store.SaveWorld(ctx, w.account, role.ID, saved, spawn); saveErr == nil {
 			saved = healed
 		} else {
@@ -220,6 +261,7 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 		}
 	}
 	w.role, w.level, w.state = role, state.Level, saved
+	w.arena = nil
 	w.summerLastTick, w.summerSeason, w.summerLastStatus = time.Time{}, "", ""
 	w.halloweenPermit = halloweenGatePermit{}
 	w.halloweenRunSeason = ""
@@ -583,9 +625,9 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 	defer cancel()
 	var saved storage.WorldState
 	var e error
-	if w.channelType == 70 || next.Town == 90 {
-		// Keep Avatar Market (Town 90) movement purely in memory so returning
-		// to a normal channel restores the character's normal town.
+	if w.isEphemeralTownPosition(next.Town) {
+		// Keep Avatar Market (Town 90) and Arena (Town 10) movement purely in
+		// memory so returning to a normal channel restores the character's normal town.
 		saved = old
 		saved.Position = next
 	} else {
@@ -734,4 +776,107 @@ func (w *worldSession) handleSeriaReturnTown(send func(byte, uint16, []byte) err
 	}
 	event(map[string]any{"kind": "seria_return_town_sent", "character_id": w.role.ID, "town": town, "position": w.state.Position})
 	return send(1, protocol.CmdSeriaReturnTown, protocol.SeriaReturnTownSuccess(town))
+}
+
+func (w *worldSession) handleAuraTeleport(p []byte, send func(byte, uint16, []byte) error, event func(map[string]any)) error {
+	if w.role.ID == 0 {
+		return errors.New("aura teleport before character selection")
+	}
+	req, err := protocol.DecodeAuraTeleportRequest(p)
+	if err != nil {
+		return err
+	}
+	if w.activeDungeon != nil || w.selectingDungeon {
+		event(map[string]any{"kind": "aura_teleport_refused", "character_id": w.role.ID, "reason": "in dungeon or select"})
+		return send(1, protocol.CmdAuraTeleport, protocol.AuraTeleportFailure(4, 0))
+	}
+	destTown, destArea, destX, destY := req.Town, uint32(req.Area), req.X, req.Y
+	if req.Town == 0xffffffff && req.TargetActorID != 0xffffffff && req.TargetActorID <= 0xffff {
+		st := w.aiState()
+		st.mu.Lock()
+		var ai *townAIPlayer
+		var ok bool
+		if st.townAI != nil {
+			ai, ok = st.townAI.Lookup(uint16(req.TargetActorID))
+		}
+		if ok && ai != nil {
+			destTown, destArea, destX, destY = ai.Town, ai.Area, ai.X, ai.Y
+		}
+		st.mu.Unlock()
+		if !ok || ai == nil {
+			event(map[string]any{"kind": "aura_teleport_refused", "character_id": w.role.ID, "target_actor": req.TargetActorID, "reason": "target actor unavailable"})
+			return send(1, protocol.CmdAuraTeleport, protocol.AuraTeleportFailure(17, 0))
+		}
+	}
+	old := w.state
+	next, e := w.service.AuraTeleport(w.level, old.Position, destTown, destArea, destX, destY, w.questAccess())
+	if e != nil {
+		code := uint16(4)
+		if errors.Is(e, world.ErrLevel) {
+			code = 8
+		}
+		event(map[string]any{"kind": "aura_teleport_refused", "character_id": w.role.ID, "town": destTown, "area": destArea, "x": destX, "y": destY, "code": code, "reason": e.Error()})
+		return send(1, protocol.CmdAuraTeleport, protocol.AuraTeleportFailure(code, 0))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var saved storage.WorldState
+	if w.isEphemeralTownPosition(next.Town) {
+		saved = old
+		saved.Position = next
+	} else {
+		saved, e = w.service.Store.SaveWorld(ctx, w.account, w.role.ID, old, next)
+		if e != nil {
+			return e
+		}
+	}
+	w.state = saved
+	event(map[string]any{"kind": "aura_teleport_committed", "character_id": w.role.ID, "position": next, "revision": saved.Revision, "mode": req.Mode, "target_actor": req.TargetActorID})
+
+	w.setTownAIView(false, saved.Position.Town, saved.Position.Area)
+	if e = send(1, protocol.CmdAuraTeleport, protocol.AuraTeleportSuccess()); e != nil {
+		return e
+	}
+	userArea, e := w.userAreaPayload()
+	if e != nil {
+		return e
+	}
+	if e = send(0, 23, userArea); e != nil {
+		return e
+	}
+	aiInfos, e := w.townAIUserInfoPackets()
+	if e != nil {
+		return e
+	}
+	for _, pkt := range aiInfos {
+		if e = send(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+			return e
+		}
+	}
+	payload, e := w.areaPayload()
+	if e != nil {
+		return e
+	}
+	if e = send(0, 24, payload); e != nil {
+		return e
+	}
+	if partyPkts, perr := w.townPartyRestorePackets(); perr != nil {
+		return perr
+	} else {
+		for _, pkt := range partyPkts {
+			if e = send(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+				return e
+			}
+		}
+	}
+	if old.Position.Town == saved.Position.Town && old.Position.Area == saved.Position.Area {
+		if mv, merr := protocol.UserMove(w.role.WireID, saved.Position.X, saved.Position.Y, 0, 100); merr == nil {
+			if e = send(0, protocol.NotiUserMove, mv); e != nil {
+				return e
+			}
+		}
+	}
+	w.delayTownAIArrival(4 * time.Second)
+	w.setTownAIView(w.activeDungeon == nil && !w.selectingDungeon, saved.Position.Town, saved.Position.Area)
+	return w.settleProximityObjectives(ctx, send, event)
 }

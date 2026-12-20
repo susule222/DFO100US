@@ -134,3 +134,43 @@ func UserMove(actor, x, y uint16, motion byte, speed uint16) ([]byte, error) {
 	binary.LittleEndian.PutUint16(p[7:9], speed)
 	return p, nil
 }
+
+// CmdAuraTeleport is CMD/ACK 462 (0x1ce, sender 0x14284bac0, handler 0x14284b400).
+const CmdAuraTeleport uint16 = 462
+
+// AuraTeleportRequest holds the decoded 18-byte CMD 462 payload:
+// u32 targetActorID, u32 targetNPCID, u32 town, u8 area, u16 x, u16 y, u8 mode.
+type AuraTeleportRequest struct {
+	TargetActorID uint32
+	TargetNPCID   uint32
+	Town          uint32
+	Area          byte
+	X, Y          uint16
+	Mode          byte
+}
+
+func DecodeAuraTeleportRequest(p []byte) (AuraTeleportRequest, error) {
+	var r AuraTeleportRequest
+	if len(p) < 18 {
+		return r, fmt.Errorf("short aura teleport request: %d bytes", len(p))
+	}
+	if e := padding(p[18:], 16); e != nil {
+		return r, e
+	}
+	r.TargetActorID = binary.LittleEndian.Uint32(p[0:4])
+	r.TargetNPCID = binary.LittleEndian.Uint32(p[4:8])
+	r.Town = binary.LittleEndian.Uint32(p[8:12])
+	r.Area = p[12]
+	r.X = binary.LittleEndian.Uint16(p[13:15])
+	r.Y = binary.LittleEndian.Uint16(p[15:17])
+	r.Mode = p[17]
+	return r, nil
+}
+
+// AuraTeleportSuccess encodes ACK 462 success (u8(1)).
+func AuraTeleportSuccess() []byte { return []byte{1} }
+
+// AuraTeleportFailure encodes ACK 462 failure (u8(0) + u16(code) + u32(extra)).
+func AuraTeleportFailure(code uint16, extra uint32) []byte {
+	return add32(add16([]byte{0}, code), extra)
+}
