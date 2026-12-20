@@ -567,6 +567,46 @@ func (s *Session) ClearedMaps() []uint32 {
 	return out
 }
 
+// ClearedRoomMaps returns visited room map IDs (plus their layered overlays)
+// whose combat monsters are all dead, usable mid-run before the boss room is
+// cleared so non-final [clear map] sub-quests can settle immediately.
+func (s *Session) ClearedRoomMaps() []uint32 {
+	if s == nil {
+		return nil
+	}
+	seen := map[uint32]bool{}
+	for mapID, monsters := range s.Visited {
+		if mapID == s.Room.Map && !s.Loaded {
+			continue
+		}
+		cleared := true
+		for _, m := range monsters {
+			if !m.NonCombat && !m.CanPass && !m.SpecialPassiveObject && !IsRidableMonster(m.Template) && !s.Dead[m.Entity] {
+				cleared = false
+				break
+			}
+		}
+		if cleared {
+			seen[mapID] = true
+		}
+	}
+	for _, r := range s.Maze.Rooms {
+		if seen[r.Map] {
+			for _, layerID := range r.LayeredMaps {
+				if layerID != 0 {
+					seen[layerID] = true
+				}
+			}
+		}
+	}
+	out := make([]uint32, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
 func (s *Session) LivingMonsters() []protocol.DungeonMonster {
 	var out []protocol.DungeonMonster
 	for _, m := range s.Monsters {

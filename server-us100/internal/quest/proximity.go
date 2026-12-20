@@ -3,6 +3,7 @@ package quest
 import (
 	"context"
 	"dfolan/internal/catalog"
+	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
 	"strings"
@@ -100,6 +101,37 @@ func isSequentialSubQuestParent(d catalog.QuestDefinition) bool {
 	}
 	sub := cells(d.Script.Cells, "[sub type]")
 	return len(sub) == 1 && sub[0].Type == 0 && sub[0].Value == 2
+}
+
+// HasReadyNonFinalSequentialSubQuest reports whether active contains any
+// progress==0 child quest that is strictly non-final in a sequential parent
+// ([quest clear] [sub type] 2). Such children must be reported via NOTI 561
+// (0x231) so the native client automatically submits them with CMD 34 and
+// advances to the next sub-quest.
+func (s *Service) HasReadyNonFinalSequentialSubQuest(active []protocol.ActiveQuest) bool {
+	if s == nil || len(active) == 0 {
+		return false
+	}
+	x := s.Index()
+	for _, q := range active {
+		if q.Progress != 0 {
+			continue
+		}
+		en := x.Entries[uint32(q.ID)]
+		if en == nil || en.Links.Parent == 0 {
+			continue
+		}
+		pd, ok := s.Catalog.Quests[uint32(en.Links.Parent)]
+		if !ok || !isSequentialSubQuestParent(pd) || len(pd.ObjectiveCells) < 2 {
+			continue
+		}
+		for _, ref := range pd.ObjectiveCells[:len(pd.ObjectiveCells)-1] {
+			if uint32(ref.Value) == uint32(q.ID) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Service) refreshObjectives(ctx context.Context, role storage.Character, at storage.WorldPosition, locate NPCLocator, inTown bool) ([]uint16, error) {

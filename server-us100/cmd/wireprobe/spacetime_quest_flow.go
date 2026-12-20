@@ -193,9 +193,7 @@ func appendSpacetimeActive(active []protocol.ActiveQuest, q events.SpacetimeQues
 	return active
 }
 
-// NOTI291 replaces the entire client tracker. Any unrelated quest refresh
-// must carry the active account-event row along, not erase it until relog.
-func (w *worldSession) mergedQuestTriggers(active []protocol.ActiveQuest) ([]byte, error) {
+func (w *worldSession) mergedActiveQuests(active []protocol.ActiveQuest) ([]protocol.ActiveQuest, error) {
 	if w != nil && w.spacetime != nil {
 		now := time.Now()
 		if season, enabled := w.spacetimeFinaleSeason(w.role, w.eventPolicy(), now); enabled && w.level >= 17 {
@@ -208,7 +206,46 @@ func (w *worldSession) mergedQuestTriggers(active []protocol.ActiveQuest) ([]byt
 			active = appendSpacetimeActive(active, q)
 		}
 	}
-	return protocol.QuestTriggers(active)
+	return active, nil
+}
+
+// NOTI291 replaces the entire client tracker. Any unrelated quest refresh
+// must carry the active account-event row along, not erase it until relog.
+func (w *worldSession) mergedQuestTriggers(active []protocol.ActiveQuest) ([]byte, error) {
+	merged, err := w.mergedActiveQuests(active)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.QuestTriggers(merged)
+}
+
+func (w *worldSession) mergedQuestTriggerUpdate(active []protocol.ActiveQuest) ([]byte, bool, error) {
+	if w == nil || w.quests == nil || !w.quests.HasReadyNonFinalSequentialSubQuest(active) {
+		return nil, false, nil
+	}
+	merged, err := w.mergedActiveQuests(active)
+	if err != nil {
+		return nil, false, err
+	}
+	body, err := protocol.QuestTriggerUpdate(merged)
+	if err != nil {
+		return nil, false, err
+	}
+	return body, true, nil
+}
+
+func (w *worldSession) questTriggerPackets(name string, active []protocol.ActiveQuest) ([]outboundPacket, error) {
+	body291, err := w.mergedQuestTriggers(active)
+	if err != nil {
+		return nil, err
+	}
+	pkts := []outboundPacket{{name, 0, 291, body291}}
+	if body561, ok, err := w.mergedQuestTriggerUpdate(active); err != nil {
+		return nil, err
+	} else if ok {
+		pkts = append(pkts, outboundPacket{"quest_subquest_auto_submit", 0, protocol.NotiQuestTriggerUpdate, body561})
+	}
+	return pkts, nil
 }
 
 func (w *worldSession) mergedCompletedQuestIDs(ctx context.Context, role storage.Character, done []uint32) ([]uint32, error) {

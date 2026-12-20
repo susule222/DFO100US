@@ -307,6 +307,30 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		if _, err := w.quests.RefreshLedger(ctx, w.role); err != nil {
 			return nil, err
 		}
+	case quest.SingleClearMap:
+		if w.activeDungeon == nil || w.dungeons == nil || w.nativeLegacyDungeonRun() {
+			return nil, nil
+		}
+		_, changed, err := w.quests.SettleClearedRoomMaps(ctx, w.role, w.activeDungeon, w.dungeons.Source.Checksum)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			active, aerr := w.quests.Active(ctx, w.role)
+			if aerr != nil {
+				return nil, aerr
+			}
+			ready := false
+			for _, q := range active {
+				if q.ID == id && q.Progress == 0 {
+					ready = true
+					break
+				}
+			}
+			if !ready {
+				return nil, nil
+			}
+		}
 	case "look-cinematic-client-gated-v1", "question-client-gated-v1", "use-item-client-gated-v1", "play-only-client-gated-v1", "client-gated-v1":
 		// Already ready at Progress=0 (including in-dungeon [look cinematic]
 		// scenario quests); fall through to emit NOTI 291 confirmation.
@@ -324,15 +348,13 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 	if e != nil {
 		return nil, e
 	}
-	body, e := w.mergedQuestTriggers(active)
-	if e != nil {
-		return nil, e
-	}
 	name := "quest_npc_objective"
 	if en.Model == quest.CollectItems {
 		name = "quest_collection_objective"
+	} else if en.Model == quest.SingleClearMap {
+		name = "quest_room_clear_objective"
 	}
-	return []outboundPacket{{name, 0, 291, body}}, nil
+	return w.questTriggerPackets(name, active)
 }
 
 // Inventory producers call this only after they commit the real item grant.

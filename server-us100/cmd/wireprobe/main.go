@@ -5082,6 +5082,11 @@ func main() {
 					if body, err := protocol.QuestTriggers(profile.ActiveQuests); err == nil {
 						packets = append(packets, outboundPacket{"active_quest_objectives_restored", 0, 291, body})
 					}
+					if questService != nil && questService.HasReadyNonFinalSequentialSubQuest(profile.ActiveQuests) {
+						if body561, err := protocol.QuestTriggerUpdate(profile.ActiveQuests); err == nil {
+							packets = append(packets, outboundPacket{"active_quest_subquest_auto_submit", 0, protocol.NotiQuestTriggerUpdate, body561})
+						}
+					}
 				}
 				var goals targetList
 				if ok, err := characters.Store.Database().Get(targetEquipmentTable, characterOptionKey(developmentAccount, role.ID), &goals); err != nil {

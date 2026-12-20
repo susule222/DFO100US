@@ -761,6 +761,11 @@ func (w *worldSession) settleProximityObjectives(ctx context.Context, send func(
 	if e = send(0, 291, body); e != nil {
 		return e
 	}
+	if body561, ok, err := w.mergedQuestTriggerUpdate(active); err == nil && ok {
+		if e = send(0, protocol.NotiQuestTriggerUpdate, body561); e != nil {
+			return e
+		}
+	}
 	event(map[string]any{"kind": "quest_proximity_advanced", "character_id": w.role.ID, "quests": advanced, "position": w.state.Position})
 	return nil
 }

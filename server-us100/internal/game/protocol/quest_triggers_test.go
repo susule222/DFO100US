@@ -37,3 +37,26 @@ func TestQuestTriggerNativeRestore(t *testing.T) {
 		t.Fatal("duplicate quest restore accepted")
 	}
 }
+
+func TestQuestTriggerUpdate561(t *testing.T) {
+	got, err := QuestTriggerUpdate([]ActiveQuest{
+		{ID: 3578, Progress: 1},
+		{ID: 3607, Progress: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "02000000fa0d01000000170e0000000000000000"
+	if hex.EncodeToString(got) != want {
+		t.Fatalf("NOTI 561 = %x, want %s", got, want)
+	}
+	if _, err = QuestTriggerUpdate([]ActiveQuest{{ID: 3578, Progress: 0}, {ID: 3578, Progress: 1}}); err == nil {
+		t.Fatal("duplicate quest id accepted")
+	}
+	if _, err = QuestTriggerUpdate([]ActiveQuest{{ID: 0, Progress: 0}}); err == nil {
+		t.Fatal("zero quest id accepted")
+	}
+	if _, err = QuestTriggerUpdate([]ActiveQuest{{ID: 65535, Progress: 0}}); err == nil {
+		t.Fatal("sentinel quest id accepted")
+	}
+}

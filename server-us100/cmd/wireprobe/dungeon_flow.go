@@ -1027,12 +1027,12 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 						cancel()
 						return nil, err
 					}
-					payload, err := w.mergedQuestTriggers(active)
+					qpkts, err := w.questTriggerPackets("hunt_quest_triggers", active)
 					if err != nil {
 						cancel()
 						return nil, err
 					}
-					plan = append(plan, outboundPacket{"hunt_quest_triggers", 0, 291, payload})
+					plan = append(plan, qpkts...)
 				}
 				if w.loot != nil {
 					passiveDrops, err := w.quests.QuestDropsForPassiveObject(ctx, w.role, w.activeDungeon, r.Entity, uint32(seq))
@@ -1107,11 +1107,11 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			if err != nil {
 				return nil, err
 			}
-			payload, err := w.mergedQuestTriggers(active)
+			qpkts, err := w.questTriggerPackets("hunt_quest_triggers", active)
 			if err != nil {
 				return nil, err
 			}
-			plan = append(plan, outboundPacket{"hunt_quest_triggers", 0, 291, payload})
+			plan = append(plan, qpkts...)
 		}
 	}
 	if !w.deathSent[uint16(r.Entity)] {
@@ -1233,6 +1233,21 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 		plan = append(plan, w.onActivityKill(ctx)...)
 		cancel()
 	}
+	if !w.activeDungeon.Completed() && w.activeDungeon.RoomCleared() && w.quests != nil && w.dungeons != nil && !w.nativeLegacyDungeonRun() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		active, changed, err := w.quests.SettleClearedRoomMaps(ctx, w.role, w.activeDungeon, w.dungeons.Source.Checksum)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		if changed {
+			qpkts, err := w.questTriggerPackets("room_clear_quest_triggers", active)
+			if err != nil {
+				return nil, err
+			}
+			plan = append(plan, qpkts...)
+		}
+	}
 	completed, err := w.completeDungeon()
 	if err != nil {
 		return nil, err
@@ -1274,11 +1289,11 @@ func (w *worldSession) completeDungeon() ([]outboundPacket, error) {
 		if err != nil {
 			return nil, err
 		}
-		triggers, err := w.mergedQuestTriggers(active)
+		qpkts, err := w.questTriggerPackets("map_clear_quest_triggers", active)
 		if err != nil {
 			return nil, err
 		}
-		plan = append(plan, outboundPacket{"map_clear_quest_triggers", 0, 291, triggers})
+		plan = append(plan, qpkts...)
 		if stage {
 			more, err := w.settleStoryChild(ctx, 3054)
 			if err != nil {

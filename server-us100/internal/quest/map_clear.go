@@ -135,3 +135,43 @@ func (s *Service) MapClear(ctx context.Context, role storage.Character, run *dun
 	}
 	return s.Active(ctx, role)
 }
+
+// SettleClearedRoomMaps records [clear map] objectives for rooms already cleared
+// mid-run (before the boss room completes), returning refreshed active quests
+// only when at least one map clear was newly recorded.
+func (s *Service) SettleClearedRoomMaps(ctx context.Context, role storage.Character, run *dungeon.Session, source string) ([]protocol.ActiveQuest, bool, error) {
+	if run == nil || source != s.Catalog.Source.Checksum {
+		return nil, false, fmt.Errorf("room clear requires owned source dungeon session")
+	}
+	x := s.Index()
+	changed := false
+	for _, mapID := range run.ClearedRoomMaps() {
+		var eligible []uint16
+		for _, id := range x.ByClearMap[mapID] {
+			c := s.Catalog.Quests[uint32(id)].ObjectiveCells
+			if len(c) == 2 && !meetsQuestDifficulty(run, c[1].Value) {
+				continue
+			}
+			eligible = append(eligible, id)
+		}
+		if len(eligible) == 0 {
+			continue
+		}
+		recorded, err := s.Store.RecordQuestMapClear(ctx, role.AccountID, role.ID,
+			run.RunID, mapID, source, SingleClearMap, eligible)
+		if err != nil {
+			return nil, false, err
+		}
+		if recorded {
+			changed = true
+		}
+	}
+	if !changed {
+		return nil, false, nil
+	}
+	if _, err := s.RefreshLedger(ctx, role); err != nil {
+		return nil, false, err
+	}
+	active, err := s.Active(ctx, role)
+	return active, true, err
+}
