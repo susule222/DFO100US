@@ -267,3 +267,60 @@ func TestParseDungeonClearDestroyObjects(t *testing.T) {
 		}
 	}
 }
+
+func TestParseDungeonPoongjinTrainingRoom(t *testing.T) {
+	rec := makeDungeonScriptRecord(
+		"[minimum required level]", 1,
+		"[recommended level]", 1, 85,
+		"[maze info]",
+		"[size]", 1, 1,
+		"[map specification]",
+		"map", 0, 0, 36250,
+		"[/map specification]",
+		"[start map]", 0, 0, "[/start map]",
+		"[boss map]", 0, 0, "[/boss map]",
+	)
+	def, err := ParseDungeon(PoongjinTrainingRoomID, rec)
+	if err != nil {
+		t.Fatalf("ParseDungeon(%d) unexpected error: %v", PoongjinTrainingRoomID, err)
+	}
+	if def.MinimumLevel != 1 || def.BasisLevel != 1 {
+		t.Fatalf("levels = (min=%d, basis=%d), want (1, 1)", def.MinimumLevel, def.BasisLevel)
+	}
+	if !def.NoFatigue {
+		t.Fatalf("expected NoFatigue=true for training room %d", PoongjinTrainingRoomID)
+	}
+	if len(def.Mazes) != 1 || len(def.Mazes[0].Pending) != 0 {
+		t.Fatalf("unexpected mazes: %+v", def.Mazes)
+	}
+
+	// Explicit invalid [basis level] must still fail validation.
+	bad := makeDungeonScriptRecord(
+		"[minimum required level]", 1,
+		"[basis level]", 0,
+		"[maze info]",
+		"[size]", 1, 1,
+		"[map specification]",
+		"map", 0, 0, 36250,
+		"[/map specification]",
+		"[start map]", 0, 0, "[/start map]",
+		"[boss map]", 0, 0, "[/boss map]",
+	)
+	if _, err := ParseDungeon(PoongjinTrainingRoomID, bad); err == nil {
+		t.Fatal("expected error for invalid [basis level] 0")
+	}
+	badType := makeDungeonScriptRecord(
+		"[minimum required level]", 1,
+		"[basis level]", "invalid",
+		"[maze info]",
+		"[size]", 1, 1,
+		"[map specification]",
+		"map", 0, 0, 36250,
+		"[/map specification]",
+		"[start map]", 0, 0, "[/start map]",
+		"[boss map]", 0, 0, "[/boss map]",
+	)
+	if _, err := ParseDungeon(PoongjinTrainingRoomID, badType); err == nil {
+		t.Fatal("expected error for non-integer [basis level]")
+	}
+}

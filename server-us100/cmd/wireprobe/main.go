@@ -997,6 +997,14 @@ func main() {
 				if e != nil {
 					log.Fatalf("Spacetime terminal-drop candidate: %v", e)
 				}
+			} else if spacetime != nil && *spacetimeFinaleReceipt != "" &&
+				len(spacetime.sourceDrops.Equipment) == 244 && len(spacetime.sourceDrops.Stackable) == 14 {
+				if nextEq, te := spacetime.configureTerminalDrops(equipment, lootService.BagRules); te != nil {
+					log.Printf("warning: spacetime terminal drops disabled: %v", te)
+				} else {
+					equipment = nextEq
+					log.Printf("spacetime terminal drops: configured %d routes", len(spacetime.terminalDrops.tables))
+				}
 			}
 			questService.Inventory = &inventory.Awarder{Catalog: lootService.Catalog, Rules: lootService.BagRules, Equipment: equipment}
 			if *wearRulesFile != "" {
@@ -4048,6 +4056,13 @@ func main() {
 						continue
 					}
 					if frame.ID == 16 {
+						if r, err := protocol.DecodeDungeonSelection(plaintext); err == nil && isSpacetimeRoute(r.ID) {
+							worldState.selectingDungeon = false
+							worldState.spacetimePermit = spacetimeGatePermit{}
+						} else if worldState.spacetimePermit.id != 0 {
+							worldState.selectingDungeon = false
+							worldState.spacetimePermit = spacetimeGatePermit{}
+						}
 						for _, pkt := range worldState.dungeonSelectRefusalPlan(e) {
 							if sendPayload(pkt.Kind, pkt.ID, pkt.Payload) != nil {
 								return

@@ -135,8 +135,8 @@ func (w *worldSession) spacetimeAdvertised(pol events.Policy, now time.Time) boo
 	return ok
 }
 
-func (w *worldSession) nearSpacetimeTraveler() bool {
-	if w.spacetimeTown() != nil || w.selectingDungeon {
+func (w *worldSession) inHendonTravelerArea() bool {
+	if w.spacetimeTown() != nil {
 		return false
 	}
 	p := w.state.Position
@@ -144,6 +144,13 @@ func (w *worldSession) nearSpacetimeTraveler() bool {
 	// Match ordinary quest_flow.go HasNPC area-level validation so widescreen clicks and
 	// 1-second CMD 35 position heartbeats never falsely refuse Traveler interaction.
 	return p.Town == 39 && p.Area == 0
+}
+
+func (w *worldSession) nearSpacetimeTraveler() bool {
+	if w.selectingDungeon {
+		return false
+	}
+	return w.inHendonTravelerArea()
 }
 
 func (w *worldSession) spacetimeQuestState(ctx context.Context, role storage.Character, season string) (events.SpacetimeQuestState, error) {

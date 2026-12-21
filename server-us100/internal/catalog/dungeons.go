@@ -7,6 +7,8 @@ import (
 	"os"
 )
 
+const PoongjinTrainingRoomID uint32 = 5000
+
 type DungeonRoom struct {
 	X, Y        byte
 	Map         uint32
@@ -189,21 +191,33 @@ func parseClearDestroyObjects(cells []pvf.Token) []DestroyObjectClearCondition {
 
 func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 	d := DungeonDefinition{ID: id, Script: s}
-	for _, pair := range []struct {
-		name string
-		dst  *uint32
-	}{{"[minimum required level]", &d.MinimumLevel}, {"[basis level]", &d.BasisLevel}} {
-		v := sectionCells(s.Cells, pair.name)
-		if len(v) != 1 || v[0].Type != 0 || v[0].Value < 1 {
-			return d, fmt.Errorf("invalid %s", pair.name)
+	minV := sectionCells(s.Cells, "[minimum required level]")
+	if len(minV) != 1 || minV[0].Type != 0 || minV[0].Value < 1 {
+		return d, fmt.Errorf("invalid [minimum required level]")
+	}
+	d.MinimumLevel = uint32(minV[0].Value)
+	basisV := sectionCells(s.Cells, "[basis level]")
+	if len(basisV) > 0 {
+		if len(basisV) != 1 || basisV[0].Type != 0 || basisV[0].Value < 1 {
+			return d, fmt.Errorf("invalid [basis level]")
 		}
-		*pair.dst = uint32(v[0].Value)
+		d.BasisLevel = uint32(basisV[0].Value)
+	} else {
+		// Some non-combat special dungeons (e.g. PoongjinTrainingRoom 5000) omit
+		// [basis level] and declare [recommended level] instead.
+		d.BasisLevel = d.MinimumLevel
+		if recV := sectionCells(s.Cells, "[recommended level]"); len(recV) > 0 && recV[0].Type == 0 && recV[0].Value >= 1 {
+			d.BasisLevel = uint32(recV[0].Value)
+		}
 	}
 	for _, c := range s.Cells {
 		if c.Type == 3 {
 			d.Tutorial = d.Tutorial || c.Text == "[tutorial dungeon]"
 			d.NoFatigue = d.NoFatigue || c.Text == "[no fatigue]"
 		}
+	}
+	if id == PoongjinTrainingRoomID {
+		d.NoFatigue = true
 	}
 	if v := sectionCells(s.Cells, "[dungeon type]"); len(v) == 1 && v[0].Type == 6 {
 		d.DungeonType = v[0].Text

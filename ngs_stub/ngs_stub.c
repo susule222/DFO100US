@@ -3308,6 +3308,89 @@ static void patch_channel_utf8_mb2wc(void)
     }
 }
 
+// CNSelectChannelModule::AutoSelectChannel (RVA 0x3701FE0):
+// Only skip the 6x3000ms retry loop when NOT connected (cold startup into
+// channel select). During an in-game channel switch (ch 71/72/90 or any other
+// channel), tryAutoConnecting() has already opened the TCP socket to the target
+// channel and is waiting for NOTI 1 -> CMD 1554 -> ACK 1; forcing tryCount_ = 6
+// while connected causes AutoSelectChannel() to emit CMD 3 (seq=0, old key) and
+// call CNGameSocket::Disconnect(), aborting the channel switch.
+static void (__fastcall *g_orig_auto_select_channel)(void *self) = NULL;
+static void *(__fastcall *g_asc_get_game_socket)(void) = NULL;
+static BYTE (__fastcall *g_asc_is_connected)(void *sock) = NULL;
+
+static void __fastcall hook_auto_select_channel(void *self)
+{
+    void *sock = g_asc_get_game_socket != NULL ? g_asc_get_game_socket() : NULL;
+    BYTE connected = (sock != NULL && g_asc_is_connected != NULL) ? g_asc_is_connected(sock) : 0;
+    if (!connected && self != NULL) {
+        int *try_count = (int *)((BYTE *)self + 0xA0);
+        if (*try_count < 6) {
+            *try_count = 6;
+        }
+    }
+    if (g_orig_auto_select_channel != NULL) {
+        g_orig_auto_select_channel(self);
+    }
+}
+
+static void patch_fast_channel_select_hook(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    static const DWORD site_rva = 0x3701FE0;
+    static const DWORD resume_rva = 0x3701FEF;
+    static const BYTE expected_site[] = {
+        0x40, 0x57, 0x48, 0x83, 0xEC, 0x40,
+        0x48, 0xC7, 0x44, 0x24, 0x30, 0xFE, 0xFF, 0xFF, 0xFF
+    };
+    if (!is_rva_in_exe_image(exe, site_rva, sizeof(expected_site)) ||
+        !is_rva_in_exe_image(exe, 0x4E6BAF0, 16) ||
+        !is_rva_in_exe_image(exe, 0x4E6BE80, 16)) {
+        return;
+    }
+    BYTE *site = (BYTE *)exe + site_rva;
+    if (memcmp(site, expected_site, sizeof(expected_site)) != 0) {
+        return;
+    }
+    BYTE *trampoline = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (trampoline == NULL) {
+        return;
+    }
+    int k = 0;
+    memcpy(trampoline + k, expected_site, sizeof(expected_site));
+    k += (int)sizeof(expected_site);
+    trampoline[k++] = 0xFF; trampoline[k++] = 0x25;
+    memset(trampoline + k, 0, 4); k += 4;
+    *(void **)(trampoline + k) = (void *)((BYTE *)exe + resume_rva); k += 8;
+
+    DWORD old = 0;
+    if (!VirtualProtect(trampoline, 64, PAGE_EXECUTE_READ, &old) ||
+        !VirtualProtect(site, sizeof(expected_site), PAGE_EXECUTE_READWRITE, &old)) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return;
+    }
+    g_orig_auto_select_channel = (void (__fastcall *)(void *))trampoline;
+    g_asc_get_game_socket = (void *(__fastcall *)(void))((BYTE *)exe + 0x4E6BAF0);
+    g_asc_is_connected = (BYTE (__fastcall *)(void *))((BYTE *)exe + 0x4E6BE80);
+
+    site[0] = 0x49; site[1] = 0xBB;
+    *(void **)(site + 2) = (void *)hook_auto_select_channel;
+    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+    site[13] = 0x90; site[14] = 0x90;
+    VirtualProtect(site, sizeof(expected_site), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(expected_site));
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "fast-channel-select: hooked AutoSelectChannel 0x3701fe0 at %p\n", (void *)site);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
 static void patch_game_startup_checks(int fast_channel_select, int skip_server_select, int ime_fix)
 {
     // US100 NGS 初始化成功判定：0x4EC40B7 的 je 0x4EC40E1 -> jmp，
@@ -3338,13 +3421,10 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
 
     if (fast_channel_select) {
         // 1) CNSelectChannelModule::AutoSelectChannel (0x3701fe0):
-        //    0x3702001: cmp dword ptr [rcx + 0xa0], 6 -> 0
-        //    本地频道 IP 为 127.0.0.1 时 MinimumUserSelectChannel (0x3702434) 会过滤掉
-        //    全部 127.0.0.1 频道，原逻辑会以 3000ms 间隔空转重试 6 次（18s+ 纯黑屏）才
-        //    放行打开选服/选频道窗口。将阈值改为 0 后首帧即放行，消除进入频道选择的黑屏等待。
-        static const BYTE retry_expected[]    = { 0x83, 0xB9, 0xA0, 0x00, 0x00, 0x00, 0x06 };
-        static const BYTE retry_replacement[] = { 0x83, 0xB9, 0xA0, 0x00, 0x00, 0x00, 0x00 };
-        patch_game_bytes(0x3702001, retry_expected, retry_replacement, 7);
+        //    仅在未连接状态（冷启动）下将 tryCount_ 直接置为 6 以跳过 18s 黑屏等待；
+        //    在游戏内切换频道（已连接目标频道等待 NOTI 1 -> CMD 1554 -> ACK 1）时保持原值，
+        //    防止误触发 CMD 3 退出 + Disconnect() 中断换频。
+        patch_fast_channel_select_hook();
 
         // 2) CSelectServerWindow::onConnect (0x4AC9460):
         //    0x4AC94BE: je 0x4AC94CF -> jmp 0x4AC94CF

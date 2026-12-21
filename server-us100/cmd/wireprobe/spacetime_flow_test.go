@@ -220,3 +220,151 @@ func TestSpacetimeIntroQuestRemoteAcceptAndHendonMeet(t *testing.T) {
 		t.Fatalf("expected 100 gold reward from Q12601, got bag=%+v err=%v", bag, err)
 	}
 }
+
+func TestSpacetimeSelectAcceptsDesignatedDifficulty1AndSameAreaDrift(t *testing.T) {
+	bundle := os.Getenv("US100_TEST_LEGACY_ACTIVITY_BUNDLE")
+	if bundle == "" {
+		t.Skip("requires the source bundle")
+	}
+	lootData, err := catalog.LoadLoot(filepath.Join("..", "..", "configs", "us100", "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := loadSpacetimeRuntime(bundle, lootData.Source.Checksum, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zone := time.FixedZone("UTC+08", 8*3600)
+	window := spacetimeClientWindow{
+		start:         time.Date(2026, 12, 1, 8, 0, 0, 0, zone),
+		end:           time.Date(2026, 12, 22, 8, 0, 0, 0, zone),
+		rewardSprites: true,
+	}
+	v.client = window
+	v.weeklyStages = v.hasWeeklyWindow()
+	now := window.start.Add(time.Minute)
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "spacetime-diff1.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if err = s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	account, err := s.DevelopmentAccount(ctx, "spacetime-diff1-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := s.CreateCharacter(ctx, storage.Character{
+		AccountID:     account,
+		Name:          "DiffOneTester",
+		ConfigVersion: v.catalog.Source.Checksum,
+		State:         json.RawMessage(`{"level":85}`),
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 48
+	// Grant one bound Spacetime entrance ticket (50081861).
+	bagRules, err := inventory.LoadBagRules(filepath.Join("..", "..", "configs", "us100", "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, _, err = s.CommitCharacterEvent(ctx, account, role.ID, role.ConfigVersion, "seed-ticket", "test", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, e := inventory.ReadBag(cur.State)
+		if e != nil {
+			return nil, nil, e
+		}
+		b, _, e = b.Add(v.tickets, bagRules, catalog.SpacetimeTicketBound, 1)
+		if e != nil {
+			return nil, nil, e
+		}
+		ns, e := inventory.SaveBag(cur.State, b)
+		return ns, json.RawMessage(`{}`), e
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 48
+
+	pol := events.Neutral()
+	pol.Spacetime = events.SummerAttendancePolicy{Enabled: true, StartsAt: window.start.Format(time.RFC3339), EndsAt: window.end.Format(time.RFC3339)}
+	eventsPath := filepath.Join(dir, "events.json")
+	j, _ := json.Marshal(pol)
+	if err = os.WriteFile(eventsPath, j, 0600); err != nil {
+		t.Fatal(err)
+	}
+	baseWorld := catalog.WorldCatalog{
+		Source: v.catalog.Source,
+		Areas: map[string]catalog.WorldArea{
+			catalog.AreaKey(39, 0): {Town: 39, Area: 0, Walkable: [][4]int32{{16, 176, 3540, 280}}},
+			catalog.AreaKey(40, 0): {Town: 40, Area: 0, Walkable: [][4]int32{{16, 176, 3540, 400}}},
+		},
+	}
+	w := &worldSession{
+		account:    account,
+		role:       role,
+		level:      85,
+		state:      storage.WorldState{Position: storage.WorldPosition{Town: 39, Area: 0, X: 2345, Y: 217}},
+		eventsPath: eventsPath,
+		dungeons:   &v.catalog,
+		spacetime:  v,
+		characters: &character.Service{Store: s},
+		service:    &world.Service{Store: s, Catalog: baseWorld},
+		fatigue:    &character.FatigueService{Store: s, Rules: character.FatigueRules{DailyLimit: 156, RoomCost: 1}, Location: time.UTC, EventsPath: eventsPath},
+		loot:       &loot.Service{Store: s, Catalog: lootData, BagRules: bagRules},
+	}
+
+	// Complete intro quest Q12601 in Hendon Myre.
+	if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestAccept, now); err != nil {
+		t.Fatalf("accept Q12601: %v", err)
+	}
+	if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestMeet, now); err != nil {
+		t.Fatalf("meet Traveler: %v", err)
+	}
+	if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestHandIn, now); err != nil {
+		t.Fatalf("hand in Q12601: %v", err)
+	}
+
+	// 1. Refuse outside Hendon Myre (Town 40).
+	w.state.Position = storage.WorldPosition{Town: 40, Area: 0, X: 1701, Y: 346}
+	if _, err := w.openSpacetimeGate(100002992, now); err == nil {
+		t.Fatal("expected openSpacetimeGate to refuse outside Hendon Myre")
+	}
+
+	// 2. Stale selectingDungeon=true in Hendon Myre must NOT deadlock openSpacetimeGate.
+	w.state.Position = storage.WorldPosition{Town: 39, Area: 0, X: 2345, Y: 217}
+	w.selectingDungeon = true
+	if _, err := w.openSpacetimeGate(100002992, now); err != nil {
+		t.Fatalf("openSpacetimeGate deadlocked with stale selectingDungeon=true: %v", err)
+	}
+
+	// 3. Difficulty 2 must still be rejected.
+	if _, _, err := w.selectSpacetimeDungeon(protocol.DungeonSelection{ID: 100002992, Difficulty: 2, Mode2: 1, Extra16: 0xffff}, now); err == nil {
+		t.Fatal("expected Difficulty 2 to be rejected")
+	}
+
+	// 4. Re-open gate, drift X/Y slightly within Town 39 Area 0, then enter with Difficulty 1 (exact live wire bytes).
+	if _, err := w.openSpacetimeGate(100002992, now); err != nil {
+		t.Fatalf("re-openSpacetimeGate: %v", err)
+	}
+	w.state.Position = storage.WorldPosition{Town: 39, Area: 0, X: 2210, Y: 246}
+	run, plan, err := w.selectSpacetimeDungeon(protocol.DungeonSelection{ID: 100002992, Difficulty: 1, Mode2: 1, Extra16: 0xffff}, now)
+	if err != nil || run == nil || len(plan) < 4 || plan[0].ID != 16 {
+		t.Fatalf("selectSpacetimeDungeon Difficulty=1 after in-area drift failed: run=%v plan=%d err=%v", run, len(plan), err)
+	}
+
+	// 5. Verify terminal drops auto-configure cleanly against the live equipment catalog.
+	baseEq, err := inventory.LoadEquipmentCatalog(filepath.Join("..", "..", "configs", "us100", "equipment.generated.json"), lootData.Source.Checksum)
+	if err != nil {
+		t.Fatalf("LoadEquipmentCatalog: %v", err)
+	}
+	if _, err := v.configureTerminalDrops(baseEq, bagRules); err != nil {
+		t.Fatalf("configureTerminalDrops failed: %v", err)
+	}
+	if v.terminalDrops == nil || len(v.terminalDrops.tables) != 26 {
+		t.Fatalf("expected 26 spacetime terminal drop tables, got %+v", v.terminalDrops)
+	}
+}

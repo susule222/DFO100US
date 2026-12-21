@@ -203,7 +203,7 @@ func (w *worldSession) openSpacetimeGate(id uint32, now time.Time) ([]outboundPa
 		return nil, err
 	}
 	if id == catalog.SpacetimeFinalDungeon || !w.spacetime.client.start.IsZero() {
-		if _, ok := w.spacetimeFinaleSeason(w.role, pol, now); !ok || !w.nearSpacetimeTraveler() {
+		if _, ok := w.spacetimeFinaleSeason(w.role, pol, now); !ok || !w.inHendonTravelerArea() {
 			return nil, fmt.Errorf("Spacetime requires the active Hendon Traveler candidate")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -281,7 +281,7 @@ func (w *worldSession) selectSpacetimeDungeon(r protocol.DungeonSelection, now t
 	partyAllowed := r.Party == 0 || ((w.soloPartyReady || w.hasAIParty()) && (r.Party == 1 || r.Party == 65535))
 	if !active || !w.selectingDungeon || r.ID != permit.id || w.spacetime.fixtures[r.ID] == 0 || permit.actor != w.role.ID ||
 		permit.season != season || permit.stage != stage || pos.Town != permit.origin.Town || pos.Area != permit.origin.Area ||
-		pos.X != permit.origin.X || pos.Y != permit.origin.Y || !now.Before(permit.expires) || r.Difficulty != 0 || !partyAllowed {
+		!now.Before(permit.expires) || r.Difficulty > 1 || !partyAllowed {
 		return nil, nil, fmt.Errorf("spacetime selection has no matching native gate")
 	}
 	if err := w.spacetimeTown(); err != nil {

@@ -77,6 +77,17 @@ func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket,
 		return append(leadReset, plan...), nil
 	}
 	w.halloweenPermit = halloweenGatePermit{}
+	if requested == catalog.PoongjinTrainingRoomID {
+		if e = w.checkTownGate(); e != nil {
+			return nil, e
+		}
+		leadReset := w.ensurePlayerIsAIPartyLeaderPlan()
+		plan := w.enterSelectPlan()
+		if len(leadReset) > 0 {
+			return append(leadReset, plan...), nil
+		}
+		return plan, nil
+	}
 	// The town gate sends zero. The client's own tutorial sender (146cce650)
 	// supplies a source dungeon ID instead; accept that only when it is this
 	// character's own starting route and the route is still owed.
@@ -664,7 +675,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		}
 	}
 	if w.dungeons.Gates != nil {
-		permitted := false
+		permitted := r.ID == catalog.PoongjinTrainingRoomID
 		for _, n := range w.dungeons.Gates[w.gateWorldmap()] {
 			if n.Dungeon == r.ID && n.Allows(status) {
 				permitted = true
@@ -700,11 +711,14 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	if e = binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
 		return nil, nil, e
 	}
-	if ev := w.eventPolicy(); ev.HellParty.Enabled {
-		s.AssignRandomHell(seed, ev.HellParty.TriggerChance, ev.HellParty.MinDungeonLevel)
+	var campfirePackets []outboundPacket
+	if r.ID != catalog.PoongjinTrainingRoomID {
+		if ev := w.eventPolicy(); ev.HellParty.Enabled {
+			s.AssignRandomHell(seed, ev.HellParty.TriggerChance, ev.HellParty.MinDungeonLevel)
+		}
+		w.addHalloweenWisp(s, now)
+		campfirePackets = w.addCampfireEmber(s, now)
 	}
-	w.addHalloweenWisp(s, now)
-	campfirePackets := w.addCampfireEmber(s, now)
 	w.setTownAIView(false, 0, 0)
 	w.dungeonStatusSynced = false
 	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: w.appendAIAlliesForRoomWithContext(s.Monsters, 1, s.Definition.BasisLevel)})
