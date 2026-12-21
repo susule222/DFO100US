@@ -111,7 +111,7 @@ func (s *disjointSession) handle(service *inventory.WearService, w *worldSession
 		if charSvc == nil {
 			charSvc = &character.Service{Equipment: service.Catalog, Store: service.Store}
 		}
-		if appearanceBody, aerr := charSvc.EntryBasicProbe(saved, w.channelCtx); aerr == nil {
+		if appearanceBody, aerr := charSvc.EntryBasicProbeWithDisguise(saved, w.channelCtx, w.disguiseType, w.disguiseIndex); aerr == nil {
 			plan = append(plan, outboundPacket{"town_appearance_updated", 0, 2, appearanceBody})
 		}
 	}

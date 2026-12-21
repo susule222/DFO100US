@@ -79,6 +79,25 @@ func TestDungeonGateNativeCursor(t *testing.T) {
 	}
 }
 
+func TestEnterDungeonSelectionDirect(t *testing.T) {
+	base := EnterDungeonSelection()
+	direct := EnterDungeonSelectionDirect()
+	if len(direct) != 36 {
+		t.Fatalf("EnterDungeonSelectionDirect len = %d, want 36", len(direct))
+	}
+	if direct[0] != 1 {
+		t.Fatalf("EnterDungeonSelectionDirect[0] = %d, want 1", direct[0])
+	}
+	for i := 1; i < len(direct); i++ {
+		if direct[i] != 0 {
+			t.Fatalf("EnterDungeonSelectionDirect[%d] = %d, want 0", i, direct[i])
+		}
+	}
+	if base[0] != 0 {
+		t.Fatalf("EnterDungeonSelection mutated: base[0] = %d", base[0])
+	}
+}
+
 func TestStartMapUS100RoomInitialisation(t *testing.T) {
 	s := StartMapState{Position: [2]byte{0, 1}, Seed: 12345, Map: 76121}
 	const header = "000100393000000000010000000159290100"

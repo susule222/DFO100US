@@ -41,13 +41,13 @@ type Rules struct {
 	InitialLevel  byte `json:"initial_level"`
 }
 type State struct {
-	Level             byte               `json:"level"`
-	Experience        uint64             `json:"experience,omitempty"`
-	SkillPoints       [2]uint16          `json:"skill_points,omitempty"`
-	TechniquePoints   [2]uint16          `json:"technique_points,omitempty"`
-	CurrencySlot2     uint32             `json:"currency_slot2,omitempty"`
-	Advancement       byte               `json:"advancement"`
-	Awakening         byte               `json:"awakening,omitempty"`
+	Level                  byte               `json:"level"`
+	Experience             uint64             `json:"experience,omitempty"`
+	SkillPoints            [2]uint16          `json:"skill_points,omitempty"`
+	TechniquePoints        [2]uint16          `json:"technique_points,omitempty"`
+	CurrencySlot2          uint32             `json:"currency_slot2,omitempty"`
+	Advancement            byte               `json:"advancement"`
+	Awakening              byte               `json:"awakening,omitempty"`
 	ExpertJob              byte               `json:"expert_job,omitempty"`
 	ExpertJobExp           uint32             `json:"expert_job_exp,omitempty"`
 	ExpertJobGiveupCount   byte               `json:"expert_job_giveup_count,omitempty"`
@@ -58,8 +58,8 @@ type State struct {
 	SkillStyleExpanded     bool               `json:"skill_style_expanded,omitempty"`
 	ActiveSkillTree        byte               `json:"active_skill_tree,omitempty"`
 	SlotExpansionMask      byte               `json:"slot_expansion_mask,omitempty"`
-	Attributes        map[string]float32 `json:"attributes"`
-	InitialSkills     []int32            `json:"initial_skill_cells"`
+	Attributes             map[string]float32 `json:"attributes"`
+	InitialSkills          []int32            `json:"initial_skill_cells"`
 	// Only ranks bought above the natural level using an active Tactician contract.
 	TacticianRanks map[uint16]map[int]int `json:"tactician_paid_ranks"`
 	LearnedSkills  [2]map[uint16]byte     `json:"learned_skills,omitempty"`
@@ -270,6 +270,10 @@ func (s *Service) Select(ctx context.Context, account int64, p []byte) (storage.
 // EntryBasicProbe uses the persisted character identity, worn town appearance
 // (avatars + weapon/title), and computed Adventurer Fame.
 func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte) ([]byte, error) {
+	return s.EntryBasicProbeWithDisguise(role, channelContext, 0, 0)
+}
+
+func (s *Service) EntryBasicProbeWithDisguise(role storage.Character, channelContext [2]byte, disguiseType byte, disguiseIndex uint32) ([]byte, error) {
 	var state State
 	if err := json.Unmarshal(role.State, &state); err != nil {
 		return nil, err
@@ -339,6 +343,8 @@ func (s *Service) EntryBasicProbe(role storage.Character, channelContext [2]byte
 		NeoPremiumKind:       neoPremiumKind,
 		ExpertJob:            expertJob,
 		ExpertJobExp:         expertJobExp,
+		DisguiseType:         disguiseType,
+		DisguiseIndex:        disguiseIndex,
 		SkillStyleExpanded:   state.SkillStyleExpanded,
 		ActiveSkillTree:      state.ActiveSkillTree,
 		Character: protocol.CharacterRow{

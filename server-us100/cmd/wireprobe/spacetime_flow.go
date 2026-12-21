@@ -217,7 +217,10 @@ func (w *worldSession) openSpacetimeGate(id uint32, now time.Time) ([]outboundPa
 		return nil, err
 	}
 	w.spacetimePermit = spacetimeGatePermit{id, w.role.ID, season, stage, w.state.Position, now.Add(30 * time.Second)}
-	return []outboundPacket{{"spacetime_gate_ack", 1, 15, []byte{1}}}, nil
+	return []outboundPacket{
+		{"spacetime_gate_ack", 1, 15, []byte{1}},
+		{"spacetime_selection_entered", 0, 27, protocol.EnterDungeonSelectionDirect()},
+	}, nil
 }
 
 func (w *worldSession) previewSpacetime(id uint32, season string, stage uint8) (events.SpacetimeProgress, error) {
@@ -363,6 +366,7 @@ func (w *worldSession) selectSpacetimeDungeon(r protocol.DungeonSelection, now t
 	role.WireID = w.role.WireID
 	w.role = role
 	w.spacetimeRunSeason, w.spacetimeRunStage = season, stage
+	w.clearDisguiseState()
 	w.dungeonStatusSynced = false
 	if len(update) != 0 {
 		plan = append(plan, outboundPacket{"spacetime_ticket_spent", 0, 14, update})
@@ -371,7 +375,7 @@ func (w *worldSession) selectSpacetimeDungeon(r protocol.DungeonSelection, now t
 		plan = append(plan, outboundPacket{"spacetime_fatigue_updated", 0, 36, body})
 	}
 	plan = append(plan, spacetimeStatus(progress, stage),
-		outboundPacket{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Maze: s.Maze.Index, Boss: s.Maze.Boss})},
+		outboundPacket{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss})},
 		outboundPacket{"dungeon_start_map_sent", 0, 29, start})
 	return s, plan, nil
 }
@@ -449,7 +453,7 @@ func (w *worldSession) spacetimeTerminalCleared() bool {
 	}
 	run := w.activeDungeon
 	for _, m := range run.Monsters {
-		if m.Template == w.spacetime.fixtures[run.Definition.ID] && run.Dead[m.Entity] && run.Unowned[m.Entity] {
+		if m.Template == w.spacetime.fixtures[run.Definition.ID] && run.Dead[m.Entity] {
 			return true
 		}
 	}

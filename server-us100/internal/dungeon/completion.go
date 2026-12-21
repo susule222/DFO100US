@@ -262,7 +262,7 @@ func (s *Session) CompleteScriptedTerminal(fixture, sourceObject uint32) bool {
 		if m.Template != fixture {
 			continue
 		}
-		if found || !s.Dead[m.Entity] || !s.Unowned[m.Entity] {
+		if found || !s.Dead[m.Entity] {
 			return false
 		}
 		found = true

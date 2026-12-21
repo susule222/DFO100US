@@ -692,7 +692,7 @@ func (w *worldSession) handleTitleBookInsert(p, rawFrame []byte) ([]outboundPack
 			}
 		}
 		if w.characters != nil && w.activeDungeon == nil && !w.selectingDungeon && saved.WireID != 0 && saved.WireID != 0xffff && saved.Name != "" {
-			if body, berr := w.characters.EntryBasicProbe(saved, w.channelCtx); berr == nil {
+			if body, berr := w.entryBasicProbe(saved); berr == nil {
 				out = append(out, outboundPacket{"titlebook_town_appearance_updated", 0, 2, body})
 			}
 		}
@@ -841,7 +841,7 @@ func (w *worldSession) handleTitleBookTake(p, rawFrame []byte) ([]outboundPacket
 			}
 		}
 		if w.characters != nil && w.activeDungeon == nil && !w.selectingDungeon && saved.WireID != 0 && saved.WireID != 0xffff && saved.Name != "" {
-			if body, berr := w.characters.EntryBasicProbe(saved, w.channelCtx); berr == nil {
+			if body, berr := w.entryBasicProbe(saved); berr == nil {
 				out = append(out, outboundPacket{"titlebook_town_appearance_updated", 0, 2, body})
 			}
 		}

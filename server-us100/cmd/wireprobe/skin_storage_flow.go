@@ -493,7 +493,7 @@ func (w *worldSession) handleSkinStorageEquip(plaintext []byte) ([]outboundPacke
 	// Weapon Skin (0x62), Party Frame (0x30), or Party Request Frame (0x34).
 	if (cat == protocol.SkinCatWeapon || cat == protocol.SkinCatPartyFrame || cat == protocol.SkinCatPartyRequestFrame) &&
 		w.activeDungeon == nil && !w.selectingDungeon && w.role.WireID != 0 && w.role.WireID != 0xffff && w.role.Name != "" {
-		if appearanceBody, err := w.characters.EntryBasicProbe(w.role, w.channelCtx); err == nil {
+		if appearanceBody, err := w.entryBasicProbe(w.role); err == nil {
 			plan = append(plan, outboundPacket{"town_appearance_updated", 0, 2, appearanceBody})
 		}
 	}

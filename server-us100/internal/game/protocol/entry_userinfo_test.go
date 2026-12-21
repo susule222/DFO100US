@@ -346,3 +346,29 @@ func TestEntryBasicServerGroupUS224(t *testing.T) {
 		t.Fatalf("shifted serverGroup byte at %d = %d, want 1", 241+len(name)+shift, got)
 	}
 }
+
+func TestEntryBasicDisguiseFieldsUS224(t *testing.T) {
+	name := "MorphTest"
+	p, err := UserInfoBasicProbe(EntryBasicProbe{
+		ActorServerID: 503,
+		Context:       [2]byte{4, 7},
+		ExpertJob:     4,
+		ExpertJobExp:  15,
+		DisguiseType:  3,
+		DisguiseIndex: 2226,
+		Character:     CharacterRow{Name: name, Profession: 3, Level: 50},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := payloadWithoutNameV224 + len(name); len(p) != want {
+		t.Fatalf("payload len = %d, want %d", len(p), want)
+	}
+	// Immediately after ExpertJob (u8 @ 201+len(name)) and ExpertJobExp (u32 @ 202..206+len(name)):
+	if got := p[206+len(name)]; got != 3 {
+		t.Fatalf("disguiseType byte at %d = %d, want 3", 206+len(name), got)
+	}
+	if got := binary.LittleEndian.Uint32(p[207+len(name) : 211+len(name)]); got != 2226 {
+		t.Fatalf("disguiseIndex at %d = %d, want 2226", 207+len(name), got)
+	}
+}

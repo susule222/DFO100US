@@ -26,6 +26,8 @@ type EntryBasicProbe struct {
 	NeoPremiumKind       byte   // 0x143805930: active Neo Premium kind (0x75/0x76/0x78) sets [userInfo+0x35c]=1 so [Rental Service] gear is wearable
 	ExpertJob            byte   // 0x143803b10: u8 (0=none, 1=enchanter, 2=alchemist, 3=disassembler, 4=animator) -> [userInfo+0x3c8]
 	ExpertJobExp         uint32 // 0x143803b10: u32 -> [userInfo+0x3cc] (0x1455f82e0 computes Lv.1..11 from *.exj thresholds)
+	DisguiseType         byte   // 0x14380877d: u8 (0=none, 1=monster, 2=npc, 3=creature) -> [userInfo+0x3e0]
+	DisguiseIndex        uint32 // 0x143808787: u32 -> [userInfo+0x3e4]
 	SkillStyleExpanded   bool   // 0x143804240: false emits 0xff (locked); true emits ActiveSkillTree and enables Style II
 	ActiveSkillTree      byte   // 0x143804240: 0 or 1 when SkillStyleExpanded is true
 	Character            CharacterRow
@@ -180,8 +182,8 @@ func UserInfoBasicProbe(s EntryBasicProbe) ([]byte, error) {
 	p = add32(p, 0)                                                                 // 0x143808680
 	p = append(p, 1, 0, 0)                                                          // 0x1438086da ([tmp+0x370]=1), 0x1438086ff, 0x14380870e
 	p = add32(append(p, s.ExpertJob), s.ExpertJobExp)                               // 0x143803b10: u8 expertJob + u32 expertJobExp
-	p = append(p, 0)                                                                // 0x14380877d
-	p = add32(add32(p, 0), 0)                                                       // 0x143808787, 0x1438087b8
+	p = append(p, s.DisguiseType)                                                   // 0x14380877d -> [userInfo+0x3e0]
+	p = add32(add32(p, s.DisguiseIndex), 0)                                         // 0x143808787 -> [userInfo+0x3e4], 0x1438087b8
 	p = add16(p, 0)                                                                 // 0x1438087d2
 	p = add16(append(p, 0, 0), 0)                                                   // 0x143803f90: u8 + u8 + u16
 	p = append(add32(p, 0), make([]byte, 8)...)                                     // 0x1438087f5 u32 + 0x143808804 raw8
@@ -193,9 +195,9 @@ func UserInfoBasicProbe(s EntryBasicProbe) ([]byte, error) {
 	if serverGroup == 0 {
 		serverGroup = 1
 	}
-	p = append(p, serverGroup)      // 0x143809405 -> 0x1418434d0 ([actor+0x4ac] / [userInfo+0x3d4] serverGroup)
-	p = append(add16(p, 0), 0)      // 0x143805890: u16 + u8 ([info+0x3c4]=0)
-	p = add16(p, 0)                 // 0x1438094f0
+	p = append(p, serverGroup)  // 0x143809405 -> 0x1418434d0 ([actor+0x4ac] / [userInfo+0x3d4] serverGroup)
+	p = append(add16(p, 0), 0)  // 0x143805890: u16 + u8 ([info+0x3c4]=0)
+	p = add16(p, 0)             // 0x1438094f0
 	skillTreeByte := byte(0xff) // 0x143804240: native unset sentinel (Style II locked)
 	if s.SkillStyleExpanded {
 		skillTreeByte = s.ActiveSkillTree

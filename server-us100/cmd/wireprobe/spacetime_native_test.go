@@ -482,11 +482,11 @@ func TestSpacetimeNativeFinaleRouteAndRealBoxGrant(t *testing.T) {
 	}
 	death := make([]byte, 64)
 	binary.LittleEndian.PutUint32(death, uint32(w.activeDungeon.Monsters[0].Entity))
-	binary.LittleEndian.PutUint16(death[4:], w.role.WireID)
+	binary.LittleEndian.PutUint16(death[4:], w.role.WireID+1)
 	if _, e := w.monsterDeath(death); e == nil {
-		t.Fatal("an ordinary player death was taken as a native sandglass completion")
+		t.Fatal("a foreign killer was taken as a native sandglass completion")
 	}
-	binary.LittleEndian.PutUint16(death[4:], 65535)
+	binary.LittleEndian.PutUint16(death[4:], w.role.WireID)
 	if _, e := w.monsterDeath(death); e != nil || !w.spacetimeTerminalCleared() {
 		t.Fatalf("native fixture did not complete final route: %v", e)
 	}

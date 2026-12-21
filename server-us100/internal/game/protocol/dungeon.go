@@ -174,6 +174,18 @@ func EnterDungeonSelection() []byte {
 	return append(p, 0, 0)    // u32/u16 collections, 145304140/1b9
 }
 
+// EnterDungeonSelectionDirect returns a NOTI 27 (0x14351e670) body with
+// offset 0 = 1 (direct-entry / hidden selector mode). The client calls
+// 0x144e39a70, sets SelectDungeonScene mode=2 via 0x144e4c080 (hiding the
+// worldmap UI), and synchronously switches GameManager::CurrentSceneType to 2
+// (SCENE_SELECT_DUNGEON) via 0x143a5ded0 so the following NOTI 28/NOTI 29
+// enter StartEnterDungeon (0x144e4e5c0) instead of fading Town to black.
+func EnterDungeonSelectionDirect() []byte {
+	p := EnterDungeonSelection()
+	p[0] = 1
+	return p
+}
+
 // DungeonSelection mirrors the US Stage3 (90/100) SELECT_DUNGEON body exactly as
 // the reference server parses it (flow-dungeon_enter.parse_0010_plain):
 //

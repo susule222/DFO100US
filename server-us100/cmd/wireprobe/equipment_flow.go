@@ -253,7 +253,7 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 		if charSvc == nil {
 			charSvc = &character.Service{Equipment: service.Catalog, Store: service.Store}
 		}
-		appearanceBody, err := charSvc.EntryBasicProbe(saved, w.channelCtx)
+		appearanceBody, err := charSvc.EntryBasicProbeWithDisguise(saved, w.channelCtx, w.disguiseType, w.disguiseIndex)
 		if err != nil {
 			return nil, err
 		}

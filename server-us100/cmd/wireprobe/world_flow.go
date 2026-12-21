@@ -117,6 +117,9 @@ type worldSession struct {
 	hasLoginCipherKey         bool
 	channelType               uint32
 	arena                     *arenaSessionState
+	disguiseType              byte
+	disguiseIndex             uint32
+	disguiseItem              uint32
 
 	ai *worldAIState
 }
@@ -265,6 +268,7 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 	}
 	w.role, w.level, w.state = role, state.Level, saved
 	w.arena = nil
+	w.clearDisguiseState()
 	w.summerLastTick, w.summerSeason, w.summerLastStatus = time.Time{}, "", ""
 	w.halloweenPermit = halloweenGatePermit{}
 	w.halloweenRunSeason = ""

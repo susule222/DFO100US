@@ -2302,7 +2302,7 @@ func main() {
 				if space == 1 && wornCloneAppearanceChanged(worldState.role.State, saved.State) &&
 					worldState.activeDungeon == nil && !worldState.selectingDungeon &&
 					saved.WireID != 0 && saved.WireID != 0xffff && saved.Name != "" {
-					if appearanceBody, aerr := characters.EntryBasicProbe(saved, worldState.channelCtx); aerr == nil {
+					if appearanceBody, aerr := characters.EntryBasicProbeWithDisguise(saved, worldState.channelCtx, worldState.disguiseType, worldState.disguiseIndex); aerr == nil {
 						plan = append(plan, outboundPacket{"town_appearance_updated", 0, 2, appearanceBody})
 					}
 				}
@@ -3509,6 +3509,49 @@ func main() {
 							return
 						}
 					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdDisguise {
+				if !verified {
+					event(map[string]any{"kind": "disguise_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, e := worldState.handleDisguise(plaintext)
+				if e != nil {
+					event(map[string]any{"kind": "disguise_refused", "character_id": worldState.role.ID, "reason": e.Error()})
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{
+						"kind":           packet.Name,
+						"character_id":   worldState.role.ID,
+						"id":             packet.ID,
+						"disguise_type":  worldState.disguiseType,
+						"disguise_index": worldState.disguiseIndex,
+						"item_template":  worldState.disguiseItem,
+					})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdDisguiseEnd {
+				if !verified {
+					event(map[string]any{"kind": "disguise_end_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, e := worldState.handleDisguiseEnd()
+				if e != nil {
+					event(map[string]any{"kind": "disguise_end_refused", "character_id": worldState.role.ID, "reason": e.Error()})
 					continue
 				}
 				for _, packet := range plan {
@@ -5463,7 +5506,7 @@ func main() {
 							if ai, ok := worldState.lookupTownAI(userInfoUID); ok && ai != nil {
 								payload, err = worldState.aiState().townAI.BasicPacket(ai, channelCtx)
 							} else {
-								payload, err = characters.EntryBasicProbe(worldState.role, channelCtx)
+								payload, err = characters.EntryBasicProbeWithDisguise(worldState.role, channelCtx, worldState.disguiseType, worldState.disguiseIndex)
 							}
 						}
 					} else if userInfoMode == 1 {

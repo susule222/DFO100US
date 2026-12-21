@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -347,13 +350,30 @@ func TestSpacetimeSelectAcceptsDesignatedDifficulty1AndSameAreaDrift(t *testing.
 	}
 
 	// 4. Re-open gate, drift X/Y slightly within Town 39 Area 0, then enter with Difficulty 1 (exact live wire bytes).
-	if _, err := w.openSpacetimeGate(100002992, now); err != nil {
+	gatePlan, err := w.openSpacetimeGate(100002992, now)
+	if err != nil {
 		t.Fatalf("re-openSpacetimeGate: %v", err)
+	}
+	if len(gatePlan) != 2 || gatePlan[0].Kind != 1 || gatePlan[0].ID != 15 || !bytes.Equal(gatePlan[0].Payload, []byte{1}) ||
+		gatePlan[1].Kind != 0 || gatePlan[1].ID != 27 || !bytes.Equal(gatePlan[1].Payload, protocol.EnterDungeonSelectionDirect()) {
+		t.Fatalf("openSpacetimeGate expected ACK 15 + direct NOTI 27, got %+v", gatePlan)
 	}
 	w.state.Position = storage.WorldPosition{Town: 39, Area: 0, X: 2210, Y: 246}
 	run, plan, err := w.selectSpacetimeDungeon(protocol.DungeonSelection{ID: 100002992, Difficulty: 1, Mode2: 1, Extra16: 0xffff}, now)
 	if err != nil || run == nil || len(plan) < 4 || plan[0].ID != 16 {
 		t.Fatalf("selectSpacetimeDungeon Difficulty=1 after in-area drift failed: run=%v plan=%d err=%v", run, len(plan), err)
+	}
+	var sawNoti28 bool
+	for _, p := range plan {
+		if p.Kind == 0 && p.ID == 28 {
+			sawNoti28 = true
+			if len(p.Payload) < 5 || p.Payload[4] != 1 {
+				t.Fatalf("expected NOTI 28 Difficulty=1, got payload=%x", p.Payload)
+			}
+		}
+	}
+	if !sawNoti28 {
+		t.Fatalf("missing NOTI 28 in selectSpacetimeDungeon plan: %+v", plan)
 	}
 
 	// 5. Verify terminal drops auto-configure cleanly against the live equipment catalog.
@@ -366,5 +386,452 @@ func TestSpacetimeSelectAcceptsDesignatedDifficulty1AndSameAreaDrift(t *testing.
 	}
 	if v.terminalDrops == nil || len(v.terminalDrops.tables) != 26 {
 		t.Fatalf("expected 26 spacetime terminal drop tables, got %+v", v.terminalDrops)
+	}
+}
+
+func TestSpacetimeOpenGateEmitsDirectNoti27(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	now := start.Add(time.Hour)
+	const digest = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	src := pvf.ArchiveSnapshot{Checksum: digest}
+
+	dir := t.TempDir()
+	s, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "spacetime_direct_noti27.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("migrate db: %v", err)
+	}
+	account, err := s.DevelopmentAccount(ctx, "spacetime-direct-noti27")
+	if err != nil {
+		t.Fatalf("ensure account: %v", err)
+	}
+	role, err := s.CreateCharacter(ctx, storage.Character{
+		AccountID:     account,
+		Name:          "DirectTraveler",
+		ConfigVersion: digest,
+		State:         json.RawMessage(`{"level":85}`),
+	}, 20)
+	if err != nil {
+		t.Fatalf("create char: %v", err)
+	}
+	role.WireID = 48
+
+	ticketCat := catalog.LootCatalog{
+		Source: src,
+		Items: map[uint32]catalog.LootItem{
+			catalog.SpacetimeTicketBound: {ID: catalog.SpacetimeTicketBound, Kind: "stackable", StackableType: "[throw]", StackLimit: 1000},
+		},
+	}
+	bagRules := inventory.BagRules{
+		Source:            digest,
+		MissingStackLimit: 1000,
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+	}
+	role, _, err = s.CommitCharacterEvent(ctx, account, role.ID, role.ConfigVersion, "seed-ticket", "test", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, e := inventory.ReadBag(cur.State)
+		if e != nil {
+			return nil, nil, e
+		}
+		b, _, e = b.Add(ticketCat, bagRules, catalog.SpacetimeTicketBound, 1)
+		if e != nil {
+			return nil, nil, e
+		}
+		ns, e := inventory.SaveBag(cur.State, b)
+		return ns, json.RawMessage(`{}`), e
+	})
+	if err != nil {
+		t.Fatalf("seed ticket: %v", err)
+	}
+	role.WireID = 48
+
+	eventsPath := filepath.Join(dir, "events.json")
+	pol := events.Neutral()
+	pol.Spacetime = events.SummerAttendancePolicy{Enabled: true, StartsAt: start.Format(time.RFC3339), EndsAt: end.Format(time.RFC3339)}
+	rawPol, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatalf("marshal policy: %v", err)
+	}
+	if err := os.WriteFile(eventsPath, rawPol, 0o600); err != nil {
+		t.Fatalf("write events.json: %v", err)
+	}
+
+	const routeID uint32 = 100002991
+	const startMap uint32 = 100006500
+	dgnCat := catalog.DungeonCatalog{
+		Source: src,
+		Dungeons: map[uint32]catalog.DungeonDefinition{
+			routeID: {
+				ID:           routeID,
+				MinimumLevel: 17,
+				BasisLevel:   17,
+				DungeonType:  "guidance of wisdom",
+				Mazes: []catalog.DungeonMaze{
+					{
+						Index: 0,
+						Size:  [2]byte{1, 1},
+						Start: [2]byte{0, 0},
+						Boss:  [2]byte{0, 0},
+						Rooms: []catalog.DungeonRoom{{X: 0, Y: 0, Map: startMap, Boss: true}},
+					},
+				},
+			},
+		},
+		Maps: map[uint32]catalog.ScriptRecord{
+			startMap: {Path: "live/event/kor/2022/0113_spacetime/map/icecave/presant_icecave_00.map"},
+		},
+	}
+	v := &spacetimeRuntime{
+		catalog: dgnCat,
+		rules: catalog.LegacySpacetimeRules{
+			Tickets:     [2]uint32{catalog.SpacetimeTicketBound, catalog.SpacetimeTicketAccount},
+			MaxEnergy:   100,
+			Charge:      10,
+			UpgradeCost: 100,
+			Routes:      []catalog.LegacySpacetimeRoute{{ID: routeID, Band: "normal", Era: 1}},
+		},
+		startFP:      map[uint32]uint16{routeID: 8},
+		fixtures:     map[uint32]uint32{routeID: 109014187},
+		stage:        3,
+		weeklyStages: true,
+		prize:        catalog.LegacySpacetimePrize{Box: catalog.SpacetimeFinalReward},
+		tickets:      ticketCat,
+		client:       spacetimeClientWindow{start: start, end: end, rewardSprites: true},
+	}
+	worldCat := catalog.WorldCatalog{
+		Source: src,
+		Areas: map[string]catalog.WorldArea{
+			catalog.AreaKey(39, 0): {Town: 39, Area: 0, Walkable: [][4]int32{{16, 176, 3540, 280}}},
+		},
+	}
+	w := &worldSession{
+		account:    account,
+		role:       role,
+		level:      85,
+		state:      storage.WorldState{Position: storage.WorldPosition{Town: 39, Area: 0, X: 2210, Y: 246}},
+		eventsPath: eventsPath,
+		dungeons:   &dgnCat,
+		spacetime:  v,
+		characters: &character.Service{Store: s},
+		service:    &world.Service{Store: s, Catalog: worldCat},
+		fatigue:    &character.FatigueService{Store: s, Rules: character.FatigueRules{DailyLimit: 156, RoomCost: 1}, Location: time.UTC, EventsPath: eventsPath},
+		loot:       &loot.Service{Store: s, Catalog: ticketCat, BagRules: bagRules},
+	}
+
+	if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestAccept, now); err != nil {
+		t.Fatalf("accept Q12601: %v", err)
+	}
+	if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestMeet, now); err != nil {
+		t.Fatalf("meet Traveler: %v", err)
+	}
+	if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestHandIn, now); err != nil {
+		t.Fatalf("hand in Q12601: %v", err)
+	}
+
+	gatePlan, err := w.openSpacetimeGate(routeID, now)
+	if err != nil {
+		t.Fatalf("openSpacetimeGate: %v", err)
+	}
+	if len(gatePlan) != 2 ||
+		gatePlan[0].Kind != 1 || gatePlan[0].ID != 15 || !bytes.Equal(gatePlan[0].Payload, []byte{1}) ||
+		gatePlan[1].Kind != 0 || gatePlan[1].ID != 27 || !bytes.Equal(gatePlan[1].Payload, protocol.EnterDungeonSelectionDirect()) || gatePlan[1].Payload[0] != 1 {
+		t.Fatalf("openSpacetimeGate returned unexpected plan: %+v", gatePlan)
+	}
+
+	w.selectingDungeon = true
+	run, plan, err := w.selectSpacetimeDungeon(protocol.DungeonSelection{ID: routeID, Difficulty: 1, Mode2: 1, Extra16: 0xffff}, now)
+	if err != nil || run == nil {
+		t.Fatalf("selectSpacetimeDungeon: run=%v err=%v", run, err)
+	}
+	var sawNoti28 bool
+	for _, p := range plan {
+		if p.Kind == 0 && p.ID == 28 {
+			sawNoti28 = true
+			if len(p.Payload) < 5 || p.Payload[4] != 1 {
+				t.Fatalf("NOTI 28 Difficulty = %v, want 1", p.Payload)
+			}
+		}
+	}
+	if !sawNoti28 {
+		t.Fatalf("missing NOTI 28 in plan: %+v", plan)
+	}
+}
+
+func TestSpacetimeTerminalAcceptsPlayerKillerAndCompletes(t *testing.T) {
+	const routeID uint32 = 100002992
+	const mapID uint32 = 100006505
+	const fixtureTpl uint32 = 109014187
+	const sandglassObj uint32 = 109083376
+	const normalMobTpl uint32 = 109014173
+	const digest = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+
+	bundle := os.Getenv("US100_TEST_LEGACY_ACTIVITY_BUNDLE")
+	for _, tc := range []struct {
+		name   string
+		killer func(wireID uint16) uint16
+	}{
+		{name: "player_wire_id", killer: func(wireID uint16) uint16 { return wireID }},
+		{name: "sentinel_ffff", killer: func(uint16) uint16 { return 65535 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			start := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+			end := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+			now := start.Add(time.Hour)
+			src := pvf.ArchiveSnapshot{Checksum: digest}
+
+			dir := t.TempDir()
+			s, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "spacetime_terminal.db"), SkipSeed: true})
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			t.Cleanup(func() { s.Close() })
+			if err := s.Migrate(ctx); err != nil {
+				t.Fatalf("migrate db: %v", err)
+			}
+			account, err := s.DevelopmentAccount(ctx, "spacetime-terminal-"+tc.name)
+			if err != nil {
+				t.Fatalf("ensure account: %v", err)
+			}
+			role, err := s.CreateCharacter(ctx, storage.Character{
+				AccountID:     account,
+				Name:          "TerminalHero",
+				ConfigVersion: digest,
+				State:         json.RawMessage(`{"level":85}`),
+			}, 20)
+			if err != nil {
+				t.Fatalf("create char: %v", err)
+			}
+			role.WireID = 10
+
+			ticketCat := catalog.LootCatalog{
+				Source: src,
+				Items: map[uint32]catalog.LootItem{
+					catalog.SpacetimeTicketBound: {ID: catalog.SpacetimeTicketBound, Kind: "stackable", StackableType: "[throw]", StackLimit: 1000},
+				},
+			}
+			bagRules := inventory.BagRules{
+				Source:            digest,
+				MissingStackLimit: 1000,
+				Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+			}
+			role, _, err = s.CommitCharacterEvent(ctx, account, role.ID, role.ConfigVersion, "seed-ticket", "test", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+				b, e := inventory.ReadBag(cur.State)
+				if e != nil {
+					return nil, nil, e
+				}
+				b, _, e = b.Add(ticketCat, bagRules, catalog.SpacetimeTicketBound, 1)
+				if e != nil {
+					return nil, nil, e
+				}
+				ns, e := inventory.SaveBag(cur.State, b)
+				return ns, json.RawMessage(`{}`), e
+			})
+			if err != nil {
+				t.Fatalf("seed ticket: %v", err)
+			}
+			role.WireID = 10
+
+			eventsPath := filepath.Join(dir, "events.json")
+			pol := events.Neutral()
+			pol.Spacetime = events.SummerAttendancePolicy{Enabled: true, StartsAt: start.Format(time.RFC3339), EndsAt: end.Format(time.RFC3339)}
+			rawPol, _ := json.Marshal(pol)
+			if err := os.WriteFile(eventsPath, rawPol, 0o600); err != nil {
+				t.Fatalf("write events.json: %v", err)
+			}
+
+			var v *spacetimeRuntime
+			if bundle != "" {
+				v, err = loadSpacetimeRuntime(bundle, digest, 3)
+				if err != nil {
+					t.Fatalf("loadSpacetimeRuntime: %v", err)
+				}
+				v.client = spacetimeClientWindow{start: start, end: end, rewardSprites: true}
+				v.weeklyStages = v.hasWeeklyWindow()
+			} else {
+				bossMap := catalog.ScriptRecord{
+					Path: "spacetime/test_boss.map",
+					Cells: []pvf.Token{
+						{Type: 3, Text: "[passive object]"},
+						{Type: 0, Value: int32(sandglassObj)}, {Type: 0, Value: 804}, {Type: 0, Value: 280}, {Type: 0, Value: 0},
+						{Type: 3, Text: "[monster]"},
+						{Type: 0, Value: int32(normalMobTpl)}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 392}, {Type: 0, Value: 278}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1},
+						{Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+						{Type: 0, Value: int32(fixtureTpl)}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 805}, {Type: 0, Value: 276}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1},
+						{Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+					},
+				}
+				dgnCat := catalog.DungeonCatalog{
+					Source: src,
+					Dungeons: map[uint32]catalog.DungeonDefinition{
+						routeID: {
+							ID:           routeID,
+							MinimumLevel: 17,
+							BasisLevel:   17,
+							DungeonType:  "guidance of wisdom",
+							Mazes: []catalog.DungeonMaze{
+								{
+									Index: 0,
+									Size:  [2]byte{1, 1},
+									Start: [2]byte{0, 0},
+									Boss:  [2]byte{0, 0},
+									Rooms: []catalog.DungeonRoom{{X: 0, Y: 0, Map: mapID, Boss: true}},
+								},
+							},
+						},
+					},
+					Maps: map[uint32]catalog.ScriptRecord{mapID: bossMap},
+				}
+				v = &spacetimeRuntime{
+					catalog: dgnCat,
+					rules: catalog.LegacySpacetimeRules{
+						Tickets:     [2]uint32{catalog.SpacetimeTicketBound, catalog.SpacetimeTicketAccount},
+						MaxEnergy:   100,
+						Charge:      10,
+						UpgradeCost: 100,
+						Routes:      []catalog.LegacySpacetimeRoute{{ID: routeID, Band: "normal", Era: 1}},
+					},
+					startFP:      map[uint32]uint16{routeID: 8},
+					fixtures:     map[uint32]uint32{routeID: fixtureTpl},
+					stage:        3,
+					weeklyStages: true,
+					prize:        catalog.LegacySpacetimePrize{Box: catalog.SpacetimeFinalReward},
+					tickets:      ticketCat,
+					client:       spacetimeClientWindow{start: start, end: end, rewardSprites: true},
+				}
+			}
+
+			worldCat := catalog.WorldCatalog{
+				Source: src,
+				Areas: map[string]catalog.WorldArea{
+					catalog.AreaKey(39, 0): {Town: 39, Area: 0, Walkable: [][4]int32{{16, 176, 3540, 280}}},
+				},
+			}
+			w := &worldSession{
+				account:    account,
+				role:       role,
+				level:      85,
+				state:      storage.WorldState{Position: storage.WorldPosition{Town: 39, Area: 0, X: 2210, Y: 246}},
+				eventsPath: eventsPath,
+				dungeons:   &v.catalog,
+				spacetime:  v,
+				characters: &character.Service{Store: s},
+				service:    &world.Service{Store: s, Catalog: worldCat},
+				fatigue:    &character.FatigueService{Store: s, Rules: character.FatigueRules{DailyLimit: 156, RoomCost: 1}, Location: time.UTC, EventsPath: eventsPath},
+				loot:       &loot.Service{Store: s, Catalog: ticketCat, BagRules: bagRules},
+			}
+
+			if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestAccept, now); err != nil {
+				t.Fatalf("accept Q12601: %v", err)
+			}
+			if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestMeet, now); err != nil {
+				t.Fatalf("meet Traveler: %v", err)
+			}
+			if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestHandIn, now); err != nil {
+				t.Fatalf("hand in Q12601: %v", err)
+			}
+			if _, err := w.openSpacetimeGate(routeID, now); err != nil {
+				t.Fatalf("openSpacetimeGate: %v", err)
+			}
+			w.selectingDungeon = true
+			run, _, err := w.selectSpacetimeDungeon(protocol.DungeonSelection{ID: routeID, Difficulty: 1, Mode2: 1, Extra16: 0xffff}, now)
+			if err != nil {
+				t.Fatalf("selectSpacetimeDungeon: %v", err)
+			}
+			w.activeDungeon = run
+			w.selectingDungeon = false
+
+			// Navigate to boss room when running against the full 3-room bundle.
+			for x := byte(1); x <= run.Maze.Boss[0]; x++ {
+				w.activeDungeon.Loaded = true
+				for _, mob := range slices.Clone(w.activeDungeon.Monsters) {
+					death := make([]byte, 64)
+					binary.LittleEndian.PutUint32(death, uint32(mob.Entity))
+					binary.LittleEndian.PutUint16(death[4:], w.role.WireID)
+					if _, err := w.monsterDeath(death); err != nil {
+						t.Fatalf("clear mob before move: %v", err)
+					}
+				}
+				move := make([]byte, 144)
+				move[0] = x
+				next, _, err := w.moveDungeonRoom(move)
+				if err != nil {
+					t.Fatalf("move to x=%d: %v", x, err)
+				}
+				w.activeDungeon = next
+			}
+
+			w.activeDungeon.Loaded = true
+			var fixtureEntity uint16
+			for _, mob := range slices.Clone(w.activeDungeon.Monsters) {
+				if mob.Template == fixtureTpl {
+					fixtureEntity = mob.Entity
+					continue
+				}
+				death := make([]byte, 64)
+				binary.LittleEndian.PutUint32(death, uint32(mob.Entity))
+				binary.LittleEndian.PutUint16(death[4:], w.role.WireID)
+				if _, err := w.monsterDeath(death); err != nil {
+					t.Fatalf("kill normal mob %d: %v", mob.Entity, err)
+				}
+			}
+			if fixtureEntity == 0 {
+				t.Fatalf("fixture %d missing from boss room %d", fixtureTpl, w.activeDungeon.Room.Map)
+			}
+
+			// Foreign killer must still be refused.
+			foreignDeath := make([]byte, 64)
+			binary.LittleEndian.PutUint32(foreignDeath, uint32(fixtureEntity))
+			binary.LittleEndian.PutUint16(foreignDeath[4:], w.role.WireID+1)
+			if _, err := w.monsterDeath(foreignDeath); err == nil {
+				t.Fatal("expected foreign killer to be refused on Spacetime terminal")
+			}
+
+			// Valid killer (player WireID or 0xFFFF) completes the terminal and emits ACK 39, NOTI 38, NOTI 31.
+			termDeath := make([]byte, 64)
+			binary.LittleEndian.PutUint32(termDeath, uint32(fixtureEntity))
+			binary.LittleEndian.PutUint16(termDeath[4:], tc.killer(w.role.WireID))
+			pkts, err := w.monsterDeath(termDeath)
+			if err != nil {
+				t.Fatalf("monsterDeath(fixture, killer=%d): %v", tc.killer(w.role.WireID), err)
+			}
+			var hasAck39, hasNoti38, hasNoti31 bool
+			for _, p := range pkts {
+				if p.Kind == 1 && p.ID == 39 {
+					hasAck39 = true
+				}
+				if p.Kind == 0 && p.ID == 38 {
+					hasNoti38 = true
+				}
+				if p.Kind == 0 && p.ID == 31 {
+					hasNoti31 = true
+				}
+			}
+			if !hasAck39 || !hasNoti38 || !hasNoti31 {
+				t.Fatalf("expected ACK39/NOTI38/NOTI31, got %+v", pkts)
+			}
+			if !w.spacetimeTerminalCleared() || !w.activeDungeon.Completed() {
+				t.Fatal("expected Spacetime terminal and dungeon session to be completed")
+			}
+
+			// Confirm normal settlement charges 10 energy.
+			w.completionSent = true
+			result := make([]byte, 113)
+			result[3] = 1
+			binary.LittleEndian.PutUint16(result[4:], w.role.WireID)
+			resPkts, err := w.dungeonResult(result)
+			if err != nil || len(resPkts) < 4 {
+				t.Fatalf("dungeonResult failed: err=%v pkts=%+v", err, resPkts)
+			}
+			season := events.SummerSeasonKey(start)
+			prog, err := s.ReadSpacetimeProgress(account, role.ID, season)
+			if err != nil || prog.Energy != 10 {
+				t.Fatalf("expected Energy=10 after normal clear, got prog=%+v err=%v", prog, err)
+			}
+		})
 	}
 }

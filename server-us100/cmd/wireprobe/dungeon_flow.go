@@ -720,6 +720,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		campfirePackets = w.addCampfireEmber(s, now)
 	}
 	w.setTownAIView(false, 0, 0)
+	w.clearDisguiseState()
 	w.dungeonStatusSynced = false
 	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: w.appendAIAlliesForRoomWithContext(s.Monsters, 1, s.Definition.BasisLevel)})
 	if e != nil {
@@ -1077,7 +1078,9 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			return plan, nil
 		}
 	}
-	if w.nativeSpacetimeRun() && w.activeDungeon.Room.Boss && r.Killer != 65535 {
+	if w.nativeSpacetimeRun() && w.activeDungeon.Room.Boss && r.Killer != 65535 && r.Killer != w.role.WireID {
+		// Live US100 clients report CMD 39 with Killer=player WireID (not 0xFFFF) when the
+		// Spacetime sandglass terminal fixture is destroyed; only reject foreign killers.
 		fixture := w.spacetime.fixtures[w.activeDungeon.Definition.ID]
 		for _, m := range w.activeDungeon.Monsters {
 			if uint32(m.Entity) == r.Entity && m.Template == fixture {
