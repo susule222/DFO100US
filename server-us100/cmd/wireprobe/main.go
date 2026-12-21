@@ -3561,6 +3561,48 @@ func main() {
 				}
 				continue
 			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdDisjointAvatar {
+				if !verified {
+					event(map[string]any{"kind": "disjoint_avatar_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleDisjointAvatar(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "disjoint_avatar_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdDisjointAvatar, protocol.DisjointAvatarRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdCompoundEmblem {
+				if !verified {
+					event(map[string]any{"kind": "compound_emblem_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleCompoundEmblem(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "compound_emblem_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdCompoundEmblem, protocol.CompoundEmblemRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
 			if worldState != nil && bootstrapped && frame.ID == protocol.CmdUseEnchantBead {
 				if !verified {
 					event(map[string]any{"kind": "use_enchant_bead_rejected", "reason": "checksum failed"})
