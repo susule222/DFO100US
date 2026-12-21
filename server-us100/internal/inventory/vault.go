@@ -118,6 +118,8 @@ type VaultItem struct {
 	FlagGems                [protocol.FlagGemSocketCount]uint32 `json:"flag_gems,omitempty"`
 	EmblemSockets           *protocol.AvatarEmblemSockets       `json:"emblem_sockets,omitempty"`
 	MagicSeal               *MagicSealState                     `json:"magic_seal,omitempty"`
+	Sealed                  bool                                `json:"sealed,omitempty"`
+	ResealCount             byte                                `json:"reseal_count,omitempty"`
 	RentalUntil             int64                               `json:"neo_rental_until,omitempty"`
 	CreatureName            string                              `json:"creature_name,omitempty"`
 	SortLocked              bool                                `json:"sort_locked,omitempty"`
@@ -154,6 +156,8 @@ func (v VaultItem) toBagEquipment(slot uint16) BagEquipment {
 		FlagGems:                v.FlagGems,
 		EmblemSockets:           emb,
 		MagicSeal:               v.MagicSeal.Clone(),
+		Sealed:                  v.Sealed,
+		ResealCount:             v.ResealCount,
 		SortLocked:              v.SortLocked,
 		ItemLock:                v.ItemLock,
 		UnlockAt:                v.UnlockAt,
@@ -184,6 +188,8 @@ func vaultItemFromEquipment(slot uint16, eq BagEquipment) VaultItem {
 		FlagGems:                eq.FlagGems,
 		EmblemSockets:           emb,
 		MagicSeal:               eq.MagicSeal.Clone(),
+		Sealed:                  eq.Sealed,
+		ResealCount:             eq.ResealCount,
 		RentalUntil:             eq.RentalUntil,
 		CreatureName:            eq.CreatureName,
 		SortLocked:              eq.SortLocked,
@@ -1143,6 +1149,165 @@ type CargoTransportError struct {
 }
 
 func (e CargoTransportError) Error() string { return e.Msg }
+
+// TranscendentStoneTemplates lists US100 equipment Transcendent Stone item IDs
+// verified from Script.pvf stackable strings.
+var TranscendentStoneTemplates = map[uint32]bool{
+	10000705:  true,
+	10000706:  true,
+	10014812:  true,
+	10015084:  true,
+	10015085:  true,
+	10015086:  true,
+	10096131:  true,
+	10147922:  true,
+	10154400:  true,
+	10155782:  true,
+	10157327:  true,
+	10157997:  true,
+	10161006:  true,
+	10162260:  true,
+	10304349:  true,
+	10317332:  true,
+	10321496:  true,
+	10324603:  true,
+	10325866:  true,
+	10325868:  true,
+	50007707:  true,
+	50052259:  true,
+	50060042:  true,
+	50060680:  true,
+	590005966: true,
+}
+
+// TransportEquipmentToAccountVault atomically consumes 1 Transcendent Stone from
+// Space 0 stoneSlot and transfers the Space 0 equipment at targetSlot into the
+// first free slot of the shared Account Vault (space 0x0c).
+func (s *VaultService) TransportEquipmentToAccountVault(
+	ctx context.Context,
+	role storage.Character,
+	key string,
+	stoneSlot uint16,
+	targetSlot uint16,
+) (storage.Character, CargoTransportReceipt, bool, error) {
+	var rec CargoTransportReceipt
+	if s == nil || s.Store == nil {
+		return role, rec, false, CargoTransportError{Code: 0x11, Msg: "vault service unavailable"}
+	}
+	saved, _, _, applied, err := s.Store.CommitVaultOp(
+		ctx,
+		role.AccountID,
+		role.ID,
+		s.Rules.InitialSlots,
+		s.Rules.SourceSHA256,
+		role.ConfigVersion,
+		key,
+		"US224-cargo-transport-equipment-v1",
+		func(cur storage.Character, curPV storage.VaultState, curAV storage.AccountVaultState) (json.RawMessage, storage.VaultState, storage.AccountVaultState, json.RawMessage, error) {
+			b, err := ReadBag(cur.State)
+			if err != nil {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x11, Msg: err.Error()}
+			}
+			// Locate transcendent stone in Space 0.
+			stoneIdx := -1
+			for i := range b.Items {
+				if b.Items[i].Slot == stoneSlot && b.Items[i].Amount > 0 {
+					stoneIdx = i
+					break
+				}
+			}
+			if stoneIdx < 0 || !TranscendentStoneTemplates[b.Items[stoneIdx].Template] {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x11, Msg: fmt.Sprintf("transcendent stone missing at slot %d", stoneSlot)}
+			}
+			stoneTemplate := b.Items[stoneIdx].Template
+			// Locate equipment in Space 0.
+			eqIdx := -1
+			for i := range b.Equipment {
+				if b.Equipment[i].Slot == targetSlot {
+					eqIdx = i
+					break
+				}
+			}
+			if eqIdx < 0 {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x11, Msg: fmt.Sprintf("equipment missing at slot %d", targetSlot)}
+			}
+			eq := b.Equipment[eqIdx]
+			if eq.ItemLock != 0 {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0xd6, Msg: "locked equipment cannot be transcended"}
+			}
+			if curAV.Slots == 0 {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x13, Msg: "account vault is not unlocked"}
+			}
+			accItems, err := ParseVaultItems(curAV.Items)
+			if err != nil {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x11, Msg: err.Error()}
+			}
+			// Find lowest free slot in Account Vault.
+			used := make(map[uint16]bool, len(accItems))
+			for _, it := range accItems {
+				used[it.Slot] = true
+			}
+			destSlot := uint16(0xffff)
+			for slot := uint16(0); slot < curAV.Slots; slot++ {
+				if !used[slot] {
+					destSlot = slot
+					break
+				}
+			}
+			if destSlot == 0xffff {
+				return nil, curPV, curAV, nil, CargoTransportError{Code: 0x04, Msg: "account vault is full"}
+			}
+			// Move equipment into Account Vault and consume 1 stone.
+			accItems = append(accItems, vaultItemFromEquipment(destSlot, eq))
+			b.Equipment = append([]BagEquipment(nil), b.Equipment...)
+			b.Equipment = append(b.Equipment[:eqIdx], b.Equipment[eqIdx+1:]...)
+
+			b.Items = append([]BagItem(nil), b.Items...)
+			var rem uint16
+			if b.Items[stoneIdx].Amount > 1 {
+				b.Items[stoneIdx].Amount--
+				if b.Items[stoneIdx].Amount > math.MaxUint16 {
+					rem = math.MaxUint16
+				} else {
+					rem = uint16(b.Items[stoneIdx].Amount)
+				}
+			} else {
+				b.Items = append(b.Items[:stoneIdx], b.Items[stoneIdx+1:]...)
+				rem = 0
+			}
+
+			nextState, err := SaveBag(cur.State, b)
+			if err != nil {
+				return nil, curPV, curAV, nil, err
+			}
+			curAV.Items, err = MarshalVaultItems(accItems)
+			if err != nil {
+				return nil, curPV, curAV, nil, err
+			}
+			rec = CargoTransportReceipt{
+				StoneSlot:           stoneSlot,
+				StoneTemplate:       stoneTemplate,
+				TargetSpace:         0,
+				TargetSlot:          targetSlot,
+				TargetTemplate:      eq.Template,
+				RemainingStoneCount: rem,
+				DestVaultSlot:       destSlot,
+			}
+			raw, err := json.Marshal(rec)
+			return nextState, curPV, curAV, raw, err
+		},
+	)
+	if err != nil {
+		return role, rec, false, err
+	}
+	if !applied {
+		if prior, rerr := s.Store.CharacterEventReceipt(ctx, role.AccountID, role.ID, key); rerr == nil && len(prior) > 0 {
+			_ = json.Unmarshal(prior, &rec)
+		}
+	}
+	saved.WireID = role.WireID
+	return saved, rec, applied, nil
+}
 
 // TransportAvatarToAccountVault atomically consumes 1 Avatar Transcendent Stone
 // (590704239) from Space 0 stoneSlot and transfers the Space 1 avatar at

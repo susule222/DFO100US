@@ -468,16 +468,28 @@ func (w *worldSession) handleTransformationItemWithSeed(p, rawFrame []byte, forc
 	return plan, 0, nil
 }
 
-// handleCargoTransportItem answers US v2.24 CMD 549 (0x225, ENUM_CMDPACKET_CARGO_TRANSPORT_ITEM)
-// for 590704239 (Transcendent Stone [Avatar]), moving an Avatar from Space 1 into
-// the shared Account Vault (space 0x0c).
+// handleCargoTransportItem answers US v2.24 CMD 549 (0x225, ENUM_CMDPACKET_CARGO_TRANSPORT_ITEM):
+//   - space 0: Transcendent Stone transfer of Space 0 equipment into the shared Account Vault (space 0x0c)
+//   - space 1: 590704239 (Transcendent Stone [Avatar]) moving an Avatar from Space 1 into the Account Vault
+//   - space 2: TransAndReseal window transfer of Space 0 equipment directly to another character on the account
 func (w *worldSession) handleCargoTransportItem(p, rawFrame []byte) ([]outboundPacket, uint16, error) {
+	return w.handleCargoTransportItemWithEvent(p, rawFrame, nil)
+}
+
+func (w *worldSession) handleCargoTransportItemWithEvent(p, rawFrame []byte, event func(map[string]any)) ([]outboundPacket, uint16, error) {
 	req, err := protocol.DecodeCargoTransportItem(p)
 	if err != nil {
 		return nil, 0x13, err
 	}
-	if req.TargetSpace != 1 {
-		return nil, 0x13, fmt.Errorf("unsupported cargo transport target space %d", req.TargetSpace)
+	switch req.TargetSpace {
+	case 0:
+		return w.handleCargoTransportEquipment(req, rawFrame)
+	case 1:
+		// handled below
+	case 2:
+		return w.handleTransAndResealTransfer(req, rawFrame, event)
+	default:
+		return nil, 0x11, fmt.Errorf("unsupported cargo transport target space %d", req.TargetSpace)
 	}
 	if w == nil || w.vaults == nil || w.role.ID == 0 {
 		return nil, 0x11, fmt.Errorf("vault service unavailable")
@@ -520,6 +532,212 @@ func (w *worldSession) handleCargoTransportItem(p, rawFrame []byte) ([]outboundP
 		{"cargo_transport_account_vault_restored", 0, 13, accVaultInv},
 		{"cargo_transport_ack", 1, protocol.CmdCargoTransportItem, protocol.CargoTransportItemSuccess(
 			req.StoneSlot, req.TargetSlot, rec.RemainingStoneCount, rec.DestVaultSlot, req.TargetSpace,
+		)},
+	}
+	return plan, 0, nil
+}
+
+func (w *worldSession) handleCargoTransportEquipment(req protocol.CargoTransportItemRequest, rawFrame []byte) ([]outboundPacket, uint16, error) {
+	if w == nil || w.vaults == nil || w.role.ID == 0 {
+		return nil, 0x11, fmt.Errorf("vault service unavailable")
+	}
+	frameHash := sha256.Sum256(rawFrame)
+	eventKey := fmt.Sprintf("cargo-transport-eq:%d:%x", w.role.ID, frameHash[:12])
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	saved, rec, _, err := w.vaults.TransportEquipmentToAccountVault(ctx, w.role, eventKey, req.StoneSlot, req.TargetSlot)
+	if err != nil {
+		var ctErr inventory.CargoTransportError
+		if errors.As(err, &ctErr) {
+			return nil, ctErr.Code, err
+		}
+		return nil, 0x11, err
+	}
+	saved.WireID = w.role.WireID
+	w.role = saved
+
+	bagAfter, err := inventory.ReadBag(saved.State)
+	if err != nil {
+		return nil, 0x11, err
+	}
+	rows := [][protocol.CurrentItemRecordSize]byte{space0RowFromBag(bagAfter, req.TargetSlot)}
+	if req.StoneSlot != req.TargetSlot {
+		rows = append(rows, space0RowFromBag(bagAfter, req.StoneSlot))
+	}
+	upd0, err := protocol.US224InventoryUpdate(rows)
+	if err != nil {
+		return nil, 0x11, err
+	}
+	accVaultInv, err := w.vaults.AccountVaultRestorePayload(ctx, w.role.AccountID)
+	if err != nil {
+		return nil, 0x11, err
+	}
+	// ACK 549 must precede NOTI 14 because the client handler (0x1435ff366)
+	// looks up the equipment at targetSlot in the bag before moving it to space 0x0c.
+	plan := []outboundPacket{
+		{"cargo_transport_ack", 1, protocol.CmdCargoTransportItem, protocol.CargoTransportItemSuccess(
+			req.StoneSlot, req.TargetSlot, rec.RemainingStoneCount, rec.DestVaultSlot, 0,
+		)},
+		{"cargo_transport_equipment_updated", 0, 14, upd0},
+		{"cargo_transport_account_vault_restored", 0, 13, accVaultInv},
+	}
+	return plan, 0, nil
+}
+
+type equipTransferReceipt struct {
+	TargetID   int64  `json:"target_id"`
+	TargetName string `json:"target_name"`
+	Template   uint32 `json:"template"`
+	DestSlot   uint16 `json:"dest_slot"`
+}
+
+func (w *worldSession) handleTransAndResealTransfer(req protocol.CargoTransportItemRequest, rawFrame []byte, event func(map[string]any)) ([]outboundPacket, uint16, error) {
+	if w == nil || w.characters == nil || w.characters.Store == nil || w.role.ID == 0 {
+		return nil, 0x11, fmt.Errorf("character storage unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	roles, err := w.characters.Store.Characters(ctx, w.account)
+	if err != nil {
+		return nil, 0x11, err
+	}
+	if uint64(req.TargetArg) >= uint64(len(roles)) {
+		return nil, 0x11, fmt.Errorf("target character index %d out of range (%d)", req.TargetArg, len(roles))
+	}
+	target := roles[req.TargetArg]
+	if target.ID == w.role.ID || target.AccountID != w.account {
+		return nil, 0x11, fmt.Errorf("invalid target character for equipment transfer")
+	}
+
+	var eqSpan [2]uint16
+	if w.loot != nil {
+		eqSpan = w.loot.BagRules.EquipmentSlots
+	}
+	if eqSpan[0] == 0 || eqSpan[1] < eqSpan[0] {
+		eqSpan = [2]uint16{9, 64}
+	}
+
+	frameHash := sha256.Sum256(rawFrame)
+	eventKey := fmt.Sprintf("equip-transfer:%d:%x", w.role.ID, frameHash[:12])
+	var rec equipTransferReceipt
+	fromSaved, _, applied, err := w.characters.Store.CommitCharacterTransfer(
+		ctx,
+		w.account,
+		w.role.ID,
+		target.ID,
+		w.role.ConfigVersion,
+		eventKey,
+		"US224-transandreseal-transfer-v1",
+		func(from, to storage.Character) (json.RawMessage, json.RawMessage, json.RawMessage, error) {
+			fromBag, err := inventory.ReadBag(from.State)
+			if err != nil {
+				return nil, nil, nil, inventory.CargoTransportError{Code: 0x11, Msg: err.Error()}
+			}
+			toBag, err := inventory.ReadBag(to.State)
+			if err != nil {
+				return nil, nil, nil, inventory.CargoTransportError{Code: 0x11, Msg: err.Error()}
+			}
+			eqIdx := -1
+			for i := range fromBag.Equipment {
+				if fromBag.Equipment[i].Slot == req.TargetSlot {
+					eqIdx = i
+					break
+				}
+			}
+			if eqIdx < 0 {
+				return nil, nil, nil, inventory.CargoTransportError{Code: 0x11, Msg: fmt.Sprintf("equipment missing at slot %d", req.TargetSlot)}
+			}
+			eq := fromBag.Equipment[eqIdx]
+			if eq.ItemLock != 0 {
+				return nil, nil, nil, inventory.CargoTransportError{Code: 0xd6, Msg: "locked equipment cannot be transferred"}
+			}
+			occupied := make(map[uint16]bool, len(toBag.Items)+len(toBag.Equipment))
+			for _, it := range toBag.Items {
+				occupied[it.Slot] = true
+			}
+			for _, it := range toBag.Equipment {
+				occupied[it.Slot] = true
+			}
+			destSlot := uint16(0xffff)
+			for slot := eqSpan[0]; slot <= eqSpan[1]; slot++ {
+				if !occupied[slot] {
+					destSlot = slot
+					break
+				}
+			}
+			if destSlot == 0xffff {
+				return nil, nil, nil, inventory.CargoTransportError{Code: 0x04, Msg: "target character equipment bag is full"}
+			}
+			moved := eq
+			moved.Slot = destSlot
+			moved.MagicSeal = eq.MagicSeal.Clone()
+			if eq.EmblemSockets != nil {
+				emb := *eq.EmblemSockets
+				moved.EmblemSockets = &emb
+			}
+			fromBag.Equipment = append([]inventory.BagEquipment(nil), fromBag.Equipment...)
+			fromBag.Equipment = append(fromBag.Equipment[:eqIdx], fromBag.Equipment[eqIdx+1:]...)
+			toBag.Equipment = append([]inventory.BagEquipment(nil), toBag.Equipment...)
+			toBag.Equipment = append(toBag.Equipment, moved)
+
+			fromState, err := inventory.SaveBag(from.State, fromBag)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			toState, err := inventory.SaveBag(to.State, toBag)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			rec = equipTransferReceipt{
+				TargetID:   to.ID,
+				TargetName: to.Name,
+				Template:   eq.Template,
+				DestSlot:   destSlot,
+			}
+			raw, err := json.Marshal(rec)
+			return fromState, toState, raw, err
+		},
+	)
+	if err != nil {
+		var ctErr inventory.CargoTransportError
+		if errors.As(err, &ctErr) {
+			return nil, ctErr.Code, err
+		}
+		return nil, 0x11, err
+	}
+	if !applied {
+		if prior, rerr := w.characters.Store.CharacterEventReceipt(ctx, w.account, w.role.ID, eventKey); rerr == nil && len(prior) > 0 {
+			_ = json.Unmarshal(prior, &rec)
+		}
+	}
+	fromSaved.WireID = w.role.WireID
+	w.role = fromSaved
+
+	bagAfter, err := inventory.ReadBag(fromSaved.State)
+	if err != nil {
+		return nil, 0x11, err
+	}
+	upd0, err := protocol.US224InventoryUpdate([][protocol.CurrentItemRecordSize]byte{space0RowFromBag(bagAfter, req.TargetSlot)})
+	if err != nil {
+		return nil, 0x11, err
+	}
+	if event != nil {
+		event(map[string]any{
+			"kind":         "equipment_transfer_committed",
+			"character_id": w.role.ID,
+			"target_id":    rec.TargetID,
+			"target_name":  rec.TargetName,
+			"template":     rec.Template,
+			"dest_slot":    rec.DestSlot,
+			"applied":      applied,
+		})
+	}
+	plan := []outboundPacket{
+		{"equipment_transfer_source_updated", 0, 14, upd0},
+		{"cargo_transport_ack", 1, protocol.CmdCargoTransportItem, protocol.CargoTransportItemSuccess(
+			0, req.TargetSlot, 0, 0, 2,
 		)},
 	}
 	return plan, 0, nil

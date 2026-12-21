@@ -3623,10 +3623,31 @@ func main() {
 					event(map[string]any{"kind": "cargo_transport_rejected", "reason": "checksum failed"})
 					continue
 				}
-				plan, errCode, e := worldState.handleCargoTransportItem(plaintext, frame.Raw)
+				plan, errCode, e := worldState.handleCargoTransportItemWithEvent(plaintext, frame.Raw, event)
 				if e != nil {
 					event(map[string]any{"kind": "cargo_transport_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
 					if e = sendPayload(1, protocol.CmdCargoTransportItem, protocol.CargoTransportItemRefused(errCode)); e != nil {
+						return
+					}
+					continue
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdResetItemAttr {
+				if !verified {
+					event(map[string]any{"kind": "reset_item_attr_rejected", "reason": "checksum failed"})
+					continue
+				}
+				plan, errCode, e := worldState.handleResetItemAttr(plaintext, frame.Raw)
+				if e != nil {
+					event(map[string]any{"kind": "reset_item_attr_refused", "character_id": worldState.role.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, protocol.CmdResetItemAttr, protocol.ResetItemAttrRefused(errCode)); e != nil {
 						return
 					}
 					continue

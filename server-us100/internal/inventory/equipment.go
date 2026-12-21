@@ -363,6 +363,8 @@ type BagEquipment struct {
 	FlagGems                [protocol.FlagGemSocketCount]uint32 `json:"flag_gems,omitempty"`
 	EmblemSockets           *protocol.AvatarEmblemSockets       `json:"emblem_sockets,omitempty"`
 	MagicSeal               *MagicSealState                     `json:"magic_seal,omitempty"`
+	Sealed                  bool                                `json:"sealed,omitempty"`
+	ResealCount             byte                                `json:"reseal_count,omitempty"`
 	SortLocked              bool                                `json:"sort_locked,omitempty"`
 	ItemLock                byte                                `json:"item_lock,omitempty"`
 	UnlockAt                int64                               `json:"unlock_at,omitempty"`
@@ -534,6 +536,9 @@ func EquipmentRow(i BagEquipment) [protocol.CurrentItemRecordSize]byte {
 	r := protocol.OrdinaryItem(i.Slot, i.Template, i.CreatureID)
 	r[10] = i.EffectiveUpgrade()
 	binary.LittleEndian.PutUint16(r[11:], i.Durability)
+	if i.Sealed {
+		r[protocol.EquipmentSealedRowOffset] = 1
+	}
 	if i.EnchantCard != 0 {
 		binary.LittleEndian.PutUint32(r[protocol.EnchantCardRowOffset:], i.EnchantCard)
 		r[protocol.EnchantUpgradeRowOffset] = i.EnchantUpgrade

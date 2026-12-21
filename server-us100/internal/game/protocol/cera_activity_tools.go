@@ -146,7 +146,7 @@ func TransformationItemRefused(code uint16) []byte {
 
 // CargoTransportItemRequest is CMD 549 (0x225, senders 0x1425d9546 / 0x143603467):
 //
-//	u16 stoneSlot, u16 targetSlot, u8 targetSpace (0=Bag, 1=Avatar, 2=Grandis), u32 targetArg.
+//	u16 stoneSlot, u16 targetSlot, u8 targetSpace (0=bag equipment->account vault, 1=avatar/creature, 2=TransAndReseal transfer to roster index), u32 targetArg.
 type CargoTransportItemRequest struct {
 	StoneSlot   uint16
 	TargetSlot  uint16

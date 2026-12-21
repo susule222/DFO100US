@@ -644,6 +644,9 @@ func (s *WearService) moveOrdinary(role storage.Character, r protocol.ItemMoveRe
 		if item != nil {
 			v := *item
 			v.Slot = slot
+			if list == 3 {
+				v.Sealed = false
+			}
 			kept = append(kept, v)
 		}
 		*rows = kept
