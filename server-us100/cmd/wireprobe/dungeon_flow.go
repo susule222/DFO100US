@@ -88,6 +88,27 @@ func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket,
 		}
 		return plan, nil
 	}
+	// Post-tournament reward/end screen (CNTournamentModule state 11) sends
+	// CMD 15 with u32=0 (select another dungeon) or u32=dungeonID (retry).
+	if w.activeDungeon != nil && w.activeDungeon.Definition.Tournament && (requested == 0 || requested == w.activeDungeon.Definition.ID) {
+		if e = w.checkTownGate(); e != nil {
+			return nil, e
+		}
+		w.activeDungeon = nil
+		w.activeDungeonCatalog = nil
+		w.drops = nil
+		w.deathSent = nil
+		w.completionSent = false
+		w.resultSent = false
+		w.tournamentReward = nil
+		w.resetCards()
+		leadReset := w.ensurePlayerIsAIPartyLeaderPlan()
+		plan := w.enterSelectPlan()
+		if len(leadReset) > 0 {
+			return append(leadReset, plan...), nil
+		}
+		return plan, nil
+	}
 	// The town gate sends zero. The client's own tutorial sender (146cce650)
 	// supplies a source dungeon ID instead; accept that only when it is this
 	// character's own starting route and the route is still owed.
@@ -752,7 +773,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		return nil, nil, e
 	}
 	var campfirePackets []outboundPacket
-	if r.ID != catalog.PoongjinTrainingRoomID {
+	if r.ID != catalog.PoongjinTrainingRoomID && !s.Definition.Tournament {
 		if s.HellMode {
 			s.AssignHellParty(seed)
 		} else if ev := w.eventPolicy(); ev.HellParty.Enabled {
@@ -764,14 +785,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	w.setTownAIView(false, 0, 0)
 	w.clearDisguiseState()
 	w.dungeonStatusSynced = false
-	isHellStart := s.NeedsHellPillar()
-	if isHellStart {
-		s.EnsureHellPartyWave(seed)
-	}
-	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, IsHellRoom: isHellStart, Monsters: w.appendAIAlliesForRoomWithContext(s.Monsters, 1, s.Definition.BasisLevel)})
-	if e != nil {
-		return nil, nil, e
-	}
+	w.tournamentReward = nil
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
 	if w.soloPartyBootstrap || w.hasAIParty() {
 		party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
@@ -804,15 +818,52 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		}}
 	}
 	plan = append(plan, dailyLimitPackets...)
-	var eventObjects []protocol.DungeonEventObject
-	if s.CampfireSpawned {
-		eventObjects = []protocol.DungeonEventObject{{ObjectIndex: campfireEmberTemplate, Room: s.Maze.Start}}
+	if s.Definition.Tournament {
+		var rounds [4][]protocol.TournamentRoundEnemy
+		for i := 0; i < 4; i++ {
+			rounds[i] = []protocol.TournamentRoundEnemy{s.TournamentRounds[i]}
+		}
+		tInfo, terr := protocol.TournamentInfo(protocol.TournamentInfoState{
+			DungeonID:  r.ID,
+			Difficulty: r.Difficulty,
+			TeamSize:   1,
+			Bracket:    s.TournamentBracket,
+			Rounds:     rounds,
+		})
+		if terr != nil {
+			return nil, nil, terr
+		}
+		tMap, terr := protocol.TournamentMapInfo(protocol.TournamentMapInfoState{
+			Position: s.Maze.Start,
+			Seed:     seed,
+			Map:      s.Room.Map,
+		})
+		if terr != nil {
+			return nil, nil, terr
+		}
+		plan = append(plan,
+			outboundPacket{"tournament_info_sent", 0, protocol.NotiTournamentInfo, tInfo},
+			outboundPacket{"tournament_map_info_sent", 0, protocol.NotiTournamentMapInfo, tMap},
+		)
+	} else {
+		isHellStart := s.NeedsHellPillar()
+		if isHellStart {
+			s.EnsureHellPartyWave(seed)
+		}
+		start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, IsHellRoom: isHellStart, Monsters: w.appendAIAlliesForRoomWithContext(s.Monsters, 1, s.Definition.BasisLevel)})
+		if e != nil {
+			return nil, nil, e
+		}
+		var eventObjects []protocol.DungeonEventObject
+		if s.CampfireSpawned {
+			eventObjects = []protocol.DungeonEventObject{{ObjectIndex: campfireEmberTemplate, Room: s.Maze.Start}}
+		}
+		plan = append(plan, []outboundPacket{
+			{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss, HasRandomHell: s.HasHellRoom, RandomHell: s.HellRoom, EventObjects: eventObjects})},
+			{"dungeon_start_map_sent", 0, 29, start},
+		}...)
+		plan = append(plan, campfirePackets...)
 	}
-	plan = append(plan, []outboundPacket{
-		{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss, HasRandomHell: s.HasHellRoom, RandomHell: s.HellRoom, EventObjects: eventObjects})},
-		{"dungeon_start_map_sent", 0, 29, start},
-	}...)
-	plan = append(plan, campfirePackets...)
 	if selectCat != w.dungeons {
 		w.activeDungeonCatalog = selectCat
 	} else {
@@ -928,6 +979,7 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	w.stopWisdomNativeArcadeTap()
 	w.wisdomEntryPermit, w.wisdomEntryRun = wisdomEntryPermit{}, ""
 	w.wisdomTerminalPickup, w.wisdomTerminalArcade = nil, nil
+	w.tournamentReward = nil
 	plan := []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}}
 	plan = append(plan, aiInfos...)
 	plan = append(plan, outboundPacket{"dungeon_return_users", 0, 24, area})
@@ -1199,7 +1251,7 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 				}
 			}
 		}
-		if w.loot != nil && !unowned && hasSourceMonster && !w.nativeSpacetimeRun() {
+		if w.loot != nil && !unowned && hasSourceMonster && !w.nativeSpacetimeRun() && !w.activeDungeon.Definition.Tournament {
 			if w.drops == nil || w.drops.Run != w.activeDungeon.RunID {
 				if w.nativeHalloweenRun() {
 					w.drops, e = w.halloweenLootSession()
@@ -1373,16 +1425,24 @@ func (w *worldSession) completeDungeon() ([]outboundPacket, error) {
 			plan = append(plan, more...)
 		}
 	}
-	// Normal bosses require a matching target acknowledgment. The scripted
-	// Lorien finale has no boss entity; do not invent one for the client.
-	if target := w.activeDungeon.CompletionTarget(); target != 0 {
-		body, err := protocol.BossCheckConfirmed(target)
+	if w.activeDungeon.Definition.Tournament {
+		rewardPkt, err := w.tournamentClearRewardPacket()
 		if err != nil {
 			return nil, err
 		}
-		plan = append(plan, outboundPacket{"boss_check_confirmed", 0, 115, body})
+		plan = append(plan, rewardPkt)
+	} else {
+		// Normal bosses require a matching target acknowledgment. The scripted
+		// Lorien finale has no boss entity; do not invent one for the client.
+		if target := w.activeDungeon.CompletionTarget(); target != 0 {
+			body, err := protocol.BossCheckConfirmed(target)
+			if err != nil {
+				return nil, err
+			}
+			plan = append(plan, outboundPacket{"boss_check_confirmed", 0, 115, body})
+		}
+		plan = append(plan, outboundPacket{"dungeon_clear_enabled", 0, 31, protocol.DungeonClearEnabled()})
 	}
-	plan = append(plan, outboundPacket{"dungeon_clear_enabled", 0, 31, protocol.DungeonClearEnabled()})
 	if w.activeDungeon != nil {
 		plan = append(plan, w.checkTitleBookAfterDungeonClear(w.activeDungeon.Definition.ID)...)
 	}

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"dfolan/internal/catalog"
 	"dfolan/internal/game/protocol"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"sort"
@@ -39,6 +40,8 @@ type Session struct {
 	NextPassiveSeq          uint16
 	CampfireSpawned         bool
 	EventMonsterPosCount    int
+	TournamentBracket       [4][]protocol.TournamentBracketSlot
+	TournamentRounds        [4]protocol.TournamentRoundEnemy
 	completionTarget        uint16
 	completed               bool
 }
@@ -199,7 +202,18 @@ func newSession(c catalog.DungeonCatalog, d catalog.DungeonDefinition, chosen ca
 	if !ok {
 		return nil, fmt.Errorf("start map not imported")
 	}
-	monsters, e := fixedMonsters(script, d.BasisLevel)
+	var monsters []protocol.DungeonMonster
+	var e error
+	if d.Tournament {
+		if pool, isAPC := ParseTournamentEnemies(script); len(pool) > 0 {
+			seed := binary.LittleEndian.Uint32(run[:4])
+			s.TournamentBracket, s.TournamentRounds, monsters = BuildTournamentLineup(pool, isAPC, d.BasisLevel, seed)
+		} else {
+			monsters, e = fixedMonsters(script, d.BasisLevel)
+		}
+	} else {
+		monsters, e = fixedMonsters(script, d.BasisLevel)
+	}
 	if e != nil {
 		return nil, e
 	}

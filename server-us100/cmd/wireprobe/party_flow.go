@@ -451,6 +451,7 @@ func (w *worldSession) appendAIAlliesForRoom(monsters []protocol.DungeonMonster)
 }
 
 func (w *worldSession) appendAIAlliesForRoomWithContext(monsters []protocol.DungeonMonster, entryDir int, basisLevel uint32) []protocol.DungeonMonster {
+	_ = entryDir
 	if w == nil {
 		return monsters
 	}
@@ -472,87 +473,8 @@ func (w *worldSession) appendAIAlliesForRoomWithContext(monsters []protocol.Dung
 	copy(out, monsters)
 	st.allies = make(map[uint16]uint16, len(st.party))
 
-	// Fan out AI allies across safe entry-side SourceIndex slots matching the
-	// entry direction instead of stacking all party APCs onto bosses or X<0 dummies.
-	type slotAnchor struct {
-		source uint32
-		spawnX int32
-		isBoss bool
-	}
-	seenSource := make(map[uint32]bool, len(monsters))
-	var normalSafe, allSafe, allAnchors []slotAnchor
-	for _, m := range monsters {
-		if m.SpecialPassiveObject || seenSource[m.SourceIndex] {
-			continue
-		}
-		seenSource[m.SourceIndex] = true
-		a := slotAnchor{
-			source: m.SourceIndex,
-			spawnX: m.SpawnX,
-			isBoss: protocol.IsBossRank(m.Rank),
-		}
-		allAnchors = append(allAnchors, a)
-		if a.spawnX >= 0 {
-			allSafe = append(allSafe, a)
-			if !a.isBoss {
-				normalSafe = append(normalSafe, a)
-			}
-		}
-	}
-	anchors := normalSafe
-	if len(anchors) == 0 {
-		anchors = allSafe
-	}
-	if len(anchors) == 0 {
-		anchors = allAnchors
-	}
-	if len(anchors) > 1 {
-		midX := int32(0)
-		if entryDir == 0 {
-			minX, maxX := anchors[0].spawnX, anchors[0].spawnX
-			for _, a := range anchors[1:] {
-				if a.spawnX < minX {
-					minX = a.spawnX
-				}
-				if a.spawnX > maxX {
-					maxX = a.spawnX
-				}
-			}
-			midX = (minX + maxX) / 2
-		}
-		absDiff := func(a, b int32) int32 {
-			if a >= b {
-				return a - b
-			}
-			return b - a
-		}
-		for i := 0; i < len(anchors); i++ {
-			for j := i + 1; j < len(anchors); j++ {
-				swap := false
-				switch {
-				case entryDir > 0:
-					swap = anchors[j].spawnX < anchors[i].spawnX
-				case entryDir < 0:
-					swap = anchors[j].spawnX > anchors[i].spawnX
-				default:
-					di := absDiff(anchors[i].spawnX, midX)
-					dj := absDiff(anchors[j].spawnX, midX)
-					swap = dj < di || (dj == di && anchors[j].spawnX < anchors[i].spawnX)
-				}
-				if !swap && anchors[j].spawnX == anchors[i].spawnX && anchors[j].source < anchors[i].source {
-					swap = true
-				}
-				if swap {
-					anchors[i], anchors[j] = anchors[j], anchors[i]
-				}
-			}
-		}
-	}
-
-	var pickedX []int32
-	usedAnchorIdx := make(map[int]bool, len(st.party))
 	nextEntity := uint16(40001)
-	for idx, aid := range st.party {
+	for _, aid := range st.party {
 		for used[nextEntity] || nextEntity == 0 || nextEntity == 65535 {
 			nextEntity++
 		}
@@ -576,48 +498,10 @@ func (w *worldSession) appendAIAlliesForRoomWithContext(monsters []protocol.Dung
 			}
 			level = byte(capped)
 		}
-		srcIdx := uint32(idx)
-		if len(anchors) > 0 {
-			chosenIdx := -1
-			for aIdx, a := range anchors {
-				if usedAnchorIdx[aIdx] {
-					continue
-				}
-				farEnough := true
-				for _, px := range pickedX {
-					diff := a.spawnX - px
-					if diff < 0 {
-						diff = -diff
-					}
-					if diff < 50 {
-						farEnough = false
-						break
-					}
-				}
-				if farEnough {
-					chosenIdx = aIdx
-					break
-				}
-			}
-			if chosenIdx < 0 {
-				for aIdx := range anchors {
-					if !usedAnchorIdx[aIdx] {
-						chosenIdx = aIdx
-						break
-					}
-				}
-			}
-			if chosenIdx < 0 {
-				chosenIdx = idx % len(anchors)
-			}
-			usedAnchorIdx[chosenIdx] = true
-			srcIdx = anchors[chosenIdx].source
-			pickedX = append(pickedX, anchors[chosenIdx].spawnX)
-		}
 		st.allies[nextEntity] = aid
 		out = append(out, protocol.DungeonMonster{
 			Entity:      nextEntity,
-			SourceIndex: srcIdx,
+			SourceIndex: protocol.DynamicAIAllySourceIndex,
 			Level:       level,
 			Template:    tmpl,
 			Rank:        5, // CAICharacter normal APC

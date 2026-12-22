@@ -394,12 +394,13 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 	var allyEntities []uint16
 	for idx := baseCount; idx < gotCount; idx++ {
 		off := 19 + idx*25
+		srcIdx := binary.LittleEndian.Uint32(noti29Payload[off+5 : off+9])
 		ent := binary.LittleEndian.Uint16(noti29Payload[off+9 : off+11])
 		rank := noti29Payload[off+16]
 		team := binary.LittleEndian.Uint32(noti29Payload[off+20 : off+24])
 		canPass := noti29Payload[off+24]
-		if rank != 5 || team != 0 || canPass != 1 {
-			t.Fatalf("AI ally row %d invalid: rank=%d team=%d canPass=%d", idx, rank, team, canPass)
+		if srcIdx != protocol.DynamicAIAllySourceIndex || rank != 5 || team != 0 || canPass != 1 {
+			t.Fatalf("AI ally row %d invalid: source=%d rank=%d team=%d canPass=%d", idx, srcIdx, rank, team, canPass)
 		}
 		allyEntities = append(allyEntities, ent)
 	}
@@ -458,8 +459,19 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 			next29 = pkt.Payload
 		}
 	}
-	if int(next29[18]) != len(nextRun.LivingMonsters())+3 {
-		t.Fatalf("next room NOTI 29 monster count = %d, want %d", next29[18], len(nextRun.LivingMonsters())+3)
+	nextBase := len(nextRun.LivingMonsters())
+	if int(next29[18]) != nextBase+3 {
+		t.Fatalf("next room NOTI 29 monster count = %d, want %d", next29[18], nextBase+3)
+	}
+	for idx := nextBase; idx < int(next29[18]); idx++ {
+		off := 19 + idx*25
+		srcIdx := binary.LittleEndian.Uint32(next29[off+5 : off+9])
+		rank := next29[off+16]
+		team := binary.LittleEndian.Uint32(next29[off+20 : off+24])
+		canPass := next29[off+24]
+		if srcIdx != protocol.DynamicAIAllySourceIndex || rank != 5 || team != 0 || canPass != 1 {
+			t.Fatalf("next room AI ally row %d invalid: source=%d rank=%d team=%d canPass=%d", idx, srcIdx, rank, team, canPass)
+		}
 	}
 
 	// 7. Leaving dungeon restores Town AI (NOTI 2 before NOTI 24), NOTI 9, and NOTI 11.
@@ -679,7 +691,7 @@ func TestTownAIPlayerLikeMovementAndDungeonAllies(t *testing.T) {
 		t.Fatal("expected party AI to emit clean stop frame (motion=1) upon reaching player formation")
 	}
 
-	// Verify appendAIAlliesForRoom distributes SourceIndex near entry side sorted by SpawnX.
+	// Verify appendAIAlliesForRoom emits dynamic SourceIndex=10000 with distinct Entity IDs.
 	w := &worldSession{}
 	st := w.aiState()
 	st.townAI = mgr
@@ -692,8 +704,11 @@ func TestTownAIPlayerLikeMovementAndDungeonAllies(t *testing.T) {
 	if len(roomMonsters) != 5 {
 		t.Fatalf("roomMonsters len = %d, want 5", len(roomMonsters))
 	}
-	if roomMonsters[3].SourceIndex != 1 || roomMonsters[4].SourceIndex != 3 {
-		t.Fatalf("unexpected ally SourceIndices: [%d, %d], want [1, 3]", roomMonsters[3].SourceIndex, roomMonsters[4].SourceIndex)
+	if roomMonsters[3].SourceIndex != protocol.DynamicAIAllySourceIndex || roomMonsters[4].SourceIndex != protocol.DynamicAIAllySourceIndex {
+		t.Fatalf("unexpected ally SourceIndices: [%d, %d], want [%d, %d]", roomMonsters[3].SourceIndex, roomMonsters[4].SourceIndex, protocol.DynamicAIAllySourceIndex, protocol.DynamicAIAllySourceIndex)
+	}
+	if roomMonsters[3].Entity == roomMonsters[4].Entity {
+		t.Fatalf("expected distinct ally Entity IDs, both=%d", roomMonsters[3].Entity)
 	}
 	if roomMonsters[3].Template == 418 || roomMonsters[4].Template == 418 {
 		t.Fatalf("expected upgraded Master/agile AIC template instead of 418, got %d / %d", roomMonsters[3].Template, roomMonsters[4].Template)
@@ -820,7 +835,7 @@ func TestTownAIPathfindingSpacingPOIsAndDirectionalAllies(t *testing.T) {
 		t.Fatalf("expected party follower to trail behind (+X) when player moves left, got TargetX=%d pkts=%d", follower.TargetX, len(followLeft))
 	}
 
-	// 5. Directional dungeon ally spawning: East entry picks highest non-negative non-boss SpawnX and applies BasisLevel floor.
+	// 5. Dynamic dungeon ally spawning: always uses SourceIndex=10000 (including empty rooms) and applies BasisLevel floor.
 	lowAlly := pop[1]
 	lowAlly.Level = 20
 	w := &worldSession{}
@@ -828,11 +843,11 @@ func TestTownAIPathfindingSpacingPOIsAndDirectionalAllies(t *testing.T) {
 	st.townAI = mgr
 	st.party = []uint16{lowAlly.ActorID, pop[2].ActorID}
 	roomMonsters := []protocol.DungeonMonster{
-		{Entity: 100, SourceIndex: 0, Rank: 3, SpawnX: -155}, // off-screen dummy boss (must be skipped)
+		{Entity: 100, SourceIndex: 0, Rank: 3, SpawnX: -155},
 		{Entity: 101, SourceIndex: 1, Rank: 0, SpawnX: 120},
 		{Entity: 102, SourceIndex: 2, Rank: 0, SpawnX: 480},
 		{Entity: 103, SourceIndex: 3, Rank: 0, SpawnX: 620},
-		{Entity: 104, SourceIndex: 4, Rank: 3, SpawnX: 700}, // boss anchor (normal anchors preferred)
+		{Entity: 104, SourceIndex: 4, Rank: 3, SpawnX: 700},
 	}
 	spawnedEast := w.appendAIAlliesForRoomWithContext(roomMonsters, -1, 55)
 	if len(spawnedEast) != len(roomMonsters)+2 {
@@ -840,11 +855,20 @@ func TestTownAIPathfindingSpacingPOIsAndDirectionalAllies(t *testing.T) {
 	}
 	ally0 := spawnedEast[len(roomMonsters)]
 	ally1 := spawnedEast[len(roomMonsters)+1]
-	if ally0.SourceIndex != 3 || ally1.SourceIndex != 2 {
-		t.Fatalf("East-entry ally SourceIndices = [%d, %d], want [3 (x=620), 2 (x=480)]", ally0.SourceIndex, ally1.SourceIndex)
+	if ally0.SourceIndex != protocol.DynamicAIAllySourceIndex || ally1.SourceIndex != protocol.DynamicAIAllySourceIndex {
+		t.Fatalf("ally SourceIndices = [%d, %d], want [%d, %d]", ally0.SourceIndex, ally1.SourceIndex, protocol.DynamicAIAllySourceIndex, protocol.DynamicAIAllySourceIndex)
 	}
 	if ally0.Level != 55 {
 		t.Fatalf("Lv.20 ally scaled level = %d, want basisLevel 55", ally0.Level)
+	}
+	emptyRoom := w.appendAIAlliesForRoomWithContext(nil, 1, 70)
+	if len(emptyRoom) != 2 {
+		t.Fatalf("emptyRoom ally count = %d, want 2", len(emptyRoom))
+	}
+	for i, ally := range emptyRoom {
+		if ally.SourceIndex != protocol.DynamicAIAllySourceIndex || ally.Rank != 5 || ally.Team != 0 || !ally.CanPass {
+			t.Fatalf("emptyRoom ally %d invalid: %+v", i, ally)
+		}
 	}
 }
 

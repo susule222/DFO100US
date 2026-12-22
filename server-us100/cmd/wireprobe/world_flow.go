@@ -49,6 +49,7 @@ type worldSession struct {
 	dungeonStatusSynced       bool
 	completionSent            bool
 	resultSent                bool
+	tournamentReward          *tournamentRewardState
 	pendingAppearanceSync     bool
 	cardPlan                  *loot.CardPlan
 	cardScrolled              bool
@@ -289,6 +290,7 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 	w.selectingDungeon = false
 	w.completionSent = false
 	w.resultSent = false
+	w.tournamentReward = nil
 	w.resetCards()
 	w.answeredQuests = nil
 	w.drops = nil

@@ -4072,7 +4072,7 @@ func main() {
 				event(map[string]any{"kind": "client_overflow_info", "id": frame.ID, "verified": verified, "character_id": worldState.role.ID, "plain_hex": hex.EncodeToString(plaintext)})
 				continue
 			}
-			if worldState != nil && bootstrapped && (frame.ID == 16 || frame.ID == 37 || frame.ID == 39 || frame.ID == 42 || frame.ID == 43 || frame.ID == 45 || frame.ID == 46 || frame.ID == 69 || frame.ID == 70 || frame.ID == 71 || frame.ID == 72 || frame.ID == 117 || frame.ID == 132 || frame.ID == 475) {
+			if worldState != nil && bootstrapped && (frame.ID == 16 || frame.ID == 37 || frame.ID == 39 || frame.ID == 42 || frame.ID == 43 || frame.ID == 45 || frame.ID == 46 || frame.ID == 69 || frame.ID == 70 || frame.ID == 71 || frame.ID == 72 || frame.ID == 117 || frame.ID == 132 || frame.ID == 475 || frame.ID == protocol.CmdTournamentRewardSelectState || frame.ID == protocol.CmdTournamentRewardSelect) {
 				if !verified {
 					event(map[string]any{"kind": "dungeon_request_rejected", "id": frame.ID, "reason": "checksum failed"})
 					continue
@@ -4105,6 +4105,10 @@ func main() {
 					pending, plan, e = worldState.settlementExit(plaintext)
 				case 132:
 					plan, e = worldState.returnFromDungeonSelection(plaintext)
+				case protocol.CmdTournamentRewardSelectState:
+					plan, e = worldState.tournamentRewardSelectState(plaintext)
+				case protocol.CmdTournamentRewardSelect:
+					plan, e = worldState.tournamentRewardSelect(plaintext)
 				case 42:
 					if len(plaintext) != 0 {
 						e = fmt.Errorf("unexpected give-up body")
@@ -4185,7 +4189,13 @@ func main() {
 					}
 					// CMD39 failure reads a monster u16; NOTI132 has no generic
 					// command refusal. Never send the generic error shape there.
-					if frame.ID == 39 || frame.ID == 46 || frame.ID == 117 || frame.ID == 132 || frame.ID == 475 {
+					if frame.ID == 39 || frame.ID == 46 || frame.ID == 117 || frame.ID == 132 || frame.ID == 475 || frame.ID == protocol.CmdTournamentRewardSelectState {
+						continue
+					}
+					if frame.ID == protocol.CmdTournamentRewardSelect {
+						if sendPayload(1, protocol.CmdTournamentRewardSelect, []byte{0}) != nil {
+							return
+						}
 						continue
 					}
 					if e = sendPayload(1, frame.ID, protocol.Refusal(4)); e != nil {
@@ -4209,6 +4219,7 @@ func main() {
 					if frame.ID == 16 || frame.ID == 72 {
 						worldState.deathSent = map[uint16]bool{}
 						worldState.drops = nil
+						worldState.tournamentReward = nil
 						worldState.resetCards()
 					}
 					worldState.activeDungeon = pending
@@ -4266,7 +4277,7 @@ func main() {
 							event(map[string]any{"kind": "drop_rules_pending", "entity": entity, "rules": worldState.drops.Skipped[entity]})
 						}
 					}
-					if p.Name == "dungeon_clear_enabled" {
+					if p.Name == "dungeon_clear_enabled" || p.Name == "tournament_clear_reward" {
 						worldState.completionSent = true
 					}
 					if p.Name == "dungeon_clear_reward" {
@@ -4281,6 +4292,7 @@ func main() {
 					worldState.deathSent = nil
 					worldState.completionSent = false
 					worldState.resultSent = false
+					worldState.tournamentReward = nil
 					worldState.resetCards()
 				}
 				if frame.ID == 42 || frame.ID == 132 {

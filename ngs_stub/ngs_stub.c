@@ -4273,6 +4273,18 @@ static void patch_global_hp_hooks(void)
     }
 }
 
+static void patch_dynamic_apc_spawn(void)
+{
+    // SpawnAICharacter (0x143B62190) has a built-in dynamic, map-independent APC path
+    // when SourceIndex == 0x2710 (10000, 0x143B621C3..0x143B62355) that creates the APC
+    // directly from Template, honors Team/CanPass, enables AI, scales level, and picks a
+    // walkable spawn point. Its only caller at RVA 0x3B6733A checks `cmp ebx, 0x2710; jl`
+    // instead of `jle`, causing 10000 to fall through to `10000 % 10000 == 0`.
+    static const BYTE expected[]    = { 0x81, 0xFB, 0x10, 0x27, 0x00, 0x00, 0x7C, 0x1B };
+    static const BYTE replacement[] = { 0x81, 0xFB, 0x10, 0x27, 0x00, 0x00, 0x7E, 0x1B };
+    patch_game_bytes(0x3B6733A, expected, replacement, 8);
+}
+
 static void patch_game_startup_checks(int fast_channel_select, int skip_server_select, int ime_fix)
 {
     // US100 NGS 初始化成功判定：0x4EC40B7 的 je 0x4EC40E1 -> jmp，
@@ -4290,6 +4302,7 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_crash_diagnostics();
     patch_channel_utf8_mb2wc();
     patch_global_hp_hooks();
+    patch_dynamic_apc_spawn();
 
     if (ime_fix) {
         // 美服客户端在 WM_SETFOCUS (0x38B775D) 与 WM_KEYDOWN (0x4FCB15C) 中直接调用

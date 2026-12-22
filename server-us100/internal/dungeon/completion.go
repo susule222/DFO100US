@@ -73,6 +73,11 @@ func (s *Session) hasCombatMonster() bool {
 // BossCheck may precede the target death. Retain its identity and wait for
 // the actual room reports; do not manufacture story-dummy or actor deaths.
 func (s *Session) BossCheck(r protocol.BossCheckRequest, actor uint16) error {
+	if s != nil && s.Definition.Tournament && s.Completed() {
+		// Tournament completion settles on final round death (CMD 39); treat any
+		// trailing CMD 117 as an idempotent no-op.
+		return nil
+	}
 	if s != nil && s.Loaded && r.Actor == actor && (s.Definition.MovableEvenBossDie || s.Definition.IsLostLand()) {
 		// Forgotten Land has regional bosses rather than a single run-ending boss room;
 		// killing one does not complete or end the exploration run.
@@ -124,6 +129,14 @@ func (s *Session) BossCheck(r protocol.BossCheckRequest, actor uint16) error {
 // still requires its own death report before the run is complete.
 func (s *Session) tryComplete() {
 	if !s.isLoadedBossRoom() {
+		return
+	}
+	if s.Definition.Tournament && len(s.Monsters) > 0 {
+		// Complete immediately once all 4 tournament round opponents (4096..4099)
+		// are confirmed dead, without waiting for CMD 117.
+		if s.RoomCleared() {
+			s.completed = true
+		}
 		return
 	}
 	bossCount := s.bossMonsterCount()
