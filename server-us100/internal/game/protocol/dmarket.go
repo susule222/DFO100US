@@ -23,9 +23,10 @@ const (
 	DMarketMarketAvatar    uint32 = 1
 	DMarketMarketHall      uint32 = 2
 	DMarketMarketWishlist  uint32 = 6
+	DMarketProcBuy         uint32 = 1
 	DMarketProcRegister    uint32 = 2
 	DMarketProcCancel      uint32 = 3
-	DMarketProcBuy         uint32 = 4
+	DMarketProcExtend      uint32 = 4
 	DMarketLikeActionAdd   uint32 = 1
 	DMarketLikeActionClear uint32 = 2
 )
@@ -60,62 +61,67 @@ type DMarketDPAvatar struct {
 }
 
 type DMarketReturnData struct {
-	GoodsID        uint32
-	SellerCharacID uint32
-	SellerName     string
-	Job            uint32
-	GrowType       uint32
-	Price          uint32
-	ExpireTime     uint32
-	LikeCount      uint32
-	RegTime        uint32
-	ViewOrTag1     uint32
-	Grade          uint32 // Must be in {0, 1, 2, 3, 4, 99}
-	Items          []DMarketAvatarItem
-	TradeOrTag2    uint32
-	Title          string
-	Tag1           uint32
-	Tag2           uint32
-	State          uint32 // Must be in 0..7
-	LastUpdateTime uint32
+	GoodsID         uint32
+	SellerCharacID  uint32
+	SellerName      string
+	CategoryTag     uint32 // f4: 1..20 from dmarket/hashtag.etc
+	ThemeTag        uint32 // f5: 1..23 from dmarket/hashtag.etc
+	Price           uint32 // f6
+	ExpireTime      uint32 // f7
+	SaleOrTradeTime uint32 // f8: sale timestamp for market price tab (fallback RegTime)
+	RegTime         uint32 // f9
+	LikeCount       uint32 // f10: verified at rsi+0x620 -> 0x10e2d10
+	EmblemGrade     uint32 // f11: must be in {0, 1, 2, 3, 4, 99}
+	Items           []DMarketAvatarItem
+	TitleID         uint32 // f13: +0x70
+	Title           string // f14
+	Job             uint32 // f15: +0x74
+	RankOrTier      uint32 // f16: +0x78 -> 0x10e4a40
+	State           uint32 // f17: must be in 0..7
+	LastUpdateTime  uint32 // f18
 }
 
 type DMarketGoodsListRequest struct {
-	ListType    uint32
-	Grades      []uint32
-	Job         uint32
-	SortType    uint32
-	Category    uint32
-	FilterF7    uint32
-	FilterF8    uint32
-	Grade       uint32
-	PriceMin    uint32
-	PriceMax    uint32
-	TagF14      uint32
-	FlagF15     bool
-	SlotItemIDs [9]uint32
-	FlagF26     bool
-	ValF27      uint32
-	ValF28      uint32
-	FlagF29     bool
-	ValF30      uint32
-	ValF31      uint32
-	ValF32      uint32
-	ValF33      uint32
-	SearchText  string
-	Page        uint32
-	FlagF36     bool
-	TagIDs37    []uint32
-	FlagF38     bool
-	TagIDs39    []uint32
-	Extra       uint32
+	ListType           uint32
+	GoodsIDs           []uint32
+	HasJob             bool
+	Job                uint32
+	ValF5              uint32
+	OutfitKind         uint32   // f6: 1=Custom/普通搭配, 2=Set/套装
+	RarityFilter       uint32   // f7: 1=普通, 2=稀有, 4=混合
+	FilterF8           uint32   // f8
+	TitleIDs           []uint32 // f10: repeated avatar set/look title IDs
+	HasEmblemGrade     bool
+	EmblemGrade        uint32 // f11: 1=青铜, 2=银色, 3=金币, 4=白金, 99=混合
+	HasCategoryTag     bool
+	CategoryTag        uint32 // f12: 1..20 from dmarket/hashtag.etc
+	HasThemeTag        bool
+	ThemeTag           uint32     // f13: 1..23 from dmarket/hashtag.etc
+	SortType           uint32     // f14: 1/2=latest, 4=price ASC, 5=price DESC, 7=expire ASC, 10=last traded
+	FlagF15            bool       // f15
+	SlotItemIDs        [10]uint32 // f16..f25
+	HasPieceCountRange bool       // f26
+	MinPieces          uint32     // f27
+	MaxPieces          uint32     // f28
+	HasPriceRange      bool       // f29
+	PriceMin           uint32     // f30
+	PriceMax           uint32     // f31
+	ValF32             uint32     // f32
+	ValF33             uint32     // f33
+	SearchText         string     // f34
+	Page               uint32     // f35
+	HasEmblemFilter    bool       // f36
+	EmblemIDs          []uint32   // f37
+	HasAvatarFilter    bool       // f38
+	AvatarItemIDs      []uint32   // f39
+	Extra              uint32     // f40
 }
 
 type DMarketGoodsListResponse struct {
 	Result      uint32
 	ListType    uint32 // Must be in 0..8
 	Items       []DMarketReturnData
-	TotalPages  uint32
+	TotalCount  uint32 // field 4: total matching item count; DFO.exe computes ceil(TotalCount/6)
 	CurrentPage uint32
 }
 
@@ -383,21 +389,25 @@ func encodeDMarketReturnData(d DMarketReturnData) []byte {
 	b = pbAppendUint32(b, 1, d.GoodsID)
 	b = pbAppendUint32(b, 2, d.SellerCharacID)
 	b = pbAppendString(b, 3, d.SellerName)
-	b = pbAppendUint32(b, 4, d.Job)
-	b = pbAppendUint32(b, 5, d.GrowType)
+	b = pbAppendUint32(b, 4, d.CategoryTag)
+	b = pbAppendUint32(b, 5, d.ThemeTag)
 	b = pbAppendUint32(b, 6, d.Price)
 	b = pbAppendUint32(b, 7, d.ExpireTime)
-	b = pbAppendUint32(b, 8, d.LikeCount)
+	saleTime := d.SaleOrTradeTime
+	if saleTime == 0 {
+		saleTime = d.RegTime
+	}
+	b = pbAppendUint32(b, 8, saleTime)
 	b = pbAppendUint32(b, 9, d.RegTime)
-	b = pbAppendUint32IfNonZero(b, 10, d.ViewOrTag1)
-	b = pbAppendUint32(b, 11, sanitizeDMarketGrade(d.Grade))
+	b = pbAppendUint32IfNonZero(b, 10, d.LikeCount)
+	b = pbAppendUint32(b, 11, sanitizeDMarketGrade(d.EmblemGrade))
 	for _, it := range d.Items {
 		b = pbAppendBytes(b, 12, encodeDMarketAvatarItem(it))
 	}
-	b = pbAppendUint32IfNonZero(b, 13, d.TradeOrTag2)
+	b = pbAppendUint32IfNonZero(b, 13, d.TitleID)
 	b = pbAppendString(b, 14, d.Title)
-	b = pbAppendUint32IfNonZero(b, 15, d.Tag1)
-	b = pbAppendUint32IfNonZero(b, 16, d.Tag2)
+	b = pbAppendUint32IfNonZero(b, 15, d.Job)
+	b = pbAppendUint32IfNonZero(b, 16, d.RankOrTier)
 	b = pbAppendUint32(b, 17, sanitizeDMarketState(d.State))
 	b = pbAppendUint32IfNonZero(b, 18, d.LastUpdateTime)
 	return b
@@ -455,42 +465,48 @@ func decodeDMarketGoodsListFilter(b []byte, req *DMarketGoodsListRequest) error 
 			switch fnum {
 			case 2:
 				req.ListType = uint32(v)
+			case 3:
+				req.GoodsIDs = append(req.GoodsIDs, uint32(v))
 			case 4:
+				req.HasJob = true
 				req.Job = uint32(v)
 			case 5:
-				req.SortType = uint32(v)
+				req.ValF5 = uint32(v)
 			case 6:
-				req.Category = uint32(v)
+				req.OutfitKind = uint32(v)
 			case 7:
-				req.FilterF7 = uint32(v)
+				req.RarityFilter = uint32(v)
 			case 8:
 				req.FilterF8 = uint32(v)
 			case 10:
-				req.Grades = append(req.Grades, uint32(v))
+				req.TitleIDs = append(req.TitleIDs, uint32(v))
 			case 11:
-				req.Grade = uint32(v)
+				req.HasEmblemGrade = true
+				req.EmblemGrade = uint32(v)
 			case 12:
-				req.PriceMin = uint32(v)
+				req.HasCategoryTag = true
+				req.CategoryTag = uint32(v)
 			case 13:
-				req.PriceMax = uint32(v)
+				req.HasThemeTag = true
+				req.ThemeTag = uint32(v)
 			case 14:
-				req.TagF14 = uint32(v)
+				req.SortType = uint32(v)
 			case 15:
 				req.FlagF15 = v != 0
-			case 17, 18, 19, 20, 21, 22, 23, 24, 25:
-				req.SlotItemIDs[fnum-17] = uint32(v)
+			case 16, 17, 18, 19, 20, 21, 22, 23, 24, 25:
+				req.SlotItemIDs[fnum-16] = uint32(v)
 			case 26:
-				req.FlagF26 = v != 0
+				req.HasPieceCountRange = v != 0
 			case 27:
-				req.ValF27 = uint32(v)
+				req.MinPieces = uint32(v)
 			case 28:
-				req.ValF28 = uint32(v)
+				req.MaxPieces = uint32(v)
 			case 29:
-				req.FlagF29 = v != 0
+				req.HasPriceRange = v != 0
 			case 30:
-				req.ValF30 = uint32(v)
+				req.PriceMin = uint32(v)
 			case 31:
-				req.ValF31 = uint32(v)
+				req.PriceMax = uint32(v)
 			case 32:
 				req.ValF32 = uint32(v)
 			case 33:
@@ -498,13 +514,13 @@ func decodeDMarketGoodsListFilter(b []byte, req *DMarketGoodsListRequest) error 
 			case 35:
 				req.Page = uint32(v)
 			case 36:
-				req.FlagF36 = v != 0
+				req.HasEmblemFilter = v != 0
 			case 37:
-				req.TagIDs37 = append(req.TagIDs37, uint32(v))
+				req.EmblemIDs = append(req.EmblemIDs, uint32(v))
 			case 38:
-				req.FlagF38 = v != 0
+				req.HasAvatarFilter = v != 0
 			case 39:
-				req.TagIDs39 = append(req.TagIDs39, uint32(v))
+				req.AvatarItemIDs = append(req.AvatarItemIDs, uint32(v))
 			case 40:
 				req.Extra = uint32(v)
 			}
@@ -517,19 +533,21 @@ func decodeDMarketGoodsListFilter(b []byte, req *DMarketGoodsListRequest) error 
 			}
 			b = b[rn:]
 			switch fnum {
+			case 3:
+				req.GoodsIDs = append(req.GoodsIDs, decodeDMarketGoodsIDBox(raw)...)
 			case 34:
 				req.SearchText = string(raw)
 			case 10:
 				if vals, ok := pbParsePackedUint32(raw); ok {
-					req.Grades = append(req.Grades, vals...)
+					req.TitleIDs = append(req.TitleIDs, vals...)
 				}
 			case 37:
 				if vals, ok := pbParsePackedUint32(raw); ok {
-					req.TagIDs37 = append(req.TagIDs37, vals...)
+					req.EmblemIDs = append(req.EmblemIDs, vals...)
 				}
 			case 39:
 				if vals, ok := pbParsePackedUint32(raw); ok {
-					req.TagIDs39 = append(req.TagIDs39, vals...)
+					req.AvatarItemIDs = append(req.AvatarItemIDs, vals...)
 				}
 			}
 			continue
@@ -543,6 +561,44 @@ func decodeDMarketGoodsListFilter(b []byte, req *DMarketGoodsListRequest) error 
 	return nil
 }
 
+func decodeDMarketGoodsIDBox(b []byte) []uint32 {
+	var out []uint32
+	for len(b) > 0 {
+		tag, n, ok := pbConsumeVarint(b)
+		if !ok {
+			break
+		}
+		b = b[n:]
+		fnum, wtype := uint32(tag>>3), uint32(tag&7)
+		if fnum == 1 && wtype == 0 {
+			v, vn, ok := pbConsumeVarint(b)
+			if !ok {
+				break
+			}
+			b = b[vn:]
+			out = append(out, uint32(v))
+			continue
+		}
+		if fnum == 1 && wtype == 2 {
+			raw, rn, ok := pbConsumeBytes(b)
+			if !ok {
+				break
+			}
+			b = b[rn:]
+			if vals, ok := pbParsePackedUint32(raw); ok {
+				out = append(out, vals...)
+			}
+			continue
+		}
+		sk, ok := pbSkipField(b, wtype)
+		if !ok {
+			break
+		}
+		b = b[sk:]
+	}
+	return out
+}
+
 func EncodeDMarketGoodsListResponse(ok bool, resp DMarketGoodsListResponse) []byte {
 	var b []byte
 	b = pbAppendUint32(b, 1, resp.Result)
@@ -550,7 +606,7 @@ func EncodeDMarketGoodsListResponse(ok bool, resp DMarketGoodsListResponse) []by
 	for _, it := range resp.Items {
 		b = pbAppendBytes(b, 3, encodeDMarketReturnData(it))
 	}
-	b = pbAppendUint32(b, 4, resp.TotalPages)
+	b = pbAppendUint32(b, 4, resp.TotalCount)
 	b = pbAppendUint32(b, 5, resp.CurrentPage)
 	return frameDMarketCMD(ok, b)
 }

@@ -1483,3 +1483,25 @@ func (s *Store) TownAuctionBookmarks(ctx context.Context, account, actor int64) 
 	})
 	return out, err
 }
+
+// DeliverDMarketGoldMail queues gold proceeds into a character's town-auction
+// mailbox when another player or an AI buyer purchases an Avatar Market listing.
+func (s *Store) DeliverDMarketGoldMail(ctx context.Context, account, actor int64, gold uint32) error {
+	if account <= 0 || actor <= 0 || gold == 0 {
+		return ErrAuctionRequest
+	}
+	return s.db.Mutate(func(tx *db100.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, _, err := auctionCharacter(tx, account, actor); err != nil {
+			return err
+		}
+		return queueAuctionDelivery(tx, TownAuctionDelivery{
+			Account:   account,
+			Recipient: actor,
+			Kind:      "proceeds",
+			Gold:      gold,
+		})
+	})
+}

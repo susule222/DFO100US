@@ -1430,6 +1430,11 @@ func main() {
 	}
 	townAuctionAIEnabled := *townAuctionPilot && (*townAuctionAI || (*legacyLiveEnable && !explicitFlags["town-auction-ai"]))
 	var auctionAIMarket *townAuctionAIMarket
+	if characters != nil && characters.Store != nil {
+		dmCtx, dmCancel := context.WithCancel(subCtx)
+		defer dmCancel()
+		startDMarketAIWorker(dmCtx, characters.Store, globalDMarket())
+	}
 	if townAuctionAIEnabled && characters != nil && characters.Store != nil {
 		auctionAIMarket = newTownAuctionAIMarket(characters.Store, lootService, characters.Equipment)
 		auctionAIMarket.SetPolicyPath(aiPolicyPath)

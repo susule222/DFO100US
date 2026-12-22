@@ -2,38 +2,47 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
 	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/storage"
-	"encoding/json"
-	"fmt"
-	"math/rand"
-	"sort"
-	"strconv"
-	"strings"
-	"sync"
-	"time"
 )
 
 const (
-	dmarketPageSize      = 8
+	dmarketPageSize      = 6 // DFO.exe 0x14739a030 = 6; fixed 6-slot UI array at rsi+0x528
 	dmarketMaxRegPerUser = 10
 )
 
 type dmarketListing struct {
-	Data       protocol.DMarketReturnData
-	MarketType uint32 // 1 = Avatar Market, 2 = Fashion Hall Showcase
-	AISeeded   bool
+	Data            protocol.DMarketReturnData
+	MarketType      uint32 // 1 = Avatar Market, 2 = Fashion Hall Showcase
+	AISeeded        bool
+	Prof            uint32
+	GrowType        uint32
+	OutfitKind      uint32 // 1 = Custom/普通搭配, 2 = Official Set/套装
+	Rarity          uint32 // 1 = Normal, 2 = Rare, 4 = Mixed
+	ShowWindowID    uint32
+	TitleID         uint32
+	AltTitleIDs     []uint32
+	SellerAccountID int64
+	Escrowed        []inventory.BagEquipment
 }
 
 type dmarketStore struct {
-	mu          sync.Mutex
-	nextGoodsID uint32
-	listings    []*dmarketListing
-	byID        map[uint32]*dmarketListing
-	wishlist    map[int64]map[uint32]bool
-	likes       map[int64]map[uint32]bool
+	mu           sync.Mutex
+	nextGoodsID  uint32
+	listings     []*dmarketListing
+	salesHistory []*dmarketListing // Completed trades for 市价 (ListType == 3), newest first
+	byID         map[uint32]*dmarketListing
+	wishlist     map[int64]map[uint32]bool
+	likes        map[int64]map[uint32]bool
 }
 
 var (
@@ -48,144 +57,15 @@ func globalDMarket() *dmarketStore {
 	return globalDMarketInstance
 }
 
-var dmarketCuratedTitles = []string{
-	"Arad Runway", "Crimson Velvet", "Silver Dawn", "Frost Elegance",
-	"Shadow Noble", "Golden Crest", "West Coast Chic", "Hendon Vogue",
-	"Moonlight Gala", "Celestial Silk", "Street Rebel", "Royal Guard",
-	"Obsidian Flame", "Azure Breeze", "Starlight Look", "Vintage Classic",
-}
-
 func newDMarketStore(now time.Time) *dmarketStore {
 	s := &dmarketStore{
 		nextGoodsID: 10001,
-		byID:        make(map[uint32]*dmarketListing, 96),
+		byID:        make(map[uint32]*dmarketListing, 2048),
 		wishlist:    make(map[int64]map[uint32]bool),
 		likes:       make(map[int64]map[uint32]bool),
 	}
-	s.seedCuratedOutfits(now)
+	s.seedAIAvatarMarket(now)
 	return s
-}
-
-func (s *dmarketStore) seedCuratedOutfits(now time.Time) {
-	cat := loadAILoadoutCatalog()
-	if cat == nil || len(cat.Avatars) == 0 {
-		return
-	}
-	rng := rand.New(rand.NewSource(20261219))
-	aiNames := generateRandomAINames(20261219, 96)
-	nameIdx := 0
-	nextName := func() string {
-		if len(aiNames) == 0 {
-			return "AradStylist"
-		}
-		n := aiNames[nameIdx%len(aiNames)]
-		nameIdx++
-		return n
-	}
-
-	profs := make([]int, 0, len(cat.Avatars))
-	for k := range cat.Avatars {
-		if p, err := strconv.Atoi(k); err == nil && p >= 0 && p <= 15 {
-			profs = append(profs, p)
-		}
-	}
-	sort.Ints(profs)
-
-	nowSec := uint32(now.Unix())
-	titleIdx := 0
-
-	buildItems := func(slotMap map[string]uint32) []protocol.DMarketAvatarItem {
-		type kv struct {
-			slot uint32
-			id   uint32
-		}
-		var pairs []kv
-		for sk, aid := range slotMap {
-			if sl, err := strconv.Atoi(sk); err == nil && sl >= 0 && sl <= 8 && aid != 0 {
-				pairs = append(pairs, kv{slot: uint32(sl), id: aid})
-			}
-		}
-		sort.Slice(pairs, func(i, j int) bool { return pairs[i].slot < pairs[j].slot })
-		out := make([]protocol.DMarketAvatarItem, 0, len(pairs))
-		for _, p := range pairs {
-			out = append(out, protocol.DMarketAvatarItem{
-				ItemID:        p.id,
-				SlotOrCloneID: p.slot,
-			})
-		}
-		return out
-	}
-
-	for _, prof := range profs {
-		avProf := cat.Avatars[strconv.Itoa(prof)]
-		// Build up to 3 outfits per profession: full sets first, then styled singles mix.
-		var outfitMaps []map[string]uint32
-		for i := 0; i < len(avProf.Sets) && len(outfitMaps) < 2; i++ {
-			if len(avProf.Sets[i]) >= 4 {
-				outfitMaps = append(outfitMaps, avProf.Sets[i])
-			}
-		}
-		if len(avProf.Singles) > 0 && len(outfitMaps) < 3 {
-			mix := make(map[string]uint32, 9)
-			for sl := 0; sl <= 8; sl++ {
-				if pool := avProf.Singles[strconv.Itoa(sl)]; len(pool) > 0 {
-					mix[strconv.Itoa(sl)] = pool[rng.Intn(len(pool))]
-				}
-			}
-			if len(mix) >= 3 {
-				outfitMaps = append(outfitMaps, mix)
-			}
-		}
-		for idx, om := range outfitMaps {
-			items := buildItems(om)
-			if len(items) == 0 {
-				continue
-			}
-			// Put first 2 outfits in Avatar Market (1), and mirror / place 3rd in Fashion Hall (2).
-			markets := []uint32{protocol.DMarketMarketAvatar}
-			if idx == 0 || idx == 2 {
-				markets = append(markets, protocol.DMarketMarketHall)
-			}
-			for _, mkt := range markets {
-				gid := s.nextGoodsID
-				s.nextGoodsID++
-				price := uint32(1500000 + rng.Intn(66)*100000)
-				if mkt == protocol.DMarketMarketHall {
-					price = 0
-				}
-				likes := uint32(15 + rng.Intn(306))
-				grade := uint32(2)
-				if idx%2 == 1 {
-					grade = 3
-				}
-				regAge := uint32(600 + rng.Intn(86400*3))
-				title := dmarketCuratedTitles[titleIdx%len(dmarketCuratedTitles)]
-				titleIdx++
-				rec := &dmarketListing{
-					MarketType: mkt,
-					AISeeded:   true,
-					Data: protocol.DMarketReturnData{
-						GoodsID:        gid,
-						SellerCharacID: 900000 + gid,
-						SellerName:     nextName(),
-						Job:            uint32(prof),
-						GrowType:       1,
-						Price:          price,
-						ExpireTime:     nowSec + 7*86400,
-						LikeCount:      likes,
-						RegTime:        nowSec - regAge,
-						Grade:          grade,
-						Items:          items,
-						Title:          title,
-						State:          1,
-						LastUpdateTime: nowSec - regAge,
-					},
-				}
-				s.listings = append(s.listings, rec)
-				s.byID[gid] = rec
-			}
-		}
-	}
 }
 
 func (s *dmarketStore) dpAvatarsLocked(limit int, byLikes bool) []protocol.DMarketDPAvatar {
@@ -224,11 +104,11 @@ func (s *dmarketStore) dpAvatarsLocked(limit int, byLikes bool) []protocol.DMark
 		out = append(out, protocol.DMarketDPAvatar{
 			GoodsID:     c.Data.GoodsID,
 			Items:       append([]protocol.DMarketAvatarItem(nil), c.Data.Items...),
-			Job:         c.Data.Job,
+			Job:         c.Prof,
 			Name:        c.Data.SellerName,
 			LikeOrPrice: val,
 			RankOrSlot:  uint32(i + 1),
-			GrowType:    c.Data.GrowType,
+			GrowType:    c.GrowType,
 		})
 	}
 	return out
@@ -287,6 +167,142 @@ func (w *worldSession) dmarketEntryPackets() []outboundPacket {
 	return globalDMarket().entryPackets(w.role.ID)
 }
 
+func dmarketListingMatchesTitleIDs(l *dmarketListing, titleSet map[uint32]bool) bool {
+	if len(titleSet) == 0 {
+		return true
+	}
+	if titleSet[l.TitleID] || titleSet[l.Data.TitleID] {
+		return true
+	}
+	for _, alt := range l.AltTitleIDs {
+		if titleSet[alt] {
+			return true
+		}
+	}
+	return false
+}
+
+func dmarketListingMatchesEmblemFilter(l *dmarketListing, emblemSet map[uint32]bool) bool {
+	if len(emblemSet) == 0 {
+		return true
+	}
+	for _, it := range l.Data.Items {
+		if it.Emblems == nil {
+			continue
+		}
+		for _, eid := range it.Emblems.EmblemIDs {
+			if emblemSet[eid] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func dmarketListingMatchesAvatarFilter(l *dmarketListing, avatarSet map[uint32]bool) bool {
+	if len(avatarSet) == 0 {
+		return true
+	}
+	for _, want := range []map[uint32]bool{avatarSet} {
+		for wid := range want {
+			found := false
+			for _, it := range l.Data.Items {
+				if it.ItemID == wid {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func dmarketListingMatchesFilters(l *dmarketListing, req protocol.DMarketGoodsListRequest, titleSet, emblemSet, avatarSet map[uint32]bool, search string) bool {
+	if req.HasJob && req.Job <= 15 && l.Prof != req.Job {
+		return false
+	}
+	if req.OutfitKind == 1 || req.OutfitKind == 2 {
+		if l.OutfitKind != req.OutfitKind {
+			return false
+		}
+	}
+	if req.RarityFilter == 1 || req.RarityFilter == 2 || req.RarityFilter == 4 {
+		if l.Rarity != req.RarityFilter {
+			return false
+		}
+	}
+	if !dmarketListingMatchesTitleIDs(l, titleSet) {
+		return false
+	}
+	if req.HasEmblemGrade && req.EmblemGrade > 0 && req.EmblemGrade != 0xffffffff {
+		if req.EmblemGrade == 99 {
+			if l.Data.EmblemGrade != 99 {
+				return false
+			}
+		} else if l.Data.EmblemGrade != req.EmblemGrade {
+			return false
+		}
+	}
+	if req.HasCategoryTag && req.CategoryTag > 0 && req.CategoryTag != 0xffffffff {
+		if l.Data.CategoryTag != req.CategoryTag {
+			return false
+		}
+	}
+	if req.HasThemeTag && req.ThemeTag > 0 && req.ThemeTag != 0xffffffff {
+		if l.Data.ThemeTag != req.ThemeTag {
+			return false
+		}
+	}
+	if req.HasPieceCountRange {
+		cnt := uint32(len(l.Data.Items))
+		if req.MinPieces > 0 && cnt < req.MinPieces {
+			return false
+		}
+		if req.MaxPieces > 0 && cnt > req.MaxPieces {
+			return false
+		}
+	}
+	if req.HasPriceRange {
+		if req.PriceMin > 0 && l.Data.Price < req.PriceMin {
+			return false
+		}
+		if req.PriceMax > 0 && l.Data.Price > req.PriceMax {
+			return false
+		}
+	}
+	for _, wantID := range req.SlotItemIDs {
+		if wantID == 0 || wantID == 0xffffffff {
+			continue
+		}
+		found := false
+		for _, it := range l.Data.Items {
+			if it.ItemID == wantID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if req.HasEmblemFilter && !dmarketListingMatchesEmblemFilter(l, emblemSet) {
+		return false
+	}
+	if req.HasAvatarFilter && !dmarketListingMatchesAvatarFilter(l, avatarSet) {
+		return false
+	}
+	if search != "" {
+		if !strings.Contains(strings.ToLower(l.Data.Title), search) &&
+			!strings.Contains(strings.ToLower(l.Data.SellerName), search) {
+			return false
+		}
+	}
+	return true
+}
+
 func (w *worldSession) handleDMarketGoodsList(p []byte) ([]outboundPacket, error) {
 	req, err := protocol.DecodeDMarketGoodsListRequest(p)
 	if err != nil {
@@ -301,18 +317,66 @@ func (w *worldSession) handleDMarketGoodsList(p []byte) ([]outboundPacket, error
 	var matched []protocol.DMarketReturnData
 	search := strings.ToLower(strings.TrimSpace(req.SearchText))
 	wishMap := s.wishlist[w.role.ID]
+	var goodsIDSet, titleSet, emblemSet, avatarSet map[uint32]bool
+	if len(req.GoodsIDs) > 0 {
+		goodsIDSet = make(map[uint32]bool, len(req.GoodsIDs))
+		for _, id := range req.GoodsIDs {
+			if id != 0 {
+				goodsIDSet[id] = true
+			}
+		}
+	}
+	if len(req.TitleIDs) > 0 {
+		titleSet = make(map[uint32]bool, len(req.TitleIDs))
+		for _, id := range req.TitleIDs {
+			if id != 0 {
+				titleSet[id] = true
+			}
+		}
+	}
+	if len(req.EmblemIDs) > 0 {
+		emblemSet = make(map[uint32]bool, len(req.EmblemIDs))
+		for _, id := range req.EmblemIDs {
+			if id != 0 {
+				emblemSet[id] = true
+			}
+		}
+	}
+	if len(req.AvatarItemIDs) > 0 {
+		avatarSet = make(map[uint32]bool, len(req.AvatarItemIDs))
+		for _, id := range req.AvatarItemIDs {
+			if id != 0 {
+				avatarSet[id] = true
+			}
+		}
+	}
 
-	for _, l := range s.listings {
+	source := s.listings
+	if listType == 3 {
+		// 市价 (Market Price) queries completed sales history!
+		source = s.salesHistory
+	}
+
+	for _, l := range source {
+		if len(goodsIDSet) > 0 {
+			if !goodsIDSet[l.Data.GoodsID] {
+				continue
+			}
+			matched = append(matched, l.Data)
+			continue
+		}
 		switch listType {
 		case 1:
-			if l.MarketType != protocol.DMarketMarketAvatar {
+			if l.MarketType != protocol.DMarketMarketAvatar || l.Data.State != 1 {
 				continue
 			}
 		case 2, 8:
 			if l.MarketType != protocol.DMarketMarketHall {
 				continue
 			}
-		case 3, 5:
+		case 3:
+			// Already scoped to salesHistory.
+		case 5:
 			if l.MarketType != protocol.DMarketMarketAvatar || l.Data.SellerCharacID != uint32(w.role.ID) {
 				continue
 			}
@@ -328,83 +392,76 @@ func (w *worldSession) handleDMarketGoodsList(p []byte) ([]outboundPacket, error
 			// Preview / Lookbook: allow all listings.
 		}
 
-		// Apply browse/search filters for list queries.
-		if listType == 1 || listType == 2 || listType == 8 {
-			if req.Job > 0 && req.Job <= 15 && l.Data.Job != req.Job {
+		if listType == 1 || listType == 2 || listType == 3 || listType == 8 {
+			if !dmarketListingMatchesFilters(l, req, titleSet, emblemSet, avatarSet, search) {
 				continue
-			}
-			if req.PriceMin > 0 && l.Data.Price < req.PriceMin {
-				continue
-			}
-			if req.PriceMax > 0 && l.Data.Price > req.PriceMax {
-				continue
-			}
-			if req.Grade > 0 && (req.Grade <= 4 || req.Grade == 99) && l.Data.Grade != req.Grade {
-				continue
-			}
-			if len(req.Grades) > 0 {
-				okGrade := false
-				for _, g := range req.Grades {
-					if l.Data.Grade == g {
-						okGrade = true
-						break
-					}
-				}
-				if !okGrade {
-					continue
-				}
-			}
-			slotFilterOK := true
-			for _, wantID := range req.SlotItemIDs {
-				if wantID == 0 || wantID == 0xffffffff {
-					continue
-				}
-				found := false
-				for _, it := range l.Data.Items {
-					if it.ItemID == wantID {
-						found = true
-						break
-					}
-				}
-				if !found {
-					slotFilterOK = false
-					break
-				}
-			}
-			if !slotFilterOK {
-				continue
-			}
-			if search != "" {
-				if !strings.Contains(strings.ToLower(l.Data.Title), search) &&
-					!strings.Contains(strings.ToLower(l.Data.SellerName), search) {
-					continue
-				}
 			}
 		}
 		matched = append(matched, l.Data)
 	}
 	s.mu.Unlock()
 
+	sortType := req.SortType
 	sort.Slice(matched, func(i, j int) bool {
-		if listType == 2 || listType == 8 {
-			if matched[i].LikeCount != matched[j].LikeCount {
-				return matched[i].LikeCount > matched[j].LikeCount
+		switch sortType {
+		case 4: // Price ASC (价格:低廉)
+			if matched[i].Price != matched[j].Price {
+				return matched[i].Price < matched[j].Price
+			}
+		case 5: // Price DESC (价格:高昂)
+			if matched[i].Price != matched[j].Price {
+				return matched[i].Price > matched[j].Price
+			}
+		case 7: // ExpireTime ASC
+			if matched[i].ExpireTime != matched[j].ExpireTime {
+				return matched[i].ExpireTime < matched[j].ExpireTime
+			}
+		case 10: // Last traded / updated DESC
+			ti := matched[i].SaleOrTradeTime
+			if ti == 0 {
+				ti = matched[i].LastUpdateTime
+			}
+			tj := matched[j].SaleOrTradeTime
+			if tj == 0 {
+				tj = matched[j].LastUpdateTime
+			}
+			if ti != tj {
+				return ti > tj
+			}
+		case 1, 2: // RegTime DESC
+			if matched[i].RegTime != matched[j].RegTime {
+				return matched[i].RegTime > matched[j].RegTime
+			}
+		default:
+			if listType == 2 || listType == 8 {
+				if matched[i].LikeCount != matched[j].LikeCount {
+					return matched[i].LikeCount > matched[j].LikeCount
+				}
+			}
+			if listType == 3 {
+				if matched[i].SaleOrTradeTime != matched[j].SaleOrTradeTime {
+					return matched[i].SaleOrTradeTime > matched[j].SaleOrTradeTime
+				}
 			}
 		}
 		return matched[i].GoodsID > matched[j].GoodsID
 	})
 
+	totalCount := uint32(len(matched))
 	totalPages := uint32(0)
-	if len(matched) > 0 {
-		totalPages = uint32((len(matched) + dmarketPageSize - 1) / dmarketPageSize)
+	if totalCount > 0 {
+		totalPages = (totalCount + dmarketPageSize - 1) / dmarketPageSize
 	}
 	page := req.Page
-	if totalPages > 0 && page >= totalPages {
-		page = totalPages - 1
+	if page == 0 {
+		page = 1
+	}
+	if totalPages > 0 && page > totalPages {
+		page = totalPages
 	}
 	var pageItems []protocol.DMarketReturnData
-	if len(matched) > 0 {
-		start := int(page) * dmarketPageSize
+	if totalCount > 0 {
+		start := int(page-1) * dmarketPageSize
 		end := start + dmarketPageSize
 		if end > len(matched) {
 			end = len(matched)
@@ -418,7 +475,7 @@ func (w *worldSession) handleDMarketGoodsList(p []byte) ([]outboundPacket, error
 		Result:      0,
 		ListType:    listType,
 		Items:       pageItems,
-		TotalPages:  totalPages,
+		TotalCount:  totalCount,
 		CurrentPage: page,
 	})
 	return []outboundPacket{
@@ -426,30 +483,107 @@ func (w *worldSession) handleDMarketGoodsList(p []byte) ([]outboundPacket, error
 	}, nil
 }
 
-func (w *worldSession) dmarketItemsFromRequestOrWorn(req protocol.DMarketGoodsProcRequest) []protocol.DMarketAvatarItem {
-	var items []protocol.DMarketAvatarItem
+type dmarketParsedReqItem struct {
+	BagSlot  uint16
+	PartSlot uint32
+	ItemID   uint32
+	HasBag   bool
+}
+
+func parseDMarketProcItems(req protocol.DMarketGoodsProcRequest) []dmarketParsedReqItem {
+	var out []dmarketParsedReqItem
 	for i, e := range req.Items {
+		// Real DFO.exe Register (0x10c8239): f1=bagSlot, f2=partSlot(0..8), f3=avatarItemID.
+		if e.CountOrFlag > 1000 {
+			out = append(out, dmarketParsedReqItem{
+				BagSlot:  uint16(e.SlotOrIndex),
+				PartSlot: e.ItemID,
+				ItemID:   e.CountOrFlag,
+				HasBag:   true,
+			})
+			continue
+		}
+		// Legacy / synthetic layout: f1=partSlot, f2=avatarItemID.
 		itemID := e.ItemID
-		slot := e.SlotOrIndex
-		if itemID == 0 && slot > 1000 {
-			itemID = slot
-			slot = uint32(i)
+		partSlot := e.SlotOrIndex
+		if itemID == 0 && partSlot > 1000 {
+			itemID = partSlot
+			partSlot = uint32(i)
 		}
 		if itemID == 0 {
 			continue
 		}
-		items = append(items, protocol.DMarketAvatarItem{
-			ItemID:        itemID,
-			SlotOrCloneID: slot,
+		out = append(out, dmarketParsedReqItem{
+			PartSlot: partSlot,
+			ItemID:   itemID,
 		})
 	}
-	if len(items) > 0 {
-		return items
+	return out
+}
+
+func bagEquipmentToDMarketEmblems(eq inventory.BagEquipment) *protocol.DMarketEmblemInfo {
+	if eq.EmblemSockets == nil {
+		return nil
+	}
+	var colors []uint32
+	var eids []uint32
+	hasAny := false
+	for _, s := range eq.EmblemSockets {
+		if s.Color == 0 && s.Emblem == 0 {
+			continue
+		}
+		colors = append(colors, uint32(s.Color))
+		eids = append(eids, s.Emblem)
+		if s.Emblem != 0 {
+			hasAny = true
+		}
+	}
+	if !hasAny && len(colors) == 0 {
+		return nil
+	}
+	return &protocol.DMarketEmblemInfo{SocketColors: colors, EmblemIDs: eids}
+}
+
+func applyDMarketEmblemsToBagEq(eq *inventory.BagEquipment, info *protocol.DMarketEmblemInfo) {
+	if eq == nil || info == nil || (len(info.SocketColors) == 0 && len(info.EmblemIDs) == 0) {
+		return
+	}
+	sockets := inventory.DefaultAvatarEmblemSockets(eq.Template)
+	n := len(info.SocketColors)
+	if len(info.EmblemIDs) > n {
+		n = len(info.EmblemIDs)
+	}
+	if n > protocol.AvatarEmblemSocketCount {
+		n = protocol.AvatarEmblemSocketCount
+	}
+	for i := 0; i < n; i++ {
+		if i < len(info.SocketColors) && info.SocketColors[i] != 0 {
+			sockets[i].Color = uint16(info.SocketColors[i])
+		}
+		if i < len(info.EmblemIDs) {
+			sockets[i].Emblem = info.EmblemIDs[i]
+		}
+	}
+	eq.EmblemSockets = &sockets
+}
+
+func (w *worldSession) dmarketItemsFromRequestOrWorn(req protocol.DMarketGoodsProcRequest) ([]protocol.DMarketAvatarItem, []dmarketParsedReqItem) {
+	parsed := parseDMarketProcItems(req)
+	if len(parsed) > 0 {
+		items := make([]protocol.DMarketAvatarItem, 0, len(parsed))
+		for _, pe := range parsed {
+			items = append(items, protocol.DMarketAvatarItem{
+				ItemID:        pe.ItemID,
+				SlotOrCloneID: pe.PartSlot,
+			})
+		}
+		return items, parsed
 	}
 	bag, err := inventory.ReadBag(w.role.State)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
+	var items []protocol.DMarketAvatarItem
 	for _, av := range bag.WornAvatars {
 		if av.Template == 0 {
 			continue
@@ -457,6 +591,7 @@ func (w *worldSession) dmarketItemsFromRequestOrWorn(req protocol.DMarketGoodsPr
 		items = append(items, protocol.DMarketAvatarItem{
 			ItemID:        av.Template,
 			SlotOrCloneID: uint32(av.Slot),
+			Emblems:       bagEquipmentToDMarketEmblems(av),
 		})
 	}
 	if len(items) == 0 {
@@ -467,13 +602,14 @@ func (w *worldSession) dmarketItemsFromRequestOrWorn(req protocol.DMarketGoodsPr
 			items = append(items, protocol.DMarketAvatarItem{
 				ItemID:        av.Template,
 				SlotOrCloneID: uint32(av.Slot % 9),
+				Emblems:       bagEquipmentToDMarketEmblems(av),
 			})
 			if len(items) >= 8 {
 				break
 			}
 		}
 	}
-	return items
+	return items, nil
 }
 
 func (w *worldSession) roleJobAndGrow() (uint32, uint32) {
@@ -529,7 +665,7 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 
 	// Register new listing in Avatar Market (1) or Fashion Hall (2)
 	if req.ProcType == protocol.DMarketProcRegister && (req.MarketType == protocol.DMarketMarketAvatar || req.MarketType == protocol.DMarketMarketHall) {
-		items := w.dmarketItemsFromRequestOrWorn(req)
+		items, parsed := w.dmarketItemsFromRequestOrWorn(req)
 		if len(items) == 0 {
 			return []outboundPacket{
 				{
@@ -544,6 +680,65 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 				},
 			}, nil
 		}
+
+		// Escrow Space 1 avatars when registering to Avatar Market with real bag slots.
+		var escrowed []inventory.BagEquipment
+		var removedSlots []uint16
+		if req.MarketType == protocol.DMarketMarketAvatar && len(parsed) > 0 && w.characters != nil && w.characters.Store != nil {
+			wantBySlot := make(map[uint16]uint32, len(parsed))
+			for _, pe := range parsed {
+				if pe.HasBag && pe.ItemID != 0 {
+					wantBySlot[pe.BagSlot] = pe.ItemID
+				}
+			}
+			if len(wantBySlot) > 0 {
+				evKey := fmt.Sprintf("dmarket-escrow:%d:%d", w.role.ID, time.Now().UnixNano())
+				saved, _, applied, eerr := w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, evKey, "us100-dmarket-escrow-v1", func(current storage.Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+					bag, berr := inventory.ReadBag(current.State)
+					if berr != nil {
+						return nil, nil, nil, berr
+					}
+					kept := make([]inventory.BagEquipment, 0, len(bag.Avatars))
+					var taken []inventory.BagEquipment
+					var rm []uint16
+					for _, av := range bag.Avatars {
+						if wantID, ok := wantBySlot[av.Slot]; ok && av.Template == wantID {
+							taken = append(taken, av)
+							rm = append(rm, av.Slot)
+							continue
+						}
+						kept = append(kept, av)
+					}
+					if len(taken) == 0 {
+						return nil, nil, nil, fmt.Errorf("no matching space 1 avatars to escrow")
+					}
+					bag.Avatars = kept
+					nextState, serr := inventory.SaveBag(current.State, bag)
+					if serr != nil {
+						return nil, nil, nil, serr
+					}
+					escrowed = taken
+					removedSlots = rm
+					recJSON, _ := json.Marshal(map[string]any{"escrowed": len(taken)})
+					return nextState, recJSON, nil, nil
+				})
+				if eerr == nil && applied {
+					saved.WireID = w.role.WireID
+					w.role = saved
+					// Enrich registered items with the actual escrowed EmblemSockets.
+					byTmpl := make(map[uint32]inventory.BagEquipment, len(escrowed))
+					for _, eq := range escrowed {
+						byTmpl[eq.Template] = eq
+					}
+					for i := range items {
+						if eq, ok := byTmpl[items[i].ItemID]; ok {
+							items[i].Emblems = bagEquipmentToDMarketEmblems(eq)
+						}
+					}
+				}
+			}
+		}
+
 		job, grow := w.roleJobAndGrow()
 		if req.Job > 0 && req.Job <= 15 {
 			job = req.Job
@@ -559,30 +754,42 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 		if req.MarketType == protocol.DMarketMarketAvatar && price == 0 {
 			price = 1000000
 		}
-		grade := req.Grade
-		if grade == 0 {
-			grade = 2
+		cls := classifyDMarketOutfit(job, items)
+		emblemGrade := computeDMarketEmblemGrade(items)
+		if emblemGrade == 0 && req.Grade > 0 {
+			emblemGrade = req.Grade
 		}
 
 		s.mu.Lock()
 		gid := s.nextGoodsID
 		s.nextGoodsID++
 		rec := &dmarketListing{
-			MarketType: req.MarketType,
-			AISeeded:   false,
+			MarketType:      req.MarketType,
+			AISeeded:        false,
+			Prof:            job,
+			GrowType:        grow,
+			OutfitKind:      cls.OutfitKind,
+			Rarity:          cls.Rarity,
+			ShowWindowID:    cls.ShowWindowID,
+			TitleID:         cls.TitleID,
+			AltTitleIDs:     cls.AltTitleIDs,
+			SellerAccountID: w.account,
+			Escrowed:        escrowed,
 			Data: protocol.DMarketReturnData{
 				GoodsID:        gid,
 				SellerCharacID: uint32(w.role.ID),
 				SellerName:     w.role.Name,
-				Job:            job,
-				GrowType:       grow,
+				CategoryTag:    req.ValF7,
+				ThemeTag:       req.ValF8,
 				Price:          price,
-				ExpireTime:     nowSec + 7*86400,
+				ExpireTime:     nowSec + dmarketListingTTLSec,
 				LikeCount:      0,
 				RegTime:        nowSec,
-				Grade:          grade,
+				EmblemGrade:    emblemGrade,
 				Items:          items,
+				TitleID:        cls.TitleID,
 				Title:          title,
+				Job:            job,
 				State:          1,
 				LastUpdateTime: nowSec,
 			},
@@ -614,6 +821,15 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 				Payload: protocol.EncodeDMarketRegItemHashNoti(uint32(len(h1)), uint32(len(h2)), 0, 0, h1, h2),
 			},
 		}
+		if len(removedSlots) > 0 {
+			rows := make([][protocol.CurrentItemRecordSize]byte, 0, len(removedSlots))
+			for _, sl := range removedSlots {
+				rows = append(rows, protocol.OrdinaryItem(sl, 0, 0))
+			}
+			if clrUpd, cerr := protocol.US224InventorySpaceUpdate(1, rows); cerr == nil {
+				out = append(out, outboundPacket{Name: "dmarket_reg_escrow_clear", Kind: 0, ID: 14, Payload: clrUpd})
+			}
+		}
 		if req.MarketType == protocol.DMarketMarketHall {
 			out = append(out,
 				outboundPacket{Name: "dmarket_dp_avatars_sync", Kind: 0, ID: protocol.NotiDMarketDPAvatar, Payload: protocol.EncodeDMarketDPAvatarNoti(dp)},
@@ -627,8 +843,10 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 	if req.ProcType == protocol.DMarketProcCancel && (req.MarketType == protocol.DMarketMarketAvatar || req.MarketType == protocol.DMarketMarketHall) {
 		s.mu.Lock()
 		rec, exists := s.byID[req.GoodsID]
+		var escrowed []inventory.BagEquipment
 		removed := false
 		if exists && !rec.AISeeded && rec.Data.SellerCharacID == uint32(w.role.ID) {
+			escrowed = append([]inventory.BagEquipment(nil), rec.Escrowed...)
 			delete(s.byID, req.GoodsID)
 			for i, l := range s.listings {
 				if l.Data.GoodsID == req.GoodsID {
@@ -656,7 +874,7 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 				},
 			}, nil
 		}
-		return []outboundPacket{
+		out := []outboundPacket{
 			{
 				Name: "dmarket_goods_proc_cancel",
 				Kind: 1,
@@ -674,18 +892,79 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 				ID:      protocol.NotiDMarketRegItemHash,
 				Payload: protocol.EncodeDMarketRegItemHashNoti(uint32(len(h1)), uint32(len(h2)), 0, 0, h1, h2),
 			},
-		}, nil
+		}
+		if len(escrowed) > 0 && w.characters != nil && w.characters.Store != nil {
+			ids := make([]uint32, 0, len(escrowed))
+			for _, eq := range escrowed {
+				ids = append(ids, eq.Template)
+			}
+			var restoredSlots []uint16
+			evKey := fmt.Sprintf("dmarket-cancel:%d:%d:%d", w.role.ID, req.GoodsID, time.Now().UnixNano())
+			saved, _, applied, rerr := w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, evKey, "us100-dmarket-cancel-v1", func(current storage.Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+				bag, berr := inventory.ReadBag(current.State)
+				if berr != nil {
+					return nil, nil, nil, berr
+				}
+				bag, slots, berr := bag.AddAvatars(ids)
+				if berr != nil {
+					return nil, nil, nil, berr
+				}
+				slotIdx := make(map[uint16]int, len(slots))
+				for i, sl := range slots {
+					slotIdx[sl] = i
+				}
+				for i := range bag.Avatars {
+					if idx, ok := slotIdx[bag.Avatars[i].Slot]; ok && idx < len(escrowed) && escrowed[idx].EmblemSockets != nil {
+						copied := *escrowed[idx].EmblemSockets
+						bag.Avatars[i].EmblemSockets = &copied
+					}
+				}
+				nextState, serr := inventory.SaveBag(current.State, bag)
+				if serr != nil {
+					return nil, nil, nil, serr
+				}
+				restoredSlots = slots
+				recJSON, _ := json.Marshal(map[string]any{"restored": len(slots)})
+				return nextState, recJSON, nil, nil
+			})
+			if rerr == nil && applied {
+				saved.WireID = w.role.WireID
+				w.role = saved
+				if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
+					slotSet := make(map[uint16]bool, len(restoredSlots))
+					for _, sl := range restoredSlots {
+						slotSet[sl] = true
+					}
+					var avRows [][protocol.CurrentItemRecordSize]byte
+					for _, av := range afterBag.Avatars {
+						if slotSet[av.Slot] {
+							avRows = append(avRows, inventory.EquipmentRow(av))
+						}
+					}
+					if len(avRows) > 0 {
+						if avUpd, aerr := protocol.US224InventorySpaceUpdateWithEmblems(1, avRows, afterBag.AvatarEmblemMap()); aerr == nil {
+							out = append(out, outboundPacket{Name: "dmarket_cancel_avatar_restore", Kind: 0, ID: 14, Payload: avUpd})
+						}
+					}
+				}
+			}
+		}
+		return out, nil
 	}
 
-	// Buy outfit from Avatar Market (ProcType == 4)
+	// Buy outfit from Avatar Market (ProcType == 1)
 	if req.ProcType == protocol.DMarketProcBuy {
 		s.mu.Lock()
 		rec, exists := s.byID[req.GoodsID]
 		var target protocol.DMarketReturnData
+		var snapshot dmarketListing
 		var isAI bool
+		var sellerAcct int64
 		if exists {
 			target = rec.Data
+			snapshot = *rec
 			isAI = rec.AISeeded
+			sellerAcct = rec.SellerAccountID
 		}
 		s.mu.Unlock()
 
@@ -706,9 +985,11 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 		}
 
 		avatarIDs := make([]uint32, 0, len(target.Items))
+		avatarEmblems := make([]*protocol.DMarketEmblemInfo, 0, len(target.Items))
 		for _, it := range target.Items {
 			if it.ItemID != 0 {
 				avatarIDs = append(avatarIDs, it.ItemID)
+				avatarEmblems = append(avatarEmblems, it.Emblems)
 			}
 		}
 		if len(avatarIDs) == 0 {
@@ -744,6 +1025,15 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 			if berr != nil {
 				return nil, nil, nil, berr
 			}
+			slotIdx := make(map[uint16]int, len(slots))
+			for i, sl := range slots {
+				slotIdx[sl] = i
+			}
+			for i := range bag.Avatars {
+				if idx, ok := slotIdx[bag.Avatars[i].Slot]; ok && idx < len(avatarEmblems) && avatarEmblems[idx] != nil {
+					applyDMarketEmblemsToBagEq(&bag.Avatars[i], avatarEmblems[idx])
+				}
+			}
 			nextState, serr := inventory.SaveBag(current.State, bag)
 			if serr != nil {
 				return nil, nil, nil, serr
@@ -772,16 +1062,28 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 		saved.WireID = w.role.WireID
 		w.role = saved
 
-		if !isAI {
-			s.mu.Lock()
-			delete(s.byID, req.GoodsID)
-			for i, l := range s.listings {
-				if l.Data.GoodsID == req.GoodsID {
-					s.listings = append(s.listings[:i], s.listings[i+1:]...)
-					break
-				}
+		// Record completed trade in 市价 (salesHistory).
+		s.mu.Lock()
+		snapshot.Data.State = 2
+		snapshot.Data.SaleOrTradeTime = nowSec
+		snapshot.Data.LastUpdateTime = nowSec
+		s.appendSaleHistoryLocked(&snapshot)
+		delete(s.byID, req.GoodsID)
+		for i, l := range s.listings {
+			if l.Data.GoodsID == req.GoodsID {
+				s.listings = append(s.listings[:i], s.listings[i+1:]...)
+				break
 			}
-			s.mu.Unlock()
+		}
+		s.mu.Unlock()
+
+		// Pay another player seller via mailbox (95% proceeds).
+		if !isAI && sellerAcct > 0 && target.SellerCharacID != uint32(w.role.ID) {
+			fee := uint64(target.Price) * dmarketAISellerFeeBps / 10000
+			payout := uint32(uint64(target.Price) - fee)
+			if payout > 0 {
+				_ = w.characters.Store.DeliverDMarketGoldMail(ctx, sellerAcct, int64(target.SellerCharacID), payout)
+			}
 		}
 
 		out := []outboundPacket{
@@ -821,6 +1123,55 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 			}
 		}
 		return out, nil
+	}
+
+	// Extend / re-register player's listing (ProcType == 4)
+	if req.ProcType == protocol.DMarketProcExtend && (req.MarketType == protocol.DMarketMarketAvatar || req.MarketType == protocol.DMarketMarketHall) {
+		s.mu.Lock()
+		rec, exists := s.byID[req.GoodsID]
+		var expireTime, lastUpdate uint32
+		extended := false
+		if exists && !rec.AISeeded && rec.Data.SellerCharacID == uint32(w.role.ID) {
+			rec.Data.ExpireTime = nowSec + dmarketListingTTLSec
+			rec.Data.LastUpdateTime = nowSec
+			if req.Price > 0 {
+				rec.Data.Price = req.Price
+			}
+			expireTime = rec.Data.ExpireTime
+			lastUpdate = rec.Data.LastUpdateTime
+			extended = true
+		}
+		s.mu.Unlock()
+		if !extended {
+			return []outboundPacket{
+				{
+					Name: "dmarket_goods_proc_extend_fail",
+					Kind: 1,
+					ID:   protocol.CmdDMarketGoodsProc,
+					Payload: protocol.EncodeDMarketGoodsProcResponse(false, protocol.DMarketGoodsProcResponse{
+						Result:     1,
+						ProcType:   protocol.DMarketProcExtend,
+						GoodsID:    req.GoodsID,
+						MarketType: req.MarketType,
+					}),
+				},
+			}, nil
+		}
+		return []outboundPacket{
+			{
+				Name: "dmarket_goods_proc_extend",
+				Kind: 1,
+				ID:   protocol.CmdDMarketGoodsProc,
+				Payload: protocol.EncodeDMarketGoodsProcResponse(true, protocol.DMarketGoodsProcResponse{
+					Result:      0,
+					ProcType:    protocol.DMarketProcExtend,
+					GoodsID:     req.GoodsID,
+					MarketType:  req.MarketType,
+					PriceOrGold: expireTime,
+					FeeOrCount:  lastUpdate,
+				}),
+			},
+		}, nil
 	}
 
 	return []outboundPacket{
@@ -905,12 +1256,30 @@ func (w *worldSession) handleDMarketFindData(p []byte) ([]outboundPacket, error)
 	s := globalDMarket()
 	s.mu.Lock()
 	pairs := make([]protocol.DMarketFindDataPair, 0, len(req.GoodsIDs))
-	for _, gid := range req.GoodsIDs {
-		var likes uint32
-		if rec, ok := s.byID[gid]; ok {
-			likes = rec.Data.LikeCount
+	if listType == 4 {
+		// ShowWindow / 装扮图鉴: return active Avatar Market listing count per official ShowWindowID.
+		counts := make(map[uint32]uint32, len(req.GoodsIDs))
+		for _, gid := range req.GoodsIDs {
+			counts[gid] = 0
 		}
-		pairs = append(pairs, protocol.DMarketFindDataPair{GoodsID: gid, LikeCount: likes})
+		for _, l := range s.listings {
+			if l.MarketType == protocol.DMarketMarketAvatar && l.Data.State == 1 && l.OutfitKind == 2 {
+				if _, want := counts[l.ShowWindowID]; want {
+					counts[l.ShowWindowID]++
+				}
+			}
+		}
+		for _, gid := range req.GoodsIDs {
+			pairs = append(pairs, protocol.DMarketFindDataPair{GoodsID: gid, LikeCount: counts[gid]})
+		}
+	} else {
+		for _, gid := range req.GoodsIDs {
+			var likes uint32
+			if rec, ok := s.byID[gid]; ok {
+				likes = rec.Data.LikeCount
+			}
+			pairs = append(pairs, protocol.DMarketFindDataPair{GoodsID: gid, LikeCount: likes})
+		}
 	}
 	s.mu.Unlock()
 	return []outboundPacket{
