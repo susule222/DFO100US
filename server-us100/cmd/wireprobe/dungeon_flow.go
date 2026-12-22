@@ -131,7 +131,9 @@ func (w *worldSession) checkTownGate() error {
 func (w *worldSession) enterSelectPlan() []outboundPacket {
 	parts := w.gatePackets()
 	if w.gateSet.ReferenceOrder {
-		// 0164 -> license/guild -> 0005 -> daily limits -> 0017 -> 0003 -> 001A -> 001B -> 0009
+		// 0164 -> license/guild -> 0005 -> daily limits -> 0017 -> 0003 -> 001A -> [0009 if MinimalGate] -> 001B -> [0009]
+		// In MinimalGate mode, send NOTI 9 before NOTI 27 so SelectDungeonScene's
+		// SetHellPartyButtonState (0x144e4a7c0) sees GetPartyLeader() == LocalPlayer.
 		plan := make([]outboundPacket, 0, 10)
 		plan = append(plan, parts.gateAck...)
 		plan = append(plan, parts.finishedQuests...)
@@ -142,6 +144,11 @@ func (w *worldSession) enterSelectPlan() []outboundPacket {
 		plan = append(plan, parts.area...)
 		plan = append(plan, parts.userState)
 		plan = append(plan, parts.udpHost)
+		if w.gateSet.MinimalGate && len(parts.party) > 0 {
+			plan = append(plan, parts.party...)
+			plan = append(plan, parts.enterSelect...)
+			return plan
+		}
 		plan = append(plan, parts.enterSelect...)
 		plan = append(plan, parts.party...)
 		return plan
@@ -219,6 +226,30 @@ func (w *worldSession) gatePackets() gatePacketParts {
 		}
 		parts.permissions = w.sourceGatePermissions()
 		parts.dailyLimits = w.gateDailyLimits(time.Now())
+		if w.gateSet.PartyPreload {
+			// Populate solo/AI party info before NOTI 27 so SelectDungeonScene's
+			// SetHellPartyButtonState (0x144e4a854) and OnClickHellButton
+			// (0x144e3d65f) see GetPartyLeader() == LocalPlayer.
+			if w.hasAIParty() {
+				if pkts, e := w.townPartyRestorePackets(); e != nil {
+					log.Printf("dungeon enter-select AI party preload unavailable: %v", e)
+				} else {
+					parts.party = pkts
+				}
+			} else if w.role.WireID != 0 && w.role.WireID != 0xffff {
+				if party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx); e != nil {
+					log.Printf("dungeon enter-select party preload unavailable: %v", e)
+				} else {
+					w.soloPartyReady = true
+					parts.party = []outboundPacket{{"dungeon_party_preloaded", 0, 9, party}}
+				}
+			}
+			// Sync any out-of-range AI teammate levels (maxLv - minLv <= 8) so
+			// NOTI 27 (0x14351ecda) keeps the Hell Party button enabled.
+			if w.hasAIParty() {
+				parts.party = append(w.syncAIPartyLevelPackets(), parts.party...)
+			}
+		}
 		return parts
 	}
 	// The two license-dungeon packets (S0/02FD, S0/02FE) used to be sent for
@@ -349,7 +380,7 @@ func (w *worldSession) gatePackets() gatePacketParts {
 			if pkts, e := w.townPartyRestorePackets(); e != nil {
 				log.Printf("dungeon enter-select AI party preload unavailable: %v", e)
 			} else {
-				parts.party = pkts
+				parts.party = append(w.syncAIPartyLevelPackets(), pkts...)
 			}
 		} else if party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx); e != nil {
 			log.Printf("dungeon enter-select party preload unavailable: %v", e)
@@ -686,9 +717,18 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 			return nil, nil, fmt.Errorf("dungeon %d not eligible at worldmap %d for current quests", r.ID, w.gateWorldmap())
 		}
 	}
+	hellRequested := r.Mode2 == 1 || r.Mode2 == 7
+	pvfAccepted := accepted
+	if hellRequested && r.SSO == 0 {
+		// Scenario mazes carry [escape hell] 1; prefer the Quest==0 maze's maps.
+		pvfAccepted = nil
+	}
 	selectCat := w.dungeons
 	if _, ok := w.dungeons.Dungeons[r.ID]; !ok && w.dungeonPVF != nil && !isSpecialIsolatedDungeon(r.ID) {
-		overlay, err := w.dungeonPVF.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, r.ID, accepted)
+		overlay, err := w.dungeonPVF.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, r.ID, pvfAccepted)
+		if err != nil && hellRequested && r.SSO == 0 {
+			overlay, err = w.dungeonPVF.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, r.ID, accepted)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -713,7 +753,9 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	}
 	var campfirePackets []outboundPacket
 	if r.ID != catalog.PoongjinTrainingRoomID {
-		if ev := w.eventPolicy(); ev.HellParty.Enabled {
+		if s.HellMode {
+			s.AssignHellParty(seed)
+		} else if ev := w.eventPolicy(); ev.HellParty.Enabled {
 			s.AssignRandomHell(seed, ev.HellParty.TriggerChance, ev.HellParty.MinDungeonLevel)
 		}
 		w.addHalloweenWisp(s, now)
@@ -722,7 +764,11 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	w.setTownAIView(false, 0, 0)
 	w.clearDisguiseState()
 	w.dungeonStatusSynced = false
-	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: w.appendAIAlliesForRoomWithContext(s.Monsters, 1, s.Definition.BasisLevel)})
+	isHellStart := s.NeedsHellPillar()
+	if isHellStart {
+		s.EnsureHellPartyWave(seed)
+	}
+	start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, IsHellRoom: isHellStart, Monsters: w.appendAIAlliesForRoomWithContext(s.Monsters, 1, s.Definition.BasisLevel)})
 	if e != nil {
 		return nil, nil, e
 	}
@@ -1014,6 +1060,14 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return w.sceneObjectDeath(ctx)
+	}
+	// Destroying the Hell Gate Pillar (30528) in an active Hell Party room is
+	// reported via CMD 39 (either Killer=0xFFFF or player WireID); acknowledge
+	// cleanly so pillar breaks never fail the room.
+	if w.activeDungeon.IsHellRoom() && r.Entity == dungeon.HellGatePillarTemplate && !w.activeDungeon.HasMonster(uint16(r.Entity)) {
+		if r.Killer == 65535 || r.Killer == w.role.WireID {
+			return []outboundPacket{{"monster_death_ack", 1, 39, []byte{1}}}, nil
+		}
 	}
 	// General destructible passive object deaths (CMD 39 with Entity=templateID,
 	// Killer=0xFFFF, e.g. 80458 in Q3205, 80456 in Q3210, 80454 in Q3446, 8824
@@ -1434,11 +1488,16 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	case next.Room.X == w.activeDungeon.Room.X && next.Room.Y != w.activeDungeon.Room.Y:
 		entryDir = 0
 	}
+	isHellRoom := false
 	var monsters []protocol.DungeonMonster
 	if !revisit {
+		isHellRoom = next.NeedsHellPillar()
+		if isHellRoom {
+			next.EnsureHellPartyWave(seed)
+		}
 		monsters = w.appendAIAlliesForRoomWithContext(next.LivingMonsters(), entryDir, next.Definition.BasisLevel)
 	}
-	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Revisit: revisit, Seed: seed, Map: next.Room.Map, Monsters: monsters})
+	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Revisit: revisit, IsHellRoom: isHellRoom, Seed: seed, Map: next.Room.Map, Monsters: monsters})
 	if e != nil {
 		return nil, nil, e
 	}

@@ -1,0 +1,220 @@
+package dungeon
+
+import (
+	"dfolan/internal/catalog"
+	"dfolan/internal/game/protocol"
+	"sort"
+)
+
+// HellGatePillarTemplate is the classic Hell Party sealing pillar object ID
+// verified in US100 PVF etc/randomhell.etc and map/counterattack_r/21451_hell.map.
+const HellGatePillarTemplate uint32 = 30528
+
+// Verified US100 PVF etc/hellparty.etc demon template IDs.
+var hellPartyDemons = []uint32{
+	10618, 25617, 15603, 10620, 20611, 15606, 10601, 10621, 30004, 10626, 30003,
+}
+
+type hellAPCTier struct {
+	minLv, maxLv int
+	normal       []uint32
+	leader       []uint32
+}
+
+// Verified US100 PVF etc/randomhell.etc [apc list] tiers.
+var hellPartyAPCTiers = []hellAPCTier{
+	{
+		minLv:  1,
+		maxLv:  60,
+		normal: []uint32{125, 126, 127, 128, 18, 78, 79, 80, 81, 82, 92, 96, 97, 99, 100, 101, 102},
+		leader: []uint32{17, 19, 45, 77, 91, 93, 94, 95},
+	},
+	{
+		minLv:  61,
+		maxLv:  70,
+		normal: []uint32{125, 126, 127, 128, 31, 32, 34, 36, 37, 38, 39, 40, 41},
+		leader: []uint32{33, 35, 42, 43, 44},
+	},
+	{
+		minLv:  71,
+		maxLv:  80,
+		normal: []uint32{116, 117, 118, 119, 120, 135, 136, 137, 138, 139, 140, 162},
+		leader: []uint32{108, 109, 110, 111, 112, 113, 114, 115},
+	},
+	{
+		minLv:  81,
+		maxLv:  85,
+		normal: []uint32{125, 126, 127, 128, 151, 152, 153, 154, 165, 161, 164},
+		leader: []uint32{155, 157, 159, 163},
+	},
+	{
+		minLv:  86,
+		maxLv:  120,
+		normal: []uint32{125, 126, 127, 128, 176, 177, 167, 168, 170, 171, 173, 174},
+		leader: []uint32{166, 169, 172, 175},
+	},
+}
+
+func hellAPCPoolForLevel(lv int) hellAPCTier {
+	for _, tier := range hellPartyAPCTiers {
+		if lv >= tier.minLv && lv <= tier.maxLv {
+			return tier
+		}
+	}
+	return hellPartyAPCTiers[len(hellPartyAPCTiers)-1]
+}
+
+// AssignHellParty marks the Hell Party room for an explicit Hell Mode run or
+// dedicated Inferno / Temporal Rift dungeon.
+func (s *Session) AssignHellParty(seed uint32) bool {
+	if s == nil || s.Definition.IsLostLand() || s.Definition.Tournament || s.Definition.ID == catalog.PoongjinTrainingRoomID {
+		return false
+	}
+	if s.Definition.IsInfernoDungeon() {
+		s.HasHellRoom = true
+		s.HellRoom = s.Maze.Boss
+		s.HellMode = true
+		return true
+	}
+	if !s.HellMode {
+		return false
+	}
+	if pos, ok := s.Definition.SealDoorPos(s.Maze.Index); ok {
+		for _, r := range s.Maze.Rooms {
+			if r.X == pos[0] && r.Y == pos[1] && (pos != s.Maze.Start || len(s.Maze.Rooms) == 1) {
+				s.HasHellRoom = true
+				s.HellRoom = pos
+				return true
+			}
+		}
+	}
+	var cands []catalog.DungeonRoom
+	for _, r := range s.Maze.Rooms {
+		if r.X == s.Maze.Start[0] && r.Y == s.Maze.Start[1] {
+			continue
+		}
+		if r.X == s.Maze.Boss[0] && r.Y == s.Maze.Boss[1] {
+			continue
+		}
+		cands = append(cands, r)
+	}
+	if len(cands) == 0 {
+		for _, r := range s.Maze.Rooms {
+			if r.X == s.Maze.Boss[0] && r.Y == s.Maze.Boss[1] {
+				cands = append(cands, r)
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return false
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].X != cands[j].X {
+			return cands[i].X < cands[j].X
+		}
+		return cands[i].Y < cands[j].Y
+	})
+	chosen := cands[int((seed>>8)%uint32(len(cands)))]
+	s.HasHellRoom = true
+	s.HellRoom = [2]byte{chosen.X, chosen.Y}
+	return true
+}
+
+// NeedsHellPillar reports whether the current room requires the native NOTI 29
+// g_bIsHellPartyRoom flag to spawn the Hell Gate Pillar (30528).
+// Dedicated Inferno dungeons already spawn their native boss room without a pillar,
+// and maps that embed 30528 in [special passive object] do not need a duplicate.
+func (s *Session) NeedsHellPillar() bool {
+	return s != nil && s.IsHellRoom() && !s.Definition.IsInfernoDungeon() && s.Definition.IsHellDungeon() && !s.HasPassiveObject(HellGatePillarTemplate)
+}
+
+// EnsureHellPartyWave appends 3 Hell Party Demons (Rank 0/1) and 3 Hell Party
+// APCs (Rank 5/7, Team 100, SourceIndex DynamicAIAllySourceIndex) attached to
+// the Hell Gate Pillar (SpecialPassiveObject=true, SpecialPassiveObjectIndex=-1)
+// once per room map. It returns the newly appended actors (or nil if skipped).
+func (s *Session) EnsureHellPartyWave(seed uint32) []protocol.DungeonMonster {
+	if s == nil || !s.NeedsHellPillar() {
+		return nil
+	}
+	if s.HellSpawned == nil {
+		s.HellSpawned = map[uint32]bool{}
+	}
+	if s.HellSpawned[s.Room.Map] {
+		return nil
+	}
+	s.HellSpawned[s.Room.Map] = true
+	if s.PassiveObjects == nil {
+		s.PassiveObjects = map[uint32]int{}
+	}
+	s.PassiveObjects[HellGatePillarTemplate] = 1
+
+	lv := int(s.Definition.BasisLevel)
+	if lv < 1 {
+		lv = 1
+	} else if lv > 100 {
+		lv = 100
+	}
+	tier := hellAPCPoolForLevel(lv)
+	rng := seed ^ (s.Room.Map * 0x9e3779b1)
+	nextRand := func(n int) int {
+		rng ^= rng << 13
+		rng ^= rng >> 17
+		rng ^= rng << 5
+		if n <= 1 {
+			return 0
+		}
+		return int(rng % uint32(n))
+	}
+
+	wave := make([]protocol.DungeonMonster, 0, 6)
+	allocEntity := func() uint16 {
+		if s.NextEntity < 4096 {
+			s.NextEntity = 4096
+		}
+		eid := s.NextEntity
+		s.NextEntity++
+		return eid
+	}
+
+	for i := 0; i < 3; i++ {
+		rank := byte(0)
+		if i == 2 {
+			rank = 1
+		}
+		wave = append(wave, protocol.DungeonMonster{
+			Entity:                    allocEntity(),
+			SourceIndex:               0,
+			Template:                  hellPartyDemons[nextRand(len(hellPartyDemons))],
+			Level:                     byte(lv),
+			Rank:                      rank,
+			Team:                      100,
+			SpecialPassiveObject:      true,
+			SpecialPassiveObjectIndex: -1,
+		})
+	}
+	for i := 0; i < 3; i++ {
+		pool := tier.normal
+		rank := byte(5)
+		if i == 2 && len(tier.leader) > 0 {
+			pool = tier.leader
+			rank = 7
+		}
+		wave = append(wave, protocol.DungeonMonster{
+			Entity:                    allocEntity(),
+			SourceIndex:               protocol.DynamicAIAllySourceIndex,
+			Template:                  pool[nextRand(len(pool))],
+			Level:                     byte(lv),
+			Rank:                      rank,
+			Team:                      100,
+			SpecialPassiveObject:      true,
+			SpecialPassiveObjectIndex: -1,
+		})
+	}
+
+	s.Monsters = append(s.Monsters, wave...)
+	if s.Visited == nil {
+		s.Visited = map[uint32][]protocol.DungeonMonster{}
+	}
+	s.Visited[s.Room.Map] = s.Monsters
+	return wave
+}

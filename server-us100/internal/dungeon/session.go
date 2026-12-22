@@ -28,6 +28,8 @@ type Session struct {
 	NextEntity              uint16
 	HasHellRoom             bool
 	HellRoom                [2]byte
+	HellMode                bool
+	HellSpawned             map[uint32]bool
 	PassiveObjects          map[uint32]int
 	DestroyedPassiveObjects map[uint32]int
 	EnemyAICount            int
@@ -108,16 +110,25 @@ func Select(c catalog.DungeonCatalog, r protocol.DungeonSelection, level byte, a
 		return nil, fmt.Errorf("unsupported dungeon option")
 	}
 	// Never reinterpret a practice/special selection as an ordinary run;
-	// ordinary difficulty tiers (0..5) remain permitted on expanded routes.
-	if _, expanded := c.Expanded[r.ID]; expanded && (r.EntryOption != 0 || r.Mode2 != 0 || r.SSO != 0) {
+	// ordinary difficulty tiers (0..5) and Hell Party modes (1, 7) remain
+	// permitted on expanded routes.
+	if _, expanded := c.Expanded[r.ID]; expanded && (r.EntryOption != 0 || (r.Mode2 != 0 && r.Mode2 != 1 && r.Mode2 != 7) || r.SSO != 0) {
 		return nil, fmt.Errorf("special mode not verified for dungeon %d", r.ID)
 	}
+	hellRequested := r.Mode2 == 1 || r.Mode2 == 7 || d.IsInfernoDungeon()
 	// The Stage3 body carries no quest id, so the maze is the one a currently
 	// accepted quest connects to; the reference's start-room resolver does the
-	// same from the character's own quest sets. With nothing accepted it falls
-	// back to the dungeon's first resolved maze, which is the "free" route the
-	// reference lands on when no story task is active.
-	chosen, err := EntryMaze(d, func(id uint16) bool { return accepted[id] })
+	// same from the character's own quest sets. When Hell Party is explicitly
+	// requested (and ScenarioMode == 0), prefer the non-scenario (Quest == 0)
+	// maze because scenario mazes carry `[escape hell] 1`.
+	var chosen *catalog.DungeonMaze
+	var err error
+	if hellRequested && r.SSO == 0 {
+		chosen, err = EntryMaze(d, func(uint16) bool { return false })
+	}
+	if chosen == nil || err != nil {
+		chosen, err = EntryMaze(d, func(id uint16) bool { return accepted[id] })
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -126,6 +137,7 @@ func Select(c catalog.DungeonCatalog, r protocol.DungeonSelection, level byte, a
 		return nil, err
 	}
 	s.Difficulty = byte(r.Difficulty)
+	s.HellMode = hellRequested
 	return s, nil
 }
 
@@ -380,7 +392,7 @@ func (s *Session) ConfirmDeath(entity uint32, killer, actor uint16) (bool, error
 	// dynamic boss check for that entity.
 	if entity > 0 && entity < 65535 {
 		eid := uint16(entity)
-		if (s.DynamicBosses != nil && s.DynamicBosses[eid]) || s.EnemyAICount > 0 || len(s.Room.LayeredMaps) > 0 || s.Definition.Tournament || s.Definition.ID == catalog.PoongjinTrainingRoomID {
+		if (s.DynamicBosses != nil && s.DynamicBosses[eid]) || s.EnemyAICount > 0 || len(s.Room.LayeredMaps) > 0 || s.Definition.Tournament || s.Definition.ID == catalog.PoongjinTrainingRoomID || s.IsHellRoom() {
 			unowned := killer == 65535 || s.Definition.ID == catalog.PoongjinTrainingRoomID
 			if killer != actor && killer != 65535 {
 				return false, fmt.Errorf("foreign combat killer")

@@ -399,9 +399,10 @@ func (s *Session) stackable(id uint32) bool {
 }
 
 // applyHellPartyDrop bursts Hell Party epic/mythic drops when the last combat
-// monster in the NOTI 28 Random Hell room is defeated.
+// monster in the Hell Party / Temporal Rift room is defeated.
 func (s *Session) applyHellPartyDrop(d *dungeon.Session, monster *protocol.DungeonMonster, result *Outcome) {
-	if s.hellRoomDropped || s.HellParty == nil || !s.HellParty.Enabled || !d.IsHellRoom() || s.Equipment == nil || monster == nil || monster.NonCombat {
+	eventEnabled := s.HellParty != nil && s.HellParty.Enabled
+	if s.hellRoomDropped || (!d.HellMode && !eventEnabled) || !d.IsHellRoom() || s.Equipment == nil || monster == nil || monster.NonCombat {
 		return
 	}
 	for _, m := range d.Monsters {
@@ -410,9 +411,17 @@ func (s *Session) applyHellPartyDrop(d *dungeon.Session, monster *protocol.Dunge
 		}
 	}
 	s.hellRoomDropped = true
-	count := s.HellParty.DropCount
-	if count < 1 {
-		count = 1
+	count := 2
+	epicWeight := 85
+	mythicWeight := 15
+	if s.HellParty != nil {
+		if s.HellParty.DropCount >= 1 {
+			count = s.HellParty.DropCount
+		}
+		if s.HellParty.EpicWeight > 0 || s.HellParty.MythicWeight > 0 {
+			epicWeight = s.HellParty.EpicWeight
+			mythicWeight = s.HellParty.MythicWeight
+		}
 	}
 	if s.UnstableRiftActive {
 		count++
@@ -428,8 +437,8 @@ func (s *Session) applyHellPartyDrop(d *dungeon.Session, monster *protocol.Dunge
 	helper := &GlobalDropPolicy{
 		Lv100Abyss: Lv100AbyssPolicy{
 			Enabled:      true,
-			EpicWeight:   s.HellParty.EpicWeight,
-			MythicWeight: s.HellParty.MythicWeight,
+			EpicWeight:   epicWeight,
+			MythicWeight: mythicWeight,
 			PoolMode:     "lv100_all",
 		},
 	}

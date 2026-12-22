@@ -128,6 +128,38 @@ func (w *worldSession) buildPartyP2PInfoLocked() (outboundPacket, bool, error) {
 	return outboundPacket{Name: "party_p2p_info", Kind: 0, ID: protocol.NotiPartyP2PInfo, Payload: payload}, true, nil
 }
 
+// syncAIPartyLevelPackets clamps any active AI teammate whose level differs
+// from the player by more than 8 levels and returns NOTI 2 packets so the
+// client's NOTI 27 check (0x14351ecda: maxLv - minLv <= 8) keeps the Hell
+// Party button enabled.
+func (w *worldSession) syncAIPartyLevelPackets() []outboundPacket {
+	if w == nil || w.level == 0 {
+		return nil
+	}
+	st := w.aiState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.party) == 0 {
+		return nil
+	}
+	mgr := w.ensureTownAILocked()
+	var out []outboundPacket
+	for _, aid := range st.party {
+		ai, ok := mgr.Lookup(aid)
+		if !ok {
+			continue
+		}
+		diff := int(ai.Level) - int(w.level)
+		if diff < -8 || diff > 8 {
+			ai.Level = w.level
+			if payload, err := mgr.BasicPacket(ai, w.channelCtx); err == nil {
+				out = append(out, outboundPacket{Name: "town_ai_level_synced", Kind: 0, ID: 2, Payload: payload})
+			}
+		}
+	}
+	return out
+}
+
 func (w *worldSession) townPartyRestorePackets() ([]outboundPacket, error) {
 	if w == nil {
 		return nil, nil

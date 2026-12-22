@@ -189,8 +189,13 @@ func EnterDungeonSelectionDirect() []byte {
 // DungeonSelection mirrors the US Stage3 (90/100) SELECT_DUNGEON body exactly as
 // the reference server parses it (flow-dungeon_enter.parse_0010_plain):
 //
-//	u32 dungeon_id | u8 difficulty | u16 entry_option | u8 mode2 | u8 sso |
+//	u32 dungeon_id | u8 difficulty | u16 entry_option | u8 mode2 | u8 scenario |
 //	u16 extra16 | u32 extra32 | u8 tail0 | u8 tail1        (= 17 bytes)
+//
+// Verified against DFO_unpacked.exe (0x144e432fa..0x144e43440):
+//   - Mode2 ([scene+0x65c]): 0 = normal, 1 = Hell Party / Inferno Dungeon,
+//     3 = practice, 7 = special/legend Hell.
+//   - SSO ([scene+0x668]): scenario/episode mode toggle (0 = normal/hell, 1 = scenario).
 //
 // Party stays in the struct only because the solo-party normalisation call site
 // reads it; the US layout carries no party field, so it is always zero.
@@ -332,11 +337,12 @@ type DungeonMonster struct {
 	SpecialPassiveObjectIndex int8     // NOTI 29 int8 [rbp-0x7d] -> [entry+0x1c]; 0-based [special passive object] index when SpecialPassiveObject is true (wire default -1 = 0xFF).
 }
 type StartMapState struct {
-	Position  [2]byte
-	LayerMode byte
-	Revisit   bool
-	Seed, Map uint32
-	Monsters  []DungeonMonster
+	Position   [2]byte
+	LayerMode  byte
+	Revisit    bool
+	IsHellRoom bool // NOTI 29 g_bIsHellPartyRoom (0x1434e3251 -> 0x14978987d); triggers Hell Gate Pillar (0x143b69496).
+	Seed, Map  uint32
+	Monsters   []DungeonMonster
 }
 
 // StartMapUS100 creates a room with its current actors. In the US100 reader
@@ -365,7 +371,11 @@ func StartMapUS100(s StartMapState) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(p, 0, 0, 0, 0), nil // No extra drops, fog or groups. Solo party slot 0.
+	var hellFlag byte
+	if s.IsHellRoom {
+		hellFlag = 1
+	}
+	return append(p, 0, hellFlag, 0, 0), nil // extraAPCCount=0, g_bIsHellPartyRoom, extraGroups=0, soloPartySlot=0.
 }
 
 func StartMap(s StartMapState) ([]byte, error) {
@@ -386,6 +396,12 @@ func StartMap(s StartMapState) ([]byte, error) {
 	}
 	return append(p, 0, 0, 0, 255), nil // no extra APC/group rows; no other-party actor
 }
+
+// DynamicAIAllySourceIndex selects the client's map-independent dynamic APC
+// spawn branch (0x143b621c3, enabled by ngs_stub RVA 0x3B6733A jl->jle fix) so
+// party AI allies spawn directly from Template while honoring Team and CanPass
+// even on maps with zero authored [ai character] entries.
+const DynamicAIAllySourceIndex uint32 = 10000
 
 // IsAICharacterRank reports whether rank selects the US100 CAICharacter spawn
 // branch (0x145640440: (rank - 5) <= 3 -> 5=normal, 6=champion, 7=named, 8=boss).

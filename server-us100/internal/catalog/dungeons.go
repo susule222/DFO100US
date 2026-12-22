@@ -62,6 +62,78 @@ func (d DungeonDefinition) SingleDifficulty() bool {
 	return false
 }
 
+// IsHellDungeon reports whether the dungeon script declares `[hell dungeon] 1`
+// (either at top-level or inside a `[maze info]` block).
+func (d DungeonDefinition) IsHellDungeon() bool {
+	cells := d.Script.Cells
+	for i := 0; i+1 < len(cells); i++ {
+		if cells[i].Type == 3 && cells[i].Text == "[hell dungeon]" &&
+			cells[i+1].Type == 0 && cells[i+1].Value == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// IsInfernoDungeon reports whether the dungeon script declares `[inferno dungeon]`
+// (dedicated Temporal Rift / Inferno Mode dungeons whose boss room serves as the Hell room).
+func (d DungeonDefinition) IsInfernoDungeon() bool {
+	for _, c := range d.Script.Cells {
+		if c.Type == 3 && c.Text == "[inferno dungeon]" {
+			return true
+		}
+	}
+	return false
+}
+
+func (d DungeonDefinition) mazeCells(mazeIndex byte) []pvf.Token {
+	cells := d.Script.Cells
+	var idx int
+	for i := 0; i < len(cells); i++ {
+		if cells[i].Type != 3 || cells[i].Text != "[maze info]" {
+			continue
+		}
+		start := i + 1
+		i++
+		for i < len(cells) && !(cells[i].Type == 3 && cells[i].Text == "[maze info]") {
+			i++
+		}
+		if idx == int(mazeIndex) {
+			return cells[start:i]
+		}
+		idx++
+		i--
+	}
+	return nil
+}
+
+// SealDoorPos returns the `[seal door pos]` coordinates declared inside the
+// mazeIndex-th `[maze info]` block, if present and valid.
+func (d DungeonDefinition) SealDoorPos(mazeIndex byte) ([2]byte, bool) {
+	c := d.mazeCells(mazeIndex)
+	if len(c) == 0 {
+		return [2]byte{}, false
+	}
+	pos, err := dungeonPair(sectionCells(c, "[seal door pos]"))
+	if err != nil {
+		return [2]byte{}, false
+	}
+	return pos, true
+}
+
+// MazeEscapesHell reports whether the mazeIndex-th `[maze info]` block declares
+// `[escape hell] 1` (scenario mazes that suppress Hell Party encounters).
+func (d DungeonDefinition) MazeEscapesHell(mazeIndex byte) bool {
+	c := d.mazeCells(mazeIndex)
+	for i := 0; i+1 < len(c); i++ {
+		if c[i].Type == 3 && c[i].Text == "[escape hell]" &&
+			c[i+1].Type == 0 && c[i+1].Value == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (d DungeonDefinition) AllowsWarp(from, to [2]byte) bool {
 	fx, fy := int8(from[0]), int8(from[1])
 	for _, w := range d.Warps {
