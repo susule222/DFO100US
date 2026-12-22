@@ -374,6 +374,34 @@ def _draw_icon(p: QPainter, name: str, s: float, active: bool, dark_fg: bool) ->
             ny = c + s * 0.36 * math.sin(ang)
             p.drawEllipse(QPointF(nx, ny), s * 0.065, s * 0.065)
 
+    elif name == 'hp':
+        # Crimson-gold vitality heart with crisp pulse line
+        heart = QPainterPath()
+        heart.moveTo(c, s * 0.84)
+        heart.cubicTo(s * 0.10, s * 0.56, s * 0.08, s * 0.18, c, s * 0.32)
+        heart.cubicTo(s * 0.92, s * 0.18, s * 0.90, s * 0.56, c, s * 0.84)
+        hgrad = QLinearGradient(0, s * 0.16, s, s * 0.84)
+        if active:
+            hgrad.setColorAt(0.0, QColor('#ff8aa1'))
+            hgrad.setColorAt(0.5, QColor('#f43f5e'))
+            hgrad.setColorAt(1.0, QColor('#be123c'))
+        else:
+            hgrad.setColorAt(0.0, QColor('#d99aa5'))
+            hgrad.setColorAt(1.0, QColor('#8c4958'))
+        p.setPen(QPen(QBrush(grad), max(1.2, s * 0.055), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(QBrush(hgrad))
+        p.drawPath(heart)
+        pulse = QPainterPath()
+        pulse.moveTo(s * 0.24, s * 0.50)
+        pulse.lineTo(s * 0.39, s * 0.50)
+        pulse.lineTo(s * 0.45, s * 0.37)
+        pulse.lineTo(s * 0.54, s * 0.63)
+        pulse.lineTo(s * 0.60, s * 0.50)
+        pulse.lineTo(s * 0.76, s * 0.50)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor('#fff7d6') if active else QColor('#f1e0be'), max(1.3, s * 0.065), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPath(pulse)
+
 
 @lru_cache(maxsize=128)
 def render_pixmap(name: str, size: int = 20, active: bool = True, dark_fg: bool = False) -> QPixmap:

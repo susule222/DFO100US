@@ -550,8 +550,8 @@ class LauncherMainWindow(QMainWindow):
         sidebar.setObjectName("Sidebar")
         sidebar.setFixedWidth(226)
         side_layout = QVBoxLayout(sidebar)
-        side_layout.setContentsMargins(14, 18, 14, 16)
-        side_layout.setSpacing(8)
+        side_layout.setContentsMargins(14, 16, 14, 14)
+        side_layout.setSpacing(6)
 
         emblem_box = QFrame()
         emblem_box.setStyleSheet(
@@ -582,7 +582,7 @@ class LauncherMainWindow(QMainWindow):
         side_layout.addSpacing(6)
 
         self.nav_btns: List[QPushButton] = []
-        self._nav_icon_names = ["login", "items", "abyss", "wardrobe", "mods", "character", "events", "ai"]
+        self._nav_icon_names = ["login", "items", "abyss", "wardrobe", "mods", "character", "events", "ai", "hp"]
         nav_titles = [
             " 登录与启动",
             " 物品可视化添加",
@@ -592,6 +592,7 @@ class LauncherMainWindow(QMainWindow):
             " 角色属性",
             " 活动中心",
             " 自定义 AI",
+            " 全局血量设置",
         ]
         for idx, (text, iname) in enumerate(zip(nav_titles, self._nav_icon_names)):
             btn = QPushButton(text)
@@ -658,6 +659,7 @@ class LauncherMainWindow(QMainWindow):
         self.stack.addWidget(self.build_character())
         self.stack.addWidget(self.build_activities())
         self.stack.addWidget(self.build_ai())
+        self.stack.addWidget(self.build_hp())
         main_layout.addWidget(self.stack, 1)
 
     def switch_page(self, index: int):

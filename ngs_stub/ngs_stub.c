@@ -3391,6 +3391,888 @@ static void patch_fast_channel_select_hook(void)
     }
 }
 
+// ---- Return-to-town hooks for special channels (Avatar Market 70, Arena 8/13) ----
+// When entering a special channel via CSelectChannelWindow2017, DFO.exe's
+// CNSelectChannelSocket::connectChannel (RVA 0x34374E0) unconditionally overwrites
+// prevChannelIP/Port (RVA 0x976DB48 / 0x976DB4C) with that special channel.
+// Clicking Return to Town calls CNSelectChannelSocket::setPermitReturnToPrev(true)
+// (RVA 0x343A830) and reconnects to prevChannelIP/Port, which would loop back into
+// the special channel unless we restore the last normal town channel (or look up
+// a normal channel via MatchChannelMoveManager::findChannelByType).
+typedef BYTE (__fastcall *connect_channel_fn)(void *self, DWORD ip, WORD port);
+typedef void (__fastcall *set_permit_return_prev_fn)(void *self, BYTE permit);
+
+static BYTE *g_rtt_exe = NULL;
+static connect_channel_fn g_orig_connect_channel = NULL;
+static set_permit_return_prev_fn g_orig_set_permit_return_to_prev = NULL;
+static void *(__fastcall *g_rtt_ch_mgr_get)(void) = NULL;
+static void *(__fastcall *g_rtt_ch_mgr_find)(void *mgr, DWORD ip, WORD port) = NULL;
+static void *(__fastcall *g_rtt_match_mgr_get)(void) = NULL;
+static void *(__fastcall *g_rtt_match_find_by_type)(void *mgr, int chType) = NULL;
+static DWORD g_last_normal_ch_ip = 0;
+static WORD g_last_normal_ch_port = 0;
+
+static int is_normal_town_channel_type(int t)
+{
+    return (t == 22 || t == 1 || t == 0);
+}
+
+static int lookup_channel_type_by_addr(DWORD ip, WORD port)
+{
+    if (ip == 0 || port == 0 || g_rtt_ch_mgr_get == NULL || g_rtt_ch_mgr_find == NULL) {
+        return -1;
+    }
+    void *mgr = g_rtt_ch_mgr_get();
+    if (mgr == NULL) {
+        return -1;
+    }
+    void *ch = g_rtt_ch_mgr_find(mgr, ip, port);
+    if (ch == NULL) {
+        return -1;
+    }
+    void **vt = *(void ***)ch;
+    if (vt == NULL || vt[0x168 / 8] == NULL) {
+        return -1;
+    }
+    return ((int (__fastcall *)(void *))vt[0x168 / 8])(ch);
+}
+
+static BYTE __fastcall hook_connect_channel(void *self, DWORD ip, WORD port)
+{
+    int t = lookup_channel_type_by_addr(ip, port);
+    if (is_normal_town_channel_type(t)) {
+        g_last_normal_ch_ip = ip;
+        g_last_normal_ch_port = port;
+    }
+    if (g_orig_connect_channel != NULL) {
+        return g_orig_connect_channel(self, ip, port);
+    }
+    return 0;
+}
+
+static void __fastcall hook_set_permit_return_to_prev(void *self, BYTE permit)
+{
+    if (permit != 0 && g_rtt_exe != NULL) {
+        DWORD *prev_ip_ptr = (DWORD *)(g_rtt_exe + 0x976DB48);
+        WORD *prev_port_ptr = (WORD *)(g_rtt_exe + 0x976DB4C);
+        DWORD prev_ip = *prev_ip_ptr;
+        WORD prev_port = *prev_port_ptr;
+        int prev_type = lookup_channel_type_by_addr(prev_ip, prev_port);
+        if (!is_normal_town_channel_type(prev_type)) {
+            DWORD fb_ip = g_last_normal_ch_ip;
+            WORD fb_port = g_last_normal_ch_port;
+            if ((fb_ip == 0 || fb_port == 0) && g_rtt_match_mgr_get != NULL && g_rtt_match_find_by_type != NULL) {
+                void *mm = g_rtt_match_mgr_get();
+                if (mm != NULL) {
+                    static const int fallback_types[] = { 22, 1, 0 };
+                    for (int i = 0; i < 3; i++) {
+                        void *ch = g_rtt_match_find_by_type(mm, fallback_types[i]);
+                        if (ch != NULL) {
+                            void **vt = *(void ***)ch;
+                            if (vt != NULL && vt[0x1F8 / 8] != NULL && vt[0x200 / 8] != NULL) {
+                                fb_ip = ((DWORD (__fastcall *)(void *))vt[0x1F8 / 8])(ch);
+                                fb_port = ((WORD (__fastcall *)(void *))vt[0x200 / 8])(ch);
+                                if (fb_ip != 0 && fb_port != 0) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (fb_ip != 0 && fb_port != 0) {
+                *prev_ip_ptr = fb_ip;
+                *prev_port_ptr = fb_port;
+                if (g_log != NULL) {
+                    EnterCriticalSection(&g_cs);
+                    fprintf(g_log, "return-to-town: redirected prev channel type=%d (%u.%u.%u.%u:%u) -> (%u.%u.%u.%u:%u)\n",
+                            prev_type,
+                            prev_ip & 0xFF, (prev_ip >> 8) & 0xFF, (prev_ip >> 16) & 0xFF, (prev_ip >> 24) & 0xFF, (unsigned)prev_port,
+                            fb_ip & 0xFF, (fb_ip >> 8) & 0xFF, (fb_ip >> 16) & 0xFF, (fb_ip >> 24) & 0xFF, (unsigned)fb_port);
+                    fflush(g_log);
+                    LeaveCriticalSection(&g_cs);
+                }
+            }
+        }
+    }
+    if (g_orig_set_permit_return_to_prev != NULL) {
+        g_orig_set_permit_return_to_prev(self, permit);
+    }
+}
+
+static void *install_rtt_trampoline(BYTE *site, const BYTE *expected, size_t len, BYTE *resume, void *hook_fn)
+{
+    if (len < 13 || memcmp(site, expected, len) != 0) {
+        return NULL;
+    }
+    BYTE *trampoline = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (trampoline == NULL) {
+        return NULL;
+    }
+    int k = 0;
+    memcpy(trampoline + k, expected, len);
+    k += (int)len;
+    trampoline[k++] = 0xFF; trampoline[k++] = 0x25;
+    memset(trampoline + k, 0, 4); k += 4;
+    *(void **)(trampoline + k) = (void *)resume; k += 8;
+
+    DWORD old_tr = 0;
+    DWORD old_site = 0;
+    if (!VirtualProtect(trampoline, 64, PAGE_EXECUTE_READ, &old_tr) ||
+        !VirtualProtect(site, len, PAGE_EXECUTE_READWRITE, &old_site)) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return NULL;
+    }
+    site[0] = 0x49; site[1] = 0xBB;
+    *(void **)(site + 2) = hook_fn;
+    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+    for (size_t i = 13; i < len; i++) {
+        site[i] = 0x90;
+    }
+    VirtualProtect(site, len, old_site, &old_site);
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
+    FlushInstructionCache(GetCurrentProcess(), site, len);
+    return (void *)trampoline;
+}
+
+static void patch_return_to_town_hooks(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    static const DWORD connect_site_rva = 0x34374E0;
+    static const DWORD connect_resume_rva = 0x34374F1;
+    static const BYTE connect_expected[] = {
+        0x40, 0x55, 0x56, 0x57,
+        0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+        0x48, 0x8D, 0x6C, 0x24, 0xD9
+    };
+    static const DWORD permit_site_rva = 0x343A830;
+    static const DWORD permit_resume_rva = 0x343A83F;
+    static const BYTE permit_expected[] = {
+        0x48, 0x8B, 0xC4,
+        0x57,
+        0x41, 0x56, 0x41, 0x57,
+        0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00
+    };
+    if (!is_rva_in_exe_image(exe, 0x976DB48, 8) ||
+        !is_rva_in_exe_image(exe, 0x2FFDBA0, 16) ||
+        !is_rva_in_exe_image(exe, 0x2FFCE40, 16) ||
+        !is_rva_in_exe_image(exe, 0x279AE50, 16) ||
+        !is_rva_in_exe_image(exe, 0x2799540, 16) ||
+        !is_rva_in_exe_image(exe, connect_site_rva, sizeof(connect_expected)) ||
+        !is_rva_in_exe_image(exe, permit_site_rva, sizeof(permit_expected))) {
+        if (g_log != NULL) {
+            EnterCriticalSection(&g_cs);
+            fprintf(g_log, "return-to-town: RVA bounds check failed\n");
+            fflush(g_log);
+            LeaveCriticalSection(&g_cs);
+        }
+        return;
+    }
+    g_rtt_exe = (BYTE *)exe;
+    g_rtt_ch_mgr_get = (void *(__fastcall *)(void))((BYTE *)exe + 0x2FFDBA0);
+    g_rtt_ch_mgr_find = (void *(__fastcall *)(void *, DWORD, WORD))((BYTE *)exe + 0x2FFCE40);
+    g_rtt_match_mgr_get = (void *(__fastcall *)(void))((BYTE *)exe + 0x279AE50);
+    g_rtt_match_find_by_type = (void *(__fastcall *)(void *, int))((BYTE *)exe + 0x2799540);
+
+    g_orig_connect_channel = (connect_channel_fn)install_rtt_trampoline(
+        (BYTE *)exe + connect_site_rva,
+        connect_expected,
+        sizeof(connect_expected),
+        (BYTE *)exe + connect_resume_rva,
+        (void *)hook_connect_channel);
+    g_orig_set_permit_return_to_prev = (set_permit_return_prev_fn)install_rtt_trampoline(
+        (BYTE *)exe + permit_site_rva,
+        permit_expected,
+        sizeof(permit_expected),
+        (BYTE *)exe + permit_resume_rva,
+        (void *)hook_set_permit_return_to_prev);
+
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "return-to-town: hooked connectChannel=%p setPermitReturnToPrev=%p\n",
+                (void *)g_orig_connect_channel, (void *)g_orig_set_permit_return_to_prev);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
+// ---- 全局怪物血量自定义热重载钩子（任意难度 0..255）----
+// 实测依据（US100 DFO.exe）：
+//   * NOTI 28 / NOTI 29 不携带怪物 HP，怪物血量由客户端本地计算；
+//   * NOTI 28 通过 0x344C590 将原始难度值 (0..255) 写入全局 CSecurityInt @ 0x976E290；
+//   * 0x3DE0D40 (CMonster::SetStatus) 完成基础血量初始化（涵盖普通怪与召唤怪）；
+//   * 0x3B580C0 (CDungeon::PostAddActor) 在 AddMonsterToRoom(0x3B574A9) 与 AddAIMonster(0x3B62DB4)
+//     尾部被调用，此时阵营(Team)、品级(Rank/Boss/Champion)均已确定；
+//   * 0x4F1F6C0 (EncryptHP64) + 0x3DE5C30 (SetHPMax) 与 vtable[+0xAE8] (SetHP) 均在
+//     CMonster 与 CAICharacter 上通用。
+#define HP_GLOBAL_DIFF_RVA          0x976E290u
+#define HP_MONSTER_SET_STATUS_RVA   0x3DE0D40u
+#define HP_MONSTER_SET_STATUS_RES   0x3DE0D50u
+#define HP_POST_ADD_ACTOR_RVA       0x3B580C0u
+#define HP_POST_ADD_ACTOR_RES       0x3B580CEu
+#define HP_FN_ENCRYPT64_RVA         0x4F1F6C0u
+#define HP_FN_SET_HP_MAX_RVA        0x3DE5C30u
+
+#define HP_MODE_MULTIPLIER  0
+#define HP_MODE_FIXED       1
+#define HP_SCOPE_PER_DIFF   0
+#define HP_SCOPE_UNIFIED    1
+#define HP_CACHE_CAP        256
+#define HP_MAX_SAFE_INT64   9000000000000000LL
+
+typedef struct {
+    BYTE   present;
+    BYTE   enabled;
+    BYTE   mode;        // HP_MODE_MULTIPLIER | HP_MODE_FIXED
+    double mult[3];     // 0=normal, 1=elite/named/champion, 2=boss
+    INT64  fixed_hp[3]; // 0=normal, 1=elite/named/champion, 2=boss
+} hp_rule_t;
+
+typedef struct {
+    int       enabled;
+    int       scope_mode;       // HP_SCOPE_PER_DIFF | HP_SCOPE_UNIFIED
+    int       affect_summons;
+    int       affect_ai_enemies;
+    INT64     min_hp;
+    hp_rule_t default_rule;
+    hp_rule_t diff_rules[256];
+} hp_config_t;
+
+typedef struct {
+    void  *actor;
+    INT64  base_hp;
+    INT64  applied_hp;
+} hp_cache_entry_t;
+
+typedef void (__fastcall *fn_hp_monster_set_status)(void *mon, int level, void *script_name);
+typedef void (__fastcall *fn_hp_post_add_actor)(void *dungeon, void *actor);
+typedef void (__fastcall *fn_hp_encrypt64)(const INT64 *plain, void *out_enc12);
+typedef void (__fastcall *fn_hp_set_max)(void *actor, const void *enc12, BYTE recalc, BYTE sync_hp);
+typedef int  (__fastcall *fn_hp_get_team)(void *actor);
+typedef INT64 (__fastcall *fn_hp_get_hp_max)(void *actor);
+typedef void (__fastcall *fn_hp_set_hp)(void *actor, INT64 hp, void *src, BYTE flag);
+typedef BYTE (__fastcall *fn_hp_flag_getter)(void *actor);
+
+static BYTE *g_hp_exe = NULL;
+static fn_hp_monster_set_status g_orig_hp_set_status = NULL;
+static fn_hp_post_add_actor     g_orig_hp_post_add = NULL;
+static fn_hp_encrypt64          g_hp_encrypt64 = NULL;
+static fn_hp_set_max            g_hp_set_max = NULL;
+
+static CRITICAL_SECTION g_hp_cs;
+static volatile LONG g_hp_cs_ready = 0;
+static volatile LONG g_hp_hooks_installed = 0;
+static volatile LONG g_hp_log_count = 0;
+
+static wchar_t  g_hp_ini_path[1024] = { 0 };
+static int      g_hp_ini_path_ready = 0;
+static int      g_hp_ini_exists = 0;
+static FILETIME g_hp_ini_mtime = { 0, 0 };
+static DWORD    g_hp_ini_size_lo = 0;
+static DWORD    g_hp_ini_size_hi = 0;
+
+static hp_config_t      g_hp_cfg;
+static hp_cache_entry_t g_hp_cache[HP_CACHE_CAP];
+static int              g_hp_cache_pos = 0;
+
+static void hp_rule_init_default(hp_rule_t *r)
+{
+    r->present = 0;
+    r->enabled = 1;
+    r->mode = HP_MODE_MULTIPLIER;
+    r->mult[0] = 1.0;
+    r->mult[1] = 1.0;
+    r->mult[2] = 1.0;
+    r->fixed_hp[0] = 100000;
+    r->fixed_hp[1] = 500000;
+    r->fixed_hp[2] = 1000000;
+}
+
+static void hp_cfg_reset_defaults(hp_config_t *cfg)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->enabled = 0;
+    cfg->scope_mode = HP_SCOPE_PER_DIFF;
+    cfg->affect_summons = 1;
+    cfg->affect_ai_enemies = 1;
+    cfg->min_hp = 1;
+    hp_rule_init_default(&cfg->default_rule);
+    cfg->default_rule.present = 1;
+    for (int i = 0; i < 256; i++) {
+        hp_rule_init_default(&cfg->diff_rules[i]);
+    }
+}
+
+static void hp_ensure_ini_path_locked(void)
+{
+    if (g_hp_ini_path_ready) {
+        return;
+    }
+    DWORD env_len = GetEnvironmentVariableW(L"US100_GLOBAL_HP_INI", g_hp_ini_path, 1024);
+    if (env_len > 0 && env_len < 1024) {
+        g_hp_ini_path_ready = 1;
+        return;
+    }
+    DWORD n = GetModuleFileNameW(NULL, g_hp_ini_path, 1024);
+    if (n > 0 && n < 1000) {
+        wchar_t *slash = wcsrchr(g_hp_ini_path, L'\\');
+        if (slash != NULL) {
+            wcscpy(slash + 1, L"global_hp.ini");
+            g_hp_ini_path_ready = 1;
+            return;
+        }
+    }
+    g_hp_ini_path[0] = 0;
+    g_hp_ini_path_ready = 1;
+}
+
+static void hp_trim_ascii(char *s)
+{
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == '\n' ||
+                       s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        s[--len] = 0;
+    }
+}
+
+static double hp_clamp_mult(double v)
+{
+    if (!(v > 0.0)) {
+        return 0.001;
+    }
+    if (v < 0.001) {
+        return 0.001;
+    }
+    if (v > 1000.0) {
+        return 1000.0;
+    }
+    return v;
+}
+
+static INT64 hp_clamp_fixed(INT64 v, INT64 min_hp)
+{
+    INT64 floor_hp = min_hp >= 1 ? min_hp : 1;
+    if (v < floor_hp) {
+        return floor_hp;
+    }
+    if (v > HP_MAX_SAFE_INT64) {
+        return HP_MAX_SAFE_INT64;
+    }
+    return v;
+}
+
+static void hp_apply_rule_kv(hp_rule_t *r, const char *suffix, const char *val)
+{
+    r->present = 1;
+    if (_stricmp(suffix, "enabled") == 0) {
+        r->enabled = (atoi(val) != 0) ? 1 : 0;
+    } else if (_stricmp(suffix, "mode") == 0) {
+        r->mode = (_stricmp(val, "fixed") == 0) ? HP_MODE_FIXED : HP_MODE_MULTIPLIER;
+    } else if (_stricmp(suffix, "normal_mult") == 0) {
+        r->mult[0] = hp_clamp_mult(strtod(val, NULL));
+    } else if (_stricmp(suffix, "elite_mult") == 0) {
+        r->mult[1] = hp_clamp_mult(strtod(val, NULL));
+    } else if (_stricmp(suffix, "boss_mult") == 0) {
+        r->mult[2] = hp_clamp_mult(strtod(val, NULL));
+    } else if (_stricmp(suffix, "normal_fixed") == 0) {
+        r->fixed_hp[0] = _strtoi64(val, NULL, 10);
+    } else if (_stricmp(suffix, "elite_fixed") == 0) {
+        r->fixed_hp[1] = _strtoi64(val, NULL, 10);
+    } else if (_stricmp(suffix, "boss_fixed") == 0) {
+        r->fixed_hp[2] = _strtoi64(val, NULL, 10);
+    }
+}
+
+static void hp_reload_config_locked(void)
+{
+    hp_ensure_ini_path_locked();
+    if (g_hp_ini_path[0] == 0) {
+        return;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(g_hp_ini_path, GetFileExInfoStandard, &fad)) {
+        if (g_hp_ini_exists) {
+            g_hp_ini_exists = 0;
+            g_hp_ini_mtime.dwLowDateTime = 0;
+            g_hp_ini_mtime.dwHighDateTime = 0;
+            g_hp_ini_size_lo = 0;
+            g_hp_ini_size_hi = 0;
+            hp_cfg_reset_defaults(&g_hp_cfg);
+        }
+        return;
+    }
+    if (g_hp_ini_exists &&
+        fad.ftLastWriteTime.dwLowDateTime == g_hp_ini_mtime.dwLowDateTime &&
+        fad.ftLastWriteTime.dwHighDateTime == g_hp_ini_mtime.dwHighDateTime &&
+        fad.nFileSizeLow == g_hp_ini_size_lo &&
+        fad.nFileSizeHigh == g_hp_ini_size_hi) {
+        return;
+    }
+    FILE *f = _wfopen(g_hp_ini_path, L"r");
+    if (f == NULL) {
+        return;
+    }
+    hp_config_t next;
+    hp_cfg_reset_defaults(&next);
+    char line[512];
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char *p = line;
+        // Skip UTF-8 BOM if present
+        if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
+            p += 3;
+        }
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == ';' || *p == '[' || *p == '\r' || *p == '\n' || *p == 0) {
+            continue;
+        }
+        char *eq = strchr(p, '=');
+        if (eq == NULL) {
+            continue;
+        }
+        *eq = 0;
+        hp_trim_ascii(p);
+        char *val = eq + 1;
+        while (*val == ' ' || *val == '\t') val++;
+        hp_trim_ascii(val);
+        if (_stricmp(p, "enabled") == 0) {
+            next.enabled = (atoi(val) != 0) ? 1 : 0;
+        } else if (_stricmp(p, "scope_mode") == 0) {
+            next.scope_mode = (_stricmp(val, "unified") == 0) ? HP_SCOPE_UNIFIED : HP_SCOPE_PER_DIFF;
+        } else if (_stricmp(p, "affect_summons") == 0) {
+            next.affect_summons = (atoi(val) != 0) ? 1 : 0;
+        } else if (_stricmp(p, "affect_ai_enemies") == 0) {
+            next.affect_ai_enemies = (atoi(val) != 0) ? 1 : 0;
+        } else if (_stricmp(p, "min_hp") == 0) {
+            INT64 mh = _strtoi64(val, NULL, 10);
+            if (mh < 1) mh = 1;
+            if (mh > HP_MAX_SAFE_INT64) mh = HP_MAX_SAFE_INT64;
+            next.min_hp = mh;
+        } else if (_strnicmp(p, "default_", 8) == 0) {
+            hp_apply_rule_kv(&next.default_rule, p + 8, val);
+        } else if (_strnicmp(p, "diff_", 5) == 0) {
+            char *endp = NULL;
+            long did = strtol(p + 5, &endp, 10);
+            if (endp != p + 5 && *endp == '_' && did >= 0 && did < 256) {
+                hp_apply_rule_kv(&next.diff_rules[did], endp + 1, val);
+            }
+        }
+    }
+    fclose(f);
+    // Clamp fixed values against min_hp
+    for (int t = 0; t < 3; t++) {
+        next.default_rule.fixed_hp[t] = hp_clamp_fixed(next.default_rule.fixed_hp[t], next.min_hp);
+    }
+    for (int i = 0; i < 256; i++) {
+        if (!next.diff_rules[i].present) {
+            continue;
+        }
+        for (int t = 0; t < 3; t++) {
+            next.diff_rules[i].fixed_hp[t] = hp_clamp_fixed(next.diff_rules[i].fixed_hp[t], next.min_hp);
+        }
+    }
+    g_hp_cfg = next;
+    g_hp_ini_exists = 1;
+    g_hp_ini_mtime = fad.ftLastWriteTime;
+    g_hp_ini_size_lo = fad.nFileSizeLow;
+    g_hp_ini_size_hi = fad.nFileSizeHigh;
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "global-hp: reloaded ini enabled=%d scope=%d summons=%d ai=%d min_hp=%lld\n",
+                next.enabled, next.scope_mode, next.affect_summons, next.affect_ai_enemies,
+                (long long)next.min_hp);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
+static int hp_snapshot_config(hp_config_t *out)
+{
+    if (!g_hp_cs_ready) {
+        return 0;
+    }
+    EnterCriticalSection(&g_hp_cs);
+    hp_reload_config_locked();
+    *out = g_hp_cfg;
+    LeaveCriticalSection(&g_hp_cs);
+    return 1;
+}
+
+static int hp_cache_find(void *actor, INT64 *out_base, INT64 *out_applied)
+{
+    int found = 0;
+    if (!g_hp_cs_ready) {
+        return 0;
+    }
+    EnterCriticalSection(&g_hp_cs);
+    for (int i = 0; i < HP_CACHE_CAP; i++) {
+        if (g_hp_cache[i].actor == actor) {
+            if (out_base != NULL) *out_base = g_hp_cache[i].base_hp;
+            if (out_applied != NULL) *out_applied = g_hp_cache[i].applied_hp;
+            found = 1;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_hp_cs);
+    return found;
+}
+
+static void hp_cache_store(void *actor, INT64 base_hp, INT64 applied_hp)
+{
+    if (!g_hp_cs_ready || actor == NULL) {
+        return;
+    }
+    EnterCriticalSection(&g_hp_cs);
+    for (int i = 0; i < HP_CACHE_CAP; i++) {
+        if (g_hp_cache[i].actor == actor) {
+            g_hp_cache[i].base_hp = base_hp;
+            g_hp_cache[i].applied_hp = applied_hp;
+            LeaveCriticalSection(&g_hp_cs);
+            return;
+        }
+    }
+    int idx = g_hp_cache_pos % HP_CACHE_CAP;
+    g_hp_cache_pos = (idx + 1) % HP_CACHE_CAP;
+    g_hp_cache[idx].actor = actor;
+    g_hp_cache[idx].base_hp = base_hp;
+    g_hp_cache[idx].applied_hp = applied_hp;
+    LeaveCriticalSection(&g_hp_cs);
+}
+
+static int hp_read_raw_difficulty(void)
+{
+    if (g_hp_exe == NULL) {
+        return 0;
+    }
+    UINT32 enc = *(volatile UINT32 *)(g_hp_exe + HP_GLOBAL_DIFF_RVA);
+    UINT32 raw = (enc ^ 0x1F2A025Cu) - 4u;
+    return (int)raw;
+}
+
+static const hp_rule_t *hp_resolve_rule(const hp_config_t *cfg, int raw_diff)
+{
+    if (!cfg->enabled) {
+        return NULL;
+    }
+    const hp_rule_t *r = &cfg->default_rule;
+    if (cfg->scope_mode == HP_SCOPE_PER_DIFF && raw_diff >= 0 && raw_diff < 256 &&
+        cfg->diff_rules[raw_diff].present) {
+        r = &cfg->diff_rules[raw_diff];
+    }
+    if (!r->enabled) {
+        return NULL;
+    }
+    return r;
+}
+
+static INT64 hp_compute_target(const hp_config_t *cfg, const hp_rule_t *rule, int tier, INT64 base_hp)
+{
+    if (tier < 0) tier = 0;
+    if (tier > 2) tier = 2;
+    if (rule->mode == HP_MODE_FIXED) {
+        return hp_clamp_fixed(rule->fixed_hp[tier], cfg->min_hp);
+    }
+    double scaled = (double)base_hp * rule->mult[tier];
+    double min_d = (double)(cfg->min_hp >= 1 ? cfg->min_hp : 1);
+    double max_d = (double)HP_MAX_SAFE_INT64;
+    if (scaled < min_d) scaled = min_d;
+    if (scaled > max_d) scaled = max_d;
+    return (INT64)(scaled + 0.5);
+}
+
+static int hp_safe_get_team(void *actor)
+{
+    __try {
+        BYTE *vt = *(BYTE **)actor;
+        fn_hp_get_team fn = *(fn_hp_get_team *)(vt + 0x988);
+        return fn(actor);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+static INT64 hp_safe_get_max_hp(void *actor)
+{
+    __try {
+        BYTE *vt = *(BYTE **)actor;
+        fn_hp_get_hp_max fn = *(fn_hp_get_hp_max *)(vt + 0xAF8);
+        return fn(actor);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+static int hp_safe_get_tier(void *actor, int is_ai)
+{
+    __try {
+        BYTE *vt = *(BYTE **)actor;
+        fn_hp_flag_getter is_named = *(fn_hp_flag_getter *)(vt + 0x1790);
+        fn_hp_flag_getter is_boss  = *(fn_hp_flag_getter *)(vt + 0x1798);
+        if (is_boss(actor)) {
+            return 2;
+        }
+        if (!is_ai) {
+            INT32 rank = *(INT32 *)((BYTE *)actor + 0x5EB0);
+            if (rank == 3 || rank == 8) {
+                return 2;
+            }
+            if (is_named(actor) || rank == 1 || rank == 2 || rank == 6 || rank == 7) {
+                return 1;
+            }
+            return 0;
+        }
+        if (is_named(actor)) {
+            return 1;
+        }
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static UINT32 hp_safe_get_type_mask(void *actor)
+{
+    __try {
+        return *(UINT32 *)((BYTE *)actor + 0x1AC);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static int hp_safe_set_actor_hp(void *actor, INT64 target_hp)
+{
+    __try {
+        UINT32 enc[4];
+        memset(enc, 0, sizeof(enc));
+        g_hp_encrypt64(&target_hp, enc);
+        enc[2] = 0;
+        g_hp_set_max(actor, enc, 1, 1);
+        BYTE *vt = *(BYTE **)actor;
+        fn_hp_set_hp set_hp = *(fn_hp_set_hp *)(vt + 0xAE8);
+        set_hp(actor, target_hp, NULL, 1);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static void hp_log_applied(const char *tag, int raw_diff, int tier, INT64 base_hp, INT64 target_hp)
+{
+    if (g_log == NULL) {
+        return;
+    }
+    if (InterlockedIncrement(&g_hp_log_count) <= 20) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "global-hp[%s]: diff=%d tier=%d base=%lld -> %lld\n",
+                tag, raw_diff, tier, (long long)base_hp, (long long)target_hp);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
+static void __fastcall hook_hp_monster_set_status(void *mon, int level, void *script_name)
+{
+    g_orig_hp_set_status(mon, level, script_name);
+    if (mon == NULL || g_hp_exe == NULL || g_hp_encrypt64 == NULL || g_hp_set_max == NULL) {
+        return;
+    }
+    INT64 cur_max = hp_safe_get_max_hp(mon);
+    if (cur_max <= 0) {
+        return;
+    }
+    hp_cache_store(mon, cur_max, cur_max);
+    hp_config_t cfg;
+    if (!hp_snapshot_config(&cfg) || !cfg.enabled || !cfg.affect_summons) {
+        return;
+    }
+    int team = hp_safe_get_team(mon);
+    if (team <= 0) {
+        return;
+    }
+    int raw_diff = hp_read_raw_difficulty();
+    const hp_rule_t *rule = hp_resolve_rule(&cfg, raw_diff);
+    if (rule == NULL) {
+        return;
+    }
+    int tier = hp_safe_get_tier(mon, 0);
+    INT64 target_hp = hp_compute_target(&cfg, rule, tier, cur_max);
+    if (target_hp != cur_max && hp_safe_set_actor_hp(mon, target_hp)) {
+        hp_cache_store(mon, cur_max, target_hp);
+        hp_log_applied("set_status", raw_diff, tier, cur_max, target_hp);
+    }
+}
+
+static void __fastcall hook_hp_post_add_actor(void *dungeon, void *actor)
+{
+    if (actor == NULL) {
+        return;
+    }
+    g_orig_hp_post_add(dungeon, actor);
+    if (g_hp_exe == NULL || g_hp_encrypt64 == NULL || g_hp_set_max == NULL) {
+        return;
+    }
+    INT64 cached_base = 0;
+    INT64 cached_applied = 0;
+    int has_cache = hp_cache_find(actor, &cached_base, &cached_applied);
+    int team = hp_safe_get_team(actor);
+    if (team <= 0) {
+        // Restore friendly NPCs / allies if SetStatus scaled them before team=0 was assigned.
+        if (team == 0 && has_cache && cached_base > 0 && cached_applied != cached_base) {
+            if (hp_safe_set_actor_hp(actor, cached_base)) {
+                hp_cache_store(actor, cached_base, cached_base);
+                hp_log_applied("restore_ally", -1, 0, cached_applied, cached_base);
+            }
+        }
+        return;
+    }
+    hp_config_t cfg;
+    if (!hp_snapshot_config(&cfg)) {
+        return;
+    }
+    UINT32 type_mask = hp_safe_get_type_mask(actor);
+    int is_ai = ((type_mask & 0x211u) != 0x211u);
+    if (is_ai && !cfg.affect_ai_enemies) {
+        return;
+    }
+    INT64 cur_max = hp_safe_get_max_hp(actor);
+    if (cur_max <= 0) {
+        return;
+    }
+    INT64 base_hp = (has_cache && cached_base > 0) ? cached_base : cur_max;
+    if (!has_cache) {
+        hp_cache_store(actor, base_hp, cur_max);
+    }
+    if (!cfg.enabled) {
+        return;
+    }
+    int raw_diff = hp_read_raw_difficulty();
+    const hp_rule_t *rule = hp_resolve_rule(&cfg, raw_diff);
+    if (rule == NULL) {
+        return;
+    }
+    int tier = hp_safe_get_tier(actor, is_ai);
+    INT64 target_hp = hp_compute_target(&cfg, rule, tier, base_hp);
+    if (target_hp != cur_max && hp_safe_set_actor_hp(actor, target_hp)) {
+        hp_cache_store(actor, base_hp, target_hp);
+        hp_log_applied(is_ai ? "post_add_ai" : "post_add", raw_diff, tier, base_hp, target_hp);
+    }
+}
+
+static void patch_global_hp_hooks(void)
+{
+    if (InterlockedCompareExchange(&g_hp_cs_ready, 1, 0) == 0) {
+        InitializeCriticalSection(&g_hp_cs);
+        hp_cfg_reset_defaults(&g_hp_cfg);
+        memset(g_hp_cache, 0, sizeof(g_hp_cache));
+    }
+    if (InterlockedCompareExchange(&g_hp_hooks_installed, 1, 0) != 0) {
+        return;
+    }
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    static const BYTE exp_set_status[16] = {
+        0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55,
+        0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xA1
+    };
+    static const BYTE exp_post_add[14] = {
+        0x48, 0x85, 0xD2, 0x0F, 0x84, 0x56, 0x02, 0x00, 0x00,
+        0x48, 0x89, 0x4C, 0x24, 0x08
+    };
+    if (!is_rva_in_exe_image(exe, HP_GLOBAL_DIFF_RVA, 8) ||
+        !is_rva_in_exe_image(exe, HP_MONSTER_SET_STATUS_RVA, sizeof(exp_set_status)) ||
+        !is_rva_in_exe_image(exe, HP_POST_ADD_ACTOR_RVA, sizeof(exp_post_add)) ||
+        !is_rva_in_exe_image(exe, HP_FN_ENCRYPT64_RVA, 16) ||
+        !is_rva_in_exe_image(exe, HP_FN_SET_HP_MAX_RVA, 16)) {
+        if (g_log != NULL) {
+            EnterCriticalSection(&g_cs);
+            fprintf(g_log, "global-hp: RVA bounds check failed\n");
+            fflush(g_log);
+            LeaveCriticalSection(&g_cs);
+        }
+        return;
+    }
+    BYTE *site_ss = (BYTE *)exe + HP_MONSTER_SET_STATUS_RVA;
+    BYTE *site_pa = (BYTE *)exe + HP_POST_ADD_ACTOR_RVA;
+    if (memcmp(site_ss, exp_set_status, sizeof(exp_set_status)) != 0 ||
+        memcmp(site_pa, exp_post_add, sizeof(exp_post_add)) != 0) {
+        if (g_log != NULL) {
+            EnterCriticalSection(&g_cs);
+            fprintf(g_log, "global-hp: prologue mismatch, hooks not installed\n");
+            fflush(g_log);
+            LeaveCriticalSection(&g_cs);
+        }
+        return;
+    }
+
+    BYTE *tramp_ss = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    BYTE *tramp_pa = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (tramp_ss == NULL || tramp_pa == NULL) {
+        if (tramp_ss != NULL) VirtualFree(tramp_ss, 0, MEM_RELEASE);
+        if (tramp_pa != NULL) VirtualFree(tramp_pa, 0, MEM_RELEASE);
+        return;
+    }
+
+    // Trampoline 1: CMonster::SetStatus (16 bytes verbatim)
+    int k = 0;
+    memcpy(tramp_ss + k, exp_set_status, sizeof(exp_set_status));
+    k += (int)sizeof(exp_set_status);
+    tramp_ss[k++] = 0xFF; tramp_ss[k++] = 0x25;
+    memset(tramp_ss + k, 0, 4); k += 4;
+    *(void **)(tramp_ss + k) = (void *)((BYTE *)exe + HP_MONSTER_SET_STATUS_RES); k += 8;
+
+    // Trampoline 2: PostAddActor (only bytes [9..13] = mov [rsp+8], rcx; NULL check done in hook)
+    k = 0;
+    memcpy(tramp_pa + k, exp_post_add + 9, 5);
+    k += 5;
+    tramp_pa[k++] = 0xFF; tramp_pa[k++] = 0x25;
+    memset(tramp_pa + k, 0, 4); k += 4;
+    *(void **)(tramp_pa + k) = (void *)((BYTE *)exe + HP_POST_ADD_ACTOR_RES); k += 8;
+
+    DWORD old = 0;
+    if (!VirtualProtect(tramp_ss, 64, PAGE_EXECUTE_READ, &old) ||
+        !VirtualProtect(tramp_pa, 64, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(tramp_ss, 0, MEM_RELEASE);
+        VirtualFree(tramp_pa, 0, MEM_RELEASE);
+        return;
+    }
+
+    g_hp_exe = (BYTE *)exe;
+    g_hp_encrypt64 = (fn_hp_encrypt64)((BYTE *)exe + HP_FN_ENCRYPT64_RVA);
+    g_hp_set_max = (fn_hp_set_max)((BYTE *)exe + HP_FN_SET_HP_MAX_RVA);
+    g_orig_hp_set_status = (fn_hp_monster_set_status)tramp_ss;
+    g_orig_hp_post_add = (fn_hp_post_add_actor)tramp_pa;
+
+    if (VirtualProtect(site_ss, sizeof(exp_set_status), PAGE_EXECUTE_READWRITE, &old)) {
+        site_ss[0] = 0x48; site_ss[1] = 0xB8;
+        *(void **)(site_ss + 2) = (void *)hook_hp_monster_set_status;
+        site_ss[10] = 0xFF; site_ss[11] = 0xE0;
+        for (int i = 12; i < (int)sizeof(exp_set_status); i++) site_ss[i] = 0x90;
+        VirtualProtect(site_ss, sizeof(exp_set_status), old, &old);
+    }
+    if (VirtualProtect(site_pa, sizeof(exp_post_add), PAGE_EXECUTE_READWRITE, &old)) {
+        site_pa[0] = 0x48; site_pa[1] = 0xB8;
+        *(void **)(site_pa + 2) = (void *)hook_hp_post_add_actor;
+        site_pa[10] = 0xFF; site_pa[11] = 0xE0;
+        site_pa[12] = 0x90; site_pa[13] = 0x90;
+        VirtualProtect(site_pa, sizeof(exp_post_add), old, &old);
+    }
+    FlushInstructionCache(GetCurrentProcess(), tramp_ss, 64);
+    FlushInstructionCache(GetCurrentProcess(), tramp_pa, 64);
+    FlushInstructionCache(GetCurrentProcess(), site_ss, sizeof(exp_set_status));
+    FlushInstructionCache(GetCurrentProcess(), site_pa, sizeof(exp_post_add));
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "global-hp: hooked SetStatus=0x%X PostAddActor=0x%X\n",
+                HP_MONSTER_SET_STATUS_RVA, HP_POST_ADD_ACTOR_RVA);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
 static void patch_game_startup_checks(int fast_channel_select, int skip_server_select, int ime_fix)
 {
     // US100 NGS 初始化成功判定：0x4EC40B7 的 je 0x4EC40E1 -> jmp，
@@ -3407,6 +4289,7 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_partset_null_guard();
     patch_crash_diagnostics();
     patch_channel_utf8_mb2wc();
+    patch_global_hp_hooks();
 
     if (ime_fix) {
         // 美服客户端在 WM_SETFOCUS (0x38B775D) 与 WM_KEYDOWN (0x4FCB15C) 中直接调用
@@ -3418,6 +4301,8 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
         patch_game_bytes(0x38B775D, focus_ime_expected, nop6, 6);
         patch_game_bytes(0x4FCB15C, key_ime_expected, nop6, 6);
     }
+
+    patch_return_to_town_hooks();
 
     if (fast_channel_select) {
         // 1) CNSelectChannelModule::AutoSelectChannel (0x3701fe0):

@@ -72,6 +72,7 @@ type Session struct {
 	Peer           string
 	ServerID       uint32
 	ChannelID      uint32
+	ChannelType    uint8
 	ChannelName    string
 	Keys           []byte
 	WriteTimeout   time.Duration

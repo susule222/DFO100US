@@ -11,6 +11,7 @@ bound from runtime/interactive/ready.json.
 Usage: python tools/us100_client.py
 """
 import json
+import os
 import pathlib
 import socket
 import subprocess
@@ -128,6 +129,23 @@ def main():
     except Exception as exc:
         print('warning: staged Seria event NPCs fix skipped: %s' % exc, flush=True)
     exe = preflight.client_exe()
+    child_env = os.environ.copy()
+    try:
+        atelier_dir = str(ROOT / 'tools' / 'atelier')
+        if atelier_dir not in sys.path:
+            sys.path.insert(0, atelier_dir)
+        import core as _core
+        hp_cfg, hp_exists = _core.load_global_hp()
+        if hp_exists:
+            ini_path = _core.sync_global_hp_ini(hp_cfg, client_dir=exe.parent)
+            if ini_path is not None:
+                child_env['US100_GLOBAL_HP_INI'] = str(ini_path)
+        else:
+            default_ini = exe.parent / 'global_hp.ini'
+            if default_ini.is_file():
+                child_env['US100_GLOBAL_HP_INI'] = str(default_ini)
+    except Exception as exc:
+        print('warning: global HP INI sync skipped: %s' % exc, flush=True)
     if mode == '3':
         if not _listening(ch_host, ch_port):
             print('channel directory server is not listening at %s:%s' % (ch_host, ch_port))
@@ -140,7 +158,7 @@ def main():
     log_path = READY.parent / 'client-launch.jsonl'
     with log_path.open('a', encoding='utf-8') as log:
         started = time.monotonic()
-        client = subprocess.Popen([str(exe), payload], cwd=str(exe.parent))
+        client = subprocess.Popen([str(exe), payload], cwd=str(exe.parent), env=child_env)
         print(json.dumps({'time': datetime.now().astimezone().isoformat(), 'event': 'start',
                           'pid': client.pid, 'exe': str(exe), 'mode': mode,
                           'account': state.get('account', ''),

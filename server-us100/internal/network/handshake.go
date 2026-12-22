@@ -43,12 +43,18 @@ func BuildPrecheckAck() []byte {
 	return dnfpb.PrecheckResponse(1)
 }
 
-// BuildLoginAck returns the 40-byte flat US100 ACK 1 login response with live server time.
-func BuildLoginAck(now time.Time) []byte {
+// BuildLoginAckForChannel returns the 40-byte flat US100 ACK 1 login response
+// with live server time and the session's channel type in buf[3].
+func BuildLoginAckForChannel(now time.Time, channelType uint8) []byte {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	return dnfpb.LoginAckPayload(uint32(now.Unix()))
+	return dnfpb.LoginAckPayloadWithChannelType(uint32(now.Unix()), channelType)
+}
+
+// BuildLoginAck returns the 40-byte flat US100 ACK 1 login response with live server time.
+func BuildLoginAck(now time.Time) []byte {
+	return BuildLoginAckForChannel(now, 0)
 }
 
 // RegisterDefaultHandshake registers live US100 pre-character handshake handlers
@@ -62,7 +68,7 @@ func RegisterDefaultHandshake(r *Router, nowFn func() time.Time) {
 		return s.Send(KindCmd, dnfpb.CmdPrecheck, BuildPrecheckAck())
 	})
 	r.HandleCmd(dnfpb.CmdLogin, func(s *Session, pkt Packet) error {
-		ack := BuildLoginAck(nowFn())
+		ack := BuildLoginAckForChannel(nowFn(), s.ChannelType)
 		if len(ack) >= 8 {
 			s.SetLoginCipherKey(binary.LittleEndian.Uint32(ack[4:8]))
 		}

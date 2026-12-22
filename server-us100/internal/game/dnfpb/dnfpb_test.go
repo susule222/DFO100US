@@ -83,7 +83,11 @@ func TestCmdDecodersAndPrecheckLogin(t *testing.T) {
 		t.Fatalf("PrecheckResponse mismatch: %x", got)
 	}
 	login := LoginAckPayload(1700000000)
-	if len(login) != 40 || login[0] != 1 || login[1] != 30 || binary.LittleEndian.Uint32(login[5:9]) != 1700000000 {
+	if len(login) != 40 || login[0] != 1 || login[1] != 30 || login[3] != 0 || binary.LittleEndian.Uint32(login[5:9]) != 1700000000 {
 		t.Fatalf("LoginAckPayload mismatch: %x", login)
+	}
+	loginDMarket := LoginAckPayloadWithChannelType(1700000000, 70)
+	if len(loginDMarket) != 40 || loginDMarket[0] != 1 || loginDMarket[1] != 30 || loginDMarket[2] != 0 || loginDMarket[3] != 70 || loginDMarket[4] != 0 || binary.LittleEndian.Uint32(loginDMarket[5:9]) != 1700000000 {
+		t.Fatalf("LoginAckPayloadWithChannelType mismatch: %x", loginDMarket)
 	}
 }

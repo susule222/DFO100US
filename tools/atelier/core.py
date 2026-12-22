@@ -1357,6 +1357,261 @@ def auction_market_stats():
     }
 
 
+HP_STANDARD_DIFFS = (
+    ('0', '普通'),
+    ('1', '冒险'),
+    ('2', '勇士'),
+    ('3', '王者'),
+    ('4', '噩梦'),
+    ('5', '地狱 / 特殊'),
+)
+HP_MAX_FIXED = 999_999_999_999
+HP_MIN_MULT = 0.001
+HP_MAX_MULT = 1000.0
+
+
+def _clamp_hp_mult(val, default=1.0):
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return float(default)
+    if num != num or num <= 0.0:
+        return HP_MIN_MULT
+    return round(max(HP_MIN_MULT, min(HP_MAX_MULT, num)), 4)
+
+
+def _clamp_hp_fixed(val, default=100000, min_hp=1):
+    try:
+        num = int(round(float(val)))
+    except (TypeError, ValueError):
+        num = int(default)
+    floor = max(1, int(min_hp))
+    return max(floor, min(HP_MAX_FIXED, num))
+
+
+def default_hp_rule(mode='multiplier', mult=1.0, elite_mult=None, boss_mult=None,
+                    fixed=100000, elite_fixed=None, boss_fixed=None, enabled=True, label=''):
+    m_norm = _clamp_hp_mult(mult, 1.0)
+    m_elite = _clamp_hp_mult(m_norm if elite_mult is None else elite_mult, m_norm)
+    m_boss = _clamp_hp_mult(m_norm if boss_mult is None else boss_mult, m_norm)
+    f_norm = _clamp_hp_fixed(fixed, 100000)
+    f_elite = _clamp_hp_fixed(f_norm if elite_fixed is None else elite_fixed, f_norm)
+    f_boss = _clamp_hp_fixed(f_norm if boss_fixed is None else boss_fixed, f_norm)
+    return {
+        'enabled': bool(enabled),
+        'label': str(label or ''),
+        'mode': 'fixed' if str(mode) == 'fixed' else 'multiplier',
+        'normal_mult': m_norm,
+        'elite_mult': m_elite,
+        'boss_mult': m_boss,
+        'normal_fixed': f_norm,
+        'elite_fixed': f_elite,
+        'boss_fixed': f_boss,
+    }
+
+
+def default_global_hp(preset='vanilla'):
+    diffs = {}
+    if preset == 'easy':
+        scale = {'0': 0.2, '1': 0.3, '2': 0.4, '3': 0.5, '4': 0.6, '5': 0.5}
+        for key, label in HP_STANDARD_DIFFS:
+            m = scale[key]
+            diffs[key] = default_hp_rule(mode='multiplier', mult=m, label=label)
+        return {
+            'version': 1,
+            'enabled': True,
+            'scope_mode': 'per_difficulty',
+            'affect_summons': True,
+            'affect_ai_enemies': True,
+            'min_hp': 1,
+            'default_rule': default_hp_rule(mode='multiplier', mult=0.5, label='全部其他难度'),
+            'difficulties': diffs,
+        }
+    if preset == 'oneshot':
+        for key, label in HP_STANDARD_DIFFS:
+            diffs[key] = default_hp_rule(mode='fixed', fixed=1, label=label)
+        return {
+            'version': 1,
+            'enabled': True,
+            'scope_mode': 'unified',
+            'affect_summons': True,
+            'affect_ai_enemies': True,
+            'min_hp': 1,
+            'default_rule': default_hp_rule(mode='fixed', fixed=1, label='全部其他难度'),
+            'difficulties': diffs,
+        }
+    if preset == 'hardcore':
+        scale = {'0': 1.5, '1': 2.0, '2': 3.0, '3': 5.0, '4': 8.0, '5': 5.0}
+        for key, label in HP_STANDARD_DIFFS:
+            m = scale[key]
+            diffs[key] = default_hp_rule(
+                mode='multiplier', mult=m, elite_mult=round(m * 1.25, 3), boss_mult=round(m * 1.5, 3), label=label
+            )
+        return {
+            'version': 1,
+            'enabled': True,
+            'scope_mode': 'per_difficulty',
+            'affect_summons': True,
+            'affect_ai_enemies': True,
+            'min_hp': 1,
+            'default_rule': default_hp_rule(mode='multiplier', mult=3.0, elite_mult=3.75, boss_mult=4.5, label='全部其他难度'),
+            'difficulties': diffs,
+        }
+    if preset == 'hell_raid':
+        scale = {'0': 3.0, '1': 5.0, '2': 10.0, '3': 20.0, '4': 50.0, '5': 30.0}
+        for key, label in HP_STANDARD_DIFFS:
+            m = scale[key]
+            diffs[key] = default_hp_rule(
+                mode='multiplier', mult=m, elite_mult=min(HP_MAX_MULT, round(m * 1.2, 3)),
+                boss_mult=min(HP_MAX_MULT, round(m * 1.5, 3)), label=label
+            )
+        return {
+            'version': 1,
+            'enabled': True,
+            'scope_mode': 'per_difficulty',
+            'affect_summons': True,
+            'affect_ai_enemies': True,
+            'min_hp': 1,
+            'default_rule': default_hp_rule(mode='multiplier', mult=20.0, elite_mult=24.0, boss_mult=30.0, label='全部其他难度'),
+            'difficulties': diffs,
+        }
+    for key, label in HP_STANDARD_DIFFS:
+        diffs[key] = default_hp_rule(mode='multiplier', mult=1.0, label=label)
+    return {
+        'version': 1,
+        'enabled': False,
+        'scope_mode': 'per_difficulty',
+        'affect_summons': True,
+        'affect_ai_enemies': True,
+        'min_hp': 1,
+        'default_rule': default_hp_rule(mode='multiplier', mult=1.0, label='全部其他难度'),
+        'difficulties': diffs,
+    }
+
+
+def _normalize_hp_rule(raw, fallback, min_hp=1):
+    src = raw if isinstance(raw, dict) else {}
+    return {
+        'enabled': bool(src.get('enabled', fallback['enabled'])),
+        'label': str(src.get('label', fallback['label']) or fallback['label']).strip()[:32],
+        'mode': 'fixed' if str(src.get('mode', fallback['mode'])) == 'fixed' else 'multiplier',
+        'normal_mult': _clamp_hp_mult(src.get('normal_mult', fallback['normal_mult']), fallback['normal_mult']),
+        'elite_mult': _clamp_hp_mult(src.get('elite_mult', fallback['elite_mult']), fallback['elite_mult']),
+        'boss_mult': _clamp_hp_mult(src.get('boss_mult', fallback['boss_mult']), fallback['boss_mult']),
+        'normal_fixed': _clamp_hp_fixed(src.get('normal_fixed', fallback['normal_fixed']), fallback['normal_fixed'], min_hp),
+        'elite_fixed': _clamp_hp_fixed(src.get('elite_fixed', fallback['elite_fixed']), fallback['elite_fixed'], min_hp),
+        'boss_fixed': _clamp_hp_fixed(src.get('boss_fixed', fallback['boss_fixed']), fallback['boss_fixed'], min_hp),
+    }
+
+
+def _normalize_global_hp(raw):
+    out = default_global_hp('vanilla')
+    if not isinstance(raw, dict):
+        return out
+    out['enabled'] = bool(raw.get('enabled', out['enabled']))
+    out['scope_mode'] = 'unified' if str(raw.get('scope_mode', out['scope_mode'])) == 'unified' else 'per_difficulty'
+    out['affect_summons'] = bool(raw.get('affect_summons', out['affect_summons']))
+    out['affect_ai_enemies'] = bool(raw.get('affect_ai_enemies', out['affect_ai_enemies']))
+    out['min_hp'] = _clamp_hp_fixed(raw.get('min_hp', 1), 1, 1)
+    out['default_rule'] = _normalize_hp_rule(raw.get('default_rule'), out['default_rule'], out['min_hp'])
+
+    raw_diffs = raw.get('difficulties')
+    diffs = {}
+    std_labels = dict(HP_STANDARD_DIFFS)
+    for key, label in HP_STANDARD_DIFFS:
+        base_rule = default_hp_rule(mode='multiplier', mult=1.0, label=label)
+        diffs[key] = _normalize_hp_rule(
+            raw_diffs.get(key) if isinstance(raw_diffs, dict) else None, base_rule, out['min_hp']
+        )
+        if not diffs[key]['label']:
+            diffs[key]['label'] = label
+    if isinstance(raw_diffs, dict):
+        custom_keys = []
+        for k, v in raw_diffs.items():
+            ks = str(k).strip()
+            if not ks.isdecimal():
+                continue
+            did = int(ks)
+            if did < 0 or did > 255:
+                continue
+            key = str(did)
+            if key in std_labels:
+                continue
+            custom_keys.append((did, key, v))
+        custom_keys.sort(key=lambda item: item[0])
+        for did, key, v in custom_keys:
+            base_rule = default_hp_rule(mode='multiplier', mult=1.0, label=f'难度 {did}')
+            diffs[key] = _normalize_hp_rule(v, base_rule, out['min_hp'])
+            if not diffs[key]['label']:
+                diffs[key]['label'] = f'难度 {did}'
+    out['difficulties'] = diffs
+    return out
+
+
+def load_global_hp(directory=None):
+    directory = DATA if directory is None else directory
+    p = directory / 'global_hp.json'
+    if not p.is_file():
+        return default_global_hp('vanilla'), False
+    try:
+        raw = read(p)
+        return _normalize_global_hp(raw), True
+    except (OSError, ValueError, TypeError):
+        return default_global_hp('vanilla'), False
+
+
+def render_global_hp_ini(policy):
+    cfg = _normalize_global_hp(policy)
+    lines = [
+        f"enabled={1 if cfg['enabled'] else 0}",
+        f"scope_mode={cfg['scope_mode']}",
+        f"affect_summons={1 if cfg['affect_summons'] else 0}",
+        f"affect_ai_enemies={1 if cfg['affect_ai_enemies'] else 0}",
+        f"min_hp={cfg['min_hp']}",
+    ]
+
+    def _emit_rule(prefix, r):
+        lines.append(f"{prefix}_enabled={1 if r['enabled'] else 0}")
+        lines.append(f"{prefix}_mode={r['mode']}")
+        lines.append(f"{prefix}_normal_mult={r['normal_mult']:.4f}")
+        lines.append(f"{prefix}_elite_mult={r['elite_mult']:.4f}")
+        lines.append(f"{prefix}_boss_mult={r['boss_mult']:.4f}")
+        lines.append(f"{prefix}_normal_fixed={int(r['normal_fixed'])}")
+        lines.append(f"{prefix}_elite_fixed={int(r['elite_fixed'])}")
+        lines.append(f"{prefix}_boss_fixed={int(r['boss_fixed'])}")
+
+    _emit_rule('default', cfg['default_rule'])
+    for key in sorted(cfg['difficulties'].keys(), key=lambda x: int(x)):
+        _emit_rule(f'diff_{key}', cfg['difficulties'][key])
+    return '\n'.join(lines) + '\n'
+
+
+def sync_global_hp_ini(policy, client_dir=None):
+    cdir = Path(client_dir) if client_dir is not None else pre.client_dir()
+    if cdir is None or not cdir.is_dir():
+        return None
+    target = cdir / 'global_hp.ini'
+    tmp = target.with_suffix('.ini.tmp')
+    content = render_global_hp_ini(policy).encode('utf-8')
+    tmp.write_bytes(content)
+    tmp.replace(target)
+    return target
+
+
+def save_global_hp(policy, directory=None, client_dir=None):
+    directory = DATA if directory is None else directory
+    if not isinstance(policy, dict):
+        raise ValueError('无效的全局血量配置格式')
+    payload = _normalize_global_hp(policy)
+    payload['version'] = 1
+    json_path = directory / 'global_hp.json'
+    atomic(json_path, payload)
+    ini_path = None
+    if client_dir is not None or directory == DATA:
+        ini_path = sync_global_hp_ini(payload, client_dir=client_dir)
+    return json_path, ini_path
+
+
 def client_up():
     return any(str(p.info['name']).lower()=='dfo.exe' for p in psutil.process_iter(['name']))
 

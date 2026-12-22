@@ -32,7 +32,7 @@ class EpicChecks(unittest.TestCase):
 
     def test_original_cards_pagination_and_real_filter(self):
         w=self.w
-        self.assertEqual(w.stack.count(),8)
+        self.assertEqual(w.stack.count(),9)
         self.assertEqual(w.grid_layout.count(),12)
         w.next_btn.click();self.assertEqual(w.current_page,2)
         item=next(i for i in w.items if i.category=='武器' and '鬼剑士(男)' in i.jobs)

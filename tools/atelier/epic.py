@@ -19,6 +19,7 @@ from activity_page import ActivityCenterPage
 from ai_page import AICenterPage
 from character_page import CharacterPage
 from drop_page import DropConfigPage
+from hp_page import GlobalHPPage
 from epic_data import read_cards
 from epic_ui import GameItem, LauncherMainWindow, STYLESHEET, pix
 from item_icons import ItemIcons
@@ -1052,6 +1053,10 @@ class EpicWindow(LauncherMainWindow):
         self.ai_page=AICenterPage(self)
         return self.ai_page
 
+    def build_hp(self):
+        self.hp_page=GlobalHPPage(self)
+        return self.hp_page
+
     def switch_page(self,index):
         super().switch_page(index)
         if index==1:self._render_page()
@@ -1060,6 +1065,7 @@ class EpicWindow(LauncherMainWindow):
         if index==5:self.character_page.activate()
         if index==6:self.activity_page.activate()
         if index==7:self.ai_page.activate()
+        if index==8:self.hp_page.activate()
 
     def build_mods(self):
         page,lay=panel('Mod 工坊')

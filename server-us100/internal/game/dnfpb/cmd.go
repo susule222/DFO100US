@@ -148,15 +148,22 @@ func PrecheckResponse(code uint32) []byte {
 	return out
 }
 
+// LoginAckPayloadWithChannelType builds the 40-byte flat US100 ACK 1 login
+// response verified against DFO_unpacked.exe 0x1452543D0 with the given
+// channel type written to buf[3] (e.g. 22 normal, 8/13 PvP, 70 Avatar Market).
+func LoginAckPayloadWithChannelType(unixSec uint32, channelType uint8) []byte {
+	var buf [40]byte
+	buf[0] = 1           // success
+	buf[1] = 30          // age
+	buf[2] = 0           // pcRoom
+	buf[3] = channelType // chanType
+	buf[4] = 0           // flag
+	binary.LittleEndian.PutUint32(buf[5:9], unixSec)
+	return buf[:]
+}
+
 // LoginAckPayload builds the 40-byte flat US100 ACK 1 login response verified
 // against DFO_unpacked.exe 0x1452543D0.
 func LoginAckPayload(unixSec uint32) []byte {
-	var buf [40]byte
-	buf[0] = 1  // success
-	buf[1] = 30 // age
-	buf[2] = 0  // pcRoom
-	buf[3] = 0  // chanType
-	buf[4] = 0  // flag
-	binary.LittleEndian.PutUint32(buf[5:9], unixSec)
-	return buf[:]
+	return LoginAckPayloadWithChannelType(unixSec, 0)
 }

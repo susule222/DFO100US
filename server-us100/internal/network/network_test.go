@@ -355,3 +355,56 @@ func TestStaticBannerOverrideExtractsSessionKeys(t *testing.T) {
 	cancel()
 	wg.Wait()
 }
+
+func TestHandshakeLoginAckCarriesChannelType(t *testing.T) {
+	keys, err := wire.GenerateSessionKeys()
+	if err != nil {
+		t.Fatalf("GenerateSessionKeys: %v", err)
+	}
+	r := NewRouter()
+	RegisterDefaultHandshake(r, func() time.Time { return time.Unix(1700000000, 0) })
+
+	for _, chType := range []uint8{70, 8, 22} {
+		clientConn, serverConn := net.Pipe()
+		sess := &Session{
+			Conn:         serverConn,
+			Peer:         "pipe",
+			ChannelType:  chType,
+			Keys:         keys,
+			WriteTimeout: time.Second,
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.Dispatch(sess, Packet{Kind: KindCmd, ID: dnfpb.CmdLogin})
+			done <- err
+		}()
+		_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+		k, id, ct, _, err := readServerFrameFrom(clientConn)
+		if err != nil {
+			_ = clientConn.Close()
+			_ = serverConn.Close()
+			t.Fatalf("chType=%d read ACK 1: %v", chType, err)
+		}
+		if dErr := <-done; dErr != nil {
+			_ = clientConn.Close()
+			_ = serverConn.Close()
+			t.Fatalf("chType=%d dispatch: %v", chType, dErr)
+		}
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		if k != KindCmd || id != dnfpb.CmdLogin {
+			t.Fatalf("chType=%d unexpected frame kind=%d id=%d", chType, k, id)
+		}
+		ck, err := wire.CipherKeys(keys)
+		if err != nil {
+			t.Fatalf("CipherKeys: %v", err)
+		}
+		plain, err := wire.DecryptPayload(ck, id, ct)
+		if err != nil || len(plain) < 40 {
+			t.Fatalf("chType=%d decrypt ACK 1 failed: len=%d err=%v", chType, len(plain), err)
+		}
+		if plain[0] != 1 || plain[1] != 30 || plain[3] != chType || binary.LittleEndian.Uint32(plain[5:9]) != 1700000000 {
+			t.Fatalf("chType=%d unexpected ACK 1 payload: %x", chType, plain[:12])
+		}
+	}
+}

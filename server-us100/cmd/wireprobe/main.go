@@ -1559,6 +1559,7 @@ func main() {
 			Peer:         peer,
 			ServerID:     serverID,
 			ChannelID:    chID,
+			ChannelType:  uint8(chType),
 			ChannelName:  chName,
 			Keys:         keys,
 			WriteTimeout: 5 * time.Second,
