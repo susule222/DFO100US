@@ -156,11 +156,7 @@ func (w *worldSession) spacetimeTerminalDrops(entity uint16) ([]protocol.SceneDr
 		w.spacetimeRunSeason, run.RunID, w.spacetime.rules, storage.SpacetimeTerminalDrop{
 			DungeonID: run.Definition.ID, Room: run.Room.Map, Fixture: w.spacetime.fixtures[run.Definition.ID], Stage: w.spacetimeRunStage,
 		}, func() (events.SpacetimeDropAward, error) {
-			a, err := table.Roll()
-			if drops.blocked[a.Template] {
-				return events.SpacetimeDropAward{}, err
-			}
-			return a, err
+			return table.RollNonEmpty(drops.blocked)
 		})
 	if err != nil {
 		return nil, err

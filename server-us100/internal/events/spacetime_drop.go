@@ -152,3 +152,71 @@ func (t SpacetimeTerminalTable) roll(draw func(uint32) (uint32, error)) (Spaceti
 	}
 	return SpacetimeDropAward{}, fmt.Errorf("Spacetime drop draw did not resolve")
 }
+
+// RollNonEmpty evaluates one terminal drop guaranteed to yield a non-empty,
+// unblocked reward. Rarity weights for epic/mythic are preserved, while the
+// empty normal-tier mass (case 0) and etc-tier mass (case 3) draw
+// proportionally from the unblocked extra material rows.
+func (t SpacetimeTerminalTable) RollNonEmpty(blocked map[uint32]bool) (SpacetimeDropAward, error) {
+	return t.rollNonEmpty(blocked, func(limit uint32) (uint32, error) {
+		v, err := rand.Int(rand.Reader, big.NewInt(int64(limit)))
+		if err != nil {
+			return 0, err
+		}
+		return uint32(v.Int64()), nil
+	})
+}
+
+func (t SpacetimeTerminalTable) rollNonEmpty(blocked map[uint32]bool, draw func(uint32) (uint32, error)) (SpacetimeDropAward, error) {
+	r, err := draw(spacetimeDropScale)
+	if err != nil || r >= spacetimeDropScale || t.route.ID == 0 {
+		return SpacetimeDropAward{}, fmt.Errorf("invalid Spacetime rarity draw: %v", err)
+	}
+	drawMaterial := func() (SpacetimeDropAward, error) {
+		var allowedSum uint64
+		for _, row := range t.extra {
+			if blocked[row.Template] {
+				continue
+			}
+			allowedSum += uint64(row.Weight)
+		}
+		if allowedSum == 0 || allowedSum > spacetimeDropScale {
+			return SpacetimeDropAward{}, fmt.Errorf("no unblocked Spacetime material drops available")
+		}
+		n, err := draw(uint32(allowedSum))
+		if err != nil || uint64(n) >= allowedSum {
+			return SpacetimeDropAward{}, fmt.Errorf("invalid Spacetime material draw: %v", err)
+		}
+		for _, row := range t.extra {
+			if blocked[row.Template] {
+				continue
+			}
+			if n < row.Weight {
+				return SpacetimeDropAward{row.Template, row.Amount}, nil
+			}
+			n -= row.Weight
+		}
+		return SpacetimeDropAward{}, fmt.Errorf("Spacetime material draw did not resolve")
+	}
+	for i, weight := range t.weights {
+		if r >= weight {
+			r -= weight
+			continue
+		}
+		switch i {
+		case 0, 3:
+			return drawMaterial()
+		case 1, 2:
+			pool := t.epic
+			if i == 2 {
+				pool = t.mythic
+			}
+			n, err := draw(uint32(len(pool)))
+			if err != nil || n >= uint32(len(pool)) {
+				return SpacetimeDropAward{}, fmt.Errorf("invalid Spacetime equipment draw: %v", err)
+			}
+			return SpacetimeDropAward{pool[n], 1}, nil
+		}
+	}
+	return SpacetimeDropAward{}, fmt.Errorf("Spacetime drop draw did not resolve")
+}

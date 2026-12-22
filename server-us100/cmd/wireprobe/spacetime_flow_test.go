@@ -835,3 +835,272 @@ func TestSpacetimeTerminalAcceptsPlayerKillerAndCompletes(t *testing.T) {
 		})
 	}
 }
+
+func TestSpacetimeTerminalDropAlwaysDropsAndPicksUp(t *testing.T) {
+	const (
+		routeID    uint32 = 100002992
+		fixtureTpl uint32 = 109014187
+		digest            = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+		runs              = 20
+	)
+	bundle := os.Getenv("US100_TEST_LEGACY_ACTIVITY_BUNDLE")
+	if bundle == "" {
+		bundle = filepath.Join("..", "..", "..", "runtime", "legacy-events-batch-20261130", "source-bundle-r15")
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "source-rules.json")); err != nil {
+		t.Skipf("spacetime source bundle unavailable: %v", err)
+	}
+	eqPath := filepath.Join("..", "..", "configs", "us100", "equipment.generated.json")
+	bagRulesPath := filepath.Join("..", "..", "configs", "us100", "rules.bag.json")
+	lootRulesPath := filepath.Join("..", "..", "configs", "us100", "rules.drop.json")
+	lootCatPath := filepath.Join("..", "..", "configs", "us100", "loot.generated.json")
+
+	rawBag, err := os.ReadFile(bagRulesPath)
+	if err != nil {
+		t.Fatalf("read rules.bag.json: %v", err)
+	}
+	var bagRules inventory.BagRules
+	if err := json.Unmarshal(rawBag, &bagRules); err != nil {
+		t.Fatalf("decode rules.bag.json: %v", err)
+	}
+	rawLootRules, err := os.ReadFile(lootRulesPath)
+	if err != nil {
+		t.Fatalf("read rules.drop.json: %v", err)
+	}
+	var lootRules loot.Rules
+	if err := json.Unmarshal(rawLootRules, &lootRules); err != nil {
+		t.Fatalf("decode rules.drop.json: %v", err)
+	}
+	lootCat, err := catalog.LoadLoot(lootCatPath)
+	if err != nil {
+		t.Fatalf("load loot.generated.json: %v", err)
+	}
+	baseEq, err := inventory.LoadEquipmentCatalog(eqPath, digest)
+	if err != nil {
+		t.Fatalf("LoadEquipmentCatalog: %v", err)
+	}
+
+	ctx := context.Background()
+	start := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	now := start.Add(time.Hour)
+
+	v, err := loadSpacetimeRuntime(bundle, digest, 3)
+	if err != nil {
+		t.Fatalf("loadSpacetimeRuntime: %v", err)
+	}
+	v.client = spacetimeClientWindow{start: start, end: end, rewardSprites: true}
+	v.weeklyStages = v.hasWeeklyWindow()
+	eqCat, err := v.configureTerminalDrops(baseEq, bagRules)
+	if err != nil {
+		t.Fatalf("configureTerminalDrops: %v", err)
+	}
+	if len(v.terminalDrops.tables) != 26 || len(v.terminalDrops.material.Items) != 9 || len(v.terminalDrops.blocked) != 5 {
+		t.Fatalf("unexpected terminal drop runtime: tables=%d materials=%d blocked=%d",
+			len(v.terminalDrops.tables), len(v.terminalDrops.material.Items), len(v.terminalDrops.blocked))
+	}
+
+	dir := t.TempDir()
+	s, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "spacetime_always_drop.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("migrate db: %v", err)
+	}
+	account, err := s.DevelopmentAccount(ctx, "spacetime-always-drop")
+	if err != nil {
+		t.Fatalf("ensure account: %v", err)
+	}
+	role, err := s.CreateCharacter(ctx, storage.Character{
+		AccountID:     account,
+		Name:          "DropTraveler",
+		ConfigVersion: digest,
+		State:         json.RawMessage(`{"level":85}`),
+	}, 20)
+	if err != nil {
+		t.Fatalf("create char: %v", err)
+	}
+	role, _, err = s.CommitCharacterEvent(ctx, account, role.ID, role.ConfigVersion, "seed-tickets", "test", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, e := inventory.ReadBag(cur.State)
+		if e != nil {
+			return nil, nil, e
+		}
+		b, _, e = b.Add(v.tickets, bagRules, catalog.SpacetimeTicketBound, runs)
+		if e != nil {
+			return nil, nil, e
+		}
+		ns, e := inventory.SaveBag(cur.State, b)
+		return ns, json.RawMessage(`{}`), e
+	})
+	if err != nil {
+		t.Fatalf("seed tickets: %v", err)
+	}
+	role.WireID = 10
+
+	eventsPath := filepath.Join(dir, "events.json")
+	pol := events.Neutral()
+	pol.Spacetime = events.SummerAttendancePolicy{Enabled: true, StartsAt: start.Format(time.RFC3339), EndsAt: end.Format(time.RFC3339)}
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(eventsPath, rawPol, 0o600); err != nil {
+		t.Fatalf("write events.json: %v", err)
+	}
+	worldCat := catalog.WorldCatalog{
+		Source: pvf.ArchiveSnapshot{Checksum: digest},
+		Areas:  map[string]catalog.WorldArea{catalog.AreaKey(39, 0): {Town: 39, Area: 0, Walkable: [][4]int32{{16, 176, 3540, 280}}}},
+	}
+	w := &worldSession{
+		account:    account,
+		role:       role,
+		level:      85,
+		eventsPath: eventsPath,
+		state:      storage.WorldState{Position: storage.WorldPosition{Town: 39, Area: 0, X: 2345, Y: 217}},
+		dungeons:   &v.catalog,
+		spacetime:  v,
+		characters: &character.Service{Store: s, Equipment: eqCat},
+		service:    &world.Service{Store: s, Catalog: worldCat},
+		fatigue:    &character.FatigueService{Store: s, Rules: character.FatigueRules{DailyLimit: 500, RoomCost: 1}, Location: time.UTC, EventsPath: eventsPath},
+		loot:       &loot.Service{Store: s, Catalog: lootCat, Rules: lootRules, BagRules: bagRules, Equipment: eqCat},
+	}
+
+	if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestAccept, now); err != nil {
+		t.Fatalf("accept Q12601: %v", err)
+	}
+	if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestMeet, now); err != nil {
+		t.Fatalf("meet Traveler: %v", err)
+	}
+	if _, err := w.handleSpacetimeQuest(ctx, catalog.SpacetimeIntroQuestID, storage.SpacetimeQuestHandIn, now); err != nil {
+		t.Fatalf("hand in Q12601: %v", err)
+	}
+
+	for i := range runs {
+		w.activeDungeon = nil
+		w.drops = nil
+		w.deathSent = map[uint16]bool{}
+		w.completionSent = false
+		w.resultSent = false
+		w.spacetimeRunSeason, w.spacetimeRunStage = "", 0
+		w.state.Position = storage.WorldPosition{Town: 39, Area: 0, X: 2345, Y: 217}
+		if _, err := w.openSpacetimeGate(routeID, now); err != nil {
+			t.Fatalf("run %d openSpacetimeGate: %v", i, err)
+		}
+		w.selectingDungeon = true
+		run, _, err := w.selectSpacetimeDungeon(protocol.DungeonSelection{ID: routeID, Difficulty: 1, Mode2: 1, Extra16: 0xffff}, now)
+		if err != nil {
+			t.Fatalf("run %d selectSpacetimeDungeon: %v", i, err)
+		}
+		w.activeDungeon = run
+		w.selectingDungeon = false
+
+		for x := byte(1); x <= run.Maze.Boss[0]; x++ {
+			w.activeDungeon.Loaded = true
+			for _, mob := range slices.Clone(w.activeDungeon.Monsters) {
+				death := make([]byte, 64)
+				binary.LittleEndian.PutUint32(death, uint32(mob.Entity))
+				binary.LittleEndian.PutUint16(death[4:], w.role.WireID)
+				if _, err := w.monsterDeath(death); err != nil {
+					t.Fatalf("run %d clear mob before move: %v", i, err)
+				}
+			}
+			move := make([]byte, 144)
+			move[0] = x
+			next, _, err := w.moveDungeonRoom(move)
+			if err != nil {
+				t.Fatalf("run %d move to x=%d: %v", i, x, err)
+			}
+			w.activeDungeon = next
+		}
+
+		w.activeDungeon.Loaded = true
+		var fixtureEntity uint16
+		for _, mob := range slices.Clone(w.activeDungeon.Monsters) {
+			if mob.Template == fixtureTpl {
+				fixtureEntity = mob.Entity
+				continue
+			}
+			death := make([]byte, 64)
+			binary.LittleEndian.PutUint32(death, uint32(mob.Entity))
+			binary.LittleEndian.PutUint16(death[4:], w.role.WireID)
+			if _, err := w.monsterDeath(death); err != nil {
+				t.Fatalf("run %d kill normal mob: %v", i, err)
+			}
+		}
+		if fixtureEntity == 0 {
+			t.Fatalf("run %d missing fixture %d", i, fixtureTpl)
+		}
+
+		termDeath := make([]byte, 64)
+		binary.LittleEndian.PutUint32(termDeath, uint32(fixtureEntity))
+		binary.LittleEndian.PutUint16(termDeath[4:], w.role.WireID)
+		pkts, err := w.monsterDeath(termDeath)
+		if err != nil {
+			t.Fatalf("run %d monsterDeath(fixture): %v", i, err)
+		}
+
+		var dropObj uint32
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == 38 {
+				if len(p.Payload) != 4+protocol.US224SceneDropRecordSize+4 || binary.LittleEndian.Uint16(p.Payload[2:]) != 1 {
+					t.Fatalf("run %d expected exactly 1 scene drop in NOTI 38, got len=%d count=%d payload=%x",
+						i, len(p.Payload), binary.LittleEndian.Uint16(p.Payload[2:]), p.Payload)
+				}
+				dropObj = binary.LittleEndian.Uint32(p.Payload[4:])
+			}
+		}
+		if dropObj == 0 || w.drops == nil {
+			t.Fatalf("run %d produced no terminal drop object", i)
+		}
+		drop, ok := w.drops.Objects[dropObj]
+		if !ok || drop.Award.Template == 0 || drop.Award.Amount == 0 || v.terminalDrops.blocked[drop.Award.Template] {
+			t.Fatalf("run %d invalid terminal drop object: ok=%v drop=%+v", i, ok, drop)
+		}
+
+		beforeBag, err := inventory.ReadBag(w.role.State)
+		if err != nil {
+			t.Fatalf("run %d read bag before pickup: %v", i, err)
+		}
+		wirePickup := make([]byte, 21)
+		binary.LittleEndian.PutUint32(wirePickup, dropObj)
+		if out, err := w.pickup(wirePickup); err != nil || len(out) != 3 {
+			t.Fatalf("run %d pickup drop tpl=%d amt=%d failed: out=%d err=%v", i, drop.Award.Template, drop.Award.Amount, len(out), err)
+		}
+		chars, err := s.Characters(ctx, account)
+		if err != nil {
+			t.Fatalf("run %d reload characters: %v", i, err)
+		}
+		var found bool
+		var saved storage.Character
+		for _, c := range chars {
+			if c.ID == role.ID {
+				saved, found = c, true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("run %d character %d missing after pickup", i, role.ID)
+		}
+		saved.WireID = w.role.WireID
+		w.role = saved
+		afterBag, err := inventory.ReadBag(w.role.State)
+		if err != nil {
+			t.Fatalf("run %d read bag after pickup: %v", i, err)
+		}
+		eqDelta := len(afterBag.Equipment) - len(beforeBag.Equipment)
+		var matDelta uint32
+		for _, it := range afterBag.Items {
+			if it.Template == drop.Award.Template {
+				matDelta += it.Amount
+			}
+		}
+		for _, it := range beforeBag.Items {
+			if it.Template == drop.Award.Template {
+				matDelta -= it.Amount
+			}
+		}
+		if eqDelta != 1 && matDelta != drop.Award.Amount {
+			t.Fatalf("run %d pickup did not pack tpl=%d amt=%d into bag (eqDelta=%d matDelta=%d)",
+				i, drop.Award.Template, drop.Award.Amount, eqDelta, matDelta)
+		}
+	}
+}
