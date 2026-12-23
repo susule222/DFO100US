@@ -9,17 +9,23 @@ import (
 )
 
 type WorldPosition struct {
-	Town   uint32       `json:"town"`
-	Area   uint32       `json:"area"`
-	X      uint16       `json:"x"`
-	Y      uint16       `json:"y"`
-	Return *WorldReturn `json:"return,omitempty"`
+	Town      uint32            `json:"town"`
+	Area      uint32            `json:"area"`
+	X         uint16            `json:"x"`
+	Y         uint16            `json:"y"`
+	Return    *WorldReturn      `json:"return,omitempty"`
+	LastSeria *WorldSeriaAnchor `json:"last_seria,omitempty"`
 }
 type WorldReturn struct {
 	Town uint32 `json:"town"`
 	Area uint32 `json:"area"`
 	X    uint16 `json:"x"`
 	Y    uint16 `json:"y"`
+}
+type WorldSeriaAnchor struct {
+	Town   uint32       `json:"town"`
+	Area   uint32       `json:"area"`
+	Return *WorldReturn `json:"return,omitempty"`
 }
 type WorldState struct {
 	Position      WorldPosition `json:"position"`

@@ -803,3 +803,225 @@ func TestSignedNegativeWireCoordinatesAndCathedralRightPortal(t *testing.T) {
 		t.Fatalf("expected clamp to (-13/0x%x, 309), got (0x%x/%d, %d)", neg13, clamped.X, int16(clamped.X), clamped.Y)
 	}
 }
+
+func completeAreaNeedQuests(t *testing.T, ctx context.Context, store *storage.Store, acctID, roleID int64, cat catalog.WorldCatalog, keys ...string) {
+	t.Helper()
+	done := map[uint16]bool{}
+	for _, key := range keys {
+		a, ok := cat.Areas[key]
+		if !ok {
+			t.Fatalf("missing area %s", key)
+		}
+		for i := 0; i < len(a.Definition); i++ {
+			tok := a.Definition[i]
+			if tok.Type != 3 || (tok.Text != "[need quest]" && tok.Text != "[need quest or]") {
+				continue
+			}
+			for i++; i < len(a.Definition) && a.Definition[i].Type != 3; i++ {
+				if a.Definition[i].Type != 0 || a.Definition[i].Value <= 0 {
+					continue
+				}
+				qid := uint16(a.Definition[i].Value)
+				if done[qid] {
+					continue
+				}
+				done[qid] = true
+				if _, err := store.AcceptQuest(ctx, acctID, roleID, qid, cat.Source.Checksum, 1, 100, nil, 0, "test-model"); err != nil {
+					t.Fatalf("accept quest %d for %s: %v", qid, key, err)
+				}
+				if _, err := store.CommitQuestReward(ctx, acctID, roleID, qid, cat.Source.Checksum, "test-model", "test-reward", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+					return cur.State, json.RawMessage(`{}`), nil
+				}); err != nil {
+					t.Fatalf("complete quest %d for %s: %v", qid, key, err)
+				}
+				if tok.Text == "[need quest or]" {
+					break
+				}
+			}
+		}
+	}
+}
+
+func TestLastSeriaRoomPersistenceAndExcludedPreTowns(t *testing.T) {
+	cat, err := catalog.LoadWorld("../../configs/us100/world.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, excluded := range []uint32{12, 38, 44, 89} {
+		if !cat.ExcludedPreTowns[excluded] {
+			t.Fatalf("expected town %d in ExcludedPreTowns", excluded)
+		}
+	}
+	for _, allowed := range []uint32{11, 18, 31, 39, 40, 54} {
+		if cat.ExcludedPreTowns[allowed] {
+			t.Fatalf("did not expect town %d in ExcludedPreTowns", allowed)
+		}
+	}
+
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "last_seria.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	acctID, err := store.DevelopmentAccount(ctx, "last-seria-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "RoomKeeper",
+		ConfigVersion: cat.Source.Checksum,
+		State:         []byte(`{"level":100}`),
+	}, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completeAreaNeedQuests(t, ctx, store, acctID, role.ID, cat, "11/0", "12/0", "18/3", "31/1", "39/0", "40/0", "54/1", "89/0", "136/0")
+
+	owner := QuestAccess{Account: acctID, Character: role.ID}
+	svc := Service{Store: store, Catalog: cat, Rules: Rules{RequirePortalProximity: false, PortalMargin: 32}}
+	fallback := storage.WorldPosition{Town: 38, Area: 0, X: 561, Y: 234}
+
+	// 1. Visit Shonan 11/0 (updates LastSeria -> 38/1 Return=11/0), then walk to excluded Time Gate 12/0.
+	st0, err := svc.Enter(ctx, acctID, role.ID, 100, fallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at11, err := svc.AuraTeleport(100, st0.Position, 11, 0, 2012, 220, owner)
+	if err != nil {
+		t.Fatalf("AuraTeleport 11/0: %v", err)
+	}
+	if at11.LastSeria == nil || at11.LastSeria.Town != 38 || at11.LastSeria.Area != 1 || at11.LastSeria.Return == nil || at11.LastSeria.Return.Town != 11 {
+		t.Fatalf("expected LastSeria anchored to 38/1->11/0, got %+v", at11.LastSeria)
+	}
+	at12, err := svc.Transition(100, at11, protocol.AreaChangeRequest{
+		Town: 12, Area: 0, X: 662, Y: 183, PreviousTown: 11, PreviousArea: 0,
+	}, owner)
+	if err != nil {
+		t.Fatalf("11/0 -> 12/0: %v", err)
+	}
+	if at12.LastSeria == nil || at12.LastSeria.Return == nil || at12.LastSeria.Return.Town != 11 || at12.LastSeria.Return.Area != 0 {
+		t.Fatalf("excluded town 12/0 overwrote LastSeria: %+v", at12.LastSeria)
+	}
+	if _, err := store.SaveWorld(ctx, acctID, role.ID, st0, at12); err != nil {
+		t.Fatal(err)
+	}
+	re1, err := svc.Enter(ctx, acctID, role.ID, 100, fallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if re1.Position.Town != 38 || re1.Position.Area != 1 || re1.Position.Return == nil || re1.Position.Return.Town != 11 || re1.Position.Return.Area != 0 {
+		t.Fatalf("re-entry after 12/0 expected 38/1->11/0, got %+v", re1.Position)
+	}
+	town, _, healed, err := svc.ResolveSeriaReturnTown(100, re1.Position, owner)
+	if err != nil || town != 11 || healed {
+		t.Fatalf("ResolveSeriaReturnTown got town=%d healed=%v err=%v", town, healed, err)
+	}
+	exit11, err := svc.Transition(100, re1.Position, protocol.AreaChangeRequest{
+		Town: 11, Area: 0, X: 2012, Y: 220, Flag: protocol.AreaChangeFlagSeriaWarp, PreviousTown: 38, PreviousArea: 1,
+	}, owner)
+	if err != nil || exit11.Town != 11 || exit11.Area != 0 || exit11.Return != nil {
+		t.Fatalf("exit 38/1 -> 11/0 failed: %+v err=%v", exit11, err)
+	}
+
+	// 2. Legacy DB recovery: saved directly at 12/0 (no LastSeria) -> BFS heals to 38/1->11/0.
+	legacy12 := storage.WorldPosition{Town: 12, Area: 0, X: 153, Y: 269}
+	stLegacy, err := store.SaveWorld(ctx, acctID, role.ID, re1, legacy12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reLegacy, err := svc.Enter(ctx, acctID, role.ID, 100, fallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reLegacy.Position.Town != 38 || reLegacy.Position.Area != 1 || reLegacy.Position.Return == nil || reLegacy.Position.Return.Town != 11 || reLegacy.Position.Return.Area != 0 {
+		t.Fatalf("legacy 12/0 re-entry should heal to 38/1->11/0, got %+v", reLegacy.Position)
+	}
+	_ = stLegacy
+
+	// Legacy DB recovery: stuck inside 38/1 with stale Return={12, 0} -> heals to 11/0.
+	stuck38 := storage.WorldPosition{Town: 38, Area: 1, X: 545, Y: 290, Return: &storage.WorldReturn{Town: 12, Area: 0, X: 153, Y: 269}}
+	if _, err := store.SaveWorld(ctx, acctID, role.ID, reLegacy, stuck38); err != nil {
+		t.Fatal(err)
+	}
+	reStuck, err := svc.Enter(ctx, acctID, role.ID, 100, fallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reStuck.Position.Town != 38 || reStuck.Position.Area != 1 || reStuck.Position.Return == nil || reStuck.Position.Return.Town != 11 {
+		t.Fatalf("stuck 38/1->12/0 should heal to 38/1->11/0, got %+v", reStuck.Position)
+	}
+
+	// 3. Shared-38/1 towns that also carry legacy [gate] maps land in 38/1 with seriaroomwarpinfo.etc area.
+	curSt := reStuck
+	for _, tc := range []struct {
+		town uint32
+		area uint32
+	}{
+		{18, 3},
+		{54, 1},
+		{31, 1},
+	} {
+		w := clientSeriaWarpTable[tc.town]
+		pos := storage.WorldPosition{Town: tc.town, Area: tc.area, X: w.X, Y: w.Y}
+		curSt, err = store.SaveWorld(ctx, acctID, role.ID, curSt, pos)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered, err := svc.Enter(ctx, acctID, role.ID, 100, fallback)
+		if err != nil {
+			t.Fatal(err)
+		}
+		curSt = entered
+		if entered.Position.Town != 38 || entered.Position.Area != 1 || entered.Position.Return == nil || entered.Position.Return.Town != tc.town || entered.Position.Return.Area != tc.area {
+			t.Fatalf("town %d/%d should enter 38/1->%d/%d, got %+v", tc.town, tc.area, tc.town, tc.area, entered.Position)
+		}
+		rt, _, _, err := svc.ResolveSeriaReturnTown(100, entered.Position, owner)
+		if err != nil || rt != tc.town {
+			t.Fatalf("ResolveSeriaReturnTown for %d/%d got %d err=%v", tc.town, tc.area, rt, err)
+		}
+		ex, err := svc.Transition(100, entered.Position, protocol.AreaChangeRequest{
+			Town: tc.town, Area: tc.area, X: w.X, Y: w.Y, Flag: protocol.AreaChangeFlagSeriaWarp, PreviousTown: 38, PreviousArea: 1,
+		}, owner)
+		if err != nil || ex.Town != tc.town || ex.Area != tc.area || ex.Return != nil {
+			t.Fatalf("bottom exit 38/1 -> %d/%d failed: %+v err=%v", tc.town, tc.area, ex, err)
+		}
+	}
+
+	// 4. Switching Seria's Room via AuraTeleport updates LastSeria and persists through excluded towns (89/0, 136/0).
+	at40, err := svc.AuraTeleport(100, at11, 40, 0, 470, 180, owner)
+	if err != nil {
+		t.Fatalf("AuraTeleport 40/0: %v", err)
+	}
+	if at40.LastSeria == nil || at40.LastSeria.Return == nil || at40.LastSeria.Return.Town != 40 {
+		t.Fatalf("expected LastSeria updated to 40/0, got %+v", at40.LastSeria)
+	}
+	for _, excl := range []struct {
+		town uint32
+		area uint32
+		x, y uint16
+	}{
+		{89, 0, 500, 300},
+		{136, 0, 500, 300},
+	} {
+		atExcl, err := svc.AuraTeleport(100, at40, excl.town, excl.area, excl.x, excl.y, owner)
+		if err != nil {
+			t.Fatalf("AuraTeleport excluded %d/%d: %v", excl.town, excl.area, err)
+		}
+		if atExcl.LastSeria == nil || atExcl.LastSeria.Return == nil || atExcl.LastSeria.Return.Town != 40 {
+			t.Fatalf("excluded %d/%d overwrote LastSeria: %+v", excl.town, excl.area, atExcl.LastSeria)
+		}
+		if _, err := store.SaveWorld(ctx, acctID, role.ID, curSt, atExcl); err != nil {
+			t.Fatal(err)
+		}
+		reExcl, err := svc.Enter(ctx, acctID, role.ID, 100, fallback)
+		if err != nil {
+			t.Fatal(err)
+		}
+		curSt = reExcl
+		if reExcl.Position.Town != 38 || reExcl.Position.Area != 1 || reExcl.Position.Return == nil || reExcl.Position.Return.Town != 40 {
+			t.Fatalf("re-entry after excluded %d/%d expected 38/1->40/0, got %+v", excl.town, excl.area, reExcl.Position)
+		}
+	}
+}

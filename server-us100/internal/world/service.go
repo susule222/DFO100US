@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 )
 
@@ -178,7 +179,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 				// origin instead. Destination/portal ownership is still checked.
 				next.X, next.Y = old.Return.X, old.Return.Y
 				next.Return = nil
-			} else if r.Area == 0 || areaHasPortalTo(dest, src.Town, src.Area) {
+			} else if r.Area == 0 || isClientSeriaWarpDest(r.Town, r.Area) || areaHasPortalTo(dest, src.Town, src.Area) {
 				adjacent = true
 				seriaReturnCrossArea = true
 				next.Return = nil
@@ -204,6 +205,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	if dest.SeriaReturnWarp && !isDungeonAndLifeTown(old.Town) {
 		next.Return = &storage.WorldReturn{Town: old.Town, Area: old.Area, X: old.X, Y: old.Y}
 	}
+	next = s.updateLastSeriaOnArrival(level, old, next, dest, owner...)
 	return next, nil
 }
 
@@ -217,7 +219,7 @@ func (s *Service) AuraTeleport(level byte, old storage.WorldPosition, town, area
 	if uint32(level) < dest.MinimumLevel {
 		return old, ErrLevel
 	}
-	next := storage.WorldPosition{Town: town, Area: area, X: x, Y: y}
+	next := storage.WorldPosition{Town: town, Area: area, X: x, Y: y, LastSeria: cloneSeriaAnchor(old.LastSeria)}
 	if !Walkable(dest, next.X, next.Y) {
 		if sx, sy, ok := nearestWalkable(dest, int32(int16(next.X)), int32(int16(next.Y))); ok {
 			next.X, next.Y = sx, sy
@@ -239,6 +241,7 @@ func (s *Service) AuraTeleport(level byte, old storage.WorldPosition, town, area
 	if dest.SeriaReturnWarp && !isDungeonAndLifeTown(old.Town) {
 		next.Return = &storage.WorldReturn{Town: old.Town, Area: old.Area, X: old.X, Y: old.Y}
 	}
+	next = s.updateLastSeriaOnArrival(level, old, next, dest, owner...)
 	return next, nil
 }
 
@@ -318,13 +321,35 @@ func (s *Service) Enter(ctx context.Context, account, id int64, level byte, spaw
 	return state, s.ValidatePosition(level, state.Position, QuestAccess{account, id})
 }
 
-// SeriaRoomEntry resolves the Seria's Room spawn position corresponding to cur's
-// map/town. Towns with their own dedicated Seria/gate room (e.g. 38/1, 1/0, 4/0,
-// 31/0, 47/0, 60/0, 83/0, 98/0) land directly in that town's Seria room; towns
-// without a separate Seria room map (e.g. Hendon Myre 39, West Coast 40,
-// Alfhlyra 41, Underfoot 42, Storm Pass 43) land in the shared Seria's Room
-// (38/1) with Return set to cur so exiting the door returns to that exact map.
+// SeriaRoomEntry resolves the Seria's Room spawn position corresponding to the
+// character's previous Seria's Room (persisted in LastSeria) or current map/town.
+// Excluded dungeon-gate towns (tagged [exclude user pretown info] in PVF .twn)
+// preserve the previous valid Seria's Room instead of overwriting it.
 func (s *Service) SeriaRoomEntry(level byte, cur, fallbackSpawn storage.WorldPosition, owner ...QuestAccess) (storage.WorldPosition, bool) {
+	// Step A: Restore persisted LastSeria anchor when present and valid.
+	if anchor := cur.LastSeria; anchor != nil {
+		if seriaArea, ok := s.Catalog.Areas[catalog.AreaKey(anchor.Town, anchor.Area)]; ok && isSeriaRoomArea(seriaArea) {
+			if sx, sy, ok := seriaSpawnPoint(seriaArea); ok {
+				if !seriaArea.SeriaReturnWarp || (anchor.Return != nil && isClientSeriaWarpTown(anchor.Return.Town) && s.validReturnTarget(level, anchor.Return, owner...)) {
+					cand := storage.WorldPosition{
+						Town:      seriaArea.Town,
+						Area:      seriaArea.Area,
+						X:         sx,
+						Y:         sy,
+						LastSeria: cloneSeriaAnchor(anchor),
+					}
+					if seriaArea.SeriaReturnWarp {
+						cand.Return = cloneWorldReturn(anchor.Return)
+					}
+					if s.ValidatePosition(level, cand, owner...) == nil {
+						return cand, !sameWorldPosition(cur, cand)
+					}
+				}
+			}
+		}
+	}
+
+	// Step B: Already standing in a Seria's Room (e.g. legacy DB row without LastSeria).
 	if curArea, ok := s.Catalog.Areas[catalog.AreaKey(cur.Town, cur.Area)]; ok && isSeriaRoomArea(curArea) {
 		next := cur
 		if !Walkable(curArea, next.X, next.Y) || inReturnWarpBounds(curArea, next.X, next.Y) {
@@ -332,8 +357,33 @@ func (s *Service) SeriaRoomEntry(level byte, cur, fallbackSpawn storage.WorldPos
 				next.X, next.Y = sx, sy
 			}
 		}
-		if curArea.SeriaReturnWarp && !s.validReturnTarget(level, next.Return, owner...) {
-			next.Return = s.seriaReturnOrigin(cur, curArea, fallbackSpawn, level, owner...)
+		if curArea.SeriaReturnWarp {
+			if !s.validReturnTarget(level, next.Return, owner...) {
+				var healed *storage.WorldReturn
+				if next.Return != nil && next.Return.Town != 0 {
+					if r, ok := s.nearestSeriaWarpReturn(level, next.Return.Town, owner...); ok {
+						healed = r
+					}
+				}
+				if healed != nil {
+					next.Return = healed
+				} else {
+					next.Return = s.seriaReturnOrigin(cur, curArea, fallbackSpawn, level, owner...)
+				}
+			} else if !isClientSeriaWarpTown(next.Return.Town) && next.Return.Town != curArea.Town {
+				if r, ok := s.nearestSeriaWarpReturn(level, next.Return.Town, owner...); ok {
+					next.Return = r
+				}
+			}
+			if next.Return != nil && isClientSeriaWarpTown(next.Return.Town) {
+				next.LastSeria = &storage.WorldSeriaAnchor{
+					Town:   next.Town,
+					Area:   next.Area,
+					Return: cloneWorldReturn(next.Return),
+				}
+			}
+		} else if next.Town != 10 && next.Town != 90 {
+			next.LastSeria = &storage.WorldSeriaAnchor{Town: next.Town, Area: next.Area}
 		}
 		if s.ValidatePosition(level, next, owner...) == nil {
 			return next, !sameWorldPosition(cur, next)
@@ -341,21 +391,234 @@ func (s *Service) SeriaRoomEntry(level byte, cur, fallbackSpawn storage.WorldPos
 		return cur, false
 	}
 
-	// 1. Prefer a dedicated Seria's Room inside the character's own town.
+	// Step C.1: Towns backed by the shared Seria's Room (38/1) via seriaroomwarpinfo.etc.
+	if s.townUsesSharedSeriaRoom(cur.Town) {
+		if shared, ok := s.findSharedSeriaRoom(); ok {
+			if sx, sy, ok := seriaSpawnPoint(shared); ok {
+				var ret *storage.WorldReturn
+				if w, ok := seriaWarpTarget(cur.Town); ok && cur.Area == w.Area && s.ValidatePosition(level, cur, owner...) == nil {
+					ret = &storage.WorldReturn{Town: cur.Town, Area: cur.Area, X: cur.X, Y: cur.Y}
+				} else if r, ok := s.seriaWarpReturnForTown(level, cur.Town, owner...); ok {
+					ret = r
+				} else {
+					ret = s.seriaReturnOrigin(cur, shared, fallbackSpawn, level, owner...)
+				}
+				cand := storage.WorldPosition{
+					Town:   shared.Town,
+					Area:   shared.Area,
+					X:      sx,
+					Y:      sy,
+					Return: ret,
+				}
+				if ret != nil && isClientSeriaWarpTown(ret.Town) {
+					cand.LastSeria = &storage.WorldSeriaAnchor{
+						Town:   shared.Town,
+						Area:   shared.Area,
+						Return: cloneWorldReturn(ret),
+					}
+				}
+				if s.ValidatePosition(level, cand, owner...) == nil {
+					return cand, !sameWorldPosition(cur, cand)
+				}
+			}
+		}
+	}
+
+	// Step C.2: Prefer a dedicated Seria's Room inside the character's own town.
 	if own, ok := s.findTownSeriaRoom(cur.Town); ok {
 		if cand, ok := s.buildSeriaPosition(level, cur, own, fallbackSpawn, owner...); ok {
+			if !own.SeriaReturnWarp && own.Town != 10 && own.Town != 90 {
+				cand.LastSeria = &storage.WorldSeriaAnchor{Town: own.Town, Area: own.Area}
+			} else if own.SeriaReturnWarp && cand.Return != nil && isClientSeriaWarpTown(cand.Return.Town) {
+				cand.LastSeria = &storage.WorldSeriaAnchor{Town: own.Town, Area: own.Area, Return: cloneWorldReturn(cand.Return)}
+			}
 			return cand, !sameWorldPosition(cur, cand)
 		}
 	}
 
-	// 2. Otherwise use the shared SeriaReturnWarp room (e.g. Elvengard 38/1)
-	//    with Return bound to the character's current map/town.
+	// Step C.3: Otherwise (excluded/non-warp towns like 12, 13, 44, 89, 35) use the shared
+	// SeriaReturnWarp room (38/1). Prefer the nearest accessible client-warp town via BFS
+	// so ACK 1418 can always exit cleanly, falling back to cur if BFS finds none.
 	if shared, ok := s.findSharedSeriaRoom(); ok {
+		if cur.Town != shared.Town {
+			if warpRet, ok := s.nearestSeriaWarpReturn(level, cur.Town, owner...); ok {
+				if sx, sy, ok := seriaSpawnPoint(shared); ok {
+					cand := storage.WorldPosition{
+						Town:   shared.Town,
+						Area:   shared.Area,
+						X:      sx,
+						Y:      sy,
+						Return: warpRet,
+						LastSeria: &storage.WorldSeriaAnchor{
+							Town:   shared.Town,
+							Area:   shared.Area,
+							Return: cloneWorldReturn(warpRet),
+						},
+					}
+					if s.ValidatePosition(level, cand, owner...) == nil {
+						return cand, !sameWorldPosition(cur, cand)
+					}
+				}
+			}
+		}
 		if cand, ok := s.buildSeriaPosition(level, cur, shared, fallbackSpawn, owner...); ok {
 			return cand, !sameWorldPosition(cur, cand)
 		}
 	}
 	return cur, false
+}
+
+func (s *Service) isExcludedPreTown(town uint32) bool {
+	if town == 10 || town == 90 || isDungeonAndLifeTown(town) {
+		return true
+	}
+	return s != nil && s.Catalog.ExcludedPreTowns != nil && s.Catalog.ExcludedPreTowns[town]
+}
+
+func (s *Service) townUsesSharedSeriaRoom(town uint32) bool {
+	if s == nil || !isClientSeriaWarpTown(town) {
+		return false
+	}
+	shared, ok := s.findSharedSeriaRoom()
+	if !ok {
+		return false
+	}
+	for _, a := range s.Catalog.Areas {
+		if a.Town == town && areaHasPortalTo(a, shared.Town, shared.Area) {
+			return true
+		}
+	}
+	_, hasDedicated := s.findTownSeriaRoom(town)
+	return !hasDedicated
+}
+
+func (s *Service) seriaWarpReturnForTown(level byte, town uint32, owner ...QuestAccess) (*storage.WorldReturn, bool) {
+	if s == nil {
+		return nil, false
+	}
+	t, ok := seriaWarpTarget(town)
+	if !ok {
+		return nil, false
+	}
+	a, ok := s.Catalog.Areas[catalog.AreaKey(t.Town, t.Area)]
+	if !ok {
+		return nil, false
+	}
+	if !Walkable(a, t.X, t.Y) {
+		sx, sy, ok := nearestWalkable(a, int32(int16(t.X)), int32(int16(t.Y)))
+		if !ok {
+			return nil, false
+		}
+		t.X, t.Y = sx, sy
+	}
+	if s.ValidatePosition(level, storage.WorldPosition{Town: t.Town, Area: t.Area, X: t.X, Y: t.Y}, owner...) != nil {
+		return nil, false
+	}
+	return &t, true
+}
+
+func (s *Service) nearestSeriaWarpReturn(level byte, startTown uint32, owner ...QuestAccess) (*storage.WorldReturn, bool) {
+	if s == nil || startTown == 0 {
+		return nil, false
+	}
+	adj := make(map[uint32]map[uint32]bool)
+	for _, a := range s.Catalog.Areas {
+		t1 := a.Town
+		if t1 == 0 {
+			continue
+		}
+		for _, p := range a.Portals {
+			t2 := p.Town
+			if t2 == 0 || t2 == t1 {
+				continue
+			}
+			if adj[t1] == nil {
+				adj[t1] = make(map[uint32]bool)
+			}
+			if adj[t2] == nil {
+				adj[t2] = make(map[uint32]bool)
+			}
+			adj[t1][t2] = true
+			adj[t2][t1] = true
+		}
+	}
+	visited := map[uint32]bool{startTown: true}
+	queue := []uint32{startTown}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		nbrs := adj[cur]
+		if len(nbrs) == 0 {
+			continue
+		}
+		sorted := make([]uint32, 0, len(nbrs))
+		for nb := range nbrs {
+			if !visited[nb] {
+				sorted = append(sorted, nb)
+			}
+		}
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+		for _, nb := range sorted {
+			visited[nb] = true
+			queue = append(queue, nb)
+			if isClientSeriaWarpTown(nb) && !s.isExcludedPreTown(nb) {
+				if ret, ok := s.seriaWarpReturnForTown(level, nb, owner...); ok {
+					return ret, true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+func (s *Service) seriaAnchorForTown(level byte, town uint32, owner ...QuestAccess) (*storage.WorldSeriaAnchor, bool) {
+	if s == nil || s.isExcludedPreTown(town) {
+		return nil, false
+	}
+	if s.townUsesSharedSeriaRoom(town) {
+		shared, ok := s.findSharedSeriaRoom()
+		if !ok {
+			return nil, false
+		}
+		ret, ok := s.seriaWarpReturnForTown(level, town, owner...)
+		if !ok {
+			return nil, false
+		}
+		return &storage.WorldSeriaAnchor{Town: shared.Town, Area: shared.Area, Return: ret}, true
+	}
+	if own, ok := s.findTownSeriaRoom(town); ok && !own.SeriaReturnWarp {
+		sx, sy, ok := seriaSpawnPoint(own)
+		if !ok {
+			return nil, false
+		}
+		if s.ValidatePosition(level, storage.WorldPosition{Town: own.Town, Area: own.Area, X: sx, Y: sy}, owner...) != nil {
+			return nil, false
+		}
+		return &storage.WorldSeriaAnchor{Town: own.Town, Area: own.Area}, true
+	}
+	return nil, false
+}
+
+func (s *Service) updateLastSeriaOnArrival(level byte, old, next storage.WorldPosition, dest catalog.WorldArea, owner ...QuestAccess) storage.WorldPosition {
+	next.LastSeria = cloneSeriaAnchor(old.LastSeria)
+	if isSeriaRoomArea(dest) {
+		if dest.SeriaReturnWarp {
+			if next.Return != nil && isClientSeriaWarpTown(next.Return.Town) && !s.isExcludedPreTown(next.Return.Town) && s.validReturnTarget(level, next.Return, owner...) {
+				next.LastSeria = &storage.WorldSeriaAnchor{
+					Town:   dest.Town,
+					Area:   dest.Area,
+					Return: cloneWorldReturn(next.Return),
+				}
+			}
+		} else if dest.Town != 10 && dest.Town != 90 {
+			next.LastSeria = &storage.WorldSeriaAnchor{Town: dest.Town, Area: dest.Area}
+		}
+		return next
+	}
+	if anchor, ok := s.seriaAnchorForTown(level, dest.Town, owner...); ok {
+		next.LastSeria = anchor
+	}
+	return next
 }
 
 func (s *Service) buildSeriaPosition(level byte, cur storage.WorldPosition, seria catalog.WorldArea, fallbackSpawn storage.WorldPosition, owner ...QuestAccess) (storage.WorldPosition, bool) {
@@ -535,6 +798,40 @@ func inReturnWarpBoundsWithMargin(a catalog.WorldArea, x, y, margin uint16) bool
 	return false
 }
 
+// ResolveSeriaReturnTown resolves the destination town for CMD 1418 (0x58a) when
+// exiting Seria's Room via its bottom exit trigger, healing Return via LastSeria
+// or the nearest client-supported seriaroomwarpinfo.etc town when needed.
+func (s *Service) ResolveSeriaReturnTown(level byte, pos storage.WorldPosition, owner ...QuestAccess) (uint32, storage.WorldPosition, bool, error) {
+	src, ok := s.Catalog.Areas[catalog.AreaKey(pos.Town, pos.Area)]
+	if !ok || !isSeriaRoomArea(src) {
+		return 0, pos, false, errors.New("not in a Seria room")
+	}
+	if src.SeriaReturnWarp {
+		if pos.Return != nil && isClientSeriaWarpTown(pos.Return.Town) {
+			return pos.Return.Town, pos, false, nil
+		}
+		if pos.LastSeria != nil && pos.LastSeria.Return != nil && isClientSeriaWarpTown(pos.LastSeria.Return.Town) {
+			healed := pos
+			healed.Return = cloneWorldReturn(pos.LastSeria.Return)
+			return healed.Return.Town, healed, true, nil
+		}
+		if pos.Return != nil && pos.Return.Town != 0 {
+			if warpRet, ok := s.nearestSeriaWarpReturn(level, pos.Return.Town, owner...); ok {
+				healed := pos
+				healed.Return = warpRet
+				healed.LastSeria = &storage.WorldSeriaAnchor{
+					Town:   pos.Town,
+					Area:   pos.Area,
+					Return: cloneWorldReturn(warpRet),
+				}
+				return warpRet.Town, healed, true, nil
+			}
+		}
+	}
+	town, err := s.SeriaReturnTown(pos)
+	return town, pos, false, err
+}
+
 // SeriaReturnTown resolves the destination town for CMD 1418 (0x58a) when exiting
 // Seria's Room via its bottom exit trigger.
 func (s *Service) SeriaReturnTown(pos storage.WorldPosition) (uint32, error) {
@@ -647,6 +944,20 @@ func sameWorldPosition(a, b storage.WorldPosition) bool {
 	}
 	if a.Return != nil && *a.Return != *b.Return {
 		return false
+	}
+	if (a.LastSeria == nil) != (b.LastSeria == nil) {
+		return false
+	}
+	if a.LastSeria != nil {
+		if a.LastSeria.Town != b.LastSeria.Town || a.LastSeria.Area != b.LastSeria.Area {
+			return false
+		}
+		if (a.LastSeria.Return == nil) != (b.LastSeria.Return == nil) {
+			return false
+		}
+		if a.LastSeria.Return != nil && *a.LastSeria.Return != *b.LastSeria.Return {
+			return false
+		}
 	}
 	return true
 }

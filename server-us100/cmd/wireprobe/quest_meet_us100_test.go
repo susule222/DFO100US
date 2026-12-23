@@ -13,6 +13,7 @@ import (
 	"dfolan/internal/catalog"
 	"dfolan/internal/character"
 	"dfolan/internal/db100"
+	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
@@ -168,10 +169,10 @@ func TestQuestInteractionHandlesReachRangeSeekAndPhaseNPCs(t *testing.T) {
 			id    uint16
 			model string
 		}{
-			{3160, quest.SingleReachRange},  // 40/3 [1034,180,100,100] (barricade stops at X=1033)
-			{3162, quest.SingleReachRange},  // sub=0 NPC 13
-			{3173, quest.SeekAndMeetNPC},    // items 10164787+10164789 + NPC 29
-			{12152, quest.SingleMeetNPC},    // Lv.99 phase-only NPC 100000369
+			{3160, quest.SingleReachRange}, // 40/3 [1034,180,100,100] (barricade stops at X=1033)
+			{3162, quest.SingleReachRange}, // sub=0 NPC 13
+			{3173, quest.SeekAndMeetNPC},   // items 10164787+10164789 + NPC 29
+			{12152, quest.SingleMeetNPC},   // Lv.99 phase-only NPC 100000369
 		} {
 			if err := tx.Put("character_quests", "48/"+itoa(int(q.id)), map[string]any{
 				"character_id": 48, "quest_id": int(q.id), "status": "accepted",
@@ -719,4 +720,222 @@ func TestSeekAndMeetNPCQuest3269ItemFlagFromAnyArea(t *testing.T) {
 			t.Fatal("settled Q3269 CMD 33 without required item 10164765")
 		}
 	})
+}
+
+func TestInDungeonSeekAndMeetNPCQuest3688AndParent3640(t *testing.T) {
+	ctx := context.Background()
+	cfgDir := "../../configs/us100"
+	qc, err := catalog.LoadQuests(filepath.Join(cfgDir, "quests.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wc, err := catalog.LoadWorld(filepath.Join(cfgDir, "world.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := catalog.LoadCharacters(filepath.Join(cfgDir, "characters.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	progCat, err := catalog.LoadProgression(filepath.Join(cfgDir, "progression.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expRules, err := progression.LoadRules(filepath.Join(cfgDir, "rules.experience.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat, err := catalog.LoadLoot(filepath.Join(cfgDir, "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gearCat, err := inventory.LoadEquipmentCatalog(filepath.Join(cfgDir, "equipment.generated.json"), qc.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules, err := inventory.LoadBagRules(filepath.Join(cfgDir, "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "q3688.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	accID, err := store.DevelopmentAccount(ctx, "q3688-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0 := prof.Professions[0]
+	initState := character.State{
+		Level:         87,
+		Experience:    progCat.Thresholds[85],
+		Advancement:   1,
+		SourceSHA256:  p0.RawSHA256,
+		Attributes:    p0.InitialAttributes,
+		InitialSkills: p0.InitialSkills,
+	}
+	rawState, err := json.Marshal(initState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bag := inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Items:   []inventory.BagItem{{Slot: 177, Template: 10164766, Amount: 1}},
+	}
+	rawState, err = inventory.SaveBag(rawState, bag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "GiselleTester",
+		Profession:    0,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 10
+
+	// Pick a town-only [meet npc] quest without [dungeon info] to verify it remains blocked in-dungeon.
+	var townOnlyQID uint16
+	for qid, qd := range qc.Quests {
+		if qd.Kind != "[meet npc]" || questDefHasDungeon(qd, 517) || questDefHasDungeon(qd, 72) {
+			continue
+		}
+		hasAnyDgn := false
+		for _, tok := range qd.Script.Cells {
+			if tok.Type == 3 && tok.Text == "[dungeon info]" {
+				hasAnyDgn = true
+				break
+			}
+		}
+		if hasAnyDgn {
+			continue
+		}
+		if _, model, e := quest.InitialProgress(qd); e == nil && model == quest.SingleMeetNPC {
+			townOnlyQID = uint16(qid)
+			break
+		}
+	}
+	if townOnlyQID == 0 {
+		t.Fatal("failed to find a town-only [meet npc] quest in catalog")
+	}
+
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		for _, row := range []map[string]any{
+			{
+				"character_id":   role.ID,
+				"quest_id":       3640,
+				"status":         "accepted",
+				"progress":       1,
+				"config_version": qc.Source.Checksum,
+				"progress_model": quest.ClearNamedQuest,
+			},
+			{
+				"character_id":   role.ID,
+				"quest_id":       3686,
+				"status":         "completed",
+				"progress":       0,
+				"config_version": qc.Source.Checksum,
+				"progress_model": quest.SingleClearMap,
+			},
+			{
+				"character_id":   role.ID,
+				"quest_id":       3687,
+				"status":         "completed",
+				"progress":       0,
+				"config_version": qc.Source.Checksum,
+				"progress_model": quest.HuntMonster,
+			},
+			{
+				"character_id":   role.ID,
+				"quest_id":       3688,
+				"status":         "accepted",
+				"progress":       1,
+				"config_version": qc.Source.Checksum,
+				"progress_model": quest.SeekAndMeetNPC,
+			},
+			{
+				"character_id":   role.ID,
+				"quest_id":       townOnlyQID,
+				"status":         "accepted",
+				"progress":       1,
+				"config_version": qc.Source.Checksum,
+				"progress_model": quest.SingleMeetNPC,
+			},
+		} {
+			key := fmt.Sprintf("%d/%d", role.ID, row["quest_id"])
+			if err := tx.Put("character_quests", key, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	progSvc := &character.ProgressionService{Store: store, Catalog: progCat, Professions: prof, Rules: expRules}
+	awarder := &inventory.Awarder{Catalog: lootCat, Equipment: gearCat, Rules: bagRules}
+	questSvc := &quest.Service{Store: store, Catalog: qc, Professions: prof, Progression: progSvc, Inventory: awarder}
+	w := &worldSession{
+		account:     accID,
+		role:        role,
+		level:       87,
+		service:     &world.Service{Store: store, Catalog: wc},
+		quests:      questSvc,
+		characters:  &character.Service{Store: store, Catalog: prof},
+		progression: progSvc,
+		loot:        &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules, Equipment: gearCat},
+		activeDungeon: &dungeon.Session{
+			Definition: catalog.DungeonDefinition{ID: 72},
+		},
+	}
+	w.state.Position = storage.WorldPosition{Town: 12, Area: 0, X: 200, Y: 200}
+
+	// 1. Flagged CMD 33 (2100680e10000000) for Q3688 succeeds inside Dungeon 72 (and would also inside 517).
+	pkts, err := w.questInteraction([]byte{0x21, 0x00, 0x68, 0x0e, 0x10, 0x00, 0x00, 0x00})
+	if err != nil {
+		t.Fatalf("in-dungeon flagged Q3688 CMD 33 in dungeon 72 failed: %v", err)
+	}
+	if len(pkts) != 1 || pkts[0].ID != 291 || !hasQuestTrigger(pkts[0].Payload, 3688, 0) {
+		t.Fatalf("expected NOTI 291 Q3688=0, got %+v", pkts)
+	}
+
+	// 2. Flagless CMD 33 for Q3688 inside Scenario Dungeon 517 (named by [dungeon info]) also succeeds.
+	w.activeDungeon = &dungeon.Session{Definition: catalog.DungeonDefinition{ID: 517}}
+	if _, err := w.questInteraction([]byte{0x21, 0x00, 0x68, 0x0e, 0x00, 0x00, 0x00, 0x00}); err != nil {
+		t.Fatalf("in-dungeon flagless Q3688 CMD 33 in dungeon 517 failed: %v", err)
+	}
+
+	// 3. A town-only [meet npc] quest without [dungeon info] must remain refused in-dungeon.
+	townReq := []byte{0x21, 0x00, 0, 0, 0x00, 0x00, 0x00, 0x00}
+	binary.LittleEndian.PutUint16(townReq[2:4], townOnlyQID)
+	if _, err := w.questInteraction(townReq); err == nil {
+		t.Fatalf("expected town-only [meet npc] quest %d to be refused while activeDungeon != nil", townOnlyQID)
+	}
+
+	// 4. Finish Q3688 and then parent Q3640 via finishQuest (CMD 34).
+	if _, err := w.finishQuest(protocol.QuestSubmitRequest{ID: 3688, RewardSelection: 65535, Option: 1}); err != nil {
+		t.Fatalf("finishQuest(3688) failed: %v", err)
+	}
+	if _, err := w.finishQuest(protocol.QuestSubmitRequest{ID: 3640, RewardSelection: 65535, Option: 1}); err != nil {
+		t.Fatalf("finishQuest(3640) failed: %v", err)
+	}
+	done, err := questSvc.Completed(ctx, w.role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(done, 3688) || !slices.Contains(done, 3640) {
+		t.Fatalf("expected Q3688 and Q3640 completed, got %v", done)
+	}
 }

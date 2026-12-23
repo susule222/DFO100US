@@ -4575,7 +4575,7 @@ static void install_panel_fill(void)
 #define AIP_FN_AI_SET_LEVEL_RVA     0x3CA8420
 #define AIP_FN_AI_INIT_PM_RVA       0x3CA7520
 #define AIP_FN_GET_LOCAL_PLAYER_RVA 0x3EFE5C0
-#define AIP_FN_AI_SET_MASTER_RVA    0x3C9D0C0
+#define AIP_FN_AI_SEARCH_TARGET_RVA 0x3E92200
 
 typedef struct {
     int item_id;
@@ -4619,7 +4619,7 @@ typedef void *(__fastcall *aip_create_item_fn)(int itemId, void *srcOpt, unsigne
 typedef void (__fastcall *aip_ai_set_level_fn)(void *ai, int level);
 typedef void (__fastcall *aip_ai_init_pm_fn)(void *ai);
 typedef void *(__fastcall *aip_get_local_player_fn)(void);
-typedef void (__fastcall *aip_set_ai_master_fn)(void *ai, void *master);
+typedef void (__fastcall *aip_search_target_fn)(void *ai_ctrl);
 typedef void (__fastcall *aip_vtbl_set_master_fn)(void *ai, void *master);
 
 typedef void *(__fastcall *aip_vtbl_get_item_fn)(void *ch, int slot);
@@ -4636,8 +4636,11 @@ static volatile LONG g_aip_snap_count = 0;
 static volatile LONG g_aip_spawning_slot = -1;
 
 static aip_member_snap_t g_aip_snap[AIP_MAX_SLOTS];
+static aip_member_snap_t g_aip_cached_snap[AIP_MAX_SLOTS];
 static void *g_aip_live_ai[AIP_MAX_SLOTS];
+static void *g_aip_live_dungeon[AIP_MAX_SLOTS];
 static void *g_aip_loading_pm[AIP_MAX_SLOTS];
+static void *g_aip_cached_pm[AIP_MAX_SLOTS];
 static BYTE g_aip_loading_aiscript[AIP_MAX_SLOTS][0x1520];
 static void *g_aip_loading_vtbl[0x4B0];
 static aip_loading_shim_t g_aip_loading_shim[AIP_MAX_SLOTS];
@@ -4743,6 +4746,23 @@ static int aip_count_ai_members(void)
     return count;
 }
 
+static int aip_find_cached_slot(const wchar_t *name, int fallback_slot)
+{
+    if (name != NULL && name[0] != L'\0') {
+        for (int i = 0; i < AIP_MAX_SLOTS; i++) {
+            if (g_aip_cached_snap[i].valid && g_aip_cached_snap[i].actor_id != 0 &&
+                wcscmp(g_aip_cached_snap[i].name, name) == 0) {
+                return i;
+            }
+        }
+    }
+    if (fallback_slot >= 0 && fallback_slot < AIP_MAX_SLOTS &&
+        g_aip_cached_snap[fallback_slot].valid && g_aip_cached_snap[fallback_slot].actor_id != 0) {
+        return fallback_slot;
+    }
+    return -1;
+}
+
 static int aip_snapshot_party_members(aip_member_snap_t out_snaps[AIP_MAX_SLOTS], void *out_pms[AIP_MAX_SLOTS])
 {
     int count = 0;
@@ -4826,6 +4846,23 @@ static int aip_snapshot_party_members(aip_member_snap_t out_snaps[AIP_MAX_SLOTS]
                         out_pms[count] = lpm;
                     }
                 }
+                g_aip_cached_snap[count] = *s;
+                g_aip_cached_pm[count] = out_pms[count];
+            } else {
+                int cached = aip_find_cached_slot(s->name, count);
+                if (cached >= 0) {
+                    const aip_member_snap_t *cs = &g_aip_cached_snap[cached];
+                    s->actor_id = cs->actor_id;
+                    memcpy(s->items, cs->items, sizeof(s->items));
+                    if (s->name[0] == L'\0' && cs->name[0] != L'\0') {
+                        wcsncpy(s->name, cs->name, 63);
+                        s->name[63] = L'\0';
+                    }
+                    out_pms[count] = g_aip_cached_pm[cached];
+                    if (out_pms[count] != NULL && s->level > 0) {
+                        aip_encrypt_write((BYTE *)out_pms[count] + 0xD8 + 0x18, s->level);
+                    }
+                }
             }
             count++;
         }
@@ -4851,7 +4888,13 @@ static __int64 __fastcall hook_aip_noti9(__int64 a1, __int64 a2, __int64 a3, __i
 
     if (before > 0 && after == 0 && local_pm != NULL) {
         for (int i = 0; i < AIP_MAX_SLOTS; i++) {
-            g_aip_live_ai[i] = NULL;
+            if (g_aip_live_ai[i] != NULL) {
+                void *live = g_aip_live_ai[i];
+                g_aip_live_ai[i] = NULL;
+                g_aip_live_dungeon[i] = NULL;
+                aip_detach_ai(live);
+            }
+            g_aip_live_dungeon[i] = NULL;
             g_aip_snap[i] = snaps[i];
             g_aip_loading_pm[i] = pms[i];
             *(void **)(g_aip_loading_aiscript[i] + 0x1510) = pms[i];
@@ -4860,6 +4903,19 @@ static __int64 __fastcall hook_aip_noti9(__int64 a1, __int64 a2, __int64 a3, __i
         InterlockedExchange(&g_aip_ui_active, 1);
         aip_log("ai_party: activated snapshot count=%d (lv0=%d actor0=%d pm0=%p)\n",
                 before, snaps[0].level, snaps[0].actor_id, pms[0]);
+    } else if (before == 0 && after == 0 && local_pm != NULL && g_aip_ui_active) {
+        // Direct dungeon-to-dungeon retry (CMD 72 Option 0): keep snapshot active
+        // and clear previous dungeon live pointers so the next dungeon respawns cleanly.
+        for (int i = 0; i < AIP_MAX_SLOTS; i++) {
+            if (g_aip_live_ai[i] != NULL) {
+                void *live = g_aip_live_ai[i];
+                g_aip_live_ai[i] = NULL;
+                g_aip_live_dungeon[i] = NULL;
+                aip_detach_ai(live);
+            }
+            g_aip_live_dungeon[i] = NULL;
+        }
+        aip_log("ai_party: preserved snapshot across retry (count=%ld)\n", g_aip_snap_count);
     } else if (after > 0 || local_pm == NULL) {
         if (g_aip_ui_active) {
             aip_log("ai_party: deactivated (before=%d after=%d local_pm=%p)\n", before, after, local_pm);
@@ -4869,8 +4925,14 @@ static __int64 __fastcall hook_aip_noti9(__int64 a1, __int64 a2, __int64 a3, __i
             if (g_aip_live_ai[i] != NULL) {
                 void *live = g_aip_live_ai[i];
                 g_aip_live_ai[i] = NULL;
+                g_aip_live_dungeon[i] = NULL;
                 aip_detach_ai(live);
             }
+            g_aip_live_dungeon[i] = NULL;
+        }
+        if (local_pm == NULL) {
+            memset(g_aip_cached_snap, 0, sizeof(g_aip_cached_snap));
+            memset(g_aip_cached_pm, 0, sizeof(g_aip_cached_pm));
         }
     }
     return ret;
@@ -4895,8 +4957,17 @@ static unsigned char __fastcall hook_aip_spawn_ai(void *dungeon, void *desc, int
     }
     if (matched >= 0) {
         if (g_aip_live_ai[matched] != NULL) {
-            aip_log("ai_party: skip duplicate spawn slot=%d live=%p\n", matched, g_aip_live_ai[matched]);
-            return 1;
+            if (g_aip_live_dungeon[matched] == dungeon) {
+                aip_log("ai_party: skip duplicate spawn slot=%d live=%p dgn=%p\n",
+                        matched, g_aip_live_ai[matched], dungeon);
+                return 1;
+            }
+            aip_log("ai_party: new dungeon=%p (prev=%p), replacing slot=%d live=%p\n",
+                    dungeon, g_aip_live_dungeon[matched], matched, g_aip_live_ai[matched]);
+            void *old_ai = g_aip_live_ai[matched];
+            g_aip_live_ai[matched] = NULL;
+            g_aip_live_dungeon[matched] = NULL;
+            aip_detach_ai(old_ai);
         }
         InterlockedExchange(&g_aip_spawning_slot, matched);
     }
@@ -4959,9 +5030,12 @@ static void aip_apply_snapshot_to_ai(void *ai, int slot)
         }
         ((aip_vtbl_rebuild_fn)avt[0x1BB0 / sizeof(void *)])(ai, 1);
         size_t skill_count = 0;
-        BYTE *skill_mgr = *(BYTE **)((BYTE *)ai + 0x145D0);
-        if (skill_mgr != NULL) {
-            skill_count = *(size_t *)(skill_mgr + 0x128);
+        if (ai_script != NULL) {
+            BYTE *sk_begin = *(BYTE **)(ai_script + 0x14D0);
+            BYTE *sk_end   = *(BYTE **)(ai_script + 0x14D8);
+            if (sk_begin != NULL && sk_end >= sk_begin) {
+                skill_count = (size_t)(sk_end - sk_begin) / sizeof(void *);
+            }
         }
         if (ai_script != NULL) {
             void *pm = *(void **)(ai_script + 0x1510);
@@ -4983,7 +5057,17 @@ static void aip_apply_snapshot_to_ai(void *ai, int slot)
         void *local_player = ((aip_get_local_player_fn)(g_aip_exe + AIP_FN_GET_LOCAL_PLAYER_RVA))();
         if (local_player != NULL) {
             ((aip_vtbl_set_master_fn)avt[0x10D8 / sizeof(void *)])(ai, local_player);
-            ((aip_set_ai_master_fn)(g_aip_exe + AIP_FN_AI_SET_MASTER_RVA))(ai, local_player);
+        }
+        BYTE *ai_ctrl = *(BYTE **)((BYTE *)ai + 0x17660);
+        if (ai_ctrl != NULL) {
+            // [ai_ctrl+0x908] is m_pForcedTarget (NOT m_pMaster); setting it to
+            // local_player locks Room 1 targeting onto the player. Clear it and
+            // run CAIController::SearchTarget so Room 1 acquires enemies immediately.
+            *(void **)(ai_ctrl + 0x908) = NULL;
+            *(void **)(ai_ctrl + 0x6C8) = NULL;
+            *(void **)(ai_ctrl + 0x6F8) = NULL;
+            *(BYTE *)(ai_ctrl + 0x8B0)  = 1;
+            ((aip_search_target_fn)(g_aip_exe + AIP_FN_AI_SEARCH_TARGET_RVA))(ai_ctrl);
         }
         g_aip_live_ai[slot] = ai;
         aip_log("ai_party: applied slot=%d ai=%p lv=%d equipped=%d skills=%llu\n",
@@ -4999,6 +5083,7 @@ static void __fastcall hook_aip_on_spawned(void *ai, void *dungeon)
     LONG slot = g_aip_spawning_slot;
     if (slot >= 0 && slot < g_aip_snap_count && ai != NULL) {
         aip_apply_snapshot_to_ai(ai, (int)slot);
+        g_aip_live_dungeon[slot] = dungeon;
     }
 }
 
@@ -5007,6 +5092,7 @@ static void *__fastcall hook_aip_ai_dtor(void *ai, unsigned int flags)
     for (int i = 0; i < AIP_MAX_SLOTS; i++) {
         if (g_aip_live_ai[i] == ai) {
             g_aip_live_ai[i] = NULL;
+            g_aip_live_dungeon[i] = NULL;
             aip_detach_ai(ai);
         }
     }

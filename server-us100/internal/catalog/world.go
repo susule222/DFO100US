@@ -52,9 +52,10 @@ type WorldCatalog struct {
 	// dungeon gate's permission rows must be this set: the reference records
 	// that sending ids which do not belong to the gate's worldmap "will leave
 	// select UI slots empty" (flow-dungeon_enter._permission_entries).
-	Worldmaps    map[string][]uint32 `json:"worldmaps,omitempty"`
-	DungeonIndex ScriptRecord        `json:"dungeon_index"`
-	Dungeons     []IndexEntry        `json:"dungeons"`
+	Worldmaps        map[string][]uint32 `json:"worldmaps,omitempty"`
+	DungeonIndex     ScriptRecord        `json:"dungeon_index"`
+	Dungeons         []IndexEntry        `json:"dungeons"`
+	ExcludedPreTowns map[uint32]bool     `json:"-"`
 }
 
 func AreaKey(town, area uint32) string { return fmt.Sprintf("%d/%d", town, area) }
@@ -347,6 +348,7 @@ func ImportWorld(a *pvf.Archive) (WorldCatalog, error) {
 		return w, e
 	}
 	w.Dungeons, e = ParseIndex(w.DungeonIndex.Cells)
+	populateExcludedPreTowns(&w)
 	return w, e
 }
 
@@ -398,7 +400,49 @@ func LoadWorld(file string) (WorldCatalog, error) {
 		augmentAreaGeometry(&area)
 		w.Areas[key] = area
 	}
+	populateExcludedPreTowns(&w)
 	return w, nil
+}
+
+func populateExcludedPreTowns(w *WorldCatalog) {
+	if w == nil || len(w.Towns) == 0 || len(w.TownIndex.Cells) == 0 {
+		return
+	}
+	pathToID := make(map[string]uint32, len(w.TownIndex.Cells))
+	for i := 0; i+1 < len(w.TownIndex.Cells); i++ {
+		if w.TownIndex.Cells[i].Type == 0 && w.TownIndex.Cells[i].Value >= 0 && w.TownIndex.Cells[i+1].Type == 6 {
+			id := uint32(w.TownIndex.Cells[i].Value)
+			norm := strings.ToLower(strings.ReplaceAll(w.TownIndex.Cells[i+1].Text, "\\", "/"))
+			pathToID[norm] = id
+			pathToID[strings.TrimPrefix(norm, "town/")] = id
+			if !strings.HasPrefix(norm, "town/") {
+				pathToID["town/"+norm] = id
+			}
+			i++
+		}
+	}
+	excluded := make(map[uint32]bool)
+	for _, t := range w.Towns {
+		hasExclude := false
+		for _, c := range t.Cells {
+			if c.Type == 3 && c.Text == "[exclude user pretown info]" {
+				hasExclude = true
+				break
+			}
+		}
+		if !hasExclude {
+			continue
+		}
+		norm := strings.ToLower(strings.ReplaceAll(t.Path, "\\", "/"))
+		if id, ok := pathToID[norm]; ok {
+			excluded[id] = true
+		} else if id, ok := pathToID[strings.TrimPrefix(norm, "town/")]; ok {
+			excluded[id] = true
+		}
+	}
+	if len(excluded) > 0 {
+		w.ExcludedPreTowns = excluded
+	}
 }
 
 // augmentAreaGeometry recovers walkable rectangles and town portals from the

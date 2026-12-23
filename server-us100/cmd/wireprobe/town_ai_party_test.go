@@ -1183,3 +1183,215 @@ func TestPartyKickLastAIAndSelfLeavePlusSoloBootstrapCleanup(t *testing.T) {
 		t.Fatalf("expected solo_party_disbanded NOTI 9 (updateType=3) on leaveDungeon when not in town party: %+v", dunLeave)
 	}
 }
+
+func TestAIPartyScenarioGateAndNextDungeonPersistence(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "ai_next_dgn.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	conf := filepath.Join("..", "..", "configs", "us100")
+	charsCat, err := catalog.LoadCharacters(filepath.Join(conf, "characters.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	worldCat, err := catalog.LoadWorld(filepath.Join(conf, "world.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := catalog.LoadDungeons(filepath.Join(conf, "dungeons.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	worldSvc := &world.Service{Store: store, Catalog: worldCat}
+	var areaKeys []string
+	for k := range worldCat.Areas {
+		areaKeys = append(areaKeys, k)
+	}
+	slices.Sort(areaKeys)
+	var gateArea catalog.WorldArea
+	var eligibleDgnID uint32
+	for _, k := range areaKeys {
+		a := worldCat.Areas[k]
+		if a.Kind != "[dungeon gate]" || len(a.Walkable) == 0 || a.MinimumLevel > 50 {
+			continue
+		}
+		candPos := storage.WorldPosition{
+			Town: a.Town,
+			Area: a.Area,
+			X:    uint16(a.Walkable[0][0] + 10),
+			Y:    uint16(a.Walkable[0][1] + 10),
+		}
+		if worldSvc.ValidatePosition(50, candPos, world.QuestAccess{}) != nil {
+			continue
+		}
+		for _, n := range base.Gates[a.Worldmap] {
+			if def, ok := base.Dungeons[n.Dungeon]; ok && def.MinimumLevel <= 50 && n.Allows(map[uint16]string{}) {
+				gateArea = a
+				eligibleDgnID = n.Dungeon
+				break
+			}
+		}
+		if eligibleDgnID != 0 {
+			break
+		}
+	}
+	if eligibleDgnID == 0 {
+		t.Fatal("failed to find a valid town gate area with an unconditionally eligible dungeon")
+	}
+
+	acc, err := store.DevelopmentAccount(ctx, "ai-next-dgn-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stJSON, err := inventory.SaveBag(json.RawMessage(`{"level":50}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acc,
+		Name:          "NextDungeonHero",
+		ConfigVersion: base.Source.Checksum,
+		State:         stJSON,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 10
+
+	w := &worldSession{
+		service:     worldSvc,
+		account:     acc,
+		flags:       [3]byte{0, 1, 1},
+		dungeons:    &base,
+		professions: charsCat,
+		characters:  &character.Service{Store: store, Catalog: charsCat},
+		channelCtx:  [2]byte{1, 20},
+		gateSet:     defaultGateSet(),
+	}
+	w.gateSet.MinimalGate = false
+	w.setLoginCipherKey(0x6B1E6000)
+
+	pos := storage.WorldPosition{
+		Town: gateArea.Town,
+		Area: gateArea.Area,
+		X:    uint16(gateArea.Walkable[0][0] + 10),
+		Y:    uint16(gateArea.Walkable[0][1] + 10),
+	}
+	if err := w.enter(role, pos); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.SaveWorld(ctx, acc, role.ID, w.state, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.state = saved
+	pop := w.refreshTownAIForCurrentArea()
+	if len(pop) < 1 {
+		t.Fatal("expected at least 1 AI player at gate area")
+	}
+
+	inv := make([]byte, 7)
+	binary.LittleEndian.PutUint16(inv[0:2], pop[0].ActorID)
+	inv[2] = protocol.PeerReqPartyInvite0
+	if _, err := w.handlePeerRequest(inv); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-zero eligible gate dungeon CMD 15 must succeed and preserve AI party NOTI 9 + NOTI 11 + NOTI 27.
+	gateReq := make([]byte, 8)
+	binary.LittleEndian.PutUint32(gateReq[0:4], eligibleDgnID)
+	gatePlan, err := w.dungeonGateAt(gateReq, time.Now())
+	if err != nil {
+		t.Fatalf("CMD 15 for eligible gate dungeon %d failed: %v", eligibleDgnID, err)
+	}
+	var sawNoti9, sawNoti11, sawNoti27 bool
+	for _, p := range gatePlan {
+		if p.Kind == 0 && p.ID == 9 && len(p.Payload) >= 60 && p.Payload[51] == 2 {
+			sawNoti9 = true
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiPartyP2PInfo {
+			sawNoti11 = true
+		}
+		if p.Kind == 0 && p.ID == 27 {
+			sawNoti27 = true
+		}
+	}
+	if !sawNoti9 || !sawNoti11 || !sawNoti27 {
+		t.Fatalf("expected NOTI 9 (2 members), NOTI 11, and NOTI 27 on non-zero CMD 15 gate, got 9=%v 11=%v 27=%v", sawNoti9, sawNoti11, sawNoti27)
+	}
+
+	// 2. Non-zero ineligible, non-tutorial dungeon ID must still be rejected.
+	badReq := make([]byte, 8)
+	binary.LittleEndian.PutUint32(badReq[0:4], 999999)
+	if _, err := w.dungeonGateAt(badReq, time.Now()); err == nil {
+		t.Fatal("expected CMD 15 for ineligible non-tutorial dungeon 999999 to be rejected")
+	}
+
+	// 3. Entering dungeon spawns dynamic AI ally (SourceIndex=10000, Entity=40001) in NOTI 29.
+	selReq := make([]byte, 32)
+	binary.LittleEndian.PutUint32(selReq[0:4], eligibleDgnID)
+	binary.LittleEndian.PutUint16(selReq[9:11], 65535)
+	s1, p1, err := w.selectDungeon(selReq)
+	if err != nil {
+		t.Fatalf("first selectDungeon(%d) failed: %v", eligibleDgnID, err)
+	}
+	hasAllyInStartMap := func(pkts []outboundPacket) bool {
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == 29 {
+				// DynamicAIAllySourceIndex = 10000 = 0x10 0x27 0x00 0x00, Entity 40001 = 0x41 0x9c
+				pat := []byte{0x10, 0x27, 0x00, 0x00, 0x41, 0x9c}
+				for i := 0; i+len(pat) <= len(p.Payload); i++ {
+					if slices.Equal(p.Payload[i:i+len(pat)], pat) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if !hasAllyInStartMap(p1) {
+		t.Fatalf("expected AI ally (SourceIndex=10000, Entity=40001) in first dungeon NOTI 29")
+	}
+
+	// 4. Retry (Option 0) and Select Another (Option 1) mirror card_flow.go and preserve AI allies into the next dungeon.
+	w.activeDungeon = s1
+	wRetry := *w
+	wRetry.activeDungeon = nil
+	wRetry.activeDungeonCatalog = nil
+	s2, p2, err := wRetry.selectDungeon(selReq)
+	if err != nil {
+		t.Fatalf("retry selectDungeon(%d) failed: %v", eligibleDgnID, err)
+	}
+	if !hasAllyInStartMap(p2) {
+		t.Fatalf("expected AI ally (SourceIndex=10000, Entity=40001) in retry dungeon NOTI 29")
+	}
+	if !wRetry.hasAIParty() || s2 == nil {
+		t.Fatal("expected AI party to remain active across dungeon retry")
+	}
+	wNext := *w
+	wNext.activeDungeon = nil
+	wNext.activeDungeonCatalog = nil
+	nextGatePlan, err := wNext.dungeonGateAt(gateReq, time.Now())
+	if err != nil {
+		t.Fatalf("select-another CMD 15(%d) failed: %v", eligibleDgnID, err)
+	}
+	var sawNextNoti9 bool
+	for _, p := range nextGatePlan {
+		if p.Kind == 0 && p.ID == 9 && len(p.Payload) >= 60 && p.Payload[51] == 2 {
+			sawNextNoti9 = true
+		}
+	}
+	if !sawNextNoti9 {
+		t.Fatal("expected select-another gate plan NOTI 9 to retain 2-member AI party")
+	}
+}

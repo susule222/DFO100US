@@ -110,13 +110,27 @@ func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket,
 		return plan, nil
 	}
 	// The town gate sends zero. The client's own tutorial sender (146cce650)
-	// supplies a source dungeon ID instead; accept that only when it is this
-	// character's own starting route and the route is still owed.
+	// supplies a source dungeon ID instead; accept that when it is this
+	// character's own starting route and still owed, or when the player is at a
+	// valid town gate requesting an eligible scenario/worldmap dungeon (e.g.,
+	// transitioning from Dungeon 72 -> Scenario Dungeon 517).
 	if requested != 0 {
-		if e = w.authorizeTutorial(requested); e != nil {
-			return nil, e
+		tutErr := w.authorizeTutorial(requested)
+		if tutErr == nil {
+			return w.enterSelectPlan(), nil
 		}
-		return w.enterSelectPlan(), nil
+		if w.checkTownGate() == nil && w.gateDungeonEligible(requested) {
+			if w.gateSet.EnterSelect {
+				w.primeWisdomEntryPermit(now)
+			}
+			leadReset := w.ensurePlayerIsAIPartyLeaderPlan()
+			plan := w.enterSelectPlan()
+			if len(leadReset) > 0 {
+				return append(leadReset, plan...), nil
+			}
+			return plan, nil
+		}
+		return nil, tutErr
 	}
 	if e = w.checkTownGate(); e != nil {
 		return nil, e
@@ -130,6 +144,33 @@ func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket,
 		return append(leadReset, plan...), nil
 	}
 	return plan, nil
+}
+
+func (w *worldSession) gateDungeonEligible(requested uint32) bool {
+	if w == nil || w.dungeons == nil || requested == 0 {
+		return false
+	}
+	if w.dungeons.Gates == nil {
+		return true
+	}
+	status := map[uint16]string{}
+	if w.service != nil && w.service.Store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if quests, err := w.service.Store.Quests(ctx, w.account, w.role.ID); err == nil {
+			for _, q := range quests {
+				if q.ConfigVersion == w.dungeons.Source.Checksum {
+					status[q.ID] = q.Status
+				}
+			}
+		}
+	}
+	for _, n := range w.dungeons.Gates[w.gateWorldmap()] {
+		if n.Dungeon == requested && n.Allows(status) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *worldSession) checkTownGate() error {

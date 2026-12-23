@@ -787,10 +787,25 @@ func (w *worldSession) handleSeriaReturnTown(send func(byte, uint16, []byte) err
 	if w.role.ID == 0 {
 		return errors.New("seria return town before character selection")
 	}
-	town, err := w.service.SeriaReturnTown(w.state.Position)
+	town, healedPos, healed, err := w.service.ResolveSeriaReturnTown(w.level, w.state.Position, w.questAccess())
 	if err != nil {
 		event(map[string]any{"kind": "seria_return_town_refused", "character_id": w.role.ID, "position": w.state.Position, "reason": err.Error()})
 		return send(1, protocol.CmdSeriaReturnTown, protocol.SeriaReturnTownRefused(4))
+	}
+	if healed {
+		if !w.isEphemeralTownPosition(healedPos.Town) && w.service.Store != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			saved, saveErr := w.service.Store.SaveWorld(ctx, w.account, w.role.ID, w.state, healedPos)
+			cancel()
+			if saveErr == nil {
+				w.state = saved
+			} else {
+				w.state.Position = healedPos
+			}
+		} else {
+			w.state.Position = healedPos
+		}
+		event(map[string]any{"kind": "seria_return_town_healed", "character_id": w.role.ID, "town": town, "position": w.state.Position})
 	}
 	event(map[string]any{"kind": "seria_return_town_sent", "character_id": w.role.ID, "town": town, "position": w.state.Position})
 	return send(1, protocol.CmdSeriaReturnTown, protocol.SeriaReturnTownSuccess(town))

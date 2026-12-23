@@ -219,6 +219,61 @@ func (w *worldSession) availableQuestPayload(ctx context.Context) ([]byte, error
 	return protocol.AvailableQuests(w.level, ids)
 }
 
+func questDefHasDungeon(d catalog.QuestDefinition, dungeonID uint32) bool {
+	if dungeonID == 0 {
+		return false
+	}
+	inSection := false
+	pairIdx := 0
+	for _, tok := range d.Script.Cells {
+		if tok.Type == 3 {
+			if inSection {
+				break
+			}
+			if tok.Text == "[dungeon info]" {
+				inSection = true
+				pairIdx = 0
+			}
+			continue
+		}
+		if inSection && tok.Type == 0 {
+			if pairIdx%2 == 0 && tok.Value > 0 && uint32(tok.Value) == dungeonID {
+				return true
+			}
+			pairIdx++
+		}
+	}
+	return false
+}
+
+func (w *worldSession) questAllowsActiveDungeon(questID uint16) bool {
+	if w == nil || w.activeDungeon == nil || w.quests == nil {
+		return false
+	}
+	d, ok := w.quests.Catalog.Quests[uint32(questID)]
+	if !ok {
+		return false
+	}
+	dgnID := w.activeDungeon.Definition.ID
+	if questDefHasDungeon(d, dgnID) {
+		return true
+	}
+	inMain := false
+	for _, tok := range d.Script.Cells {
+		if tok.Type == 3 {
+			inMain = tok.Text == "[main quest]"
+			continue
+		}
+		if inMain && tok.Type == 0 && tok.Value > 0 {
+			if parent, ok := w.quests.Catalog.Quests[uint32(tok.Value)]; ok && questDefHasDungeon(parent, dgnID) {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
 func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 	if w == nil || w.role.ID == 0 || w.quests == nil {
 		return nil, fmt.Errorf("NPC interaction requires an owned town character")
@@ -261,9 +316,10 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 	switch en.Model {
 	case "single-meet-npc-remaining-v1":
 		if w.activeDungeon != nil {
-			return nil, fmt.Errorf("NPC interaction requires an owned town character")
-		}
-		if !npcPresentInArea(en.NPC) {
+			if !w.questAllowsActiveDungeon(id) {
+				return nil, fmt.Errorf("NPC interaction requires an owned town character")
+			}
+		} else if !npcPresentInArea(en.NPC) {
 			return nil, fmt.Errorf("quest NPC is absent from current source area")
 		}
 		if e := w.quests.MeetNPC(ctx, w.role, id, en.NPC); e != nil {
@@ -271,9 +327,10 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 		}
 	case "single-reach-range-remaining-v1":
 		if w.activeDungeon != nil {
-			return nil, fmt.Errorf("NPC interaction requires an owned town character")
-		}
-		if en.Range.NPC != 0 {
+			if !w.questAllowsActiveDungeon(id) {
+				return nil, fmt.Errorf("NPC interaction requires an owned town character")
+			}
+		} else if en.Range.NPC != 0 {
 			if !npcPresentInArea(en.Range.NPC) {
 				return nil, fmt.Errorf("quest range NPC is absent from current source area")
 			}
@@ -284,13 +341,14 @@ func (w *worldSession) questInteraction(p []byte) ([]outboundPacket, error) {
 			return nil, e
 		}
 	case "seek-items-and-meet-npc-remaining-v1":
-		if w.activeDungeon != nil {
-			return nil, fmt.Errorf("NPC interaction requires an owned town character")
-		}
 		// Client fn 0x1431aad37 sends sub-slot flag 0x10/0x20/0x40 (live Q3269 capture
-		// 2100c50c10000000 at Town 41/1) as soon as required quest items are held, without
-		// standing in the target NPC's area; SettleSeekAndMeetNPC still verifies bag items.
-		if p[4] == 0 && !npcPresentInArea(en.NPC) {
+		// 2100c50c10000000 at Town 41/1; live Q3688 capture 2100680e10000000 in Dungeon 72/517)
+		// as soon as required quest items are held; SettleSeekAndMeetNPC still verifies bag items.
+		if w.activeDungeon != nil {
+			if p[4] == 0 && !w.questAllowsActiveDungeon(id) {
+				return nil, fmt.Errorf("NPC interaction requires an owned town character")
+			}
+		} else if p[4] == 0 && !npcPresentInArea(en.NPC) {
 			return nil, fmt.Errorf("quest NPC is absent from current source area")
 		}
 		if e := w.quests.SettleSeekAndMeetNPC(ctx, w.role, id); e != nil {
