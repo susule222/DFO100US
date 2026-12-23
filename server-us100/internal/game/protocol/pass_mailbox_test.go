@@ -181,3 +181,22 @@ func TestMailboxReceiveCMD95AndACK95(t *testing.T) {
 		t.Fatalf("unexpected ACK 95 refused bytes: %x", ref)
 	}
 }
+
+func TestNewMailNotify(t *testing.T) {
+	cases := []struct {
+		count int
+		want  []byte
+	}{
+		{0, []byte{0x00, 0x00}},
+		{-5, []byte{0x00, 0x00}},
+		{1, []byte{0x01, 0x00}},
+		{42, []byte{0x2a, 0x00}},
+		{40000, []byte{0xff, 0x7f}},
+	}
+	for _, tc := range cases {
+		got := NewMailNotify(tc.count)
+		if !bytes.Equal(got, tc.want) {
+			t.Fatalf("NewMailNotify(%d) = %x, want %x", tc.count, got, tc.want)
+		}
+	}
+}

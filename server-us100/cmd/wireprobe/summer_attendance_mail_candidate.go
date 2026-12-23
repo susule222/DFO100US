@@ -74,15 +74,7 @@ func (w *worldSession) wisdomQuestMailScope() *storage.WisdomQuestMailScope {
 		Source: w.wisdom.source, Season: events.SummerSeasonKey(start)}, Start: start, End: end, Rules: *w.wisdom.questMail}
 }
 
-// handleLegacyPreviewMailbox is shared by the disposable batch preview and
-// the isolated replay. This is one full snapshot for all configured ledgers.
-// NOTI97 replaces the native mail cache. This owns the whole preview inbox
-// and must not be attached to an ordinary/shared mailbox as a second list.
-func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint16, body []byte, now time.Time) ([]outboundPacket, error) {
-	if !w.legacyMailboxEnabled() || w.characters == nil || w.characters.Store == nil || w.loot == nil ||
-		w.role.AccountID != w.account || w.role.ID == 0 || w.role.ConfigVersion != w.loot.Catalog.Source.Checksum {
-		return nil, fmt.Errorf("legacy preview mailbox is not in scope")
-	}
+func (w *worldSession) legacyMailboxScope(now time.Time) storage.LegacyPreviewMailbox {
 	scope := storage.LegacyPreviewMailbox{Account: w.account, Role: w.role.ID, Source: w.role.ConfigVersion}
 	if w.summerMailboxCandidate {
 		if policy := w.eventPolicy().SummerAttendance; policy.Enabled {
@@ -98,6 +90,19 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 		scope.Wisdom = w.wisdomQuestMailScope()
 		scope.Pixel = w.pixelMissionMailScope()
 	}
+	return scope
+}
+
+// handleLegacyPreviewMailbox is shared by the disposable batch preview and
+// the isolated replay. This is one full snapshot for all configured ledgers.
+// NOTI97 replaces the native mail cache. This owns the whole preview inbox
+// and must not be attached to an ordinary/shared mailbox as a second list.
+func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint16, body []byte, now time.Time) ([]outboundPacket, error) {
+	if !w.legacyMailboxEnabled() || w.characters == nil || w.characters.Store == nil || w.loot == nil ||
+		w.role.AccountID != w.account || w.role.ID == 0 || w.role.ConfigVersion != w.loot.Catalog.Source.Checksum {
+		return nil, fmt.Errorf("legacy preview mailbox is not in scope")
+	}
+	scope := w.legacyMailboxScope(now)
 	store := w.characters.Store
 	switch cmd {
 	case protocol.CmdMailboxOpen:
@@ -206,6 +211,7 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 		if err != nil {
 			return nil, err
 		}
+		w.refreshKnownMailIDs(ctx, now)
 		return []outboundPacket{{"legacy_preview_mailbox_list", 0, protocol.NotiMailboxList, list},
 			{"legacy_preview_mailbox_open", 1, cmd, protocol.PassMailboxOpenOK()}}, nil
 	case protocol.CmdMailboxReceive, protocol.CmdMailboxAttachments:
@@ -344,6 +350,7 @@ func (w *worldSession) handleLegacyPreviewMailbox(ctx context.Context, cmd uint1
 		if wallet != nil {
 			out = append(out, *wallet)
 		}
+		w.refreshKnownMailIDs(ctx, now)
 		return append(out, outboundPacket{"legacy_preview_mailbox_attachment", 1, cmd, ack}), nil
 	default:
 		return nil, fmt.Errorf("unsupported legacy preview mailbox command: %d", cmd)

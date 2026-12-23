@@ -16,6 +16,17 @@ func (w *worldSession) hasAIParty() bool {
 	return len(st.party) > 0
 }
 
+// dungeonEntrySoloPartyPacket builds the NOTI 9 sent just before NOTI 28 on
+// dungeon entry. When transitioning from an active AI party, send the US100
+// 1-member layout (p[51] == 1) so the client shrinks g_pParty cleanly without
+// triggering the "你已经脱离党了。" disband toast (caused by p[51] == 0).
+func (w *worldSession) dungeonEntrySoloPartyPacket() ([]byte, error) {
+	if w.hasAIParty() {
+		return protocol.PartyInfoContext(1, []uint16{w.role.WireID}, 1, w.channelCtx)
+	}
+	return protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
+}
+
 func (w *worldSession) hasTownParty() bool {
 	if w == nil {
 		return false
@@ -474,7 +485,10 @@ func (w *worldSession) appendAIAlliesForRoomWithContext(monsters []protocol.Dung
 	st.allies = make(map[uint16]uint16, len(st.party))
 
 	nextEntity := uint16(40001)
-	for _, aid := range st.party {
+	for _, aid := range w.partyMembersLocked() {
+		if aid == w.role.WireID {
+			continue
+		}
 		for used[nextEntity] || nextEntity == 0 || nextEntity == 65535 {
 			nextEntity++
 		}

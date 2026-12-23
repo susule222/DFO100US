@@ -1745,6 +1745,7 @@ func main() {
 		var notice chan struct{}
 		var input <-chan gmInput
 		var eventTickC <-chan time.Time
+		var mailTickC <-chan time.Time
 		if *gmDir != "" {
 			notice = make(chan struct{}, 1)
 			defer gm.bind(notice, 0, 0)
@@ -1758,6 +1759,9 @@ func main() {
 			eventTick := time.NewTicker(30 * time.Second)
 			defer eventTick.Stop()
 			eventTickC = eventTick.C
+			mailTick := time.NewTicker(5 * time.Second)
+			defer mailTick.Stop()
+			mailTickC = mailTick.C
 		}
 		for {
 			publishSnap()
@@ -1779,6 +1783,14 @@ func main() {
 					if selectedCharacterID != 0 && bootstrapped && worldState != nil {
 						if err := worldState.tickInteractiveEvents(tickNow, sendPayload, event); err != nil {
 							event(map[string]any{"kind": "interactive_event_tick_error", "character_id": selectedCharacterID, "error": err.Error()})
+							return
+						}
+					}
+					continue
+				case tickNow := <-mailTickC:
+					if selectedCharacterID != 0 && bootstrapped && worldState != nil {
+						if err := worldState.pushNewMailIfAny(tickNow, sendPayload, event); err != nil {
+							event(map[string]any{"kind": "mailbox_poll_notify_error", "character_id": selectedCharacterID, "error": err.Error()})
 							return
 						}
 					}
@@ -2254,6 +2266,12 @@ func main() {
 							worldState.startPixelNativeSceneTap(readPixelNativePeer, time.Now(), event)
 							break
 						}
+					}
+				}
+				if selectedCharacterID != 0 && worldState != nil {
+					if err := worldState.pushNewMailIfAny(time.Now(), sendPayload, event); err != nil {
+						event(map[string]any{"kind": "mailbox_notify_error", "character_id": selectedCharacterID, "error": err.Error()})
+						return
 					}
 				}
 				continue
@@ -3274,6 +3292,12 @@ func main() {
 					}
 				}
 				event(map[string]any{"kind": "auction_command_reply", "cmd": frame.ID, "character_id": selectedCharacterID, "result": result})
+				if *townAuctionPilot && !townAuctionMailboxCommand(frame.ID) {
+					if err := worldState.pushNewMailIfAny(time.Now(), sendPayload, event); err != nil {
+						event(map[string]any{"kind": "mailbox_notify_error", "character_id": selectedCharacterID, "error": err.Error()})
+						return
+					}
+				}
 				continue
 			}
 
@@ -3933,6 +3957,12 @@ func main() {
 				}
 				if !sendPlanLogged(plan) {
 					return
+				}
+				if frame.ID == protocol.CmdDMarketGoodsProc && worldState.role.ID == selectedCharacterID {
+					if err := worldState.pushNewMailIfAny(time.Now(), sendPayload, event); err != nil {
+						event(map[string]any{"kind": "mailbox_notify_error", "character_id": selectedCharacterID, "error": err.Error()})
+						return
+					}
 				}
 				continue
 			}
@@ -5322,6 +5352,13 @@ func main() {
 						protocol.NotiStaminaSync,
 						protocol.StaminaSync(savedStamina),
 					})
+				}
+				if worldState != nil {
+					ctxMail, cancelMail := context.WithTimeout(context.Background(), 3*time.Second)
+					if mailPkts := worldState.mailEntryNotifyPackets(ctxMail, nowEntry); len(mailPkts) > 0 {
+						packets = append(packets, mailPkts...)
+					}
+					cancelMail()
 				}
 				prepared, e := preparePackets(keys, packets)
 				if e != nil {

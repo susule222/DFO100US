@@ -383,8 +383,10 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 	if noti9Idx < 0 || noti28Idx < 0 || noti9Idx > noti28Idx {
 		t.Fatalf("expected solo NOTI 9 before NOTI 28 on dungeon entry, noti9=%d noti28=%d", noti9Idx, noti28Idx)
 	}
-	if len(noti9Payload) != 72 || noti9Payload[47] != 1 {
-		t.Fatalf("expected solo 1-member NOTI 9 on dungeon entry to avoid UDP P2P hang, got len=%d count=%d", len(noti9Payload), noti9Payload[47])
+	if len(noti9Payload) != 76 || noti9Payload[51] != 1 || noti9Payload[52] != 0 ||
+		binary.LittleEndian.Uint16(noti9Payload[53:55]) != w.role.WireID {
+		t.Fatalf("expected US100 1-member NOTI 9 (len=76, p[51]=1, slot0=%d) on AI-party dungeon entry, got len=%d p51=%d slot0=%d actor=%d",
+			w.role.WireID, len(noti9Payload), noti9Payload[51], noti9Payload[52], binary.LittleEndian.Uint16(noti9Payload[53:55]))
 	}
 	baseCount := len(run.Monsters)
 	gotCount := int(noti29Payload[18])
@@ -870,6 +872,14 @@ func TestTownAIPathfindingSpacingPOIsAndDirectionalAllies(t *testing.T) {
 			t.Fatalf("emptyRoom ally %d invalid: %+v", i, ally)
 		}
 	}
+	// Promoting the second AI to leader must keep entity IDs aligned with partyMembersLocked() order.
+	w.role.WireID = 77
+	st.leaderActor = pop[2].ActorID
+	promotedRoom := w.appendAIAlliesForRoomWithContext(nil, 1, 70)
+	if len(promotedRoom) != 2 || st.allies[promotedRoom[0].Entity] != pop[2].ActorID || st.allies[promotedRoom[1].Entity] != lowAlly.ActorID {
+		t.Fatalf("promoted order mismatch: allies=%v want [%d, %d]", st.allies, pop[2].ActorID, lowAlly.ActorID)
+	}
+	st.leaderActor = 0
 }
 
 func TestPartyTownAreaWarpLeaderAutoRestoreAndPreload(t *testing.T) {

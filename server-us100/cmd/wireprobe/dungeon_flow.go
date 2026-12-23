@@ -792,7 +792,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	w.tournamentReward = nil
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
 	if w.soloPartyBootstrap || w.hasAIParty() {
-		party, e := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
+		party, e := w.dungeonEntrySoloPartyPacket()
 		if e != nil {
 			return nil, nil, e
 		}

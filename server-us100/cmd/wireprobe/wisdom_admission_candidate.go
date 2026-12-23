@@ -199,7 +199,7 @@ func (w *worldSession) selectWisdomEntry(r protocol.DungeonSelection, permit wis
 	}
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
 	if w.soloPartyBootstrap || w.hasAIParty() {
-		party, err := protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
+		party, err := w.dungeonEntrySoloPartyPacket()
 		if err != nil {
 			return nil, nil, err
 		}

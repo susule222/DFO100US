@@ -14,6 +14,8 @@ func clearSelectedWorld(w *worldSession) {
 		w.activeDungeon = nil
 		w.activeDungeonCatalog = nil
 		w.soloPartyReady = false
+		w.lastKnownMailIDs = nil
+		w.mailTrackerInit = false
 	}
 }
 

@@ -3,12 +3,14 @@ package protocol
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 )
 
 const (
 	CmdMailboxReceive     uint16 = 95
 	CmdMailboxOpen        uint16 = 96
 	NotiMailboxList       uint16 = 97
+	NotiNewMail           uint16 = 99
 	CmdMailboxAttachments uint16 = 134
 
 	// Candidate bound, not a claim about the native postal limit.
@@ -217,4 +219,19 @@ func MailboxReceiveCollected(ids []uint64) ([]byte, error) {
 // MailboxReceiveRefused encodes ACK 95 refusal (0x1434b3556): u8 0, u16 errCode.
 func MailboxReceiveRefused(code uint16) []byte {
 	return add16([]byte{0}, code)
+}
+
+// NewMailNotify encodes NOTI 99 (0x63, handler 0x143522000): a 2-byte
+// little-endian signed int16 unread/new mail count.
+// Positive values activate the HUD blinking envelope icon (icon 7, hud+0x160=1),
+// chat notice (DSTR 0x811), and postal_mgr newMailCount. Zero silently clears
+// newMailCount without chat/sound notifications.
+func NewMailNotify(count int) []byte {
+	if count <= 0 {
+		return []byte{0, 0}
+	}
+	if count > math.MaxInt16 {
+		count = math.MaxInt16
+	}
+	return binary.LittleEndian.AppendUint16(nil, uint16(count))
 }

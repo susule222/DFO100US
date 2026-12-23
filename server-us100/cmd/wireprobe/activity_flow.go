@@ -135,7 +135,7 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 		(pol.CardEventEnabled && pol.CardGoldMultiplier > 1.0) {
 		entries = append(entries, makeEntry(
 			eventIDDropGoldBoost, 4,
-			fmt.Sprintf("Drop & Gold Boost (x%.1f)", math.Max(pol.DropRateMultiplier, math.Max(pol.GoldMultiplier, pol.CardGoldMultiplier))),
+			"",
 			"Loot & Gold Event",
 			"Drop & Gold Boost Event",
 			fmt.Sprintf("Drop x%.1f / Gold x%.1f", pol.DropRateMultiplier, pol.GoldMultiplier),

@@ -128,6 +128,16 @@ type eventRewardItem struct {
 	Count    uint32
 }
 
+type ev602PoolEntry struct {
+	Item   uint32
+	Weight uint32
+}
+
+type ev602BonusReward struct {
+	ReqCount uint32
+	Reward   eventRewardItem
+}
+
 // Exact PVF reward & threshold tables extracted from US100 Script.pvf .evt files.
 var (
 	// Event 520 (ReverseHotTime / foolsdayhottimewindow.xui): 0-indexed slots
@@ -198,10 +208,32 @@ var (
 		{50081688, 1}, {50081689, 1}, {50081690, 1}, {50081691, 1},
 	}
 
-	// Event 602 (PickAndKeepEvent.evt [pick item info] core cubes)
-	ev602CubePool = []uint32{
-		50081632, 50081636, 50081640, 50081644, 50081652, 50081648,
-		50081633, 50081637, 50081641, 50081645,
+	// Event 602 (live/event/kor/2021/0902_lialab2/pickandkeepevent.evt)
+	ev602CubePool = []ev602PoolEntry{
+		{50081632, 4000}, {50081636, 4000}, {50081640, 4000}, {50081644, 3500}, {50081652, 3500}, {50081648, 4000},
+		{50081633, 3500}, {50081637, 4000}, {50081641, 4000}, {50081645, 2250}, {50081653, 2250}, {50081649, 4000},
+		{50081634, 2250}, {50081638, 3500}, {50081642, 3500}, {50081646, 2000}, {50081654, 2050}, {50081650, 3500},
+		{50081635, 2000}, {50081639, 2200}, {50081643, 2250}, {50081647, 900}, {50081655, 800}, {50081651, 2200},
+		{50081656, 3500}, {50081660, 3500}, {50081664, 3500}, {50081668, 3500}, {50081672, 2250}, {50081676, 2050},
+		{50081657, 2250}, {50081661, 1200}, {50081665, 1200}, {50081669, 2100}, {50081673, 2000}, {50081677, 1200},
+		{50081658, 2000}, {50081662, 1200}, {50081666, 1200}, {50081670, 2100}, {50081674, 1000}, {50081678, 900},
+		{50081659, 400}, {50081663, 1000}, {50081667, 1000}, {50081671, 400}, {50081675, 400}, {50081679, 800},
+	}
+
+	// Event 602 [bonus reward]: 2 milestones (1x / 2x transfers), both grant 50081619 x 1.
+	ev602BonusRewards = []ev602BonusReward{
+		{ReqCount: 1, Reward: eventRewardItem{Template: 50081619, Count: 1}},
+		{ReqCount: 2, Reward: eventRewardItem{Template: 50081619, Count: 1}},
+	}
+
+	// Event 602 [designated dungeon list] (22 dungeons -> instant 100% energy charge).
+	ev602DesignatedDungeons = map[uint32]bool{
+		8523: true, 100000002: true, 100000214: true, 100000177: true,
+		100000212: true, 100000176: true, 100000215: true, 100000151: true,
+		100002511: true, 100002512: true, 100000178: true, 100000199: true,
+		100000179: true, 100000180: true, 100000181: true, 100000209: true,
+		100000210: true, 100000211: true, 100000524: true, 100000525: true,
+		100000523: true, 100000522: true,
 	}
 
 	// Event 367 (TimeAttendanceEvent.evt 7-day rotating daily pairs)
@@ -525,6 +557,7 @@ func (w *worldSession) loadEventUIState(now time.Time) persistedEventUIState {
 	}
 
 	// Event 602: weekly reset of cube lab; daily reset of cube charge (0%) and 3 searches.
+	// Preserve cumulative contributions & milestone claims across weekly resets so Milestone 2 is reachable.
 	if st.Ev602WeekKey != week {
 		st.Ev602WeekKey = week
 		st.Ev602LastDay = day
@@ -535,7 +568,7 @@ func (w *worldSession) loadEventUIState(now time.Time) persistedEventUIState {
 		st.Ev602SavedItem = 0
 		st.Ev602PickedIndices = nil
 		st.Ev602Transferred = false
-		st.Ev602TransferredMask = 0
+		_, st.Ev602TransferredMask = ev602WeekWireState(st.Ev602Contributions, false)
 	} else {
 		if st.Ev602LastDay != day {
 			st.Ev602LastDay = day
@@ -545,10 +578,10 @@ func (w *worldSession) loadEventUIState(now time.Time) persistedEventUIState {
 		}
 		if st.Ev602SavedItem == 0 {
 			st.Ev602SavedIdx = -1
-		} else if st.Ev602SavedIdx < 0 || int(st.Ev602SavedIdx) >= len(ev602CubePool) || ev602CubePool[st.Ev602SavedIdx] != st.Ev602SavedItem {
+		} else if st.Ev602SavedIdx < 0 || int(st.Ev602SavedIdx) >= len(ev602CubePool) || ev602CubePool[st.Ev602SavedIdx].Item != st.Ev602SavedItem {
 			st.Ev602SavedIdx = -1
-			for i, tmpl := range ev602CubePool {
-				if tmpl == st.Ev602SavedItem {
+			for i, entry := range ev602CubePool {
+				if entry.Item == st.Ev602SavedItem {
 					st.Ev602SavedIdx = int32(i)
 					break
 				}
@@ -701,26 +734,113 @@ func ev4189StatusPacket(st persistedEventUIState, drawnIndex int16) outboundPack
 	}
 }
 
+func ev602WeekWireState(contributions uint32, transferred bool) (dayIndex byte, mask uint32) {
+	c := contributions
+	if c > 31 {
+		c = 31
+	}
+	if transferred {
+		if c == 0 {
+			c = 1
+		}
+		weekIdx := c - 1
+		return byte(weekIdx * 7), (uint32(1) << c) - 1
+	}
+	weekIdx := c
+	if weekIdx > 30 {
+		weekIdx = 30
+	}
+	return byte(weekIdx * 7), (uint32(1) << c) - 1
+}
+
+func ev602PickWeightedIndex(picked []byte) int32 {
+	used := make(map[byte]bool, len(picked))
+	for _, v := range picked {
+		used[v] = true
+	}
+	var total uint64
+	for i, entry := range ev602CubePool {
+		if !used[byte(i)] {
+			total += uint64(entry.Weight)
+		}
+	}
+	ignoreUsed := total == 0
+	if ignoreUsed {
+		for _, entry := range ev602CubePool {
+			total += uint64(entry.Weight)
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	var buf [8]byte
+	var r uint64
+	limit := (^uint64(0) / total) * total
+	for {
+		if _, err := rand.Read(buf[:]); err != nil {
+			r = 0
+			break
+		}
+		v := binary.LittleEndian.Uint64(buf[:])
+		if v < limit {
+			r = v % total
+			break
+		}
+	}
+	for i, entry := range ev602CubePool {
+		if !ignoreUsed && used[byte(i)] {
+			continue
+		}
+		w := uint64(entry.Weight)
+		if r < w {
+			return int32(i)
+		}
+		r -= w
+	}
+	return 0
+}
+
 func ev602Packet(st persistedEventUIState) []byte {
+	pendingIdx := st.Ev602PendingIdx
+	if pendingIdx < 0 || int(pendingIdx) >= len(ev602CubePool) {
+		pendingIdx = -1
+	}
 	savedIdx := st.Ev602SavedIdx
-	if st.Ev602SavedItem == 0 {
+	if st.Ev602SavedItem == 0 || savedIdx < 0 || int(savedIdx) >= len(ev602CubePool) {
 		savedIdx = -1
 	}
-	mask := st.Ev602TransferredMask
-	if st.Ev602Transferred {
-		mask |= 1
+	picked := st.Ev602PickedIndices
+	if savedIdx >= 0 {
+		found := false
+		for _, v := range picked {
+			if v == byte(savedIdx) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			cp := make([]byte, len(picked), len(picked)+1)
+			copy(cp, picked)
+			if len(cp) < 20 {
+				cp = append(cp, byte(savedIdx))
+			} else {
+				cp[0] = byte(savedIdx)
+			}
+			picked = cp
+		}
 	}
+	dayIdx, mask := ev602WeekWireState(st.Ev602Contributions, st.Ev602Transferred)
 	return protocol.Ev602RiaCubeLabStatus(protocol.Ev602CubeLabState{
-		DayIndex:        0,
-		HasPendingItem:  st.Ev602PendingIdx >= 0 || savedIdx >= 0,
+		DayIndex:        dayIdx,
+		HasPendingItem:  pendingIdx >= 0,
 		SavedItemIdx:    savedIdx,
-		PickedIndices:   st.Ev602PickedIndices,
+		PickedIndices:   picked,
 		TransferredMask: mask,
 		DailySearches:   st.Ev602SearchesUsed,
 		MilestoneMask:   st.Ev602MilestoneMask,
 		TimerSeconds:    900,
 		EnergyPoints:    st.Ev602Energy,
-		CurrentItemIdx:  st.Ev602PendingIdx,
+		CurrentItemIdx:  pendingIdx,
 	})
 }
 
@@ -1006,8 +1126,9 @@ func (w *worldSession) onInteractiveEventClearWithResult(now time.Time, clear du
 	}
 
 	if (pol.DropEventEnabled || pol.CardEventEnabled) && st.Ev602Energy < 100 {
+		isDesignated := w.activeDungeon != nil && ev602DesignatedDungeons[w.activeDungeon.Definition.ID]
 		gain := uint32(34)
-		if isHighTier {
+		if isHighTier || isDesignated {
 			gain = 100
 		}
 		st.Ev602Energy += gain
@@ -1479,46 +1600,47 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 			}
 			if len(st.Ev602PickedIndices) < 20 {
 				st.Ev602PickedIndices = append(st.Ev602PickedIndices, idx)
+				return
 			}
+			// Keep SavedItemIdx present in PickedIndices (client requirement at 0x140bdf63e).
+			for i, v := range st.Ev602PickedIndices {
+				if st.Ev602SavedIdx < 0 || v != byte(st.Ev602SavedIdx) {
+					st.Ev602PickedIndices[i] = idx
+					return
+				}
+			}
+			st.Ev602PickedIndices[0] = idx
 		}
 		if cmdID == protocol.CmdEventQuery {
 			switch sub {
-			case 1: // Search cube requires 100% energy, < 3 searches today, no unresolved pending item
-				if st.Ev602Energy < 100 || st.Ev602SearchesUsed >= 3 || st.Ev602PendingIdx >= 0 {
+			case 1: // Search cube requires not transferred, 100% energy, < 3 searches today, no unresolved pending item
+				if st.Ev602Transferred || st.Ev602Energy < 100 || st.Ev602SearchesUsed >= 3 || st.Ev602PendingIdx >= 0 {
 					_ = w.saveEventUIState(st)
 					return []outboundPacket{
 						{"event_602_search_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 						{"event_602_cubelab_status", 0, protocol.NotiEv602RiaCubeLab, ev602Packet(st)},
 					}, nil
 				}
-				used := make(map[byte]bool, len(st.Ev602PickedIndices))
-				for _, v := range st.Ev602PickedIndices {
-					used[v] = true
-				}
-				pick := int32(-1)
-				for i := 0; i < len(ev602CubePool); i++ {
-					if !used[byte(i)] {
-						pick = int32(i)
-						break
-					}
-				}
-				if pick < 0 {
-					pick = int32(int(st.Ev602SearchesUsed+byte(st.Ev602Contributions)) % len(ev602CubePool))
-				}
+				pick := ev602PickWeightedIndex(st.Ev602PickedIndices)
 				st.Ev602PendingIdx = pick
 				addPicked(byte(pick))
 				st.Ev602SearchesUsed++
 				_ = w.saveEventUIState(st)
 			case 2: // Save pending item (arg1 == 1) or discard (arg1 == 0)
-				if st.Ev602PendingIdx >= 0 && int(st.Ev602PendingIdx) < len(ev602CubePool) {
-					addPicked(byte(st.Ev602PendingIdx))
-					if arg(1) == 1 {
-						st.Ev602SavedIdx = st.Ev602PendingIdx
-						st.Ev602SavedItem = ev602CubePool[st.Ev602PendingIdx]
-					}
-					st.Ev602PendingIdx = -1
+				if st.Ev602Transferred || st.Ev602PendingIdx < 0 || int(st.Ev602PendingIdx) >= len(ev602CubePool) {
 					_ = w.saveEventUIState(st)
+					return []outboundPacket{
+						{"event_602_save_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
+						{"event_602_cubelab_status", 0, protocol.NotiEv602RiaCubeLab, ev602Packet(st)},
+					}, nil
 				}
+				addPicked(byte(st.Ev602PendingIdx))
+				if arg(1) == 1 {
+					st.Ev602SavedIdx = st.Ev602PendingIdx
+					st.Ev602SavedItem = ev602CubePool[st.Ev602PendingIdx].Item
+				}
+				st.Ev602PendingIdx = -1
+				_ = w.saveEventUIState(st)
 			case 3: // Query only
 			}
 		} else {
@@ -1536,23 +1658,23 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 					return nil, err
 				}
 				st.Ev602Transferred = true
-				st.Ev602TransferredMask |= 1
+				st.Ev602Contributions++
+				_, st.Ev602TransferredMask = ev602WeekWireState(st.Ev602Contributions, true)
 				st.Ev602SavedIdx = -1
 				st.Ev602SavedItem = 0
-				st.Ev602Contributions++
+				st.Ev602PendingIdx = -1
 				_ = w.saveEventUIState(st)
-			case 2: // Claim contribution milestone mIdx (0..3) requires Contributions >= mIdx+1
+			case 2: // Claim contribution milestone mIdx (0..len(ev602BonusRewards)-1)
 				mIdx := arg(1)
-				if mIdx >= 4 || st.Ev602Contributions < mIdx+1 || (st.Ev602MilestoneMask&(1<<mIdx)) != 0 {
+				if int(mIdx) >= len(ev602BonusRewards) || st.Ev602Contributions < ev602BonusRewards[mIdx].ReqCount || (st.Ev602MilestoneMask&(1<<mIdx)) != 0 {
 					_ = w.saveEventUIState(st)
 					return []outboundPacket{
 						{"event_602_milestone_not_ready", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 						{"event_602_cubelab_status", 0, protocol.NotiEv602RiaCubeLab, ev602Packet(st)},
 					}, nil
 				}
-				tmpl := ev602CubePool[int(mIdx)%len(ev602CubePool)]
 				key := fmt.Sprintf("ev602_milestone:%d", mIdx)
-				if err := grantItem(key, "us100-ev602-milestone-v1", eventRewardItem{tmpl, 1}); err != nil {
+				if err := grantItem(key, "us100-ev602-milestone-v1", ev602BonusRewards[mIdx].Reward); err != nil {
 					return nil, err
 				}
 				st.Ev602MilestoneMask |= 1 << mIdx

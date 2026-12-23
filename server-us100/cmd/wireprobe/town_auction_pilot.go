@@ -1148,6 +1148,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		if err != nil {
 			return refused(err)
 		}
+		w.refreshKnownMailIDs(ctx, time.Unix(nowSec, 0))
 		return []outboundPacket{
 			{Name: "auction_mailbox", Kind: 0, ID: protocol.NotiAuctionMailbox, Payload: payload},
 			townAuctionAck(id, []byte{1, 0, 0}),
@@ -1162,6 +1163,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		if err != nil {
 			return refused(err)
 		}
+		w.refreshKnownMailIDs(ctx, time.Unix(nowSec, 0))
 		return finish(saved, protocol.AuctionMailboxCollected(ids), "town_auction_delivery")
 	}
 

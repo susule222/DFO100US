@@ -81,6 +81,8 @@ type worldSession struct {
 	legacyPassMailFlows            []storage.LegacyPassFlow
 	townAuctionEnabled             bool // merge town material auction deliveries into unified mailbox
 	townAuctionAI                  *townAuctionAIMarket
+	lastKnownMailIDs               map[uint64]struct{}
+	mailTrackerInit                bool
 
 	halloween                 *halloweenRuntime
 	halloweenPermit           halloweenGatePermit

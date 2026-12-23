@@ -298,16 +298,27 @@ func TestInteractiveEventStepByStepProgressionAndClaims(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantTemplates := map[uint32]bool{10333092: false, 10333113: false, 50007754: false, 50007815: false, 50081632: false, 50081693: false, 10326700: false, 50061692: false}
+	wantTemplates := map[uint32]bool{10333092: false, 10333113: false, 50007754: false, 50007815: false, 50081693: false, 10326700: false, 50061692: false}
+	ev602PoolSet := make(map[uint32]bool, len(ev602CubePool))
+	for _, entry := range ev602CubePool {
+		ev602PoolSet[entry.Item] = true
+	}
+	var gotEv602Cube bool
 	for _, it := range bag.Items {
 		if _, ok := wantTemplates[it.Template]; ok {
 			wantTemplates[it.Template] = true
+		}
+		if ev602PoolSet[it.Template] {
+			gotEv602Cube = true
 		}
 	}
 	for tmpl, ok := range wantTemplates {
 		if !ok {
 			t.Fatalf("expected earned reward template %d in character bag", tmpl)
 		}
+	}
+	if !gotEv602Cube {
+		t.Fatalf("expected at least one earned Ev602 cube reward (50081632..50081679) in character bag")
 	}
 
 	// 10. Event 500 (Forge of Souls): CMD 643 daily gift 78 grants 50060816,
@@ -1016,4 +1027,268 @@ func TestEv392DailyClaimWithClientDayIdxPayload(t *testing.T) {
 	if countTpl(50031687) != 1 {
 		t.Fatalf("expected Mission 2 cumulative step reward 50031687=1, got %d", countTpl(50031687))
 	}
+}
+
+func TestEv602CubeLabCompleteLifecycle(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev602.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev602-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"experience":0}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "CubeLabTester",
+		Profession:    0,
+		ConfigVersion: checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules := inventory.BagRules{
+		Source:            checksum,
+		EquipmentSlots:    [2]uint16{9, 64},
+		Slots:             map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}, "[waste]": {65, 120}},
+		MissingStackLimit: 1000,
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	evPath := filepath.Join(dir, "events.json")
+	pol := events.DefaultActive()
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       &loot.Service{Store: store, Catalog: lootCat, BagRules: bagRules},
+	}
+
+	find1949 := func(pkts []outboundPacket) []byte {
+		t.Helper()
+		for _, p := range pkts {
+			if p.ID == protocol.NotiEv602RiaCubeLab && len(p.Payload) == 52 {
+				return p.Payload
+			}
+		}
+		t.Fatalf("missing 52-byte NOTI 1949 in %+v", pkts)
+		return nil
+	}
+	containsPicked := func(p []byte, idx byte) bool {
+		cnt := int(p[0x03])
+		for i := 0; i < cnt && 0x04+i < 0x18; i++ {
+			if p[0x04+i] == idx {
+				return true
+			}
+		}
+		return false
+	}
+	countBagTpl := func(tmpl uint32) uint32 {
+		bag, err := inventory.ReadBag(w.role.State)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n uint32
+		for _, it := range bag.Items {
+			if it.Template == tmpl {
+				n += it.Amount
+			}
+		}
+		return n
+	}
+
+	// 1. NOTI 108 calendar entry for Event 602 must have empty Title so calendar.xui preserves native title.
+	evBytes, err := buildActiveEventsPayload(pol, time.Date(2026, 12, 23, 12, 0, 0, 0, time.Local))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd := func(off int) (string, int) {
+		n := int(binary.LittleEndian.Uint32(evBytes[off : off+4]))
+		return string(evBytes[off+4 : off+4+n]), off + 4 + n
+	}
+	found602 := false
+	cnt := int(binary.LittleEndian.Uint16(evBytes[0:2]))
+	off := 2
+	for i := 0; i < cnt; i++ {
+		evID := binary.LittleEndian.Uint16(evBytes[off : off+2])
+		off += 2
+		hasDetail := evBytes[off]
+		off++
+		if hasDetail == 0 {
+			continue
+		}
+		off += 2 // eventType + colorType
+		title, next := rd(off)
+		off = next
+		_, off = rd(off) // subtitle
+		_, off = rd(off) // descURL
+		off += 8         // start + end
+		_, off = rd(off) // link
+		_, off = rd(off) // notice
+		off++            // showOnCalendar
+		if evID == eventIDDropGoldBoost {
+			found602 = true
+			if title != "" {
+				t.Fatalf("expected Event 602 NOTI 108 Title to be empty, got %q", title)
+			}
+		}
+	}
+	if !found602 {
+		t.Fatalf("expected Event 602 in active event entries")
+	}
+
+	// 2. Designated dungeon (100000151) charges energy to 100% in a single clear.
+	wk1 := time.Date(2026, 12, 23, 12, 0, 0, 0, time.Local)
+	w.activeDungeon = &dungeon.Session{Definition: catalog.DungeonDefinition{ID: 100000151, BasisLevel: 50}}
+	clearPkts := w.onInteractiveEventClear(wk1)
+	p := find1949(clearPkts)
+	if got := binary.LittleEndian.Uint32(p[0x2c:0x30]); got != 100 {
+		t.Fatalf("expected designated dungeon clear to charge 100 energy, got %d", got)
+	}
+	if p[0x00] != 0 || p[0x01] != 0 || p[0x02] != 0xff || binary.LittleEndian.Uint32(p[0x1c:0x20]) != 0 {
+		t.Fatalf("unexpected initial Ev602 wire state: day=%d pending=%d saved=0x%02x mask=0x%x",
+			p[0x00], p[0x01], p[0x02], binary.LittleEndian.Uint32(p[0x1c:0x20]))
+	}
+
+	// 3. Search #1 -> pending=1, cur>=0 -> Save -> pending=0, cur=-1, savedIdx in PickedIndices.
+	s1 := find1949(mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 1), wk1))
+	cur1 := int32(binary.LittleEndian.Uint32(s1[0x30:0x34]))
+	if s1[0x01] != 1 || cur1 < 0 || int(cur1) >= len(ev602CubePool) {
+		t.Fatalf("Search #1 expected pending=1 and valid cur, got pending=%d cur=%d", s1[0x01], cur1)
+	}
+	if got := binary.LittleEndian.Uint32(s1[0x20:0x24]); got != 1 {
+		t.Fatalf("Search #1 expected DailySearches=1, got %d", got)
+	}
+	save1 := find1949(mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 2, 1), wk1))
+	if save1[0x01] != 0 || int32(binary.LittleEndian.Uint32(save1[0x30:0x34])) != -1 || int(save1[0x02]) != int(cur1) {
+		t.Fatalf("Save #1 bad state: pending=%d saved=%d cur=%d (want saved=%d)",
+			save1[0x01], save1[0x02], int32(binary.LittleEndian.Uint32(save1[0x30:0x34])), cur1)
+	}
+	if !containsPicked(save1, save1[0x02]) {
+		t.Fatalf("Save #1 savedIdx=%d missing from PickedIndices", save1[0x02])
+	}
+
+	// 4. Search #2 -> Discard -> preserves saved #1.
+	s2 := find1949(mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 1), wk1))
+	if s2[0x01] != 1 || int(s2[0x02]) != int(cur1) {
+		t.Fatalf("Search #2 expected pending=1 and saved=%d, got pending=%d saved=%d", cur1, s2[0x01], s2[0x02])
+	}
+	disc2 := find1949(mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 2, 0), wk1))
+	if disc2[0x01] != 0 || int32(binary.LittleEndian.Uint32(disc2[0x30:0x34])) != -1 || int(disc2[0x02]) != int(cur1) {
+		t.Fatalf("Discard #2 must preserve saved=%d, got pending=%d saved=%d", cur1, disc2[0x01], disc2[0x02])
+	}
+
+	// 5. Search #3 -> Save -> overwrites saved slot; Search #4 refused.
+	s3 := find1949(mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 1), wk1))
+	cur3 := int32(binary.LittleEndian.Uint32(s3[0x30:0x34]))
+	save3 := find1949(mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 2, 1), wk1))
+	if save3[0x01] != 0 || int(save3[0x02]) != int(cur3) || !containsPicked(save3, save3[0x02]) {
+		t.Fatalf("Save #3 must overwrite saved to %d and keep it in PickedIndices, got saved=%d", cur3, save3[0x02])
+	}
+	s4Ref := mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 1), wk1)
+	if s4Ref[0].Name != "event_602_search_not_ready" {
+		t.Fatalf("Search #4 must be refused, got %+v", s4Ref)
+	}
+	// Save without pending item must also be refused.
+	saveRef := mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 2, 1), wk1)
+	if saveRef[0].Name != "event_602_save_not_ready" {
+		t.Fatalf("Save without pending item must be refused, got %+v", saveRef)
+	}
+
+	// 6. Week 1 Transfer -> DayIndex=0, TransferredMask=0x1, grants saved cube.
+	t1Pkts := mustHandleEvent(t, w, ctx, protocol.CmdEventAction, makeEventCMD(602, 1), wk1)
+	t1 := find1949(t1Pkts)
+	if t1[0x00] != 0 || binary.LittleEndian.Uint32(t1[0x1c:0x20]) != 0x1 || t1[0x02] != 0xff || t1[0x01] != 0 {
+		t.Fatalf("Week 1 transfer bad state: day=%d mask=0x%x saved=0x%02x pending=%d",
+			t1[0x00], binary.LittleEndian.Uint32(t1[0x1c:0x20]), t1[0x02], t1[0x01])
+	}
+	if countBagTpl(ev602CubePool[cur3].Item) < 1 {
+		t.Fatalf("expected Week 1 transferred item %d in bag", ev602CubePool[cur3].Item)
+	}
+	// Post-transfer Search/Save/Transfer must all be refused.
+	if r := mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 1), wk1); r[0].Name != "event_602_search_not_ready" {
+		t.Fatalf("post-transfer Search must be refused, got %+v", r)
+	}
+	if r := mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 2, 1), wk1); r[0].Name != "event_602_save_not_ready" {
+		t.Fatalf("post-transfer Save must be refused, got %+v", r)
+	}
+	if r := mustHandleEvent(t, w, ctx, protocol.CmdEventAction, makeEventCMD(602, 1), wk1); r[0].Name != "event_602_transfer_not_ready" {
+		t.Fatalf("post-transfer Transfer must be refused, got %+v", r)
+	}
+
+	// 7. Milestone 0 grants 50081619 x 1 (MilestoneMask=0x1); Milestone 1 refused.
+	m0 := find1949(mustHandleEvent(t, w, ctx, protocol.CmdEventAction, makeEventCMD(602, 2, 0), wk1))
+	if got := binary.LittleEndian.Uint32(m0[0x24:0x28]); got != 0x1 {
+		t.Fatalf("expected MilestoneMask=0x1 after milestone 0, got 0x%x", got)
+	}
+	if got := countBagTpl(50081619); got != 1 {
+		t.Fatalf("expected 50081619 count=1 after milestone 0, got %d", got)
+	}
+	if r := mustHandleEvent(t, w, ctx, protocol.CmdEventAction, makeEventCMD(602, 2, 1), wk1); r[0].Name != "event_602_milestone_not_ready" {
+		t.Fatalf("milestone 1 after 1 contribution must be refused, got %+v", r)
+	}
+
+	// 8. +7 days weekly reset -> DayIndex=7, TransferredMask=0x1, Energy=0, Searches=0.
+	wk2 := wk1.Add(7 * 24 * time.Hour)
+	q2 := find1949(mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 3), wk2))
+	if q2[0x00] != 7 || binary.LittleEndian.Uint32(q2[0x1c:0x20]) != 0x1 ||
+		binary.LittleEndian.Uint32(q2[0x2c:0x30]) != 0 || binary.LittleEndian.Uint32(q2[0x20:0x24]) != 0 {
+		t.Fatalf("Week 2 reset bad state: day=%d mask=0x%x energy=%d searches=%d",
+			q2[0x00], binary.LittleEndian.Uint32(q2[0x1c:0x20]),
+			binary.LittleEndian.Uint32(q2[0x2c:0x30]), binary.LittleEndian.Uint32(q2[0x20:0x24]))
+	}
+
+	// 9. Week 2 charge -> search -> save -> transfer -> DayIndex=7, TransferredMask=0x3.
+	w.onInteractiveEventClear(wk2)
+	sW2 := find1949(mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 1), wk2))
+	curW2 := int32(binary.LittleEndian.Uint32(sW2[0x30:0x34]))
+	if curW2 < 0 || int(curW2) >= len(ev602CubePool) {
+		t.Fatalf("Week 2 search returned invalid index %d", curW2)
+	}
+	mustHandleEvent(t, w, ctx, protocol.CmdEventQuery, makeEventCMD(602, 2, 1), wk2)
+	t2 := find1949(mustHandleEvent(t, w, ctx, protocol.CmdEventAction, makeEventCMD(602, 1), wk2))
+	if t2[0x00] != 7 || binary.LittleEndian.Uint32(t2[0x1c:0x20]) != 0x3 {
+		t.Fatalf("Week 2 transfer bad state: day=%d mask=0x%x", t2[0x00], binary.LittleEndian.Uint32(t2[0x1c:0x20]))
+	}
+
+	// 10. Milestone 1 grants 2nd 50081619 (MilestoneMask=0x3); Milestone 2 refused (only 2 PVF milestones).
+	m1 := find1949(mustHandleEvent(t, w, ctx, protocol.CmdEventAction, makeEventCMD(602, 2, 1), wk2))
+	if got := binary.LittleEndian.Uint32(m1[0x24:0x28]); got != 0x3 {
+		t.Fatalf("expected MilestoneMask=0x3 after milestone 1, got 0x%x", got)
+	}
+	if got := countBagTpl(50081619); got != 2 {
+		t.Fatalf("expected 50081619 count=2 after milestone 1, got %d", got)
+	}
+	if r := mustHandleEvent(t, w, ctx, protocol.CmdEventAction, makeEventCMD(602, 2, 2), wk2); r[0].Name != "event_602_milestone_not_ready" {
+		t.Fatalf("milestone 2 must be refused (only 2 PVF milestones), got %+v", r)
+	}
+}
+
+func mustHandleEvent(t *testing.T, w *worldSession, ctx context.Context, cmdID uint16, payload []byte, now time.Time) []outboundPacket {
+	t.Helper()
+	pkts, err := w.handleEventCommand(ctx, cmdID, payload, now)
+	if err != nil {
+		t.Fatalf("handleEventCommand(0x%x) failed: %v", cmdID, err)
+	}
+	return pkts
 }
