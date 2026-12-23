@@ -189,16 +189,15 @@ func (w *worldSession) selectWisdomEntry(r protocol.DungeonSelection, permit wis
 	if w.hasAIParty() {
 		w.setTownAIView(false, 0, 0)
 		w.aiState().leaderActor = 0
-		seed, serr := randomSeed()
-		if serr != nil {
-			return nil, nil, serr
-		}
-		if start, err = protocol.StartMapUS100(protocol.StartMapState{Position: run.Maze.Start, Seed: seed, Map: run.Room.Map, Monsters: w.appendAIAlliesForRoom(run.Monsters)}); err != nil {
-			return nil, nil, err
-		}
 	}
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
-	if w.soloPartyBootstrap || w.hasAIParty() {
+	if w.hasAIParty() {
+		partyPkts, err := w.townPartyRestorePackets()
+		if err != nil {
+			return nil, nil, err
+		}
+		plan = append(plan, partyPkts...)
+	} else if w.soloPartyBootstrap {
 		party, err := w.dungeonEntrySoloPartyPacket()
 		if err != nil {
 			return nil, nil, err

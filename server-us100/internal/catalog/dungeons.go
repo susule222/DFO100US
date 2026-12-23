@@ -226,6 +226,18 @@ func (d DungeonDefinition) SealDoorPos(mazeIndex byte) ([2]byte, bool) {
 	return pos, true
 }
 
+// SealDoorMapIndex returns the `[seal door map index]` map ID declared inside
+// the mazeIndex-th `[maze info]` block (the dedicated Hell Party room map that
+// embeds the area's [special passive object] [hellparty] sealing pillar).
+func (d DungeonDefinition) SealDoorMapIndex(mazeIndex byte) (uint32, bool) {
+	c := d.mazeCells(mazeIndex)
+	vals := sectionCells(c, "[seal door map index]")
+	if len(vals) > 0 && vals[0].Type == 0 && vals[0].Value > 0 {
+		return uint32(vals[0].Value), true
+	}
+	return 0, false
+}
+
 // MazeEscapesHell reports whether the mazeIndex-th `[maze info]` block declares
 // `[escape hell] 1` (scenario mazes that suppress Hell Party encounters).
 func (d DungeonDefinition) MazeEscapesHell(mazeIndex byte) bool {
@@ -667,6 +679,17 @@ func importDungeons(a *pvf.Archive, ids []uint32, parse func(uint32, ScriptRecor
 						return out, e
 					}
 					out.Maps[mapID] = s
+				}
+			}
+			if sealMapID, ok := d.SealDoorMapIndex(m.Index); ok && sealMapID != 0 {
+				if _, exists := out.Maps[sealMapID]; !exists {
+					if name, ok := indices[1][sealMapID]; ok {
+						s, e := ResolveScript(a, name)
+						if e != nil {
+							return out, e
+						}
+						out.Maps[sealMapID] = s
+					}
 				}
 			}
 		}

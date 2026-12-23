@@ -629,16 +629,156 @@ func TestHellModeStartMapSetsIsHellRoomFlagForMinimap(t *testing.T) {
 	if !sess.HellRoomFlag() {
 		t.Fatal("start room must set HellRoomFlag()=true for minimap pillar icon")
 	}
+	foundInfo := false
 	found := false
 	for _, pkt := range plan {
+		if pkt.Kind == 0 && pkt.ID == 28 {
+			foundInfo = true
+			if len(pkt.Payload) <= 12 || pkt.Payload[12] != 0 {
+				t.Fatalf("expected NOTI 28 offset 12 (practice mode) == 0, got len=%d byte=%v", len(pkt.Payload), pkt.Payload)
+			}
+		}
 		if pkt.Kind == 0 && pkt.ID == 29 {
 			found = true
+			if len(pkt.Payload) <= 7 || pkt.Payload[7] != 2 {
+				t.Fatalf("expected start NOTI 29 offset 7 HellDifficulty == 2, got %x", pkt.Payload[:min(12, len(pkt.Payload))])
+			}
 			if len(pkt.Payload) < 4 || pkt.Payload[len(pkt.Payload)-3] != 1 {
 				t.Fatalf("expected NOTI 29 trailing IsHellRoom byte == 1, got %x", pkt.Payload[len(pkt.Payload)-4:])
 			}
 		}
 	}
+	if !foundInfo {
+		t.Fatal("missing NOTI 28 dungeon_info_sent packet")
+	}
 	if !found {
 		t.Fatal("missing NOTI 29 dungeon_start_map_sent packet")
+	}
+
+	// Moving into the Hell room must keep HellDifficulty=2 and trailing IsHellRoom=1 even after EnsureHellPartyWave runs.
+	sess.MarkLoaded()
+	w.activeDungeon = sess
+	moveReq := make([]byte, 144)
+	moveReq[0] = sess.HellRoom[0]
+	moveReq[1] = sess.HellRoom[1]
+	moved, movePlan, err := w.moveDungeonRoom(moveReq)
+	if err != nil {
+		t.Fatalf("moveDungeonRoom to HellRoom failed: %v", err)
+	}
+	if !moved.IsHellRoom() {
+		t.Fatal("expected moved room to be HellRoom")
+	}
+	foundMove := false
+	for _, pkt := range movePlan {
+		if pkt.Kind == 0 && pkt.ID == 29 {
+			foundMove = true
+			if len(pkt.Payload) <= 7 || pkt.Payload[7] != 2 {
+				t.Fatalf("expected Hell room NOTI 29 offset 7 HellDifficulty == 2, got %x", pkt.Payload[:min(12, len(pkt.Payload))])
+			}
+			if len(pkt.Payload) < 4 || pkt.Payload[len(pkt.Payload)-3] != 1 {
+				t.Fatalf("expected Hell room NOTI 29 trailing IsHellRoom byte == 1, got %x", pkt.Payload[len(pkt.Payload)-4:])
+			}
+		}
+	}
+	if !foundMove {
+		t.Fatal("missing NOTI 29 dungeon_next_map_sent packet for Hell room")
+	}
+}
+
+func TestHellSealDoorMapFlowAndPillar16012DeathAck(t *testing.T) {
+	def := catalog.DungeonDefinition{
+		ID:           74,
+		MinimumLevel: 78,
+		BasisLevel:   81,
+		Script: catalog.ScriptRecord{
+			Cells: []pvf.Token{
+				{Type: 3, Text: "[maze info]"},
+				{Type: 3, Text: "[hell dungeon]"},
+				{Type: 0, Value: 1},
+				{Type: 3, Text: "[seal door map index]"},
+				{Type: 0, Value: 23373},
+				{Type: 3, Text: "[seal door pos]"},
+				{Type: 0, Value: 1},
+				{Type: 0, Value: 0},
+			},
+		},
+		Mazes: []catalog.DungeonMaze{{
+			Index: 0,
+			Size:  [2]byte{2, 1},
+			Start: [2]byte{0, 0},
+			Boss:  [2]byte{1, 0},
+			Rooms: []catalog.DungeonRoom{
+				{X: 0, Y: 0, Map: 95235},
+				{X: 1, Y: 0, Map: 95238, Boss: true},
+			},
+		}},
+	}
+	w, _ := makeHellTicketFixture(t, 74, def, 17,
+		[]inventory.BagItem{{Slot: 121, Template: 3330, Amount: 50}}, nil)
+	w.dungeons.Maps[95235] = catalog.ScriptRecord{Path: "map/start.map"}
+	w.dungeons.Maps[95238] = catalog.ScriptRecord{Path: "map/normal.map"}
+	w.dungeons.Maps[23373] = catalog.ScriptRecord{
+		Path: "map/hell.map",
+		Cells: []pvf.Token{
+			{Type: 3, Text: "[special passive object]"},
+			{Type: 0, Value: 16012},
+			{Type: 0, Value: 609},
+			{Type: 0, Value: 329},
+			{Type: 0, Value: 0},
+			{Type: 0, Value: 1},
+			{Type: 6, Text: "[hellparty]"},
+			{Type: 0, Value: 125},
+			{Type: 0, Value: 25},
+			{Type: 0, Value: 1},
+			{Type: 6, Text: "[/hellparty]"},
+			{Type: 3, Text: "[/special passive object]"},
+		},
+	}
+	sess, _, err := w.selectDungeonAt(hellSelectReq(74, 2, 1), time.Now())
+	if err != nil {
+		t.Fatalf("selectDungeonAt(74) failed: %v", err)
+	}
+	sess.MarkLoaded()
+	w.activeDungeon = sess
+	moveReq := make([]byte, 144)
+	moveReq[0] = sess.HellRoom[0]
+	moveReq[1] = sess.HellRoom[1]
+	moved, movePlan, err := w.moveDungeonRoom(moveReq)
+	if err != nil {
+		t.Fatalf("moveDungeonRoom to HellRoom failed: %v", err)
+	}
+	if moved.Room.Map != 23373 {
+		t.Fatalf("expected NOTI 29 room map 23373, got %d", moved.Room.Map)
+	}
+	foundNext := false
+	for _, pkt := range movePlan {
+		if pkt.Kind == 0 && pkt.ID == 29 {
+			foundNext = true
+			if len(pkt.Payload) < 23 {
+				t.Fatalf("unexpected NOTI 29 payload len=%d", len(pkt.Payload))
+			}
+			gotMap := binary.LittleEndian.Uint32(pkt.Payload[14:18])
+			if gotMap != 23373 {
+				t.Fatalf("NOTI 29 map ID = %d, want 23373", gotMap)
+			}
+			if pkt.Payload[18] < 6 {
+				t.Fatalf("expected >= 6 Hell wave actors in NOTI 29, got %d", pkt.Payload[18])
+			}
+		}
+	}
+	if !foundNext {
+		t.Fatal("missing NOTI 29 dungeon_next_map_sent packet")
+	}
+	moved.MarkLoaded()
+	w.activeDungeon = moved
+	death := make([]byte, 64)
+	binary.LittleEndian.PutUint32(death[0:4], 16012)
+	binary.LittleEndian.PutUint16(death[4:6], 65535)
+	pkts, err := w.monsterDeathAt(death, time.Now())
+	if err != nil {
+		t.Fatalf("pillar 16012 death should succeed, got %v", err)
+	}
+	if len(pkts) != 1 || pkts[0].Kind != 1 || pkts[0].ID != 39 {
+		t.Fatalf("unexpected pillar 16012 ack packets: %+v", pkts)
 	}
 }

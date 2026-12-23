@@ -84,6 +84,7 @@ func (s *Session) AssignHellParty(seed uint32) bool {
 			if r.X == pos[0] && r.Y == pos[1] && (pos != s.Maze.Start || len(s.Maze.Rooms) == 1) {
 				s.HasHellRoom = true
 				s.HellRoom = pos
+				s.HellDifficulty = 2
 				return true
 			}
 		}
@@ -117,15 +118,60 @@ func (s *Session) AssignHellParty(seed uint32) bool {
 	chosen := cands[int((seed>>8)%uint32(len(cands)))]
 	s.HasHellRoom = true
 	s.HellRoom = [2]byte{chosen.X, chosen.Y}
+	s.HellDifficulty = 2
+	return true
+}
+
+// ApplyHellSealDoorMap replaces the assigned Hell room's map ID with the maze's
+// authored [seal door map index] (e.g. Dungeon 74 TopSecretArea_r room (1,1):
+// 95238 -> 23373 Hell_23369_(2,1).map) so the client loads the native room with
+// its embedded [special passive object] [hellparty] sealing pillar.
+func (s *Session) ApplyHellSealDoorMap(c catalog.DungeonCatalog) bool {
+	if s == nil || !s.HellMode || !s.HasHellRoom || s.Definition.IsInfernoDungeon() {
+		return false
+	}
+	sealMapID, ok := s.Definition.SealDoorMapIndex(s.Maze.Index)
+	if !ok || sealMapID == 0 {
+		return false
+	}
+	script, ok := c.Maps[sealMapID]
+	if !ok {
+		return false
+	}
+	rooms := make([]catalog.DungeonRoom, len(s.Maze.Rooms))
+	copy(rooms, s.Maze.Rooms)
+	replaced := false
+	for i := range rooms {
+		if rooms[i].X == s.HellRoom[0] && rooms[i].Y == s.HellRoom[1] {
+			rooms[i].Map = sealMapID
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		return false
+	}
+	s.Maze.Rooms = rooms
+	if s.Room.X == s.HellRoom[0] && s.Room.Y == s.HellRoom[1] {
+		s.Room.Map = sealMapID
+		if monsters, err := fixedMonsters(script, s.Definition.BasisLevel); err == nil {
+			s.Monsters = monsters
+			if s.Visited == nil {
+				s.Visited = map[uint32][]protocol.DungeonMonster{}
+			}
+			s.Visited[sealMapID] = monsters
+			s.NextEntity = uint16(4096 + len(monsters))
+		}
+		s.applyRoomMeta(script)
+	}
 	return true
 }
 
 // NeedsHellPillar reports whether the current room requires the native NOTI 29
-// g_bIsHellPartyRoom flag to spawn the Hell Gate Pillar (30528).
-// Dedicated Inferno dungeons already spawn their native boss room without a pillar,
-// and maps that embed 30528 in [special passive object] do not need a duplicate.
+// g_bIsHellPartyRoom flag and Hell Party wave spawn (3 demons + 3 APCs).
+// Dedicated Inferno dungeons already spawn their native boss room without a pillar.
 func (s *Session) NeedsHellPillar() bool {
-	return s != nil && s.IsHellRoom() && !s.Definition.IsInfernoDungeon() && s.Definition.IsHellDungeon() && !s.HasPassiveObject(HellGatePillarTemplate)
+	return s != nil && s.IsHellRoom() && !s.Definition.IsInfernoDungeon() && s.Definition.IsHellDungeon()
 }
 
 func (s *Session) isHellRoomCleared() bool {
@@ -166,9 +212,28 @@ func (s *Session) HellRoomFlag() bool {
 		return false
 	}
 	if s.IsHellRoom() {
+		if s.isHellRoomCleared() {
+			return false
+		}
+		if s.HellSpawned[s.Room.Map] {
+			return true
+		}
 		return s.NeedsHellPillar()
 	}
 	return !s.isHellRoomCleared()
+}
+
+// HellDifficultyFlag returns the NOTI 29 offset-7 g_HellDifficulty byte
+// (0x149789b0a) whenever HellRoomFlag() is active (defaulting to 2 = Insane
+// when HellDifficulty was not explicitly set).
+func (s *Session) HellDifficultyFlag() byte {
+	if !s.HellRoomFlag() {
+		return 0
+	}
+	if s.HellDifficulty != 0 {
+		return s.HellDifficulty
+	}
+	return 2
 }
 
 // EnsureHellPartyWave appends 3 Hell Party Demons (Rank 0/1) and 3 Hell Party
@@ -189,7 +254,9 @@ func (s *Session) EnsureHellPartyWave(seed uint32) []protocol.DungeonMonster {
 	if s.PassiveObjects == nil {
 		s.PassiveObjects = map[uint32]int{}
 	}
-	s.PassiveObjects[HellGatePillarTemplate] = 1
+	if s.PassiveObjects[HellGatePillarTemplate] == 0 {
+		s.PassiveObjects[HellGatePillarTemplate] = 1
+	}
 
 	lv := int(s.Definition.BasisLevel)
 	if lv < 1 {

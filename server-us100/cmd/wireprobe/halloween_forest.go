@@ -199,12 +199,18 @@ func (w *worldSession) selectHalloweenDungeon(r protocol.DungeonSelection, now t
 		return nil, nil, err
 	}
 	w.setTownAIView(false, 0, 0)
-	start, err := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: w.appendAIAlliesForRoom(s.Monsters)})
+	start, err := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, Monsters: s.Monsters})
 	if err != nil {
 		return nil, nil, err
 	}
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
-	if w.soloPartyBootstrap || w.hasAIParty() {
+	if w.hasAIParty() {
+		partyPkts, err := w.townPartyRestorePackets()
+		if err != nil {
+			return nil, nil, err
+		}
+		plan = append(plan, partyPkts...)
+	} else if w.soloPartyBootstrap {
 		party, err := w.dungeonEntrySoloPartyPacket()
 		if err != nil {
 			return nil, nil, err

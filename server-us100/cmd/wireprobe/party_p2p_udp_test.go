@@ -481,3 +481,79 @@ func TestPartyP2PLoginAckCipherRotationsPortLearningAndKeepalive(t *testing.T) {
 		resp.Close()
 	}
 }
+
+func TestPartyP2PSceneSync00C6RepliesForAllPeers(t *testing.T) {
+	resp, err := startPartyP2PResponder(0)
+	if err != nil {
+		t.Fatalf("startPartyP2PResponder: %v", err)
+	}
+	defer resp.Close()
+
+	w := &worldSession{}
+	const playerActor uint16 = 42
+	playerKey := peerP2PCipherKey(playerActor)
+	peers := []p2pRegisteredPeer{
+		{Slot: 1, ActorID: 20001, CipherKey: peerP2PCipherKey(20001)},
+		{Slot: 2, ActorID: 20002, CipherKey: peerP2PCipherKey(20002)},
+	}
+	resp.SetSessionPeers(w, playerActor, playerKey, peers)
+
+	clientConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP client: %v", err)
+	}
+	defer clientConn.Close()
+
+	const wantSceneType uint32 = 3
+	const wantMapID uint32 = 7001
+	reqInner := buildP2PSceneSyncInner(0, wantSceneType, wantMapID)
+	reqPkt := packTestUDPReliable(0, 11, reqInner, playerKey)
+	serverAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(resp.Port())}
+	if _, err := clientConn.WriteToUDP(reqPkt, serverAddr); err != nil {
+		t.Fatalf("WriteToUDP 0x00C6: %v", err)
+	}
+
+	peerKeyMap := map[byte]uint32{
+		1: peers[0].CipherKey,
+		2: peers[1].CipherKey,
+	}
+	candidateKeys := []uint32{peers[0].CipherKey, peers[1].CipherKey}
+	gotSlots := make(map[byte]bool, 2)
+	deadline := time.Now().Add(2 * time.Second)
+	rx := make([]byte, 512)
+	for len(gotSlots) < len(peers) {
+		_ = clientConn.SetReadDeadline(deadline)
+		n, _, err := clientConn.ReadFromUDP(rx)
+		if err != nil {
+			t.Fatalf("ReadFromUDP 0x00C6 reply: got=%v err=%v", gotSlots, err)
+		}
+		if n > 0 && rx[0] == dfoUDPKindAck {
+			continue
+		}
+		frame, ok := unpackUDPPacket(rx[:n], candidateKeys)
+		if !ok {
+			t.Fatalf("failed to unpack 0x00C6 reply (%x)", rx[:n])
+		}
+		if len(frame.Payload) != 13 {
+			continue
+		}
+		op := binary.LittleEndian.Uint16(frame.Payload[1:3])
+		if op != dfoP2POpSceneSync {
+			continue
+		}
+		wantKey, known := peerKeyMap[frame.SenderSlot]
+		if !known {
+			t.Fatalf("unexpected sender slot %d", frame.SenderSlot)
+		}
+		if frame.KeyUsed != wantKey {
+			t.Fatalf("slot %d encrypted with key %#08x want %#08x", frame.SenderSlot, frame.KeyUsed, wantKey)
+		}
+		slot := binary.LittleEndian.Uint16(frame.Payload[3:5])
+		sceneType := binary.LittleEndian.Uint32(frame.Payload[5:9])
+		mapID := binary.LittleEndian.Uint32(frame.Payload[9:13])
+		if slot != uint16(frame.SenderSlot) || sceneType != wantSceneType || mapID != wantMapID {
+			t.Fatalf("slot %d bad 0x00C6 payload: slot=%d sceneType=%d mapID=%d", frame.SenderSlot, slot, sceneType, mapID)
+		}
+		gotSlots[frame.SenderSlot] = true
+	}
+}

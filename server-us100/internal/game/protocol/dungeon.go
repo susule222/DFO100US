@@ -337,12 +337,13 @@ type DungeonMonster struct {
 	SpecialPassiveObjectIndex int8     // NOTI 29 int8 [rbp-0x7d] -> [entry+0x1c]; 0-based [special passive object] index when SpecialPassiveObject is true (wire default -1 = 0xFF).
 }
 type StartMapState struct {
-	Position   [2]byte
-	LayerMode  byte
-	Revisit    bool
-	IsHellRoom bool // NOTI 29 g_bIsHellPartyRoom (0x1434e3251 -> 0x14978987d); triggers Hell Gate Pillar (0x143b69496).
-	Seed, Map  uint32
-	Monsters   []DungeonMonster
+	Position       [2]byte
+	LayerMode      byte
+	Revisit        bool
+	IsHellRoom     bool // NOTI 29 g_bIsHellPartyRoom (0x1434e3251 -> 0x14978987d); triggers Hell Gate Pillar (0x143b69496).
+	HellDifficulty byte // NOTI 29 offset 7 -> g_HellDifficulty (0x1434e28c6 -> 0x149789b0a): 0=none, 1=Hard, 2=Very Hard/Insane, 3=Special.
+	Seed, Map      uint32
+	Monsters       []DungeonMonster
 }
 
 // StartMapUS100 creates a room with its current actors. In the US100 reader
@@ -358,7 +359,7 @@ func StartMapUS100(s StartMapState) ([]byte, error) {
 	}
 	p := []byte{s.Position[0], s.Position[1], s.LayerMode}
 	p = add32(p, s.Seed)
-	p = append(p, 0, 0)
+	p = append(p, s.HellDifficulty, 0)
 	p = add32(p, 1)
 	if s.Revisit {
 		p = append(p, 0)            // Revisit flag 0 (0x1434e2c5f -> 0x1434e32ad; 0x143b6494e reuses cached CMap; 0x1434e3d2a restores player visibility)

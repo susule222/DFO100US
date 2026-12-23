@@ -31,31 +31,48 @@ func TestStartMapUS100HellRoomFlagAndWaveEncoding(t *testing.T) {
 	}
 
 	normal, err := StartMapUS100(StartMapState{
-		Position:   [2]byte{3, 1},
-		Seed:       0x12345678,
-		Map:        21420,
-		IsHellRoom: false,
-		Monsters:   monsters,
+		Position:       [2]byte{3, 1},
+		Seed:           0x12345678,
+		Map:            21420,
+		IsHellRoom:     false,
+		HellDifficulty: 0,
+		Monsters:       monsters,
 	})
 	if err != nil {
 		t.Fatalf("StartMapUS100 normal failed: %v", err)
+	}
+	if normal[7] != 0 {
+		t.Fatalf("expected normal offset 7 HellDifficulty=0, got %d", normal[7])
 	}
 	if !bytes.Equal(normal[len(normal)-4:], []byte{0, 0, 0, 0}) {
 		t.Fatalf("expected normal trailer 00000000, got %x", normal[len(normal)-4:])
 	}
 
 	hell, err := StartMapUS100(StartMapState{
-		Position:   [2]byte{3, 1},
-		Seed:       0x12345678,
-		Map:        21420,
-		IsHellRoom: true,
-		Monsters:   monsters,
+		Position:       [2]byte{3, 1},
+		Seed:           0x12345678,
+		Map:            21420,
+		IsHellRoom:     true,
+		HellDifficulty: 2,
+		Monsters:       monsters,
 	})
 	if err != nil {
 		t.Fatalf("StartMapUS100 hell failed: %v", err)
 	}
+	if hell[7] != 2 {
+		t.Fatalf("expected hell offset 7 HellDifficulty=2, got %d", hell[7])
+	}
 	if !bytes.Equal(hell[len(hell)-4:], []byte{0, 1, 0, 0}) {
 		t.Fatalf("expected hell trailer 00010000, got %x", hell[len(hell)-4:])
+	}
+
+	infoNormal := DungeonInfo(DungeonInfoState{ID: 85, Difficulty: 4, Maze: 0, Boss: [2]byte{2, 0}})
+	if infoNormal[12] != 0 {
+		t.Fatalf("expected normal NOTI 28 offset 12 HellMode=0, got %d", infoNormal[12])
+	}
+	infoHell := DungeonInfo(DungeonInfoState{ID: 85, Difficulty: 4, Maze: 0, Boss: [2]byte{2, 0}, HasRandomHell: true, RandomHell: [2]byte{1, 0}})
+	if infoHell[12] != 0 {
+		t.Fatalf("expected NOTI 28 offset 12 (practice mode) == 0 for Hell run, got %d", infoHell[12])
 	}
 
 	// Verify 25-byte monster rows encode SpoFlag=1, SpoIndex=0xFF for both monster and APC.

@@ -821,6 +821,22 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	if r.ID != catalog.PoongjinTrainingRoomID && !s.Definition.Tournament {
 		if s.HellMode {
 			s.AssignHellParty(seed)
+			if s.HasHellRoom && !s.Definition.IsInfernoDungeon() {
+				if sealMapID, ok := s.Definition.SealDoorMapIndex(s.Maze.Index); ok && sealMapID != 0 {
+					if _, exists := selectCat.Maps[sealMapID]; !exists && w.dungeonPVF != nil {
+						if rec, err := w.dungeonPVF.lookupMap(sealMapID); err == nil {
+							copied := *selectCat
+							copied.Maps = make(map[uint32]catalog.ScriptRecord, len(selectCat.Maps)+1)
+							for k, v := range selectCat.Maps {
+								copied.Maps[k] = v
+							}
+							copied.Maps[sealMapID] = rec
+							selectCat = &copied
+						}
+					}
+					s.ApplyHellSealDoorMap(*selectCat)
+				}
+			}
 		}
 		w.addHalloweenWisp(s, now)
 		campfirePackets = w.addCampfireEmber(s, now)
@@ -830,7 +846,13 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	w.dungeonStatusSynced = false
 	w.tournamentReward = nil
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
-	if w.soloPartyBootstrap || w.hasAIParty() {
+	if w.hasAIParty() {
+		partyPkts, e := w.townPartyRestorePackets()
+		if e != nil {
+			return nil, nil, e
+		}
+		plan = append(plan, partyPkts...)
+	} else if w.soloPartyBootstrap {
 		party, e := w.dungeonEntrySoloPartyPacket()
 		if e != nil {
 			return nil, nil, e
@@ -893,7 +915,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		if s.NeedsHellPillar() {
 			s.EnsureHellPartyWave(seed)
 		}
-		start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, IsHellRoom: s.HellRoomFlag(), Monsters: w.appendAIAlliesForRoomWithContext(s.Monsters, 1, s.Definition.BasisLevel)})
+		start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, IsHellRoom: s.HellRoomFlag(), HellDifficulty: s.HellDifficultyFlag(), Monsters: s.Monsters})
 		if e != nil {
 			return nil, nil, e
 		}
@@ -933,7 +955,19 @@ func (w *worldSession) finishDungeonLoading(p []byte) ([]outboundPacket, error) 
 	if e != nil {
 		return nil, e
 	}
-	plan := []outboundPacket{{"dungeon_loading_ack", 1, 37, []byte{1}}, {"dungeon_actor_state", 0, 3, state}, {"dungeon_loading_complete", 0, 30, protocol.DungeonLoaded()}}
+	plan := []outboundPacket{{"dungeon_loading_ack", 1, 37, []byte{1}}, {"dungeon_actor_state", 0, 3, state}}
+	if w.hasAIParty() {
+		st := w.aiState()
+		st.mu.Lock()
+		aiIDs := append([]uint16(nil), st.party...)
+		st.mu.Unlock()
+		for _, aid := range aiIDs {
+			if aiState, err := protocol.UserState(aid, protocol.UserStateDungeon); err == nil {
+				plan = append(plan, outboundPacket{"dungeon_ai_actor_state", 0, 3, aiState})
+			}
+		}
+	}
+	plan = append(plan, outboundPacket{"dungeon_loading_complete", 0, 30, protocol.DungeonLoaded()})
 	if w.progression != nil {
 		p, err := character.ExperiencePayload(w.role)
 		if err != nil {
@@ -1023,7 +1057,18 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 	w.wisdomEntryPermit, w.wisdomEntryRun = wisdomEntryPermit{}, ""
 	w.wisdomTerminalPickup, w.wisdomTerminalArcade = nil, nil
 	w.tournamentReward = nil
-	plan := []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}, {"dungeon_return_area", 0, 23, ua}}
+	plan := []outboundPacket{{"dungeon_leave_ack", 1, 42, []byte{1}}, {"town_actor_state", 0, 3, state}}
+	if w.hasAIParty() {
+		st.mu.Lock()
+		aiIDs := append([]uint16(nil), st.party...)
+		st.mu.Unlock()
+		for _, aid := range aiIDs {
+			if aiState, err := protocol.UserState(aid, protocol.UserStateTown); err == nil {
+				plan = append(plan, outboundPacket{"town_ai_actor_state", 0, 3, aiState})
+			}
+		}
+	}
+	plan = append(plan, outboundPacket{"dungeon_return_area", 0, 23, ua})
 	plan = append(plan, aiInfos...)
 	plan = append(plan, outboundPacket{"dungeon_return_users", 0, 24, area})
 	if w.pendingAppearanceSync && w.characters != nil && w.role.WireID != 0 && w.role.WireID != 0xffff && w.role.Name != "" {
@@ -1144,7 +1189,7 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 		st.mu.Unlock()
 		return nil, nil
 	}
-	if _, isAllyKiller := st.allies[r.Killer]; isAllyKiller {
+	if _, isAllyKiller := st.allies[r.Killer]; isAllyKiller || w.partyContainsLocked(r.Killer) {
 		r.Killer = w.role.WireID
 	}
 	st.mu.Unlock()
@@ -1159,7 +1204,7 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 	// Destroying the Hell Gate Pillar (30528) in an active Hell Party room is
 	// reported via CMD 39 (either Killer=0xFFFF or player WireID); acknowledge
 	// cleanly so pillar breaks never fail the room.
-	if w.activeDungeon.IsHellRoom() && r.Entity == dungeon.HellGatePillarTemplate && !w.activeDungeon.HasMonster(uint16(r.Entity)) {
+	if w.activeDungeon.IsHellRoom() && w.activeDungeon.IsHellPillarTemplate(r.Entity) && !w.activeDungeon.HasMonster(uint16(r.Entity)) {
 		if r.Killer == 65535 || r.Killer == w.role.WireID {
 			return []outboundPacket{{"monster_death_ack", 1, 39, []byte{1}}}, nil
 		}
@@ -1587,13 +1632,11 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 		if next.NeedsHellPillar() {
 			next.EnsureHellPartyWave(seed)
 		}
-		// Include all active AI party allies in NOTI 29 on every room transition.
-		// ngs_stub.c:hook_aip_spawn_ai deduplicates live allies that transferred
-		// into the new room's CMap while automatically respawning any slot
-		// (especially 3rd/4th party members 40002/40003) that died or failed to carry over.
-		monsters = w.appendAIAlliesForRoomWithContext(next.LivingMonsters(), 1, next.Definition.BasisLevel)
+		// Party AI teammates are real CUserCharac players transferred natively
+		// by MoveObjectsToNextRoom Loop 1; send only dungeon room monsters.
+		monsters = next.LivingMonsters()
 	}
-	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Revisit: revisit, IsHellRoom: next.HellRoomFlag(), Seed: seed, Map: next.Room.Map, Monsters: monsters})
+	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Revisit: revisit, IsHellRoom: next.HellRoomFlag(), HellDifficulty: next.HellDifficultyFlag(), Seed: seed, Map: next.Room.Map, Monsters: monsters})
 	if e != nil {
 		return nil, nil, e
 	}

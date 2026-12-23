@@ -31,8 +31,10 @@ type Session struct {
 	HellRoom                [2]byte
 	HellMode                bool
 	HellMode2               byte
+	HellDifficulty          byte
 	HellSpawned             map[uint32]bool
 	PassiveObjects          map[uint32]int
+	HellPillarTemplates     map[uint32]bool
 	DestroyedPassiveObjects map[uint32]int
 	EnemyAICount            int
 	EnemyAIBossCount        int
@@ -232,12 +234,12 @@ func newSession(c catalog.DungeonCatalog, d catalog.DungeonDefinition, chosen ca
 }
 
 func (s *Session) applyRoomMeta(script catalog.ScriptRecord) {
-	s.PassiveObjects, s.EnemyAICount, s.EnemyAIBossCount, s.EventMonsterPosCount = parseRoomMeta(script)
+	s.PassiveObjects, s.HellPillarTemplates, s.EnemyAICount, s.EnemyAIBossCount, s.EventMonsterPosCount = parseRoomMeta(script)
 	s.DynamicEntities = map[uint16]bool{}
 	s.DynamicBosses = map[uint16]bool{}
 }
 
-func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, enemyAI, enemyAIBoss, eventMonsterPos int) {
+func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, hellPillars map[uint32]bool, enemyAI, enemyAIBoss, eventMonsterPos int) {
 	c := script.Cells
 	sec := ""
 	var poCells, spoCells, aiCells []int
@@ -282,6 +284,66 @@ func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, enemyAI
 				passive[uint32(c[spoCells[i]].Value)]++
 			}
 		}
+		for i := 0; i+5 <= len(spoCells); {
+			validHeader := true
+			for j := 0; j < 5; j++ {
+				if c[spoCells[i+j]].Type != 0 {
+					validHeader = false
+					break
+				}
+			}
+			if !validHeader {
+				break
+			}
+			templateID := c[spoCells[i]].Value
+			childCount := int(c[spoCells[i+4]].Value)
+			i += 5
+			if childCount < 0 {
+				break
+			}
+			malformed := false
+			for k := 0; k < childCount && i < len(spoCells); k++ {
+				tag := c[spoCells[i]]
+				if tag.Type != 6 {
+					malformed = true
+					break
+				}
+				i++
+				if tag.Text == "[hellparty]" {
+					if templateID > 0 {
+						if hellPillars == nil {
+							hellPillars = map[uint32]bool{}
+						}
+						hellPillars[uint32(templateID)] = true
+					}
+					for i < len(spoCells) {
+						tok := c[spoCells[i]]
+						i++
+						if tok.Type == 6 && tok.Text == "[/hellparty]" {
+							break
+						}
+					}
+					continue
+				}
+				if i+5 > len(spoCells) {
+					malformed = true
+					break
+				}
+				for j := 0; j < 5; j++ {
+					if c[spoCells[i+j]].Type != 0 {
+						malformed = true
+						break
+					}
+				}
+				if malformed {
+					break
+				}
+				i += 5
+			}
+			if malformed {
+				break
+			}
+		}
 	}
 	for i := 0; i+7 < len(aiCells); i += 8 {
 		teamTok := c[aiCells[i+4]]
@@ -293,7 +355,7 @@ func parseRoomMeta(script catalog.ScriptRecord) (passive map[uint32]int, enemyAI
 			}
 		}
 	}
-	return passive, enemyAI, enemyAIBoss, eventMonsterPos
+	return passive, hellPillars, enemyAI, enemyAIBoss, eventMonsterPos
 }
 
 // HasMonster reports whether entity is a server-spawned source monster in the
@@ -335,6 +397,16 @@ func (s *Session) HasKilledTemplate(template uint32) bool {
 // source [passive object] / [special passive object] lists.
 func (s *Session) HasPassiveObject(template uint32) bool {
 	return s != nil && s.PassiveObjects != nil && s.PassiveObjects[template] > 0
+}
+
+// IsHellPillarTemplate reports whether template is a Hell Gate sealing pillar
+// (either the classic random-hell pillar 30528 or an area-specific [hellparty]
+// special passive object such as Time Gate 16012).
+func (s *Session) IsHellPillarTemplate(template uint32) bool {
+	if template == HellGatePillarTemplate {
+		return true
+	}
+	return s != nil && s.HellPillarTemplates != nil && s.HellPillarTemplates[template]
 }
 
 // ConfirmPassiveObjectDeath validates a client-reported passive-object death
@@ -551,6 +623,7 @@ func (s *Session) MoveWithMode(c catalog.DungeonCatalog, target [2]byte, layered
 		next.applyRoomMeta(script)
 	} else {
 		next.PassiveObjects = nil
+		next.HellPillarTemplates = nil
 		next.EnemyAICount = 0
 		next.EnemyAIBossCount = 0
 		next.EventMonsterPosCount = 0

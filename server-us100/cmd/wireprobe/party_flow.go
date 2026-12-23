@@ -16,15 +16,21 @@ func (w *worldSession) hasAIParty() bool {
 	return len(st.party) > 0
 }
 
-// dungeonEntrySoloPartyPacket builds the NOTI 9 sent just before NOTI 28 on
-// dungeon entry. When transitioning from an active AI party, send the US100
-// 1-member layout (p[51] == 1) so the client shrinks g_pParty cleanly without
-// triggering the "你已经脱离党了。" disband toast (caused by p[51] == 0).
+// dungeonEntrySoloPartyPacket builds the solo NOTI 9 sent just before NOTI 28
+// when a solo player uses soloPartyBootstrap. Active AI parties keep their
+// real 2-4 player party via townPartyRestorePackets() instead of shrinking.
 func (w *worldSession) dungeonEntrySoloPartyPacket() ([]byte, error) {
-	if w.hasAIParty() {
-		return protocol.PartyInfoContext(1, []uint16{w.role.WireID}, 1, w.channelCtx)
-	}
 	return protocol.SoloPartyInfoContext(w.role.WireID, w.channelCtx)
+}
+
+func (w *worldSession) partyContainsActor(actor uint16) bool {
+	if w == nil || actor == 0 {
+		return false
+	}
+	st := w.aiState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return w.partyContainsLocked(actor)
 }
 
 func (w *worldSession) hasTownParty() bool {
@@ -266,6 +272,9 @@ func (w *worldSession) handlePeerRequest(p []byte) ([]outboundPacket, error) {
 			outboundPacket{Name: "party_info_updated", Kind: 0, ID: 9, Payload: partyPayload},
 			outboundPacket{Name: "party_join_notice", Kind: 0, ID: 8, Payload: joinPayload},
 		)
+		if addPkt, aerr := mgr.AdditionPacket(ai, w.channelCtx); aerr == nil {
+			out = append(out, addPkt)
+		}
 		return out, nil
 
 	default:
@@ -453,76 +462,4 @@ func (w *worldSession) handlePartyP2PRefresh(_ []byte) ([]outboundPacket, error)
 		return nil, err
 	}
 	return []outboundPacket{p2pPkt}, nil
-}
-
-// appendAIAlliesForRoom appends friendly CAICharacter entities (Rank 5, Team 0, CanPass true)
-// for every AI party member in the current dungeon room and records their entity->actor map.
-func (w *worldSession) appendAIAlliesForRoom(monsters []protocol.DungeonMonster) []protocol.DungeonMonster {
-	return w.appendAIAlliesForRoomWithContext(monsters, 1, 0)
-}
-
-func (w *worldSession) appendAIAlliesForRoomWithContext(monsters []protocol.DungeonMonster, entryDir int, basisLevel uint32) []protocol.DungeonMonster {
-	_ = entryDir
-	if w == nil {
-		return monsters
-	}
-	st := w.aiState()
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.allies = nil
-	if len(st.party) == 0 {
-		return monsters
-	}
-	used := make(map[uint16]bool, len(monsters)+1)
-	if w.role.WireID != 0 {
-		used[w.role.WireID] = true
-	}
-	for _, m := range monsters {
-		used[m.Entity] = true
-	}
-	out := make([]protocol.DungeonMonster, len(monsters), len(monsters)+len(st.party))
-	copy(out, monsters)
-	st.allies = make(map[uint16]uint16, len(st.party))
-
-	nextEntity := uint16(40001)
-	for _, aid := range w.partyMembersLocked() {
-		if aid == w.role.WireID {
-			continue
-		}
-		for used[nextEntity] || nextEntity == 0 || nextEntity == 65535 {
-			nextEntity++
-		}
-		used[nextEntity] = true
-		var level byte = 50
-		var tmpl uint32 = 801
-		if st.townAI != nil {
-			if ai, ok := st.townAI.Lookup(aid); ok {
-				if ai.Level > 0 {
-					level = ai.Level
-				}
-				if ai.AICTemplate > 0 {
-					tmpl = ai.AICTemplate
-				}
-			}
-		}
-		if basisLevel > 0 && uint32(level)+5 < basisLevel {
-			capped := basisLevel
-			if capped > 100 {
-				capped = 100
-			}
-			level = byte(capped)
-		}
-		st.allies[nextEntity] = aid
-		out = append(out, protocol.DungeonMonster{
-			Entity:      nextEntity,
-			SourceIndex: protocol.DynamicAIAllySourceIndex,
-			Level:       level,
-			Template:    tmpl,
-			Rank:        5, // CAICharacter normal APC
-			Team:        0, // Friendly player team
-			NonCombat:   true,
-			CanPass:     true, // Keep room doors open while AI allies live
-		})
-	}
-	return out
 }

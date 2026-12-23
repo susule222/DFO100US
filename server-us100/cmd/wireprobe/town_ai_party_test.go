@@ -307,7 +307,7 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 			t.Fatalf("CMD 10 invite #%d failed: %v", i, err)
 		}
 		if i < 3 {
-			if len(pkts) != 4 || pkts[0].ID != 10 || pkts[1].Kind != 0 || pkts[1].ID != protocol.NotiPartyP2PInfo || pkts[2].ID != 9 || pkts[3].ID != 8 {
+			if len(pkts) != 5 || pkts[0].ID != 10 || pkts[1].Kind != 0 || pkts[1].ID != protocol.NotiPartyP2PInfo || pkts[2].ID != 9 || pkts[3].ID != 8 || pkts[4].Kind != 0 || pkts[4].ID != 2 || pkts[4].Name != "town_ai_addition" {
 				t.Fatalf("invite #%d unexpected packets: %+v", i, pkts)
 			}
 			wantMembers := byte(i + 2)
@@ -350,8 +350,8 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 		t.Fatalf("CMD 11 unexpected: %+v err=%v", respPkts, err)
 	}
 
-	// 4. Enter dungeon with active AI party (Party == 1 must normalize, solo NOTI 9 emitted before NOTI 28,
-	//    and NOTI 29 StartMapUS100 includes 3 friendly CAICharacter allies).
+	// 4. Enter dungeon with active AI party (Party == 1 normalizes, full 4-member player party
+	//    NOTI 9 + NOTI 11 emitted before NOTI 28, and NOTI 29 emits ONLY room monsters — zero APCs).
 	w.selectingDungeon = true
 	sel := make([]byte, 24)
 	binary.LittleEndian.PutUint32(sel[0:4], dungeonID)
@@ -362,16 +362,29 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 	}
 	w.activeDungeon = run
 	w.selectingDungeon = false
-	if _, lerr := w.finishDungeonLoading(make([]byte, 16)); lerr != nil {
+	loadPlan, lerr := w.finishDungeonLoading(make([]byte, 16))
+	if lerr != nil {
 		t.Fatalf("finishDungeonLoading failed: %v", lerr)
+	}
+	aiDungeonStateCount := 0
+	for _, pkt := range loadPlan {
+		if pkt.Kind == 0 && pkt.ID == 3 && len(pkt.Payload) == 4 && pkt.Payload[3] == protocol.UserStateDungeon {
+			aiDungeonStateCount++
+		}
+	}
+	if aiDungeonStateCount != 4 {
+		t.Fatalf("expected NOTI 3 UserStateDungeon for all 4 party members, got %d", aiDungeonStateCount)
 	}
 
 	var noti9Payload, noti29Payload []byte
-	noti9Idx, noti28Idx := -1, -1
+	noti9Idx, noti11Idx, noti28Idx := -1, -1, -1
 	for idx, pkt := range selPlan {
 		if pkt.Kind == 0 && pkt.ID == 9 {
 			noti9Idx = idx
 			noti9Payload = pkt.Payload
+		}
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiPartyP2PInfo {
+			noti11Idx = idx
 		}
 		if pkt.Kind == 0 && pkt.ID == 28 {
 			noti28Idx = idx
@@ -380,54 +393,33 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 			noti29Payload = pkt.Payload
 		}
 	}
-	if noti9Idx < 0 || noti28Idx < 0 || noti9Idx > noti28Idx {
-		t.Fatalf("expected solo NOTI 9 before NOTI 28 on dungeon entry, noti9=%d noti28=%d", noti9Idx, noti28Idx)
+	if noti9Idx < 0 || noti11Idx < 0 || noti28Idx < 0 || noti9Idx > noti28Idx || noti11Idx > noti28Idx {
+		t.Fatalf("expected NOTI 11 + 4-member NOTI 9 before NOTI 28 on dungeon entry, noti11=%d noti9=%d noti28=%d", noti11Idx, noti9Idx, noti28Idx)
 	}
-	if len(noti9Payload) != 76 || noti9Payload[51] != 1 || noti9Payload[52] != 0 ||
+	if len(noti9Payload) < 60 || noti9Payload[51] != 4 ||
 		binary.LittleEndian.Uint16(noti9Payload[53:55]) != w.role.WireID {
-		t.Fatalf("expected US100 1-member NOTI 9 (len=76, p[51]=1, slot0=%d) on AI-party dungeon entry, got len=%d p51=%d slot0=%d actor=%d",
+		t.Fatalf("expected 4-member NOTI 9 (p[51]=4, slot0=%d) on AI-party dungeon entry, got len=%d p51=%d slot0=%d actor=%d",
 			w.role.WireID, len(noti9Payload), noti9Payload[51], noti9Payload[52], binary.LittleEndian.Uint16(noti9Payload[53:55]))
 	}
 	baseCount := len(run.Monsters)
 	gotCount := int(noti29Payload[18])
-	if gotCount != baseCount+3 {
-		t.Fatalf("NOTI 29 monster count = %d, want %d (base %d + 3 AI allies)", gotCount, baseCount+3, baseCount)
-	}
-	var allyEntities []uint16
-	for idx := baseCount; idx < gotCount; idx++ {
-		off := 19 + idx*25
-		srcIdx := binary.LittleEndian.Uint32(noti29Payload[off+5 : off+9])
-		ent := binary.LittleEndian.Uint16(noti29Payload[off+9 : off+11])
-		rank := noti29Payload[off+16]
-		team := binary.LittleEndian.Uint32(noti29Payload[off+20 : off+24])
-		canPass := noti29Payload[off+24]
-		if srcIdx != protocol.DynamicAIAllySourceIndex || rank != 5 || team != 0 || canPass != 1 {
-			t.Fatalf("AI ally row %d invalid: source=%d rank=%d team=%d canPass=%d", idx, srcIdx, rank, team, canPass)
-		}
-		allyEntities = append(allyEntities, ent)
-	}
-	if len(allyEntities) != 3 {
-		t.Fatalf("expected 3 AI ally entities, got %v", allyEntities)
+	if gotCount != baseCount {
+		t.Fatalf("NOTI 29 monster count = %d, want %d (player-identity party spawns ZERO APC allies)", gotCount, baseCount)
 	}
 
-	// 5. Combat accounting: AI ally death is ignored; enemies killed by AI ally are credited to player!
+	// 5. Combat accounting: enemies killed by an AI party CUserCharac (WireID) are credited to the player!
 	nowCombat := time.Now()
-	allyDeathReq := make([]byte, 64)
-	binary.LittleEndian.PutUint32(allyDeathReq[0:4], uint32(allyEntities[0]))
-	binary.LittleEndian.PutUint16(allyDeathReq[4:6], 999)
-	if dp, derr := w.monsterDeathAt(allyDeathReq, nowCombat); derr != nil || len(dp) != 0 {
-		t.Fatalf("expected AI ally death to be ignored cleanly, got pkts=%d err=%v", len(dp), derr)
-	}
+	aiKiller := w.aiState().party[1]
 	for _, targetMonster := range run.LivingMonsters() {
 		killByAllyReq := make([]byte, 64)
 		binary.LittleEndian.PutUint32(killByAllyReq[0:4], uint32(targetMonster.Entity))
-		binary.LittleEndian.PutUint16(killByAllyReq[4:6], allyEntities[1])
+		binary.LittleEndian.PutUint16(killByAllyReq[4:6], aiKiller)
 		if _, kerr := w.monsterDeathAt(killByAllyReq, nowCombat); kerr != nil {
-			t.Fatalf("enemy death killed by AI ally failed: %v", kerr)
+			t.Fatalf("enemy death killed by AI party player %d failed: %v", aiKiller, kerr)
 		}
 	}
 
-	// 6. Room move spawns friendly AI allies in the newly entered room too.
+	// 6. Room move emits ONLY room monsters (party CUserCharacs transfer natively via MoveObjectsToNextRoom Loop 1).
 	var nextPos [2]byte
 	foundNext := false
 	for _, rm := range run.Maze.Rooms {
@@ -462,11 +454,8 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 		}
 	}
 	nextBase := len(nextRun.LivingMonsters())
-	if int(next29[18]) != nextBase+3 {
-		t.Fatalf("next room NOTI 29 monster count = %d, want %d (must include all 3 AI party allies)", next29[18], nextBase+3)
-	}
-	if allies := w.aiState().allies; len(allies) != 3 || allies[allyEntities[0]] == 0 || allies[allyEntities[1]] == 0 || allies[allyEntities[2]] == 0 {
-		t.Fatalf("expected 3 AI ally entity mappings (%d, %d, %d) across room transition, got %v", allyEntities[0], allyEntities[1], allyEntities[2], allies)
+	if int(next29[18]) != nextBase {
+		t.Fatalf("next room NOTI 29 monster count = %d, want %d (no APC allies)", next29[18], nextBase)
 	}
 
 	// 7. Leaving dungeon restores Town AI (NOTI 2 before NOTI 24), NOTI 9, and NOTI 11.
@@ -701,27 +690,16 @@ func TestTownAIPlayerLikeMovementAndDungeonAllies(t *testing.T) {
 		t.Fatal("expected party AI to emit clean stop frame (motion=1) upon reaching player formation")
 	}
 
-	// Verify appendAIAlliesForRoom emits dynamic SourceIndex=10000 with distinct Entity IDs.
+	// Verify player-identity party lookup recognizes AI party members (no APC spawns).
 	w := &worldSession{}
 	st := w.aiState()
 	st.townAI = mgr
 	st.party = []uint16{p0.ActorID, p1.ActorID}
-	roomMonsters := w.appendAIAlliesForRoom([]protocol.DungeonMonster{
-		{Entity: 100, SourceIndex: 7, SpawnX: 640},
-		{Entity: 101, SourceIndex: 3, SpawnX: 180},
-		{Entity: 102, SourceIndex: 1, SpawnX: 90},
-	})
-	if len(roomMonsters) != 5 {
-		t.Fatalf("roomMonsters len = %d, want 5", len(roomMonsters))
+	if !w.partyContainsActor(p0.ActorID) || !w.partyContainsActor(p1.ActorID) {
+		t.Fatalf("expected partyContainsActor to match both AI party members (%d, %d)", p0.ActorID, p1.ActorID)
 	}
-	if roomMonsters[3].SourceIndex != protocol.DynamicAIAllySourceIndex || roomMonsters[4].SourceIndex != protocol.DynamicAIAllySourceIndex {
-		t.Fatalf("unexpected ally SourceIndices: [%d, %d], want [%d, %d]", roomMonsters[3].SourceIndex, roomMonsters[4].SourceIndex, protocol.DynamicAIAllySourceIndex, protocol.DynamicAIAllySourceIndex)
-	}
-	if roomMonsters[3].Entity == roomMonsters[4].Entity {
-		t.Fatalf("expected distinct ally Entity IDs, both=%d", roomMonsters[3].Entity)
-	}
-	if roomMonsters[3].Template == 418 || roomMonsters[4].Template == 418 {
-		t.Fatalf("expected upgraded Master/agile AIC template instead of 418, got %d / %d", roomMonsters[3].Template, roomMonsters[4].Template)
+	if w.partyContainsActor(9999) {
+		t.Fatal("expected partyContainsActor to reject non-party actor")
 	}
 }
 
@@ -845,47 +823,18 @@ func TestTownAIPathfindingSpacingPOIsAndDirectionalAllies(t *testing.T) {
 		t.Fatalf("expected party follower to trail behind (+X) when player moves left, got TargetX=%d pkts=%d", follower.TargetX, len(followLeft))
 	}
 
-	// 5. Dynamic dungeon ally spawning: always uses SourceIndex=10000 (including empty rooms) and applies BasisLevel floor.
+	// 5. Player-identity party ordering: promoting the second AI keeps leader at slot 0.
 	lowAlly := pop[1]
 	lowAlly.Level = 20
 	w := &worldSession{}
 	st := w.aiState()
 	st.townAI = mgr
 	st.party = []uint16{lowAlly.ActorID, pop[2].ActorID}
-	roomMonsters := []protocol.DungeonMonster{
-		{Entity: 100, SourceIndex: 0, Rank: 3, SpawnX: -155},
-		{Entity: 101, SourceIndex: 1, Rank: 0, SpawnX: 120},
-		{Entity: 102, SourceIndex: 2, Rank: 0, SpawnX: 480},
-		{Entity: 103, SourceIndex: 3, Rank: 0, SpawnX: 620},
-		{Entity: 104, SourceIndex: 4, Rank: 3, SpawnX: 700},
-	}
-	spawnedEast := w.appendAIAlliesForRoomWithContext(roomMonsters, -1, 55)
-	if len(spawnedEast) != len(roomMonsters)+2 {
-		t.Fatalf("spawnedEast len = %d, want %d", len(spawnedEast), len(roomMonsters)+2)
-	}
-	ally0 := spawnedEast[len(roomMonsters)]
-	ally1 := spawnedEast[len(roomMonsters)+1]
-	if ally0.SourceIndex != protocol.DynamicAIAllySourceIndex || ally1.SourceIndex != protocol.DynamicAIAllySourceIndex {
-		t.Fatalf("ally SourceIndices = [%d, %d], want [%d, %d]", ally0.SourceIndex, ally1.SourceIndex, protocol.DynamicAIAllySourceIndex, protocol.DynamicAIAllySourceIndex)
-	}
-	if ally0.Level != 55 {
-		t.Fatalf("Lv.20 ally scaled level = %d, want basisLevel 55", ally0.Level)
-	}
-	emptyRoom := w.appendAIAlliesForRoomWithContext(nil, 1, 70)
-	if len(emptyRoom) != 2 {
-		t.Fatalf("emptyRoom ally count = %d, want 2", len(emptyRoom))
-	}
-	for i, ally := range emptyRoom {
-		if ally.SourceIndex != protocol.DynamicAIAllySourceIndex || ally.Rank != 5 || ally.Team != 0 || !ally.CanPass {
-			t.Fatalf("emptyRoom ally %d invalid: %+v", i, ally)
-		}
-	}
-	// Promoting the second AI to leader must keep entity IDs aligned with partyMembersLocked() order.
 	w.role.WireID = 77
 	st.leaderActor = pop[2].ActorID
-	promotedRoom := w.appendAIAlliesForRoomWithContext(nil, 1, 70)
-	if len(promotedRoom) != 2 || st.allies[promotedRoom[0].Entity] != pop[2].ActorID || st.allies[promotedRoom[1].Entity] != lowAlly.ActorID {
-		t.Fatalf("promoted order mismatch: allies=%v want [%d, %d]", st.allies, pop[2].ActorID, lowAlly.ActorID)
+	members := w.partyMembersLocked()
+	if len(members) != 3 || members[0] != pop[2].ActorID || members[1] != 77 || members[2] != lowAlly.ActorID {
+		t.Fatalf("promoted party order mismatch: got %v want [%d 77 %d]", members, pop[2].ActorID, lowAlly.ActorID)
 	}
 	st.leaderActor = 0
 }
@@ -1346,7 +1295,7 @@ func TestAIPartyScenarioGateAndNextDungeonPersistence(t *testing.T) {
 		t.Fatal("expected CMD 15 for ineligible non-tutorial dungeon 999999 to be rejected")
 	}
 
-	// 3. Entering dungeon spawns dynamic AI ally (SourceIndex=10000, Entity=40001) in NOTI 29.
+	// 3. Entering dungeon preserves the 2-member player party (NOTI 9 + NOTI 11) and emits NO dynamic APC ally (SourceIndex=10000, Entity=40001).
 	selReq := make([]byte, 32)
 	binary.LittleEndian.PutUint32(selReq[0:4], eligibleDgnID)
 	binary.LittleEndian.PutUint16(selReq[9:11], 65535)
@@ -1368,11 +1317,26 @@ func TestAIPartyScenarioGateAndNextDungeonPersistence(t *testing.T) {
 		}
 		return false
 	}
-	if !hasAllyInStartMap(p1) {
-		t.Fatalf("expected AI ally (SourceIndex=10000, Entity=40001) in first dungeon NOTI 29")
+	hasFullParty := func(pkts []outboundPacket) bool {
+		var saw9, saw11 bool
+		for _, p := range pkts {
+			if p.Kind == 0 && p.ID == 9 && len(p.Payload) >= 60 && p.Payload[51] == 2 {
+				saw9 = true
+			}
+			if p.Kind == 0 && p.ID == protocol.NotiPartyP2PInfo {
+				saw11 = true
+			}
+		}
+		return saw9 && saw11
+	}
+	if hasAllyInStartMap(p1) {
+		t.Fatalf("unexpected APC ally (SourceIndex=10000, Entity=40001) in player-identity dungeon NOTI 29")
+	}
+	if !hasFullParty(p1) {
+		t.Fatalf("expected 2-member NOTI 9 + NOTI 11 preserved on first selectDungeon")
 	}
 
-	// 4. Retry (Option 0) and Select Another (Option 1) mirror card_flow.go and preserve AI allies into the next dungeon.
+	// 4. Retry (Option 0) and Select Another (Option 1) mirror card_flow.go and keep the real 2-member party intact.
 	w.activeDungeon = s1
 	wRetry := *w
 	wRetry.activeDungeon = nil
@@ -1381,8 +1345,11 @@ func TestAIPartyScenarioGateAndNextDungeonPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retry selectDungeon(%d) failed: %v", eligibleDgnID, err)
 	}
-	if !hasAllyInStartMap(p2) {
-		t.Fatalf("expected AI ally (SourceIndex=10000, Entity=40001) in retry dungeon NOTI 29")
+	if hasAllyInStartMap(p2) {
+		t.Fatalf("unexpected APC ally in retry dungeon NOTI 29")
+	}
+	if !hasFullParty(p2) {
+		t.Fatalf("expected 2-member NOTI 9 + NOTI 11 preserved on retry selectDungeon")
 	}
 	if !wRetry.hasAIParty() || s2 == nil {
 		t.Fatal("expected AI party to remain active across dungeon retry")

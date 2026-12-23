@@ -13,6 +13,8 @@ func TestDungeonHellMetadata(t *testing.T) {
 				{Type: 3, Text: "[maze info]"},
 				{Type: 3, Text: "[hell dungeon]"},
 				{Type: 0, Value: 1},
+				{Type: 3, Text: "[seal door map index]"},
+				{Type: 0, Value: 23373},
 				{Type: 3, Text: "[seal door pos]"},
 				{Type: 0, Value: 3},
 				{Type: 0, Value: 1},
@@ -35,11 +37,17 @@ func TestDungeonHellMetadata(t *testing.T) {
 	if pos, ok := hellDef.SealDoorPos(0); !ok || pos != [2]byte{3, 1} {
 		t.Fatalf("expected SealDoorPos(0) == (3,1), true; got %v, %v", pos, ok)
 	}
+	if mapID, ok := hellDef.SealDoorMapIndex(0); !ok || mapID != 23373 {
+		t.Fatalf("expected SealDoorMapIndex(0) == (23373, true); got (%d, %v)", mapID, ok)
+	}
 	if hellDef.MazeEscapesHell(0) {
 		t.Fatal("expected MazeEscapesHell(0) == false")
 	}
 	if _, ok := hellDef.SealDoorPos(1); ok {
 		t.Fatal("expected SealDoorPos(1) == false")
+	}
+	if mapID, ok := hellDef.SealDoorMapIndex(1); ok || mapID != 0 {
+		t.Fatalf("expected SealDoorMapIndex(1) == (0, false); got (%d, %v)", mapID, ok)
 	}
 	if !hellDef.MazeEscapesHell(1) {
 		t.Fatal("expected MazeEscapesHell(1) == true")

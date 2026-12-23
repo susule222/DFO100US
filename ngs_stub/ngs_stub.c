@@ -4541,272 +4541,229 @@ static void install_panel_fill(void)
     fprintf(g_log, "panelfill: getter overrides installed (idx 0..%d -> 2000+idx)\n", PF_IDX_MAX);
 }
 
-// ---- Party AI companion visual/name/level cloning + native Squad Loading/HUD UI ----
-// Keeps g_pSquadManager->m_bActive == 0 so none of the 76 non-UI Squad callers alter
-// dungeon rules, drops, coins, or clear screens. Only returns true/shim/live AI to
-// the verified Loading Screen & top-left Party HUD return addresses.
-#define AIP_MAX_SLOTS              3
-#define AIP_EQUIP_SLOTS            38
-#define AIP_ENTITY_BASE            40001
+// ---- Player-Identity Party AI (CUserCharac) ----
+// Keeps AI party teammates as real CUserCharac players inside g_pParty (no APC / CAICharacter
+// spawns, no Squad HUD shim, no solo NOTI 9 shrink). Installs 7 minimal, byte-verified hooks:
+//   1. CUserCharac::IsMyControl (0x3D10880): direct 14-byte jump (RIP-relative call at +9).
+//   2. Playable IsMyControl     (0x3CA1900): trampoline hook; all 17 playable job vtables
+//      override vtbl[0x540] with 0x3CA1900 (sub-entities delegate here too).
+//   3. CObject::IsMyControl     (0x3BC19D0): direct 14-byte jump (RIP-relative call at +9)
+//      so monsters assigned to AI party slots 1..3 run locally instead of freezing.
+//   4. CStage::AddPartyUsers    (0x3EA8D20): attaches native virtual CInput + InitInputBindings,
+//      discovers & scales all profession skills, rebuilds stats, fills HP/MP, syncs combat phases
+//      and CParty scene/map table.
+//   5. CUserCharac::Proc        (0x3D2CE70): per-frame AI movement via native virtual key provider
+//      + CInput::Update, skill queue, basic X attack, and zero-wait room-exit gate follow.
+//   6. NOTI 9 handler           (0x3500D60): cleanly detaches virtual key provider when leaving
+//      party or returning to Town (keeping private CInput allocation owned by CUserCharac to
+//      avoid double-free in ~CUserCharac).
+//   7. CParty::IsAllSynced      (0x3F19470): syncs CParty scene/map table to local slot and
+//      returns 1 immediately so dungeon loading & room transitions never wait on AI peers.
 
-#define AIP_GLOBAL_PARTY_RVA       0x9788DA0
-#define AIP_GLOBAL_LOCAL_PARTY_RVA 0x9788D80
+#define UAP_MAX_SLOTS              3
+#define UAP_MAX_SKILLS             512
+#define UAP_MAX_VKEYS              16
 
-#define AIP_FN_IS_SQUAD_ACTIVE_RVA 0x119F450
-#define AIP_FN_GET_SQUAD_AI_RVA    0x119E9A0
-#define AIP_FN_NOTI9_HANDLER_RVA   0x3500D60
-#define AIP_FN_SPAWN_AI_RVA        0x3B62190
-#define AIP_FN_AI_ON_SPAWNED_RVA   0x393ABF0
-#define AIP_FN_AI_DTOR_RVA         0xCCD170
+// Verified virtual key codes from CUserCharac::InitInputBindings (0x143D07B8F..0x143D07C63
+// and 0x143D08071..0x143D081C1).
+#define UAP_VKEY_LEFT              0
+#define UAP_VKEY_RIGHT             1
+#define UAP_VKEY_UP                2
+#define UAP_VKEY_DOWN              3
+#define UAP_VKEY_ATTACK            0x4E
+#define UAP_VKEY_JUMP              0x39
+#define UAP_VKEY_SKILL             0x4C
 
-#define AIP_FN_PARTY_GET_MEM_RVA   0x3F18070
-#define AIP_FN_LOCAL_GET_MEM_RVA   0x3F11700
-#define AIP_FN_PM_GET_CHARAC_RVA   0x3F04EB0
-#define AIP_FN_PM_SET_CHARAC_RVA   0x3F0AC20
-#define AIP_FN_PM_SET_NAME_RVA     0x3F0BF70
-#define AIP_FN_PM_GET_PORTRAIT_RVA 0x3F03330
-#define AIP_FN_PM_CTOR_RVA         0x3EFD8A0
-#define AIP_FN_GAME_ALLOC_RVA      0x4F15B30
-#define AIP_FN_SET_WSTR_RVA        0x4F176C0
-#define AIP_FN_DECRYPT_INT_RVA     0x4F1F2A0
-#define AIP_FN_ENCRYPT_INT_RVA     0x4F1F570
-#define AIP_FN_GET_JOB_RVA         0x3D005C0
-#define AIP_FN_CREATE_ITEM_RVA     0x400B460
-#define AIP_FN_AI_SET_LEVEL_RVA     0x3CA8420
-#define AIP_FN_AI_INIT_PM_RVA       0x3CA7520
-#define AIP_FN_GET_LOCAL_PLAYER_RVA 0x3EFE5C0
-#define AIP_FN_AI_SEARCH_TARGET_RVA 0x3E92200
-#define AIP_FN_AI_IS_MY_CONTROL_RVA 0x3CA1900
-#define AIP_FN_AI_LOAD_SCRIPT_RVA   0x3CA8630
-#define AIP_FN_OBJ_SET_PHASES_RVA   0x3D9B270
-#define AIP_FN_AI_PROCESS_AI_RVA    0x3CA3270
-#define AIP_FN_AI_CTRL_RESET_TIMERS_RVA 0x3E90C70
-#define AIP_FN_AI_CTRL_GET_TARGET_RVA   0x3E87160
-#define AIP_FN_SKILL_GET_MAX_LEVEL_RVA  0x3EDE1B0
-#define AIP_FN_SKILL_SET_LEVEL_RVA      0x3EF0C00
-#define AIP_FN_GET_OBJ_MGR_ROOT_RVA     0x352BBE0
-#define AIP_FN_GET_ROOM_OBJ_LIST_RVA    0x352BE50
-#define AIP_FN_OBJ_LIST_COUNT_RVA       0x3E012D0
-#define AIP_FN_OBJ_LIST_AT_RVA          0x3E011D0
-#define AIP_FN_OBJ_IS_ENEMY_RVA         0x3D8CB30
-#define AIP_FN_OBJ_IS_ATTACKING_RVA     0x3D8C600
-#define AIP_FN_OBJ_GET_POS_X_RVA        0x3BBFDF0
-#define AIP_FN_OBJ_GET_POS_Y_RVA        0x3BBFEB0
-#define AIP_FN_OBJ_GET_DIR_RVA          0x3BC0000
-#define AIP_FN_AI_TRY_START_KS_RVA      0x3CA6F60
-#define AIP_FN_KS_IS_ON_COOLDOWN_RVA    0x3E80360
-#define AIP_FN_SM_GET_SKILL_RVA         0x3EF8C80
-#define AIP_FN_SM_GET_EFF_SKILL_RVA     0x3EF8B80
-#define AIP_FN_SKILL_GET_ENC_ID_RVA     0x3EE2860
-#define AIP_FN_SKILL_IS_USABLE_RVA      0x3EE8790
-#define AIP_FN_SKILL_IS_ON_CD_RVA       0x3ED9AB0
-#define AIP_FN_SM_QUEUE_SKILL_RVA       0x3EFCCD0
-#define AIP_FN_TIMER_ELAPSED_RVA        0x4F2A130
-#define AIP_FN_MAP_CONTAINS_OBJ_RVA     0x3E086E0
-#define AIP_FN_AI_ON_CHANGE_ROOM_RVA    0x3CA4DA0
-#define AIP_FN_TIMER_IS_EXPIRED_RVA     0x4F2A2F0
-#define AIP_FN_TIMER_RESET_RVA          0x4F2A3D0
-#define AIP_FN_TIMER_SET_EN_RVA         0x4F2A4B0
-#define AIP_FN_TIMER_START_RVA          0x4F2A650
+#define UAP_SKILL_QUICK_REBOUND    46
+#define UAP_SKILL_BACKSTEP         169
 
-#define AIP_SKILL_QUICK_REBOUND         46
-#define AIP_SKILL_BACKSTEP              169
-#define AIP_STATE_STAND                 0
-#define AIP_STATE_DAMAGE                3
-#define AIP_STATE_DOWN                  4
-#define AIP_STATE_DIE                   5
-#define AIP_STATE_JUMP                  6
-#define AIP_STATE_ATTACK                8
-#define AIP_STATE_HOLD                  12
-#define AIP_STATE_MOVE                  14
-#define AIP_STATE_QUICK_STAND           18
-#define AIP_MAX_DEF_STREAMS             8
-#define AIP_MAX_OFF_STREAMS             64
+#define UAP_STATE_STAND            0
+#define UAP_STATE_DAMAGE           3
+#define UAP_STATE_DOWN             4
+#define UAP_STATE_DIE              5
+#define UAP_STATE_ATTACK           8
+#define UAP_STATE_MOVE             14
+
+#define UAP_GLOBAL_PARTY_RVA       0x9788DA0
+#define UAP_GLOBAL_LOCAL_PARTY_RVA 0x9788D80
+
+#define UAP_FN_IS_MY_CONTROL_RVA   0x3D10880
+#define UAP_FN_PLR_IS_MY_CTRL_RVA  0x3CA1900
+#define UAP_FN_IS_MY_CTRL_HLP_RVA  0x2864C00
+#define UAP_FN_OBJ_IS_MY_CTRL_RVA  0x3BC19D0
+#define UAP_FN_OBJ_ALWAYS_LOC_RVA  0x3BC07D0
+#define UAP_FN_OBJ_GET_CTRL_SL_RVA 0x3BBDD70
+#define UAP_FN_GM_GET_MY_SLOT_RVA  0x3A53FF0
+#define UAP_FN_ADD_PARTY_USERS_RVA 0x3EA8D20
+#define UAP_FN_CHARAC_PROC_RVA     0x3D2CE70
+#define UAP_FN_NOTI9_HANDLER_RVA   0x3500D60
+
+#define UAP_FN_GET_GAME_MGR_RVA    0x347CF60
+#define UAP_FN_GET_SCENE_TYPE_RVA  0x3A538F0
+#define UAP_FN_GET_LOCAL_PLR_RVA   0x3EFE5C0
+#define UAP_FN_PARTY_GET_MEM_RVA   0x3F18070
+#define UAP_FN_PARTY_MY_SLOT_RVA   0x3F17790
+#define UAP_FN_PARTY_IS_SYNCED_RVA 0x3F19470
+#define UAP_FN_LOCAL_GET_MEM_RVA   0x3F11700
+#define UAP_FN_PM_GET_CHARAC_RVA   0x3F04EB0
+#define UAP_FN_GAME_ALLOC_RVA      0x4F15B30
+#define UAP_FN_DECRYPT_INT_RVA     0x4F1F2A0
+#define UAP_FN_DECRYPT_MEM_RVA     0x5AB2640
+#define UAP_FN_OBJ_SET_PHASES_RVA  0x3D9B270
+
+#define UAP_FN_CINPUT_CTOR_RVA     0x4E7B5F0
+#define UAP_FN_CINPUT_SET_VIRT_RVA 0x047AF00
+#define UAP_FN_INIT_INP_BIND_RVA   0x3D07B50
+
+#define UAP_FN_SKILL_GET_MAX_RVA   0x3EDE1B0
+#define UAP_FN_SKILL_SET_LV_RVA    0x3EF0C00
+#define UAP_FN_SM_GET_SKILL_RVA    0x3EF8C80
+#define UAP_FN_SM_GET_EFF_SK_RVA   0x3EF8B80
+#define UAP_FN_SKILL_ENC_ID_RVA    0x3EE2860
+#define UAP_FN_SKILL_IS_USABLE_RVA 0x3EE8790
+#define UAP_FN_SKILL_IS_ACTIVE_RVA 0x3EE69C0
+#define UAP_FN_SKILL_SET_1B88_RVA  0x3EEFE10
+#define UAP_FN_SKILL_IS_ON_CD_RVA  0x3ED9AB0
+#define UAP_FN_SM_USE_SKILL_RVA    0x3EF96C0
+#define UAP_FN_SM_QUEUE_SKILL_RVA  0x3EFCCD0
+
+#define UAP_FN_GET_OBJ_MGR_RVA     0x352BBE0
+#define UAP_FN_GET_ROOM_OBJS_RVA   0x352BE50
+#define UAP_FN_OBJ_LIST_COUNT_RVA  0x3E012D0
+#define UAP_FN_OBJ_LIST_AT_RVA     0x3E011D0
+#define UAP_FN_OBJ_IS_ENEMY_RVA    0x3D8CB30
+#define UAP_FN_OBJ_GET_POS_X_RVA   0x3BBFDF0
+#define UAP_FN_OBJ_GET_POS_Y_RVA   0x3BBFEB0
+
+#define UAP_FN_MAP_HAS_DOOR_RVA    0x2F8F7A0
+#define UAP_FN_MAP_DOOR_RECT_RVA   0x2F8D5F0
+#define UAP_FN_OBJ_IN_RECT_RVA     0x2F8E6A0
+
+typedef void *(__fastcall *uap_get_game_mgr_fn)(void);
+typedef int (__fastcall *uap_get_scene_type_fn)(void *gm);
+typedef int (__fastcall *uap_gm_get_my_slot_fn)(void *gm);
+typedef void *(__fastcall *uap_get_local_plr_fn)(void);
+typedef unsigned char (__fastcall *uap_is_my_ctrl_hlp_fn)(void *ch, unsigned char flag);
+typedef unsigned char (__fastcall *uap_plr_is_my_ctrl_fn)(void *ch);
+typedef unsigned char (__fastcall *uap_obj_always_loc_fn)(void *obj);
+typedef int (__fastcall *uap_obj_get_ctrl_slot_fn)(void *obj);
+typedef void (__fastcall *uap_add_party_users_fn)(void *stage, void *users_vec, void *prev_map, void *cur_map, void *arg5, int x, int y);
+typedef void (__fastcall *uap_charac_proc_fn)(void *ch);
+typedef __int64 (__fastcall *uap_noti9_fn)(__int64 a1, __int64 a2, __int64 a3, __int64 a4);
+
+typedef void *(__fastcall *uap_party_get_mem_fn)(void *party, int slot);
+typedef int (__fastcall *uap_party_my_slot_fn)(void *party);
+typedef unsigned char (__fastcall *uap_party_is_synced_fn)(void *party, int max_retries);
+typedef void *(__fastcall *uap_local_get_mem_fn)(void *holder);
+typedef void *(__fastcall *uap_pm_get_charac_fn)(void *pm);
+typedef void *(__fastcall *uap_game_alloc_fn)(size_t sz);
+typedef void (__fastcall *uap_decrypt_int_fn)(const void *enc, int *out_val);
+typedef void (__fastcall *uap_decrypt_mem_fn)(void *ptr, int size, unsigned char key, unsigned char flag);
+typedef void (__fastcall *uap_set_phases_fn)(void *obj, const void *vec);
+
+typedef void *(__fastcall *uap_cinput_ctor_fn)(void *mem);
+typedef void (__fastcall *uap_cinput_set_virt_fn)(void *inp, unsigned char en);
+typedef void (__fastcall *uap_init_inp_bind_fn)(void *ch, void *inp, unsigned char is_virtual);
+typedef void (__fastcall *uap_charac_set_inp_fn)(void *ch, void *inp);
+
+typedef int (__fastcall *uap_skill_get_max_fn)(void *skill);
+typedef void (__fastcall *uap_skill_set_lv_fn)(void *skill, int tab, int lv);
+typedef void *(__fastcall *uap_sm_get_skill_fn)(void *sm, int skill_id);
+typedef const BYTE *(__fastcall *uap_skill_enc_id_fn)(void *skill);
+typedef unsigned char (__fastcall *uap_skill_usable_fn)(void *skill, void *ch, unsigned char flag);
+typedef unsigned char (__fastcall *uap_skill_is_active_fn)(void *skill);
+typedef void (__fastcall *uap_skill_set_1b88_fn)(void *skill, unsigned char en);
+typedef unsigned char (__fastcall *uap_skill_on_cd_fn)(void *skill);
+typedef int (__fastcall *uap_sm_use_skill_fn)(void *sm, int skill_id, void *a3, unsigned char a4, unsigned char a5);
+typedef void (__fastcall *uap_sm_queue_skill_fn)(void *sm, int skill_id);
+
+typedef void *(__fastcall *uap_get_obj_mgr_fn)(void);
+typedef void *(__fastcall *uap_get_room_objs_fn)(void *mgr, void *obj);
+typedef int (__fastcall *uap_obj_list_cnt_fn)(void *list);
+typedef void *(__fastcall *uap_obj_list_at_fn)(void *list, int idx);
+typedef unsigned char (__fastcall *uap_obj_is_enemy_fn)(void *obj, void *other);
+typedef int (__fastcall *uap_obj_get_pos_fn)(void *obj);
+
+typedef unsigned char (__fastcall *uap_map_has_door_fn)(void *map, int dir);
+typedef void *(__fastcall *uap_map_door_rect_fn)(void *map, int dir);
+typedef unsigned char (__fastcall *uap_obj_in_rect_fn)(void *obj, void *rect);
+
+typedef void *(__fastcall *uap_vtbl_get_ptr_fn)(void *obj);
+typedef void *(__fastcall *uap_vtbl_get_skill_fn)(void *ch, int skill_id, int tab);
+typedef void (__fastcall *uap_vtbl_rebuild_fn)(void *ch, unsigned char flag);
+typedef __int64 (__fastcall *uap_vtbl_get_hp_fn)(void *obj);
+typedef void (__fastcall *uap_vtbl_set_hp_fn)(void *obj, __int64 hp, int reason, unsigned char flag);
+typedef int (__fastcall *uap_vtbl_get_mp_fn)(void *obj);
+typedef void (__fastcall *uap_vtbl_set_mp_fn)(void *obj, int mp, unsigned char flag);
+typedef int (__fastcall *uap_vtbl_get_state_fn)(void *obj);
+typedef int (__fastcall *uap_vtbl_get_team_fn)(void *obj);
+typedef unsigned char (__fastcall *uap_vtbl_is_dead_fn)(void *obj);
+typedef void (__fastcall *uap_vtbl_set_pos_fn)(void *obj, int x, int y, unsigned char flag);
+typedef void (__fastcall *uap_vtbl_set_dir_fn)(void *obj, int dir);
+typedef void (__fastcall *uap_vtbl_set_can_move_fn)(void *ch, int axis, int speed, int diag_speed, unsigned char can_move, int accel, unsigned char f7, unsigned char f8);
+typedef int (__fastcall *uap_vtbl_get_dir_fn)(void *ch, int axis);
+typedef int (__fastcall *uap_vtbl_get_stat_fn)(void *ch, int kind);
+typedef void (__fastcall *uap_vtbl_set_int_fn)(void *ch, int val);
+typedef unsigned char (__fastcall *uap_vtbl_bool_fn)(void *obj);
+typedef void (__fastcall *uap_vtbl_void_fn)(void *obj);
+
+// Matches 0x143E803C0 reading 8-byte {int key_code; int pad;} entries between
+// [provider + 0x40] (begin) and [provider + 0x48] (end).
+typedef struct {
+    int key_code;
+    int pad;
+} uap_vkey_entry_t;
 
 typedef struct {
-    int item_id;
-    int reinforce;
-    int slot_override;
-} aip_item_snap_t;
+    BYTE              pad0[0x40];
+    uap_vkey_entry_t *begin;
+    uap_vkey_entry_t *end;
+    uap_vkey_entry_t  entries[UAP_MAX_VKEYS];
+} uap_key_provider_t;
 
 typedef struct {
-    int valid;
-    wchar_t name[64];
-    int level;
-    int actor_id;
-    int grow_type;
-    int second_grow_type;
-    aip_item_snap_t items[AIP_EQUIP_SLOTS];
-} aip_member_snap_t;
+    int                active;
+    int                skills_ready;
+    int                party_slot;
+    int                job;
+    int                level;
+    void              *ch;
+    void              *pm;
+    void              *cinput;
+    void              *stage;
+    void              *cur_map;
+    uap_key_provider_t key_prov;
+    int                vkey_count;
+    int                off_skills[UAP_MAX_SKILLS];
+    int                off_count;
+    int                next_skill_cursor;
+    DWORD              last_skill_tick;
+    DWORD              last_atk_tick;
+    DWORD              last_qr_tick;
+    DWORD              last_tick_log;
+    DWORD              atk_pulse_phase;
+    int                log_budget;
+    int                tick_log_budget;
+    int                sk_diag_logged;
+} uap_slot_t;
 
-typedef struct {
-    void **vtbl;
-    int slot;
-} aip_loading_shim_t;
+static BYTE *g_uap_exe = NULL;
+static volatile LONG g_uap_installed = 0;
+static volatile LONG g_uap_in_dungeon = 0;
+static uap_slot_t g_uap_slots[UAP_MAX_SLOTS];
+// Zero-initialized fallback for [inp + 0xB8] so CInput::Update -> 0x143FF3310 never dereferences NULL.
+static BYTE g_uap_dummy_recorder[0x100];
+// Fallback clock for [inp + 0xE8] so CInput::vE0 (0x144E7E417) never dereferences NULL.
+static BYTE g_uap_dummy_clock[0x40];
+static volatile LONG g_uap_seh_logs = 0;
 
-typedef unsigned char (__fastcall *aip_is_squad_fn)(void *mgr);
-typedef void *(__fastcall *aip_get_squad_ai_fn)(void *mgr, int slot);
-typedef __int64 (__fastcall *aip_noti9_fn)(__int64 a1, __int64 a2, __int64 a3, __int64 a4);
-typedef unsigned char (__fastcall *aip_spawn_ai_fn)(void *dungeon, void *desc, int srcIdx, void *r9, void *arg5, void *arg6);
-typedef void (__fastcall *aip_on_spawned_fn)(void *ai, void *dungeon);
-typedef void *(__fastcall *aip_ai_dtor_fn)(void *ai, unsigned int flags);
+static uap_plr_is_my_ctrl_fn  g_uap_orig_plr_is_ctrl = NULL;
+static uap_add_party_users_fn g_uap_orig_add_party_users = NULL;
+static uap_charac_proc_fn     g_uap_orig_charac_proc = NULL;
+static uap_noti9_fn           g_uap_orig_noti9 = NULL;
+static uap_party_is_synced_fn g_uap_orig_party_sync = NULL;
 
-typedef void *(__fastcall *aip_party_get_mem_fn)(void *party, int slot);
-typedef void *(__fastcall *aip_local_get_mem_fn)(void *holder);
-typedef void *(__fastcall *aip_pm_get_charac_fn)(void *pm);
-typedef void (__fastcall *aip_pm_set_charac_fn)(void *pm, void *ch);
-typedef void (__fastcall *aip_pm_set_name_fn)(void *pm, const void *wstrObj);
-typedef void (__fastcall *aip_pm_get_portrait_fn)(void *pm, int flag);
-typedef void *(__fastcall *aip_pm_ctor_fn)(void *mem, int job);
-typedef void *(__fastcall *aip_game_alloc_fn)(size_t sz);
-typedef void *(__fastcall *aip_set_wstr_fn)(void *wstrObj, const wchar_t *src);
-typedef void (__fastcall *aip_decrypt_int_fn)(const void *enc, int *outVal);
-typedef void (__fastcall *aip_encrypt_int_fn)(const int *inVal, void *enc);
-typedef int (__fastcall *aip_get_job_fn)(void *ch);
-typedef void *(__fastcall *aip_create_item_fn)(int itemId, void *srcOpt, unsigned char flag, int arg4);
-typedef void (__fastcall *aip_ai_set_level_fn)(void *ai, int level);
-typedef void (__fastcall *aip_ai_init_pm_fn)(void *ai);
-typedef void *(__fastcall *aip_get_local_player_fn)(void);
-typedef void (__fastcall *aip_search_target_fn)(void *ai_ctrl);
-typedef void (__fastcall *aip_vtbl_set_master_fn)(void *ai, void *master);
-typedef unsigned char (__fastcall *aip_is_my_control_fn)(void *ai);
-typedef void (__fastcall *aip_load_ai_script_fn)(void *ai, unsigned char bNoAI, unsigned char arg3, unsigned char arg4);
-typedef void (__fastcall *aip_set_phases_fn)(void *obj, const void *vec);
-typedef void (__fastcall *aip_process_ai_fn)(void *ai);
-typedef void (__fastcall *aip_ai_ctrl_reset_fn)(void *ai_ctrl);
-typedef void *(__fastcall *aip_ai_ctrl_get_target_fn)(void *ai_ctrl);
-typedef int (__fastcall *aip_skill_get_max_fn)(void *skill);
-typedef void (__fastcall *aip_skill_set_lv_fn)(void *skill, int tab, int level);
-
-typedef void *(__fastcall *aip_get_obj_mgr_root_fn)(void);
-typedef void *(__fastcall *aip_get_room_obj_list_fn)(void *root, void *obj);
-typedef int (__fastcall *aip_obj_list_count_fn)(void *list);
-typedef void *(__fastcall *aip_obj_list_at_fn)(void *list, int idx);
-typedef unsigned char (__fastcall *aip_obj_is_enemy_fn)(void *obj, void *other);
-typedef unsigned char (__fastcall *aip_obj_is_attacking_fn)(void *obj);
-typedef int (__fastcall *aip_obj_get_pos_fn)(void *obj);
-typedef unsigned char (__fastcall *aip_obj_get_dir_fn)(void *obj);
-typedef unsigned char (__fastcall *aip_ai_try_start_ks_fn)(void *ai, int streamIdx);
-typedef unsigned char (__fastcall *aip_ks_is_on_cd_fn)(void *ks);
-typedef void *(__fastcall *aip_sm_get_skill_fn)(void *skillMgr, int skillId);
-typedef const BYTE *(__fastcall *aip_skill_get_enc_id_fn)(void *skill);
-typedef unsigned char (__fastcall *aip_skill_is_usable_fn)(void *skill, void *ch, unsigned char flag);
-typedef unsigned char (__fastcall *aip_skill_is_on_cd_fn)(void *skill);
-typedef void (__fastcall *aip_sm_queue_skill_fn)(void *skillMgr, int skillId);
-typedef DWORD (__fastcall *aip_timer_elapsed_fn)(void *timer);
-typedef unsigned char (__fastcall *aip_map_contains_obj_fn)(void *map, void *obj);
-typedef void (__fastcall *aip_ai_on_change_room_fn)(void *ai, unsigned char flag);
-typedef unsigned char (__fastcall *aip_timer_is_expired_fn)(void *timer);
-typedef void (__fastcall *aip_timer_reset_fn)(void *timer);
-typedef void (__fastcall *aip_timer_set_en_fn)(void *timer, unsigned char en);
-typedef void (__fastcall *aip_timer_start_fn)(void *timer, int dur, int startOff);
-typedef void (__fastcall *aip_vtbl_set_hp_fn)(void *obj, __int64 hp, int reason, unsigned char flag);
-typedef int (__fastcall *aip_vtbl_get_team_fn)(void *obj);
-typedef unsigned char (__fastcall *aip_vtbl_is_dead_fn)(void *obj);
-
-typedef void *(__fastcall *aip_vtbl_get_item_fn)(void *ch, int slot);
-typedef void *(__fastcall *aip_vtbl_get_enc_fn)(void *obj);
-typedef void *(__fastcall *aip_vtbl_equip_fn)(void *ch, void *item, int slotOverride, int flag, int eqSlot);
-typedef void (__fastcall *aip_vtbl_del_fn)(void *obj, int flags);
-typedef void (__fastcall *aip_vtbl_set_name_fn)(void *ch, const void *wstrObj);
-typedef void (__fastcall *aip_vtbl_rebuild_fn)(void *ch, unsigned char flag);
-typedef void *(__fastcall *aip_vtbl_get_skill_fn)(void *ai, int skillId, int zero);
-typedef void *(__fastcall *aip_vtbl_get_info_fn)(void *ch);
-typedef unsigned char (__fastcall *aip_vtbl_is_type_fn)(void *obj, int typeId);
-typedef int (__fastcall *aip_vtbl_get_state_fn)(void *obj);
-typedef unsigned char (__fastcall *aip_vtbl_is_invinc_fn)(void *obj);
-typedef __int64 (__fastcall *aip_vtbl_get_hp_fn)(void *obj);
-typedef unsigned char (__fastcall *aip_vtbl_can_atk_fn)(void *obj);
-typedef int (__fastcall *aip_vtbl_get_int_fn)(void *obj);
-typedef void *(__fastcall *aip_vtbl_get_ptr_fn)(void *obj);
-typedef void (__fastcall *aip_vtbl_void_fn)(void *obj);
-
-typedef struct {
-    void *ai_ptr;
-    int job;
-    int ks_count;
-    int ks_quick_rebound;
-    int ks_backstep;
-    int ks_def_idx[AIP_MAX_DEF_STREAMS];
-    int ks_def_skill[AIP_MAX_DEF_STREAMS];
-    int ks_def_count;
-    int ks_off_idx[AIP_MAX_OFF_STREAMS];
-    int ks_off_skill[AIP_MAX_OFF_STREAMS];
-    int ks_off_count;
-    __int64 prev_hp;
-    DWORD hurt_until_tick;
-    DWORD last_evade_skill_tick;
-    DWORD last_qr_tick;
-    DWORD evade_move_until_tick;
-    int evade_dest_x;
-    int evade_dest_y;
-    int evade_move_active;
-    DWORD last_smart_skill_tick;
-    int next_off_cursor;
-    int log_budget;
-} aip_tactic_state_t;
-
-static aip_tactic_state_t g_aip_tactic[AIP_MAX_SLOTS];
-
-static BYTE *g_aip_exe = NULL;
-static volatile LONG g_aip_installed = 0;
-static volatile LONG g_aip_ui_active = 0;
-static volatile LONG g_aip_snap_count = 0;
-static volatile LONG g_aip_spawning_slot = -1;
-static LONG g_aip_tick_logs[AIP_MAX_SLOTS];
-static LONG g_aip_room_woken[AIP_MAX_SLOTS];
-
-static aip_member_snap_t g_aip_snap[AIP_MAX_SLOTS];
-static aip_member_snap_t g_aip_cached_snap[AIP_MAX_SLOTS];
-static void *g_aip_live_ai[AIP_MAX_SLOTS];
-static void *g_aip_live_dungeon[AIP_MAX_SLOTS];
-static void *g_aip_loading_pm[AIP_MAX_SLOTS];
-static void *g_aip_cached_pm[AIP_MAX_SLOTS];
-static BYTE g_aip_loading_aiscript[AIP_MAX_SLOTS][0x1520];
-static void *g_aip_loading_vtbl[0x4B0];
-static aip_loading_shim_t g_aip_loading_shim[AIP_MAX_SLOTS];
-
-static aip_noti9_fn g_aip_orig_noti9 = NULL;
-static aip_spawn_ai_fn g_aip_orig_spawn = NULL;
-static aip_on_spawned_fn g_aip_orig_on_spawned = NULL;
-static aip_ai_dtor_fn g_aip_orig_dtor = NULL;
-static aip_is_my_control_fn g_aip_orig_is_my_control = NULL;
-static aip_process_ai_fn g_aip_orig_process_ai = NULL;
-
-static void *__fastcall aip_shim_get_aiscript(void *self)
-{
-    aip_loading_shim_t *s = (aip_loading_shim_t *)self;
-    if (s == NULL || s->slot < 0 || s->slot >= AIP_MAX_SLOTS) {
-        return NULL;
-    }
-    *(void **)(g_aip_loading_aiscript[s->slot] + 0x1510) = g_aip_loading_pm[s->slot];
-    return g_aip_loading_aiscript[s->slot];
-}
-
-static void aip_encrypt_write(BYTE *enc, int plain)
-{
-    aip_encrypt_int_fn fn_enc = (aip_encrypt_int_fn)(g_aip_exe + AIP_FN_ENCRYPT_INT_RVA);
-    int v = plain;
-    fn_enc(&v, enc);
-    *(DWORD *)(enc + 4) = *(DWORD *)enc + (DWORD)v + 0xC4u;
-}
-
-static void aip_encrypt_write_float(BYTE *enc, float val)
-{
-    int bits = 0;
-    memcpy(&bits, &val, sizeof(bits));
-    aip_encrypt_write(enc, bits);
-}
-
-static int aip_decrypt_read(const BYTE *enc)
-{
-    aip_decrypt_int_fn fn_dec = (aip_decrypt_int_fn)(g_aip_exe + AIP_FN_DECRYPT_INT_RVA);
-    int v = 0;
-    fn_dec(enc, &v);
-    return v;
-}
-
-static void aip_log(const char *fmt, ...)
+static void uap_log(const char *fmt, ...)
 {
     if (g_log == NULL) {
         return;
@@ -4820,1552 +4777,940 @@ static void aip_log(const char *fmt, ...)
     LeaveCriticalSection(&g_cs);
 }
 
-static void *aip_get_local_pm(void)
+static int uap_decrypt_read(const BYTE *enc)
 {
-    void *holder = *(void **)(g_aip_exe + AIP_GLOBAL_LOCAL_PARTY_RVA);
+    int v = 0;
+    ((uap_decrypt_int_fn)(g_uap_exe + UAP_FN_DECRYPT_INT_RVA))(enc, &v);
+    return v;
+}
+
+static void uap_read_can_move_flags(void *ch, int *out_x, int *out_y)
+{
+    uap_decrypt_mem_fn fn_dec = (uap_decrypt_mem_fn)(g_uap_exe + UAP_FN_DECRYPT_MEM_RVA);
+    BYTE *px = (BYTE *)ch + 0x58C8;
+    BYTE *py = (BYTE *)ch + 0x58D8;
+    fn_dec(px, 1, 0x14, 1);
+    fn_dec(py, 1, 0x14, 1);
+    if (out_x != NULL) *out_x = (int)(*px);
+    if (out_y != NULL) *out_y = (int)(*py);
+}
+
+static void uap_ensure_walk_enabled(void *ch)
+{
+    if (ch == NULL) {
+        return;
+    }
+    void **vt = *(void ***)ch;
+    int cmx = 0, cmy = 0;
+    uap_read_can_move_flags(ch, &cmx, &cmy);
+    int cur_sx = uap_decrypt_read((const BYTE *)ch + 0x5888);
+    int cur_sy = uap_decrypt_read((const BYTE *)ch + 0x5890);
+    int cur_ms = uap_decrypt_read((const BYTE *)ch + 0x58F0);
+    if (cmx == 0 || cmy == 0 || cur_sx < 240 || cur_sy < 130) {
+        int sx = uap_decrypt_read((const BYTE *)ch + 0x5B84);
+        int dx = uap_decrypt_read((const BYTE *)ch + 0x5B8C);
+        int sy = uap_decrypt_read((const BYTE *)ch + 0x5B94) / 2;
+        int dy = uap_decrypt_read((const BYTE *)ch + 0x5B9C) / 2;
+        if (sx < 280 || sx > 2000) sx = 280;
+        if (dx < 210 || dx > 2000) dx = 210;
+        if (sy < 150 || sy > 2000) sy = 150;
+        if (dy < 115 || dy > 2000) dy = 115;
+        uap_vtbl_set_can_move_fn fn_scm = (uap_vtbl_set_can_move_fn)vt[0x1508 / sizeof(void *)];
+        fn_scm(ch, 0, sx, dx, 1, 0, 0, 0);
+        fn_scm(ch, 1, sy, dy, 1, 0, 0, 0);
+    }
+    if (cur_ms < 1200 || cur_ms > 3000) {
+        ((uap_vtbl_set_int_fn)vt[0x1808 / sizeof(void *)])(ch, 1300);
+    }
+}
+
+static void *uap_get_local_pm(void)
+{
+    void *holder = *(void **)(g_uap_exe + UAP_GLOBAL_LOCAL_PARTY_RVA);
     if (holder == NULL) {
         return NULL;
     }
-    return ((aip_local_get_mem_fn)(g_aip_exe + AIP_FN_LOCAL_GET_MEM_RVA))(holder);
+    return ((uap_local_get_mem_fn)(g_uap_exe + UAP_FN_LOCAL_GET_MEM_RVA))(holder);
 }
 
-// Clears CPartyMember's weak_ptr back to CAICharacter and master pointers so
-// ~CAIScript -> ~CPartyMember does not recursively call 0x143B79EC0(dungeon, ai)
-// and double-free the CAICharacter on dungeon exit.
-static void aip_detach_ai(void *ai)
+static int uap_get_scene_type(void)
 {
-    if (ai == NULL || g_aip_exe == NULL) {
-        return;
-    }
-    __try {
-        BYTE *ai_script = *(BYTE **)((BYTE *)ai + 0x17290);
-        if (ai_script != NULL) {
-            void *pm = *(void **)(ai_script + 0x1510);
-            if (pm != NULL) {
-                ((aip_pm_set_charac_fn)(g_aip_exe + AIP_FN_PM_SET_CHARAC_RVA))(pm, NULL);
-            }
-        }
-        *(void **)((BYTE *)ai + 0x5A50) = NULL;
-        BYTE *ai_ctrl = *(BYTE **)((BYTE *)ai + 0x17660);
-        if (ai_ctrl != NULL) {
-            *(void **)(ai_ctrl + 0x908) = NULL;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
-
-static int aip_count_ai_members(void)
-{
-    int count = 0;
-    __try {
-        void *party = *(void **)(g_aip_exe + AIP_GLOBAL_PARTY_RVA);
-        void *local_pm = aip_get_local_pm();
-        if (party == NULL) {
-            return 0;
-        }
-        aip_party_get_mem_fn fn_get = (aip_party_get_mem_fn)(g_aip_exe + AIP_FN_PARTY_GET_MEM_RVA);
-        for (int i = 0; i < 4; i++) {
-            void *pm = fn_get(party, i);
-            if (pm != NULL && pm != local_pm) {
-                count++;
-            }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    void *gm = ((uap_get_game_mgr_fn)(g_uap_exe + UAP_FN_GET_GAME_MGR_RVA))();
+    if (gm == NULL) {
         return 0;
     }
-    return count;
+    return ((uap_get_scene_type_fn)(g_uap_exe + UAP_FN_GET_SCENE_TYPE_RVA))(gm);
 }
 
-static int aip_find_cached_slot(const wchar_t *name, int fallback_slot)
+static void uap_clear_keys(uap_slot_t *s)
 {
-    if (name != NULL && name[0] != L'\0') {
-        for (int i = 0; i < AIP_MAX_SLOTS; i++) {
-            if (g_aip_cached_snap[i].valid && g_aip_cached_snap[i].actor_id != 0 &&
-                wcscmp(g_aip_cached_snap[i].name, name) == 0) {
-                return i;
-            }
-        }
+    s->vkey_count = 0;
+    s->key_prov.begin = s->key_prov.entries;
+    s->key_prov.end = s->key_prov.entries;
+}
+
+static void uap_press_key(uap_slot_t *s, int vkey)
+{
+    if (s->vkey_count < UAP_MAX_VKEYS) {
+        s->key_prov.entries[s->vkey_count].key_code = vkey;
+        s->key_prov.entries[s->vkey_count].pad = 0;
+        s->vkey_count++;
+        s->key_prov.begin = s->key_prov.entries;
+        s->key_prov.end = &s->key_prov.entries[s->vkey_count];
     }
-    if (fallback_slot >= 0 && fallback_slot < AIP_MAX_SLOTS &&
-        g_aip_cached_snap[fallback_slot].valid && g_aip_cached_snap[fallback_slot].actor_id != 0) {
-        return fallback_slot;
+}
+
+static void uap_wire_virtual_provider(uap_slot_t *s, void *inp)
+{
+    if (inp == NULL) {
+        return;
+    }
+    s->key_prov.begin = s->key_prov.entries;
+    s->key_prov.end = &s->key_prov.entries[s->vkey_count];
+    *(void **)((BYTE *)inp + 0x90) = &s->key_prov;
+    ((BYTE *)inp)[0x98] = 1;
+    ((BYTE *)inp)[0x99] = 1;
+}
+
+static void uap_flush_cinput(uap_slot_t *s)
+{
+    void *inp = s->cinput;
+    if (inp == NULL) {
+        return;
+    }
+    if (*(void **)((BYTE *)inp + 0xB8) == NULL) {
+        *(void **)((BYTE *)inp + 0xB8) = (void *)g_uap_dummy_recorder;
+    }
+    if (*(void **)((BYTE *)inp + 0xE8) == NULL) {
+        *(void **)((BYTE *)inp + 0xE8) = (void *)g_uap_dummy_clock;
+    }
+    if (*(void **)((BYTE *)inp + 0xE8) == (void *)g_uap_dummy_clock) {
+        *(DWORD *)(g_uap_dummy_clock + 0x10) = GetTickCount();
+    }
+    uap_wire_virtual_provider(s, inp);
+    void **ivt = *(void ***)inp;
+    ((uap_vtbl_void_fn)ivt[0x08 / sizeof(void *)])(inp);
+}
+
+static int uap_find_slot_by_ch(void *ch)
+{
+    if (ch == NULL) {
+        return -1;
+    }
+    for (int i = 0; i < UAP_MAX_SLOTS; i++) {
+        if (g_uap_slots[i].active && g_uap_slots[i].ch == ch) {
+            return i;
+        }
     }
     return -1;
 }
 
-static int aip_snapshot_party_members(aip_member_snap_t out_snaps[AIP_MAX_SLOTS], void *out_pms[AIP_MAX_SLOTS])
+static int uap_is_dungeon_ai(void *ch)
 {
-    int count = 0;
-    memset(out_snaps, 0, sizeof(aip_member_snap_t) * AIP_MAX_SLOTS);
-    memset(out_pms, 0, sizeof(void *) * AIP_MAX_SLOTS);
-    __try {
-        void *party = *(void **)(g_aip_exe + AIP_GLOBAL_PARTY_RVA);
-        void *local_pm = aip_get_local_pm();
-        if (party == NULL) {
-            return 0;
-        }
-        aip_party_get_mem_fn fn_get = (aip_party_get_mem_fn)(g_aip_exe + AIP_FN_PARTY_GET_MEM_RVA);
-        aip_pm_get_charac_fn fn_pm_ch = (aip_pm_get_charac_fn)(g_aip_exe + AIP_FN_PM_GET_CHARAC_RVA);
-        aip_pm_set_charac_fn fn_pm_setch = (aip_pm_set_charac_fn)(g_aip_exe + AIP_FN_PM_SET_CHARAC_RVA);
-        aip_pm_get_portrait_fn fn_pm_port = (aip_pm_get_portrait_fn)(g_aip_exe + AIP_FN_PM_GET_PORTRAIT_RVA);
-        aip_pm_ctor_fn fn_pm_ctor = (aip_pm_ctor_fn)(g_aip_exe + AIP_FN_PM_CTOR_RVA);
-        aip_game_alloc_fn fn_alloc = (aip_game_alloc_fn)(g_aip_exe + AIP_FN_GAME_ALLOC_RVA);
-        aip_set_wstr_fn fn_setw = (aip_set_wstr_fn)(g_aip_exe + AIP_FN_SET_WSTR_RVA);
-        aip_get_job_fn fn_job = (aip_get_job_fn)(g_aip_exe + AIP_FN_GET_JOB_RVA);
-
-        for (int i = 0; i < 4 && count < AIP_MAX_SLOTS; i++) {
-            void *pm = fn_get(party, i);
-            if (pm == NULL || pm == local_pm) {
-                continue;
-            }
-            aip_member_snap_t *s = &out_snaps[count];
-            s->valid = 1;
-            const wchar_t *wname = *(const wchar_t **)((BYTE *)pm + 0xD8);
-            if (wname != NULL) {
-                wcsncpy(s->name, wname, 63);
-                s->name[63] = L'\0';
-            }
-            s->level = aip_decrypt_read((const BYTE *)pm + 0xD8 + 0x18);
-            if (s->level <= 0 || s->level > 200) {
-                s->level = 50;
-            }
-            for (int eq = 0; eq < AIP_EQUIP_SLOTS; eq++) {
-                s->items[eq].slot_override = -1;
-            }
-            void *ch = fn_pm_ch(pm);
-            if (ch != NULL) {
-                s->actor_id = fn_job(ch);
-                void **vt = *(void ***)ch;
-                void *info = ((aip_vtbl_get_info_fn)vt[0x1B58 / sizeof(void *)])(ch);
-                if (info != NULL) {
-                    s->grow_type = *(int *)((BYTE *)info + 0x0C);
-                    s->second_grow_type = *(int *)((BYTE *)info + 0x10);
-                }
-                aip_vtbl_get_item_fn fn_getitem = (aip_vtbl_get_item_fn)vt[0x1378 / sizeof(void *)];
-                for (int eq = 0; eq < AIP_EQUIP_SLOTS; eq++) {
-                    void *item = fn_getitem(ch, eq);
-                    if (item == NULL) {
-                        continue;
-                    }
-                    void **ivt = *(void ***)item;
-                    const BYTE *enc_id = (const BYTE *)((aip_vtbl_get_enc_fn)ivt[0x1E8 / sizeof(void *)])(item);
-                    if (enc_id != NULL) {
-                        int iid = aip_decrypt_read(enc_id);
-                        if (iid > 0) {
-                            s->items[eq].item_id = iid;
-                            const BYTE *enc_reinf = (const BYTE *)((aip_vtbl_get_enc_fn)ivt[0x340 / sizeof(void *)])(item);
-                            if (enc_reinf != NULL) {
-                                int rv = aip_decrypt_read(enc_reinf);
-                                if (rv > 0 && rv < 100) {
-                                    s->items[eq].reinforce = rv;
-                                }
-                            }
-                            const BYTE *enc_ov = (const BYTE *)((aip_vtbl_get_enc_fn)ivt[0x368 / sizeof(void *)])(item);
-                            if (enc_ov != NULL) {
-                                s->items[eq].slot_override = aip_decrypt_read(enc_ov);
-                            }
-                        }
-                    }
-                }
-                void *lpm = fn_alloc(0xBF8);
-                if (lpm != NULL) {
-                    lpm = fn_pm_ctor(lpm, s->actor_id);
-                    if (lpm != NULL) {
-                        if (s->name[0] != L'\0') {
-                            fn_setw((BYTE *)lpm + 0xD8, s->name);
-                        }
-                        aip_encrypt_write((BYTE *)lpm + 0xD8 + 0x18, s->level);
-                        fn_pm_setch(lpm, ch);
-                        fn_pm_port(lpm, 0);
-                        *(float *)((BYTE *)lpm + 0x6FC) = 0.0f;
-                        out_pms[count] = lpm;
-                    }
-                }
-                g_aip_cached_snap[count] = *s;
-                g_aip_cached_pm[count] = out_pms[count];
-            } else {
-                int cached = aip_find_cached_slot(s->name, count);
-                if (cached >= 0) {
-                    const aip_member_snap_t *cs = &g_aip_cached_snap[cached];
-                    s->actor_id = cs->actor_id;
-                    s->grow_type = cs->grow_type;
-                    s->second_grow_type = cs->second_grow_type;
-                    memcpy(s->items, cs->items, sizeof(s->items));
-                    if (s->name[0] == L'\0' && cs->name[0] != L'\0') {
-                        wcsncpy(s->name, cs->name, 63);
-                        s->name[63] = L'\0';
-                    }
-                    out_pms[count] = g_aip_cached_pm[cached];
-                    if (out_pms[count] != NULL && s->level > 0) {
-                        aip_encrypt_write((BYTE *)out_pms[count] + 0xD8 + 0x18, s->level);
-                    }
-                }
-            }
-            count++;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        aip_log("ai_party: snapshot SEH exception count=%d\n", count);
-    }
-    return count;
-}
-
-static __int64 __fastcall hook_aip_noti9(__int64 a1, __int64 a2, __int64 a3, __int64 a4)
-{
-    aip_member_snap_t snaps[AIP_MAX_SLOTS];
-    void *pms[AIP_MAX_SLOTS];
-    int before = aip_snapshot_party_members(snaps, pms);
-    __int64 ret = g_aip_orig_noti9(a1, a2, a3, a4);
-    int after = aip_count_ai_members();
-    void *local_pm = NULL;
-    __try {
-        local_pm = aip_get_local_pm();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        local_pm = NULL;
-    }
-
-    if (before > 0 && after == 0 && local_pm != NULL) {
-        for (int i = 0; i < AIP_MAX_SLOTS; i++) {
-            if (g_aip_live_ai[i] != NULL) {
-                void *live = g_aip_live_ai[i];
-                g_aip_live_ai[i] = NULL;
-                g_aip_live_dungeon[i] = NULL;
-                memset(&g_aip_tactic[i], 0, sizeof(g_aip_tactic[i]));
-                aip_detach_ai(live);
-            }
-            g_aip_live_dungeon[i] = NULL;
-            g_aip_snap[i] = snaps[i];
-            g_aip_loading_pm[i] = pms[i];
-            *(void **)(g_aip_loading_aiscript[i] + 0x1510) = pms[i];
-            InterlockedExchange(&g_aip_room_woken[i], 0);
-        }
-        InterlockedExchange(&g_aip_snap_count, before);
-        InterlockedExchange(&g_aip_ui_active, 1);
-        aip_log("ai_party: activated snapshot count=%d s0=(%d,%d) s1=(%d,%d) s2=(%d,%d) pm0=%p\n",
-                before,
-                snaps[0].level, snaps[0].actor_id,
-                snaps[1].level, snaps[1].actor_id,
-                snaps[2].level, snaps[2].actor_id,
-                pms[0]);
-    } else if (before == 0 && after == 0 && local_pm != NULL && g_aip_ui_active) {
-        // Direct dungeon-to-dungeon retry (CMD 72 Option 0): keep snapshot active
-        // and clear previous dungeon live pointers so the next dungeon respawns cleanly.
-        for (int i = 0; i < AIP_MAX_SLOTS; i++) {
-            if (g_aip_live_ai[i] != NULL) {
-                void *live = g_aip_live_ai[i];
-                g_aip_live_ai[i] = NULL;
-                g_aip_live_dungeon[i] = NULL;
-                memset(&g_aip_tactic[i], 0, sizeof(g_aip_tactic[i]));
-                aip_detach_ai(live);
-            }
-            g_aip_live_dungeon[i] = NULL;
-            InterlockedExchange(&g_aip_room_woken[i], 0);
-        }
-        aip_log("ai_party: preserved snapshot across retry (count=%ld)\n", g_aip_snap_count);
-    } else if (after > 0 || local_pm == NULL) {
-        if (g_aip_ui_active) {
-            aip_log("ai_party: deactivated (before=%d after=%d local_pm=%p)\n", before, after, local_pm);
-        }
-        InterlockedExchange(&g_aip_ui_active, 0);
-        for (int i = 0; i < AIP_MAX_SLOTS; i++) {
-            if (g_aip_live_ai[i] != NULL) {
-                void *live = g_aip_live_ai[i];
-                g_aip_live_ai[i] = NULL;
-                g_aip_live_dungeon[i] = NULL;
-                memset(&g_aip_tactic[i], 0, sizeof(g_aip_tactic[i]));
-                aip_detach_ai(live);
-            }
-            g_aip_live_dungeon[i] = NULL;
-            InterlockedExchange(&g_aip_room_woken[i], 0);
-        }
-        if (after > 0 && local_pm != NULL) {
-            // Eagerly refresh cached snapshots & loading PMs for all party members in Town
-            // so Select Another Dungeon (CMD 72 Option 1) and multi-area warps retain slots 0..2.
-            aip_member_snap_t town_snaps[AIP_MAX_SLOTS];
-            void *town_pms[AIP_MAX_SLOTS];
-            int town_cnt = aip_snapshot_party_members(town_snaps, town_pms);
-            for (int i = 0; i < town_cnt && i < AIP_MAX_SLOTS; i++) {
-                if (town_snaps[i].valid && town_snaps[i].actor_id != 0) {
-                    g_aip_cached_snap[i] = town_snaps[i];
-                    if (town_pms[i] != NULL) {
-                        g_aip_cached_pm[i] = town_pms[i];
-                    }
-                }
-            }
-        }
-        if (local_pm == NULL) {
-            memset(g_aip_cached_snap, 0, sizeof(g_aip_cached_snap));
-            memset(g_aip_cached_pm, 0, sizeof(g_aip_cached_pm));
-        }
-    }
-    return ret;
-}
-
-static void aip_ensure_room_ready(void *ai, int call_on_change_room);
-
-static unsigned char __fastcall hook_aip_spawn_ai(void *dungeon, void *desc, int srcIdx, void *r9, void *arg5, void *arg6)
-{
-    LONG prev_slot = g_aip_spawning_slot;
-    int matched = -1;
-    if (srcIdx == 0x2710 && desc != NULL) {
-        __try {
-            if (*(DWORD *)((BYTE *)desc + 0x44) == 0) {
-                int ent = aip_decrypt_read((const BYTE *)desc + 4);
-                if (ent >= AIP_ENTITY_BASE && ent < AIP_ENTITY_BASE + AIP_MAX_SLOTS) {
-                    matched = ent - AIP_ENTITY_BASE;
-                }
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            matched = -1;
-        }
-    }
-    if (matched >= 0) {
-        if (!g_aip_ui_active) {
-            InterlockedExchange(&g_aip_ui_active, 1);
-        }
-        if (matched >= g_aip_snap_count) {
-            InterlockedExchange(&g_aip_snap_count, matched + 1);
-        }
-        if (!g_aip_snap[matched].valid) {
-            if (g_aip_cached_snap[matched].valid) {
-                g_aip_snap[matched] = g_aip_cached_snap[matched];
-                g_aip_loading_pm[matched] = g_aip_cached_pm[matched];
-                *(void **)(g_aip_loading_aiscript[matched] + 0x1510) = g_aip_loading_pm[matched];
-            } else {
-                memset(&g_aip_snap[matched], 0, sizeof(g_aip_snap[matched]));
-                g_aip_snap[matched].valid = 1;
-                g_aip_snap[matched].level = 50;
-            }
-        }
-        if (g_aip_live_ai[matched] != NULL) {
-            if (g_aip_live_dungeon[matched] == dungeon) {
-                void *live = g_aip_live_ai[matched];
-                int in_room = 0;
-                int is_dead = 1;
-                __try {
-                    if (r9 != NULL) {
-                        in_room = (int)((aip_map_contains_obj_fn)(g_aip_exe + AIP_FN_MAP_CONTAINS_OBJ_RVA))(r9, live);
-                    }
-                    void **lvt = *(void ***)live;
-                    is_dead = (int)((aip_vtbl_is_dead_fn)lvt[0x990 / sizeof(void *)])(live);
-                } __except (EXCEPTION_EXECUTE_HANDLER) {
-                    in_room = 0;
-                    is_dead = 1;
-                }
-                if (in_room && !is_dead) {
-                    aip_ensure_room_ready(live, 1);
-                    InterlockedExchange(&g_aip_room_woken[matched], 0);
-                    aip_log("ai_party: keep transferred slot=%d live=%p map=%p\n",
-                            matched, live, r9);
-                    return 1;
-                }
-                aip_log("ai_party: respawn missing/dead slot=%d old=%p map=%p in_room=%d dead=%d\n",
-                        matched, live, r9, in_room, is_dead);
-                g_aip_live_ai[matched] = NULL;
-                g_aip_live_dungeon[matched] = NULL;
-                memset(&g_aip_tactic[matched], 0, sizeof(g_aip_tactic[matched]));
-                aip_detach_ai(live);
-            } else {
-                aip_log("ai_party: new dungeon=%p (prev=%p), replacing slot=%d live=%p\n",
-                        dungeon, g_aip_live_dungeon[matched], matched, g_aip_live_ai[matched]);
-                void *old_ai = g_aip_live_ai[matched];
-                g_aip_live_ai[matched] = NULL;
-                g_aip_live_dungeon[matched] = NULL;
-                memset(&g_aip_tactic[matched], 0, sizeof(g_aip_tactic[matched]));
-                aip_detach_ai(old_ai);
-            }
-        }
-        InterlockedExchange(&g_aip_room_woken[matched], 0);
-        InterlockedExchange(&g_aip_spawning_slot, matched);
-    }
-    unsigned char ok = g_aip_orig_spawn(dungeon, desc, srcIdx, r9, arg5, arg6);
-    if (matched >= 0) {
-        InterlockedExchange(&g_aip_spawning_slot, prev_slot);
-        if (ok && g_aip_live_ai[matched] != NULL) {
-            // PickSpawnPos + SetPosition have now completed; wake AI and recompute target from real pos.
-            __try {
-                void *live = g_aip_live_ai[matched];
-                aip_ensure_room_ready(live, 1);
-                BYTE *ai_ctrl = *(BYTE **)((BYTE *)live + 0x17660);
-                if (ai_ctrl != NULL) {
-                    *(void **)(ai_ctrl + 0x6C8) = NULL;
-                    *(void **)(ai_ctrl + 0x6F8) = NULL;
-                    ((aip_search_target_fn)(g_aip_exe + AIP_FN_AI_SEARCH_TARGET_RVA))(ai_ctrl);
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-            }
-        }
-    }
-    return ok;
-}
-
-static void aip_normalize_combat_stats(void *ai, BYTE *ai_script)
-{
-    *(BYTE *)((BYTE *)ai + 0x17300) = 0;
-    if (ai_script != NULL) {
-        aip_encrypt_write_float(ai_script + 0x1128, 1.0f);
-        aip_encrypt_write_float(ai_script + 0xF98, 1.0f);
-        // Both [ai_script + 0xE28] ([character status rate] for normal dungeons)
-        // and [ai_script + 0xFD8] ([character status rate special]) store 42 encrypted floats.
-        for (int i = 0; i < 42; i++) {
-            float r = (i == 0) ? 3.0f : (i == 1) ? 5.0f : 1.0f;
-            aip_encrypt_write_float(ai_script + 0xE28 + i * 8, r);
-            aip_encrypt_write_float(ai_script + 0xFD8 + i * 8, r);
-        }
-    }
-}
-
-static int aip_scale_all_skills(void *ai, BYTE *ai_script, int ai_level, int grow_type, int second_grow_type)
-{
-    if (ai_script == NULL) {
+    if (!g_uap_in_dungeon || ch == NULL || g_uap_exe == NULL) {
         return 0;
     }
-    void **avt = *(void ***)ai;
-    void *info = ((aip_vtbl_get_info_fn)avt[0x1B58 / sizeof(void *)])(ai);
-    if (info != NULL) {
-        if (grow_type > 0 && *(int *)((BYTE *)info + 0x0C) == 0) {
-            *(int *)((BYTE *)info + 0x0C) = grow_type;
-        }
-        if (second_grow_type > *(int *)((BYTE *)info + 0x10)) {
-            *(int *)((BYTE *)info + 0x10) = second_grow_type;
+    void *lp = ((uap_get_local_plr_fn)(g_uap_exe + UAP_FN_GET_LOCAL_PLR_RVA))();
+    if (ch == lp) {
+        return 0;
+    }
+    int idx = uap_find_slot_by_ch(ch);
+    if (idx < 0) {
+        return 0;
+    }
+    void *inp = *(void **)((BYTE *)ch + 0x14540);
+    return (inp != NULL && inp == g_uap_slots[idx].cinput) ? 1 : 0;
+}
+
+static unsigned char __fastcall hook_uap_is_my_control(void *ch)
+{
+    if (ch == NULL) {
+        return 0;
+    }
+    void *lp = ((uap_get_local_plr_fn)(g_uap_exe + UAP_FN_GET_LOCAL_PLR_RVA))();
+    if (ch == lp) {
+        return 1;
+    }
+    if (uap_is_dungeon_ai(ch)) {
+        return 1;
+    }
+    return ((uap_is_my_ctrl_hlp_fn)(g_uap_exe + UAP_FN_IS_MY_CTRL_HLP_RVA))(ch, 1);
+}
+
+static unsigned char __fastcall hook_uap_plr_is_my_control(void *ch)
+{
+    if (ch != NULL && uap_is_dungeon_ai(ch)) {
+        return 1;
+    }
+    return g_uap_orig_plr_is_ctrl(ch);
+}
+
+static unsigned char __fastcall hook_uap_obj_is_my_control(void *obj)
+{
+    if (obj == NULL) {
+        return 0;
+    }
+    if (((uap_obj_always_loc_fn)(g_uap_exe + UAP_FN_OBJ_ALWAYS_LOC_RVA))(obj) != 0) {
+        return 1;
+    }
+    if (g_uap_in_dungeon != 0) {
+        return 1;
+    }
+    void *gm = ((uap_get_game_mgr_fn)(g_uap_exe + UAP_FN_GET_GAME_MGR_RVA))();
+    int my_slot = (gm != NULL) ? ((uap_gm_get_my_slot_fn)(g_uap_exe + UAP_FN_GM_GET_MY_SLOT_RVA))(gm) : 0;
+    int owner_slot = ((uap_obj_get_ctrl_slot_fn)(g_uap_exe + UAP_FN_OBJ_GET_CTRL_SL_RVA))(obj);
+    return (owner_slot == my_slot) ? 1 : 0;
+}
+
+static void uap_ensure_private_cinput(uap_slot_t *s, void *ch, void *lp)
+{
+    void *lp_rec = NULL;
+    void *lp_clk = NULL;
+    if (lp != NULL) {
+        void *lp_inp = *(void **)((BYTE *)lp + 0x14540);
+        if (lp_inp != NULL) {
+            lp_rec = *(void **)((BYTE *)lp_inp + 0xB8);
+            lp_clk = *(void **)((BYTE *)lp_inp + 0xE8);
         }
     }
-    aip_vtbl_get_skill_fn fn_get_skill = (aip_vtbl_get_skill_fn)avt[0x1DB0 / sizeof(void *)];
-    aip_skill_get_max_fn fn_skill_get_max = (aip_skill_get_max_fn)(g_aip_exe + AIP_FN_SKILL_GET_MAX_LEVEL_RVA);
-    aip_skill_set_lv_fn fn_skill_set_lv = (aip_skill_set_lv_fn)(g_aip_exe + AIP_FN_SKILL_SET_LEVEL_RVA);
-    int leveled = 0;
-    for (int vec_idx = 0; vec_idx < 2; vec_idx++) {
-        size_t base = (vec_idx == 0) ? 0x5B8 : 0x5D8;
-        const int *beg = *(const int **)(ai_script + base);
-        const int *end = *(const int **)(ai_script + base + 8);
-        if (beg == NULL || end < beg) {
+    void *rec = (lp_rec != NULL) ? lp_rec : (void *)g_uap_dummy_recorder;
+    void *clk = (lp_clk != NULL) ? lp_clk : (void *)g_uap_dummy_clock;
+    void *prev_cinput = s->cinput;
+    void *cur = *(void **)((BYTE *)ch + 0x14540);
+    uap_cinput_set_virt_fn fn_set_virt = (uap_cinput_set_virt_fn)(g_uap_exe + UAP_FN_CINPUT_SET_VIRT_RVA);
+    uap_init_inp_bind_fn fn_init_bind = (uap_init_inp_bind_fn)(g_uap_exe + UAP_FN_INIT_INP_BIND_RVA);
+
+    if (cur == NULL) {
+        void *inp = ((uap_game_alloc_fn)(g_uap_exe + UAP_FN_GAME_ALLOC_RVA))(0x108);
+        if (inp == NULL) {
+            return;
+        }
+        memset(inp, 0, 0x108);
+        ((uap_cinput_ctor_fn)(g_uap_exe + UAP_FN_CINPUT_CTOR_RVA))(inp);
+        *(void **)((BYTE *)inp + 0xB8) = rec;
+        *(void **)((BYTE *)inp + 0xE8) = clk;
+        fn_set_virt(inp, 1);
+        fn_init_bind(ch, inp, 1);
+        void **vt = *(void ***)ch;
+        ((uap_charac_set_inp_fn)vt[0x20A0 / sizeof(void *)])(ch, inp);
+        fn_set_virt(inp, 1);
+        s->cinput = inp;
+    } else {
+        s->cinput = cur;
+        if (*(void **)((BYTE *)cur + 0xB8) == NULL) {
+            *(void **)((BYTE *)cur + 0xB8) = rec;
+        }
+        if (*(void **)((BYTE *)cur + 0xE8) == NULL) {
+            *(void **)((BYTE *)cur + 0xE8) = clk;
+        }
+        fn_set_virt(cur, 1);
+        if (cur != prev_cinput) {
+            fn_init_bind(ch, cur, 1);
+        }
+    }
+    uap_wire_virtual_provider(s, s->cinput);
+}
+
+static void uap_scale_and_collect_skills(uap_slot_t *s, void *ch)
+{
+    void **vt = *(void ***)ch;
+    void *sm = ((uap_vtbl_get_ptr_fn)vt[0x2068 / sizeof(void *)])(ch);
+    uap_sm_get_skill_fn fn_sm_get = (uap_sm_get_skill_fn)(g_uap_exe + UAP_FN_SM_GET_SKILL_RVA);
+    uap_vtbl_get_skill_fn fn_get_sk = (uap_vtbl_get_skill_fn)vt[0x1DB0 / sizeof(void *)];
+    uap_skill_get_max_fn fn_max = (uap_skill_get_max_fn)(g_uap_exe + UAP_FN_SKILL_GET_MAX_RVA);
+    uap_skill_set_lv_fn fn_set = (uap_skill_set_lv_fn)(g_uap_exe + UAP_FN_SKILL_SET_LV_RVA);
+    uap_skill_is_active_fn fn_is_active = (uap_skill_is_active_fn)(g_uap_exe + UAP_FN_SKILL_IS_ACTIVE_RVA);
+    uap_skill_set_1b88_fn fn_set_1b88 = (uap_skill_set_1b88_fn)(g_uap_exe + UAP_FN_SKILL_SET_1B88_RVA);
+    int lv = (s->level > 0 && s->level <= 200) ? s->level : 50;
+    s->off_count = 0;
+    s->next_skill_cursor = 0;
+
+    for (int id = 1; id <= 511; id++) {
+        void *sk = fn_get_sk(ch, id, 0);
+        if (sk == NULL) {
             continue;
         }
-        size_t count = (size_t)(end - beg) / 2;
-        if (count > 256) {
-            count = 256;
+        int max_lv = fn_max(sk);
+        if (max_lv <= 0) {
+            max_lv = 1;
         }
-        for (size_t k = 0; k < count; k++) {
-            int skill_id = beg[k * 2];
-            void *sk = fn_get_skill(ai, skill_id, 0);
+        if (max_lv > 60) {
+            max_lv = 60;
+        }
+        int want_lv = (max_lv <= 1) ? 1 : ((max_lv * lv + 99) / 100);
+        if (want_lv < 1) want_lv = 1;
+        if (want_lv > max_lv) want_lv = max_lv;
+        fn_set(sk, 0, want_lv);
+
+        if (id != UAP_SKILL_QUICK_REBOUND && id != UAP_SKILL_BACKSTEP &&
+            fn_is_active(sk) != 0 && ((BYTE *)sk)[0x1D5D] != 0 &&
+            (sm == NULL || fn_sm_get(sm, id) != NULL) &&
+            s->off_count < UAP_MAX_SKILLS) {
+            fn_set_1b88(sk, 1);
+            s->off_skills[s->off_count++] = id;
+        }
+    }
+    if (s->off_count == 0) {
+        for (int id = 1; id <= 511; id++) {
+            if (id == UAP_SKILL_QUICK_REBOUND || id == UAP_SKILL_BACKSTEP) {
+                continue;
+            }
+            void *sk = fn_get_sk(ch, id, 0);
+            if (sk == NULL || fn_is_active(sk) == 0 || ((BYTE *)sk)[0x1D5D] == 0) {
+                continue;
+            }
+            fn_set_1b88(sk, 1);
+            if (s->off_count < UAP_MAX_SKILLS) {
+                s->off_skills[s->off_count++] = id;
+            }
+        }
+    }
+    if (s->off_count == 0) {
+        for (int id = 1; id <= 511; id++) {
+            if (id == UAP_SKILL_QUICK_REBOUND || id == UAP_SKILL_BACKSTEP) {
+                continue;
+            }
+            void *sk = fn_get_sk(ch, id, 0);
             if (sk == NULL) {
                 continue;
             }
-            int max_lv = fn_skill_get_max(sk);
-            if (max_lv <= 0) {
-                max_lv = 1;
+            fn_set_1b88(sk, 1);
+            if (s->off_count < UAP_MAX_SKILLS) {
+                s->off_skills[s->off_count++] = id;
             }
-            if (max_lv > 60) {
-                max_lv = 60;
-            }
-            int want_lv = (max_lv <= 1) ? 1 : ((max_lv * ai_level + 99) / 100);
-            if (want_lv < 1) {
-                want_lv = 1;
-            }
-            if (want_lv > max_lv) {
-                want_lv = max_lv;
-            }
-            fn_skill_set_lv(sk, 0, want_lv);
-            leveled++;
         }
     }
-    static const int univ_evade_skills[2] = { AIP_SKILL_QUICK_REBOUND, AIP_SKILL_BACKSTEP };
-    for (int u = 0; u < 2; u++) {
-        void *sk = fn_get_skill(ai, univ_evade_skills[u], 0);
-        if (sk != NULL) {
-            fn_skill_set_lv(sk, 0, 1);
-            leveled++;
-        }
+    void *qr = fn_get_sk(ch, UAP_SKILL_QUICK_REBOUND, 0);
+    if (qr != NULL) {
+        fn_set(qr, 0, 1);
+        fn_set_1b88(qr, 1);
     }
-    return leveled;
+    void *bs = fn_get_sk(ch, UAP_SKILL_BACKSTEP, 0);
+    if (bs != NULL) fn_set(bs, 0, 1);
+    s->skills_ready = 1;
 }
 
-static int aip_is_defensive_skill(int job, int skill_id)
+static void uap_sync_phases(void *ch, void *lp)
 {
-    switch (job) {
-    case 0:  return (skill_id == 25 || skill_id == 57 || skill_id == 94);
-    case 1:  return (skill_id == 43 || skill_id == 6  || skill_id == 37);
-    case 2:  return (skill_id == 20 || skill_id == 76);
-    case 3:  return (skill_id == 23 || skill_id == 30 || skill_id == 14);
-    case 4:  return (skill_id == 29 || skill_id == 34 || skill_id == 64);
-    case 5:  return (skill_id == 20 || skill_id == 69);
-    case 6:  return (skill_id == 10 || skill_id == 27 || skill_id == 32);
-    case 7:  return (skill_id == 43 || skill_id == 6);
-    case 8:  return (skill_id == 23 || skill_id == 30);
-    case 9:  return (skill_id == 25);
-    case 11: return (skill_id == 25 || skill_id == 17);
-    case 12: return (skill_id == 15 || skill_id == 25);
-    case 13: return (skill_id == 18 || skill_id == 25);
-    case 14: return (skill_id == 29 || skill_id == 25);
-    case 15: return (skill_id == 16 || skill_id == 25);
-    default: return 0;
+    if (ch == NULL || lp == NULL) {
+        return;
+    }
+    BYTE *lp_beg = *(BYTE **)((BYTE *)lp + 0xE20);
+    BYTE *lp_end = *(BYTE **)((BYTE *)lp + 0xE28);
+    if (lp_beg == NULL || lp_end <= lp_beg) {
+        return;
+    }
+    BYTE *ch_beg = *(BYTE **)((BYTE *)ch + 0xE20);
+    BYTE *ch_end = *(BYTE **)((BYTE *)ch + 0xE28);
+    if (ch_beg == NULL || ch_end <= ch_beg || ch_beg[0] != lp_beg[0]) {
+        ((uap_set_phases_fn)(g_uap_exe + UAP_FN_OBJ_SET_PHASES_RVA))(ch, (const BYTE *)lp + 0xE18);
     }
 }
 
-static void aip_tactic_init(int slot, void *ai, BYTE *ai_script)
+static void uap_reset_all_slots(int in_dungeon)
 {
-    aip_tactic_state_t *t = &g_aip_tactic[slot];
-    memset(t, 0, sizeof(*t));
-    t->ai_ptr = ai;
-    t->ks_quick_rebound = -1;
-    t->ks_backstep = -1;
-    t->log_budget = 10;
-    if (ai == NULL || ai_script == NULL) {
-        return;
-    }
-    void **avt = *(void ***)ai;
-    t->job = ((aip_vtbl_get_int_fn)avt[0x10B8 / sizeof(void *)])(ai);
-    void **ks_beg = *(void ***)(ai_script + 0x14D0);
-    void **ks_end = *(void ***)(ai_script + 0x14D8);
-    if (ks_beg == NULL || ks_end < ks_beg) {
-        return;
-    }
-    ptrdiff_t raw_cnt = ks_end - ks_beg;
-    if (raw_cnt > 128) {
-        raw_cnt = 128;
-    }
-    t->ks_count = (int)raw_cnt;
-    for (int i = 0; i < t->ks_count; i++) {
-        BYTE *ks = (BYTE *)ks_beg[i];
-        if (ks == NULL) {
-            continue;
-        }
-        BYTE *step_beg = *(BYTE **)(ks + 0x10);
-        BYTE *step_end = *(BYTE **)(ks + 0x18);
-        if (step_beg == NULL || step_end <= step_beg) {
-            continue;
-        }
-        size_t nbytes = (size_t)(step_end - step_beg);
-        int nsteps = (int)(nbytes / 0xF8);
-        if (nsteps > 16) {
-            nsteps = 16;
-        }
-        int skill_id = 0;
-        for (int s = 0; s < nsteps; s++) {
-            int code = *(int *)(step_beg + (size_t)s * 0xF8);
-            if (code > 0x100) {
-                skill_id = code - 0x100;
-                break;
-            }
-        }
-        if (skill_id == AIP_SKILL_QUICK_REBOUND) {
-            t->ks_quick_rebound = i;
-        } else if (skill_id == AIP_SKILL_BACKSTEP) {
-            t->ks_backstep = i;
-        } else if (skill_id > 0 && aip_is_defensive_skill(t->job, skill_id)) {
-            if (t->ks_def_count < AIP_MAX_DEF_STREAMS) {
-                t->ks_def_idx[t->ks_def_count] = i;
-                t->ks_def_skill[t->ks_def_count] = skill_id;
-                t->ks_def_count++;
-            }
-        } else if (skill_id > 0) {
-            if (t->ks_off_count < AIP_MAX_OFF_STREAMS) {
-                t->ks_off_idx[t->ks_off_count] = i;
-                t->ks_off_skill[t->ks_off_count] = skill_id;
-                t->ks_off_count++;
-            }
-        }
-    }
-}
-
-static void aip_suppress_ks(void *ai, BYTE *ai_script, int ks_idx)
-{
-    if (ai == NULL || ai_script == NULL || ks_idx < 0) {
-        return;
-    }
-    void **ks_beg = *(void ***)(ai_script + 0x14D0);
-    void **ks_end = *(void ***)(ai_script + 0x14D8);
-    if (ks_beg == NULL || ks_end <= ks_beg) {
-        return;
-    }
-    int cnt = (int)(ks_end - ks_beg);
-    if (ks_idx >= cnt) {
-        return;
-    }
-    BYTE *ks = (BYTE *)ks_beg[ks_idx];
-    if (ks == NULL) {
-        return;
-    }
-    DWORD ai_ms = ((aip_timer_elapsed_fn)(g_aip_exe + AIP_FN_TIMER_ELAPSED_RVA))((BYTE *)ai + 0x168);
-    *(DWORD *)(ks + 0xA0) = 60000;
-    *(DWORD *)(ks + 0xA4) = ai_ms;
-    *(BYTE *)(ks + 0xA9) = 0;
-}
-
-static int aip_try_cast_skill(void *ai, BYTE *ai_script, int ks_idx, int skill_id, int allow_down_cast)
-{
-    if (ai == NULL || ai_script == NULL || skill_id <= 0) {
-        return 0;
-    }
-    void **avt = *(void ***)ai;
-    void *skill_mgr = ((aip_vtbl_get_ptr_fn)avt[0x2068 / sizeof(void *)])(ai);
-    if (skill_mgr == NULL) {
-        return 0;
-    }
-    aip_sm_get_skill_fn fn_get_skill = (aip_sm_get_skill_fn)(g_aip_exe + AIP_FN_SM_GET_SKILL_RVA);
-    aip_sm_get_skill_fn fn_get_eff   = (aip_sm_get_skill_fn)(g_aip_exe + AIP_FN_SM_GET_EFF_SKILL_RVA);
-    aip_skill_get_enc_id_fn fn_enc_id = (aip_skill_get_enc_id_fn)(g_aip_exe + AIP_FN_SKILL_GET_ENC_ID_RVA);
-    aip_skill_is_usable_fn fn_usable = (aip_skill_is_usable_fn)(g_aip_exe + AIP_FN_SKILL_IS_USABLE_RVA);
-    aip_skill_is_on_cd_fn fn_on_cd   = (aip_skill_is_on_cd_fn)(g_aip_exe + AIP_FN_SKILL_IS_ON_CD_RVA);
-    aip_ai_try_start_ks_fn fn_start  = (aip_ai_try_start_ks_fn)(g_aip_exe + AIP_FN_AI_TRY_START_KS_RVA);
-    aip_sm_queue_skill_fn fn_queue   = (aip_sm_queue_skill_fn)(g_aip_exe + AIP_FN_SM_QUEUE_SKILL_RVA);
-
-    void **ks_beg = *(void ***)(ai_script + 0x14D0);
-    void **ks_end = *(void ***)(ai_script + 0x14D8);
-    int ks_cnt = (ks_beg != NULL && ks_end > ks_beg) ? (int)(ks_end - ks_beg) : 0;
-
-    // Path A: template provides a CKeyStream for this skill.
-    if (ks_idx >= 0 && ks_idx < ks_cnt && ks_beg[ks_idx] != NULL) {
-        void *sk = fn_get_skill(skill_mgr, skill_id);
-        if (sk != NULL) {
-            if (allow_down_cast) {
-                if (fn_on_cd(sk) != 0) {
-                    return 0;
-                }
-            } else {
-                if (fn_usable(sk, ai, 1) == 0) {
-                    return 0;
+    InterlockedExchange(&g_uap_in_dungeon, in_dungeon ? 1 : 0);
+    for (int i = 0; i < UAP_MAX_SLOTS; i++) {
+        uap_clear_keys(&g_uap_slots[i]);
+        if (!in_dungeon) {
+            void *inp = g_uap_slots[i].cinput;
+            if (inp != NULL) {
+                __try {
+                    *(void **)((BYTE *)inp + 0x90) = NULL;
+                    ((BYTE *)inp)[0x98] = 0;
+                    ((BYTE *)inp)[0x99] = 0;
+                    ((uap_cinput_set_virt_fn)(g_uap_exe + UAP_FN_CINPUT_SET_VIRT_RVA))(inp, 0);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
                 }
             }
-        }
-        BYTE *ks = (BYTE *)ks_beg[ks_idx];
-        *(BYTE *)(ks + 0xA9) = 1;
-        unsigned char ok = fn_start(ai, ks_idx);
-        *(BYTE *)(ks + 0xA9) = 0;
-        if (ok != 0) {
-            return 1;
+            memset(&g_uap_slots[i], 0, sizeof(g_uap_slots[i]));
         }
     }
+}
 
-    // Path B: direct native skill queue (covers professions lacking 46.key / 169.key).
-    void *sk = fn_get_eff(skill_mgr, skill_id);
-    if (sk == NULL) {
-        sk = fn_get_skill(skill_mgr, skill_id);
+static void uap_pre_sync_dungeon_party(void *stage, void *cur_map)
+{
+    __try {
+        void *party = *(void **)(g_uap_exe + UAP_GLOBAL_PARTY_RVA);
+        void *local_pm = uap_get_local_pm();
+        void *lp = ((uap_get_local_plr_fn)(g_uap_exe + UAP_FN_GET_LOCAL_PLR_RVA))();
+        if (party == NULL || local_pm == NULL) {
+            return;
+        }
+        uap_party_get_mem_fn fn_get = (uap_party_get_mem_fn)(g_uap_exe + UAP_FN_PARTY_GET_MEM_RVA);
+        uap_pm_get_charac_fn fn_ch = (uap_pm_get_charac_fn)(g_uap_exe + UAP_FN_PM_GET_CHARAC_RVA);
+        int active_count = 0;
+        for (int pslot = 0; pslot < 4 && active_count < UAP_MAX_SLOTS; pslot++) {
+            void *pm = fn_get(party, pslot);
+            if (pm == NULL || pm == local_pm) {
+                continue;
+            }
+            void *ch = fn_ch(pm);
+            if (ch == NULL || ch == lp) {
+                continue;
+            }
+            uap_slot_t *s = &g_uap_slots[active_count];
+            if (s->ch != ch) {
+                s->skills_ready = 0;
+                s->cinput = NULL;
+            }
+            s->active = 1;
+            s->party_slot = pslot;
+            s->pm = pm;
+            s->ch = ch;
+            s->stage = stage;
+            s->cur_map = cur_map;
+            ((BYTE *)ch)[0x13F63] = 1;
+            ((BYTE *)ch)[0x13F64] = 1;
+            ((BYTE *)ch)[0x16C78] = 0;
+            uap_ensure_private_cinput(s, ch, lp);
+            active_count++;
+        }
+        if (active_count > 0) {
+            InterlockedExchange(&g_uap_in_dungeon, 1);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        uap_log("uap: pre_sync_dungeon_party SEH exception\n");
     }
-    if (sk == NULL) {
+}
+
+static void uap_sync_dungeon_party(void *stage, void *cur_map)
+{
+    __try {
+        void *party = *(void **)(g_uap_exe + UAP_GLOBAL_PARTY_RVA);
+        void *local_pm = uap_get_local_pm();
+        void *lp = ((uap_get_local_plr_fn)(g_uap_exe + UAP_FN_GET_LOCAL_PLR_RVA))();
+        if (party == NULL || local_pm == NULL) {
+            return;
+        }
+        uap_party_get_mem_fn fn_get = (uap_party_get_mem_fn)(g_uap_exe + UAP_FN_PARTY_GET_MEM_RVA);
+        uap_pm_get_charac_fn fn_ch = (uap_pm_get_charac_fn)(g_uap_exe + UAP_FN_PM_GET_CHARAC_RVA);
+        int my_slot = ((uap_party_my_slot_fn)(g_uap_exe + UAP_FN_PARTY_MY_SLOT_RVA))(party);
+
+        int active_count = 0;
+        for (int pslot = 0; pslot < 4 && active_count < UAP_MAX_SLOTS; pslot++) {
+            void *pm = fn_get(party, pslot);
+            if (pm == NULL || pm == local_pm) {
+                continue;
+            }
+            void *ch = fn_ch(pm);
+            if (ch == NULL || ch == lp) {
+                continue;
+            }
+            uap_slot_t *s = &g_uap_slots[active_count];
+            int need_init = (!s->active || s->ch != ch || !s->skills_ready);
+            void **vt = *(void ***)ch;
+            s->active = 1;
+            s->party_slot = pslot;
+            s->pm = pm;
+            s->ch = ch;
+            s->stage = stage;
+            s->cur_map = cur_map;
+            s->job = ((uap_vtbl_get_state_fn)vt[0x10B8 / sizeof(void *)])(ch);
+            s->level = uap_decrypt_read((const BYTE *)pm + 0xD8 + 0x18);
+            if (s->level <= 0 || s->level > 200) {
+                s->level = 50;
+            }
+            s->tick_log_budget = 8;
+            s->log_budget = 12;
+            s->sk_diag_logged = 0;
+
+            ((BYTE *)ch)[0x13F63] = 1;
+            ((BYTE *)ch)[0x13F64] = 1;
+            ((BYTE *)ch)[0x16C78] = 0;
+            uap_ensure_private_cinput(s, ch, lp);
+            uap_sync_phases(ch, lp);
+            ((BYTE *)party)[0x218 + pslot] = 0;
+
+            // Belt-and-suspenders sync for CParty scene/map barrier table (matches 0x143F1BA90).
+            if (my_slot >= 0 && my_slot < 8) {
+                int sc = *(int *)((BYTE *)party + my_slot * 8 + 0x240);
+                int mp = *(int *)((BYTE *)party + my_slot * 8 + 0x244);
+                if (sc != 0) {
+                    *(int *)((BYTE *)party + pslot * 8 + 0x240) = sc;
+                    *(int *)((BYTE *)party + pslot * 8 + 0x244) = mp;
+                    *(int *)((BYTE *)party + 0x2A0) = 0;
+                }
+            }
+
+            if (need_init) {
+                uap_scale_and_collect_skills(s, ch);
+                ((uap_vtbl_rebuild_fn)vt[0x1BB0 / sizeof(void *)])(ch, 1);
+                __int64 max_hp = ((uap_vtbl_get_hp_fn)vt[0x0AF8 / sizeof(void *)])(ch);
+                if (max_hp > 0) {
+                    ((uap_vtbl_set_hp_fn)vt[0x0AE8 / sizeof(void *)])(ch, max_hp, 0, 1);
+                }
+                int max_mp = ((uap_vtbl_get_mp_fn)vt[0x0B08 / sizeof(void *)])(ch);
+                if (max_mp > 0) {
+                    ((uap_vtbl_set_mp_fn)vt[0x12B8 / sizeof(void *)])(ch, max_mp, 1);
+                }
+                s->log_budget = 8;
+                uap_log("uap: init slot=%d pslot=%d ch=%p job=%d lv=%d hp=%lld mp=%d skills=%d inp=%p\n",
+                        active_count, pslot, ch, s->job, s->level, (long long)max_hp, max_mp, s->off_count, s->cinput);
+            }
+            uap_ensure_walk_enabled(ch);
+            active_count++;
+        }
+        for (int k = active_count; k < UAP_MAX_SLOTS; k++) {
+            g_uap_slots[k].active = 0;
+            g_uap_slots[k].ch = NULL;
+            uap_clear_keys(&g_uap_slots[k]);
+        }
+        InterlockedExchange(&g_uap_in_dungeon, active_count > 0 ? 1 : 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        uap_log("uap: sync_dungeon_party SEH exception\n");
+    }
+}
+
+static void __fastcall hook_uap_add_party_users(void *stage, void *users_vec, void *prev_map, void *cur_map, void *arg5, int x, int y)
+{
+    uap_pre_sync_dungeon_party(stage, cur_map);
+    g_uap_orig_add_party_users(stage, users_vec, prev_map, cur_map, arg5, x, y);
+    uap_sync_dungeon_party(stage, cur_map);
+}
+
+static int uap_try_queue_skill(void *ch, int skill_id, int allow_down,
+                               int *c_null, int *c_d5d, int *c_unuse, int *c_execfail)
+{
+    if (ch == NULL || skill_id <= 0) {
+        if (c_null != NULL) (*c_null)++;
         return 0;
     }
-    if (allow_down_cast) {
-        if (fn_on_cd(sk) != 0) {
+    void **vt = *(void ***)ch;
+    void *sm = ((uap_vtbl_get_ptr_fn)vt[0x2068 / sizeof(void *)])(ch);
+    if (sm == NULL) {
+        if (c_null != NULL) (*c_null)++;
+        return 0;
+    }
+    uap_sm_get_skill_fn fn_get = (uap_sm_get_skill_fn)(g_uap_exe + UAP_FN_SM_GET_SKILL_RVA);
+    uap_vtbl_get_skill_fn fn_get_sk = (uap_vtbl_get_skill_fn)vt[0x1DB0 / sizeof(void *)];
+    uap_skill_enc_id_fn fn_eid = (uap_skill_enc_id_fn)(g_uap_exe + UAP_FN_SKILL_ENC_ID_RVA);
+    uap_skill_usable_fn fn_use = (uap_skill_usable_fn)(g_uap_exe + UAP_FN_SKILL_IS_USABLE_RVA);
+    uap_skill_on_cd_fn  fn_cd  = (uap_skill_on_cd_fn)(g_uap_exe + UAP_FN_SKILL_IS_ON_CD_RVA);
+    uap_sm_use_skill_fn fn_exec = (uap_sm_use_skill_fn)(g_uap_exe + UAP_FN_SM_USE_SKILL_RVA);
+
+    void *sk = fn_get(sm, skill_id);
+    if (sk == NULL) {
+        sk = fn_get_sk(ch, skill_id, 0);
+    }
+    if (sk == NULL) {
+        if (c_null != NULL) (*c_null)++;
+        return 0;
+    }
+    if (((BYTE *)sk)[0x1D5D] == 0) {
+        if (c_d5d != NULL) (*c_d5d)++;
+        return 0;
+    }
+    if (allow_down) {
+        if (fn_cd(sk) != 0) {
+            if (c_unuse != NULL) (*c_unuse)++;
             return 0;
         }
     } else {
-        if (fn_usable(sk, ai, 1) == 0) {
+        ((uap_skill_set_1b88_fn)(g_uap_exe + UAP_FN_SKILL_SET_1B88_RVA))(sk, 1);
+        if (fn_use(sk, ch, 1) == 0) {
+            if (c_unuse != NULL) (*c_unuse)++;
             return 0;
         }
     }
-    const BYTE *enc_id = fn_enc_id(sk);
-    int eff_id = (enc_id != NULL) ? aip_decrypt_read(enc_id) : skill_id;
+    const BYTE *enc = fn_eid(sk);
+    int eff_id = (enc != NULL) ? uap_decrypt_read(enc) : skill_id;
     if (eff_id <= 0 || eff_id >= 10000) {
         eff_id = skill_id;
     }
-    *(void **)(ai_script + 0x14F0) = NULL;
-    void *inp = ((aip_vtbl_get_ptr_fn)avt[0x2060 / sizeof(void *)])(ai);
-    if (inp != NULL) {
-        void **ivt = *(void ***)inp;
-        ((aip_vtbl_void_fn)ivt[0x30 / sizeof(void *)])(inp);
+    int res = fn_exec(sm, eff_id, NULL, 0, 1);
+    if (res == -1) {
+        if (c_execfail != NULL) (*c_execfail)++;
+        return 0;
     }
-    fn_queue(skill_mgr, eff_id);
     return 1;
 }
 
-typedef struct {
-    int x;
-    int y;
-    int rx;
-    int ry;
-    int is_passive;
-} aip_threat_t;
-
-static void aip_tactic_tick(int slot, void *ai, void *local_player, BYTE *ai_script, BYTE *ai_ctrl)
+static void uap_ai_tick(uap_slot_t *s, void *ch)
 {
-    if (ai == NULL || ai_script == NULL || ai_ctrl == NULL) {
+    void *lp = ((uap_get_local_plr_fn)(g_uap_exe + UAP_FN_GET_LOCAL_PLR_RVA))();
+    if (lp == NULL || ch == lp) {
         return;
     }
-    aip_tactic_state_t *t = &g_aip_tactic[slot];
-    if (t->ai_ptr != ai) {
-        aip_tactic_init(slot, ai, ai_script);
+    uap_clear_keys(s);
+    ((BYTE *)ch)[0x13F63] = 1;
+    ((BYTE *)ch)[0x13F64] = 1;
+    ((BYTE *)ch)[0x16C78] = 0;
+    if (s->cinput == NULL || *(void **)((BYTE *)ch + 0x14540) != s->cinput) {
+        uap_ensure_private_cinput(s, ch, lp);
+    } else {
+        uap_wire_virtual_provider(s, s->cinput);
     }
 
-    // Suppress random auto_*.ai triggers on Quick Rebound, Backstep, and defensive streams.
-    aip_suppress_ks(ai, ai_script, t->ks_quick_rebound);
-    aip_suppress_ks(ai, ai_script, t->ks_backstep);
-    for (int k = 0; k < t->ks_def_count; k++) {
-        aip_suppress_ks(ai, ai_script, t->ks_def_idx[k]);
+    void **vt = *(void ***)ch;
+    int dead = (int)((uap_vtbl_is_dead_fn)vt[0x0990 / sizeof(void *)])(ch);
+    int state = ((uap_vtbl_get_state_fn)vt[0x0218 / sizeof(void *)])(ch);
+    __int64 hp = ((uap_vtbl_get_hp_fn)vt[0x0AF0 / sizeof(void *)])(ch);
+    if (dead || state == UAP_STATE_DIE || hp <= 0) {
+        uap_flush_cinput(s);
+        return;
     }
-
-    void **avt = *(void ***)ai;
-    aip_vtbl_get_state_fn fn_get_state = (aip_vtbl_get_state_fn)avt[0x0218 / sizeof(void *)];
-    aip_vtbl_get_hp_fn fn_get_hp       = (aip_vtbl_get_hp_fn)avt[0x0AF0 / sizeof(void *)];
-    aip_vtbl_get_hp_fn fn_get_max_hp   = (aip_vtbl_get_hp_fn)avt[0x0AF8 / sizeof(void *)];
-
-    aip_get_obj_mgr_root_fn fn_root     = (aip_get_obj_mgr_root_fn)(g_aip_exe + AIP_FN_GET_OBJ_MGR_ROOT_RVA);
-    aip_get_room_obj_list_fn fn_list    = (aip_get_room_obj_list_fn)(g_aip_exe + AIP_FN_GET_ROOM_OBJ_LIST_RVA);
-    aip_obj_list_count_fn fn_cnt        = (aip_obj_list_count_fn)(g_aip_exe + AIP_FN_OBJ_LIST_COUNT_RVA);
-    aip_obj_list_at_fn fn_at            = (aip_obj_list_at_fn)(g_aip_exe + AIP_FN_OBJ_LIST_AT_RVA);
-    aip_obj_is_enemy_fn fn_is_enemy     = (aip_obj_is_enemy_fn)(g_aip_exe + AIP_FN_OBJ_IS_ENEMY_RVA);
-    aip_obj_is_attacking_fn fn_is_atk   = (aip_obj_is_attacking_fn)(g_aip_exe + AIP_FN_OBJ_IS_ATTACKING_RVA);
-    aip_obj_get_pos_fn fn_get_x         = (aip_obj_get_pos_fn)(g_aip_exe + AIP_FN_OBJ_GET_POS_X_RVA);
-    aip_obj_get_pos_fn fn_get_y         = (aip_obj_get_pos_fn)(g_aip_exe + AIP_FN_OBJ_GET_POS_Y_RVA);
-    aip_obj_get_dir_fn fn_get_dir       = (aip_obj_get_dir_fn)(g_aip_exe + AIP_FN_OBJ_GET_DIR_RVA);
-
-    DWORD now = GetTickCount();
-    int state = fn_get_state(ai);
-    __int64 hp = fn_get_hp(ai);
-    __int64 max_hp = fn_get_max_hp(ai);
-
-    if (state == AIP_STATE_DIE || hp <= 0) {
-        if (t->evade_move_active) {
-            *(BYTE *)(ai_ctrl + 0x10) = 0;
-            t->evade_move_active = 0;
+    {
+        int cur_ms = uap_decrypt_read((const BYTE *)ch + 0x58F0);
+        if (cur_ms > 0 && cur_ms < 950) {
+            ((uap_vtbl_set_int_fn)vt[0x1808 / sizeof(void *)])(ch, 1250);
         }
-        return;
     }
-    if (t->prev_hp > 0 && hp < t->prev_hp) {
-        t->hurt_until_tick = now + 1200;
+    if (state == UAP_STATE_STAND || state == UAP_STATE_MOVE) {
+        uap_ensure_walk_enabled(ch);
     }
-    t->prev_hp = hp;
 
-    int ai_x = fn_get_x(ai);
-    int ai_y = fn_get_y(ai);
+    uap_sync_phases(ch, lp);
+    void *party = *(void **)(g_uap_exe + UAP_GLOBAL_PARTY_RVA);
+    if (party != NULL && s->party_slot >= 0 && s->party_slot < 8) {
+        ((BYTE *)party)[0x218 + s->party_slot] = 0;
+    }
+    int max_mp = ((uap_vtbl_get_mp_fn)vt[0x0B08 / sizeof(void *)])(ch);
+    int cur_mp = ((uap_vtbl_get_mp_fn)vt[0x0B00 / sizeof(void *)])(ch);
+    if (max_mp > 0 && cur_mp * 4 < max_mp) {
+        ((uap_vtbl_set_mp_fn)vt[0x12B8 / sizeof(void *)])(ch, max_mp, 1);
+    }
 
-    aip_threat_t threats[16];
-    int threat_count = 0;
-    int imminent_count = 0;
-    int passive_hazard_count = 0;
-    int boss_mechanic_active = 0;
-    int boss_x = 0, boss_y = 0;
-    int near_dist_sq = 0x7FFFFFFF;
-    int near_x = ai_x;
-    int near_is_passive = 0;
+    uap_obj_get_pos_fn fn_x = (uap_obj_get_pos_fn)(g_uap_exe + UAP_FN_OBJ_GET_POS_X_RVA);
+    uap_obj_get_pos_fn fn_y = (uap_obj_get_pos_fn)(g_uap_exe + UAP_FN_OBJ_GET_POS_Y_RVA);
+    int ax = fn_x(ch);
+    int ay = fn_y(ch);
 
-    void *root = fn_root();
+    // Find nearest living enemy in the current room.
+    void *best = NULL;
+    int best_d2 = 0x7FFFFFFF;
+    int best_x = 0, best_y = 0;
+    void *root = ((uap_get_obj_mgr_fn)(g_uap_exe + UAP_FN_GET_OBJ_MGR_RVA))();
     if (root != NULL) {
-        void *obj_list = fn_list(root, ai);
-        if (obj_list != NULL) {
-            int cnt = fn_cnt(obj_list);
-            if (cnt > 256) {
-                cnt = 256;
-            }
-            for (int idx = 0; idx < cnt; idx++) {
-                void *obj = fn_at(obj_list, idx);
-                if (obj == NULL || obj == ai || obj == local_player) {
+        void *list = ((uap_get_room_objs_fn)(g_uap_exe + UAP_FN_GET_ROOM_OBJS_RVA))(root, ch);
+        if (list != NULL) {
+            int cnt = ((uap_obj_list_cnt_fn)(g_uap_exe + UAP_FN_OBJ_LIST_COUNT_RVA))(list);
+            uap_obj_list_at_fn fn_at = (uap_obj_list_at_fn)(g_uap_exe + UAP_FN_OBJ_LIST_AT_RVA);
+            uap_obj_is_enemy_fn fn_enemy = (uap_obj_is_enemy_fn)(g_uap_exe + UAP_FN_OBJ_IS_ENEMY_RVA);
+            for (int i = 0; i < cnt; i++) {
+                void *obj = fn_at(list, i);
+                if (obj == NULL || obj == ch || obj == lp) {
                     continue;
                 }
-                if (fn_is_enemy(obj, ai) == 0) {
+                if (!fn_enemy(ch, obj)) {
                     continue;
                 }
                 void **ovt = *(void ***)obj;
-                if (ovt == NULL) {
+                if (((uap_vtbl_is_dead_fn)ovt[0x0990 / sizeof(void *)])(obj)) {
                     continue;
                 }
-                int ox = fn_get_x(obj);
-                int oy = fn_get_y(obj);
-                int dx = ai_x - ox;
-                int dy = ai_y - oy;
-                int adx = (dx < 0) ? -dx : dx;
-                int ady = (dy < 0) ? -dy : dy;
-                unsigned char is_active = ((aip_vtbl_is_type_fn)ovt[0x0080 / sizeof(void *)])(obj, 0x11);
-                unsigned char is_atk = fn_is_atk(obj);
-
-                if (!is_active) {
-                    unsigned char can_atk = ((aip_vtbl_can_atk_fn)ovt[0x0CF0 / sizeof(void *)])(obj);
-                    if (is_atk == 0 && can_atk == 0) {
-                        continue;
-                    }
-                    if (adx <= 260 && ady <= 115) {
-                        if (threat_count < 16) {
-                            threats[threat_count].x = ox;
-                            threats[threat_count].y = oy;
-                            threats[threat_count].rx = 220;
-                            threats[threat_count].ry = 100;
-                            threats[threat_count].is_passive = 1;
-                            threat_count++;
-                        }
-                        passive_hazard_count++;
-                        if (adx <= 185 && ady <= 85) {
-                            imminent_count++;
-                        }
-                        int dsq = adx * adx + ady * ady;
-                        if (dsq < near_dist_sq) {
-                            near_dist_sq = dsq;
-                            near_x = ox;
-                            near_is_passive = 1;
-                        }
-                    }
-                } else {
-                    int ost = ((aip_vtbl_get_state_fn)ovt[0x0218 / sizeof(void *)])(obj);
-                    __int64 ohp = ((aip_vtbl_get_hp_fn)ovt[0x0AF0 / sizeof(void *)])(obj);
-                    if (ost == AIP_STATE_DIE || ohp <= 0) {
-                        continue;
-                    }
-                    __int64 omax = ((aip_vtbl_get_hp_fn)ovt[0x0AF8 / sizeof(void *)])(obj);
-                    int is_boss = (max_hp > 0 && omax >= max_hp * 2);
-                    if (is_boss && adx <= 600) {
-                        if (((aip_vtbl_is_invinc_fn)ovt[0x0418 / sizeof(void *)])(obj) != 0) {
-                            boss_mechanic_active = 1;
-                            boss_x = ox;
-                            boss_y = oy;
-                        }
-                    }
-                    if (is_atk != 0) {
-                        unsigned char odir = fn_get_dir(obj);
-                        int facing_threat = (odir == 0) ? (dx <= 60) : (dx >= -60);
-                        if (!facing_threat && adx > 125) {
-                            continue;
-                        }
-                        int env_x = is_boss ? 360 : 260;
-                        int env_y = is_boss ? 130 : 95;
-                        int imm_x = is_boss ? 250 : 195;
-                        int imm_y = is_boss ? 105 : 82;
-                        if (adx <= env_x && ady <= env_y) {
-                            if (threat_count < 16) {
-                                threats[threat_count].x = ox;
-                                threats[threat_count].y = oy;
-                                threats[threat_count].rx = is_boss ? 280 : 210;
-                                threats[threat_count].ry = is_boss ? 115 : 88;
-                                threats[threat_count].is_passive = 0;
-                                threat_count++;
-                            }
-                            if (adx <= imm_x && ady <= imm_y) {
-                                imminent_count++;
-                            }
-                            int dsq = adx * adx + ady * ady;
-                            if (dsq < near_dist_sq) {
-                                near_dist_sq = dsq;
-                                near_x = ox;
-                                near_is_passive = 0;
-                            }
-                        }
-                    }
+                if (((uap_vtbl_get_team_fn)ovt[0x0988 / sizeof(void *)])(obj) == 0) {
+                    continue;
+                }
+                if (((uap_vtbl_get_hp_fn)ovt[0x0AF0 / sizeof(void *)])(obj) <= 0) {
+                    continue;
+                }
+                int ex = fn_x(obj);
+                int ey = fn_y(obj);
+                int dx = ex - ax;
+                int dy = ey - ay;
+                int d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best = obj;
+                    best_x = ex;
+                    best_y = ey;
                 }
             }
         }
     }
 
-    (void)boss_x;
-    (void)boss_y;
-    (void)near_is_passive;
+    DWORD now = GetTickCount();
+    int cast_ok = 0;
+    int log_dx = 0, log_dy = 0;
 
-    // P1: Quick Rebound (skill 46) when knocked down under threat or after damage.
-    if (state == AIP_STATE_DOWN &&
-        (threat_count > 0 || (int)(t->hurt_until_tick - now) > 0) &&
-        (now - t->last_qr_tick >= 1500)) {
-        if (aip_try_cast_skill(ai, ai_script, t->ks_quick_rebound, AIP_SKILL_QUICK_REBOUND, 1)) {
-            t->last_qr_tick = now;
-            if (t->log_budget > 0) {
-                t->log_budget--;
-                aip_log("ai_party: tact slot=%d P1 QuickRebound st=%d threats=%d\n", slot, state, threat_count);
-            }
-            return;
-        }
-    }
-
-    // P2: Instant defensive/evade skill -> Backstep (169).
-    if ((imminent_count > 0 || (state == AIP_STATE_DAMAGE && threat_count > 0)) &&
-        state != AIP_STATE_DOWN && state != AIP_STATE_DIE &&
-        state != AIP_STATE_JUMP && state != AIP_STATE_HOLD &&
-        state != AIP_STATE_QUICK_STAND &&
-        (now - t->last_evade_skill_tick >= 1400)) {
-        for (int k = 0; k < t->ks_def_count; k++) {
-            if (aip_try_cast_skill(ai, ai_script, t->ks_def_idx[k], t->ks_def_skill[k], 0)) {
-                t->last_evade_skill_tick = now;
-                if (t->log_budget > 0) {
-                    t->log_budget--;
-                    aip_log("ai_party: tact slot=%d P2 DefSkill=%d st=%d imm=%d\n",
-                            slot, t->ks_def_skill[k], state, imminent_count);
-                }
+    if (best != NULL) {
+        if (state == UAP_STATE_DOWN && (now - s->last_qr_tick) >= 1200) {
+            if (uap_try_queue_skill(ch, UAP_SKILL_QUICK_REBOUND, 1, NULL, NULL, NULL, NULL)) {
+                s->last_qr_tick = now;
+                uap_clear_keys(s);
+                uap_flush_cinput(s);
                 return;
             }
         }
-        if (state == AIP_STATE_STAND || state == AIP_STATE_MOVE || state == AIP_STATE_ATTACK) {
-            if (aip_try_cast_skill(ai, ai_script, t->ks_backstep, AIP_SKILL_BACKSTEP, 0)) {
-                t->last_evade_skill_tick = now;
-                if (t->log_budget > 0) {
-                    t->log_budget--;
-                    aip_log("ai_party: tact slot=%d P2 Backstep st=%d imm=%d pas=%d\n",
-                            slot, state, imminent_count, passive_hazard_count);
+        int dx = best_x - ax;
+        int dy = best_y - ay;
+        log_dx = dx;
+        log_dy = dy;
+        int adx = (dx < 0) ? -dx : dx;
+        int ady = (dy < 0) ? -dy : dy;
+
+        if (adx > 65) {
+            uap_press_key(s, (dx > 0) ? UAP_VKEY_RIGHT : UAP_VKEY_LEFT);
+        }
+        if (ady > 26) {
+            uap_press_key(s, (dy > 0) ? UAP_VKEY_DOWN : UAP_VKEY_UP);
+        }
+
+        if (adx <= 340 && ady <= 115 &&
+            (state == UAP_STATE_STAND || state == UAP_STATE_MOVE || state == UAP_STATE_ATTACK || state == 13)) {
+            if (s->off_count > 0 && (now - s->last_skill_tick) >= 180) {
+                int c_null = 0, c_d5d = 0, c_unuse = 0, c_execfail = 0;
+                ((uap_vtbl_set_dir_fn)vt[0x02C0 / sizeof(void *)])(ch, (dx >= 0) ? 1 : 0);
+                for (int k = 0; k < s->off_count; k++) {
+                    int idx = (s->next_skill_cursor + k) % s->off_count;
+                    int sid = s->off_skills[idx];
+                    if (uap_try_queue_skill(ch, sid, 0, &c_null, &c_d5d, &c_unuse, &c_execfail)) {
+                        s->next_skill_cursor = (idx + 1) % s->off_count;
+                        s->last_skill_tick = now;
+                        cast_ok = 1;
+                        uap_clear_keys(s);
+                        if (s->log_budget > 0) {
+                            s->log_budget--;
+                            uap_log("uap: cast pslot=%d ch=%p sid=%d dist=(%d,%d) hp=%lld\n",
+                                    s->party_slot, ch, sid, dx, dy, (long long)hp);
+                        }
+                        break;
+                    }
                 }
-                if (passive_hazard_count == 0) {
+                if (!cast_ok && !s->sk_diag_logged) {
+                    s->sk_diag_logged = 1;
+                    uap_log("uap: skdiag pslot=%d st=%d off=%d null=%d d5d=%d unuse=%d execfail=%d\n",
+                            s->party_slot, state, s->off_count, c_null, c_d5d, c_unuse, c_execfail);
+                }
+            }
+            if (!cast_ok && adx <= 160 && ady <= 60) {
+                ((uap_vtbl_set_dir_fn)vt[0x02C0 / sizeof(void *)])(ch, (dx >= 0) ? 1 : 0);
+                if ((now - s->last_atk_tick) >= 45) {
+                    s->last_atk_tick = now;
+                    s->atk_pulse_phase ^= 1u;
+                }
+                if (s->atk_pulse_phase) {
+                    uap_press_key(s, UAP_VKEY_ATTACK);
+                }
+            }
+        }
+    } else {
+        // Room cleared: follow LocalPlayer, and snap into open door rect immediately when LocalPlayer enters one.
+        int lpx = fn_x(lp);
+        int lpy = fn_y(lp);
+        void *cur_map = s->cur_map;
+        if (s->stage != NULL) {
+            void *live_map = *(void **)((BYTE *)s->stage + 0xC0);
+            if (live_map != NULL) {
+                cur_map = live_map;
+            }
+        }
+        if (cur_map != NULL) {
+            uap_map_has_door_fn fn_has_door = (uap_map_has_door_fn)(g_uap_exe + UAP_FN_MAP_HAS_DOOR_RVA);
+            uap_map_door_rect_fn fn_rect = (uap_map_door_rect_fn)(g_uap_exe + UAP_FN_MAP_DOOR_RECT_RVA);
+            uap_obj_in_rect_fn fn_in = (uap_obj_in_rect_fn)(g_uap_exe + UAP_FN_OBJ_IN_RECT_RVA);
+            for (int dir = 0; dir < 5; dir++) {
+                if (!fn_has_door(cur_map, dir)) continue;
+                void *rect = fn_rect(cur_map, dir);
+                if (rect == NULL) continue;
+                if (fn_in(lp, rect) && !fn_in(ch, rect)) {
+                    ((uap_vtbl_set_pos_fn)vt[0x01C0 / sizeof(void *)])(ch, lpx, lpy, 0);
+                    uap_flush_cinput(s);
                     return;
                 }
             }
         }
-    }
-
-    // P3: Y-axis sidestep evasion & boss-mechanic safe-zone follow.
-    if (t->evade_move_active) {
-        if ((int)(now - t->evade_move_until_tick) >= 0 ||
-            (threat_count == 0 && !boss_mechanic_active) ||
-            *(BYTE *)(ai_ctrl + 0x10) == 0) {
-            *(BYTE *)(ai_ctrl + 0x10) = 0;
-            t->evade_move_active = 0;
+        int dx = lpx - ax;
+        int dy = lpy - ay;
+        log_dx = dx;
+        log_dy = dy;
+        int adx = (dx < 0) ? -dx : dx;
+        int ady = (dy < 0) ? -dy : dy;
+        if (adx > 90) {
+            uap_press_key(s, (dx > 0) ? UAP_VKEY_RIGHT : UAP_VKEY_LEFT);
+        }
+        if (ady > 40) {
+            uap_press_key(s, (dy > 0) ? UAP_VKEY_DOWN : UAP_VKEY_UP);
         }
     }
-    if (threat_count > 0 || boss_mechanic_active) {
-        if (t->evade_move_active) {
-            int dest_unsafe = 0;
-            for (int i = 0; i < threat_count; i++) {
-                int ddx = t->evade_dest_x - threats[i].x;
-                int ddy = t->evade_dest_y - threats[i].y;
-                if (ddx < 0) ddx = -ddx;
-                if (ddy < 0) ddy = -ddy;
-                if (ddx < threats[i].rx && ddy < threats[i].ry) {
-                    dest_unsafe = 1;
+
+    uap_flush_cinput(s);
+
+    if (s->tick_log_budget > 0 && (now - s->last_tick_log) >= 350) {
+        s->last_tick_log = now;
+        s->tick_log_budget--;
+        int inpcnt = 0;
+        if (s->cinput != NULL) {
+            BYTE *b = *(BYTE **)((BYTE *)s->cinput + 0x28);
+            BYTE *e = *(BYTE **)((BYTE *)s->cinput + 0x30);
+            if (b != NULL && e >= b) {
+                inpcnt = (int)((e - b) / 0x18);
+            }
+        }
+        int cmx = 0, cmy = 0;
+        uap_read_can_move_flags(ch, &cmx, &cmy);
+        int dirx = ((uap_vtbl_get_dir_fn)vt[0x1CE0 / sizeof(void *)])(ch, 0);
+        int diry = ((uap_vtbl_get_dir_fn)vt[0x1CE0 / sizeof(void *)])(ch, 1);
+        int ms = uap_decrypt_read((const BYTE *)ch + 0x58F0);
+        int sx = uap_decrypt_read((const BYTE *)ch + 0x5888);
+        int sy = uap_decrypt_read((const BYTE *)ch + 0x5890);
+        int aspd = ((uap_vtbl_get_stat_fn)vt[0x1800 / sizeof(void *)])(ch, 2);
+        uap_log("uap: tick pslot=%d st=%d pos=(%d,%d) enemy=%p dist=(%d,%d) vk=%d ic=%d cm=(%d,%d) dir=(%d,%d) ms=%d sx=%d sy=%d aspd=%d cast=%d\n",
+                s->party_slot, state, ax, ay, best, log_dx, log_dy, s->vkey_count, inpcnt, cmx, cmy, dirx, diry, ms, sx, sy, aspd, cast_ok);
+    }
+}
+
+static void __fastcall hook_uap_charac_proc(void *ch)
+{
+    if (g_uap_in_dungeon && ch != NULL) {
+        int idx = uap_find_slot_by_ch(ch);
+        if (idx >= 0) {
+            int scene = uap_get_scene_type();
+            if (scene == 3) {
+                __try {
+                    uap_ai_tick(&g_uap_slots[idx], ch);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    if (InterlockedIncrement(&g_uap_seh_logs) <= 12) {
+                        uap_log("uap: ai_tick SEH exception pslot=%d code=0x%08lX\n",
+                                g_uap_slots[idx].party_slot, (unsigned long)GetExceptionCode());
+                    }
+                }
+            } else if (scene == 1) {
+                uap_reset_all_slots(0);
+            }
+        }
+    }
+    g_uap_orig_charac_proc(ch);
+}
+
+static unsigned char __fastcall hook_uap_party_is_all_synced(void *party, int max_retries)
+{
+    (void)max_retries;
+    if (party == NULL) {
+        return 1;
+    }
+    __try {
+        int my_slot = ((uap_party_my_slot_fn)(g_uap_exe + UAP_FN_PARTY_MY_SLOT_RVA))(party);
+        if (my_slot >= 0 && my_slot < 8) {
+            int sc = *(int *)((BYTE *)party + my_slot * 8 + 0x240);
+            int mp = *(int *)((BYTE *)party + my_slot * 8 + 0x244);
+            if (sc != 0) {
+                for (int i = 0; i < 8; i++) {
+                    *(int *)((BYTE *)party + i * 8 + 0x240) = sc;
+                    *(int *)((BYTE *)party + i * 8 + 0x244) = mp;
+                }
+            }
+        }
+        *(int *)((BYTE *)party + 0x2A0) = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return 1;
+}
+
+static __int64 __fastcall hook_uap_noti9(__int64 a1, __int64 a2, __int64 a3, __int64 a4)
+{
+    __int64 ret = g_uap_orig_noti9(a1, a2, a3, a4);
+    __try {
+        int scene = uap_get_scene_type();
+        void *party = *(void **)(g_uap_exe + UAP_GLOBAL_PARTY_RVA);
+        void *local_pm = uap_get_local_pm();
+        int has_other = 0;
+        if (party != NULL && local_pm != NULL) {
+            uap_party_get_mem_fn fn_get = (uap_party_get_mem_fn)(g_uap_exe + UAP_FN_PARTY_GET_MEM_RVA);
+            for (int i = 0; i < 4; i++) {
+                void *pm = fn_get(party, i);
+                if (pm != NULL && pm != local_pm) {
+                    has_other = 1;
                     break;
                 }
             }
-            if (!dest_unsafe) {
-                return;
-            }
         }
-
-        int can_move = (state == AIP_STATE_STAND || state == AIP_STATE_MOVE ||
-                        ((passive_hazard_count >= 2 || boss_mechanic_active) && state != AIP_STATE_HOLD));
-        if (can_move) {
-            int safe_x = ai_x;
-            int safe_y = ai_y;
-            int chose_player_safe = 0;
-
-            if ((boss_mechanic_active || passive_hazard_count >= 2) && local_player != NULL) {
-                int px = fn_get_x(local_player);
-                int py = fn_get_y(local_player);
-                int pdx = px - ai_x;
-                int pdy = py - ai_y;
-                int pad = (pdx < 0 ? -pdx : pdx) + (pdy < 0 ? -pdy : pdy);
-                if (pad >= 90 && pad <= 750) {
-                    int p_unsafe = 0;
-                    for (int i = 0; i < threat_count; i++) {
-                        int tx = px - threats[i].x;
-                        int ty = py - threats[i].y;
-                        if (tx < 0) tx = -tx;
-                        if (ty < 0) ty = -ty;
-                        if (tx <= threats[i].rx && ty <= threats[i].ry) {
-                            p_unsafe = 1;
-                            break;
-                        }
-                    }
-                    if (!p_unsafe) {
-                        safe_x = px + (slot - 1) * 32;
-                        safe_y = py + ((slot & 1) ? 24 : -24);
-                        chose_player_safe = 1;
-                    }
-                }
-            }
-
-            if (!chose_player_safe) {
-                int away_x = (ai_x >= near_x) ? 1 : -1;
-                int cands[6][2];
-                cands[0][0] = ai_x;                  cands[0][1] = ai_y - 145;
-                cands[1][0] = ai_x;                  cands[1][1] = ai_y + 145;
-                cands[2][0] = ai_x + away_x * 135;   cands[2][1] = ai_y - 125;
-                cands[3][0] = ai_x + away_x * 135;   cands[3][1] = ai_y + 125;
-                cands[4][0] = ai_x + away_x * 210;   cands[4][1] = ai_y;
-                cands[5][0] = ai_x - away_x * 140;   cands[5][1] = ai_y + ((ai_y > 380) ? -135 : 135);
-
-                float best_score = -1000000.0f;
-                for (int c = 0; c < 6; c++) {
-                    int cx = cands[c][0];
-                    int cy = cands[c][1];
-                    float min_norm = 999.0f;
-                    int inside_penalty = 0;
-                    for (int i = 0; i < threat_count; i++) {
-                        float rx = (float)(threats[i].rx > 1 ? threats[i].rx : 1);
-                        float ry = (float)(threats[i].ry > 1 ? threats[i].ry : 1);
-                        float nx = (float)(cx - threats[i].x) / rx;
-                        float ny = (float)(cy - threats[i].y) / ry;
-                        if (nx < 0.0f) nx = -nx;
-                        if (ny < 0.0f) ny = -ny;
-                        float norm = nx * nx + ny * ny;
-                        if (norm < min_norm) {
-                            min_norm = norm;
-                        }
-                        if (nx < 1.0f && ny < 1.0f) {
-                            inside_penalty += 1;
-                        }
-                    }
-                    float score = (threat_count > 0 ? min_norm : 1.0f) - (float)inside_penalty * 5.0f;
-                    if (cy >= 220 && cy <= 560) {
-                        score += 0.35f;
-                    }
-                    if (score > best_score) {
-                        best_score = score;
-                        safe_x = cx;
-                        safe_y = cy;
-                    }
-                }
-            }
-
-            *(void **)(ai_script + 0x14F0) = NULL;
-            *(BYTE *)(ai_ctrl + 0x1C) = 0;
-            *(BYTE *)(ai_ctrl + 0x1D) = 0;
-            *(int *)(ai_ctrl + 0x14) = safe_x;
-            *(int *)(ai_ctrl + 0x18) = safe_y;
-            *(BYTE *)(ai_ctrl + 0x10) = 1;
-            t->evade_dest_x = safe_x;
-            t->evade_dest_y = safe_y;
-            t->evade_move_active = 1;
-            t->evade_move_until_tick = now + (boss_mechanic_active ? 750 : 520);
-            if (t->log_budget > 0) {
-                t->log_budget--;
-                aip_log("ai_party: tact slot=%d P3 EvadeMove(%d,%d) follow=%d mech=%d threats=%d\n",
-                        slot, safe_x, safe_y, chose_player_safe, boss_mechanic_active, threat_count);
-            }
-            return;
-        }
-    }
-
-    // P4: Smart offensive skill rotation when safe and in range.
-    if (threat_count == 0 && !boss_mechanic_active && !t->evade_move_active &&
-        *(void **)(ai_script + 0x14F0) == NULL &&
-        (state == AIP_STATE_STAND || state == AIP_STATE_MOVE) &&
-        (now - t->last_smart_skill_tick >= 400) &&
-        t->ks_off_count > 0) {
-        void *tgt = ((aip_ai_ctrl_get_target_fn)(g_aip_exe + AIP_FN_AI_CTRL_GET_TARGET_RVA))(ai_ctrl);
-        if (tgt != NULL) {
-            void **tvt = *(void ***)tgt;
-            int tst = ((aip_vtbl_get_state_fn)tvt[0x0218 / sizeof(void *)])(tgt);
-            __int64 thp = ((aip_vtbl_get_hp_fn)tvt[0x0AF0 / sizeof(void *)])(tgt);
-            if (tst != AIP_STATE_DIE && thp > 0) {
-                int tx = fn_get_x(tgt);
-                int ty = fn_get_y(tgt);
-                int adx = (ai_x >= tx) ? (ai_x - tx) : (tx - ai_x);
-                int ady = (ai_y >= ty) ? (ai_y - ty) : (ty - ai_y);
-                if (adx <= 340 && ady <= 85) {
-                    void *skill_mgr = ((aip_vtbl_get_ptr_fn)avt[0x2068 / sizeof(void *)])(ai);
-                    void **ks_beg = *(void ***)(ai_script + 0x14D0);
-                    void **ks_end = *(void ***)(ai_script + 0x14D8);
-                    int ks_cnt = (ks_beg != NULL && ks_end > ks_beg) ? (int)(ks_end - ks_beg) : 0;
-                    if (skill_mgr != NULL && ks_cnt > 0) {
-                        aip_ks_is_on_cd_fn fn_ks_cd = (aip_ks_is_on_cd_fn)(g_aip_exe + AIP_FN_KS_IS_ON_COOLDOWN_RVA);
-                        aip_sm_get_skill_fn fn_get_sk = (aip_sm_get_skill_fn)(g_aip_exe + AIP_FN_SM_GET_SKILL_RVA);
-                        aip_skill_is_usable_fn fn_usable = (aip_skill_is_usable_fn)(g_aip_exe + AIP_FN_SKILL_IS_USABLE_RVA);
-                        aip_ai_try_start_ks_fn fn_start = (aip_ai_try_start_ks_fn)(g_aip_exe + AIP_FN_AI_TRY_START_KS_RVA);
-                        for (int n = 0; n < t->ks_off_count; n++) {
-                            int cur = (t->next_off_cursor + n) % t->ks_off_count;
-                            int kidx = t->ks_off_idx[cur];
-                            int sid = t->ks_off_skill[cur];
-                            if (kidx < 0 || kidx >= ks_cnt || ks_beg[kidx] == NULL) {
-                                continue;
-                            }
-                            if (fn_ks_cd(ks_beg[kidx]) != 0) {
-                                continue;
-                            }
-                            void *sk = fn_get_sk(skill_mgr, sid);
-                            if (sk != NULL && fn_usable(sk, ai, 1) == 0) {
-                                continue;
-                            }
-                            if (fn_start(ai, kidx) != 0) {
-                                t->next_off_cursor = (cur + 1) % t->ks_off_count;
-                                t->last_smart_skill_tick = now;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-static void aip_configure_controller(void *ai, BYTE *ai_ctrl, int reset_timers)
-{
-    (void)ai;
-    *(void **)(ai_ctrl + 0x908) = NULL;
-    *(int *)(ai_ctrl + 0x8E0) = 0;
-    *(int *)(ai_ctrl + 0x604) = 0;
-    *(int *)(ai_ctrl + 0x600) = 100;
-    *(BYTE *)(ai_ctrl + 0x8B0) = 1;
-    if (*(int *)(ai_ctrl + 0x660) <= 0 || *(int *)(ai_ctrl + 0x660) > 100) {
-        *(int *)(ai_ctrl + 0x660) = 50;
-    }
-    if (*(int *)(ai_ctrl + 0x7C) <= 0 || *(int *)(ai_ctrl + 0x7C) > 250) {
-        *(int *)(ai_ctrl + 0x7C) = 200;
-    }
-    if (reset_timers) {
-        ((aip_ai_ctrl_reset_fn)(g_aip_exe + AIP_FN_AI_CTRL_RESET_TIMERS_RVA))(ai_ctrl);
-    }
-}
-
-static void aip_ensure_room_ready(void *ai, int call_on_change_room)
-{
-    if (ai == NULL || g_aip_exe == NULL) {
-        return;
-    }
-    __try {
-        *(BYTE *)((BYTE *)ai + 0x17300) = 0;
-        *(BYTE *)((BYTE *)ai + 0x17B50) = 0;
-        *(BYTE *)((BYTE *)ai + 0x47D) = 1;
-        if (*(int *)((BYTE *)ai + 0x17668) == -2) {
-            *(int *)((BYTE *)ai + 0x17668) = -1;
-        }
-        if (call_on_change_room) {
-            ((aip_ai_on_change_room_fn)(g_aip_exe + AIP_FN_AI_ON_CHANGE_ROOM_RVA))(ai, 1);
-            if (*(int *)((BYTE *)ai + 0x17668) == -2) {
-                *(int *)((BYTE *)ai + 0x17668) = -1;
-            }
-        }
-        BYTE *t5e0 = (BYTE *)ai + 0x175E0;
-        if (!((aip_timer_is_expired_fn)(g_aip_exe + AIP_FN_TIMER_IS_EXPIRED_RVA))(t5e0)) {
-            ((aip_timer_reset_fn)(g_aip_exe + AIP_FN_TIMER_RESET_RVA))(t5e0);
-            ((aip_timer_set_en_fn)(g_aip_exe + AIP_FN_TIMER_SET_EN_RVA))(t5e0, 1);
-            ((aip_timer_start_fn)(g_aip_exe + AIP_FN_TIMER_START_RVA))(t5e0, 0, 0);
-        }
-        BYTE *ai_ctrl = *(BYTE **)((BYTE *)ai + 0x17660);
-        if (ai_ctrl != NULL) {
-            DWORD f668 = *(DWORD *)(ai_ctrl + 0x668 + 0x0C);
-            DWORD f688 = *(DWORD *)(ai_ctrl + 0x688 + 0x0C);
-            int reset_timers = call_on_change_room ||
-                               ((f668 & 3u) != 3u || (f668 & 4u) != 0u) ||
-                               ((f688 & 3u) != 3u || (f688 & 4u) != 0u);
-            aip_configure_controller(ai, ai_ctrl, reset_timers);
+        if (!has_other || local_pm == NULL || scene == 1) {
+            uap_reset_all_slots(0);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-}
-
-static void aip_apply_snapshot_to_ai(void *ai, int slot)
-{
-    aip_member_snap_t *s = &g_aip_snap[slot];
-    if (!s->valid) {
-        return;
-    }
-    g_aip_live_ai[slot] = ai;
-    InterlockedExchange(&g_aip_tick_logs[slot], 0);
-    InterlockedExchange(&g_aip_room_woken[slot], 0);
-    __try {
-        aip_create_item_fn fn_create = (aip_create_item_fn)(g_aip_exe + AIP_FN_CREATE_ITEM_RVA);
-        aip_set_wstr_fn fn_setw = (aip_set_wstr_fn)(g_aip_exe + AIP_FN_SET_WSTR_RVA);
-        aip_ai_set_level_fn fn_setlv = (aip_ai_set_level_fn)(g_aip_exe + AIP_FN_AI_SET_LEVEL_RVA);
-        aip_ai_init_pm_fn fn_initpm = (aip_ai_init_pm_fn)(g_aip_exe + AIP_FN_AI_INIT_PM_RVA);
-        aip_pm_set_name_fn fn_pm_setname = (aip_pm_set_name_fn)(g_aip_exe + AIP_FN_PM_SET_NAME_RVA);
-        aip_pm_set_charac_fn fn_pm_setch = (aip_pm_set_charac_fn)(g_aip_exe + AIP_FN_PM_SET_CHARAC_RVA);
-        aip_pm_get_portrait_fn fn_pm_port = (aip_pm_get_portrait_fn)(g_aip_exe + AIP_FN_PM_GET_PORTRAIT_RVA);
-
-        void **avt = *(void ***)ai;
-        aip_vtbl_equip_fn fn_equip = (aip_vtbl_equip_fn)avt[0x1338 / sizeof(void *)];
-        int equipped = 0;
-        for (int eq = 0; eq < AIP_EQUIP_SLOTS; eq++) {
-            int iid = s->items[eq].item_id;
-            if (iid <= 0) {
-                continue;
-            }
-            void *item = fn_create(iid, NULL, 1, 0);
-            if (item == NULL) {
-                continue;
-            }
-            if (s->items[eq].reinforce > 0) {
-                void **ivt = *(void ***)item;
-                BYTE *enc_reinf = (BYTE *)((aip_vtbl_get_enc_fn)ivt[0x340 / sizeof(void *)])(item);
-                if (enc_reinf != NULL) {
-                    aip_encrypt_write(enc_reinf, s->items[eq].reinforce);
-                }
-            }
-            void *old = fn_equip(ai, item, s->items[eq].slot_override, 0, eq);
-            if (old != NULL) {
-                void **ovt = *(void ***)old;
-                ((aip_vtbl_del_fn)ovt[0])(old, 1);
-            }
-            equipped++;
-        }
-
-        BYTE *ai_script = *(BYTE **)((BYTE *)ai + 0x17290);
-        BYTE *ai_ctrl_chk = *(BYTE **)((BYTE *)ai + 0x17660);
-        if (ai_script == NULL || ai_ctrl_chk == NULL) {
-            ((aip_load_ai_script_fn)(g_aip_exe + AIP_FN_AI_LOAD_SCRIPT_RVA))(ai, 0, 0, 1);
-            ai_script = *(BYTE **)((BYTE *)ai + 0x17290);
-        }
-        if (ai_script != NULL && s->name[0] != L'\0') {
-            fn_setw(ai_script + 8, s->name);
-            ((aip_vtbl_set_name_fn)avt[0x1B98 / sizeof(void *)])(ai, ai_script + 8);
-        }
-        if (s->level > 0) {
-            fn_setlv(ai, s->level);
-        }
-        aip_normalize_combat_stats(ai, ai_script);
-        int skills_leveled = aip_scale_all_skills(ai, ai_script, s->level > 0 ? s->level : 50, s->grow_type, s->second_grow_type);
-        ((aip_vtbl_rebuild_fn)avt[0x1BB0 / sizeof(void *)])(ai, 1);
-        aip_encrypt_write_float((BYTE *)ai + 0xF58, 1.0f);
-        __int64 max_hp = ((aip_vtbl_get_hp_fn)avt[0xAF8 / sizeof(void *)])(ai);
-        if (max_hp > 0) {
-            ((aip_vtbl_set_hp_fn)avt[0xAE8 / sizeof(void *)])(ai, max_hp, 0, 1);
-        }
-        __int64 cur_hp = max_hp;
-        aip_tactic_init(slot, ai, ai_script);
-        size_t skill_count = 0;
-        size_t ks_src = 0;
-        if (ai_script != NULL) {
-            BYTE *ks_begin = *(BYTE **)(ai_script + 0xC68);
-            BYTE *ks_end   = *(BYTE **)(ai_script + 0xC70);
-            if (ks_begin != NULL && ks_end >= ks_begin) {
-                ks_src = (size_t)(ks_end - ks_begin) / 40;
-            }
-            BYTE *sk_begin = *(BYTE **)(ai_script + 0x14D0);
-            BYTE *sk_end   = *(BYTE **)(ai_script + 0x14D8);
-            if (sk_begin != NULL && sk_end >= sk_begin) {
-                skill_count = (size_t)(sk_end - sk_begin) / sizeof(void *);
-            }
-        }
-        if (ai_script != NULL) {
-            void *pm = *(void **)(ai_script + 0x1510);
-            if (pm == NULL) {
-                fn_initpm(ai);
-                pm = *(void **)(ai_script + 0x1510);
-            } else if (s->name[0] != L'\0') {
-                fn_pm_setname(pm, ai_script + 8);
-            }
-            if (pm != NULL) {
-                if (s->level > 0) {
-                    aip_encrypt_write((BYTE *)pm + 0xD8 + 0x18, s->level);
-                }
-                fn_pm_setch(pm, ai);
-                fn_pm_port(pm, 0);
-                *(float *)((BYTE *)pm + 0x6FC) = 100.0f;
-            }
-        }
-        void *local_player = ((aip_get_local_player_fn)(g_aip_exe + AIP_FN_GET_LOCAL_PLAYER_RVA))();
-        if (local_player != NULL) {
-            ((aip_vtbl_set_master_fn)avt[0x10D8 / sizeof(void *)])(ai, local_player);
-        }
-
-        int ctrl_before = (g_aip_orig_is_my_control != NULL) ? (int)g_aip_orig_is_my_control(ai) : -1;
-        int ctrl_after = (int)((aip_is_my_control_fn)avt[0x540 / sizeof(void *)])(ai);
-
-        size_t phases_lp = 0;
-        if (local_player != NULL) {
-            BYTE *lp_begin = *(BYTE **)((BYTE *)local_player + 0xE20);
-            BYTE *lp_end   = *(BYTE **)((BYTE *)local_player + 0xE28);
-            if (lp_begin != NULL && lp_end >= lp_begin) {
-                phases_lp = (size_t)(lp_end - lp_begin);
-            }
-        }
-        size_t phases_ai = 0;
-        {
-            BYTE *ai_begin = *(BYTE **)((BYTE *)ai + 0xE20);
-            BYTE *ai_end   = *(BYTE **)((BYTE *)ai + 0xE28);
-            if (ai_begin != NULL && ai_end >= ai_begin) {
-                phases_ai = (size_t)(ai_end - ai_begin);
-            }
-        }
-        if (phases_ai == 0) {
-            aip_set_phases_fn fn_set_phases = (aip_set_phases_fn)(g_aip_exe + AIP_FN_OBJ_SET_PHASES_RVA);
-            if (local_player != NULL && phases_lp > 0) {
-                fn_set_phases(ai, (const BYTE *)local_player + 0xE18);
-            } else {
-                struct {
-                    void *proxy;
-                    BYTE *first;
-                    BYTE *last;
-                    BYTE *end;
-                } fallback_vec;
-                BYTE phase0 = 0;
-                fallback_vec.proxy = NULL;
-                fallback_vec.first = &phase0;
-                fallback_vec.last = &phase0 + 1;
-                fallback_vec.end = &phase0 + 1;
-                fn_set_phases(ai, &fallback_vec);
-            }
-        }
-        size_t phases_ai_after = 0;
-        {
-            BYTE *ai_begin = *(BYTE **)((BYTE *)ai + 0xE20);
-            BYTE *ai_end   = *(BYTE **)((BYTE *)ai + 0xE28);
-            if (ai_begin != NULL && ai_end >= ai_begin) {
-                phases_ai_after = (size_t)(ai_end - ai_begin);
-            }
-        }
-
-        BYTE *ai_ctrl = *(BYTE **)((BYTE *)ai + 0x17660);
-        void *target_after = NULL;
-        aip_ensure_room_ready(ai, 1);
-        if (ai_ctrl != NULL) {
-            // [ai_ctrl+0x908] is m_pForcedTarget (NOT m_pMaster); setting it to
-            // local_player locks Room 1 targeting onto the player. Clear it, set
-            // unlimited vision / combat mode / warlike=100, and run SearchTarget.
-            *(void **)(ai_ctrl + 0x6C8) = NULL;
-            *(void **)(ai_ctrl + 0x6F8) = NULL;
-            ((aip_search_target_fn)(g_aip_exe + AIP_FN_AI_SEARCH_TARGET_RVA))(ai_ctrl);
-            target_after = *(void **)(ai_ctrl + 0x6C8);
-        }
-        int tpl_id = aip_decrypt_read((const BYTE *)ai + 0x17298);
-        unsigned int no_ai = (unsigned int)(*((const BYTE *)ai + 0x17B00));
-        aip_log("ai_party: applied slot=%d ai=%p tpl=%d lv=%d eq=%d sklv=%d hp=%lld/%lld ctrl=%d->%d ph=%llu/%llu->%llu noai=%u ks=%llu/%llu tgt=%p tact(qr=%d bs=%d def=%d off=%d)\n",
-                slot, ai, tpl_id, s->level, equipped, skills_leveled,
-                (long long)cur_hp, (long long)max_hp, ctrl_before, ctrl_after,
-                (unsigned long long)phases_lp, (unsigned long long)phases_ai, (unsigned long long)phases_ai_after,
-                no_ai, (unsigned long long)ks_src, (unsigned long long)skill_count, target_after,
-                g_aip_tactic[slot].ks_quick_rebound, g_aip_tactic[slot].ks_backstep,
-                g_aip_tactic[slot].ks_def_count, g_aip_tactic[slot].ks_off_count);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        aip_log("ai_party: apply slot=%d ai=%p SEH exception\n", slot, ai);
-    }
-}
-
-static void __fastcall hook_aip_on_spawned(void *ai, void *dungeon)
-{
-    g_aip_orig_on_spawned(ai, dungeon);
-    LONG slot = g_aip_spawning_slot;
-    if (slot >= 0 && slot < g_aip_snap_count && ai != NULL) {
-        aip_apply_snapshot_to_ai(ai, (int)slot);
-        g_aip_live_dungeon[slot] = dungeon;
-    }
-}
-
-static void *__fastcall hook_aip_ai_dtor(void *ai, unsigned int flags)
-{
-    for (int i = 0; i < AIP_MAX_SLOTS; i++) {
-        if (g_aip_live_ai[i] == ai) {
-            g_aip_live_ai[i] = NULL;
-            g_aip_live_dungeon[i] = NULL;
-            memset(&g_aip_tactic[i], 0, sizeof(g_aip_tactic[i]));
-            aip_detach_ai(ai);
-        }
-    }
-    return g_aip_orig_dtor(ai, flags);
-}
-
-static unsigned char __fastcall hook_aip_is_squad_active(void *mgr)
-{
-    if (mgr != NULL && ((BYTE *)mgr)[0x290] != 0) {
-        return 1;
-    }
-    if (g_aip_ui_active && g_aip_snap_count > 0 && g_aip_exe != NULL) {
-        uintptr_t rva = (uintptr_t)_ReturnAddress() - (uintptr_t)g_aip_exe;
-        if (rva == 0x37359EA || rva == 0x3747396 || rva == 0x374A66B ||
-            rva == 0x4E2CCDE || rva == 0x4E2D1DA) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static void *__fastcall hook_aip_get_squad_ai(void *mgr, int slot)
-{
-    if (g_aip_ui_active && slot >= 0 && slot < g_aip_snap_count && g_aip_exe != NULL &&
-        (mgr == NULL || ((BYTE *)mgr)[0x290] == 0)) {
-        uintptr_t rva = (uintptr_t)_ReturnAddress() - (uintptr_t)g_aip_exe;
-        if (rva == 0x4E2D220) {
-            if (g_aip_live_ai[slot] != NULL) {
-                return g_aip_live_ai[slot];
-            }
-            if (g_aip_loading_pm[slot] != NULL) {
-                __try {
-                    void *local_pm = aip_get_local_pm();
-                    if (local_pm != NULL) {
-                        *(float *)((BYTE *)g_aip_loading_pm[slot] + 0x6FC) =
-                            *(float *)((BYTE *)local_pm + 0x6FC);
-                    }
-                } __except (EXCEPTION_EXECUTE_HANDLER) {
-                }
-                *(void **)(g_aip_loading_aiscript[slot] + 0x1510) = g_aip_loading_pm[slot];
-                return &g_aip_loading_shim[slot];
-            }
-            return NULL;
-        }
-        if (rva == 0x3749862 || rva == 0x3749881 || rva == 0x3749F76 || rva == 0x3749FA4 ||
-            rva == 0x374A1B4 || rva == 0x374A709 || rva == 0x374A71F) {
-            return g_aip_live_ai[slot];
-        }
-    }
-    if (mgr != NULL && slot >= 0 && slot < AIP_MAX_SLOTS) {
-        return *(void **)((BYTE *)mgr + 0x58 + (ptrdiff_t)slot * 8);
-    }
-    return NULL;
-}
-
-static unsigned char __fastcall hook_aip_is_my_control(void *ai)
-{
-    if (ai != NULL && g_aip_ui_active) {
-        for (int i = 0; i < AIP_MAX_SLOTS; i++) {
-            if (g_aip_live_ai[i] == ai) {
-                return 1;
-            }
-        }
-        if (g_aip_spawning_slot >= 0) {
-            return 1;
-        }
-    }
-    return g_aip_orig_is_my_control(ai);
-}
-
-static void __fastcall hook_aip_process_ai(void *ai)
-{
-    if (g_aip_ui_active && ai != NULL) {
-        int slot = -1;
-        for (int i = 0; i < AIP_MAX_SLOTS; i++) {
-            if (g_aip_live_ai[i] == ai) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot >= 0) {
-            __try {
-                aip_encrypt_write_float((BYTE *)ai + 0xF58, 1.0f);
-
-                void *local_player = ((aip_get_local_player_fn)(g_aip_exe + AIP_FN_GET_LOCAL_PLAYER_RVA))();
-                if (local_player != NULL) {
-                    BYTE *lp_begin = *(BYTE **)((BYTE *)local_player + 0xE20);
-                    BYTE *lp_end   = *(BYTE **)((BYTE *)local_player + 0xE28);
-                    size_t lp_len = (lp_begin != NULL && lp_end >= lp_begin) ? (size_t)(lp_end - lp_begin) : 0;
-                    if (lp_len > 0) {
-                        BYTE *ai_begin = *(BYTE **)((BYTE *)ai + 0xE20);
-                        BYTE *ai_end   = *(BYTE **)((BYTE *)ai + 0xE28);
-                        size_t ai_len = (ai_begin != NULL && ai_end >= ai_begin) ? (size_t)(ai_end - ai_begin) : 0;
-                        if (ai_len == 0 || ai_begin[0] != lp_begin[0]) {
-                            ((aip_set_phases_fn)(g_aip_exe + AIP_FN_OBJ_SET_PHASES_RVA))(ai, (const BYTE *)local_player + 0xE18);
-                        }
-                    }
-                }
-
-                BYTE f5cd = *((const BYTE *)ai + 0x5CD);
-                int wake_room = (f5cd != 0 && InterlockedCompareExchange(&g_aip_room_woken[slot], 1, 0) == 0);
-                aip_ensure_room_ready(ai, wake_room);
-
-                BYTE *ai_ctrl = *(BYTE **)((BYTE *)ai + 0x17660);
-                BYTE *ai_script = *(BYTE **)((BYTE *)ai + 0x17290);
-                if (ai_ctrl != NULL) {
-                    if (wake_room) {
-                        *(void **)(ai_ctrl + 0x6C8) = NULL;
-                        *(void **)(ai_ctrl + 0x6F8) = NULL;
-                        ((aip_search_target_fn)(g_aip_exe + AIP_FN_AI_SEARCH_TARGET_RVA))(ai_ctrl);
-                    }
-                    void *tgt = ((aip_ai_ctrl_get_target_fn)(g_aip_exe + AIP_FN_AI_CTRL_GET_TARGET_RVA))(ai_ctrl);
-                    int tgt_bad = (tgt == NULL || tgt == local_player);
-                    if (!tgt_bad) {
-                        void **tvt = *(void ***)tgt;
-                        int tgt_dead = (int)((aip_vtbl_is_dead_fn)tvt[0x990 / sizeof(void *)])(tgt);
-                        int tgt_team = ((aip_vtbl_get_team_fn)tvt[0x988 / sizeof(void *)])(tgt);
-                        if (tgt_dead || tgt_team == 0) {
-                            tgt_bad = 1;
-                        }
-                    }
-                    if (tgt_bad) {
-                        *(void **)(ai_ctrl + 0x6C8) = NULL;
-                        *(void **)(ai_ctrl + 0x6F8) = NULL;
-                        ((aip_search_target_fn)(g_aip_exe + AIP_FN_AI_SEARCH_TARGET_RVA))(ai_ctrl);
-                        tgt = ((aip_ai_ctrl_get_target_fn)(g_aip_exe + AIP_FN_AI_CTRL_GET_TARGET_RVA))(ai_ctrl);
-                    }
-                    if (ai_script != NULL) {
-                        aip_tactic_tick(slot, ai, local_player, ai_script, ai_ctrl);
-                    }
-                    if (InterlockedIncrement(&g_aip_tick_logs[slot]) <= 3) {
-                        aip_obj_get_pos_fn fn_x = (aip_obj_get_pos_fn)(g_aip_exe + AIP_FN_OBJ_GET_POS_X_RVA);
-                        aip_obj_get_pos_fn fn_y = (aip_obj_get_pos_fn)(g_aip_exe + AIP_FN_OBJ_GET_POS_Y_RVA);
-                        int ax = fn_x(ai), ay = fn_y(ai);
-                        int tx = 0, ty = 0, ttm = -1, td = -1;
-                        if (tgt != NULL) {
-                            void **tvt = *(void ***)tgt;
-                            tx = fn_x(tgt);
-                            ty = fn_y(tgt);
-                            ttm = ((aip_vtbl_get_team_fn)tvt[0x988 / sizeof(void *)])(tgt);
-                            td = (int)((aip_vtbl_is_dead_fn)tvt[0x990 / sizeof(void *)])(tgt);
-                        }
-                        void **avt = *(void ***)ai;
-                        int st = ((aip_vtbl_get_state_fn)avt[0x460 / sizeof(void *)])(ai);
-                        void *act = (ai_script != NULL) ? *(void **)(ai_script + 0x14F0) : NULL;
-                        unsigned int t5e0_exp = (unsigned int)((aip_timer_is_expired_fn)(g_aip_exe + AIP_FN_TIMER_IS_EXPIRED_RVA))((BYTE *)ai + 0x175E0);
-                        DWORD t5e0_f = *(DWORD *)((BYTE *)ai + 0x175E0 + 0x0C);
-                        DWORD t668_f = *(DWORD *)(ai_ctrl + 0x668 + 0x0C);
-                        int k668 = *(int *)((BYTE *)ai + 0x17668);
-                        unsigned int f47d = (unsigned int)(*((const BYTE *)ai + 0x47D));
-                        unsigned int f17b50 = (unsigned int)(*((const BYTE *)ai + 0x17B50));
-                        int f1fc = *(int *)((BYTE *)ai + 0x1FC);
-                        aip_log("ai_party: tick slot=%d ai=%p pos=(%d,%d) tgt=%p(tm=%d,d=%d,p=%d,%d) st=%d act=%p t5e0=%u/%x t668=%x k668=%d f47d=%u f5cd=%u f17b50=%u f1fc=%d\n",
-                                slot, ai, ax, ay, tgt, ttm, td, tx, ty, st, act, t5e0_exp, (unsigned int)t5e0_f, (unsigned int)t668_f, k668, f47d, (unsigned int)f5cd, f17b50, f1fc);
-                    }
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-            }
-        }
-    }
-    g_aip_orig_process_ai(ai);
+    return ret;
 }
 
 static void install_ai_party_hooks(void)
 {
-    if (InterlockedCompareExchange(&g_aip_installed, 1, 0) != 0) {
+    if (InterlockedCompareExchange(&g_uap_installed, 1, 0) != 0) {
         return;
     }
     HMODULE exe = GetModuleHandleA(NULL);
     if (exe == NULL) {
         return;
     }
-    g_aip_exe = (BYTE *)exe;
+    g_uap_exe = (BYTE *)exe;
+    memset(g_uap_slots, 0, sizeof(g_uap_slots));
 
-    memset(g_aip_loading_vtbl, 0, sizeof(g_aip_loading_vtbl));
-    g_aip_loading_vtbl[0x2508 / sizeof(void *)] = (void *)aip_shim_get_aiscript;
-    for (int i = 0; i < AIP_MAX_SLOTS; i++) {
-        g_aip_loading_shim[i].vtbl = g_aip_loading_vtbl;
-        g_aip_loading_shim[i].slot = i;
-    }
-
-    static const BYTE exp_is_squad[12] = { 0x0F,0xB6,0x81,0x90,0x02,0x00,0x00,0xC3,0xCC,0xCC,0xCC,0xCC };
-    static const BYTE exp_get_ai[12]   = { 0x48,0x63,0xC2,0x48,0x8B,0x44,0xC1,0x58,0xC3,0xCC,0xCC,0xCC };
-    static const BYTE exp_noti9[12]    = { 0x48,0x8B,0xC4,0x55,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57 };
-    static const BYTE exp_spawn[16]    = { 0x4C,0x89,0x4C,0x24,0x20,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57 };
-    static const BYTE exp_onsp[16]     = { 0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x30,0x48,0x8B,0xDA,0x48,0x8B,0xF9 };
-    static const BYTE exp_dtor[15]     = { 0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x8B,0xFA,0x48,0x8B,0xD9 };
-    static const BYTE exp_is_ctrl[16]  = {
-        0x40,0x53, 0x48,0x83,0xEC,0x20,
-        0x80,0xB9,0x9C,0x49,0x01,0x00,0x00,
-        0x48,0x8B,0xD9
+    // Verified exact prologues from DFO_unpacked.exe (US v2.24.0.124)
+    static const BYTE exp_is_ctrl[14] = {
+        0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0xD9,0xE8,0x32,0xDD,0x1E,0x00
     };
-    static const BYTE exp_proc_ai[14]  = {
-        0x48,0x8B,0xC4, 0x55, 0x57, 0x41,0x56,
-        0x48,0x8B,0xEC, 0x48,0x83,0xEC,0x70
+    static const BYTE exp_plr_ctrl[16] = {
+        0x40,0x53,0x48,0x83,0xEC,0x20,0x80,0xB9,0x9C,0x49,0x01,0x00,0x00,0x48,0x8B,0xD9
+    };
+    static const BYTE exp_obj_ctrl[14] = {
+        0x40,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B,0xF9,0xE8,0xF2,0xED,0xFF,0xFF
+    };
+    static const BYTE exp_add_party[21] = {
+        0x40,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,
+        0x48,0x8D,0xAC,0x24,0x58,0xFD,0xFF,0xFF
+    };
+    static const BYTE exp_proc[19] = {
+        0x48,0x8B,0xC4,0x55,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,
+        0x48,0x8D,0xA8,0xD8,0xF5,0xFF,0xFF
+    };
+    static const BYTE exp_noti9[12] = {
+        0x48,0x8B,0xC4,0x55,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57
+    };
+    static const BYTE exp_party_sync[22] = {
+        0x48,0x89,0x5C,0x24,0x18,0x48,0x89,0x6C,0x24,0x20,0x56,0x57,
+        0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x83,0xEC,0x20
     };
 
-    BYTE *p_is_squad = g_aip_exe + AIP_FN_IS_SQUAD_ACTIVE_RVA;
-    BYTE *p_get_ai   = g_aip_exe + AIP_FN_GET_SQUAD_AI_RVA;
-    BYTE *p_noti9    = g_aip_exe + AIP_FN_NOTI9_HANDLER_RVA;
-    BYTE *p_spawn    = g_aip_exe + AIP_FN_SPAWN_AI_RVA;
-    BYTE *p_onsp     = g_aip_exe + AIP_FN_AI_ON_SPAWNED_RVA;
-    BYTE *p_dtor     = g_aip_exe + AIP_FN_AI_DTOR_RVA;
-    BYTE *p_is_ctrl  = g_aip_exe + AIP_FN_AI_IS_MY_CONTROL_RVA;
-    BYTE *p_proc_ai  = g_aip_exe + AIP_FN_AI_PROCESS_AI_RVA;
+    BYTE *p_ctrl     = g_uap_exe + UAP_FN_IS_MY_CONTROL_RVA;
+    BYTE *p_plr_ctrl = g_uap_exe + UAP_FN_PLR_IS_MY_CTRL_RVA;
+    BYTE *p_obj_ctrl = g_uap_exe + UAP_FN_OBJ_IS_MY_CTRL_RVA;
+    BYTE *p_add      = g_uap_exe + UAP_FN_ADD_PARTY_USERS_RVA;
+    BYTE *p_proc     = g_uap_exe + UAP_FN_CHARAC_PROC_RVA;
+    BYTE *p_n9       = g_uap_exe + UAP_FN_NOTI9_HANDLER_RVA;
+    BYTE *p_sync     = g_uap_exe + UAP_FN_PARTY_IS_SYNCED_RVA;
 
-    if (!is_rva_in_exe_image(exe, AIP_FN_IS_SQUAD_ACTIVE_RVA, sizeof(exp_is_squad)) ||
-        !is_rva_in_exe_image(exe, AIP_FN_GET_SQUAD_AI_RVA, sizeof(exp_get_ai)) ||
-        !is_rva_in_exe_image(exe, AIP_FN_NOTI9_HANDLER_RVA, sizeof(exp_noti9)) ||
-        !is_rva_in_exe_image(exe, AIP_FN_SPAWN_AI_RVA, sizeof(exp_spawn)) ||
-        !is_rva_in_exe_image(exe, AIP_FN_AI_ON_SPAWNED_RVA, sizeof(exp_onsp)) ||
-        !is_rva_in_exe_image(exe, AIP_FN_AI_DTOR_RVA, sizeof(exp_dtor)) ||
-        !is_rva_in_exe_image(exe, AIP_FN_AI_IS_MY_CONTROL_RVA, sizeof(exp_is_ctrl)) ||
-        !is_rva_in_exe_image(exe, AIP_FN_AI_PROCESS_AI_RVA, sizeof(exp_proc_ai))) {
-        aip_log("ai_party: image bounds check failed\n");
+    if (!is_rva_in_exe_image(exe, UAP_FN_IS_MY_CONTROL_RVA, sizeof(exp_is_ctrl)) ||
+        !is_rva_in_exe_image(exe, UAP_FN_PLR_IS_MY_CTRL_RVA, sizeof(exp_plr_ctrl)) ||
+        !is_rva_in_exe_image(exe, UAP_FN_OBJ_IS_MY_CTRL_RVA, sizeof(exp_obj_ctrl)) ||
+        !is_rva_in_exe_image(exe, UAP_FN_ADD_PARTY_USERS_RVA, sizeof(exp_add_party)) ||
+        !is_rva_in_exe_image(exe, UAP_FN_CHARAC_PROC_RVA, sizeof(exp_proc)) ||
+        !is_rva_in_exe_image(exe, UAP_FN_NOTI9_HANDLER_RVA, sizeof(exp_noti9)) ||
+        !is_rva_in_exe_image(exe, UAP_FN_PARTY_IS_SYNCED_RVA, sizeof(exp_party_sync))) {
+        uap_log("uap: image bounds check failed\n");
         return;
     }
-    if (memcmp(p_is_squad, exp_is_squad, sizeof(exp_is_squad)) != 0 ||
-        memcmp(p_get_ai,   exp_get_ai,   sizeof(exp_get_ai))   != 0 ||
-        memcmp(p_noti9,    exp_noti9,    sizeof(exp_noti9))    != 0 ||
-        memcmp(p_spawn,    exp_spawn,    sizeof(exp_spawn))    != 0 ||
-        memcmp(p_onsp,     exp_onsp,     sizeof(exp_onsp))     != 0 ||
-        memcmp(p_dtor,     exp_dtor,     sizeof(exp_dtor))     != 0 ||
-        memcmp(p_is_ctrl,  exp_is_ctrl,  sizeof(exp_is_ctrl))  != 0 ||
-        memcmp(p_proc_ai,  exp_proc_ai,  sizeof(exp_proc_ai))  != 0) {
-        aip_log("ai_party: prologue mismatch, hooks skipped\n");
+    if (memcmp(p_ctrl,     exp_is_ctrl,    sizeof(exp_is_ctrl)) != 0 ||
+        memcmp(p_plr_ctrl, exp_plr_ctrl,   sizeof(exp_plr_ctrl)) != 0 ||
+        memcmp(p_obj_ctrl, exp_obj_ctrl,   sizeof(exp_obj_ctrl)) != 0 ||
+        memcmp(p_add,      exp_add_party,  sizeof(exp_add_party)) != 0 ||
+        memcmp(p_proc,     exp_proc,       sizeof(exp_proc)) != 0 ||
+        memcmp(p_n9,       exp_noti9,      sizeof(exp_noti9)) != 0 ||
+        memcmp(p_sync,     exp_party_sync, sizeof(exp_party_sync)) != 0) {
+        uap_log("uap: prologue mismatch, hooks skipped\n");
         return;
     }
 
-    g_aip_orig_noti9         = (aip_noti9_fn)pf_trampoline(p_noti9, sizeof(exp_noti9));
-    g_aip_orig_spawn         = (aip_spawn_ai_fn)pf_trampoline(p_spawn, sizeof(exp_spawn));
-    g_aip_orig_on_spawned    = (aip_on_spawned_fn)pf_trampoline(p_onsp, sizeof(exp_onsp));
-    g_aip_orig_dtor          = (aip_ai_dtor_fn)pf_trampoline(p_dtor, sizeof(exp_dtor));
-    g_aip_orig_is_my_control = (aip_is_my_control_fn)pf_trampoline(p_is_ctrl, sizeof(exp_is_ctrl));
-    g_aip_orig_process_ai    = (aip_process_ai_fn)pf_trampoline(p_proc_ai, sizeof(exp_proc_ai));
-    if (!g_aip_orig_noti9 || !g_aip_orig_spawn || !g_aip_orig_on_spawned || !g_aip_orig_dtor || !g_aip_orig_is_my_control || !g_aip_orig_process_ai) {
-        aip_log("ai_party: trampoline alloc failed\n");
+    // NOTE: CUserCharac::IsMyControl (0x3D10880) and CObject::IsMyControl (0x3BC19D0)
+    // both have RIP-relative calls at +9, so patch direct jumps (NO trampolines).
+    g_uap_orig_plr_is_ctrl     = (uap_plr_is_my_ctrl_fn)pf_trampoline(p_plr_ctrl, sizeof(exp_plr_ctrl));
+    g_uap_orig_add_party_users = (uap_add_party_users_fn)pf_trampoline(p_add, sizeof(exp_add_party));
+    g_uap_orig_charac_proc     = (uap_charac_proc_fn)pf_trampoline(p_proc, sizeof(exp_proc));
+    g_uap_orig_noti9           = (uap_noti9_fn)pf_trampoline(p_n9, sizeof(exp_noti9));
+    g_uap_orig_party_sync      = (uap_party_is_synced_fn)pf_trampoline(p_sync, sizeof(exp_party_sync));
+    if (!g_uap_orig_plr_is_ctrl || !g_uap_orig_add_party_users || !g_uap_orig_charac_proc || !g_uap_orig_noti9 || !g_uap_orig_party_sync) {
+        uap_log("uap: trampoline alloc failed\n");
         return;
     }
 
-    int ok = pf_patch_jmp(p_is_squad, (void *)hook_aip_is_squad_active, sizeof(exp_is_squad)) &&
-             pf_patch_jmp(p_get_ai,   (void *)hook_aip_get_squad_ai,    sizeof(exp_get_ai))   &&
-             pf_patch_jmp(p_noti9,    (void *)hook_aip_noti9,           sizeof(exp_noti9))    &&
-             pf_patch_jmp(p_spawn,    (void *)hook_aip_spawn_ai,        sizeof(exp_spawn))    &&
-             pf_patch_jmp(p_onsp,     (void *)hook_aip_on_spawned,      sizeof(exp_onsp))     &&
-             pf_patch_jmp(p_dtor,     (void *)hook_aip_ai_dtor,         sizeof(exp_dtor))     &&
-             pf_patch_jmp(p_is_ctrl,  (void *)hook_aip_is_my_control,   sizeof(exp_is_ctrl))  &&
-             pf_patch_jmp(p_proc_ai,  (void *)hook_aip_process_ai,      sizeof(exp_proc_ai));
-    aip_log("ai_party: hooks installed ok=%d\n", ok);
+    int ok = pf_patch_jmp(p_ctrl,     (void *)hook_uap_is_my_control,       sizeof(exp_is_ctrl)) &&
+             pf_patch_jmp(p_plr_ctrl, (void *)hook_uap_plr_is_my_control,   sizeof(exp_plr_ctrl)) &&
+             pf_patch_jmp(p_obj_ctrl, (void *)hook_uap_obj_is_my_control,   sizeof(exp_obj_ctrl)) &&
+             pf_patch_jmp(p_add,      (void *)hook_uap_add_party_users,     sizeof(exp_add_party)) &&
+             pf_patch_jmp(p_proc,     (void *)hook_uap_charac_proc,         sizeof(exp_proc)) &&
+             pf_patch_jmp(p_n9,       (void *)hook_uap_noti9,               sizeof(exp_noti9)) &&
+             pf_patch_jmp(p_sync,     (void *)hook_uap_party_is_all_synced, sizeof(exp_party_sync));
+    uap_log("uap: player-identity party AI hooks installed ok=%d\n", ok);
 }
 
 #include "ngs_plugin_host.inc"

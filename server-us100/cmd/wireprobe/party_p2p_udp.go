@@ -27,6 +27,7 @@ const (
 	dfoP2POpPong1      uint16 = 0x0028
 	dfoP2POpPing2      uint16 = 0x0029
 	dfoP2POpPong2      uint16 = 0x002a
+	dfoP2POpSceneSync  uint16 = 0x00c6
 	dfoP2PMaxInnerOp   uint16 = 0x0102
 )
 
@@ -272,6 +273,19 @@ func buildP2PHandshakeInner(senderSlot, msgType, connType byte, actorID uint16) 
 // buildP2PHandshakeAckInner builds the 8-byte P2P handshake ACK (opcode=0, msgType=1).
 func buildP2PHandshakeAckInner(senderSlot, connType byte, actorID uint16) []byte {
 	return buildP2PHandshakeInner(senderSlot, dfoP2PMsgAck, connType, actorID)
+}
+
+// buildP2PSceneSyncInner builds the 13-byte P2P scene/map sync frame (opcode=0x00C6)
+// matching DFO_unpacked.exe sender 0x143f1b795..0x143f1b7e5 and receiver 0x1447c89e6..0x1447c8a54:
+// [0]=0, [1:3]=u16 LE 0x00C6, [3:5]=u16 LE senderSlot, [5:9]=u32 LE sceneType, [9:13]=u32 LE mapID.
+func buildP2PSceneSyncInner(senderSlot uint16, sceneType, mapID uint32) []byte {
+	var b [13]byte
+	b[0] = 0
+	binary.LittleEndian.PutUint16(b[1:3], dfoP2POpSceneSync)
+	binary.LittleEndian.PutUint16(b[3:5], senderSlot)
+	binary.LittleEndian.PutUint32(b[5:9], sceneType)
+	binary.LittleEndian.PutUint32(b[9:13], mapID)
+	return b[:]
 }
 
 type p2pSessionPeers struct {
@@ -669,6 +683,7 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 		acksIn     int
 		confirms   int
 		keepalives int
+		sceneSyncs int
 		replies    int
 		acks       int
 		firstKind  byte
@@ -769,6 +784,20 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 					replies++
 				}
 			}
+		case dfoP2POpSceneSync:
+			if len(inner) < 13 {
+				continue
+			}
+			sceneType := binary.LittleEndian.Uint32(inner[5:9])
+			mapID := binary.LittleEndian.Uint32(inner[9:13])
+			sceneSyncs++
+			for _, p := range targetPeers {
+				syncInner := buildP2PSceneSyncInner(uint16(p.Slot), sceneType, mapID)
+				pkt := packUDPUnreliable(p.Slot, r.seq.Add(1), syncInner, p.CipherKey)
+				if _, err := r.conn.WriteToUDP(pkt, remote); err == nil {
+					replies++
+				}
+			}
 		case dfoP2POpHandshake:
 			if !isHandshake {
 				continue
@@ -808,20 +837,21 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 
 	if sinks := r.sinksSnapshot(); len(sinks) > 0 && r.diagCount.Add(1) <= 200 {
 		ev := map[string]any{
-			"kind":       "party_p2p_udp",
-			"remote":     remote.String(),
-			"bytes":      len(datagram),
-			"frames":     frames,
-			"decoded":    decoded,
-			"pings":      pings,
-			"acks_in":    acksIn,
-			"confirms":   confirms,
-			"keepalives": keepalives,
-			"replies":    replies,
-			"acks":       acks,
-			"first_kind": firstKind,
-			"first_slot": firstSlot,
-			"key":        fmt.Sprintf("%08x", firstKey),
+			"kind":        "party_p2p_udp",
+			"remote":      remote.String(),
+			"bytes":       len(datagram),
+			"frames":      frames,
+			"decoded":     decoded,
+			"pings":       pings,
+			"acks_in":     acksIn,
+			"confirms":    confirms,
+			"keepalives":  keepalives,
+			"scene_syncs": sceneSyncs,
+			"replies":     replies,
+			"acks":        acks,
+			"first_kind":  firstKind,
+			"first_slot":  firstSlot,
+			"key":         fmt.Sprintf("%08x", firstKey),
 		}
 		for _, fn := range sinks {
 			fn(ev)

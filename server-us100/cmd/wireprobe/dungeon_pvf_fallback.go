@@ -612,6 +612,13 @@ func (r *pvfDungeonResolver) ResolveForSelection(source pvf.ArchiveSnapshot, gat
 			}
 		}
 	}
+	if sealMapID, ok := def.SealDoorMapIndex(chosen.Index); ok && sealMapID != 0 {
+		if _, exists := roomMaps[sealMapID]; !exists {
+			if rec, err := r.lookupMap(sealMapID); err == nil {
+				roomMaps[sealMapID] = rec
+			}
+		}
+	}
 	return &catalog.DungeonCatalog{
 		Source:   source,
 		Dungeons: map[uint32]catalog.DungeonDefinition{id: def},
