@@ -172,6 +172,7 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	}
 	plan = append(plan, w.onActivityClearWithResult(ctx, clearSummary)...)
 	plan = append(plan, w.checkTitleBookAfterDungeonResult(clearSummary)...)
+	plan = append(plan, w.onGuildDungeonClear(ctx)...)
 	clearExp := uint64(receipt.Base) + uint64(receipt.Score) + uint64(receipt.NeoExperience) + uint64(receipt.GrowthExperience) + uint64(receipt.MonsterExperience)
 	plan = append(plan, w.onAdventureDungeonClear(ctx, clearExp, time.Now())...)
 	return plan, nil

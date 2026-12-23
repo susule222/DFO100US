@@ -5,6 +5,7 @@ import (
 	"dfolan/internal/catalog"
 	"dfolan/internal/catalog/pvf"
 	"dfolan/internal/character"
+	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
@@ -204,6 +205,9 @@ func TestTournamentFlowFullLifecycleAndAwakeningQuest(t *testing.T) {
 			if d123, ok := overlay.Dungeons[123]; !ok || !d123.Tournament {
 				t.Fatalf("expected real PVF dungeon 123 to have Tournament=true, got %+v", d123)
 			}
+			if pool, _ := dungeon.ParseTournamentEnemies(overlay.Maps[95265]); len(pool) < 15 {
+				t.Fatalf("expected real PVF map 95265 to have >= 15 tournament enemies, got %d", len(pool))
+			}
 			tCat = *overlay
 			if tCat.Gates == nil {
 				tCat.Gates = map[uint32][]catalog.GateNode{}
@@ -213,10 +217,16 @@ func TestTournamentFlowFullLifecycleAndAwakeningQuest(t *testing.T) {
 			if d124, ok := overlay124.Dungeons[124]; !ok || !d124.Tournament {
 				t.Fatalf("expected real PVF dungeon 124 to have Tournament=true, got %+v", d124)
 			}
+			if pool, _ := dungeon.ParseTournamentEnemies(overlay124.Maps[95266]); len(pool) < 15 {
+				t.Fatalf("expected real PVF map 95266 to have >= 15 tournament enemies, got %d", len(pool))
+			}
 		}
 		if overlay122, err := pvfRes.ResolveForSelection(dc.Source, dc.Gates, 122, nil); err == nil {
 			if d122, ok := overlay122.Dungeons[122]; !ok || !d122.Tournament {
 				t.Fatalf("expected real PVF dungeon 122 to have Tournament=true, got %+v", d122)
+			}
+			if pool, _ := dungeon.ParseTournamentEnemies(overlay122.Maps[17102]); len(pool) < 15 {
+				t.Fatalf("expected real PVF map 17102 to have >= 15 tournament enemies, got %d", len(pool))
 			}
 		}
 	}
@@ -288,6 +298,13 @@ func TestTournamentFlowFullLifecycleAndAwakeningQuest(t *testing.T) {
 	if !gotAck16 || !got372 || !got373 || got28 || got29 {
 		t.Fatalf("selectDungeon packets mismatch: ack16=%v 372=%v 373=%v 28=%v 29=%v", gotAck16, got372, got373, got28, got29)
 	}
+	seenRounds := map[uint32]bool{}
+	for _, r := range sess.TournamentRounds {
+		seenRounds[r.Template] = true
+	}
+	if len(seenRounds) != 4 {
+		t.Fatalf("expected 4 distinct round opponents in D123, got %+v", sess.TournamentRounds)
+	}
 
 	// 2. finishDungeonLoading (CMD 37) must NOT complete the dungeon prematurely
 	loadPlan, err := ws.finishDungeonLoading(make([]byte, 16))
@@ -338,8 +355,10 @@ func TestTournamentFlowFullLifecycleAndAwakeningQuest(t *testing.T) {
 	for _, pkt := range finalPlan {
 		if pkt.Kind == 0 && pkt.ID == protocol.NotiTournamentClearReward {
 			got374 = true
-			if len(pkt.Payload) < 6 || pkt.Payload[5] != 4 {
-				t.Fatalf("NOTI 374 normal card count mismatch: %x", pkt.Payload)
+			if len(pkt.Payload) != 88 || pkt.Payload[0] != protocol.TournamentRankWin ||
+				binary.LittleEndian.Uint32(pkt.Payload[1:5]) == 0 ||
+				pkt.Payload[5] != 0 || pkt.Payload[6] != 4 || pkt.Payload[47] != 4 {
+				t.Fatalf("NOTI 374 layout mismatch: len=%d payload=%x", len(pkt.Payload), pkt.Payload)
 			}
 		}
 		if pkt.Kind == 0 && pkt.ID == 31 {

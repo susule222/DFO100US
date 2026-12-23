@@ -13,7 +13,7 @@ import "dfolan/internal/game/protocol"
 // dungeon scene state the US100 client sends when it enters the transition) was
 // exactly that trap until it was added below.
 func observedGameRequest(id uint16) bool {
-	if protocol.IsDNLCommand(id) {
+	if protocol.IsDNLCommand(id) || isGuildCommand(id) {
 		return true
 	}
 	switch id {

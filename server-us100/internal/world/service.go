@@ -33,7 +33,7 @@ func isDungeonAndLifeTown(town uint32) bool {
 }
 
 func Contains(r [4]int32, x, y uint16, margin uint16) bool {
-	px, py, m := int64(x), int64(y), int64(margin)
+	px, py, m := int64(int16(x)), int64(int16(y)), int64(margin)
 	return r[2] >= 0 && r[3] >= 0 && px >= int64(r[0])-m && py >= int64(r[1])-m && px <= int64(r[0])+int64(r[2])+m && py <= int64(r[1])+int64(r[3])+m
 }
 func Walkable(a catalog.WorldArea, x, y uint16) bool {
@@ -118,6 +118,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	adjacent := false
 	seriaWarp := false
 	dockOrAirshipWarp := false
+	seriaReturnExact := false
 	seriaReturnCrossArea := false
 	atReturnWarp := src.SeriaReturnWarp && inReturnWarpBoundsWithMargin(src, old.X, old.Y, s.Rules.PortalMargin)
 	// Seria's Room right-side Warp Gate ("传送阵", CMD 36 Flag == 5, TailFlags[0] == 5 for
@@ -170,6 +171,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 		if inReturnBounds {
 			if old.Return.Area == r.Area {
 				adjacent = true
+				seriaReturnExact = true
 				// The Seria map selector may supply its generic animation landing
 				// point (live17: 746,157), which is outside this source town's
 				// walkable geometry. Restore this character's validated saved
@@ -191,8 +193,8 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	// (e.g. Elvengard 38/0 -> 38/3 lands inside return portal [207,134,120,40]
 	// slightly above walkable [207,165,120,30]). Clamp legitimate portal landings
 	// onto the nearest walkable point while still rejecting arbitrary far-out coordinates.
-	if !Walkable(dest, next.X, next.Y) && (seriaWarp || dockOrAirshipWarp || seriaReturnCrossArea || nearDestinationEntry(dest, next.X, next.Y)) {
-		if sx, sy, ok := nearestWalkable(dest, int32(next.X), int32(next.Y)); ok {
+	if !Walkable(dest, next.X, next.Y) && (seriaWarp || dockOrAirshipWarp || seriaReturnCrossArea || (!seriaReturnExact && nearDestinationEntry(dest, next.X, next.Y))) {
+		if sx, sy, ok := nearestWalkable(dest, int32(int16(next.X)), int32(int16(next.Y))); ok {
 			next.X, next.Y = sx, sy
 		}
 	}
@@ -217,14 +219,14 @@ func (s *Service) AuraTeleport(level byte, old storage.WorldPosition, town, area
 	}
 	next := storage.WorldPosition{Town: town, Area: area, X: x, Y: y}
 	if !Walkable(dest, next.X, next.Y) {
-		if sx, sy, ok := nearestWalkable(dest, int32(next.X), int32(next.Y)); ok {
+		if sx, sy, ok := nearestWalkable(dest, int32(int16(next.X)), int32(int16(next.Y))); ok {
 			next.X, next.Y = sx, sy
 		} else {
 			for _, r := range dest.Walkable {
 				if r[2] >= 0 && r[3] >= 0 {
 					cx, cy := r[0]+r[2]/2, r[1]+r[3]/2
-					if cx >= 0 && cy >= 0 && cx <= 65535 && cy <= 65535 {
-						next.X, next.Y = uint16(cx), uint16(cy)
+					if cx >= -32768 && cy >= -32768 && cx <= 32767 && cy <= 32767 {
+						next.X, next.Y = uint16(int16(cx)), uint16(int16(cy))
 						break
 					}
 				}
@@ -572,7 +574,7 @@ func nearSeriaWarpGate(a catalog.WorldArea, x, y, margin uint16) bool {
 	if maxRight == 0 {
 		return false
 	}
-	if int64(x) < maxRight-270-int64(margin) {
+	if int64(int16(x)) < maxRight-270-int64(margin) {
 		return false
 	}
 	for _, r := range a.Walkable {
@@ -610,8 +612,8 @@ func seriaSpawnPoint(a catalog.WorldArea) (uint16, uint16, bool) {
 }
 
 func nearestWalkable(a catalog.WorldArea, tx, ty int32) (uint16, uint16, bool) {
-	if tx >= 0 && ty >= 0 && tx <= 65535 && ty <= 65535 && Walkable(a, uint16(tx), uint16(ty)) {
-		return uint16(tx), uint16(ty), true
+	if tx >= -32768 && ty >= -32768 && tx <= 32767 && ty <= 32767 && Walkable(a, uint16(int16(tx)), uint16(int16(ty))) {
+		return uint16(int16(tx)), uint16(int16(ty)), true
 	}
 	for _, r := range a.Walkable {
 		if r[2] < 0 || r[3] < 0 {
@@ -629,8 +631,8 @@ func nearestWalkable(a catalog.WorldArea, tx, ty int32) (uint16, uint16, bool) {
 		} else if y > r[1]+r[3] {
 			y = r[1] + r[3]
 		}
-		if x >= 0 && y >= 0 && x <= 65535 && y <= 65535 && Walkable(a, uint16(x), uint16(y)) {
-			return uint16(x), uint16(y), true
+		if x >= -32768 && y >= -32768 && x <= 32767 && y <= 32767 && Walkable(a, uint16(int16(x)), uint16(int16(y))) {
+			return uint16(int16(x)), uint16(int16(y)), true
 		}
 	}
 	return 0, 0, false

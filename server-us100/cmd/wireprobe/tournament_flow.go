@@ -87,6 +87,7 @@ func (w *worldSession) tournamentClearRewardPacket() (outboundPacket, error) {
 		clearExp = w.activeDungeon.Definition.BasisLevel * 120
 	}
 	payload, err := protocol.TournamentClearReward(protocol.TournamentClearRewardState{
+		Rank:         protocol.TournamentRankWin,
 		ClearExp:     clearExp,
 		NormalCards:  w.tournamentReward.normalCards[:],
 		SpecialCards: w.tournamentReward.specialCards[:],

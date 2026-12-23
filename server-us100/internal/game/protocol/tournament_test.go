@@ -134,6 +134,7 @@ func TestTournamentClearRewardEncoding(t *testing.T) {
 		{ItemID: 10000070, Count: 10, Option: 2},
 	}
 	raw, err := TournamentClearReward(TournamentClearRewardState{
+		Rank:         TournamentRankWin,
 		ClearExp:     10000,
 		NormalCards:  normal,
 		SpecialCards: special,
@@ -141,21 +142,24 @@ func TestTournamentClearRewardEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TournamentClearReward failed: %v", err)
 	}
-	// 4 (exp) + 1 (count1=0) + 1 (n=2) + 2*10 + 1 (n=2) + 2*10 = 47
-	if len(raw) != 47 {
-		t.Fatalf("NOTI 374 length = %d want 47", len(raw))
+	// 1 (rank) + 4 (exp) + 1 (count1=0) + 1 (n=2) + 2*10 + 1 (n=2) + 2*10 = 48
+	if len(raw) != 48 {
+		t.Fatalf("NOTI 374 length = %d want 48", len(raw))
 	}
-	if binary.LittleEndian.Uint32(raw[0:4]) != 10000 || raw[4] != 0 || raw[5] != 2 {
-		t.Fatalf("bad NOTI 374 header: %x", raw[:6])
+	if raw[0] != TournamentRankWin || binary.LittleEndian.Uint32(raw[1:5]) != 10000 || raw[5] != 0 || raw[6] != 2 {
+		t.Fatalf("bad NOTI 374 header: %x", raw[:7])
 	}
-	if binary.LittleEndian.Uint32(raw[6:10]) != 3037 || binary.LittleEndian.Uint32(raw[10:14]) != 10 || binary.LittleEndian.Uint16(raw[14:16]) != 0 {
-		t.Fatalf("bad first normal card: %x", raw[6:16])
+	if binary.LittleEndian.Uint32(raw[7:11]) != 3037 || binary.LittleEndian.Uint32(raw[11:15]) != 10 || binary.LittleEndian.Uint16(raw[15:17]) != 0 {
+		t.Fatalf("bad first normal card: %x", raw[7:17])
 	}
-	if raw[26] != 2 {
-		t.Fatalf("bad special card count: %d", raw[26])
+	if raw[27] != 2 {
+		t.Fatalf("bad special card count: %d", raw[27])
 	}
-	if binary.LittleEndian.Uint32(raw[37:41]) != 10000070 || binary.LittleEndian.Uint32(raw[41:45]) != 10 || binary.LittleEndian.Uint16(raw[45:47]) != 2 {
-		t.Fatalf("bad second special card: %x", raw[37:47])
+	if binary.LittleEndian.Uint32(raw[38:42]) != 10000070 || binary.LittleEndian.Uint32(raw[42:46]) != 10 || binary.LittleEndian.Uint16(raw[46:48]) != 2 {
+		t.Fatalf("bad second special card: %x", raw[38:48])
+	}
+	if _, err := TournamentClearReward(TournamentClearRewardState{Rank: 5}); err == nil {
+		t.Fatal("expected error for invalid tournament clear rank 5")
 	}
 }
 

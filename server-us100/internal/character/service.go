@@ -307,6 +307,9 @@ func (s *Service) EntryBasicProbeWithDisguise(role storage.Character, channelCon
 	var fame uint32
 	var neoPremiumKind byte
 	var partyFrame, partyReqFrame, weaponSkin uint32
+	var guildID, guildMark uint32
+	var guildName string
+	var guildRight uint16
 	expertJob := state.ExpertJob
 	expertJobExp := state.ExpertJobExp
 	if s != nil {
@@ -325,6 +328,14 @@ func (s *Service) EntryBasicProbeWithDisguise(role storage.Character, channelCon
 			partyFrame, partyReqFrame, weaponSkin = s.equippedTownSkins(role.AccountID, role.ID)
 			if expertJob == 0 && state.ExpertJobGiveupCount == 0 && role.ID > 0 {
 				expertJob = s.CompletedExpertJob(role.AccountID, role.ID)
+			}
+		}
+		if s.Store != nil && role.ID > 0 {
+			if g, gm, gok, gerr := s.Store.GetGuildByChar(context.Background(), role.ID); gerr == nil && gok {
+				guildID = g.ID
+				guildName = g.Name
+				guildMark = g.Mark
+				guildRight = uint16(gm.Grade)
 			}
 		}
 	} else {
@@ -347,6 +358,10 @@ func (s *Service) EntryBasicProbeWithDisguise(role storage.Character, channelCon
 		DisguiseIndex:        disguiseIndex,
 		SkillStyleExpanded:   state.SkillStyleExpanded,
 		ActiveSkillTree:      state.ActiveSkillTree,
+		GuildID:              guildID,
+		GuildName:            guildName,
+		GuildMark:            guildMark,
+		GuildRight:           guildRight,
 		Character: protocol.CharacterRow{
 			Name:        role.Name,
 			Profession:  role.Profession,

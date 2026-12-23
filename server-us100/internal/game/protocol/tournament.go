@@ -114,8 +114,19 @@ type TournamentRewardCard struct {
 	Option uint16
 }
 
+// Tournament rank indices for NOTI 374 leading u8 (0x1434e4007 -> +0x88),
+// rendered as frames 2*Rank and 2*Rank+1 of pve_rank.img (10 frames total).
+const (
+	TournamentRankQualifiers   byte = 0
+	TournamentRankSemis        byte = 1
+	TournamentRankFinals       byte = 2
+	TournamentRankChampionship byte = 3
+	TournamentRankWin          byte = 4
+)
+
 // TournamentClearRewardState is the payload state for NOTI 374.
 type TournamentClearRewardState struct {
+	Rank         byte
 	ClearExp     uint32
 	NormalCards  []TournamentRewardCard
 	SpecialCards []TournamentRewardCard
@@ -125,13 +136,17 @@ type TournamentClearRewardState struct {
 // SpecialCards must be non-empty on championship win so the client sets
 // CNTournamentModule+0x344 = 1 and opens the victory + reward card flow.
 func TournamentClearReward(s TournamentClearRewardState) ([]byte, error) {
+	if s.Rank > TournamentRankWin {
+		return nil, fmt.Errorf("invalid tournament clear rank: %d", s.Rank)
+	}
 	if len(s.NormalCards) > 4 {
 		return nil, fmt.Errorf("too many tournament normal cards: %d", len(s.NormalCards))
 	}
 	if len(s.SpecialCards) > 4 {
 		return nil, fmt.Errorf("too many tournament special cards: %d", len(s.SpecialCards))
 	}
-	p := add32(nil, s.ClearExp)
+	p := []byte{s.Rank}
+	p = add32(p, s.ClearExp)
 	p = append(p, 0) // count1 (unused player reward rows)
 	p = append(p, byte(len(s.NormalCards)))
 	for _, c := range s.NormalCards {

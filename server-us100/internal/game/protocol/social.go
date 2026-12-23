@@ -22,6 +22,7 @@ const (
 	ChatTypeGeneral  byte = 0x01
 	ChatTypeParty    byte = 0x02
 	ChatTypeWhisper  byte = 0x03
+	ChatTypeGuild    byte = 0x04
 	ChatTypeOneOnOne byte = 0x26
 )
 

@@ -30,6 +30,10 @@ type EntryBasicProbe struct {
 	DisguiseIndex        uint32 // 0x143808787: u32 -> [userInfo+0x3e4]
 	SkillStyleExpanded   bool   // 0x143804240: false emits 0xff (locked); true emits ActiveSkillTree and enables Style II
 	ActiveSkillTree      byte   // 0x143804240: 0 or 1 when SkillStyleExpanded is true
+	GuildID              uint32 // 0x1438085d4 -> [userInfo+0x334]
+	GuildName            string // 0x143803e00: raw guild name (<=63B, NULs stripped)
+	GuildMark            uint32 // 0x143803e00 -> 0x143f28050
+	GuildRight           uint16 // 0x143803e00 -> [userInfo+0x33c]
 	Character            CharacterRow
 }
 
@@ -165,7 +169,7 @@ func UserInfoBasicProbe(s EntryBasicProbe) ([]byte, error) {
 	p = append(p, 0, 0, 0, 0) // 0x1438084bc, 0x1438084db, 0x1438084fa, 0x14380850c
 	p = add32(add32(p, 0), 0) // 0x143808516, 0x143808550
 	p = append(p, 0)          // 0x143808594
-	p = add32(p, 0)           // 0x1438085d4
+	p = add32(p, s.GuildID)   // 0x1438085d4 -> [userInfo+0x334]
 	p = append(p, 0)          // 0x143808618 -> [tmp+0x344]
 	creatureName := s.CreatureName
 	if len(creatureName) >= 31 {
@@ -175,22 +179,22 @@ func UserInfoBasicProbe(s EntryBasicProbe) ([]byte, error) {
 	if s.CreatureTemplate != 0 && s.CreatureActive {
 		creatureActive = 1
 	}
-	p = append(addName(add32(p, s.CreatureTemplate), creatureName), creatureActive) // 0x143803320: u32 + str + u8 (1=>[userInfo+0x358]=0 fed/visible)
-	p = append(p, s.NeoPremiumKind)                                                 // 0x143805930: u8 ([userInfo+0x430]=kind, [userInfo+0x35c]=kind!=0)
-	p = add32(add32(p, 0), 0)                                                       // 0x143808645, 0x14380865e
-	p = add16(add32(addName(p, ""), 0), 0)                                          // 0x143803e00: str + u32 + u16
-	p = add32(p, 0)                                                                 // 0x143808680
-	p = append(p, 1, 0, 0)                                                          // 0x1438086da ([tmp+0x370]=1), 0x1438086ff, 0x14380870e
-	p = add32(append(p, s.ExpertJob), s.ExpertJobExp)                               // 0x143803b10: u8 expertJob + u32 expertJobExp
-	p = append(p, s.DisguiseType)                                                   // 0x14380877d -> [userInfo+0x3e0]
-	p = add32(add32(p, s.DisguiseIndex), 0)                                         // 0x143808787 -> [userInfo+0x3e4], 0x1438087b8
-	p = add16(p, 0)                                                                 // 0x1438087d2
-	p = add16(append(p, 0, 0), 0)                                                   // 0x143803f90: u8 + u8 + u16
-	p = append(add32(p, 0), make([]byte, 8)...)                                     // 0x1438087f5 u32 + 0x143808804 raw8
-	p = append(p, 1)                                                                // 0x14380ace0: native initialized flag 1 ([tmp+0x371]=1)
-	p = add32(p, 0)                                                                 // 0x1438093a0
-	p = append(p, 0)                                                                // 0x1438093b4
-	p = add16(p, 0)                                                                 // 0x1438093d7
+	p = append(addName(add32(p, s.CreatureTemplate), creatureName), creatureActive)    // 0x143803320: u32 + str + u8 (1=>[userInfo+0x358]=0 fed/visible)
+	p = append(p, s.NeoPremiumKind)                                                    // 0x143805930: u8 ([userInfo+0x430]=kind, [userInfo+0x35c]=kind!=0)
+	p = add32(add32(p, 0), 0)                                                          // 0x143808645, 0x14380865e
+	p = add16(add32(appendGuildString(p, s.GuildName, 63), s.GuildMark), s.GuildRight) // 0x143803e00: str + u32 + u16
+	p = add32(p, 0)                                                                    // 0x143808680
+	p = append(p, 1, 0, 0)                                                             // 0x1438086da ([tmp+0x370]=1), 0x1438086ff, 0x14380870e
+	p = add32(append(p, s.ExpertJob), s.ExpertJobExp)                                  // 0x143803b10: u8 expertJob + u32 expertJobExp
+	p = append(p, s.DisguiseType)                                                      // 0x14380877d -> [userInfo+0x3e0]
+	p = add32(add32(p, s.DisguiseIndex), 0)                                            // 0x143808787 -> [userInfo+0x3e4], 0x1438087b8
+	p = add16(p, 0)                                                                    // 0x1438087d2
+	p = add16(append(p, 0, 0), 0)                                                      // 0x143803f90: u8 + u8 + u16
+	p = append(add32(p, 0), make([]byte, 8)...)                                        // 0x1438087f5 u32 + 0x143808804 raw8
+	p = append(p, 1)                                                                   // 0x14380ace0: native initialized flag 1 ([tmp+0x371]=1)
+	p = add32(p, 0)                                                                    // 0x1438093a0
+	p = append(p, 0)                                                                   // 0x1438093b4
+	p = add16(p, 0)                                                                    // 0x1438093d7
 	serverGroup := s.Context[0]
 	if serverGroup == 0 {
 		serverGroup = 1

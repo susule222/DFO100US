@@ -705,3 +705,101 @@ func TestAuraTeleportCrossTownClampAndLevelRefusal(t *testing.T) {
 		t.Fatalf("expected ErrLevel for level 10 -> 40/0 (min 20), got %v", err)
 	}
 }
+
+func TestSignedNegativeWireCoordinatesAndCathedralRightPortal(t *testing.T) {
+	neg2 := uint16(0xfffe)   // int16(-2) == 65534
+	neg13 := uint16(0xfff3)  // int16(-13)
+	neg20 := uint16(0xffec)  // int16(-20)
+	neg200 := uint16(0xff38) // int16(-200)
+	neg1 := uint16(0xffff)   // int16(-1)
+
+	rect89_2 := [4]int32{-13, 256, 800, 140}
+	if !Contains(rect89_2, neg2, 309, 0) {
+		t.Fatalf("expected int16(-2) (wire %d) inside %v", neg2, rect89_2)
+	}
+	if Contains(rect89_2, neg200, 309, 0) {
+		t.Fatalf("expected int16(-200) (wire %d) outside %v", neg200, rect89_2)
+	}
+	if Contains([4]int32{0, 0, 500, 500}, neg1, 100, 0) {
+		t.Fatalf("expected int16(-1) (wire %d) outside [0,0,500,500]", neg1)
+	}
+
+	cat, err := catalog.LoadWorld("../../configs/us100/world.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a89_2, ok := cat.Areas["89/2"]
+	if !ok {
+		t.Fatal("missing Cathedral right area 89/2 in world.generated.json")
+	}
+	if !Walkable(a89_2, neg2, 309) {
+		t.Fatalf("expected (-2, 309) walkable in 89/2, walkable=%v", a89_2.Walkable)
+	}
+
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "cathedral_test.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	acctID, err := store.DevelopmentAccount(ctx, "cathedral-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Paladin",
+		ConfigVersion: cat.Source.Checksum,
+		State:         []byte(`{"level":86}`),
+	}, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AcceptQuest(ctx, acctID, role.ID, 3156, cat.Source.Checksum, 1, 100, nil, 0, "test-model"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitQuestReward(ctx, acctID, role.ID, 3156, cat.Source.Checksum, "test-model", "test-reward", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		return cur.State, json.RawMessage(`{}`), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	owner := QuestAccess{Account: acctID, Character: role.ID}
+
+	svc := Service{Store: store, Catalog: cat, Rules: Rules{RequirePortalProximity: true, PortalMargin: 48}}
+	// Exact live captured transition: Remidia Basilica 89/0 (1012, 399) -> 89/2 (65534, 309).
+	src := storage.WorldPosition{Town: 89, Area: 0, X: 1012, Y: 399}
+	got, err := svc.Transition(86, src, protocol.AreaChangeRequest{
+		Town: 89, Area: 2, X: neg2, Y: 309, PreviousTown: 89, PreviousArea: 0,
+	}, owner)
+	if err != nil {
+		t.Fatalf("89/0 -> 89/2 failed: %v", err)
+	}
+	if got.Town != 89 || got.Area != 2 || got.X != neg2 || got.Y != 309 {
+		t.Fatalf("unexpected 89/2 landing: %+v", got)
+	}
+	if err := svc.ValidatePosition(86, got, owner); err != nil {
+		t.Fatalf("ValidatePosition on 89/2 (-2, 309) failed: %v", err)
+	}
+
+	// Transitioning back from 89/2 (-2, 309) through portal [-22, 249, 40, 120] to 89/0 succeeds.
+	back, err := svc.Transition(86, got, protocol.AreaChangeRequest{
+		Town: 89, Area: 0, X: 980, Y: 399, PreviousTown: 89, PreviousArea: 2,
+	}, owner)
+	if err != nil {
+		t.Fatalf("89/2 -> 89/0 return failed: %v", err)
+	}
+	if back.Town != 89 || back.Area != 0 {
+		t.Fatalf("unexpected 89/0 return landing: %+v", back)
+	}
+
+	// Landing slightly left of negative-origin walkable rect (-20, 309) clamps to (-13, 309).
+	clamped, err := svc.Transition(86, src, protocol.AreaChangeRequest{
+		Town: 89, Area: 2, X: neg20, Y: 309, PreviousTown: 89, PreviousArea: 0,
+	}, owner)
+	if err != nil {
+		t.Fatalf("89/0 -> 89/2 clamped (-20, 309) failed: %v", err)
+	}
+	if clamped.X != neg13 || clamped.Y != 309 {
+		t.Fatalf("expected clamp to (-13/0x%x, 309), got (0x%x/%d, %d)", neg13, clamped.X, int16(clamped.X), clamped.Y)
+	}
+}

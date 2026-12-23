@@ -121,6 +121,8 @@ type worldSession struct {
 	disguiseType              byte
 	disguiseIndex             uint32
 	disguiseItem              uint32
+	pendingGuildName          string
+	pendingGuildPromote       string
 
 	ai *worldAIState
 }

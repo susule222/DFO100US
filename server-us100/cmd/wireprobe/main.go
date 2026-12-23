@@ -4376,6 +4376,28 @@ func main() {
 				}
 				continue
 			}
+			if worldState != nil && bootstrapped && frame.Type == 1 && isGuildCommand(frame.ID) {
+				if worldState.role.ID == 0 {
+					continue
+				}
+				if !verified {
+					event(map[string]any{"kind": "guild_request_rejected", "id": frame.ID, "reason": "checksum failed"})
+					continue
+				}
+				out, err := worldState.handleGuildCommand(frame.ID, plaintext)
+				if err != nil {
+					event(map[string]any{"kind": "guild_request_error", "id": frame.ID, "error": err.Error()})
+					continue
+				}
+				for _, pkt := range out {
+					if sendErr := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); sendErr != nil {
+						event(map[string]any{"kind": "guild_response_error", "id": frame.ID, "error": sendErr.Error()})
+						break
+					}
+					event(map[string]any{"kind": pkt.Name, "character_id": worldState.role.ID, "id": pkt.ID, "bytes": len(pkt.Payload)})
+				}
+				continue
+			}
 			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdChat || frame.ID == protocol.CmdSocialOp || frame.ID == protocol.CmdBlacklistAdd || frame.ID == protocol.CmdMailSend || frame.ID == protocol.CmdPvPRecord || frame.ID == protocol.CmdFriendAdd || frame.ID == protocol.CmdExplorerClubInfo || frame.ID == protocol.CmdClubFriendAdd) {
 				if worldState.role.ID == 0 {
 					continue
@@ -5223,6 +5245,9 @@ func main() {
 					packets = append(packets, outboundPacket{"titlebook_skin_restored", 1, protocol.CmdTitleBookSkin, entryTitleBookSkin})
 				}
 				packets = append(packets, adventurePacketsOnEntryWithContext(characters.Store, developmentAccount, role.WireID, byte(serverID), characters.Equipment, time.Now())...)
+				if worldState != nil {
+					packets = append(packets, worldState.guildEntryPackets()...)
+				}
 				if characters != nil && characters.Store != nil {
 					packets = append(packets, npcFavorPacketsOnEntry(characters.Store, developmentAccount, role.ID, time.Now())...)
 				}

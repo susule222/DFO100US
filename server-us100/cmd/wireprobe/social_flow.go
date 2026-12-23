@@ -110,6 +110,9 @@ func (w *worldSession) handleChat(p []byte) ([]outboundPacket, error) {
 			}
 		}
 	}
+	if chatType == protocol.ChatTypeGuild {
+		out = append(out, w.onGuildChatMessage(srvID, req.Message)...)
+	}
 	return out, nil
 }
 

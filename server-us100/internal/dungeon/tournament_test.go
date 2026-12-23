@@ -139,3 +139,67 @@ func TestTournamentSessionCompletion(t *testing.T) {
 		t.Fatalf("ClearedMaps = %v want [95265]", cleared)
 	}
 }
+
+func TestTournamentEnemyParsingWithType8NameRefs(t *testing.T) {
+	monsterPairs := [][2]int32{
+		{56156, 900}, {56045, 600}, {56044, 900}, {63471, 900},
+		{63467, 600}, {56462, 600}, {59023, 300}, {56042, 600},
+		{56155, 900}, {56727, 600}, {56460, 300}, {56459, 300},
+		{56464, 300}, {56729, 600}, {59026, 300},
+	}
+	cells := []pvf.Token{
+		{Type: 3, Text: "[tournament enemies]"},
+		{Type: 0, Value: 1},
+		{Type: 6, Text: "[monster]"},
+	}
+	for _, p := range monsterPairs {
+		cells = append(cells,
+			pvf.Token{Type: 0, Value: p[0]},
+			pvf.Token{Type: 0, Value: p[1]},
+			pvf.Token{Type: 8, Reference: "<7::name>"},
+		)
+	}
+	cells = append(cells, pvf.Token{Type: 3, Text: "[/tournament enemies]"})
+	pool, isAPC := ParseTournamentEnemies(catalog.ScriptRecord{Cells: cells})
+	if isAPC {
+		t.Fatal("expected monster pool, got APC")
+	}
+	if len(pool) != 15 {
+		t.Fatalf("pool len = %d want 15", len(pool))
+	}
+	bracket, rounds, _ := BuildTournamentLineup(pool, isAPC, 75, 12345)
+	uniqueRounds := map[uint32]bool{}
+	for _, r := range rounds {
+		uniqueRounds[r.Template] = true
+	}
+	if len(uniqueRounds) != 4 {
+		t.Fatalf("expected 4 distinct round opponents, got %v", rounds)
+	}
+	uniqueSlots := map[uint32]bool{}
+	for i := 1; i < 16; i++ {
+		uniqueSlots[bracket[0][i].ParticipantID] = true
+	}
+	if len(uniqueSlots) != 15 {
+		t.Fatalf("expected 15 distinct non-player bracket slots, got %d", len(uniqueSlots))
+	}
+
+	// Verify [apc] pool with Type 8 localization references also parses all entries.
+	apcPairs := [][2]int32{{20712, 300}, {20706, 300}, {11512, 300}, {30708, 300}}
+	apcCells := []pvf.Token{
+		{Type: 3, Text: "[tournament enemies]"},
+		{Type: 0, Value: 1},
+		{Type: 6, Text: "[apc]"},
+	}
+	for _, p := range apcPairs {
+		apcCells = append(apcCells,
+			pvf.Token{Type: 0, Value: p[0]},
+			pvf.Token{Type: 0, Value: p[1]},
+			pvf.Token{Type: 8, Reference: "<17::black_dragon_tournament_apc>"},
+		)
+	}
+	apcCells = append(apcCells, pvf.Token{Type: 3, Text: "[/tournament enemies]"})
+	apcPool, apcFlag := ParseTournamentEnemies(catalog.ScriptRecord{Cells: apcCells})
+	if !apcFlag || len(apcPool) != 4 {
+		t.Fatalf("apc pool with Type 8 = (%v, len=%d) want (true, 4)", apcFlag, len(apcPool))
+	}
+}

@@ -18,10 +18,12 @@ type TournamentEnemyPoolEntry struct {
 // 95266):
 //
 //	[tournament enemies]
-//	1 `[monster]` 56048 900 56047 300 ...
+//	1 `[monster]` 56048 900 `<7::zagyu_name>` 56047 300 `<7::moonsu_name>` ...
 //	[/tournament enemies]
 //
-// or `[apc]` instead of `[monster]` (Black Dragon 17102).
+// Real PVF entries include a Type 8 localization string reference after each
+// (TemplateID, Weight) pair, and Black Dragon 17102 uses `[apc]` instead of
+// `[monster]`.
 func ParseTournamentEnemies(script catalog.ScriptRecord) (entries []TournamentEnemyPoolEntry, isAPC bool) {
 	c := script.Cells
 	inSection := false
@@ -48,6 +50,9 @@ func ParseTournamentEnemies(script catalog.ScriptRecord) (entries []TournamentEn
 				kindSeen = true
 				continue
 			}
+			continue
+		}
+		if cell.Type == 8 {
 			continue
 		}
 		if i+1 >= len(c) {
