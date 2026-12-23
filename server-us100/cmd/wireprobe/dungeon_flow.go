@@ -1587,10 +1587,11 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 		if next.NeedsHellPillar() {
 			next.EnsureHellPartyWave(seed)
 		}
-		// Dynamic 0x2710 CAICharacter allies have [ai+0x173A8]=1 and persist
-		// across room transitions natively, so only spawn them in the start
-		// room and keep st.allies valid for combat/death accounting.
-		monsters = next.LivingMonsters()
+		// Include all active AI party allies in NOTI 29 on every room transition.
+		// ngs_stub.c:hook_aip_spawn_ai deduplicates live allies that transferred
+		// into the new room's CMap while automatically respawning any slot
+		// (especially 3rd/4th party members 40002/40003) that died or failed to carry over.
+		monsters = w.appendAIAlliesForRoomWithContext(next.LivingMonsters(), 1, next.Definition.BasisLevel)
 	}
 	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Revisit: revisit, IsHellRoom: next.HellRoomFlag(), Seed: seed, Map: next.Room.Map, Monsters: monsters})
 	if e != nil {

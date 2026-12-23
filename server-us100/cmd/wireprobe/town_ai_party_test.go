@@ -329,8 +329,8 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 			if len(noti9) != 52+9*int(wantMembers)+15 {
 				t.Fatalf("invite #%d NOTI 9 len=%d want=%d", i, len(noti9), 52+9*int(wantMembers)+15)
 			}
-			if binary.LittleEndian.Uint32(noti9[13:17]) != 0 || noti9[51] != wantMembers {
-				t.Fatalf("invite #%d NOTI 9 titleLen=%d members=%d", i, binary.LittleEndian.Uint32(noti9[13:17]), noti9[51])
+			if binary.LittleEndian.Uint32(noti9[13:17]) != 0 || noti9[19] != partyMaxMembers || noti9[51] != wantMembers {
+				t.Fatalf("invite #%d NOTI 9 titleLen=%d capacity=%d members=%d", i, binary.LittleEndian.Uint32(noti9[13:17]), noti9[19], noti9[51])
 			}
 			lastRow := 52 + int(wantMembers-1)*9
 			if gotActor := binary.LittleEndian.Uint16(noti9[lastRow+1 : lastRow+3]); gotActor != pop[i].ActorID {
@@ -462,11 +462,11 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 		}
 	}
 	nextBase := len(nextRun.LivingMonsters())
-	if int(next29[18]) != nextBase {
-		t.Fatalf("next room NOTI 29 monster count = %d, want %d (must not re-spawn persistent AI allies)", next29[18], nextBase)
+	if int(next29[18]) != nextBase+3 {
+		t.Fatalf("next room NOTI 29 monster count = %d, want %d (must include all 3 AI party allies)", next29[18], nextBase+3)
 	}
-	if allies := w.aiState().allies; len(allies) != 2 || allies[allyEntities[1]] == 0 || allies[allyEntities[2]] == 0 {
-		t.Fatalf("expected 2 surviving persistent AI ally entity mappings (%d, %d) across room transition, got %v", allyEntities[1], allyEntities[2], allies)
+	if allies := w.aiState().allies; len(allies) != 3 || allies[allyEntities[0]] == 0 || allies[allyEntities[1]] == 0 || allies[allyEntities[2]] == 0 {
+		t.Fatalf("expected 3 AI ally entity mappings (%d, %d, %d) across room transition, got %v", allyEntities[0], allyEntities[1], allyEntities[2], allies)
 	}
 
 	// 7. Leaving dungeon restores Town AI (NOTI 2 before NOTI 24), NOTI 9, and NOTI 11.
@@ -500,8 +500,8 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 	if seenAIUserInfo == 0 || noti24Idx < 0 || leaveNoti11Idx <= noti24Idx || leaveNoti9Idx <= leaveNoti11Idx {
 		t.Fatalf("expected town_ai_user_info then NOTI 24 then NOTI 11 then NOTI 9 on leaveDungeon, seen=%d noti24=%d noti11=%d noti9=%d", seenAIUserInfo, noti24Idx, leaveNoti11Idx, leaveNoti9Idx)
 	}
-	if len(restoredParty) != 52+9*4+15 || restoredParty[51] != 4 {
-		t.Fatalf("expected 4-member party restored on leaveDungeon, got len=%d members=%d", len(restoredParty), restoredParty[51])
+	if len(restoredParty) != 52+9*4+15 || restoredParty[19] != partyMaxMembers || restoredParty[51] != 4 {
+		t.Fatalf("expected 4-member party restored on leaveDungeon, got len=%d capacity=%d members=%d", len(restoredParty), restoredParty[19], restoredParty[51])
 	}
 	if len(restoredP2P) != 1+22*4 || restoredP2P[0] != 4 {
 		t.Fatalf("expected 4-member NOTI 11 restored on leaveDungeon, got len=%d peers=%d", len(restoredP2P), restoredP2P[0])
@@ -631,15 +631,24 @@ func TestTownAIPlayerLikeMovementAndDungeonAllies(t *testing.T) {
 	walkable := [][4]int32{{40, 100, 800, 160}}
 	mgr := newTownAIManager(nil, charsCat, 4242)
 
-	// Verify non-FSM PvE autocharacter/APC template assignment covers professions and subclasses.
+	// Verify non-FSM PvE autocharacter/Master template assignment covers professions and subclasses.
 	if got := pickAICombatTemplate(0, 3, nil); got != 803 {
 		t.Fatalf("swordman adv=3 template = %d, want 803 (auto_swordman3)", got)
 	}
-	if got := pickAICombatTemplate(0, 5, nil); got != 2501 {
-		t.Fatalf("swordman adv=5 template = %d, want 2501 (customMyApcSwordman)", got)
+	if got := pickAICombatTemplate(0, 5, nil); got != 801 {
+		t.Fatalf("swordman adv=5 template = %d, want 801 (wrapped auto_swordman1)", got)
 	}
-	if got := pickAICombatTemplate(14, 1, nil); got != 70003 {
-		t.Fatalf("fpriest template = %d, want 70003 (despair_atpriest)", got)
+	if got := pickAICombatTemplate(2, 3, nil); got != 11211 {
+		t.Fatalf("gunner adv=3 template = %d, want 11211 (gunnerAI_02[Master])", got)
+	}
+	if got := pickAICombatTemplate(4, 2, nil); got != 21210 {
+		t.Fatalf("mpriest adv=2 template = %d, want 21210 (priestAI_01[Master])", got)
+	}
+	if got := pickAICombatTemplate(14, 1, nil); got != 71202 {
+		t.Fatalf("fpriest adv=1 template = %d, want 71202 (Crusader[Master])", got)
+	}
+	if got := pickAICombatTemplate(14, 4, nil); got != 71211 {
+		t.Fatalf("fpriest adv=4 template = %d, want 71211 (Mistress[Master])", got)
 	}
 	if got := pickAICombatTemplate(9, 0, nil); got != 805 {
 		t.Fatalf("darkknight template = %d, want 805 (auto_darkswordman)", got)

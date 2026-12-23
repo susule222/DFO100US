@@ -39,7 +39,7 @@ func TestPartyMultiMemberAndDecoders(t *testing.T) {
 	}
 	if binary.LittleEndian.Uint16(one[0:2]) != 1 || binary.LittleEndian.Uint16(one[4:6]) != 1 ||
 		one[6] != 1 || one[7] != 20 || binary.LittleEndian.Uint32(one[13:17]) != 0 ||
-		one[51] != 1 || one[52] != 0 || binary.LittleEndian.Uint16(one[53:55]) != 42 {
+		one[19] != 1 || one[51] != 1 || one[52] != 0 || binary.LittleEndian.Uint16(one[53:55]) != 42 {
 		t.Fatalf("1-member PartyInfoContext unexpected layout: %x", one)
 	}
 	four, err := PartyInfoContext(1, []uint16{42, 20001, 20002, 20003}, 4, [2]byte{1, 20})
@@ -49,8 +49,8 @@ func TestPartyMultiMemberAndDecoders(t *testing.T) {
 	if want := 52 + 9*4 + 15; len(four) != want {
 		t.Fatalf("4-member PartyInfoContext len = %d, want %d", len(four), want)
 	}
-	if binary.LittleEndian.Uint32(four[13:17]) != 0 || four[51] != 4 {
-		t.Fatalf("titleLen=%d members=%d, want 0/4", binary.LittleEndian.Uint32(four[13:17]), four[51])
+	if binary.LittleEndian.Uint32(four[13:17]) != 0 || four[19] != 4 || four[51] != 4 {
+		t.Fatalf("titleLen=%d capacity=%d members=%d, want 0/4/4", binary.LittleEndian.Uint32(four[13:17]), four[19], four[51])
 	}
 	for i, wantActor := range []uint16{42, 20001, 20002, 20003} {
 		row := 52 + i*9

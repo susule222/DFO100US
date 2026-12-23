@@ -74,6 +74,7 @@ func PartyDisbandInfoContext(partyID uint16, context [2]byte) ([]byte, error) {
 //   - [4:6]: partyID (0x143500eb6)
 //   - [6], [7]: serverID, channelID (0x143500ec3 / 0x143500ed0)
 //   - [13:17]: u32 partyTitleLen = 0 (0x1435010f1)
+//   - [19]: u8 maxMembers = capacity -> [partyInfo+0x54] / [CParty+0x5C] (0x14350111d..0x1435011fb)
 //   - [51]: u8 memberCount = len(members) (0x14350143b)
 //   - [52 + i*9]: u8 slot + u16 actorID + 6 zero tail bytes (0x14350149b..0x143501b89)
 //   - trailing 15 zero bytes so [rsp+0x60] at 0x1435022e6 == 0 and jumps to 0x14350388d.
@@ -89,6 +90,9 @@ func PartyInfoContext(partyID uint16, members []uint16, capacity byte, context [
 	if capacity < byte(len(members)) {
 		return nil, fmt.Errorf("party capacity %d smaller than member count %d", capacity, len(members))
 	}
+	if capacity == 0 {
+		capacity = 4
+	}
 	seen := make(map[uint16]bool, len(members))
 	for _, m := range members {
 		if m == 0 || m == 65535 || seen[m] {
@@ -100,6 +104,7 @@ func PartyInfoContext(partyID uint16, members []uint16, capacity byte, context [
 	binary.LittleEndian.PutUint16(p[0:2], 1)
 	binary.LittleEndian.PutUint16(p[4:6], partyID)
 	p[6], p[7] = context[0], context[1]
+	p[19] = capacity
 	p[51] = byte(len(members))
 	for i, actor := range members {
 		row := 52 + i*9
