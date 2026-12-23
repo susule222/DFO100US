@@ -4264,6 +4264,7 @@ func main() {
 						worldState.deathSent = nil
 						worldState.completionSent = false
 						worldState.resultSent = false
+						worldState.tournamentReward = nil
 						worldState.resetCards()
 						worldState.selectingDungeon = p.Payload[2] == 1
 					}

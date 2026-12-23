@@ -296,6 +296,9 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 		}
 		return w.legacyResultExit(r)
 	}
+	if w.activeDungeon != nil && w.activeDungeon.Definition.Tournament {
+		return w.tournamentSettlementExit(r)
+	}
 	if e = w.cardsReady(); e != nil {
 		return nil, nil, e
 	}

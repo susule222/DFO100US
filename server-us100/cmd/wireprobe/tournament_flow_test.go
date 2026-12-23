@@ -432,3 +432,287 @@ func TestTournamentFlowFullLifecycleAndAwakeningQuest(t *testing.T) {
 		t.Fatal("post-tournament CMD 15 (123) did not clear tournament state")
 	}
 }
+
+func TestTournamentSettlementExitOptions(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join("..", "..", "configs", "us100")
+
+	wc, err := catalog.LoadWorld(filepath.Join(dir, "world.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc, err := catalog.LoadDungeons(filepath.Join(dir, "dungeons.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lootCat, err := catalog.LoadLoot(filepath.Join(dir, "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tables, err := loot.Parse(lootCat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropRules, err := loot.LoadRules(filepath.Join(dir, "rules.drop.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules, err := inventory.LoadBagRules(filepath.Join(dir, "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog(filepath.Join(dir, "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qc, err := catalog.LoadQuests(filepath.Join(dir, "quests.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gatePos storage.WorldPosition
+	pickPos := func(a catalog.WorldArea) storage.WorldPosition {
+		if len(a.Walkable) > 0 {
+			r := a.Walkable[0]
+			return storage.WorldPosition{
+				Town: a.Town,
+				Area: a.Area,
+				X:    uint16(r[0] + r[2]/2),
+				Y:    uint16(r[1] + r[3]/2),
+			}
+		}
+		return storage.WorldPosition{Town: a.Town, Area: a.Area, X: 100, Y: 100}
+	}
+	if a, ok := wc.Areas[catalog.AreaKey(11, 2)]; ok && a.Kind == "[dungeon gate]" {
+		gatePos = pickPos(a)
+	} else {
+		for _, a := range wc.Areas {
+			if a.Kind == "[dungeon gate]" && len(a.Walkable) > 0 {
+				gatePos = pickPos(a)
+				break
+			}
+		}
+	}
+
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "tournament_exit.db"), SkipSeed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	accID, err := store.DevelopmentAccount(ctx, "tournament_exit_tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawState, err := inventory.SaveBag(json.RawMessage(`{"level":86}`), inventory.Bag{Version: "ordinary-bag-v1", Gold: 10000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "ExitBlade",
+		Profession:    0,
+		ConfigVersion: dc.Source.Checksum,
+		State:         rawState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 10
+
+	// Complete Q3616 prerequisite for Town 11 Area 2.
+	if _, err := store.AcceptQuest(ctx, accID, role.ID, 3616, wc.Source.Checksum, 1, 200, nil, 1, quest.SingleClearMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CompleteQuestObjective(ctx, accID, role.ID, 3616, wc.Source.Checksum, quest.SingleClearMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitQuestReward(ctx, accID, role.ID, 3616, wc.Source.Checksum, quest.SingleClearMap, "test-prereq", func(c storage.Character) (json.RawMessage, json.RawMessage, error) {
+		return c.State, json.RawMessage(`{}`), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pairs := [][2]int32{
+		{56048, 900}, {56047, 300}, {56461, 900}, {56043, 900},
+		{59022, 600}, {56463, 600}, {59024, 300}, {56046, 300},
+		{59021, 900}, {59020, 600}, {56458, 600}, {56041, 300},
+		{56040, 300}, {56465, 300}, {59027, 300},
+	}
+	tCat := makeTestTournamentCatalog(dc.Source.Checksum, 123, 95265, "[monster]", pairs)
+	ws := &worldSession{
+		service:    &world.Service{Catalog: wc, Store: store},
+		account:    accID,
+		role:       role,
+		level:      86,
+		state:      storage.WorldState{Position: gatePos},
+		dungeons:   &tCat,
+		characters: &character.Service{Store: store},
+		quests:     &quest.Service{Catalog: qc, Store: store},
+		loot: &loot.Service{
+			Store:     store,
+			Catalog:   lootCat,
+			Tables:    tables,
+			Rules:     dropRules,
+			Equipment: eqCat,
+			BagRules:  bagRules,
+		},
+		gateSet: gateSetOptions{
+			MinimalGate:    true,
+			ReferenceOrder: true,
+			GateAck:        true,
+			EnterSelect:    true,
+			PartyPreload:   true,
+		},
+	}
+	wm := ws.gateWorldmap()
+	tCat.Gates = map[uint32][]catalog.GateNode{wm: {{Dungeon: 123, Quest: -1}}}
+
+	enterAndComplete := func(diff byte) {
+		ws.activeDungeon = nil
+		ws.completionSent = false
+		ws.resultSent = false
+		ws.tournamentReward = nil
+		sess, _, err := ws.selectDungeon(buildTournamentSelectPayload(123, diff))
+		if err != nil {
+			t.Fatalf("selectDungeon failed: %v", err)
+		}
+		ws.activeDungeon = sess
+		if _, err := ws.finishDungeonLoading(make([]byte, 16)); err != nil {
+			t.Fatalf("finishDungeonLoading failed: %v", err)
+		}
+	}
+	finishAllRounds := func() {
+		for r := 0; r < 4; r++ {
+			if _, err := ws.monsterDeath(buildTournamentDeathPayload(uint32(4096+r), role.WireID)); err != nil {
+				t.Fatalf("round %d monsterDeath failed: %v", r, err)
+			}
+		}
+		if !ws.activeDungeon.Completed() {
+			t.Fatal("expected tournament completed")
+		}
+	}
+	cmd72 := func(state, opt byte) []byte {
+		p := make([]byte, 16)
+		p[0] = state
+		p[1] = opt
+		p[2] = 1
+		return p
+	}
+
+	// 1. CMD 72 before completion must be refused.
+	enterAndComplete(2)
+	if _, _, err := ws.settlementExit(cmd72(1, 2)); err == nil {
+		t.Fatal("expected CMD 72 before tournament completion to fail")
+	}
+
+	// Finish all 4 rounds so NOTI 374 populates ws.tournamentReward.
+	finishAllRounds()
+
+	// 2. State=2 (focus cursor highlight) returns settlement_focus_ack.
+	pending, focusPlan, err := ws.settlementExit(cmd72(2, 2))
+	if err != nil || pending != nil || len(focusPlan) != 1 || focusPlan[0].Name != "settlement_focus_ack" || focusPlan[0].Kind != 1 || focusPlan[0].ID != 72 {
+		t.Fatalf("CMD 72 State=2 unexpected: pending=%v plan=%+v err=%v", pending, focusPlan, err)
+	}
+
+	// 3. Option=2 (返回城镇 F12) AFTER CMD 450 returns ACK 72 + NOTI 3/23/24 with no duplicate grant.
+	if _, err := ws.tournamentRewardSelect([]byte{0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatalf("CMD 450 normal pick failed: %v", err)
+	}
+	pending, townPlan, err := ws.settlementExit(cmd72(1, 2))
+	if err != nil || pending != nil {
+		t.Fatalf("CMD 72 Option=2 after pick failed: pending=%v err=%v", pending, err)
+	}
+	var gotAck72, gotNoti3, gotNoti23, gotNoti24, gotInv14 bool
+	for _, p := range townPlan {
+		switch {
+		case p.Name == "settlement_exit_ack" && p.Kind == 1 && p.ID == 72:
+			gotAck72 = true
+		case p.Kind == 0 && p.ID == 3:
+			gotNoti3 = true
+		case p.Kind == 0 && p.ID == 23:
+			gotNoti23 = true
+		case p.Kind == 0 && p.ID == 24:
+			gotNoti24 = true
+		case p.Kind == 0 && p.ID == 14:
+			gotInv14 = true
+		}
+	}
+	if !gotAck72 || !gotNoti3 || !gotNoti23 || !gotNoti24 || gotInv14 {
+		t.Fatalf("Option=2 after pick mismatch: ack72=%v noti3=%v noti23=%v noti24=%v inv14=%v", gotAck72, gotNoti3, gotNoti23, gotNoti24, gotInv14)
+	}
+
+	// 4. Option=2 (返回城镇 F12) BEFORE CMD 450 auto-grants normal card 0 (NOTI 14) before ACK 72 + town return.
+	enterAndComplete(2)
+	finishAllRounds()
+	trBefore := ws.tournamentReward
+	pending, autoPlan, err := ws.settlementExit(cmd72(1, 2))
+	if err != nil || pending != nil {
+		t.Fatalf("CMD 72 Option=2 before pick failed: pending=%v err=%v", pending, err)
+	}
+	invIdx, ackIdx := -1, -1
+	for i, p := range autoPlan {
+		if p.Kind == 0 && p.ID == 14 && invIdx < 0 {
+			invIdx = i
+		}
+		if p.Name == "settlement_exit_ack" && p.Kind == 1 && p.ID == 72 && ackIdx < 0 {
+			ackIdx = i
+		}
+	}
+	if invIdx < 0 || ackIdx <= invIdx {
+		t.Fatalf("expected NOTI 14 auto-grant before settlement_exit_ack, got invIdx=%d ackIdx=%d", invIdx, ackIdx)
+	}
+	if trBefore == nil || !trBefore.normalDone || trBefore.normalPicked[0] != 0 {
+		t.Fatalf("expected normal card 0 marked picked, got %+v", trBefore)
+	}
+	if ws.tournamentReward != nil {
+		t.Fatalf("expected leaveDungeon to clear ws.tournamentReward, got %+v", ws.tournamentReward)
+	}
+
+	// 5. Option=0 (再次挑战 F10) returns new pending session with preserved Difficulty + ACK 16 + NOTI 372 + NOTI 373.
+	pending, retryPlan, err := ws.settlementExit(cmd72(1, 0))
+	if err != nil || pending == nil {
+		t.Fatalf("CMD 72 Option=0 retry failed: pending=%v err=%v", pending, err)
+	}
+	if pending.Definition.ID != 123 || pending.Difficulty != 2 {
+		t.Fatalf("retry session mismatch: id=%d diff=%d want 123/2", pending.Definition.ID, pending.Difficulty)
+	}
+	var rAck72, rAck16, r372, r373 bool
+	for _, p := range retryPlan {
+		switch {
+		case p.Name == "settlement_exit_ack" && p.Kind == 1 && p.ID == 72:
+			rAck72 = true
+		case p.Kind == 1 && p.ID == 16:
+			rAck16 = true
+		case p.Kind == 0 && p.ID == protocol.NotiTournamentInfo:
+			r372 = true
+		case p.Kind == 0 && p.ID == protocol.NotiTournamentMapInfo:
+			r373 = true
+		}
+	}
+	if !rAck72 || !rAck16 || !r372 || !r373 {
+		t.Fatalf("Option=0 retry packets mismatch: ack72=%v ack16=%v 372=%v 373=%v", rAck72, rAck16, r372, r373)
+	}
+
+	// 6. Option=1 (选择其他地下城 F11) returns ACK 72 + ACK 15 + NOTI 27.
+	pending, selectPlan, err := ws.settlementExit(cmd72(1, 1))
+	if err != nil || pending != nil {
+		t.Fatalf("CMD 72 Option=1 select-another failed: pending=%v err=%v", pending, err)
+	}
+	var sAck72, sAck15, s27 bool
+	for _, p := range selectPlan {
+		switch {
+		case p.Name == "settlement_exit_ack" && p.Kind == 1 && p.ID == 72:
+			sAck72 = true
+		case p.Kind == 1 && p.ID == 15:
+			sAck15 = true
+		case p.Kind == 0 && p.ID == 27:
+			s27 = true
+		}
+	}
+	if !sAck72 || !sAck15 || !s27 {
+		t.Fatalf("Option=1 select-another packets mismatch: ack72=%v ack15=%v 27=%v", sAck72, sAck15, s27)
+	}
+}
