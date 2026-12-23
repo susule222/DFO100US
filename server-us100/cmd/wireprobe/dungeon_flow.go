@@ -821,8 +821,6 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	if r.ID != catalog.PoongjinTrainingRoomID && !s.Definition.Tournament {
 		if s.HellMode {
 			s.AssignHellParty(seed)
-		} else if ev := w.eventPolicy(); ev.HellParty.Enabled {
-			s.AssignRandomHell(seed, ev.HellParty.TriggerChance, ev.HellParty.MinDungeonLevel)
 		}
 		w.addHalloweenWisp(s, now)
 		campfirePackets = w.addCampfireEmber(s, now)

@@ -939,7 +939,7 @@ class ActivityCenterPage(QWidget):
 
         hp = p.get('hell_party') or {}
         self.hell_chk.setChecked(bool(hp.get('enabled')))
-        self.hell_chance_spin.setValue(int(hp.get('trigger_chance', 35)))
+        self.hell_chance_spin.setValue(int(hp.get('trigger_chance', 0)))
         self.hell_minlv_spin.setValue(int(hp.get('min_dungeon_level', 1)))
         self.hell_count_spin.setValue(int(hp.get('drop_count', 2)))
         self.hell_epic_spin.setValue(int(hp.get('epic_weight', 85)))

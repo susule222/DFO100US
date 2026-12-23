@@ -213,7 +213,7 @@ func DefaultActive() Policy {
 		},
 		HellParty: HellPartyPolicy{
 			Enabled:         true,
-			TriggerChance:   35,
+			TriggerChance:   0,
 			MinDungeonLevel: 1,
 			DropCount:       2,
 			EpicWeight:      85,

@@ -513,22 +513,50 @@ func TestNormalRunAndRandomHellDoNotConsumeTickets(t *testing.T) {
 	w.eventsPath = evPath
 	sess, plan, err := w.selectDungeonAt(hellSelectReq(70, 0, 0), time.Now())
 	if err != nil {
-		t.Fatalf("normal run with RandomHell enabled must not fail without tickets: %v", err)
+		t.Fatalf("normal run with HellParty event enabled must not fail without tickets: %v", err)
 	}
-	if !sess.HasHellRoom {
-		t.Fatal("expected RandomHell room to trigger in normal run")
+	if sess.HasHellRoom {
+		t.Fatal("normal run (Mode2=0) must NOT spawn Hell Party even when HellParty event TriggerChance=100")
 	}
 	if sess.HellMode || sess.HellMode2 != 0 {
 		t.Fatalf("normal run must keep HellMode=false HellMode2=0, got %v/%d", sess.HellMode, sess.HellMode2)
 	}
+	var sawInfo, sawStart bool
 	for _, pkt := range plan {
 		if pkt.Name == "hell_entry_tickets_spent" {
 			t.Fatalf("normal run emitted hell_entry_tickets_spent")
 		}
+		if pkt.Name == "dungeon_info_sent" {
+			sawInfo = true
+			if len(pkt.Payload) < 12 || pkt.Payload[10] != 0xff || pkt.Payload[11] != 0xff {
+				t.Fatalf("normal run NOTI 28 RandomHell = (%d,%d), want (255,255)", pkt.Payload[10], pkt.Payload[11])
+			}
+		}
+		if pkt.Name == "dungeon_start_map_sent" {
+			sawStart = true
+			if len(pkt.Payload) < 4 || pkt.Payload[len(pkt.Payload)-3] != 0 {
+				t.Fatalf("normal run NOTI 29 IsHellRoom flag = %d, want 0", pkt.Payload[len(pkt.Payload)-3])
+			}
+		}
+	}
+	if !sawInfo || !sawStart {
+		t.Fatalf("expected NOTI 28 and NOTI 29 in plan, sawInfo=%v sawStart=%v", sawInfo, sawStart)
 	}
 	ch := loadFixtureChar(t, store)
 	if got := bagQty(t, ch.State, 3330); got != 0 {
 		t.Fatalf("expected 0 Demon Invitations, got %d", got)
+	}
+
+	// Explicit Hell Mode (Mode2=1) with tickets must still assign Hell Party.
+	wHell, _ := makeHellTicketFixture(t, 70, classicHellDef(70, 75, 0), 17,
+		[]inventory.BagItem{{Slot: 121, Template: 3330, Amount: 22}}, nil)
+	wHell.eventsPath = evPath
+	hellSess, _, err := wHell.selectDungeonAt(hellSelectReq(70, 0, 1), time.Now())
+	if err != nil {
+		t.Fatalf("explicit Hell Mode selectDungeonAt failed: %v", err)
+	}
+	if !hellSess.HellMode || !hellSess.HasHellRoom {
+		t.Fatalf("explicit Hell Mode must set HellMode=true HasHellRoom=true, got %v/%v", hellSess.HellMode, hellSess.HasHellRoom)
 	}
 }
 

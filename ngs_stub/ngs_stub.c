@@ -4576,6 +4576,9 @@ static void install_panel_fill(void)
 #define AIP_FN_AI_INIT_PM_RVA       0x3CA7520
 #define AIP_FN_GET_LOCAL_PLAYER_RVA 0x3EFE5C0
 #define AIP_FN_AI_SEARCH_TARGET_RVA 0x3E92200
+#define AIP_FN_AI_IS_MY_CONTROL_RVA 0x3CA1900
+#define AIP_FN_AI_LOAD_SCRIPT_RVA   0x3CA8630
+#define AIP_FN_OBJ_SET_PHASES_RVA   0x3D9B270
 
 typedef struct {
     int item_id;
@@ -4621,6 +4624,9 @@ typedef void (__fastcall *aip_ai_init_pm_fn)(void *ai);
 typedef void *(__fastcall *aip_get_local_player_fn)(void);
 typedef void (__fastcall *aip_search_target_fn)(void *ai_ctrl);
 typedef void (__fastcall *aip_vtbl_set_master_fn)(void *ai, void *master);
+typedef unsigned char (__fastcall *aip_is_my_control_fn)(void *ai);
+typedef void (__fastcall *aip_load_ai_script_fn)(void *ai, unsigned char bNoAI, unsigned char arg3, unsigned char arg4);
+typedef void (__fastcall *aip_set_phases_fn)(void *obj, const void *vec);
 
 typedef void *(__fastcall *aip_vtbl_get_item_fn)(void *ch, int slot);
 typedef void *(__fastcall *aip_vtbl_get_enc_fn)(void *obj);
@@ -4649,6 +4655,7 @@ static aip_noti9_fn g_aip_orig_noti9 = NULL;
 static aip_spawn_ai_fn g_aip_orig_spawn = NULL;
 static aip_on_spawned_fn g_aip_orig_on_spawned = NULL;
 static aip_ai_dtor_fn g_aip_orig_dtor = NULL;
+static aip_is_my_control_fn g_aip_orig_is_my_control = NULL;
 
 static void *__fastcall aip_shim_get_aiscript(void *self)
 {
@@ -4984,6 +4991,7 @@ static void aip_apply_snapshot_to_ai(void *ai, int slot)
     if (!s->valid) {
         return;
     }
+    g_aip_live_ai[slot] = ai;
     __try {
         aip_create_item_fn fn_create = (aip_create_item_fn)(g_aip_exe + AIP_FN_CREATE_ITEM_RVA);
         aip_set_wstr_fn fn_setw = (aip_set_wstr_fn)(g_aip_exe + AIP_FN_SET_WSTR_RVA);
@@ -5021,6 +5029,11 @@ static void aip_apply_snapshot_to_ai(void *ai, int slot)
         }
 
         BYTE *ai_script = *(BYTE **)((BYTE *)ai + 0x17290);
+        BYTE *ai_ctrl_chk = *(BYTE **)((BYTE *)ai + 0x17660);
+        if (ai_script == NULL || ai_ctrl_chk == NULL) {
+            ((aip_load_ai_script_fn)(g_aip_exe + AIP_FN_AI_LOAD_SCRIPT_RVA))(ai, 0, 0, 1);
+            ai_script = *(BYTE **)((BYTE *)ai + 0x17290);
+        }
         if (ai_script != NULL && s->name[0] != L'\0') {
             fn_setw(ai_script + 8, s->name);
             ((aip_vtbl_set_name_fn)avt[0x1B98 / sizeof(void *)])(ai, ai_script + 8);
@@ -5030,7 +5043,13 @@ static void aip_apply_snapshot_to_ai(void *ai, int slot)
         }
         ((aip_vtbl_rebuild_fn)avt[0x1BB0 / sizeof(void *)])(ai, 1);
         size_t skill_count = 0;
+        size_t ks_src = 0;
         if (ai_script != NULL) {
+            BYTE *ks_begin = *(BYTE **)(ai_script + 0xC68);
+            BYTE *ks_end   = *(BYTE **)(ai_script + 0xC70);
+            if (ks_begin != NULL && ks_end >= ks_begin) {
+                ks_src = (size_t)(ks_end - ks_begin) / 40;
+            }
             BYTE *sk_begin = *(BYTE **)(ai_script + 0x14D0);
             BYTE *sk_end   = *(BYTE **)(ai_script + 0x14D8);
             if (sk_begin != NULL && sk_end >= sk_begin) {
@@ -5058,7 +5077,56 @@ static void aip_apply_snapshot_to_ai(void *ai, int slot)
         if (local_player != NULL) {
             ((aip_vtbl_set_master_fn)avt[0x10D8 / sizeof(void *)])(ai, local_player);
         }
+
+        int ctrl_before = (g_aip_orig_is_my_control != NULL) ? (int)g_aip_orig_is_my_control(ai) : -1;
+        int ctrl_after = (int)((aip_is_my_control_fn)avt[0x540 / sizeof(void *)])(ai);
+
+        size_t phases_lp = 0;
+        if (local_player != NULL) {
+            BYTE *lp_begin = *(BYTE **)((BYTE *)local_player + 0xE20);
+            BYTE *lp_end   = *(BYTE **)((BYTE *)local_player + 0xE28);
+            if (lp_begin != NULL && lp_end >= lp_begin) {
+                phases_lp = (size_t)(lp_end - lp_begin);
+            }
+        }
+        size_t phases_ai = 0;
+        {
+            BYTE *ai_begin = *(BYTE **)((BYTE *)ai + 0xE20);
+            BYTE *ai_end   = *(BYTE **)((BYTE *)ai + 0xE28);
+            if (ai_begin != NULL && ai_end >= ai_begin) {
+                phases_ai = (size_t)(ai_end - ai_begin);
+            }
+        }
+        if (phases_ai == 0) {
+            aip_set_phases_fn fn_set_phases = (aip_set_phases_fn)(g_aip_exe + AIP_FN_OBJ_SET_PHASES_RVA);
+            if (local_player != NULL && phases_lp > 0) {
+                fn_set_phases(ai, (const BYTE *)local_player + 0xE18);
+            } else {
+                struct {
+                    void *proxy;
+                    BYTE *first;
+                    BYTE *last;
+                    BYTE *end;
+                } fallback_vec;
+                BYTE phase0 = 0;
+                fallback_vec.proxy = NULL;
+                fallback_vec.first = &phase0;
+                fallback_vec.last = &phase0 + 1;
+                fallback_vec.end = &phase0 + 1;
+                fn_set_phases(ai, &fallback_vec);
+            }
+        }
+        size_t phases_ai_after = 0;
+        {
+            BYTE *ai_begin = *(BYTE **)((BYTE *)ai + 0xE20);
+            BYTE *ai_end   = *(BYTE **)((BYTE *)ai + 0xE28);
+            if (ai_begin != NULL && ai_end >= ai_begin) {
+                phases_ai_after = (size_t)(ai_end - ai_begin);
+            }
+        }
+
         BYTE *ai_ctrl = *(BYTE **)((BYTE *)ai + 0x17660);
+        void *target_after = NULL;
         if (ai_ctrl != NULL) {
             // [ai_ctrl+0x908] is m_pForcedTarget (NOT m_pMaster); setting it to
             // local_player locks Room 1 targeting onto the player. Clear it and
@@ -5068,10 +5136,14 @@ static void aip_apply_snapshot_to_ai(void *ai, int slot)
             *(void **)(ai_ctrl + 0x6F8) = NULL;
             *(BYTE *)(ai_ctrl + 0x8B0)  = 1;
             ((aip_search_target_fn)(g_aip_exe + AIP_FN_AI_SEARCH_TARGET_RVA))(ai_ctrl);
+            target_after = *(void **)(ai_ctrl + 0x6C8);
         }
-        g_aip_live_ai[slot] = ai;
-        aip_log("ai_party: applied slot=%d ai=%p lv=%d equipped=%d skills=%llu\n",
-                slot, ai, s->level, equipped, (unsigned long long)skill_count);
+        int tpl_id = aip_decrypt_read((const BYTE *)ai + 0x17298);
+        unsigned int no_ai = (unsigned int)(*((const BYTE *)ai + 0x17B00));
+        aip_log("ai_party: applied slot=%d ai=%p tpl=%d lv=%d eq=%d ctrl=%d->%d ph=%llu/%llu->%llu noai=%u ks=%llu/%llu tgt=%p\n",
+                slot, ai, tpl_id, s->level, equipped, ctrl_before, ctrl_after,
+                (unsigned long long)phases_lp, (unsigned long long)phases_ai, (unsigned long long)phases_ai_after,
+                no_ai, (unsigned long long)ks_src, (unsigned long long)skill_count, target_after);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         aip_log("ai_party: apply slot=%d ai=%p SEH exception\n", slot, ai);
     }
@@ -5148,6 +5220,21 @@ static void *__fastcall hook_aip_get_squad_ai(void *mgr, int slot)
     return NULL;
 }
 
+static unsigned char __fastcall hook_aip_is_my_control(void *ai)
+{
+    if (ai != NULL && g_aip_ui_active) {
+        for (int i = 0; i < AIP_MAX_SLOTS; i++) {
+            if (g_aip_live_ai[i] == ai) {
+                return 1;
+            }
+        }
+        if (g_aip_spawning_slot >= 0) {
+            return 1;
+        }
+    }
+    return g_aip_orig_is_my_control(ai);
+}
+
 static void install_ai_party_hooks(void)
 {
     if (InterlockedCompareExchange(&g_aip_installed, 1, 0) != 0) {
@@ -5172,6 +5259,11 @@ static void install_ai_party_hooks(void)
     static const BYTE exp_spawn[16]    = { 0x4C,0x89,0x4C,0x24,0x20,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57 };
     static const BYTE exp_onsp[16]     = { 0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x30,0x48,0x8B,0xDA,0x48,0x8B,0xF9 };
     static const BYTE exp_dtor[15]     = { 0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x8B,0xFA,0x48,0x8B,0xD9 };
+    static const BYTE exp_is_ctrl[16]  = {
+        0x40,0x53, 0x48,0x83,0xEC,0x20,
+        0x80,0xB9,0x9C,0x49,0x01,0x00,0x00,
+        0x48,0x8B,0xD9
+    };
 
     BYTE *p_is_squad = g_aip_exe + AIP_FN_IS_SQUAD_ACTIVE_RVA;
     BYTE *p_get_ai   = g_aip_exe + AIP_FN_GET_SQUAD_AI_RVA;
@@ -5179,13 +5271,15 @@ static void install_ai_party_hooks(void)
     BYTE *p_spawn    = g_aip_exe + AIP_FN_SPAWN_AI_RVA;
     BYTE *p_onsp     = g_aip_exe + AIP_FN_AI_ON_SPAWNED_RVA;
     BYTE *p_dtor     = g_aip_exe + AIP_FN_AI_DTOR_RVA;
+    BYTE *p_is_ctrl  = g_aip_exe + AIP_FN_AI_IS_MY_CONTROL_RVA;
 
     if (!is_rva_in_exe_image(exe, AIP_FN_IS_SQUAD_ACTIVE_RVA, sizeof(exp_is_squad)) ||
         !is_rva_in_exe_image(exe, AIP_FN_GET_SQUAD_AI_RVA, sizeof(exp_get_ai)) ||
         !is_rva_in_exe_image(exe, AIP_FN_NOTI9_HANDLER_RVA, sizeof(exp_noti9)) ||
         !is_rva_in_exe_image(exe, AIP_FN_SPAWN_AI_RVA, sizeof(exp_spawn)) ||
         !is_rva_in_exe_image(exe, AIP_FN_AI_ON_SPAWNED_RVA, sizeof(exp_onsp)) ||
-        !is_rva_in_exe_image(exe, AIP_FN_AI_DTOR_RVA, sizeof(exp_dtor))) {
+        !is_rva_in_exe_image(exe, AIP_FN_AI_DTOR_RVA, sizeof(exp_dtor)) ||
+        !is_rva_in_exe_image(exe, AIP_FN_AI_IS_MY_CONTROL_RVA, sizeof(exp_is_ctrl))) {
         aip_log("ai_party: image bounds check failed\n");
         return;
     }
@@ -5194,16 +5288,18 @@ static void install_ai_party_hooks(void)
         memcmp(p_noti9,    exp_noti9,    sizeof(exp_noti9))    != 0 ||
         memcmp(p_spawn,    exp_spawn,    sizeof(exp_spawn))    != 0 ||
         memcmp(p_onsp,     exp_onsp,     sizeof(exp_onsp))     != 0 ||
-        memcmp(p_dtor,     exp_dtor,     sizeof(exp_dtor))     != 0) {
+        memcmp(p_dtor,     exp_dtor,     sizeof(exp_dtor))     != 0 ||
+        memcmp(p_is_ctrl,  exp_is_ctrl,  sizeof(exp_is_ctrl))  != 0) {
         aip_log("ai_party: prologue mismatch, hooks skipped\n");
         return;
     }
 
-    g_aip_orig_noti9      = (aip_noti9_fn)pf_trampoline(p_noti9, sizeof(exp_noti9));
-    g_aip_orig_spawn      = (aip_spawn_ai_fn)pf_trampoline(p_spawn, sizeof(exp_spawn));
-    g_aip_orig_on_spawned = (aip_on_spawned_fn)pf_trampoline(p_onsp, sizeof(exp_onsp));
-    g_aip_orig_dtor       = (aip_ai_dtor_fn)pf_trampoline(p_dtor, sizeof(exp_dtor));
-    if (!g_aip_orig_noti9 || !g_aip_orig_spawn || !g_aip_orig_on_spawned || !g_aip_orig_dtor) {
+    g_aip_orig_noti9         = (aip_noti9_fn)pf_trampoline(p_noti9, sizeof(exp_noti9));
+    g_aip_orig_spawn         = (aip_spawn_ai_fn)pf_trampoline(p_spawn, sizeof(exp_spawn));
+    g_aip_orig_on_spawned    = (aip_on_spawned_fn)pf_trampoline(p_onsp, sizeof(exp_onsp));
+    g_aip_orig_dtor          = (aip_ai_dtor_fn)pf_trampoline(p_dtor, sizeof(exp_dtor));
+    g_aip_orig_is_my_control = (aip_is_my_control_fn)pf_trampoline(p_is_ctrl, sizeof(exp_is_ctrl));
+    if (!g_aip_orig_noti9 || !g_aip_orig_spawn || !g_aip_orig_on_spawned || !g_aip_orig_dtor || !g_aip_orig_is_my_control) {
         aip_log("ai_party: trampoline alloc failed\n");
         return;
     }
@@ -5213,7 +5309,8 @@ static void install_ai_party_hooks(void)
              pf_patch_jmp(p_noti9,    (void *)hook_aip_noti9,           sizeof(exp_noti9))    &&
              pf_patch_jmp(p_spawn,    (void *)hook_aip_spawn_ai,        sizeof(exp_spawn))    &&
              pf_patch_jmp(p_onsp,     (void *)hook_aip_on_spawned,      sizeof(exp_onsp))     &&
-             pf_patch_jmp(p_dtor,     (void *)hook_aip_ai_dtor,         sizeof(exp_dtor));
+             pf_patch_jmp(p_dtor,     (void *)hook_aip_ai_dtor,         sizeof(exp_dtor))     &&
+             pf_patch_jmp(p_is_ctrl,  (void *)hook_aip_is_my_control,   sizeof(exp_is_ctrl));
     aip_log("ai_party: hooks installed ok=%d\n", ok);
 }
 

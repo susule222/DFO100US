@@ -186,9 +186,9 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 		entries = append(entries, makeEntry(
 			eventIDHellParty, 4,
 			"",
-			"Random Hell Party",
-			fmt.Sprintf("Random Hell Party (%d%%)", pol.HellParty.TriggerChance),
-			"Chance to spawn Hell Party in dungeons.",
+			"Forge of Souls & Hell Mode",
+			"Forge of Souls & Hell Mode",
+			"Hell Party spawns only in Hell Mode.",
 			"Defeat APCs for Epic/Mythic loot.",
 			"Status: Active on server",
 		))

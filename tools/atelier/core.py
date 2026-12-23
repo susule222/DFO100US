@@ -921,7 +921,7 @@ def default_events_policy(active=False):
         },
         'hell_party': {
             'enabled': bool(active),
-            'trigger_chance': 35,
+            'trigger_chance': 0,
             'min_dungeon_level': 1,
             'drop_count': 2,
             'epic_weight': 85,
