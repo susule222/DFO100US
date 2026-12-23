@@ -462,18 +462,11 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 		}
 	}
 	nextBase := len(nextRun.LivingMonsters())
-	if int(next29[18]) != nextBase+3 {
-		t.Fatalf("next room NOTI 29 monster count = %d, want %d", next29[18], nextBase+3)
+	if int(next29[18]) != nextBase {
+		t.Fatalf("next room NOTI 29 monster count = %d, want %d (must not re-spawn persistent AI allies)", next29[18], nextBase)
 	}
-	for idx := nextBase; idx < int(next29[18]); idx++ {
-		off := 19 + idx*25
-		srcIdx := binary.LittleEndian.Uint32(next29[off+5 : off+9])
-		rank := next29[off+16]
-		team := binary.LittleEndian.Uint32(next29[off+20 : off+24])
-		canPass := next29[off+24]
-		if srcIdx != protocol.DynamicAIAllySourceIndex || rank != 5 || team != 0 || canPass != 1 {
-			t.Fatalf("next room AI ally row %d invalid: source=%d rank=%d team=%d canPass=%d", idx, srcIdx, rank, team, canPass)
-		}
+	if allies := w.aiState().allies; len(allies) != 2 || allies[allyEntities[1]] == 0 || allies[allyEntities[2]] == 0 {
+		t.Fatalf("expected 2 surviving persistent AI ally entity mappings (%d, %d) across room transition, got %v", allyEntities[1], allyEntities[2], allies)
 	}
 
 	// 7. Leaving dungeon restores Town AI (NOTI 2 before NOTI 24), NOTI 9, and NOTI 11.
@@ -638,9 +631,15 @@ func TestTownAIPlayerLikeMovementAndDungeonAllies(t *testing.T) {
 	walkable := [][4]int32{{40, 100, 800, 160}}
 	mgr := newTownAIManager(nil, charsCat, 4242)
 
-	// Verify Master/agile template assignment covers professions and subclasses.
-	if got := pickAICombatTemplate(0, 3, nil); got != 1211 {
-		t.Fatalf("swordman adv=3 template = %d, want 1211 (swordmanAI_02[Master])", got)
+	// Verify non-FSM PvE autocharacter/APC template assignment covers professions and subclasses.
+	if got := pickAICombatTemplate(0, 3, nil); got != 803 {
+		t.Fatalf("swordman adv=3 template = %d, want 803 (auto_swordman3)", got)
+	}
+	if got := pickAICombatTemplate(0, 5, nil); got != 2501 {
+		t.Fatalf("swordman adv=5 template = %d, want 2501 (customMyApcSwordman)", got)
+	}
+	if got := pickAICombatTemplate(14, 1, nil); got != 70003 {
+		t.Fatalf("fpriest template = %d, want 70003 (despair_atpriest)", got)
 	}
 	if got := pickAICombatTemplate(9, 0, nil); got != 805 {
 		t.Fatalf("darkknight template = %d, want 805 (auto_darkswordman)", got)

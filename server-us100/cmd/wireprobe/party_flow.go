@@ -494,7 +494,7 @@ func (w *worldSession) appendAIAlliesForRoomWithContext(monsters []protocol.Dung
 		}
 		used[nextEntity] = true
 		var level byte = 50
-		var tmpl uint32 = 1209
+		var tmpl uint32 = 801
 		if st.townAI != nil {
 			if ai, ok := st.townAI.Lookup(aid); ok {
 				if ai.Level > 0 {

@@ -1543,21 +1543,15 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 		layerMode = 2
 		_, revisit = w.activeDungeon.Visited[next.Room.Map]
 	}
-	entryDir := 1
-	switch {
-	case next.Room.X > w.activeDungeon.Room.X:
-		entryDir = 1
-	case next.Room.X < w.activeDungeon.Room.X:
-		entryDir = -1
-	case next.Room.X == w.activeDungeon.Room.X && next.Room.Y != w.activeDungeon.Room.Y:
-		entryDir = 0
-	}
 	var monsters []protocol.DungeonMonster
 	if !revisit {
 		if next.NeedsHellPillar() {
 			next.EnsureHellPartyWave(seed)
 		}
-		monsters = w.appendAIAlliesForRoomWithContext(next.LivingMonsters(), entryDir, next.Definition.BasisLevel)
+		// Dynamic 0x2710 CAICharacter allies have [ai+0x173A8]=1 and persist
+		// across room transitions natively, so only spawn them in the start
+		// room and keep st.allies valid for combat/death accounting.
+		monsters = next.LivingMonsters()
 	}
 	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Revisit: revisit, IsHellRoom: next.HellRoomFlag(), Seed: seed, Map: next.Room.Map, Monsters: monsters})
 	if e != nil {

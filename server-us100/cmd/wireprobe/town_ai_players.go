@@ -166,35 +166,34 @@ var aiFallbackWeaponsByProf = map[byte][]uint32{
 // PVF-verified agile combat CAICharacter templates ([Master] PvP / auto / despair, each verified
 // to have [attack damage rate] > 0, real [skill] entries, and low think/destination-change terms).
 var aiCombatTemplatesByProf = map[byte][]uint32{
-	0:  {1209, 1210, 1211, 1212},
-	1:  {6208, 6209, 6210, 6211},
-	2:  {11209, 11210, 11211, 11212},
-	3:  {15129, 15130, 15131, 15132},
-	4:  {21209, 21210, 21211, 21212},
-	5:  {26209, 26210, 26211, 26212},
-	6:  {31208, 31209, 31210, 31211},
-	7:  {36208, 36209, 36210, 36211},
-	8:  {41205, 41206, 41212, 41215, 41218},
-	9:  {805, 902},
-	10: {15806, 15903},
-	11: {56208, 56209, 56210, 56211},
-	12: {61202, 61205, 61208, 61211},
-	13: {65125, 65126, 65803, 65804, 65001},
-	14: {71202, 71205, 71208, 71211},
-	15: {75002},
+	0:  {801, 802, 803, 804, 2501},          // M.Slayer: auto_swordman1..4 + Lv100 Ghostblade
+	1:  {5902, 5903, 5904, 5905},            // F.Fighter: auto_fighter1..4
+	2:  {10800, 10801, 10438, 10803},        // M.Gunner: auto_gunner1/2/4 + grief_mechanic4 (job=2)
+	3:  {15802, 15803, 15804, 15805},        // F.Mage: auto_mage1..4
+	4:  {20800, 20460, 20802, 20803},        // M.Priest: auto_priest1/3/4 + grief_infighter4 (job=4)
+	5:  {25800, 25801, 25802, 25803},        // F.Gunner: auto_atgunner1..4
+	6:  {30800, 30801, 30802, 30803},        // Thief: auto_thief1..4
+	7:  {35800, 35801, 35802, 35803},        // M.Fighter: auto_atfighter1..4
+	8:  {40800, 40801, 40802, 40803, 40804}, // M.Mage: auto_atmage1..5
+	9:  {805},                               // Dark Knight: auto_darkswordman
+	10: {15806},                             // Creator: auto_creator
+	11: {55800, 55801, 55802, 55803, 55804}, // F.Slayer: auto_atswordman1..4 + Lv100 customMyApcAtswordman
+	12: {60800, 60801, 60802, 60803},        // Knight: auto_knight1..4
+	13: {65801, 65802, 65803, 65804},        // Demonic Lancer: auto_demoniclancer1..4
+	14: {70003},                             // F.Priest: despair_atpriest (job=14)
+	15: {75002},                             // Gunblader: despair_gunblader (job=15)
 }
 
 // pickAICombatTemplate aligns an AI character's combat template with its profession
-// and advancement subclass, preferring Master PvP / agile AI scripts.
+// and advancement subclass, selecting non-FSM PvE autocharacter/APC scripts with
+// full skill bars and smooth dungeon target-seeking timers.
 func pickAICombatTemplate(prof, adv byte, rng *rand.Rand) uint32 {
 	pool := aiCombatTemplatesByProf[prof]
 	if len(pool) == 0 {
-		return 1209
+		return 801
 	}
 	if adv >= 1 && int(adv-1) < len(pool) && prof != 9 && prof != 10 && prof != 15 {
-		if prof != 13 || adv <= 2 {
-			return pool[adv-1]
-		}
+		return pool[adv-1]
 	}
 	if rng == nil {
 		return pool[0]

@@ -4572,9 +4572,10 @@ static void install_panel_fill(void)
 #define AIP_FN_ENCRYPT_INT_RVA     0x4F1F570
 #define AIP_FN_GET_JOB_RVA         0x3D005C0
 #define AIP_FN_CREATE_ITEM_RVA     0x400B460
-#define AIP_FN_AI_SET_LEVEL_RVA    0x3CA8420
-#define AIP_FN_AI_INIT_PM_RVA      0x3CA7520
-#define AIP_FN_REBUILD_EQUIP_RVA   0x3B36050
+#define AIP_FN_AI_SET_LEVEL_RVA     0x3CA8420
+#define AIP_FN_AI_INIT_PM_RVA       0x3CA7520
+#define AIP_FN_GET_LOCAL_PLAYER_RVA 0x3EFE5C0
+#define AIP_FN_AI_SET_MASTER_RVA    0x3C9D0C0
 
 typedef struct {
     int item_id;
@@ -4586,7 +4587,7 @@ typedef struct {
     int valid;
     wchar_t name[64];
     int level;
-    int job;
+    int actor_id;
     aip_item_snap_t items[AIP_EQUIP_SLOTS];
 } aip_member_snap_t;
 
@@ -4617,7 +4618,9 @@ typedef int (__fastcall *aip_get_job_fn)(void *ch);
 typedef void *(__fastcall *aip_create_item_fn)(int itemId, void *srcOpt, unsigned char flag, int arg4);
 typedef void (__fastcall *aip_ai_set_level_fn)(void *ai, int level);
 typedef void (__fastcall *aip_ai_init_pm_fn)(void *ai);
-typedef void (__fastcall *aip_rebuild_equip_fn)(void *obj);
+typedef void *(__fastcall *aip_get_local_player_fn)(void);
+typedef void (__fastcall *aip_set_ai_master_fn)(void *ai, void *master);
+typedef void (__fastcall *aip_vtbl_set_master_fn)(void *ai, void *master);
 
 typedef void *(__fastcall *aip_vtbl_get_item_fn)(void *ch, int slot);
 typedef void *(__fastcall *aip_vtbl_get_enc_fn)(void *obj);
@@ -4693,6 +4696,31 @@ static void *aip_get_local_pm(void)
     return ((aip_local_get_mem_fn)(g_aip_exe + AIP_FN_LOCAL_GET_MEM_RVA))(holder);
 }
 
+// Clears CPartyMember's weak_ptr back to CAICharacter and master pointers so
+// ~CAIScript -> ~CPartyMember does not recursively call 0x143B79EC0(dungeon, ai)
+// and double-free the CAICharacter on dungeon exit.
+static void aip_detach_ai(void *ai)
+{
+    if (ai == NULL || g_aip_exe == NULL) {
+        return;
+    }
+    __try {
+        BYTE *ai_script = *(BYTE **)((BYTE *)ai + 0x17290);
+        if (ai_script != NULL) {
+            void *pm = *(void **)(ai_script + 0x1510);
+            if (pm != NULL) {
+                ((aip_pm_set_charac_fn)(g_aip_exe + AIP_FN_PM_SET_CHARAC_RVA))(pm, NULL);
+            }
+        }
+        *(void **)((BYTE *)ai + 0x5A50) = NULL;
+        BYTE *ai_ctrl = *(BYTE **)((BYTE *)ai + 0x17660);
+        if (ai_ctrl != NULL) {
+            *(void **)(ai_ctrl + 0x908) = NULL;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 static int aip_count_ai_members(void)
 {
     int count = 0;
@@ -4756,7 +4784,7 @@ static int aip_snapshot_party_members(aip_member_snap_t out_snaps[AIP_MAX_SLOTS]
             }
             void *ch = fn_pm_ch(pm);
             if (ch != NULL) {
-                s->job = fn_job(ch);
+                s->actor_id = fn_job(ch);
                 void **vt = *(void ***)ch;
                 aip_vtbl_get_item_fn fn_getitem = (aip_vtbl_get_item_fn)vt[0x1378 / sizeof(void *)];
                 for (int eq = 0; eq < AIP_EQUIP_SLOTS; eq++) {
@@ -4786,7 +4814,7 @@ static int aip_snapshot_party_members(aip_member_snap_t out_snaps[AIP_MAX_SLOTS]
                 }
                 void *lpm = fn_alloc(0xBF8);
                 if (lpm != NULL) {
-                    lpm = fn_pm_ctor(lpm, s->job);
+                    lpm = fn_pm_ctor(lpm, s->actor_id);
                     if (lpm != NULL) {
                         if (s->name[0] != L'\0') {
                             fn_setw((BYTE *)lpm + 0xD8, s->name);
@@ -4830,15 +4858,19 @@ static __int64 __fastcall hook_aip_noti9(__int64 a1, __int64 a2, __int64 a3, __i
         }
         InterlockedExchange(&g_aip_snap_count, before);
         InterlockedExchange(&g_aip_ui_active, 1);
-        aip_log("ai_party: activated snapshot count=%d (lv0=%d job0=%d pm0=%p)\n",
-                before, snaps[0].level, snaps[0].job, pms[0]);
+        aip_log("ai_party: activated snapshot count=%d (lv0=%d actor0=%d pm0=%p)\n",
+                before, snaps[0].level, snaps[0].actor_id, pms[0]);
     } else if (after > 0 || local_pm == NULL) {
         if (g_aip_ui_active) {
             aip_log("ai_party: deactivated (before=%d after=%d local_pm=%p)\n", before, after, local_pm);
         }
         InterlockedExchange(&g_aip_ui_active, 0);
         for (int i = 0; i < AIP_MAX_SLOTS; i++) {
-            g_aip_live_ai[i] = NULL;
+            if (g_aip_live_ai[i] != NULL) {
+                void *live = g_aip_live_ai[i];
+                g_aip_live_ai[i] = NULL;
+                aip_detach_ai(live);
+            }
         }
     }
     return ret;
@@ -4862,6 +4894,10 @@ static unsigned char __fastcall hook_aip_spawn_ai(void *dungeon, void *desc, int
         }
     }
     if (matched >= 0) {
+        if (g_aip_live_ai[matched] != NULL) {
+            aip_log("ai_party: skip duplicate spawn slot=%d live=%p\n", matched, g_aip_live_ai[matched]);
+            return 1;
+        }
         InterlockedExchange(&g_aip_spawning_slot, matched);
     }
     unsigned char ok = g_aip_orig_spawn(dungeon, desc, srcIdx, r9, arg5, arg6);
@@ -4885,7 +4921,6 @@ static void aip_apply_snapshot_to_ai(void *ai, int slot)
         aip_pm_set_name_fn fn_pm_setname = (aip_pm_set_name_fn)(g_aip_exe + AIP_FN_PM_SET_NAME_RVA);
         aip_pm_set_charac_fn fn_pm_setch = (aip_pm_set_charac_fn)(g_aip_exe + AIP_FN_PM_SET_CHARAC_RVA);
         aip_pm_get_portrait_fn fn_pm_port = (aip_pm_get_portrait_fn)(g_aip_exe + AIP_FN_PM_GET_PORTRAIT_RVA);
-        aip_rebuild_equip_fn fn_req = (aip_rebuild_equip_fn)(g_aip_exe + AIP_FN_REBUILD_EQUIP_RVA);
 
         void **avt = *(void ***)ai;
         aip_vtbl_equip_fn fn_equip = (aip_vtbl_equip_fn)avt[0x1338 / sizeof(void *)];
@@ -4923,9 +4958,10 @@ static void aip_apply_snapshot_to_ai(void *ai, int slot)
             fn_setlv(ai, s->level);
         }
         ((aip_vtbl_rebuild_fn)avt[0x1BB0 / sizeof(void *)])(ai, 1);
-        void *eq_render = *(void **)((BYTE *)ai + 0x145D0);
-        if (eq_render != NULL) {
-            fn_req(eq_render);
+        size_t skill_count = 0;
+        BYTE *skill_mgr = *(BYTE **)((BYTE *)ai + 0x145D0);
+        if (skill_mgr != NULL) {
+            skill_count = *(size_t *)(skill_mgr + 0x128);
         }
         if (ai_script != NULL) {
             void *pm = *(void **)(ai_script + 0x1510);
@@ -4944,8 +4980,14 @@ static void aip_apply_snapshot_to_ai(void *ai, int slot)
                 *(float *)((BYTE *)pm + 0x6FC) = 100.0f;
             }
         }
+        void *local_player = ((aip_get_local_player_fn)(g_aip_exe + AIP_FN_GET_LOCAL_PLAYER_RVA))();
+        if (local_player != NULL) {
+            ((aip_vtbl_set_master_fn)avt[0x10D8 / sizeof(void *)])(ai, local_player);
+            ((aip_set_ai_master_fn)(g_aip_exe + AIP_FN_AI_SET_MASTER_RVA))(ai, local_player);
+        }
         g_aip_live_ai[slot] = ai;
-        aip_log("ai_party: applied slot=%d ai=%p lv=%d equipped=%d\n", slot, ai, s->level, equipped);
+        aip_log("ai_party: applied slot=%d ai=%p lv=%d equipped=%d skills=%llu\n",
+                slot, ai, s->level, equipped, (unsigned long long)skill_count);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         aip_log("ai_party: apply slot=%d ai=%p SEH exception\n", slot, ai);
     }
@@ -4965,6 +5007,7 @@ static void *__fastcall hook_aip_ai_dtor(void *ai, unsigned int flags)
     for (int i = 0; i < AIP_MAX_SLOTS; i++) {
         if (g_aip_live_ai[i] == ai) {
             g_aip_live_ai[i] = NULL;
+            aip_detach_ai(ai);
         }
     }
     return g_aip_orig_dtor(ai, flags);
