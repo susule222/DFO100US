@@ -772,6 +772,10 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	if e = binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
 		return nil, nil, e
 	}
+	hellTicketPackets, err := w.chargeHellEntryTickets(ctx, s, r, now)
+	if err != nil {
+		return nil, nil, err
+	}
 	var campfirePackets []outboundPacket
 	if r.ID != catalog.PoongjinTrainingRoomID && !s.Definition.Tournament {
 		if s.HellMode {
@@ -794,6 +798,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		}
 		plan = append(plan, outboundPacket{"solo_party_initialized", 0, 9, party})
 	}
+	plan = append(plan, hellTicketPackets...)
 	var dailyLimitPackets []outboundPacket
 	if limit := dungeonDailyLimit(r.ID); limit > 0 {
 		remain := byte(0)
@@ -846,11 +851,10 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 			outboundPacket{"tournament_map_info_sent", 0, protocol.NotiTournamentMapInfo, tMap},
 		)
 	} else {
-		isHellStart := s.NeedsHellPillar()
-		if isHellStart {
+		if s.NeedsHellPillar() {
 			s.EnsureHellPartyWave(seed)
 		}
-		start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, IsHellRoom: isHellStart, Monsters: w.appendAIAlliesForRoomWithContext(s.Monsters, 1, s.Definition.BasisLevel)})
+		start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, IsHellRoom: s.HellRoomFlag(), Monsters: w.appendAIAlliesForRoomWithContext(s.Monsters, 1, s.Definition.BasisLevel)})
 		if e != nil {
 			return nil, nil, e
 		}
@@ -1548,16 +1552,14 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	case next.Room.X == w.activeDungeon.Room.X && next.Room.Y != w.activeDungeon.Room.Y:
 		entryDir = 0
 	}
-	isHellRoom := false
 	var monsters []protocol.DungeonMonster
 	if !revisit {
-		isHellRoom = next.NeedsHellPillar()
-		if isHellRoom {
+		if next.NeedsHellPillar() {
 			next.EnsureHellPartyWave(seed)
 		}
 		monsters = w.appendAIAlliesForRoomWithContext(next.LivingMonsters(), entryDir, next.Definition.BasisLevel)
 	}
-	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Revisit: revisit, IsHellRoom: isHellRoom, Seed: seed, Map: next.Room.Map, Monsters: monsters})
+	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Revisit: revisit, IsHellRoom: next.HellRoomFlag(), Seed: seed, Map: next.Room.Map, Monsters: monsters})
 	if e != nil {
 		return nil, nil, e
 	}
@@ -1591,6 +1593,9 @@ func dungeonSelectRefusalCode(err error) uint16 {
 	if errors.Is(err, storage.ErrFatigueExhausted) {
 		return protocol.DungeonSelectErrFatigue
 	}
+	if errors.Is(err, ErrHellTicketInsufficient) {
+		return protocol.DungeonSelectErrMaterial
+	}
 	if err == nil {
 		return protocol.DungeonSelectErrIneligible
 	}
@@ -1610,7 +1615,9 @@ func dungeonSelectRefusalCode(err error) uint16 {
 func (w *worldSession) dungeonSelectRefusalPlan(err error) []outboundPacket {
 	code := dungeonSelectRefusalCode(err)
 	var plan []outboundPacket
-	if code == protocol.DungeonSelectErrFatigue && w != nil && w.role.WireID != 0 && w.role.WireID != 65535 {
+	needPartyBootstrap := code == protocol.DungeonSelectErrFatigue ||
+		(code == protocol.DungeonSelectErrMaterial && w != nil && !w.soloPartyReady && !w.hasAIParty())
+	if needPartyBootstrap && w != nil && w.role.WireID != 0 && w.role.WireID != 65535 {
 		// MinimalGate omits NOTI 9 during CMD 15, leaving client party slot 0 NULL
 		// on fresh logins; send SoloPartyInfoContext first so ACK 16 (0x16, slot 0)
 		// resolves the local character and displays DSTR 49061.

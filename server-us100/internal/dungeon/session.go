@@ -30,6 +30,7 @@ type Session struct {
 	HasHellRoom             bool
 	HellRoom                [2]byte
 	HellMode                bool
+	HellMode2               byte
 	HellSpawned             map[uint32]bool
 	PassiveObjects          map[uint32]int
 	DestroyedPassiveObjects map[uint32]int
@@ -141,6 +142,9 @@ func Select(c catalog.DungeonCatalog, r protocol.DungeonSelection, level byte, a
 	}
 	s.Difficulty = byte(r.Difficulty)
 	s.HellMode = hellRequested
+	if hellRequested {
+		s.HellMode2 = r.Mode2
+	}
 	return s, nil
 }
 

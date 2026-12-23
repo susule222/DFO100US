@@ -309,6 +309,7 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 	// Preflight routing before granting an automatic unclaimed free card.
 	var pending *dungeon.Session
 	var nextCatalog *catalog.DungeonCatalog
+	var nextRole storage.Character
 	var route []outboundPacket
 	switch r.Option {
 	case 0:
@@ -317,10 +318,13 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 		copy.activeDungeonCatalog = nil
 		request := make([]byte, 32)
 		binary.LittleEndian.PutUint32(request, w.activeDungeon.Definition.ID)
+		request[4] = w.activeDungeon.Difficulty
+		request[7] = w.activeDungeon.HellMode2
 		binary.LittleEndian.PutUint16(request[9:], 65535)
 		binary.LittleEndian.PutUint32(request[16:], uint32(w.activeDungeon.Maze.Quest))
 		pending, route, e = copy.selectDungeon(request)
 		nextCatalog = copy.activeDungeonCatalog
+		nextRole = copy.role
 	case 1:
 		copy := *w
 		copy.activeDungeon = nil
@@ -336,15 +340,18 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 	if e != nil {
 		return nil, nil, e
 	}
+	if pending != nil {
+		wireID := w.role.WireID
+		w.role = nextRole
+		w.role.WireID = wireID
+		w.activeDungeonCatalog = nextCatalog
+	}
 	var plan []outboundPacket
 	if w.cardReceipt == nil {
 		plan, e = w.grantFreeCard(0)
 		if e != nil {
 			return nil, nil, e
 		}
-	}
-	if pending != nil {
-		w.activeDungeonCatalog = nextCatalog
 	}
 	ack.Name = "settlement_exit_ack"
 	plan = append(plan, ack)

@@ -32,6 +32,294 @@ type pvfDungeonResolver struct {
 	defMiss map[uint32]string
 	maps    map[uint32]catalog.ScriptRecord
 	mapMiss map[uint32]string
+
+	hellTicketsLoaded bool
+	hellTickets       *hellTicketCatalog
+	worldmapPaths     map[uint32]string
+	worldmapParsed    map[uint32]bool
+}
+
+type hellTicketCatalog struct {
+	hellFreePasses         []uint32
+	hellFreePassExceptions map[uint32]map[uint32]bool
+	hellLegendFreePasses   []uint32
+	wisdomFreePasses       []uint32
+	watcherFreePasses      map[uint32][]uint32
+	detectionStones        []uint32
+	guidanceStones         []uint32
+	worldmapItemCond       map[uint32]uint32
+	worldmapInfernoPasses  map[uint32][]uint32
+}
+
+type hellTicketRules struct {
+	DefaultItem            uint32
+	HellFreePasses         []uint32
+	HellFreePassExceptions map[uint32]bool
+	HellLegendFreePasses   []uint32
+	WisdomFreePasses       []uint32
+	WatcherFreePasses      map[uint32][]uint32
+	DetectionStones        []uint32
+	GuidanceStones         []uint32
+	InfernoFreePasses      []uint32
+}
+
+const (
+	demonInvitationItemID uint32 = 3330
+	detectionStoneItemID  uint32 = 10305821
+	guidanceStoneItemID   uint32 = 10312874
+)
+
+func defaultHellTicketCatalog() *hellTicketCatalog {
+	return &hellTicketCatalog{
+		hellFreePasses: []uint32{
+			10161613, 10307590, 10300886, 8272, 8376, 8247, 10307420,
+			50022182, 50022039, 50042659, 50021741, 50080512, 50031362, 501600271,
+		},
+		hellFreePassExceptions: map[uint32]map[uint32]bool{
+			49: {10161613: true},
+		},
+		hellLegendFreePasses: []uint32{10307371, 10306033, 10307652, 501600217},
+		wisdomFreePasses: []uint32{
+			10322798, 10323322, 10325182, 50052571, 50052549,
+			10314853, 10318909, 10320588, 10314123, 10320454, 10320428,
+			10321013, 10322745, 590701343, 50007616, 50051907, 50051911,
+			50070991, 50060110, 50060119, 50060358, 590701753, 590701867,
+			50080954, 50060655, 50060671, 50060728, 50052211, 50060955,
+			50081345, 50061039, 50052345,
+		},
+		watcherFreePasses: map[uint32][]uint32{},
+		detectionStones:   []uint32{detectionStoneItemID},
+		guidanceStones:    []uint32{guidanceStoneItemID},
+		worldmapItemCond:  map[uint32]uint32{},
+		worldmapInfernoPasses: map[uint32][]uint32{
+			39: {490010749, 490701702},
+		},
+	}
+}
+
+func appendUniqueUint32(dst []uint32, v uint32) []uint32 {
+	if v == 0 {
+		return dst
+	}
+	for _, existing := range dst {
+		if existing == v {
+			return dst
+		}
+	}
+	return append(dst, v)
+}
+
+func sectionIntValues(cells []pvf.Token, tag string) []int32 {
+	var out []int32
+	closeTag := "[/" + strings.TrimPrefix(tag, "[")
+	for i := 0; i < len(cells); i++ {
+		if cells[i].Type != 3 || cells[i].Text != tag {
+			continue
+		}
+		for i++; i < len(cells); i++ {
+			if cells[i].Type == 3 {
+				if cells[i].Text != closeTag {
+					i--
+				}
+				break
+			}
+			if cells[i].Type == 0 {
+				out = append(out, cells[i].Value)
+			}
+		}
+	}
+	return out
+}
+
+func (r *pvfDungeonResolver) ensureHellTicketCatalogLocked() *hellTicketCatalog {
+	if r.hellTicketsLoaded {
+		return r.hellTickets
+	}
+	r.hellTicketsLoaded = true
+	cat := defaultHellTicketCatalog()
+	r.hellTickets = cat
+	r.worldmapPaths = map[uint32]string{}
+	r.worldmapParsed = map[uint32]bool{}
+
+	if err := r.ensureOpenLocked(); err != nil {
+		return cat
+	}
+	if fpRec, err := catalog.ReadScript(r.archive, "etc/freepassitem.etc"); err == nil {
+		if vals := sectionIntValues(fpRec.Cells, "[hell freepass item]"); len(vals) >= 2 {
+			var parsed []uint32
+			for i := 0; i+1 < len(vals); i += 2 {
+				if vals[i] > 0 {
+					parsed = appendUniqueUint32(parsed, uint32(vals[i]))
+				}
+			}
+			if len(parsed) > 0 {
+				cat.hellFreePasses = parsed
+			}
+		}
+		if vals := sectionIntValues(fpRec.Cells, "[hell freepass exception item]"); len(vals) >= 2 {
+			exc := map[uint32]map[uint32]bool{}
+			for i := 0; i+1 < len(vals); i += 2 {
+				if vals[i] > 0 && vals[i+1] > 0 {
+					wm, item := uint32(vals[i]), uint32(vals[i+1])
+					if exc[wm] == nil {
+						exc[wm] = map[uint32]bool{}
+					}
+					exc[wm][item] = true
+				}
+			}
+			if len(exc) > 0 {
+				cat.hellFreePassExceptions = exc
+			}
+		}
+		if vals := sectionIntValues(fpRec.Cells, "[hell legend freepass item]"); len(vals) >= 2 {
+			var parsed []uint32
+			for i := 0; i+1 < len(vals); i += 2 {
+				if vals[i] > 0 {
+					parsed = appendUniqueUint32(parsed, uint32(vals[i]))
+				}
+			}
+			if len(parsed) > 0 {
+				cat.hellLegendFreePasses = parsed
+			}
+		}
+		var wisdom []uint32
+		for _, tag := range []string{"[fatigue free hell guidance of wisdom freepass item]", "[hell guidance of wisdom freepass item]"} {
+			vals := sectionIntValues(fpRec.Cells, tag)
+			for i := 0; i+1 < len(vals); i += 2 {
+				if vals[i] > 0 {
+					wisdom = appendUniqueUint32(wisdom, uint32(vals[i]))
+				}
+			}
+		}
+		if len(wisdom) > 0 {
+			cat.wisdomFreePasses = wisdom
+		}
+		if vals := sectionIntValues(fpRec.Cells, "[watcher of crack freepass item]"); len(vals) >= 3 {
+			wp := map[uint32][]uint32{}
+			for i := 0; i+2 < len(vals); i += 3 {
+				if vals[i] > 0 && vals[i+1] > 0 {
+					did, item := uint32(vals[i]), uint32(vals[i+1])
+					wp[did] = appendUniqueUint32(wp[did], item)
+				}
+			}
+			if len(wp) > 0 {
+				cat.watcherFreePasses = wp
+			}
+		}
+	}
+
+	if dsRec, err := catalog.ReadScript(r.archive, "etc/detectionstone.etc"); err == nil {
+		var det []uint32
+		for _, v := range sectionIntValues(dsRec.Cells, "[detection stone list]") {
+			if v > 0 {
+				det = appendUniqueUint32(det, uint32(v))
+			}
+		}
+		for _, v := range sectionIntValues(dsRec.Cells, "[default detection stone index]") {
+			if v > 0 {
+				det = appendUniqueUint32(det, uint32(v))
+			}
+		}
+		if len(det) > 0 {
+			cat.detectionStones = det
+		}
+
+		// Event guidance stones come before the default stone (10312874).
+		var guid []uint32
+		for _, v := range sectionIntValues(dsRec.Cells, "[guidance stone list]") {
+			if v > 0 {
+				guid = appendUniqueUint32(guid, uint32(v))
+			}
+		}
+		for _, v := range sectionIntValues(dsRec.Cells, "[default guidance stone index]") {
+			if v > 0 {
+				guid = appendUniqueUint32(guid, uint32(v))
+			}
+		}
+		if len(guid) > 0 {
+			cat.guidanceStones = guid
+		}
+	}
+
+	if wmIdx, err := catalog.ReadScript(r.archive, "list/worldmap.lst"); err == nil {
+		if rows, err := catalog.ParseIndex(wmIdx.Cells); err == nil {
+			for _, row := range rows {
+				r.worldmapPaths[row.ID] = strings.ToLower(strings.ReplaceAll(row.Path, "\\", "/"))
+			}
+		}
+	}
+	return cat
+}
+
+func (r *pvfDungeonResolver) ensureWorldmapParsedLocked(worldmap uint32) {
+	if worldmap == 0 || r.worldmapParsed[worldmap] {
+		return
+	}
+	r.worldmapParsed[worldmap] = true
+	path, ok := r.worldmapPaths[worldmap]
+	if !ok || r.archive == nil {
+		return
+	}
+	rec, err := catalog.ReadScript(r.archive, path)
+	if err != nil {
+		return
+	}
+	if vals := sectionIntValues(rec.Cells, "[item condition]"); len(vals) > 0 && vals[0] > 0 {
+		r.hellTickets.worldmapItemCond[worldmap] = uint32(vals[0])
+	}
+	if vals := sectionIntValues(rec.Cells, "[inferno freepass item]"); len(vals) >= 2 {
+		var passes []uint32
+		for i := 0; i+1 < len(vals); i += 2 {
+			if vals[i] > 0 {
+				passes = appendUniqueUint32(passes, uint32(vals[i]))
+			}
+		}
+		if len(passes) > 0 {
+			r.hellTickets.worldmapInfernoPasses[worldmap] = passes
+		}
+	}
+}
+
+// LookupHellTicketRules returns the US100 Hell Party ticket rules for worldmap.
+// When r is nil or the PVF archive lacks an entry, built-in US100 defaults are returned.
+func (r *pvfDungeonResolver) LookupHellTicketRules(worldmap uint32) hellTicketRules {
+	if r == nil {
+		cat := defaultHellTicketCatalog()
+		item := demonInvitationItemID
+		if cond := cat.worldmapItemCond[worldmap]; cond > 0 {
+			item = cond
+		}
+		return hellTicketRules{
+			DefaultItem:            item,
+			HellFreePasses:         cat.hellFreePasses,
+			HellFreePassExceptions: cat.hellFreePassExceptions[worldmap],
+			HellLegendFreePasses:   cat.hellLegendFreePasses,
+			WisdomFreePasses:       cat.wisdomFreePasses,
+			WatcherFreePasses:      cat.watcherFreePasses,
+			DetectionStones:        cat.detectionStones,
+			GuidanceStones:         cat.guidanceStones,
+			InfernoFreePasses:      cat.worldmapInfernoPasses[worldmap],
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cat := r.ensureHellTicketCatalogLocked()
+	r.ensureWorldmapParsedLocked(worldmap)
+	item := demonInvitationItemID
+	if cond := cat.worldmapItemCond[worldmap]; cond > 0 {
+		item = cond
+	}
+	return hellTicketRules{
+		DefaultItem:            item,
+		HellFreePasses:         cat.hellFreePasses,
+		HellFreePassExceptions: cat.hellFreePassExceptions[worldmap],
+		HellLegendFreePasses:   cat.hellLegendFreePasses,
+		WisdomFreePasses:       cat.wisdomFreePasses,
+		WatcherFreePasses:      cat.watcherFreePasses,
+		DetectionStones:        cat.detectionStones,
+		GuidanceStones:         cat.guidanceStones,
+		InfernoFreePasses:      cat.worldmapInfernoPasses[worldmap],
+	}
 }
 
 func isSpecialIsolatedDungeon(id uint32) bool {

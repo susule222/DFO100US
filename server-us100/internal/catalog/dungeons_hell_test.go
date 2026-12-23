@@ -69,4 +69,78 @@ func TestDungeonHellMetadata(t *testing.T) {
 	if normalDef.IsHellDungeon() || normalDef.IsInfernoDungeon() || normalDef.MazeEscapesHell(0) {
 		t.Fatal("expected normal dungeon to report no hell metadata")
 	}
+
+	// Verify DefaultHellPartyCost formula (DFO_unpacked.exe 0x14520c770)
+	for _, tc := range []struct {
+		minLv uint32
+		want  uint32
+	}{
+		{75, 22},
+		{81, 24},
+		{85, 26},
+		{1, 1},
+	} {
+		def := DungeonDefinition{MinimumLevel: tc.minLv}
+		if got := def.DefaultHellPartyCost(); got != tc.want {
+			t.Fatalf("DefaultHellPartyCost(minLv=%d) = %d, want %d", tc.minLv, got, tc.want)
+		}
+	}
+
+	explicitHell := DungeonDefinition{
+		ID:           310,
+		MinimumLevel: 87,
+		Script: ScriptRecord{
+			Cells: []pvf.Token{
+				{Type: 3, Text: "[hell party required item count]"},
+				{Type: 0, Value: 28},
+				{Type: 3, Text: "[hell legend party required item count]"},
+				{Type: 0, Value: 2},
+			},
+		},
+	}
+	if got := explicitHell.DefaultHellPartyCost(); got != 28 {
+		t.Fatalf("explicit DefaultHellPartyCost() = %d, want 28", got)
+	}
+	if got := explicitHell.HellLegendRequiredItemCount(); got != 2 {
+		t.Fatalf("HellLegendRequiredItemCount() = %d, want 2", got)
+	}
+
+	particular := DungeonDefinition{
+		ID:          316,
+		DungeonType: "particular hell",
+		Script: ScriptRecord{
+			Cells: []pvf.Token{
+				{Type: 3, Text: "[required item]"},
+				{Type: 0, Value: 10158964},
+				{Type: 0, Value: 2},
+				{Type: 0, Value: 1},
+				{Type: 3, Text: "[/required item]"},
+			},
+		},
+	}
+	if !particular.IsParticularHell() || particular.IsGuidanceOfWisdom() {
+		t.Fatal("expected IsParticularHell() == true and IsGuidanceOfWisdom() == false")
+	}
+	reqs := particular.RequiredItems()
+	if len(reqs) != 1 || reqs[0] != (DungeonRequiredItem{Template: 10158964, Count: 2}) {
+		t.Fatalf("RequiredItems() = %+v, want [{10158964 2}]", reqs)
+	}
+
+	wisdom := DungeonDefinition{
+		ID:          100002511,
+		DungeonType: "guidance of wisdom",
+		Script: ScriptRecord{
+			Cells: []pvf.Token{
+				{Type: 3, Text: "[hell party required item count add]"},
+				{Type: 0, Value: -2},
+				{Type: 0, Value: 27},
+			},
+		},
+	}
+	if !wisdom.IsGuidanceOfWisdom() || wisdom.IsParticularHell() {
+		t.Fatal("expected IsGuidanceOfWisdom() == true and IsParticularHell() == false")
+	}
+	if mode, cnt, ok := wisdom.HellPartyRequiredItemCountAdd(); !ok || mode != -2 || cnt != 27 {
+		t.Fatalf("HellPartyRequiredItemCountAdd() = (%d, %d, %v), want (-2, 27, true)", mode, cnt, ok)
+	}
 }

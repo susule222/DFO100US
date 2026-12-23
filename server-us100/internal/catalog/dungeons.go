@@ -86,6 +86,111 @@ func (d DungeonDefinition) IsInfernoDungeon() bool {
 	return false
 }
 
+// DungeonRequiredItem describes one required entry consumable declared by a
+// dungeon's `[required item]` section.
+type DungeonRequiredItem struct {
+	Template uint32 `json:"template"`
+	Count    uint32 `json:"count"`
+}
+
+// HellPartyRequiredItemCount returns the explicit `[hell party required item count]`
+// value when present and positive, or 0 otherwise.
+func (d DungeonDefinition) HellPartyRequiredItemCount() uint32 {
+	cells := d.Script.Cells
+	for i := 0; i+1 < len(cells); i++ {
+		if cells[i].Type == 3 && cells[i].Text == "[hell party required item count]" &&
+			cells[i+1].Type == 0 && cells[i+1].Value > 0 {
+			return uint32(cells[i+1].Value)
+		}
+	}
+	return 0
+}
+
+// HellLegendRequiredItemCount returns the explicit
+// `[hell legend party required item count]` value when present and positive, or 0 otherwise.
+func (d DungeonDefinition) HellLegendRequiredItemCount() uint32 {
+	cells := d.Script.Cells
+	for i := 0; i+1 < len(cells); i++ {
+		if cells[i].Type == 3 && cells[i].Text == "[hell legend party required item count]" &&
+			cells[i+1].Type == 0 && cells[i+1].Value > 0 {
+			return uint32(cells[i+1].Value)
+		}
+	}
+	return 0
+}
+
+// HellPartyRequiredItemCountAdd parses `[hell party required item count add] <mode> <count>`.
+func (d DungeonDefinition) HellPartyRequiredItemCountAdd() (int32, uint32, bool) {
+	cells := d.Script.Cells
+	for i := 0; i+2 < len(cells); i++ {
+		if cells[i].Type == 3 && cells[i].Text == "[hell party required item count add]" &&
+			cells[i+1].Type == 0 && cells[i+2].Type == 0 && cells[i+2].Value > 0 {
+			return cells[i+1].Value, uint32(cells[i+2].Value), true
+		}
+	}
+	return 0, 0, false
+}
+
+// RequiredItems parses `[required item] ... [/required item]` entries.
+// Standard US100 format is stride-3 tuples: `<itemID> <count> <consumeFlag>`.
+// Falls back to stride-2 (`<itemID> <count>`) if the integer count is not divisible by 3.
+func (d DungeonDefinition) RequiredItems() []DungeonRequiredItem {
+	cells := d.Script.Cells
+	var out []DungeonRequiredItem
+	for i := 0; i < len(cells); i++ {
+		if cells[i].Type != 3 || cells[i].Text != "[required item]" {
+			continue
+		}
+		var vals []int32
+		for i++; i < len(cells) && cells[i].Type != 3; i++ {
+			if cells[i].Type == 0 {
+				vals = append(vals, cells[i].Value)
+			}
+		}
+		if i < len(cells) && cells[i].Type == 3 && cells[i].Text != "[/required item]" {
+			i--
+		}
+		if len(vals) == 0 {
+			continue
+		}
+		stride := 3
+		if len(vals)%3 != 0 && len(vals)%2 == 0 {
+			stride = 2
+		}
+		for j := 0; j+stride <= len(vals); j += stride {
+			id, cnt := vals[j], vals[j+1]
+			if id > 0 && cnt > 0 {
+				out = append(out, DungeonRequiredItem{Template: uint32(id), Count: uint32(cnt)})
+			}
+		}
+	}
+	return out
+}
+
+// IsGuidanceOfWisdom reports whether the dungeon declares `[dungeon type] "guidance of wisdom"`.
+func (d DungeonDefinition) IsGuidanceOfWisdom() bool {
+	return d.DungeonType == "guidance of wisdom"
+}
+
+// IsParticularHell reports whether the dungeon declares `[dungeon type] "particular hell"`.
+func (d DungeonDefinition) IsParticularHell() bool {
+	return d.DungeonType == "particular hell"
+}
+
+// DefaultHellPartyCost returns the base Hell Party ticket count verified from
+// DFO_unpacked.exe (0x14520c770): explicit `[hell party required item count]`
+// if positive, otherwise `((minLevel - 45) * 40) / 100 + 10` clamped to >= 1.
+func (d DungeonDefinition) DefaultHellPartyCost() uint32 {
+	if n := d.HellPartyRequiredItemCount(); n > 0 {
+		return n
+	}
+	cost := ((int(d.MinimumLevel)-45)*40)/100 + 10
+	if cost < 1 {
+		return 1
+	}
+	return uint32(cost)
+}
+
 func (d DungeonDefinition) mazeCells(mazeIndex byte) []pvf.Token {
 	cells := d.Script.Cells
 	var idx int

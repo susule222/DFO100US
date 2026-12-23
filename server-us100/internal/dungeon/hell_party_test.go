@@ -122,9 +122,12 @@ func TestHellModeSelectPrefersNonScenarioMazeAndAllowsExpanded(t *testing.T) {
 		t.Fatalf("expected seal door pos (1,0), got has=%v pos=%v", s.HasHellRoom, s.HellRoom)
 	}
 
-	// Start room is not the Hell room.
+	// Start room is not the Hell room, but NOTI 29 HellRoomFlag must be true so the minimap shows the pillar icon.
 	if s.NeedsHellPillar() {
 		t.Fatal("start room should not need hell pillar")
+	}
+	if !s.HellRoomFlag() {
+		t.Fatal("start room should report HellRoomFlag() == true before Hell room is cleared")
 	}
 	s.MarkLoaded()
 	next, err := s.Move(cat, [2]byte{1, 0})
@@ -133,6 +136,9 @@ func TestHellModeSelectPrefersNonScenarioMazeAndAllowsExpanded(t *testing.T) {
 	}
 	if !next.NeedsHellPillar() {
 		t.Fatal("Hell room (1,0) should need hell pillar")
+	}
+	if !next.HellRoomFlag() {
+		t.Fatal("Hell room (1,0) should report HellRoomFlag() == true")
 	}
 	wave := next.EnsureHellPartyWave(0xdeadbeef)
 	if len(wave) != 6 {
@@ -172,6 +178,36 @@ func TestHellModeSelectPrefersNonScenarioMazeAndAllowsExpanded(t *testing.T) {
 	}
 	if _, err := next.ConfirmDeath(5500, 10, 10); err != nil {
 		t.Fatalf("expected dynamic entity death in Hell room to succeed, got %v", err)
+	}
+	// After killing all monsters in the Hell room, moving to another room must clear HellRoomFlag().
+	back, err := next.Move(cat, [2]byte{0, 0})
+	if err != nil {
+		t.Fatalf("Move(0,0) after clearing hell room failed: %v", err)
+	}
+	if back.HellRoomFlag() {
+		t.Fatal("expected HellRoomFlag() == false after Hell room is cleared")
+	}
+}
+
+func TestHellRoomFlagNormalAndInferno(t *testing.T) {
+	cat := makeHellTestCatalog()
+	normal, err := Select(cat, protocol.DungeonSelection{ID: 85, Difficulty: 0, Mode2: 0}, 86, nil)
+	if err != nil {
+		t.Fatalf("Select(85 normal) failed: %v", err)
+	}
+	if normal.HellRoomFlag() {
+		t.Fatal("normal run without Hell room must report HellRoomFlag() == false")
+	}
+
+	inferno, err := Select(cat, protocol.DungeonSelection{ID: 7527, Difficulty: 2, Mode2: 1}, 86, nil)
+	if err != nil {
+		t.Fatalf("Select(7527 inferno) failed: %v", err)
+	}
+	if !inferno.AssignHellParty(0x42) {
+		t.Fatal("expected AssignHellParty on inferno dungeon to succeed")
+	}
+	if inferno.HellRoomFlag() {
+		t.Fatal("inferno dungeon must report HellRoomFlag() == false")
 	}
 }
 

@@ -4170,8 +4170,8 @@ func main() {
 							if sendPayload(1, 72, protocol.SettlementExitRefused(request.Option)) != nil {
 								return
 							}
-							if errors.Is(e, storage.ErrFatigueExhausted) {
-								if sendPayload(1, 16, protocol.DungeonSelectRefused(protocol.DungeonSelectErrFatigue, 0)) != nil {
+							if errors.Is(e, storage.ErrFatigueExhausted) || errors.Is(e, ErrHellTicketInsufficient) {
+								if sendPayload(1, 16, protocol.DungeonSelectRefused(dungeonSelectRefusalCode(e), 0)) != nil {
 									return
 								}
 							}

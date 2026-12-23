@@ -128,6 +128,49 @@ func (s *Session) NeedsHellPillar() bool {
 	return s != nil && s.IsHellRoom() && !s.Definition.IsInfernoDungeon() && s.Definition.IsHellDungeon() && !s.HasPassiveObject(HellGatePillarTemplate)
 }
 
+func (s *Session) isHellRoomCleared() bool {
+	if s == nil || !s.HasHellRoom || s.HellSpawned == nil {
+		return false
+	}
+	var hellMap uint32
+	for _, r := range s.Maze.Rooms {
+		if r.X == s.HellRoom[0] && r.Y == s.HellRoom[1] {
+			hellMap = r.Map
+			break
+		}
+	}
+	if hellMap == 0 || !s.HellSpawned[hellMap] {
+		return false
+	}
+	monsters := s.Visited[hellMap]
+	if len(monsters) == 0 {
+		return false
+	}
+	for _, m := range monsters {
+		if m.NonCombat {
+			continue
+		}
+		if !s.Dead[m.Entity] {
+			return false
+		}
+	}
+	return true
+}
+
+// HellRoomFlag reports the value to send in NOTI 29's trailing IsHellRoom byte
+// (client global g_bIsHellPartyRoom, 0x14978987d). The minimap renderer requires
+// this flag to be 1 to draw the Hell Pillar icon (frame 0x78) on s.HellRoom even
+// before entering it, while the pillar spawner checks CurrentRoom == HellRoom.
+func (s *Session) HellRoomFlag() bool {
+	if s == nil || !s.HasHellRoom || s.Definition.IsInfernoDungeon() {
+		return false
+	}
+	if s.IsHellRoom() {
+		return s.NeedsHellPillar()
+	}
+	return !s.isHellRoomCleared()
+}
+
 // EnsureHellPartyWave appends 3 Hell Party Demons (Rank 0/1) and 3 Hell Party
 // APCs (Rank 5/7, Team 100, SourceIndex DynamicAIAllySourceIndex) attached to
 // the Hell Gate Pillar (SpecialPassiveObject=true, SpecialPassiveObjectIndex=-1)

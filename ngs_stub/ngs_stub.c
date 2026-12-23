@@ -4283,6 +4283,23 @@ static void patch_dynamic_apc_spawn(void)
     static const BYTE expected[]    = { 0x81, 0xFB, 0x10, 0x27, 0x00, 0x00, 0x7C, 0x1B };
     static const BYTE replacement[] = { 0x81, 0xFB, 0x10, 0x27, 0x00, 0x00, 0x7E, 0x1B };
     patch_game_bytes(0x3B6733A, expected, replacement, 8);
+
+    // The 0x2710 branch exits early at RVA 0x3B62347 (`mov dword ptr [r15+0x14], 5;
+    // mov al, 1; jmp 0x143B62DF2`), skipping the shared post-spawn block at 0x143B62D9A
+    // where vtable+0x590 calls CAICharacter::LoadAIScript (0x143CA8630). Route it into
+    // 0x143B62D9A with r14 = rbx so .aic scripts, avatars, skills, and AI initialize.
+    //   0x3B62347: 49 89 DE          mov r14, rbx
+    //   0x3B6234A: E9 4B 0A 00 00    jmp 0x143B62D9A  (0x3B6234F + 0x0A4B == 0x3B62D9A)
+    //   0x3B6234F: 90 x7             nop
+    static const BYTE expected_init[] = {
+        0x41, 0xC7, 0x47, 0x14, 0x05, 0x00, 0x00, 0x00,
+        0xB0, 0x01, 0xE9, 0x9C, 0x0A, 0x00, 0x00
+    };
+    static const BYTE replacement_init[] = {
+        0x49, 0x89, 0xDE, 0xE9, 0x4B, 0x0A, 0x00, 0x00,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+    patch_game_bytes(0x3B62347, expected_init, replacement_init, sizeof(expected_init));
 }
 
 static void patch_game_startup_checks(int fast_channel_select, int skip_server_select, int ime_fix)
