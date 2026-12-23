@@ -65,3 +65,34 @@ func TestCurrentNativeCardPackets(t *testing.T) {
 		}
 	}
 }
+
+func TestPartyCardLayoutAndSelection(t *testing.T) {
+	layout := CardLayoutForParty(3)
+	if len(layout) != 17 || layout[0] != 1 {
+		t.Fatalf("unexpected layout header/len: %x", layout)
+	}
+	// Slots 0..2 active (1), slots 3..7 empty (0xFFFF).
+	for i := 0; i < 8; i++ {
+		v := uint16(layout[1+i*2]) | uint16(layout[2+i*2])<<8
+		want := uint16(0xffff)
+		if i < 3 {
+			want = 1
+		}
+		if v != want {
+			t.Fatalf("layout slot %d = %#x want %#x", i, v, want)
+		}
+	}
+	// Player picks card 1 in a 3-member party -> AI 1 gets card 0, AI 2 gets card 2.
+	p, err := CardSelectedParty(1, -1, 3, false, nil)
+	if err != nil {
+		t.Fatalf("CardSelectedParty: %v", err)
+	}
+	// Byte offsets: [0]=1, then 4 bytes per card (freeOwner, paidOwner, paidCount, extra).
+	wantOwners := [8]byte{1, 0, 2, 255, 255, 255, 255, 255}
+	for i := 0; i < 8; i++ {
+		got := p[1+i*4]
+		if got != wantOwners[i] {
+			t.Fatalf("card %d freeOwner=%d want %d", i, got, wantOwners[i])
+		}
+	}
+}

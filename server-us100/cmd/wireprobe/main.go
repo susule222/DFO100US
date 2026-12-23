@@ -1503,7 +1503,7 @@ func main() {
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, expertJob: expertJobCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, channelType: chType, gateSet: gateSet, eventsPath: eventsPath, aiPolicyPath: aiPolicyPath, lastSyncedAISig: events.LoadAIPolicyBestEffort(aiPolicyPath).Signature(), halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, ai: &worldAIState{}}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, expertJob: expertJobCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, channelType: chType, gateSet: gateSet, eventsPath: eventsPath, aiPolicyPath: aiPolicyPath, lastSyncedAISig: events.LoadAIPolicyBestEffort(aiPolicyPath).Signature(), halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, hub: globalWorldHub(), localIP: parseIPv4OrLoopback(c.LocalAddr()), remoteIP: parseIPv4OrLoopback(c.RemoteAddr()), ai: &worldAIState{}}
 			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
 			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
 				ov := legacyPreviewPolicy
@@ -1540,6 +1540,7 @@ func main() {
 			worldState.summerMailboxCandidate = worldState.legacyBatchPreview && legacyPreviewPolicy.SummerAttendance.Enabled
 			worldState.legacyPassMailFlows = legacyPassMailFlows
 			defer func() {
+				globalWorldHub().Unregister(worldState)
 				globalPartyP2P().RemoveSession(worldState)
 				if worldState.role.ID != 0 {
 					_ = worldState.tickInteractiveEvents(time.Now(), nil, nil)
@@ -1599,6 +1600,9 @@ func main() {
 				event(map[string]any{"kind": "response_write_error", "peer": peer, "error": e.Error()})
 			}
 			return e
+		}
+		if worldState != nil {
+			worldState.pushPacket = sendPayloadRaw
 		}
 		var pluginSessionID uint64
 		var cachedSnap atomic.Value
@@ -4080,6 +4084,8 @@ func main() {
 				worldState.selectingDungeon = true
 				worldState.stopPixelNativeSelfTap()
 				worldState.pixelWorldFight, worldState.pixelOpenedDay = nil, ""
+				globalWorldHub().BroadcastAreaLeave(worldState, worldState.role.WireID, worldState.channelCtx, worldState.state.Position.Town, worldState.state.Position.Area)
+				worldState.partyEnterDungeonSelect(plaintext, plan)
 				continue
 			}
 			if bootstrapped && selectedCharacterID == 0 && selectAck[frame.ID] > 0 {
@@ -4258,6 +4264,11 @@ func main() {
 					worldState.resultSent = false
 					worldState.selectingDungeon = false
 					event(map[string]any{"kind": "dungeon_session_started", "dungeon": pending.Definition.ID, "maze": pending.Maze.Index, "map": pending.Room.Map, "monsters": len(pending.Monsters), "quests_changed": false})
+					if frame.ID == 16 {
+						worldState.partyStartDungeonRun(pending, plan)
+					} else if frame.ID == 45 {
+						worldState.partyRoomMoved(pending, plan)
+					}
 				}
 				if frame.ID == 37 {
 					worldState.activeDungeon.Loaded = true
@@ -4310,6 +4321,7 @@ func main() {
 					}
 					if p.Name == "dungeon_clear_enabled" || p.Name == "tournament_clear_reward" {
 						worldState.completionSent = true
+						worldState.partyBroadcastBossComplete()
 					}
 					if p.Name == "dungeon_clear_reward" {
 						worldState.resultSent = true
@@ -4326,6 +4338,11 @@ func main() {
 					worldState.tournamentReward = nil
 					worldState.resetCards()
 				}
+				if frame.ID == 72 {
+					if exitReq, decErr := protocol.DecodeSettlementExit(plaintext); decErr == nil && exitReq.State != 2 {
+						worldState.partySettlementExitSync(exitReq, pending, plan)
+					}
+				}
 				if frame.ID == 42 || frame.ID == 132 {
 					worldState.selectingDungeon = false
 				}
@@ -4333,6 +4350,7 @@ func main() {
 					pos := worldState.state.Position
 					worldState.delayTownAIArrival(4 * time.Second)
 					worldState.setTownAIView(true, pos.Town, pos.Area)
+					globalWorldHub().BroadcastAreaEnter(worldState)
 				}
 				continue
 			}
@@ -4866,6 +4884,11 @@ func main() {
 						continue
 					}
 				}
+				if worldState != nil {
+					worldState.role.ID = role.ID
+					worldState.role.WireID = role.WireID
+					role.WireID = globalWorldHub().Register(worldState)
+				}
 				if *entryBasicProbe {
 					if unlockedRole, slot, remaining, unlocked, uerr := characters.ApplySkillStyleLicense(context.Background(), role); uerr != nil {
 						event(map[string]any{"kind": "skill_style_license_error", "character_id": role.ID, "reason": uerr.Error()})
@@ -4990,6 +5013,7 @@ func main() {
 				if worldState != nil {
 					e = worldState.enter(role, storage.WorldPosition{Town: townCatalog.TownID, Area: townCatalog.AreaID, X: townPolicy.X, Y: townPolicy.Y})
 					if e != nil {
+						globalWorldHub().Unregister(worldState)
 						event(map[string]any{"kind": "world_entry_error", "error": e.Error()})
 						continue
 					}
@@ -5233,18 +5257,23 @@ func main() {
 				}
 				packets := plan.packets()
 				if worldState != nil {
+					var peerInfos []outboundPacket
+					peerInfos = append(peerInfos, worldState.realPeerUserInfoPackets()...)
 					if aiInfos, aiErr := worldState.townAIUserInfoPackets(); aiErr == nil && len(aiInfos) > 0 {
-						spliced := make([]outboundPacket, 0, len(packets)+len(aiInfos))
+						peerInfos = append(peerInfos, aiInfos...)
+					}
+					if len(peerInfos) > 0 {
+						spliced := make([]outboundPacket, 0, len(packets)+len(peerInfos))
 						inserted := false
 						for _, pkt := range packets {
 							if !inserted && pkt.Kind == 0 && pkt.ID == 24 {
-								spliced = append(spliced, aiInfos...)
+								spliced = append(spliced, peerInfos...)
 								inserted = true
 							}
 							spliced = append(spliced, pkt)
 						}
 						if !inserted {
-							spliced = append(spliced, aiInfos...)
+							spliced = append(spliced, peerInfos...)
 						}
 						packets = spliced
 					}
@@ -5397,6 +5426,11 @@ func main() {
 					gm.bind(notice, role.ID, beforeSelect)
 				}
 				selectedBasic, selectedAddition = basic, addition
+				if worldState != nil {
+					worldState.cachedBasic = basic
+					worldState.cachedAddition = addition
+					globalWorldHub().BroadcastAreaEnter(worldState)
+				}
 				if pluginHost != nil {
 					pluginHost.OnCharacterEnter(publishSnap())
 				}
@@ -5497,12 +5531,15 @@ func main() {
 					nameHistoryOK := mode == 5 && worldState != nil && worldState.role.ID == selectedCharacterID && selectedCharacterID != 0 && (uid == worldState.role.WireID || uid == 0xffff)
 					extraInspectOK := mode == 3 && worldState != nil && worldState.role.ID == selectedCharacterID && selectedCharacterID != 0
 					var aiInspectTarget *townAIPlayer
+					var realInspectTarget *worldSession
 					if worldState != nil && worldState.role.ID == selectedCharacterID && selectedCharacterID != 0 && (mode == 0 || mode == 1 || mode == 3) {
 						if ai, ok := worldState.lookupTownAI(uid); ok && ai != nil {
 							aiInspectTarget = ai
+						} else if peerSess := globalWorldHub().LookupByActor(uid); peerSess != nil && peerSess != worldState {
+							realInspectTarget = peerSess
 						}
 					}
-					aiInspectOK := aiInspectTarget != nil
+					aiInspectOK := aiInspectTarget != nil || realInspectTarget != nil
 					if !((mode == 2 && uid == 0xffff) || (mode == 0 && uid == 0xffff && len(selectedBasic) > 0) || (mode == 1 && uid == 0xffff && len(selectedAddition) > 0) || nameHistoryOK || extraInspectOK || aiInspectOK) {
 						event(map[string]any{"kind": "userinfo_mode_pending", "mode": mode, "uid": uid, "selected_character_id": selectedCharacterID})
 						continue
@@ -5584,7 +5621,11 @@ func main() {
 					if userInfoMode == 0 {
 						payload = selectedBasic
 						if worldState != nil && worldState.role.ID == selectedCharacterID {
-							if ai, ok := worldState.lookupTownAI(userInfoUID); ok && ai != nil {
+							if peerSess := globalWorldHub().LookupByActor(userInfoUID); peerSess != nil && peerSess != worldState {
+								if bp, ok := peerSess.realUserBasicPacket(); ok {
+									payload = bp.Payload
+								}
+							} else if ai, ok := worldState.lookupTownAI(userInfoUID); ok && ai != nil {
 								payload, err = worldState.aiState().townAI.BasicPacket(ai, channelCtx)
 							} else {
 								payload, err = characters.EntryBasicProbeWithDisguise(worldState.role, channelCtx, worldState.disguiseType, worldState.disguiseIndex)
@@ -5593,7 +5634,11 @@ func main() {
 					} else if userInfoMode == 1 {
 						payload = selectedAddition
 						if worldState != nil && worldState.role.ID == selectedCharacterID {
-							if ai, ok := worldState.lookupTownAI(userInfoUID); ok && ai != nil {
+							if peerSess := globalWorldHub().LookupByActor(userInfoUID); peerSess != nil && peerSess != worldState {
+								if ap, ok := peerSess.realUserAdditionPacket(); ok {
+									payload = ap.Payload
+								}
+							} else if ai, ok := worldState.lookupTownAI(userInfoUID); ok && ai != nil {
 								var pkt outboundPacket
 								pkt, err = worldState.aiState().townAI.AdditionPacket(ai, channelCtx)
 								if err == nil {

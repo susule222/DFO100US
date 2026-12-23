@@ -16,6 +16,7 @@ const (
 	PeerReqPartyInvite0 byte = 0x00
 	PeerReqTrade        byte = 0x01
 	PeerReqPartyInvite2 byte = 0x02
+	PeerReqPartyDecline byte = 0x0a
 	PeerReqInspect      byte = 0x0f
 	PeerReqPartyJoin    byte = 0x11
 	PeerReqSquadInvite  byte = 0x12
@@ -131,6 +132,95 @@ func PeerRequestInspectReady(targetActor, requesterActor uint16) ([]byte, error)
 	binary.LittleEndian.PutUint16(p[7:9], 0xffff)
 	binary.LittleEndian.PutUint16(p[9:11], requesterActor)
 	return p, nil
+}
+
+// PeerRequestPartyInvite encodes the 19-byte US100 NOTI 7 party invite frame
+// (DFO_unpacked.exe 0x143525eb0..0x1435261df, reqType == 0x00):
+//   - [0:2]: u16 LE senderActor
+//   - [2]:   u8 reqType (0x00 = PeerReqPartyInvite0)
+//   - [3:7]: u32 LE partyID
+//   - [7:9]: u16 LE minLv
+//   - [9:11]: u16 LE maxLv
+//   - [11:15]: u32 LE dungeonID
+//   - [15:19]: u32 LE extraFlag (0 = never auto-rejected)
+func PeerRequestPartyInvite(senderActor uint16, partyID uint32, minLv, maxLv uint16, dungeonID uint32) ([]byte, error) {
+	if senderActor == 0 || senderActor == 0xffff {
+		return nil, fmt.Errorf("invalid invite sender actor %d", senderActor)
+	}
+	if maxLv == 0 {
+		maxLv = 100
+	}
+	p := make([]byte, 19)
+	binary.LittleEndian.PutUint16(p[0:2], senderActor)
+	p[2] = PeerReqPartyInvite0
+	binary.LittleEndian.PutUint32(p[3:7], partyID)
+	binary.LittleEndian.PutUint16(p[7:9], minLv)
+	binary.LittleEndian.PutUint16(p[9:11], maxLv)
+	binary.LittleEndian.PutUint32(p[11:15], dungeonID)
+	binary.LittleEndian.PutUint32(p[15:19], 0)
+	return p, nil
+}
+
+// PartyCreateRequest holds parsed CMD 12 fields (DFO_unpacked.exe 0x140f33c3b..0x140f33d73).
+type PartyCreateRequest struct {
+	PartyType byte
+	SubType   byte
+	Title     string
+	Capacity  byte
+	LootRule  byte
+	MinLevel  uint16
+	DungeonID uint16
+}
+
+// DecodePartyCreate gracefully parses CMD 12 payloads (empty or short payloads
+// return sensible defaults so existing callers and minimal frames never fail).
+func DecodePartyCreate(p []byte) PartyCreateRequest {
+	req := PartyCreateRequest{
+		Capacity: 4,
+	}
+	if len(p) < 2 {
+		return req
+	}
+	req.PartyType = p[0]
+	req.SubType = p[1]
+	off := 2
+	if len(p) >= off+4 {
+		titleLen := int(binary.LittleEndian.Uint32(p[off : off+4]))
+		off += 4
+		if titleLen >= 0 && titleLen <= 128 && len(p) >= off+titleLen {
+			req.Title = string(p[off : off+titleLen])
+			off += titleLen
+		} else {
+			return req
+		}
+	}
+	if len(p) > off {
+		capVal := p[off]
+		if capVal >= 1 && capVal <= 4 {
+			req.Capacity = capVal
+		}
+		off++
+	}
+	if len(p) >= off+4 {
+		// u32 pad/option at 0x140f33cac
+		off += 4
+	}
+	if len(p) > off {
+		req.LootRule = p[off]
+		off++
+	}
+	if len(p) >= off+2 {
+		req.MinLevel = binary.LittleEndian.Uint16(p[off : off+2])
+		off += 2
+	}
+	if len(p) > off {
+		// u8 extra at 0x140f33d00
+		off++
+	}
+	if len(p) > off {
+		req.DungeonID = uint16(p[off])
+	}
+	return req
 }
 
 // PartyJoinNotice encodes NOTI 8 (0x143526780): u16 actorID + u8(0) + u32(0).

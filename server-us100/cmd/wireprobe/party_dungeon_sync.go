@@ -1,0 +1,449 @@
+package main
+
+import (
+	"context"
+	"dfolan/internal/character"
+	"dfolan/internal/dungeon"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/loot"
+	"encoding/binary"
+	"time"
+)
+
+func (w *worldSession) partyRun() (*partyDungeonRun, bool) {
+	if w == nil || w.hub == nil {
+		return nil, false
+	}
+	snap, ok := w.hub.PartySnapshotOf(w)
+	if !ok || snap.Dungeon == nil {
+		return nil, false
+	}
+	return snap.Dungeon, true
+}
+
+func (w *worldSession) partyEnterDungeonSelect(gateReq []byte, leaderPlan []outboundPacket) {
+	if w == nil || w.hub == nil {
+		return
+	}
+	snap, ok := w.hub.PartySnapshotOf(w)
+	if !ok || len(snap.realSessions()) <= 1 {
+		return
+	}
+	// Strip leader ACK 15 so peers only receive notifications (NOTI 11 / NOTI 9 / NOTI 27).
+	var gateNotis []outboundPacket
+	for _, pkt := range leaderPlan {
+		if pkt.Kind == 1 && pkt.ID == 15 {
+			continue
+		}
+		if pkt.Kind == 0 && (pkt.ID == 9 || pkt.ID == 11) {
+			continue
+		}
+		gateNotis = append(gateNotis, pkt)
+	}
+	partyPayload, perr := w.hub.buildPartyInfoPayload(snap)
+	for _, m := range snap.realSessions() {
+		if m == w || m.activeDungeon != nil {
+			continue
+		}
+		oldPos := m.state.Position
+		m.selectingDungeon = true
+		m.setTownAIView(false, 0, 0)
+		w.hub.BroadcastAreaLeave(m, m.role.WireID, m.channelCtx, oldPos.Town, oldPos.Area)
+		var pkts []outboundPacket
+		if p2pPkt, hasP2P, err := m.syncAndBuildP2PForSnapshot(snap); err == nil && hasP2P {
+			pkts = append(pkts, p2pPkt)
+		}
+		if perr == nil {
+			pkts = append(pkts, outboundPacket{Name: "party_info_gate", Kind: 0, ID: 9, Payload: partyPayload})
+		}
+		if len(gateNotis) > 0 {
+			pkts = append(pkts, gateNotis...)
+		} else if len(gateReq) > 0 {
+			if peerGate, gerr := m.dungeonGate(gateReq); gerr == nil {
+				for _, pkt := range peerGate {
+					if pkt.Kind == 1 && pkt.ID == 15 {
+						continue
+					}
+					pkts = append(pkts, pkt)
+				}
+			}
+		}
+		w.hub.pushPackets(m, pkts)
+	}
+}
+
+func (w *worldSession) partyStartDungeonRun(s *dungeon.Session, leaderPlan []outboundPacket) {
+	if w == nil || w.hub == nil || s == nil {
+		return
+	}
+	w.hub.mu.Lock()
+	if w.party == nil || len(w.party.Members) <= 1 {
+		w.hub.mu.Unlock()
+		return
+	}
+	var seed uint32
+	for _, pkt := range leaderPlan {
+		if pkt.Kind == 0 && pkt.ID == 29 && len(pkt.Payload) >= 7 {
+			// StartMapUS100 writes Seed at bytes [3:7].
+			seed = binary.LittleEndian.Uint32(pkt.Payload[3:7])
+			break
+		}
+	}
+	run := newPartyDungeonRun(s, seed)
+	w.party.Dungeon = run
+	snap := snapshotPartyLocked(w.party)
+	w.hub.mu.Unlock()
+
+	realPeers := snap.realSessions()
+	if len(realPeers) <= 1 {
+		return
+	}
+	partyPayload, perr := w.hub.buildPartyInfoPayload(snap)
+	var sharedNotis []outboundPacket
+	for _, pkt := range leaderPlan {
+		if pkt.Kind == 0 && (pkt.ID == 28 || pkt.ID == 29 || pkt.ID == protocol.NotiTournamentInfo || pkt.ID == protocol.NotiTournamentMapInfo) {
+			sharedNotis = append(sharedNotis, pkt)
+		}
+	}
+	for _, m := range realPeers {
+		if m == w {
+			continue
+		}
+		oldPos := m.state.Position
+		m.activeDungeon = s
+		m.selectingDungeon = false
+		m.wornScenePending = true
+		m.dungeonStatusSynced = false
+		m.deathSent = map[uint16]bool{}
+		m.drops = nil
+		m.completionSent = false
+		m.resultSent = false
+		m.tournamentReward = nil
+		m.resetCards()
+		m.setTownAIView(false, 0, 0)
+		m.clearDisguiseState()
+		w.hub.BroadcastAreaLeave(m, m.role.WireID, m.channelCtx, oldPos.Town, oldPos.Area)
+
+		var pkts []outboundPacket
+		if p2pPkt, hasP2P, err := m.syncAndBuildP2PForSnapshot(snap); err == nil && hasP2P {
+			pkts = append(pkts, p2pPkt)
+		}
+		if perr == nil {
+			pkts = append(pkts, outboundPacket{Name: "party_info_dungeon_start", Kind: 0, ID: 9, Payload: partyPayload})
+		}
+		pkts = append(pkts, sharedNotis...)
+		w.hub.pushPackets(m, pkts)
+	}
+}
+
+func (w *worldSession) partyRoomMoved(next *dungeon.Session, movePlan []outboundPacket) {
+	if w == nil || w.hub == nil || next == nil {
+		return
+	}
+	snap, ok := w.hub.PartySnapshotOf(w)
+	if !ok || len(snap.realSessions()) <= 1 {
+		return
+	}
+	if snap.Dungeon != nil {
+		snap.Dungeon.mu.Lock()
+		snap.Dungeon.Shared = next
+		snap.Dungeon.mu.Unlock()
+	}
+	var notis []outboundPacket
+	for _, pkt := range movePlan {
+		if pkt.Kind == 1 && pkt.ID == 45 {
+			continue
+		}
+		notis = append(notis, pkt)
+	}
+	if len(notis) == 0 {
+		return
+	}
+	for _, m := range snap.realSessions() {
+		if m == w {
+			continue
+		}
+		m.activeDungeon = next
+		w.hub.pushPackets(m, notis)
+	}
+}
+
+// partyTryDedupeMonsterDeath returns true if another real party member already
+// reported the death of entity in the shared dungeon run.
+func (w *worldSession) partyTryDedupeMonsterDeath(entity uint16) bool {
+	run, ok := w.partyRun()
+	if !ok {
+		return false
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.DeadConfirmed[entity]
+}
+
+// partyBroadcastMonsterDeath marks entity dead in the shared run and pushes the
+// exact same NOTI 38 drop body + XP/quest credit to all other real party members.
+func (w *worldSession) partyBroadcastMonsterDeath(entity uint16, deathBody []byte, unowned, hasSourceMonster bool) {
+	if w == nil || w.hub == nil {
+		return
+	}
+	snap, ok := w.hub.PartySnapshotOf(w)
+	if !ok || len(snap.realSessions()) <= 1 {
+		return
+	}
+	if snap.Dungeon != nil {
+		snap.Dungeon.mu.Lock()
+		snap.Dungeon.DeadConfirmed[entity] = true
+		snap.Dungeon.mu.Unlock()
+	}
+	for _, m := range snap.realSessions() {
+		if m == w {
+			continue
+		}
+		if m.deathSent == nil {
+			m.deathSent = map[uint16]bool{}
+		}
+		if m.deathSent[entity] {
+			continue
+		}
+		m.deathSent[entity] = true
+		var pkts []outboundPacket
+		if len(deathBody) > 0 {
+			pkts = append(pkts, outboundPacket{Name: "monster_death_confirmed", Kind: 0, ID: 38, Payload: deathBody})
+		}
+		if m.quests != nil && hasSourceMonster && !m.nativeLegacyDungeonRun() && m.activeDungeon != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if changed, err := m.quests.MonsterKilled(ctx, m.role, m.activeDungeon, entity); err == nil && changed {
+				_, _ = m.quests.RefreshLedger(ctx, m.role)
+				if active, err := m.quests.Active(ctx, m.role); err == nil {
+					if qpkts, err := m.questTriggerPackets("hunt_quest_triggers", active); err == nil {
+						pkts = append(pkts, qpkts...)
+					}
+				}
+			}
+			cancel()
+		}
+		if m.progression != nil && !unowned && hasSourceMonster && !m.nativeLegacyDungeonRun() && m.activeDungeon != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			prevLv := m.level
+			if saved, _, err := m.progression.Monster(ctx, m.role, m.activeDungeon, entity); err == nil {
+				saved.WireID = m.role.WireID
+				if p, err := character.ExperiencePayload(saved); err == nil {
+					m.role = saved
+					m.level = p[0]
+					pkts = append(pkts, outboundPacket{Name: "monster_experience_updated", Kind: 0, ID: 37, Payload: p})
+					if m.level > prevLv {
+						if m.characters != nil {
+							if skillsBody, serr := m.characters.EntrySkills(m.role); serr == nil {
+								pkts = append(pkts, outboundPacket{Name: "monster_levelup_skills_updated", Kind: 0, ID: 19, Payload: skillsBody})
+							}
+						}
+						pkts = append(pkts, m.onInteractiveEventLevelUp(time.Now())...)
+					}
+				}
+			}
+			cancel()
+		}
+		w.hub.pushPackets(m, pkts)
+	}
+}
+
+func (w *worldSession) partyBroadcastBossComplete() {
+	if w == nil || w.hub == nil {
+		return
+	}
+	snap, ok := w.hub.PartySnapshotOf(w)
+	if !ok || len(snap.realSessions()) <= 1 {
+		return
+	}
+	for _, m := range snap.realSessions() {
+		if m == w || m.completionSent || m.activeDungeon == nil || !m.activeDungeon.Completed() {
+			continue
+		}
+		if pkts, err := m.completeDungeon(); err == nil && len(pkts) > 0 {
+			m.completionSent = true
+			w.hub.pushPackets(m, pkts)
+		}
+	}
+}
+
+func (w *worldSession) partySharedCardSnapshot(localFree, localPaid int, neoExtra bool, paidRewards []protocol.CardReward) ([]byte, error) {
+	snap, ok := w.partySnapshot()
+	if !ok || len(snap.realSessions()) <= 1 || snap.Dungeon == nil {
+		return protocol.CardSelectedParty(localFree, localPaid, w.partyMemberCount(), neoExtra, paidRewards)
+	}
+	run := snap.Dungeon
+	run.mu.Lock()
+	var freeOwners [8]byte
+	var paidOwners [8]byte
+	var neoExtras [8]bool
+	var allPaid [8][]protocol.CardReward
+	for i := 0; i < 8; i++ {
+		freeOwners[i] = 255
+		paidOwners[i] = 255
+	}
+	// Place each real human player's recorded pick.
+	takenFree := [4]bool{}
+	for slot, m := range snap.Members {
+		if slot >= 4 {
+			break
+		}
+		if !m.IsAI {
+			fc := run.FreeChoices[slot]
+			if fc <= 3 {
+				freeOwners[fc] = byte(slot)
+				takenFree[fc] = true
+			}
+			pc := run.PaidChoices[slot]
+			if pc <= 3 {
+				paidOwners[pc] = byte(slot)
+				allPaid[pc] = run.PaidRewards[slot]
+			}
+			if run.NeoExtra[slot] && fc <= 3 {
+				neoExtras[slot] = true
+			}
+		}
+	}
+	// Auto-assign AI slots to remaining unpicked free cards once any human flips.
+	anyHumanFlipped := false
+	for slot, m := range snap.Members {
+		if slot < 4 && !m.IsAI && run.FreeChoices[slot] <= 3 {
+			anyHumanFlipped = true
+			break
+		}
+	}
+	if anyHumanFlipped {
+		for slot, m := range snap.Members {
+			if slot >= 4 || !m.IsAI {
+				continue
+			}
+			for card := 0; card < 4; card++ {
+				if !takenFree[card] {
+					freeOwners[card] = byte(slot)
+					takenFree[card] = true
+					break
+				}
+			}
+		}
+	}
+	run.mu.Unlock()
+	return protocol.CardSelectedPartyMulti(freeOwners, paidOwners, neoExtras, allPaid)
+}
+
+func (w *worldSession) partyRecordCardPick(side, index byte, paidRewards []protocol.CardReward, neoExtra bool) {
+	if w == nil || w.hub == nil || index > 3 {
+		return
+	}
+	snap, ok := w.hub.PartySnapshotOf(w)
+	if !ok || snap.Dungeon == nil {
+		return
+	}
+	slot := snap.slotOf(w.role.WireID)
+	if slot < 0 || slot >= 4 {
+		return
+	}
+	run := snap.Dungeon
+	run.mu.Lock()
+	if side == 0 {
+		run.FreeChoices[slot] = index
+		run.NeoExtra[slot] = neoExtra
+	} else if side == 1 {
+		run.PaidChoices[slot] = index
+		if len(paidRewards) > 0 {
+			cp := make([]protocol.CardReward, len(paidRewards))
+			copy(cp, paidRewards)
+			run.PaidRewards[slot] = cp
+		}
+	}
+	run.mu.Unlock()
+}
+
+func (w *worldSession) partyBroadcastCardSnapshot() {
+	if w == nil || w.hub == nil {
+		return
+	}
+	snap, ok := w.hub.PartySnapshotOf(w)
+	if !ok || len(snap.realSessions()) <= 1 || snap.Dungeon == nil {
+		return
+	}
+	body, err := w.partySharedCardSnapshot(-1, -1, false, nil)
+	if err != nil {
+		return
+	}
+	pkt := []outboundPacket{{Name: "card_selection_peer_sync", Kind: 1, ID: 71, Payload: body}}
+	for _, m := range snap.realSessions() {
+		if m == w || !m.cardLayoutSent {
+			continue
+		}
+		w.hub.pushPackets(m, pkt)
+	}
+}
+
+func (w *worldSession) partySettlementExitSync(r protocol.SettlementExit, pending *dungeon.Session, leaderPlan []outboundPacket) {
+	if w == nil || w.hub == nil {
+		return
+	}
+	snap, ok := w.hub.PartySnapshotOf(w)
+	if !ok || len(snap.realSessions()) <= 1 {
+		return
+	}
+	switch r.Option {
+	case 0:
+		if pending == nil {
+			return
+		}
+		// Auto-grant unclaimed free cards to peer humans before transitioning.
+		for _, m := range snap.realSessions() {
+			if m == w {
+				continue
+			}
+			if m.cardsReady() == nil && m.cardReceipt == nil {
+				if cpkts, err := m.grantFreeCard(0); err == nil {
+					w.hub.pushPackets(m, cpkts)
+				}
+			}
+		}
+		w.partyStartDungeonRun(pending, leaderPlan)
+	case 1:
+		w.partyEnterDungeonSelect(make([]byte, 8), leaderPlan)
+	case 2, 3:
+		w.hub.mu.Lock()
+		if w.party != nil {
+			w.party.Dungeon = nil
+		}
+		w.hub.mu.Unlock()
+		for _, m := range snap.realSessions() {
+			if m == w {
+				continue
+			}
+			if m.cardsReady() == nil && m.cardReceipt == nil {
+				if cpkts, err := m.grantFreeCard(0); err == nil {
+					w.hub.pushPackets(m, cpkts)
+				}
+			}
+			leavePkts, err := m.leaveDungeon()
+			if err != nil {
+				continue
+			}
+			if len(leavePkts) > 0 && leavePkts[0].Kind == 1 && leavePkts[0].ID == 42 {
+				leavePkts = leavePkts[1:]
+			}
+			m.stopWisdomNativeArcadeTap()
+			m.activeDungeon = nil
+			m.activeDungeonCatalog = nil
+			m.drops = nil
+			m.deathSent = nil
+			m.completionSent = false
+			m.resultSent = false
+			m.tournamentReward = nil
+			m.resetCards()
+			m.selectingDungeon = false
+			w.hub.pushPackets(m, leavePkts)
+			m.delayTownAIArrival(4 * time.Second)
+			m.setTownAIView(true, m.state.Position.Town, m.state.Position.Area)
+			w.hub.BroadcastAreaEnter(m)
+		}
+	}
+}
+
+// Helper to suppress unused import warning if loot is referenced only in types.
+var _ = (*loot.CardPlan)(nil)

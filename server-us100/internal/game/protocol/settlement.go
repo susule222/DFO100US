@@ -5,29 +5,84 @@ import (
 	"fmt"
 )
 
-type PlayResultRequest struct {
+type PlayResultParticipant struct {
 	Actor     uint16
 	RankPoint byte
 }
 
+type PlayResultRequest struct {
+	Actor        uint16
+	RankPoint    byte
+	Participants []PlayResultParticipant
+}
+
+func (r PlayResultRequest) RankForActor(actor uint16) (byte, bool) {
+	if actor == 0 || actor == 65535 {
+		return 0, false
+	}
+	for _, p := range r.Participants {
+		if p.Actor == actor {
+			return p.RankPoint, true
+		}
+	}
+	if r.Actor == actor {
+		return r.RankPoint, true
+	}
+	return 0, false
+}
+
 func DecodePlayResult(p []byte) (PlayResultRequest, error) {
 	var r PlayResultRequest
-	// Current solo native writer emits113B. Send flush appends the folded
-	// MD5, then cipher padding rounds117B to128B.
-	if len(p) != 113 && len(p) != 128 {
+	// Current native writer emits 106 + 7*count bytes (1->113, 2->120, 3->127, 4->134).
+	// Send flush appends the folded MD5, then cipher padding rounds to a 16B boundary
+	// (128B for count 1..2, 144B for count 3..4).
+	if len(p) < 113 {
 		return r, fmt.Errorf("unsupported current play-result size")
 	}
-	if p[0] != 0 || p[3] != 1 {
-		return r, fmt.Errorf("play-result requires ordinary solo row")
+	if p[0] != 0 {
+		return r, fmt.Errorf("play-result requires ordinary dungeon row")
 	}
-	if e := digestRequestTail(p, 113, 16); e != nil {
+	count := int(p[3])
+	if count < 1 || count > 4 {
+		return r, fmt.Errorf("play-result requires 1..4 participant rows")
+	}
+	bodyLen := 106 + 7*count
+	paddedLen := ((bodyLen + 4 + 15) / 16) * 16
+	if len(p) != bodyLen && len(p) != paddedLen {
+		return r, fmt.Errorf("unsupported current play-result size")
+	}
+	if e := digestRequestTail(p, bodyLen, 16); e != nil {
 		return r, e
 	}
-	r.Actor = binary.LittleEndian.Uint16(p[4:])
-	r.RankPoint = p[10]
-	if r.Actor == 0 || r.Actor == 65535 || r.RankPoint != p[75] {
-		return r, fmt.Errorf("invalid solo result identity or rank")
+	rows := make([]PlayResultParticipant, count)
+	for i := 0; i < count; i++ {
+		off := 4 + i*7
+		actor := binary.LittleEndian.Uint16(p[off:])
+		if actor == 0 || actor == 65535 {
+			return r, fmt.Errorf("invalid result identity")
+		}
+		rows[i] = PlayResultParticipant{Actor: actor, RankPoint: p[off+6]}
 	}
+	summaryRank := p[4+7*count+64]
+	if count == 1 {
+		if rows[0].RankPoint != summaryRank {
+			return r, fmt.Errorf("invalid solo result identity or rank")
+		}
+	} else {
+		matched := false
+		for _, row := range rows {
+			if row.RankPoint == summaryRank {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return r, fmt.Errorf("invalid party result summary rank")
+		}
+	}
+	r.Actor = rows[0].Actor
+	r.RankPoint = rows[0].RankPoint
+	r.Participants = rows
 	return r, nil
 }
 

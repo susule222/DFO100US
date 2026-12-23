@@ -743,12 +743,12 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	if e := w.checkTownGate(); e != nil {
 		return nil, nil, e
 	}
-	if (w.soloPartyReady || w.hasAIParty()) && r.Party == 1 {
-		// This connection owns the bootstrap/AI party. The dungeon engine
-		// domain runs solo with local CAICharacter allies; never normalize arbitrary party IDs.
+	if (w.soloPartyReady || w.hasAIParty() || w.hasTownParty()) && r.Party == 1 {
+		// This connection owns the bootstrap/AI/shared party. The dungeon engine
+		// domain runs with local party validation; never normalize arbitrary party IDs.
 		r.Party = 65535
 	}
-	if w.hasAIParty() {
+	if w.hasAIParty() && !w.hasMultiplayerParty() {
 		w.aiState().leaderActor = 0
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -846,7 +846,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	w.dungeonStatusSynced = false
 	w.tournamentReward = nil
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
-	if w.hasAIParty() {
+	if w.hasAIParty() || w.hasMultiplayerParty() {
 		partyPkts, e := w.townPartyRestorePackets()
 		if e != nil {
 			return nil, nil, e
@@ -956,12 +956,21 @@ func (w *worldSession) finishDungeonLoading(p []byte) ([]outboundPacket, error) 
 		return nil, e
 	}
 	plan := []outboundPacket{{"dungeon_loading_ack", 1, 37, []byte{1}}, {"dungeon_actor_state", 0, 3, state}}
-	if w.hasAIParty() {
-		st := w.aiState()
-		st.mu.Lock()
-		aiIDs := append([]uint16(nil), st.party...)
-		st.mu.Unlock()
-		for _, aid := range aiIDs {
+	if w.hasAIParty() || w.hasMultiplayerParty() {
+		var memberIDs []uint16
+		if snap, ok := w.partySnapshot(); ok {
+			for _, m := range snap.Members {
+				if m.ActorID != w.role.WireID {
+					memberIDs = append(memberIDs, m.ActorID)
+				}
+			}
+		} else {
+			st := w.aiState()
+			st.mu.Lock()
+			memberIDs = append([]uint16(nil), st.party...)
+			st.mu.Unlock()
+		}
+		for _, aid := range memberIDs {
 			if aiState, err := protocol.UserState(aid, protocol.UserStateDungeon); err == nil {
 				plan = append(plan, outboundPacket{"dungeon_ai_actor_state", 0, 3, aiState})
 			}
@@ -1069,6 +1078,7 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 		}
 	}
 	plan = append(plan, outboundPacket{"dungeon_return_area", 0, 23, ua})
+	plan = append(plan, w.realPeerUserInfoPackets()...)
 	plan = append(plan, aiInfos...)
 	plan = append(plan, outboundPacket{"dungeon_return_users", 0, 24, area})
 	if w.pendingAppearanceSync && w.characters != nil && w.role.WireID != 0 && w.role.WireID != 0xffff && w.role.Name != "" {
@@ -1193,6 +1203,9 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 		r.Killer = w.role.WireID
 	}
 	st.mu.Unlock()
+	if r.Entity > 0 && r.Entity < 65535 && w.partyTryDedupeMonsterDeath(uint16(r.Entity)) {
+		return []outboundPacket{{"monster_death_ack", 1, 39, []byte{1}}}, nil
+	}
 	// v2.24 reports the authored self-destructing passive object by template
 	// (13099), killer FFFF. It is not a spawned monster entity and pays no
 	// monster XP, drops, or room-clear credit.
@@ -1383,6 +1396,7 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			}
 		}
 		plan = append(plan, outboundPacket{"monster_death_confirmed", 0, 38, body})
+		w.partyBroadcastMonsterDeath(uint16(r.Entity), body, unowned, hasSourceMonster)
 		if w.loot != nil && w.quests != nil && !unowned && hasSourceMonster && !w.nativeSpacetimeRun() && !w.nativeLegacyDungeonRun() {
 			qctx, qcancel := context.WithTimeout(context.Background(), 5*time.Second)
 			questDrops, qdErr := w.quests.QuestDropsForKill(qctx, w.role, w.activeDungeon, uint16(r.Entity), nil)
@@ -1474,6 +1488,12 @@ func (w *worldSession) bossCheck(p []byte) ([]outboundPacket, error) {
 	if err != nil {
 		return nil, err
 	}
+	if w.partyContainsActor(r.Actor) {
+		r.Actor = w.role.WireID
+	}
+	if w.activeDungeon != nil && w.activeDungeon.Completed() {
+		return w.completeDungeon()
+	}
 	if err = w.activeDungeon.BossCheck(r, w.role.WireID); err != nil {
 		return nil, err
 	}
@@ -1548,6 +1568,10 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 		return nil, nil, e
 	}
 	xy := moveReq.Target
+	if w.hasMultiplayerParty() && w.activeDungeon.Room.X == xy[0] && w.activeDungeon.Room.Y == xy[1] && !moveReq.Layered {
+		// Another real party member already transitioned the shared dungeon into this room.
+		return nil, []outboundPacket{{"dungeon_move_ack", 1, 45, []byte{1}}}, nil
+	}
 	wisdomMove := w.nativeWisdomEntryRun()
 	source := w.dungeons
 	if w.nativeHalloweenRun() {

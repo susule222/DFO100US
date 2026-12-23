@@ -315,6 +315,21 @@ func (w *worldSession) onGuildChatMessage(srvID byte, message string) []outbound
 		}
 	}
 	var out []outboundPacket
+	if w.hub != nil {
+		memberChars := make(map[int64]bool, len(g.Members))
+		for _, gm := range g.Members {
+			if !gm.IsAI {
+				memberChars[gm.CharID] = true
+			}
+		}
+		if echo, err := protocol.EncodeChatNoti(protocol.ChatTypeGuild, w.role.WireID, srvID, message, w.role.Name); err == nil {
+			for _, peer := range w.hub.AllOnlinePeers(w) {
+				if memberChars[peer.role.ID] {
+					w.hub.pushPackets(peer, []outboundPacket{{Name: "chat_peer_guild", Kind: 0, ID: protocol.NotiChat, Payload: echo}})
+				}
+			}
+		}
+	}
 	if aiReply != nil {
 		replyText := fmt.Sprintf("Roger that! (%s Lv.%d)", aiReply.Name, aiReply.Level)
 		low := strings.ToLower(strings.TrimSpace(message))

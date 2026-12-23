@@ -75,7 +75,38 @@ func (w *worldSession) handleChat(p []byte) ([]outboundPacket, error) {
 		chatType = protocol.ChatTypeGeneral
 	}
 	if echo, err := protocol.EncodeChatNoti(chatType, w.role.WireID, srvID, req.Message, w.role.Name); err == nil {
-		out = append(out, outboundPacket{Name: "chat_echo_noti", Kind: 0, ID: protocol.NotiChat, Payload: echo})
+		echoPkt := outboundPacket{Name: "chat_echo_noti", Kind: 0, ID: protocol.NotiChat, Payload: echo}
+		out = append(out, echoPkt)
+
+		// Cross-session chat delivery for real online players.
+		if w.hub != nil {
+			switch chatType {
+			case protocol.ChatTypeGeneral:
+				for _, peer := range w.hub.AreaPeers(w) {
+					w.hub.pushPackets(peer, []outboundPacket{{Name: "chat_peer_general", Kind: 0, ID: protocol.NotiChat, Payload: echo}})
+				}
+			case protocol.ChatTypeWhisper:
+				var target *worldSession
+				if req.TargetActor != 0 && req.TargetActor != w.role.WireID {
+					target = w.hub.LookupByActor(req.TargetActor)
+				}
+				if target == nil && req.TargetName != "" {
+					target = w.hub.LookupByName(req.TargetName)
+				}
+				if target != nil && target != w {
+					w.hub.pushPackets(target, []outboundPacket{{Name: "chat_peer_whisper", Kind: 0, ID: protocol.NotiChat, Payload: echo}})
+					return out, nil
+				}
+			case protocol.ChatTypeParty:
+				if snap, ok := w.hub.PartySnapshotOf(w); ok {
+					for _, peer := range snap.realSessions() {
+						if peer != w {
+							w.hub.pushPackets(peer, []outboundPacket{{Name: "chat_peer_party", Kind: 0, ID: protocol.NotiChat, Payload: echo}})
+						}
+					}
+				}
+			}
+		}
 	}
 
 	var targetAI *townAIPlayer
@@ -345,6 +376,9 @@ func (w *worldSession) inspectMode3Packets(uid uint16, channelCtx [2]byte) (pre 
 	payload = []byte{3, 0, 0}
 	if w == nil {
 		return nil, payload, nil
+	}
+	if target := w.worldHub().LookupByActor(uid); target != nil && target != w {
+		return w.realUserInspectMode3Packet(target, channelCtx)
 	}
 	if ai, ok := w.lookupTownAI(uid); ok && ai != nil {
 		basicPayload, berr := w.aiState().townAI.BasicPacket(ai, channelCtx)

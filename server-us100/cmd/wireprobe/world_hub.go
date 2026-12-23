@@ -1,0 +1,718 @@
+package main
+
+import (
+	"dfolan/internal/dungeon"
+	"dfolan/internal/game/protocol"
+	"dfolan/internal/loot"
+	"net"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	realActorMin   uint16 = 1
+	realActorMax   uint16 = 19999
+	townAIActorMax uint16 = 29998
+)
+
+func isTownAIActorID(id uint16) bool {
+	return id >= townAIActorBase && id <= townAIActorMax
+}
+
+type partyMember struct {
+	ActorID uint16
+	IsAI    bool
+	Session *worldSession // non-nil for real human players
+	AI      *townAIPlayer // snapshot/owner reference for AI members
+}
+
+type pendingPartyInvite struct {
+	InviterActor uint16
+	PartyID      uint16
+	CreatedAt    time.Time
+}
+
+type partyDungeonRun struct {
+	mu            sync.Mutex
+	Shared        *dungeon.Session
+	Seed          uint32
+	LoadedActors  map[uint16]bool
+	DeadConfirmed map[uint16]bool
+	SharedDrops   *loot.Session
+	DropsTaken    map[uint32]bool
+	FreeChoices   [4]byte
+	PaidChoices   [4]byte
+	PaidRewards   [4][]protocol.CardReward
+	NeoExtra      [4]bool
+	ResultSent    map[uint16]bool
+	CompletedSent map[uint16]bool
+	Selecting     bool
+}
+
+func newPartyDungeonRun(s *dungeon.Session, seed uint32) *partyDungeonRun {
+	return &partyDungeonRun{
+		Shared:        s,
+		Seed:          seed,
+		LoadedActors:  make(map[uint16]bool),
+		DeadConfirmed: make(map[uint16]bool),
+		DropsTaken:    make(map[uint32]bool),
+		FreeChoices:   [4]byte{0xff, 0xff, 0xff, 0xff},
+		PaidChoices:   [4]byte{0xff, 0xff, 0xff, 0xff},
+		ResultSent:    make(map[uint16]bool),
+		CompletedSent: make(map[uint16]bool),
+	}
+}
+
+type multiParty struct {
+	ID          uint16
+	ChannelCtx  [2]byte
+	Title       string
+	Capacity    byte
+	LootRule    byte
+	MinLevel    uint16
+	DungeonID   uint16
+	LeaderActor uint16
+	Members     []partyMember
+	Dungeon     *partyDungeonRun
+}
+
+type partyMemberSnapshot struct {
+	ActorID uint16
+	IsAI    bool
+	Session *worldSession
+	AI      *townAIPlayer
+}
+
+type partySnapshot struct {
+	ID          uint16
+	ChannelCtx  [2]byte
+	Title       string
+	Capacity    byte
+	LootRule    byte
+	MinLevel    uint16
+	DungeonID   uint16
+	LeaderActor uint16
+	Members     []partyMemberSnapshot
+	Dungeon     *partyDungeonRun
+}
+
+func (s partySnapshot) actorIDs() []uint16 {
+	ids := make([]uint16, 0, len(s.Members))
+	for _, m := range s.Members {
+		ids = append(ids, m.ActorID)
+	}
+	return ids
+}
+
+func (s partySnapshot) aiIDs() []uint16 {
+	var ids []uint16
+	for _, m := range s.Members {
+		if m.IsAI {
+			ids = append(ids, m.ActorID)
+		}
+	}
+	return ids
+}
+
+func (s partySnapshot) realSessions() []*worldSession {
+	var out []*worldSession
+	for _, m := range s.Members {
+		if !m.IsAI && m.Session != nil {
+			out = append(out, m.Session)
+		}
+	}
+	return out
+}
+
+func (s partySnapshot) hasAI() bool {
+	for _, m := range s.Members {
+		if m.IsAI {
+			return true
+		}
+	}
+	return false
+}
+
+func (s partySnapshot) slotOf(actor uint16) int {
+	for i, m := range s.Members {
+		if m.ActorID == actor {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s partySnapshot) contains(actor uint16) bool {
+	return s.slotOf(actor) >= 0
+}
+
+type worldHub struct {
+	mu             sync.Mutex
+	byActor        map[uint16]*worldSession
+	bySession      map[*worldSession]uint16
+	parties        map[uint16]*multiParty
+	pendingInvites map[uint16]pendingPartyInvite
+	nextPartyID    uint16
+}
+
+func newWorldHub() *worldHub {
+	return &worldHub{
+		byActor:        make(map[uint16]*worldSession),
+		bySession:      make(map[*worldSession]uint16),
+		parties:        make(map[uint16]*multiParty),
+		pendingInvites: make(map[uint16]pendingPartyInvite),
+		nextPartyID:    1,
+	}
+}
+
+var (
+	globalHubOnce sync.Once
+	globalHubInst *worldHub
+)
+
+func globalWorldHub() *worldHub {
+	globalHubOnce.Do(func() {
+		globalHubInst = newWorldHub()
+	})
+	return globalHubInst
+}
+
+func (w *worldSession) worldHub() *worldHub {
+	if w != nil && w.hub != nil {
+		return w.hub
+	}
+	return globalWorldHub()
+}
+
+func parseIPv4OrLoopback(addr net.Addr) [4]byte {
+	loopback := [4]byte{127, 0, 0, 1}
+	if addr == nil {
+		return loopback
+	}
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		if v4 := a.IP.To4(); v4 != nil && !v4.IsUnspecified() {
+			return [4]byte{v4[0], v4[1], v4[2], v4[3]}
+		}
+	case *net.UDPAddr:
+		if v4 := a.IP.To4(); v4 != nil && !v4.IsUnspecified() {
+			return [4]byte{v4[0], v4[1], v4[2], v4[3]}
+		}
+	default:
+		host, _, err := net.SplitHostPort(addr.String())
+		if err == nil {
+			if ip := net.ParseIP(host); ip != nil {
+				if v4 := ip.To4(); v4 != nil && !v4.IsUnspecified() {
+					return [4]byte{v4[0], v4[1], v4[2], v4[3]}
+				}
+			}
+		}
+	}
+	return loopback
+}
+
+func (h *worldHub) allocateActorLocked(preferred uint16) uint16 {
+	if preferred >= realActorMin && preferred <= realActorMax {
+		if _, used := h.byActor[preferred]; !used {
+			return preferred
+		}
+	}
+	for id := realActorMin; id <= realActorMax; id++ {
+		if _, used := h.byActor[id]; !used {
+			return id
+		}
+	}
+	return preferred
+}
+
+func (h *worldHub) allocPartyIDLocked() uint16 {
+	for tries := 0; tries < 65000; tries++ {
+		id := h.nextPartyID
+		h.nextPartyID++
+		if h.nextPartyID == 0 || h.nextPartyID >= 65000 {
+			h.nextPartyID = 1
+		}
+		if id == 0 {
+			continue
+		}
+		if _, used := h.parties[id]; !used {
+			return id
+		}
+	}
+	return 1
+}
+
+// Register adds w to the hub with a guaranteed unique active WireID in 1..19999.
+// If w was already registered, its previous slot is replaced cleanly.
+func (h *worldHub) Register(w *worldSession) uint16 {
+	if h == nil || w == nil || w.role.ID == 0 {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if old, ok := h.bySession[w]; ok {
+		if old == w.role.WireID && h.byActor[old] == w {
+			return old
+		}
+		delete(h.byActor, old)
+		delete(h.bySession, w)
+	}
+	assigned := h.allocateActorLocked(w.role.WireID)
+	w.role.WireID = assigned
+	w.hub = h
+	h.byActor[assigned] = w
+	h.bySession[w] = assigned
+	return assigned
+}
+
+func (h *worldHub) LookupByActor(actor uint16) *worldSession {
+	if h == nil || actor == 0 || actor == 0xffff {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.byActor[actor]
+}
+
+func (h *worldHub) LookupByName(name string) *worldSession {
+	if h == nil {
+		return nil
+	}
+	target := strings.TrimSpace(name)
+	if target == "" {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, s := range h.bySessionMapLocked() {
+		if strings.EqualFold(s.role.Name, target) {
+			return s
+		}
+	}
+	return nil
+}
+
+func (h *worldHub) bySessionMapLocked() map[uint16]*worldSession {
+	return h.byActor
+}
+
+func (h *worldHub) AreaPeers(w *worldSession) []*worldSession {
+	if h == nil || w == nil || w.role.ID == 0 {
+		return nil
+	}
+	town, area := w.state.Position.Town, w.state.Position.Area
+	ch := w.channelCtx
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []*worldSession
+	for _, other := range h.byActor {
+		if other == nil || other == w || other.role.ID == 0 {
+			continue
+		}
+		if other.channelCtx != ch {
+			continue
+		}
+		if other.activeDungeon != nil || other.selectingDungeon {
+			continue
+		}
+		if other.state.Position.Town == town && other.state.Position.Area == area {
+			out = append(out, other)
+		}
+	}
+	return out
+}
+
+func (h *worldHub) AreaPeersAt(exclude *worldSession, ch [2]byte, town, area uint32) []*worldSession {
+	if h == nil || town == 0 {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []*worldSession
+	for _, other := range h.byActor {
+		if other == nil || other == exclude || other.role.ID == 0 {
+			continue
+		}
+		if other.channelCtx != ch {
+			continue
+		}
+		if other.activeDungeon != nil || other.selectingDungeon {
+			continue
+		}
+		if other.state.Position.Town == town && other.state.Position.Area == area {
+			out = append(out, other)
+		}
+	}
+	return out
+}
+
+func (h *worldHub) AllOnlinePeers(exclude *worldSession) []*worldSession {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []*worldSession
+	for _, other := range h.byActor {
+		if other == nil || other == exclude || other.role.ID == 0 {
+			continue
+		}
+		out = append(out, other)
+	}
+	return out
+}
+
+func (h *worldHub) PartySnapshotOf(w *worldSession) (partySnapshot, bool) {
+	if h == nil || w == nil {
+		return partySnapshot{}, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if w.party == nil {
+		return partySnapshot{}, false
+	}
+	return snapshotPartyLocked(w.party), true
+}
+
+func snapshotPartyLocked(p *multiParty) partySnapshot {
+	snap := partySnapshot{
+		ID:          p.ID,
+		ChannelCtx:  p.ChannelCtx,
+		Title:       p.Title,
+		Capacity:    p.Capacity,
+		LootRule:    p.LootRule,
+		MinLevel:    p.MinLevel,
+		DungeonID:   p.DungeonID,
+		LeaderActor: p.LeaderActor,
+		Members:     make([]partyMemberSnapshot, len(p.Members)),
+		Dungeon:     p.Dungeon,
+	}
+	for i, m := range p.Members {
+		snap.Members[i] = partyMemberSnapshot{
+			ActorID: m.ActorID,
+			IsAI:    m.IsAI,
+			Session: m.Session,
+			AI:      m.AI,
+		}
+	}
+	return snap
+}
+
+func (h *worldHub) ensurePartyLocked(leader *worldSession) *multiParty {
+	if leader.party != nil {
+		return leader.party
+	}
+	pid := h.allocPartyIDLocked()
+	p := &multiParty{
+		ID:          pid,
+		ChannelCtx:  leader.channelCtx,
+		Capacity:    partyMaxMembers,
+		LeaderActor: leader.role.WireID,
+		Members: []partyMember{
+			{ActorID: leader.role.WireID, IsAI: false, Session: leader},
+		},
+	}
+	h.parties[pid] = p
+	leader.party = p
+	return p
+}
+
+func (h *worldHub) mirrorPartyAIToSessions(snap partySnapshot) {
+	aiIDs := snap.aiIDs()
+	inParty := len(snap.Members) > 0
+	for _, sess := range snap.realSessions() {
+		st := sess.aiState()
+		st.mu.Lock()
+		st.inParty = inParty
+		if len(aiIDs) > 0 {
+			st.party = append([]uint16(nil), aiIDs...)
+		} else {
+			st.party = nil
+		}
+		if snap.LeaderActor != sess.role.WireID && isTownAIActorID(snap.LeaderActor) {
+			st.leaderActor = snap.LeaderActor
+		} else {
+			st.leaderActor = 0
+		}
+		sess.soloPartyReady = inParty
+		st.mu.Unlock()
+	}
+}
+
+func (h *worldHub) SetPendingInvite(targetActor uint16, inv pendingPartyInvite) {
+	if h == nil || targetActor == 0 {
+		return
+	}
+	inv.CreatedAt = time.Now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pendingInvites[targetActor] = inv
+}
+
+func (h *worldHub) TakePendingInvite(targetActor, expectedInviter uint16) (pendingPartyInvite, bool) {
+	if h == nil || targetActor == 0 {
+		return pendingPartyInvite{}, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	inv, ok := h.pendingInvites[targetActor]
+	if !ok {
+		return pendingPartyInvite{}, false
+	}
+	if expectedInviter != 0 && inv.InviterActor != expectedInviter {
+		return pendingPartyInvite{}, false
+	}
+	if time.Since(inv.CreatedAt) > 2*time.Minute {
+		delete(h.pendingInvites, targetActor)
+		return pendingPartyInvite{}, false
+	}
+	delete(h.pendingInvites, targetActor)
+	return inv, true
+}
+
+func (h *worldHub) ClearPendingInvite(targetActor uint16) {
+	if h == nil || targetActor == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.pendingInvites, targetActor)
+}
+
+func (h *worldHub) Unregister(w *worldSession) {
+	if h == nil || w == nil {
+		return
+	}
+	var (
+		actorID  uint16
+		oldTown  uint32
+		oldArea  uint32
+		oldCh    [2]byte
+		hasParty bool
+	)
+	h.mu.Lock()
+	id, ok := h.bySession[w]
+	if ok {
+		actorID = id
+		delete(h.bySession, w)
+		if h.byActor[id] == w {
+			delete(h.byActor, id)
+		}
+		delete(h.pendingInvites, id)
+	} else {
+		actorID = w.role.WireID
+	}
+	oldTown = w.state.Position.Town
+	oldArea = w.state.Position.Area
+	oldCh = w.channelCtx
+	if w.party != nil {
+		hasParty = true
+	}
+	h.mu.Unlock()
+
+	if hasParty && actorID != 0 {
+		h.RemovePartyMember(w, actorID, 0)
+	}
+	if actorID != 0 && oldTown != 0 {
+		h.BroadcastAreaLeave(w, actorID, oldCh, oldTown, oldArea)
+	}
+	globalPartyP2P().RemoveSession(w)
+}
+
+func (h *worldHub) pushPackets(target *worldSession, pkts []outboundPacket) {
+	if target == nil || target.pushPacket == nil || len(pkts) == 0 {
+		return
+	}
+	for _, pkt := range pkts {
+		if err := target.pushPacket(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+			return
+		}
+	}
+}
+
+func (w *worldSession) realUserBasicPacket() (outboundPacket, bool) {
+	if w == nil || w.role.ID == 0 || w.role.WireID == 0 || w.role.WireID == 0xffff {
+		return outboundPacket{}, false
+	}
+	if w.characters != nil {
+		if payload, err := w.characters.EntryBasicProbeWithDisguise(w.role, w.channelCtx, w.disguiseType, w.disguiseIndex); err == nil {
+			return outboundPacket{Name: "real_peer_basic", Kind: 0, ID: 2, Payload: payload}, true
+		}
+	}
+	if len(w.cachedBasic) > 0 {
+		return outboundPacket{Name: "real_peer_basic", Kind: 0, ID: 2, Payload: w.cachedBasic}, true
+	}
+	return outboundPacket{}, false
+}
+
+func (w *worldSession) realUserAdditionPacket() (outboundPacket, bool) {
+	if w == nil || w.role.ID == 0 || w.role.WireID == 0 || w.role.WireID == 0xffff {
+		return outboundPacket{}, false
+	}
+	if w.characters != nil {
+		if payload, err := w.characters.EntryAdditionStatsUS100(w.role); err == nil {
+			return outboundPacket{Name: "real_peer_addition", Kind: 0, ID: 2, Payload: payload}, true
+		}
+		if payload, err := w.characters.EntryAddition(w.role); err == nil {
+			return outboundPacket{Name: "real_peer_addition", Kind: 0, ID: 2, Payload: payload}, true
+		}
+	}
+	if len(w.cachedAddition) > 0 {
+		return outboundPacket{Name: "real_peer_addition", Kind: 0, ID: 2, Payload: w.cachedAddition}, true
+	}
+	return outboundPacket{}, false
+}
+
+func (w *worldSession) realUserInfoPackets() []outboundPacket {
+	var out []outboundPacket
+	if b, ok := w.realUserBasicPacket(); ok {
+		out = append(out, b)
+	}
+	if a, ok := w.realUserAdditionPacket(); ok {
+		out = append(out, a)
+	}
+	return out
+}
+
+func (w *worldSession) realPeerUserInfoPackets() []outboundPacket {
+	if w == nil || w.hub == nil {
+		return nil
+	}
+	peers := w.hub.AreaPeers(w)
+	if len(peers) == 0 {
+		return nil
+	}
+	out := make([]outboundPacket, 0, len(peers)*2)
+	for _, peer := range peers {
+		out = append(out, peer.realUserInfoPackets()...)
+	}
+	return out
+}
+
+func (w *worldSession) realPeerAreaUsers() []protocol.AreaUser {
+	if w == nil || w.hub == nil {
+		return nil
+	}
+	peers := w.hub.AreaPeers(w)
+	if len(peers) == 0 {
+		return nil
+	}
+	out := make([]protocol.AreaUser, 0, len(peers))
+	for _, peer := range peers {
+		pos := peer.state.Position
+		out = append(out, protocol.AreaUser{
+			ActorServerID: peer.role.WireID,
+			X:             pos.X,
+			Y:             pos.Y,
+			Flags:         peer.flags,
+		})
+	}
+	return out
+}
+
+func (h *worldHub) BroadcastAreaEnter(w *worldSession) {
+	if h == nil || w == nil || w.role.ID == 0 || w.role.WireID == 0 {
+		return
+	}
+	peers := h.AreaPeers(w)
+	if len(peers) == 0 {
+		return
+	}
+	pkts := w.realUserInfoPackets()
+	if ua, err := w.userAreaPayload(); err == nil {
+		pkts = append(pkts, outboundPacket{Name: "real_peer_enter_area", Kind: 0, ID: 23, Payload: ua})
+	}
+	for _, peer := range peers {
+		h.pushPackets(peer, pkts)
+	}
+}
+
+func (h *worldHub) BroadcastAreaLeave(exclude *worldSession, actorID uint16, ch [2]byte, oldTown, oldArea uint32) {
+	if h == nil || actorID == 0 || actorID == 0xffff || oldTown == 0 {
+		return
+	}
+	peers := h.AreaPeersAt(exclude, ch, oldTown, oldArea)
+	if len(peers) == 0 {
+		return
+	}
+	leavePayload, err := protocol.UserArea(0, 0, protocol.AreaUser{ActorServerID: actorID})
+	if err != nil {
+		return
+	}
+	pkt := []outboundPacket{{Name: "real_peer_leave_area", Kind: 0, ID: 23, Payload: leavePayload}}
+	for _, peer := range peers {
+		h.pushPackets(peer, pkt)
+	}
+}
+
+func (h *worldHub) BroadcastTownMove(w *worldSession, x, y uint16, motion byte, speed uint16) {
+	if h == nil || w == nil || w.role.ID == 0 || w.role.WireID == 0 {
+		return
+	}
+	peers := h.AreaPeers(w)
+	if len(peers) == 0 {
+		return
+	}
+	payload, err := protocol.UserMove(w.role.WireID, x, y, motion, speed)
+	if err != nil {
+		return
+	}
+	pkt := []outboundPacket{{Name: "real_peer_move", Kind: 0, ID: protocol.NotiUserMove, Payload: payload}}
+	for _, peer := range peers {
+		h.pushPackets(peer, pkt)
+	}
+}
+
+func (w *worldSession) memberUserInfoPackets(snap partySnapshot, excludeActor uint16) []outboundPacket {
+	var out []outboundPacket
+	for _, m := range snap.Members {
+		if m.ActorID == excludeActor {
+			continue
+		}
+		if !m.IsAI && m.Session != nil {
+			out = append(out, m.Session.realUserInfoPackets()...)
+		} else if m.IsAI && m.AI != nil {
+			st := w.aiState()
+			st.mu.Lock()
+			mgr := w.ensureTownAILocked()
+			if b, err := mgr.BasicPacket(m.AI, w.channelCtx); err == nil {
+				out = append(out, outboundPacket{Name: "party_ai_basic", Kind: 0, ID: 2, Payload: b})
+			}
+			if a, err := mgr.AdditionPacket(m.AI, w.channelCtx); err == nil {
+				out = append(out, a)
+			}
+			st.mu.Unlock()
+		}
+	}
+	return out
+}
+
+func (w *worldSession) realUserInspectMode3Packet(target *worldSession, channelCtx [2]byte) (pre []outboundPacket, payload []byte, err error) {
+	if target == nil || target.role.WireID == 0 || target.role.WireID == 0xffff {
+		return nil, []byte{3, 0, 0}, nil
+	}
+	if b, ok := target.realUserBasicPacket(); ok {
+		pre = append(pre, b)
+	}
+	if a, ok := target.realUserAdditionPacket(); ok {
+		pre = append(pre, a)
+	}
+	lv := target.level
+	if lv <= 0 {
+		lv = 1
+	}
+	payload, err = protocol.UserInfoInspectMode3US224(
+		target.role.WireID,
+		protocol.EntryAdditionBlock{Level: uint32(lv)},
+		protocol.EntryStatBlobUS100None(),
+		[2][]protocol.EntrySkill{},
+		nil,
+		protocol.SanitizeWireASCII(target.role.Name+"Club", 31),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	_ = channelCtx
+	return pre, payload, nil
+}

@@ -17,7 +17,10 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 			return nil, fmt.Errorf("Wisdom preview requires a verified pillar settlement")
 		}
 		r, err := protocol.DecodePlayResult(p)
-		if err != nil || r.Actor != w.role.WireID {
+		if err != nil {
+			return nil, fmt.Errorf("invalid Wisdom terminal play result")
+		}
+		if _, ok := r.RankForActor(w.role.WireID); !ok {
 			return nil, fmt.Errorf("invalid Wisdom terminal play result")
 		}
 		if w.resultSent {
@@ -39,7 +42,8 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	if e != nil {
 		return nil, e
 	}
-	if r.Actor != w.role.WireID {
+	rankPoint, ok := r.RankForActor(w.role.WireID)
+	if !ok {
 		return nil, fmt.Errorf("result actor mismatch")
 	}
 	if w.resultSent {
@@ -69,7 +73,7 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	role, receipt, _, e := w.progression.Clear(ctx, w.role, w.activeDungeon, r.RankPoint, time.Now())
+	role, receipt, _, e := w.progression.Clear(ctx, w.role, w.activeDungeon, rankPoint, time.Now())
 	if e != nil {
 		return nil, e
 	}
@@ -103,10 +107,17 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 			}
 			w.cardPlan = &p
 		}
-		// Solo participant 0: physical card choice is reported separately by 71.
+		// Participant 0 receives the frozen card plan; AI party slots receive
+		// gold display rows so NOTI 35 renders cleanly for every party member.
 		rewards.Cards[0] = []protocol.CardReward{{Template: 0, Amount: w.cardPlan.Gold}}
 		for _, it := range w.cardPlan.Items {
 			rewards.Cards[0] = append(rewards.Cards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
+		}
+		if w.cardPlan.Gold > 0 {
+			memberCount := w.partyMemberCount()
+			for slot := 1; slot < memberCount && slot < len(rewards.Cards); slot++ {
+				rewards.Cards[slot] = []protocol.CardReward{{Template: 0, Amount: w.cardPlan.Gold}}
+			}
 		}
 		if len(w.cardPlan.PaidItems) > 0 {
 			rewards.GoldCardCost = w.cardPlan.GoldCardCost

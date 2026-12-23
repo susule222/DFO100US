@@ -16,6 +16,9 @@ func clearSelectedWorld(w *worldSession) {
 		w.soloPartyReady = false
 		w.lastKnownMailIDs = nil
 		w.mailTrackerInit = false
+		if w.hub != nil {
+			w.hub.Unregister(w)
+		}
 	}
 }
 

@@ -45,7 +45,12 @@ func (w *worldSession) cardSnapshot() []byte {
 		}
 	}
 	neoExtra := w.cardPlan != nil && (w.cardPlan.NeoBonusGold > 0 || w.cardPlan.VIPBonusGold > 0 || len(w.cardPlan.NeoItems) > 0)
-	p, _ := protocol.CardSelectedWithPaidRewards(freeIndex, paidIndex, neoExtra, paidRewards)
+	if w.hasMultiplayerParty() {
+		if p, err := w.partySharedCardSnapshot(freeIndex, paidIndex, neoExtra, paidRewards); err == nil {
+			return p
+		}
+	}
+	p, _ := protocol.CardSelectedParty(freeIndex, paidIndex, w.partyMemberCount(), neoExtra, paidRewards)
 	return p
 }
 func (w *worldSession) cardStage(id uint16, p []byte) ([]outboundPacket, error) {
@@ -61,7 +66,7 @@ func (w *worldSession) cardStage(id uint16, p []byte) ([]outboundPacket, error) 
 	if id != 70 || !w.cardScrolled {
 		return nil, fmt.Errorf("card layout before scroll")
 	}
-	return []outboundPacket{{"card_layout_ack", 1, 70, protocol.CardLayout()}}, nil
+	return []outboundPacket{{"card_layout_ack", 1, 70, protocol.CardLayoutForParty(w.partyMemberCount())}}, nil
 }
 func cardItemRow(it inventory.BagItem) [protocol.CurrentItemRecordSize]byte {
 	row := protocol.OrdinaryItem(it.Slot, it.Template, it.Amount)
@@ -234,10 +239,16 @@ func (w *worldSession) grantFreeCard(index byte) ([]outboundPacket, error) {
 	}
 	w.role = role
 	w.cardReceipt = &receipt
+	neoExtra := w.cardPlan != nil && (w.cardPlan.NeoBonusGold > 0 || w.cardPlan.VIPBonusGold > 0 || len(w.cardPlan.NeoItems) > 0)
+	w.partyRecordCardPick(0, index, nil, neoExtra)
 	granted := make([]loot.CardItem, 0, len(w.cardPlan.Items)+len(w.cardPlan.NeoItems))
 	granted = append(granted, w.cardPlan.Items...)
 	granted = append(granted, w.cardPlan.NeoItems...)
-	return w.cardGrantPackets(ctx, prevBag, role, granted, applied, outboundPacket{"card_selection_ack", 1, 71, w.cardSnapshot()})
+	out, err := w.cardGrantPackets(ctx, prevBag, role, granted, applied, outboundPacket{"card_selection_ack", 1, 71, w.cardSnapshot()})
+	if err == nil {
+		w.partyBroadcastCardSnapshot()
+	}
+	return out, err
 }
 
 func (w *worldSession) grantPaidCard(index byte) ([]outboundPacket, error) {
@@ -250,10 +261,20 @@ func (w *worldSession) grantPaidCard(index byte) ([]outboundPacket, error) {
 	}
 	w.role = role
 	w.paidCardReceipt = &receipt
+	var paidRewards []protocol.CardReward
+	if w.cardPlan != nil && len(w.cardPlan.PaidItems) > 0 {
+		paidRewards = make([]protocol.CardReward, 0, 1+len(w.cardPlan.PaidItems))
+		paidRewards = append(paidRewards, protocol.CardReward{Template: 0, Amount: 0})
+		for _, it := range w.cardPlan.PaidItems {
+			paidRewards = append(paidRewards, protocol.CardReward{Template: it.Template, Amount: it.Amount})
+		}
+	}
+	w.partyRecordCardPick(1, index, paidRewards, false)
 	plan, e := w.cardGrantPackets(ctx, prevBag, role, w.cardPlan.PaidItems, applied, outboundPacket{"card_selection_ack", 1, 71, w.cardSnapshot()})
 	if e != nil {
 		return nil, e
 	}
+	w.partyBroadcastCardSnapshot()
 	if applied {
 		plan = append(plan, w.onPassGoldCardFlip(time.Now())...)
 	}

@@ -557,3 +557,71 @@ func TestPartyP2PSceneSync00C6RepliesForAllPeers(t *testing.T) {
 		gotSlots[frame.SenderSlot] = true
 	}
 }
+
+func TestPartyP2PCinematicOpcodesMirroredForAllPeers(t *testing.T) {
+	resp, err := startPartyP2PResponder(0)
+	if err != nil {
+		t.Fatalf("startPartyP2PResponder: %v", err)
+	}
+	defer resp.Close()
+
+	w := &worldSession{}
+	const playerActor uint16 = 10
+	playerKey := peerP2PCipherKey(playerActor)
+	peers := []p2pRegisteredPeer{
+		{Slot: 1, ActorID: 20050, CipherKey: peerP2PCipherKey(20050)},
+		{Slot: 2, ActorID: 20051, CipherKey: peerP2PCipherKey(20051)},
+	}
+	resp.SetSessionPeers(w, playerActor, playerKey, peers)
+
+	clientConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP client: %v", err)
+	}
+	defer clientConn.Close()
+	serverAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(resp.Port())}
+
+	skipIn := []byte{0, 0xac, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00}
+	stepIn := []byte{0, 0xbb, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x05, 0x00}
+	flagIn := []byte{0, 0xbd, 0x00, 0x00, 0x01}
+
+	cases := []struct {
+		op      uint16
+		payload []byte
+		slotOff int
+		wantLen int
+	}{
+		{dfoP2POpCinematicSkip, skipIn, 7, 8},
+		{dfoP2POpCinematicStep, stepIn, 7, 10},
+		{dfoP2POpCinematicFlag, flagIn, 3, 5},
+	}
+
+	candidateKeys := []uint32{peers[0].CipherKey, peers[1].CipherKey}
+	rx := make([]byte, 512)
+	for seq, tc := range cases {
+		pkt := packUDPUnreliable(0, uint32(seq+1), tc.payload, playerKey)
+		if _, err := clientConn.WriteToUDP(pkt, serverAddr); err != nil {
+			t.Fatalf("op %#x WriteToUDP: %v", tc.op, err)
+		}
+		got := map[byte]bool{}
+		deadline := time.Now().Add(2 * time.Second)
+		for len(got) < len(peers) {
+			_ = clientConn.SetReadDeadline(deadline)
+			n, _, err := clientConn.ReadFromUDP(rx)
+			if err != nil {
+				t.Fatalf("op %#x ReadFromUDP: got=%v err=%v", tc.op, got, err)
+			}
+			frame, ok := unpackUDPPacket(rx[:n], candidateKeys)
+			if !ok || len(frame.Payload) != tc.wantLen {
+				continue
+			}
+			if gotOp := binary.LittleEndian.Uint16(frame.Payload[1:3]); gotOp != tc.op {
+				continue
+			}
+			if frame.Payload[tc.slotOff] != frame.SenderSlot {
+				t.Fatalf("op %#x slot byte=%d want %d", tc.op, frame.Payload[tc.slotOff], frame.SenderSlot)
+			}
+			got[frame.SenderSlot] = true
+		}
+	}
+}

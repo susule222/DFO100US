@@ -11,24 +11,27 @@ import (
 )
 
 const (
-	dfoUDPCRC32Poly    uint32 = 0x4DB89129
-	dfoUDPDefaultKey   uint32 = 0x04453eb5
-	dfoUDPInitLocalKey uint32 = 0xffffffff
-	dfoUDPPreferPort          = 15063
-	dfoClientUDPPort          = 5063
-	dfoUDPKindAck      byte   = 0
-	dfoUDPKindRel      byte   = 1
-	dfoUDPKindUnrel    byte   = 2
-	dfoP2PMsgPing      byte   = 0
-	dfoP2PMsgAck       byte   = 1
-	dfoP2PMsgConfirm   byte   = 2
-	dfoP2POpHandshake  uint16 = 0x0000
-	dfoP2POpPing1      uint16 = 0x0027
-	dfoP2POpPong1      uint16 = 0x0028
-	dfoP2POpPing2      uint16 = 0x0029
-	dfoP2POpPong2      uint16 = 0x002a
-	dfoP2POpSceneSync  uint16 = 0x00c6
-	dfoP2PMaxInnerOp   uint16 = 0x0102
+	dfoUDPCRC32Poly       uint32 = 0x4DB89129
+	dfoUDPDefaultKey      uint32 = 0x04453eb5
+	dfoUDPInitLocalKey    uint32 = 0xffffffff
+	dfoUDPPreferPort             = 15063
+	dfoClientUDPPort             = 5063
+	dfoUDPKindAck         byte   = 0
+	dfoUDPKindRel         byte   = 1
+	dfoUDPKindUnrel       byte   = 2
+	dfoP2PMsgPing         byte   = 0
+	dfoP2PMsgAck          byte   = 1
+	dfoP2PMsgConfirm      byte   = 2
+	dfoP2POpHandshake     uint16 = 0x0000
+	dfoP2POpPing1         uint16 = 0x0027
+	dfoP2POpPong1         uint16 = 0x0028
+	dfoP2POpPing2         uint16 = 0x0029
+	dfoP2POpPong2         uint16 = 0x002a
+	dfoP2POpCinematicSkip uint16 = 0x00ac
+	dfoP2POpCinematicStep uint16 = 0x00bb
+	dfoP2POpCinematicFlag uint16 = 0x00bd
+	dfoP2POpSceneSync     uint16 = 0x00c6
+	dfoP2PMaxInnerOp      uint16 = 0x0102
 )
 
 var dfoUDPCRC32Table = func() [256]uint32 {
@@ -291,7 +294,9 @@ func buildP2PSceneSyncInner(senderSlot uint16, sceneType, mapID uint32) []byte {
 type p2pSessionPeers struct {
 	session     *worldSession
 	playerActor uint16
+	playerSlot  byte
 	playerKey   uint32
+	clientAddr  *net.UDPAddr
 	peers       []p2pRegisteredPeer
 	gen         uint64
 	confirmed   map[uint16]bool
@@ -301,6 +306,17 @@ type p2pRegisteredPeer struct {
 	Slot      byte
 	ActorID   uint16
 	CipherKey uint32
+	IsAI      bool
+	Session   *worldSession
+}
+
+func cloneUDPAddr(a *net.UDPAddr) *net.UDPAddr {
+	if a == nil {
+		return nil
+	}
+	ipCopy := make(net.IP, len(a.IP))
+	copy(ipCopy, a.IP)
+	return &net.UDPAddr{IP: ipCopy, Port: a.Port, Zone: a.Zone}
 }
 
 type partyP2PResponder struct {
@@ -339,9 +355,9 @@ func globalPartyP2P() *partyP2PResponder {
 }
 
 func startPartyP2PResponder(preferPort int) (*partyP2PResponder, error) {
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: preferPort})
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: preferPort})
 	if err != nil && preferPort != 0 {
-		conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	}
 	if err != nil {
 		return nil, err
@@ -387,6 +403,15 @@ func (r *partyP2PResponder) Close() error {
 }
 
 func (r *partyP2PResponder) SetSessionPeers(w *worldSession, playerActor uint16, playerKey uint32, peers []p2pRegisteredPeer) {
+	cp := make([]p2pRegisteredPeer, len(peers))
+	for i, p := range peers {
+		p.IsAI = true
+		cp[i] = p
+	}
+	r.SetSessionPeersEx(w, playerActor, 0, playerKey, cp)
+}
+
+func (r *partyP2PResponder) SetSessionPeersEx(w *worldSession, playerActor uint16, playerSlot byte, playerKey uint32, peers []p2pRegisteredPeer) {
 	if r == nil || w == nil {
 		return
 	}
@@ -401,36 +426,81 @@ func (r *partyP2PResponder) SetSessionPeers(w *worldSession, playerActor uint16,
 	}
 	cp := make([]p2pRegisteredPeer, len(peers))
 	copy(cp, peers)
+	hasAI := false
+	for _, p := range cp {
+		if p.IsAI {
+			hasAI = true
+			break
+		}
+	}
+	var prevAddr *net.UDPAddr
+	if old, ok := r.sessions[w]; ok {
+		prevAddr = old.clientAddr
+	}
 	gen := r.gen.Add(1)
 	r.sessions[w] = p2pSessionPeers{
 		session:     w,
 		playerActor: playerActor,
+		playerSlot:  playerSlot,
 		playerKey:   playerKey,
+		clientAddr:  prevAddr,
 		peers:       cp,
 		gen:         gen,
 		confirmed:   make(map[uint16]bool, len(cp)),
 	}
 	r.mu.Unlock()
 
-	if r.conn != nil && !r.closed.Load() && r.clientUDPPort.Load() > 0 {
+	if hasAI && r.conn != nil && !r.closed.Load() && (prevAddr != nil || r.clientUDPPort.Load() > 0) {
 		go r.driveProactiveHandshakes(w, gen)
 	}
 }
 
-func (r *partyP2PResponder) unconfirmedPeersSnapshot(w *worldSession, gen uint64) ([]p2pRegisteredPeer, bool) {
+func (r *partyP2PResponder) setSessionAddr(w *worldSession, addr *net.UDPAddr) {
+	if r == nil || w == nil || addr == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s, ok := r.sessions[w]; ok {
+		if s.clientAddr == nil || s.clientAddr.String() != addr.String() {
+			s.clientAddr = cloneUDPAddr(addr)
+			r.sessions[w] = s
+		}
+	}
+}
+
+func (r *partyP2PResponder) sessionAddr(w *worldSession) *net.UDPAddr {
+	if r == nil || w == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if s, ok := r.sessions[w]; ok && s.clientAddr != nil {
+		return cloneUDPAddr(s.clientAddr)
+	}
+	return nil
+}
+
+func (r *partyP2PResponder) unconfirmedPeersSnapshot(w *worldSession, gen uint64) ([]p2pRegisteredPeer, *net.UDPAddr, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	s, ok := r.sessions[w]
 	if !ok || s.gen != gen {
-		return nil, false
+		return nil, nil, false
 	}
 	var pending []p2pRegisteredPeer
 	for _, p := range s.peers {
-		if !s.confirmed[p.ActorID] {
+		if p.IsAI && !s.confirmed[p.ActorID] {
 			pending = append(pending, p)
 		}
 	}
-	return pending, true
+	var target *net.UDPAddr
+	if s.clientAddr != nil {
+		target = cloneUDPAddr(s.clientAddr)
+	} else if len(r.sessions) == 1 && r.clientUDPPort.Load() > 0 {
+		target = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(r.clientUDPPort.Load())}
+	}
+	return pending, target, true
 }
 
 func (r *partyP2PResponder) markPeersConfirmed(target *worldSession, peers []p2pRegisteredPeer) {
@@ -478,15 +548,13 @@ func (r *partyP2PResponder) driveProactiveHandshakes(w *worldSession, gen uint64
 		if r.closed.Load() || r.conn == nil {
 			return
 		}
-		port := uint16(r.clientUDPPort.Load())
-		if port == 0 {
-			return
-		}
-		pending, active := r.unconfirmedPeersSnapshot(w, gen)
+		pending, target, active := r.unconfirmedPeersSnapshot(w, gen)
 		if !active || len(pending) == 0 {
 			return
 		}
-		target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
+		if target == nil {
+			continue
+		}
 		sent := 0
 		for _, p := range pending {
 			pingInner := buildP2PHandshakeInner(p.Slot, dfoP2PMsgPing, 1, p.ActorID)
@@ -673,6 +741,60 @@ func (r *partyP2PResponder) serve() {
 	}
 }
 
+func matchSessionByAddr(sessions []p2pSessionPeers, remote *net.UDPAddr) *p2pSessionPeers {
+	if remote == nil || len(sessions) == 0 {
+		return nil
+	}
+	rs := remote.String()
+	for i := range sessions {
+		if sessions[i].clientAddr != nil && sessions[i].clientAddr.String() == rs {
+			return &sessions[i]
+		}
+	}
+	return nil
+}
+
+func (r *partyP2PResponder) relayToRealPeers(src *p2pSessionPeers, datagram []byte, remote *net.UDPAddr) int {
+	if src == nil || r.conn == nil || len(datagram) == 0 {
+		return 0
+	}
+	relayed := 0
+	remV4 := remote.IP.To4()
+	for _, p := range src.peers {
+		if p.IsAI || p.Session == nil || p.Session == src.session {
+			continue
+		}
+		dst := r.sessionAddr(p.Session)
+		if dst == nil && p.Session.remoteIP != ([4]byte{}) {
+			// Only use default port fallback across distinct IPs to avoid self-echo on localhost.
+			if remV4 == nil || remV4[0] != p.Session.remoteIP[0] || remV4[1] != p.Session.remoteIP[1] ||
+				remV4[2] != p.Session.remoteIP[2] || remV4[3] != p.Session.remoteIP[3] {
+				dst = &net.UDPAddr{
+					IP:   net.IPv4(p.Session.remoteIP[0], p.Session.remoteIP[1], p.Session.remoteIP[2], p.Session.remoteIP[3]),
+					Port: dfoClientUDPPort,
+				}
+			}
+		}
+		if dst == nil {
+			continue
+		}
+		if _, err := r.conn.WriteToUDP(datagram, dst); err == nil {
+			relayed++
+		}
+	}
+	return relayed
+}
+
+func filterAIPeers(peers []p2pRegisteredPeer) []p2pRegisteredPeer {
+	var out []p2pRegisteredPeer
+	for _, p := range peers {
+		if p.IsAI {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr) {
 	keys := r.candidateKeysSnapshot()
 	sessions := r.sessionsSnapshot()
@@ -686,6 +808,7 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 		sceneSyncs int
 		replies    int
 		acks       int
+		relayed    int
 		firstKind  byte
 		firstSlot  byte
 		firstKey   uint32
@@ -696,6 +819,15 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 	}
 	if len(datagram) > 1 {
 		firstSlot = datagram[1]
+	}
+
+	// If sender is already known by exact UDP addr, relay the whole raw datagram
+	// (including kind=0 ACKs) to real human peers right away.
+	knownSrc := matchSessionByAddr(sessions, remote)
+	relayedOnce := false
+	if knownSrc != nil {
+		relayed += r.relayToRealPeers(knownSrc, datagram, remote)
+		relayedOnce = true
 	}
 
 	rest := datagram
@@ -715,7 +847,7 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 			continue
 		}
 		decoded++
-		if remote.Port > 0 && uint16(remote.Port) != uint16(r.clientUDPPort.Load()) {
+		if len(sessions) == 1 && remote.Port > 0 && uint16(remote.Port) != uint16(r.clientUDPPort.Load()) {
 			r.SetClientUDPPort(uint16(remote.Port))
 		}
 		if frame.LearnedKey {
@@ -738,15 +870,30 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 		if isHandshake {
 			pingActor = binary.LittleEndian.Uint16(inner[6:8])
 		}
-		targetSess := matchSessionForFrame(sessions, udpDecodedSessionHint{
-			keyUsed:  frame.KeyUsed,
-			hasActor: isHandshake,
-			actorID:  pingActor,
-		})
+		targetSess := knownSrc
+		if targetSess == nil {
+			targetSess = matchSessionForFrame(sessions, udpDecodedSessionHint{
+				keyUsed:  frame.KeyUsed,
+				hasActor: isHandshake,
+				actorID:  pingActor,
+			})
+		}
 		if targetSess == nil {
 			continue
 		}
-		targetPeers := targetSess.peers
+		if remote != nil && (targetSess.clientAddr == nil || targetSess.clientAddr.String() != remote.String()) {
+			r.setSessionAddr(targetSess.session, remote)
+			targetSess.clientAddr = cloneUDPAddr(remote)
+		}
+		if !relayedOnce {
+			relayed += r.relayToRealPeers(targetSess, datagram, remote)
+			relayedOnce = true
+		}
+
+		targetPeers := filterAIPeers(targetSess.peers)
+		if len(targetPeers) == 0 {
+			continue
+		}
 		// If the packet happened to be encrypted with a specific peer key rather than
 		// the local g_localCipherKey, keep per-peer filtering; when encrypted with the
 		// local slot-0 key (normal DFO.exe behavior), reply on behalf of all AI peers.
@@ -794,6 +941,45 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 			for _, p := range targetPeers {
 				syncInner := buildP2PSceneSyncInner(uint16(p.Slot), sceneType, mapID)
 				pkt := packUDPUnreliable(p.Slot, r.seq.Add(1), syncInner, p.CipherKey)
+				if _, err := r.conn.WriteToUDP(pkt, remote); err == nil {
+					replies++
+				}
+			}
+		case dfoP2POpCinematicSkip:
+			if len(inner) < 8 {
+				continue
+			}
+			for _, p := range targetPeers {
+				buf := make([]byte, 8)
+				copy(buf, inner[:8])
+				buf[7] = p.Slot
+				pkt := packUDPUnreliable(p.Slot, r.seq.Add(1), buf, p.CipherKey)
+				if _, err := r.conn.WriteToUDP(pkt, remote); err == nil {
+					replies++
+				}
+			}
+		case dfoP2POpCinematicStep:
+			if len(inner) < 10 {
+				continue
+			}
+			for _, p := range targetPeers {
+				buf := make([]byte, 10)
+				copy(buf, inner[:10])
+				buf[7] = p.Slot
+				pkt := packUDPUnreliable(p.Slot, r.seq.Add(1), buf, p.CipherKey)
+				if _, err := r.conn.WriteToUDP(pkt, remote); err == nil {
+					replies++
+				}
+			}
+		case dfoP2POpCinematicFlag:
+			if len(inner) < 5 {
+				continue
+			}
+			for _, p := range targetPeers {
+				buf := make([]byte, 5)
+				copy(buf, inner[:5])
+				buf[3] = p.Slot
+				pkt := packUDPUnreliable(p.Slot, r.seq.Add(1), buf, p.CipherKey)
 				if _, err := r.conn.WriteToUDP(pkt, remote); err == nil {
 					replies++
 				}
@@ -849,6 +1035,7 @@ func (r *partyP2PResponder) handleDatagram(datagram []byte, remote *net.UDPAddr)
 			"scene_syncs": sceneSyncs,
 			"replies":     replies,
 			"acks":        acks,
+			"relayed":     relayed,
 			"first_kind":  firstKind,
 			"first_slot":  firstSlot,
 			"key":         fmt.Sprintf("%08x", firstKey),

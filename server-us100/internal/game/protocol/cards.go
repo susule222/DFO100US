@@ -20,10 +20,20 @@ func DecodeCardSelection(p []byte) (CardSelection, error) {
 	return CardSelection{p[0], p[1]}, nil
 }
 func CardLayout() []byte {
+	return CardLayoutForParty(1)
+}
+
+func CardLayoutForParty(memberCount int) []byte {
+	if memberCount < 1 {
+		memberCount = 1
+	}
+	if memberCount > 8 {
+		memberCount = 8
+	}
 	p := []byte{1}
 	for i := 0; i < 8; i++ {
 		n := uint16(65535)
-		if i == 0 {
+		if i < memberCount {
 			n = 1
 		}
 		p = add16(p, n)
@@ -54,19 +64,45 @@ func CardSelectedFull(freeIndex, paidIndex int, neoExtra bool) ([]byte, error) {
 // paid card slot so DFO_unpacked.exe (0x143481670..0x1434817e0) populates
 // vec[paidOwner][side=3] and renders the bottom-row gold card icon and tooltip.
 func CardSelectedWithPaidRewards(freeIndex, paidIndex int, neoExtra bool, paidRewards []CardReward) ([]byte, error) {
+	return CardSelectedParty(freeIndex, paidIndex, 1, neoExtra, paidRewards)
+}
+
+// CardSelectedParty encodes the 8-card CMD 71 snapshot for 1..4 party members.
+// When memberCount > 1 and freeIndex >= 0, AI teammates (slots 1..memberCount-1)
+// are assigned sequentially to the remaining unpicked cards in 0..3 so the
+// party result screen flips AI cards immediately without waiting for peers.
+func CardSelectedParty(freeIndex, paidIndex, memberCount int, neoExtra bool, paidRewards []CardReward) ([]byte, error) {
 	if freeIndex < -1 || freeIndex > 3 || paidIndex < -1 || paidIndex > 3 {
 		return nil, fmt.Errorf("invalid selected card")
 	}
 	if len(paidRewards) > 255 {
 		return nil, fmt.Errorf("too many paid card rewards")
 	}
+	if memberCount < 1 {
+		memberCount = 1
+	}
+	if memberCount > 4 {
+		memberCount = 4
+	}
+	var freeOwners [8]byte
+	for i := range freeOwners {
+		freeOwners[i] = 255
+	}
+	if freeIndex >= 0 {
+		freeOwners[freeIndex] = 0
+		nextOwner := byte(1)
+		for card := 0; card < 4 && int(nextOwner) < memberCount; card++ {
+			if card == freeIndex {
+				continue
+			}
+			freeOwners[card] = nextOwner
+			nextOwner++
+		}
+	}
 	p := make([]byte, 0, 33+len(paidRewards)*8)
 	p = append(p, 1)
 	for i := 0; i < 8; i++ {
-		freeOwner := byte(255)
-		if i == freeIndex {
-			freeOwner = 0
-		}
+		freeOwner := freeOwners[i]
 		paidOwner := byte(255)
 		if i == paidIndex {
 			paidOwner = 0
@@ -84,6 +120,34 @@ func CardSelectedWithPaidRewards(freeIndex, paidIndex int, neoExtra bool, paidRe
 			for _, rw := range paidRewards {
 				p = add32(add32(p, rw.Template), rw.Amount)
 			}
+		}
+		p = append(p, extra)
+	}
+	return p, nil
+}
+
+// CardSelectedPartyMulti encodes the 8-card ACK 71 snapshot when multiple real
+// human players independently pick cards. Each entry in freeOwners/paidOwners
+// is a party slot (0..3) or 255 if unpicked.
+func CardSelectedPartyMulti(freeOwners, paidOwners [8]byte, neoExtras [8]bool, paidRewards [8][]CardReward) ([]byte, error) {
+	p := make([]byte, 0, 64)
+	p = append(p, 1)
+	for i := 0; i < 8; i++ {
+		if len(paidRewards[i]) > 255 {
+			return nil, fmt.Errorf("too many paid card rewards at card %d", i)
+		}
+		var paidCount byte
+		if paidOwners[i] != 255 && len(paidRewards[i]) > 0 {
+			paidCount = byte(len(paidRewards[i]))
+		}
+		p = append(p, freeOwners[i], paidOwners[i], paidCount)
+		for j := 0; j < int(paidCount); j++ {
+			rw := paidRewards[i][j]
+			p = add32(add32(p, rw.Template), rw.Amount)
+		}
+		extra := byte(0)
+		if neoExtras[i] {
+			extra = 1
 		}
 		p = append(p, extra)
 	}

@@ -126,6 +126,14 @@ type worldSession struct {
 	pendingGuildName          string
 	pendingGuildPromote       string
 
+	hub            *worldHub
+	pushPacket     func(kind byte, id uint16, payload []byte) error
+	localIP        [4]byte
+	remoteIP       [4]byte
+	cachedBasic    []byte
+	cachedAddition []byte
+	party          *multiParty
+
 	ai *worldAIState
 }
 
@@ -576,8 +584,12 @@ func (w *worldSession) questAccess() world.QuestAccess {
 func (w *worldSession) areaPayload() ([]byte, error) {
 	p := w.state.Position
 	player := protocol.AreaUser{ActorServerID: w.role.WireID, X: p.X, Y: p.Y, Flags: w.flags}
+	realPeers := w.realPeerAreaUsers()
 	if w.isDMarketSession() {
-		return protocol.AreaUsers(p.Town, p.Area, []protocol.AreaUser{player})
+		users := make([]protocol.AreaUser, 0, 1+len(realPeers))
+		users = append(users, player)
+		users = append(users, realPeers...)
+		return protocol.AreaUsers(p.Town, p.Area, users)
 	}
 	walkable, isSeria := w.currentAreaWalkableAndSeria(p.Town, p.Area)
 	townCfg := w.aiPolicy().Town
@@ -587,7 +599,24 @@ func (w *worldSession) areaPayload() ([]byte, error) {
 	mgr := w.ensureTownAILocked()
 	w.ensureAreaPOIsLocked(mgr, p.Town, p.Area)
 	visible := mgr.EnsureAreaPopulationWithConfig(p.Town, p.Area, p.X, p.Y, walkable, isSeria, st.party, townCfg)
-	return mgr.AreaUsers(player, visible, p.Town, p.Area)
+	if len(realPeers) == 0 {
+		return mgr.AreaUsers(player, visible, p.Town, p.Area)
+	}
+	users := make([]protocol.AreaUser, 0, 1+len(realPeers)+len(visible))
+	users = append(users, player)
+	users = append(users, realPeers...)
+	for _, ai := range visible {
+		if ai == nil {
+			continue
+		}
+		users = append(users, protocol.AreaUser{
+			ActorServerID: ai.ActorID,
+			X:             ai.X,
+			Y:             ai.Y,
+			Flags:         ai.Flags,
+		})
+	}
+	return protocol.AreaUsers(p.Town, p.Area, users)
 }
 func (w *worldSession) userAreaPayload() ([]byte, error) {
 	p := w.state.Position
@@ -599,6 +628,8 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 	}
 	old := w.state
 	next := old.Position
+	var moveMotion byte
+	var moveSpeed uint16
 	var isSeriaWarp bool
 	switch id {
 	case 35:
@@ -607,6 +638,7 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 			return e
 		}
 		next.X, next.Y = r.X, r.Y
+		moveMotion, moveSpeed = r.Motion, r.Speed
 		if e = w.service.ValidatePosition(w.level, next, w.questAccess()); e != nil {
 			return e
 		}
@@ -655,6 +687,9 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		// Pause the Town AI background ticker while writing the area transition
 		// batch so NOTI 22/23/2 frames cannot interleave before NOTI 24.
 		w.setTownAIView(false, saved.Position.Town, saved.Position.Area)
+		if w.hub != nil && (old.Position.Town != saved.Position.Town || old.Position.Area != saved.Position.Area) {
+			w.hub.BroadcastAreaLeave(w, w.role.WireID, w.channelCtx, old.Position.Town, old.Position.Area)
+		}
 		if e = send(1, 36, protocol.AreaChangeSuccess()); e != nil {
 			return e
 		}
@@ -667,6 +702,11 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		}
 		if e = send(0, 23, userArea); e != nil {
 			return e
+		}
+		for _, pkt := range w.realPeerUserInfoPackets() {
+			if e = send(pkt.Kind, pkt.ID, pkt.Payload); e != nil {
+				return e
+			}
 		}
 		aiInfos, e := w.townAIUserInfoPackets()
 		if e != nil {
@@ -693,6 +733,9 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 				}
 			}
 		}
+		if w.hub != nil && (old.Position.Town != saved.Position.Town || old.Position.Area != saved.Position.Area) {
+			w.hub.BroadcastAreaEnter(w)
+		}
 		w.delayTownAIArrival(4 * time.Second)
 		w.setTownAIView(w.activeDungeon == nil && !w.selectingDungeon, saved.Position.Town, saved.Position.Area)
 		a := w.service.Catalog.Areas[catalog.AreaKey(next.Town, next.Area)]
@@ -706,6 +749,9 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		}
 	} else {
 		w.setTownAIView(w.activeDungeon == nil && !w.selectingDungeon, saved.Position.Town, saved.Position.Area)
+		if w.hub != nil {
+			w.hub.BroadcastTownMove(w, next.X, next.Y, moveMotion, moveSpeed)
+		}
 	}
 	if err := w.settleProximityObjectives(ctx, send, event); err != nil {
 		return err
