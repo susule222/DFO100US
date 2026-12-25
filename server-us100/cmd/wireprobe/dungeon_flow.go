@@ -1192,6 +1192,8 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 	if e != nil {
 		return nil, e
 	}
+	// Compute hub membership BEFORE locking st.mu to preserve hub.mu -> st.mu lock order.
+	inParty := w.partyContainsActor(r.Killer)
 	st := w.aiState()
 	st.mu.Lock()
 	if _, isAlly := st.allies[uint16(r.Entity)]; isAlly {
@@ -1199,7 +1201,7 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 		st.mu.Unlock()
 		return nil, nil
 	}
-	if _, isAllyKiller := st.allies[r.Killer]; isAllyKiller || w.partyContainsLocked(r.Killer) {
+	if _, isAllyKiller := st.allies[r.Killer]; isAllyKiller || inParty {
 		r.Killer = w.role.WireID
 	}
 	st.mu.Unlock()

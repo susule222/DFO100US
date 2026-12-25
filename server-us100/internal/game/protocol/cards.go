@@ -79,6 +79,14 @@ func CardSelectedParty(freeIndex, paidIndex, memberCount int, neoExtra bool, pai
 // assigning both top-row free cards and (when aiPaidRewards is non-empty) bottom-row
 // gold cards for AI teammate slots 1..memberCount-1 without clobbering player slot 0.
 func CardSelectedPartyFull(freeIndex, paidIndex, memberCount int, neoExtra bool, playerPaidRewards, aiPaidRewards []CardReward) ([]byte, error) {
+	return CardSelectedPartyFullForSlot(0, freeIndex, paidIndex, memberCount, neoExtra, playerPaidRewards, aiPaidRewards)
+}
+
+// CardSelectedPartyFullForSlot encodes the 8-card ACK 71 snapshot for 1..4 party
+// members where the local player occupies localSlot (0..memberCount-1). AI
+// teammates occupy all other slots in 0..memberCount-1 and are assigned to
+// unpicked cards in 0..3 without colliding with localSlot's chosen/reserved card.
+func CardSelectedPartyFullForSlot(localSlot, freeIndex, paidIndex, memberCount int, neoExtra bool, playerPaidRewards, aiPaidRewards []CardReward) ([]byte, error) {
 	if freeIndex < -1 || freeIndex > 3 || paidIndex < -1 || paidIndex > 3 {
 		return nil, fmt.Errorf("invalid selected card")
 	}
@@ -91,6 +99,9 @@ func CardSelectedPartyFull(freeIndex, paidIndex, memberCount int, neoExtra bool,
 	if memberCount > 4 {
 		memberCount = 4
 	}
+	if localSlot < 0 || localSlot >= memberCount {
+		localSlot = 0
+	}
 	var freeOwners [8]byte
 	var paidOwners [8]byte
 	var neoExtras [8]bool
@@ -100,42 +111,48 @@ func CardSelectedPartyFull(freeIndex, paidIndex, memberCount int, neoExtra bool,
 		paidOwners[i] = 255
 	}
 	if freeIndex >= 0 {
-		freeOwners[freeIndex] = 0
+		freeOwners[freeIndex] = byte(localSlot)
 		if neoExtra {
-			neoExtras[0] = true
+			neoExtras[localSlot] = true
 		}
 	}
-	if memberCount > 1 {
+	var aiSlots []byte
+	for s := 0; s < memberCount; s++ {
+		if s != localSlot {
+			aiSlots = append(aiSlots, byte(s))
+		}
+	}
+	if len(aiSlots) > 0 {
 		reservedFree := freeIndex
 		if reservedFree < 0 {
-			reservedFree = 0
+			reservedFree = localSlot
 		}
-		nextOwner := byte(1)
-		for card := 0; card < 4 && int(nextOwner) < memberCount; card++ {
+		idx := 0
+		for card := 0; card < 4 && idx < len(aiSlots); card++ {
 			if card == reservedFree {
 				continue
 			}
-			freeOwners[card] = nextOwner
-			nextOwner++
+			freeOwners[card] = aiSlots[idx]
+			idx++
 		}
 	}
 	if paidIndex >= 0 {
-		paidOwners[paidIndex] = 0
+		paidOwners[paidIndex] = byte(localSlot)
 		allPaid[paidIndex] = playerPaidRewards
 	}
-	if memberCount > 1 && len(aiPaidRewards) > 0 {
+	if len(aiSlots) > 0 && len(aiPaidRewards) > 0 {
 		reservedPaid := paidIndex
 		if reservedPaid < 0 {
-			reservedPaid = 0
+			reservedPaid = localSlot
 		}
-		nextOwner := byte(1)
-		for card := 0; card < 4 && int(nextOwner) < memberCount; card++ {
+		idx := 0
+		for card := 0; card < 4 && idx < len(aiSlots); card++ {
 			if card == reservedPaid {
 				continue
 			}
-			paidOwners[card] = nextOwner
+			paidOwners[card] = aiSlots[idx]
 			allPaid[card] = aiPaidRewards
-			nextOwner++
+			idx++
 		}
 	}
 	return CardSelectedPartyMulti(freeOwners, paidOwners, neoExtras, allPaid)

@@ -135,3 +135,51 @@ func TestPartyCardLayoutAndSelection(t *testing.T) {
 		t.Fatalf("full snapshot length mismatch: parsed %d len %d", off, len(full))
 	}
 }
+
+func TestCardSelectedPartyFullForSlot(t *testing.T) {
+	pRewards := []CardReward{{Template: 0, Amount: 0}, {Template: 1001, Amount: 1}}
+	aiRewards := []CardReward{{Template: 0, Amount: 0}, {Template: 2002, Amount: 1}}
+
+	// localSlot=0 picking card 2 in a 4-member party: AI slots 1,2,3 get cards 0,1,3.
+	s0, err := CardSelectedPartyFullForSlot(0, 2, 1, 4, true, pRewards, aiRewards)
+	if err != nil {
+		t.Fatalf("localSlot=0: %v", err)
+	}
+	wantFree0 := [8]byte{1, 2, 0, 3, 255, 255, 255, 255}
+	wantPaid0 := [8]byte{1, 0, 2, 3, 255, 255, 255, 255}
+	off := 1
+	for i := 0; i < 8; i++ {
+		fo, po, pc := s0[off], s0[off+1], s0[off+2]
+		extra := s0[off+3+int(pc)*8]
+		off += 3 + int(pc)*8 + 1
+		if fo != wantFree0[i] || po != wantPaid0[i] {
+			t.Fatalf("s0 card %d got free=%d paid=%d want free=%d paid=%d", i, fo, po, wantFree0[i], wantPaid0[i])
+		}
+		if (i == 0 && extra != 1) || (i != 0 && extra != 0) {
+			t.Fatalf("s0 card %d neoExtra=%d unexpected", i, extra)
+		}
+	}
+
+	// localSlot=2 picking card 1 in a 4-member party: AI slots 0,1,3 get cards 0,2,3; neoExtra on slot 2.
+	s2, err := CardSelectedPartyFullForSlot(2, 1, 3, 4, true, pRewards, aiRewards)
+	if err != nil {
+		t.Fatalf("localSlot=2: %v", err)
+	}
+	wantFree2 := [8]byte{0, 2, 1, 3, 255, 255, 255, 255}
+	wantPaid2 := [8]byte{0, 1, 3, 2, 255, 255, 255, 255}
+	off = 1
+	for i := 0; i < 8; i++ {
+		fo, po, pc := s2[off], s2[off+1], s2[off+2]
+		extra := s2[off+3+int(pc)*8]
+		off += 3 + int(pc)*8 + 1
+		if fo != wantFree2[i] || po != wantPaid2[i] {
+			t.Fatalf("s2 card %d got free=%d paid=%d want free=%d paid=%d", i, fo, po, wantFree2[i], wantPaid2[i])
+		}
+		if (i == 2 && extra != 1) || (i != 2 && extra != 0) {
+			t.Fatalf("s2 card %d neoExtra=%d unexpected", i, extra)
+		}
+	}
+	if off != len(s2) {
+		t.Fatalf("s2 snapshot length mismatch: parsed %d len %d", off, len(s2))
+	}
+}

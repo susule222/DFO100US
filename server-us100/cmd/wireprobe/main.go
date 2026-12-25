@@ -4328,6 +4328,7 @@ func main() {
 					}
 				}
 				if frame.ID == 42 {
+					worldState.partyClearDungeonRunIfEmpty()
 					worldState.stopWisdomNativeArcadeTap()
 					worldState.activeDungeon = nil
 					worldState.activeDungeonCatalog = nil
@@ -4339,7 +4340,7 @@ func main() {
 					worldState.resetCards()
 				}
 				if frame.ID == 72 {
-					if exitReq, decErr := protocol.DecodeSettlementExit(plaintext); decErr == nil && exitReq.State != 2 {
+					if exitReq, decErr := protocol.DecodeSettlementExit(plaintext); decErr == nil {
 						worldState.partySettlementExitSync(exitReq, pending, plan)
 					}
 				}
@@ -4366,6 +4367,33 @@ func main() {
 				}
 				if e = sendPayload(0, 170, p); e != nil {
 					return
+				}
+				if snap, ok := worldState.partySnapshot(); ok {
+					selfPkt := []outboundPacket{{Name: "story_pause_peer_sync", Kind: 0, ID: 170, Payload: p}}
+					for _, m := range snap.realSessions() {
+						if m == worldState {
+							continue
+						}
+						worldState.worldHub().pushPackets(m, selfPkt)
+					}
+					if r.State == 0 {
+						for _, aiActor := range snap.aiIDs() {
+							aiNoti, err := protocol.StoryPauseNotice(aiActor, r)
+							if err != nil {
+								continue
+							}
+							if e = sendPayload(0, 170, aiNoti); e != nil {
+								return
+							}
+							aiPkt := []outboundPacket{{Name: "story_pause_ai_resume", Kind: 0, ID: 170, Payload: aiNoti}}
+							for _, m := range snap.realSessions() {
+								if m == worldState {
+									continue
+								}
+								worldState.worldHub().pushPackets(m, aiPkt)
+							}
+						}
+					}
 				}
 				event(map[string]any{"kind": "story_pause_restored", "character_id": worldState.role.ID, "state": r.State, "story_kind": r.Kind})
 				continue

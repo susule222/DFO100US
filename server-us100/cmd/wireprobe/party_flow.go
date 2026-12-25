@@ -125,12 +125,9 @@ func (w *worldSession) hasTownParty() bool {
 	return st.inParty || len(st.party) > 0
 }
 
+// partyContainsLocked checks local AI party membership while st.mu is held.
+// Callers must check w.partySnapshot() BEFORE locking st.mu to preserve hub.mu -> st.mu order.
 func (w *worldSession) partyContainsLocked(actor uint16) bool {
-	if w.hub != nil {
-		if snap, ok := w.hub.PartySnapshotOf(w); ok {
-			return snap.contains(actor)
-		}
-	}
 	st := w.aiState()
 	for _, id := range st.party {
 		if id == actor {

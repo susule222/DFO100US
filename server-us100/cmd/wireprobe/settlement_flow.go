@@ -107,11 +107,15 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 			}
 			w.cardPlan = &p
 		}
-		// Participant 0 receives the frozen card plan; AI party slots mirror
-		// gold + item display rows so flipped AI cards render icons cleanly.
-		rewards.Cards[0] = []protocol.CardReward{{Template: 0, Amount: w.cardPlan.Gold}}
+		// Local player receives the frozen card plan in their actual party slot;
+		// AI/other party slots mirror gold + item display rows so flipped cards render icons cleanly.
+		localSlot := w.partySlotOf(role.WireID)
+		if localSlot < 0 || localSlot >= len(rewards.Cards) {
+			localSlot = 0
+		}
+		rewards.Cards[localSlot] = []protocol.CardReward{{Template: 0, Amount: w.cardPlan.Gold}}
 		for _, it := range w.cardPlan.Items {
-			rewards.Cards[0] = append(rewards.Cards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
+			rewards.Cards[localSlot] = append(rewards.Cards[localSlot], protocol.CardReward{Template: it.Template, Amount: it.Amount})
 		}
 		if memberCount := w.partyMemberCount(); memberCount > 1 {
 			aiCard := make([]protocol.CardReward, 0, 1+len(w.cardPlan.Items))
@@ -122,7 +126,10 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 				aiCard = append(aiCard, protocol.CardReward{Template: it.Template, Amount: it.Amount})
 			}
 			if len(aiCard) > 0 {
-				for slot := 1; slot < memberCount && slot < len(rewards.Cards); slot++ {
+				for slot := 0; slot < memberCount && slot < len(rewards.Cards); slot++ {
+					if slot == localSlot {
+						continue
+					}
 					cp := make([]protocol.CardReward, len(aiCard))
 					copy(cp, aiCard)
 					rewards.Cards[slot] = cp
@@ -137,9 +144,9 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 			if neoGold > math.MaxUint32 {
 				neoGold = math.MaxUint32
 			}
-			rewards.NeoCards[0] = []protocol.CardReward{{Template: 0, Amount: uint32(neoGold)}}
+			rewards.NeoCards[localSlot] = []protocol.CardReward{{Template: 0, Amount: uint32(neoGold)}}
 			for _, it := range w.cardPlan.NeoItems {
-				rewards.NeoCards[0] = append(rewards.NeoCards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
+				rewards.NeoCards[localSlot] = append(rewards.NeoCards[localSlot], protocol.CardReward{Template: it.Template, Amount: it.Amount})
 			}
 			if w.cardPlan.NeoBonusGold > 0 {
 				rewards.NeoCardStyle = 1

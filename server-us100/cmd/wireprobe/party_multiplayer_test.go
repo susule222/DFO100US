@@ -520,18 +520,18 @@ func TestPartyAIAutoFlipOnCardLayout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cardStage(70): %v", err)
 	}
-	if len(pkts) != 2 {
-		t.Fatalf("expected ACK 70 + auto ACK 71 for AI party, got %d packets", len(pkts))
+	if len(pkts) != 1 {
+		t.Fatalf("expected ONLY ACK 70 on card layout (no premature ACK 71), got %d packets: %+v", len(pkts), pkts)
 	}
 	if pkts[0].Kind != 1 || pkts[0].ID != 70 {
-		t.Fatalf("expected first packet ACK 70, got %d/%d", pkts[0].Kind, pkts[0].ID)
+		t.Fatalf("expected ACK 70, got %d/%d", pkts[0].Kind, pkts[0].ID)
 	}
-	if pkts[1].Kind != 1 || pkts[1].ID != 71 || pkts[1].Name != "card_ai_auto_select" {
-		t.Fatalf("expected second packet ACK 71 card_ai_auto_select, got %+v", pkts[1])
-	}
-	snap := pkts[1].Payload
+
+	// Simulate player picking free card 0 and verify ACK 71 snapshot includes player slot 0 and AI slots 1 & 2.
+	p1.cardReceipt = &loot.CardReceipt{Index: 0}
+	snap := p1.cardSnapshot()
 	off := 1
-	wantFree := [8]byte{255, 1, 2, 255, 255, 255, 255, 255}
+	wantFree := [8]byte{0, 1, 2, 255, 255, 255, 255, 255}
 	wantPaid := [8]byte{255, 1, 2, 255, 255, 255, 255, 255}
 	for i := 0; i < 8; i++ {
 		fo, po, pc := snap[off], snap[off+1], snap[off+2]
@@ -545,13 +545,6 @@ func TestPartyAIAutoFlipOnCardLayout(t *testing.T) {
 	}
 	if off != len(snap) {
 		t.Fatalf("snapshot parse len %d != %d", off, len(snap))
-	}
-
-	// Simulate player picking free card 0 and verify AI slots 1 & 2 stay flipped.
-	p1.cardReceipt = &loot.CardReceipt{Index: 0}
-	after := p1.cardSnapshot()
-	if after[1] != 0 {
-		t.Fatalf("expected player slot 0 on card 0, got %d", after[1])
 	}
 }
 

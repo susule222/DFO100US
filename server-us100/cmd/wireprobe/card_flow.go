@@ -72,7 +72,11 @@ func (w *worldSession) cardSnapshot() []byte {
 	if w.hasAIParty() {
 		aiPaid = w.aiPaidCardRewards()
 	}
-	p, _ := protocol.CardSelectedPartyFull(freeIndex, paidIndex, w.partyMemberCount(), neoExtra, paidRewards, aiPaid)
+	localSlot := w.partySlotOf(w.role.WireID)
+	if localSlot < 0 || localSlot >= 4 {
+		localSlot = 0
+	}
+	p, _ := protocol.CardSelectedPartyFullForSlot(localSlot, freeIndex, paidIndex, w.partyMemberCount(), neoExtra, paidRewards, aiPaid)
 	return p
 }
 func (w *worldSession) cardStage(id uint16, p []byte) ([]outboundPacket, error) {
@@ -88,11 +92,12 @@ func (w *worldSession) cardStage(id uint16, p []byte) ([]outboundPacket, error) 
 	if id != 70 || !w.cardScrolled {
 		return nil, fmt.Errorf("card layout before scroll")
 	}
-	out := []outboundPacket{{"card_layout_ack", 1, 70, protocol.CardLayoutForParty(w.partyMemberCount())}}
-	if w.hasAIParty() {
-		out = append(out, outboundPacket{"card_ai_auto_select", 1, 71, w.cardSnapshot()})
-	}
-	return out, nil
+	// Do NOT emit a premature ACK 71 before the player clicks a card:
+	// ACK 71 sets CardUI+0x115a=1 and pre-fills teammate owner arrays
+	// (0xfb8/0xfd8), and locks CardUI+0xe38 when localSlot > 0.
+	// AI teammate cards are returned cleanly alongside the player's card
+	// when CMD 71 is processed.
+	return []outboundPacket{{"card_layout_ack", 1, 70, protocol.CardLayoutForParty(w.partyMemberCount())}}, nil
 }
 func cardItemRow(it inventory.BagItem) [protocol.CurrentItemRecordSize]byte {
 	row := protocol.OrdinaryItem(it.Slot, it.Template, it.Amount)

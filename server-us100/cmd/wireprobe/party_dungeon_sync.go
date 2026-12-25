@@ -21,6 +21,39 @@ func (w *worldSession) partyRun() (*partyDungeonRun, bool) {
 	return snap.Dungeon, true
 }
 
+func (w *worldSession) partyClearDungeonRun() {
+	if w == nil || w.hub == nil {
+		return
+	}
+	w.hub.mu.Lock()
+	if w.party != nil {
+		w.party.Dungeon = nil
+	}
+	w.hub.mu.Unlock()
+}
+
+// partyClearDungeonRunIfEmpty clears party.Dungeon on single-player CMD 42 leave
+// only when no other real party member still holds an active dungeon session.
+func (w *worldSession) partyClearDungeonRunIfEmpty() {
+	if w == nil || w.hub == nil {
+		return
+	}
+	w.hub.mu.Lock()
+	if w.party != nil {
+		stillActive := false
+		for _, m := range w.party.Members {
+			if !m.IsAI && m.Session != nil && m.Session != w && m.Session.activeDungeon != nil {
+				stillActive = true
+				break
+			}
+		}
+		if !stillActive {
+			w.party.Dungeon = nil
+		}
+	}
+	w.hub.mu.Unlock()
+}
+
 func (w *worldSession) partyEnterDungeonSelect(gateReq []byte, leaderPlan []outboundPacket) {
 	if w == nil || w.hub == nil {
 		return
@@ -273,7 +306,11 @@ func (w *worldSession) partySharedCardSnapshot(localFree, localPaid int, neoExtr
 		if w.hasAIParty() {
 			aiPaid = w.aiPaidCardRewards()
 		}
-		return protocol.CardSelectedPartyFull(localFree, localPaid, w.partyMemberCount(), neoExtra, paidRewards, aiPaid)
+		localSlot := w.partySlotOf(w.role.WireID)
+		if localSlot < 0 || localSlot >= 4 {
+			localSlot = 0
+		}
+		return protocol.CardSelectedPartyFullForSlot(localSlot, localFree, localPaid, w.partyMemberCount(), neoExtra, paidRewards, aiPaid)
 	}
 	run := snap.Dungeon
 	run.mu.Lock()
@@ -285,7 +322,7 @@ func (w *worldSession) partySharedCardSnapshot(localFree, localPaid int, neoExtr
 		freeOwners[i] = 255
 		paidOwners[i] = 255
 	}
-	// Place each real human player's recorded pick.
+	// Place each real human player's recorded pick without clobbering collisions.
 	takenFree := [4]bool{}
 	takenPaid := [4]bool{}
 	unpickedFreeHumans := 0
@@ -296,21 +333,49 @@ func (w *worldSession) partySharedCardSnapshot(localFree, localPaid int, neoExtr
 		}
 		if !m.IsAI {
 			fc := run.FreeChoices[slot]
+			placedFree := false
 			if fc <= 3 {
-				freeOwners[fc] = byte(slot)
-				takenFree[fc] = true
-			} else {
+				if !takenFree[fc] {
+					freeOwners[fc] = byte(slot)
+					takenFree[fc] = true
+					placedFree = true
+				} else {
+					for c := 0; c < 4; c++ {
+						if !takenFree[c] {
+							freeOwners[c] = byte(slot)
+							takenFree[c] = true
+							placedFree = true
+							break
+						}
+					}
+				}
+			}
+			if !placedFree {
 				unpickedFreeHumans++
 			}
 			pc := run.PaidChoices[slot]
 			if pc <= 3 {
-				paidOwners[pc] = byte(slot)
-				allPaid[pc] = run.PaidRewards[slot]
-				takenPaid[pc] = true
+				target := int(pc)
+				if takenPaid[target] {
+					target = -1
+					for c := 0; c < 4; c++ {
+						if !takenPaid[c] {
+							target = c
+							break
+						}
+					}
+				}
+				if target >= 0 {
+					paidOwners[target] = byte(slot)
+					allPaid[target] = run.PaidRewards[slot]
+					takenPaid[target] = true
+				} else {
+					unpickedPaidHumans++
+				}
 			} else {
 				unpickedPaidHumans++
 			}
-			if run.NeoExtra[slot] && fc <= 3 {
+			if run.NeoExtra[slot] && placedFree {
 				neoExtras[slot] = true
 			}
 		}
@@ -414,50 +479,103 @@ func (w *worldSession) partySettlementExitSync(r protocol.SettlementExit, pendin
 		return
 	}
 	snap, ok := w.hub.PartySnapshotOf(w)
-	if !ok || len(snap.realSessions()) <= 1 {
+	if !ok {
 		return
 	}
+	realPeers := snap.realSessions()
+	if r.State == 2 {
+		if len(realPeers) <= 1 {
+			return
+		}
+		focusPkt := []outboundPacket{{Name: "settlement_focus_sync", Kind: 1, ID: 72, Payload: protocol.SettlementExitSuccess(r)}}
+		for _, m := range realPeers {
+			if m == w {
+				continue
+			}
+			w.hub.pushPackets(m, focusPkt)
+		}
+		return
+	}
+	if len(realPeers) <= 1 {
+		// Single human + AI party still needs shared run state reset on retry/exit.
+		switch r.Option {
+		case 0:
+			if pending != nil {
+				w.partyStartDungeonRun(pending, leaderPlan)
+			}
+		case 1, 2, 3:
+			w.partyClearDungeonRun()
+		}
+		return
+	}
+	exitAck := outboundPacket{Name: "settlement_exit_ack", Kind: 1, ID: 72, Payload: protocol.SettlementExitSuccess(r)}
 	switch r.Option {
 	case 0:
 		if pending == nil {
 			return
 		}
-		// Auto-grant unclaimed free cards to peer humans before transitioning.
-		for _, m := range snap.realSessions() {
+		// Auto-grant unclaimed free cards to peer humans and send ACK 72 before transitioning.
+		for _, m := range realPeers {
 			if m == w {
 				continue
 			}
+			var pkts []outboundPacket
 			if m.cardsReady() == nil && m.cardReceipt == nil {
 				if cpkts, err := m.grantFreeCard(0); err == nil {
-					w.hub.pushPackets(m, cpkts)
+					pkts = append(pkts, cpkts...)
 				}
 			}
+			pkts = append(pkts, exitAck)
+			w.hub.pushPackets(m, pkts)
 		}
 		w.partyStartDungeonRun(pending, leaderPlan)
 	case 1:
-		w.partyEnterDungeonSelect(make([]byte, 8), leaderPlan)
-	case 2, 3:
-		w.hub.mu.Lock()
-		if w.party != nil {
-			w.party.Dungeon = nil
-		}
-		w.hub.mu.Unlock()
-		for _, m := range snap.realSessions() {
+		w.partyClearDungeonRun()
+		for _, m := range realPeers {
 			if m == w {
 				continue
 			}
+			var pkts []outboundPacket
 			if m.cardsReady() == nil && m.cardReceipt == nil {
 				if cpkts, err := m.grantFreeCard(0); err == nil {
-					w.hub.pushPackets(m, cpkts)
+					pkts = append(pkts, cpkts...)
 				}
 			}
+			pkts = append(pkts, exitAck)
+			m.stopWisdomNativeArcadeTap()
+			m.activeDungeon = nil
+			m.activeDungeonCatalog = nil
+			m.drops = nil
+			m.deathSent = nil
+			m.completionSent = false
+			m.resultSent = false
+			m.tournamentReward = nil
+			m.resetCards()
+			w.hub.pushPackets(m, pkts)
+		}
+		w.partyEnterDungeonSelect(make([]byte, 8), leaderPlan)
+	case 2, 3:
+		w.partyClearDungeonRun()
+		for _, m := range realPeers {
+			if m == w {
+				continue
+			}
+			var pkts []outboundPacket
+			if m.cardsReady() == nil && m.cardReceipt == nil {
+				if cpkts, err := m.grantFreeCard(0); err == nil {
+					pkts = append(pkts, cpkts...)
+				}
+			}
+			pkts = append(pkts, exitAck)
 			leavePkts, err := m.leaveDungeon()
 			if err != nil {
+				w.hub.pushPackets(m, pkts)
 				continue
 			}
 			if len(leavePkts) > 0 && leavePkts[0].Kind == 1 && leavePkts[0].ID == 42 {
 				leavePkts = leavePkts[1:]
 			}
+			pkts = append(pkts, leavePkts...)
 			m.stopWisdomNativeArcadeTap()
 			m.activeDungeon = nil
 			m.activeDungeonCatalog = nil
@@ -468,7 +586,7 @@ func (w *worldSession) partySettlementExitSync(r protocol.SettlementExit, pendin
 			m.tournamentReward = nil
 			m.resetCards()
 			m.selectingDungeon = false
-			w.hub.pushPackets(m, leavePkts)
+			w.hub.pushPackets(m, pkts)
 			m.delayTownAIArrival(4 * time.Second)
 			m.setTownAIView(true, m.state.Position.Town, m.state.Position.Area)
 			w.hub.BroadcastAreaEnter(m)
