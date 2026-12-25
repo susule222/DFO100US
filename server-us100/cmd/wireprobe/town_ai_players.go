@@ -542,6 +542,11 @@ func (m *townAIManager) pickAdvancement(prof byte, level byte) (byte, byte) {
 	return byte(1 + m.rng.Intn(int(maxAdv))), awaken
 }
 
+// aiPlayableProfessions lists keyboard-playable professions for random town/party AI.
+// Creator (10) is excluded because her mouse-only gauge combat cannot use X basic attacks
+// or standard keyboard UseSkill casts.
+var aiPlayableProfessions = []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15}
+
 func (m *townAIManager) spawnRandomAI(town, area uint32, x, y uint16) *townAIPlayer {
 	return m.spawnRandomAIWithLevelRange(town, area, x, y, 20, 100)
 }
@@ -564,7 +569,7 @@ func (m *townAIManager) spawnRandomAIWithLevelRange(town, area uint32, x, y uint
 	for actorID == 0 || actorID >= 65535 || m.byID[actorID] != nil {
 		actorID++
 	}
-	prof := byte(m.rng.Intn(16))
+	prof := aiPlayableProfessions[m.rng.Intn(len(aiPlayableProfessions))]
 	level := byte(minLv + m.rng.Intn(maxLv-minLv+1))
 	adv, awaken := m.pickAdvancement(prof, level)
 	name := randomAIPlayerName(m.rng, m.usedNames)

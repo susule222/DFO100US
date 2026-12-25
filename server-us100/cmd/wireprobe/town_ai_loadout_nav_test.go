@@ -714,3 +714,18 @@ func TestAILoadoutCatalogExcludesRedXBrokenAurasAndAvatars(t *testing.T) {
 		}
 	}
 }
+
+func TestSpawnRandomAIExcludesCreator(t *testing.T) {
+	mgr := newTownAIManager(nil, catalog.Characters{}, 123456)
+	seen := map[byte]int{}
+	for i := 0; i < 200; i++ {
+		ai := mgr.spawnRandomAIWithLevelRange(1, 0, 100, 100, 80, 100)
+		if ai.Profession == 10 {
+			t.Fatalf("spawn %d unexpectedly picked Creator (profession 10)", i)
+		}
+		seen[ai.Profession]++
+	}
+	if len(seen) < 12 {
+		t.Fatalf("expected broad coverage across playable professions, got %d: %v", len(seen), seen)
+	}
+}
