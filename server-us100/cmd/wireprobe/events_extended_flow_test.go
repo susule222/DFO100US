@@ -153,6 +153,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	initPkts := w.interactiveEventInitPackets(pol, now)
 	wantNotis := map[uint16]int{
 		protocol.NotiEv320DailyGift:     1,
+		protocol.NotiEv413FriendInfo:    16,
 		protocol.NotiEv511MusicStatus:   20,
 		protocol.NotiEv511MusicSchedule: 9,
 		protocol.NotiEv514Valentine:     38,
@@ -2375,5 +2376,249 @@ func TestEvent519DreamcatcherRepeatableCraft(t *testing.T) {
 	}
 	if mat, rew := bagCounts(); mat != 0 || rew != 4 {
 		t.Fatalf("craft #4 retry bag counts: mat=%d rew=%d, want 0/4", mat, rew)
+	}
+}
+
+func TestEvent599AttendanceWarRewardsAndClockRollover(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev599.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev599-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"gold":10000}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID: acctID, Name: "Ev599Hero", ConfigVersion: checksum, State: initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = uint16(role.ID)
+
+	lootItems := map[uint32]catalog.LootItem{
+		10331880: {ID: 10331880, Kind: "stackable", StackableType: "[booster]", StackLimit: 100},
+	}
+	for _, id := range ev599WeekdayRewards {
+		lootItems[id] = catalog.LootItem{ID: id, Kind: "stackable", StackableType: "[booster]", StackLimit: 100}
+	}
+	pol := events.Neutral()
+	pol.Extra.ExtendedEventsEnabled = true
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err = os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+	lootCat599 := catalog.LootCatalog{Items: lootItems}
+	lootCat599.Source.Checksum = checksum
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot: &loot.Service{
+			Store:   store,
+			Catalog: lootCat599,
+			BagRules: inventory.BagRules{
+				Source: checksum, MissingStackLimit: 1000,
+				Slots:       map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+				SlotAliases: map[string]string{"[booster]": "[throw]", "[etc]": "[throw]"},
+			},
+		},
+	}
+
+	// 02:00 AM Friday -> before 06:00 reset belongs to Thursday (weekday 4 -> 10331881).
+	tStart := time.Date(2026, 12, 25, 2, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+	if got := ev599Weekday(tStart); got != time.Thursday {
+		t.Fatalf("ev599Weekday(02:00 Fri) = %v, want Thursday", got)
+	}
+	initPkts := w.interactiveEventInitPackets(pol, tStart)
+	var sawDay4 bool
+	for _, p := range initPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiEv599AttendanceWar && len(p.Payload) == 14 {
+			if int32(binary.LittleEndian.Uint32(p.Payload[10:14])) == int32(time.Thursday) {
+				sawDay4 = true
+			}
+		}
+	}
+	if !sawDay4 {
+		t.Fatalf("expected NOTI 2169 to carry explicit Thursday(4) weekday before 06:00 reset")
+	}
+
+	// Simulate 30m elapsed with NO intermediate tick -> CMD 1970 kind=0 must advance time and grant Thursday chest 10331881.
+	w.eventLastTickAt = tStart
+	cmd30 := make([]byte, 17)
+	binary.LittleEndian.PutUint32(cmd30[13:17], 0)
+	pkts30, err := w.handleEv599AttendanceWarCommand(ctx, cmd30, tStart.Add(30*time.Minute))
+	if err != nil {
+		t.Fatalf("CMD 1970 30m err: %v", err)
+	}
+	bagHas := func(tpl uint32) uint32 {
+		curBag, berr := inventory.ReadBag(w.role.State)
+		if berr != nil {
+			t.Fatal(berr)
+		}
+		var n uint32
+		for _, it := range curBag.Items {
+			if it.Template == tpl {
+				n += it.Amount
+			}
+		}
+		return n
+	}
+	if got := bagHas(10331881); got != 1 {
+		t.Fatalf("30m daily claim granted Thursday chest 10331881 count=%d, want 1 (pkts=%+v)", got, pkts30)
+	}
+	if got := bagHas(10331880); got != 0 {
+		t.Fatalf("30m claim must not grant 60m extra chest 10331880 (got %d)", got)
+	}
+
+	// Simulate 60m elapsed (59m57s -> within 5s grace) -> CMD 1970 kind=1 must grant 10331880.
+	cmd60 := make([]byte, 17)
+	binary.LittleEndian.PutUint32(cmd60[13:17], 1)
+	pkts60, err := w.handleEv599AttendanceWarCommand(ctx, cmd60, tStart.Add(59*time.Minute+57*time.Second))
+	if err != nil {
+		t.Fatalf("CMD 1970 60m err: %v", err)
+	}
+	if got := bagHas(10331880); got != 1 {
+		t.Fatalf("60m extra claim granted 10331880 count=%d, want 1 (pkts=%+v)", got, pkts60)
+	}
+}
+
+func TestNPCShopBuyWithEvent502Space2ACurrencies(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev502_shop.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev502-shop-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initBag := inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Space2A: map[uint32]uint32{
+			50009126: 5,  // 热情问候 (enough for 1x 50009156 @ cost 3, NOT enough for 2x)
+			50009127: 10, // 萌芽嫩芽 (exact for 1x 50009180 @ cost 10)
+		},
+	}
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"gold":50000}`), initBag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID: acctID, Name: "Ev502Shopper", ConfigVersion: checksum, State: initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = uint16(role.ID)
+
+	lootCat502 := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat502.Source.Checksum = checksum
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		characters: &character.Service{Store: store},
+		loot: &loot.Service{
+			Store:   store,
+			Catalog: lootCat502,
+			BagRules: inventory.BagRules{
+				Source: checksum, MissingStackLimit: 1000,
+				Slots:       map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+				SlotAliases: map[string]string{"[booster]": "[throw]", "[etc]": "[throw]", "[expert town potion]": "[throw]"},
+			},
+		},
+	}
+
+	makeBuy := func(itemTpl, qty uint32) []byte {
+		p := make([]byte, 17)
+		binary.LittleEndian.PutUint32(p[0:4], itemTpl)
+		binary.LittleEndian.PutUint32(p[4:8], qty)
+		binary.LittleEndian.PutUint32(p[8:12], 100000610)
+		binary.LittleEndian.PutUint32(p[12:16], 100001526)
+		p[16] = 0
+		return p
+	}
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+
+	// 1. Buy 50009156 (costs 3x 50009126 from Space2A) -> success, Space2A[50009126] becomes 2.
+	pkts1, code1, err := w.handleNPCShopBuy(ctx, nil, []byte("buy-50009156-1"), makeBuy(50009156, 1), now)
+	if err != nil || code1 != 0 {
+		t.Fatalf("buy 50009156 failed: code=%d err=%v", code1, err)
+	}
+	var sawS2A1, sawAck1 bool
+	for _, p := range pkts1 {
+		if p.Name == "npc_shop_buy_ack" {
+			sawAck1 = true
+		}
+		if p.Name == "npc_shop_space2a_sync" {
+			sawS2A1 = true
+		}
+	}
+	if !sawAck1 || !sawS2A1 {
+		t.Fatalf("expected buy ack + space2a sync, got %+v", pkts1)
+	}
+	bag1, err := inventory.ReadBag(w.role.State)
+	if err != nil || bag1.Space2A[50009126] != 2 {
+		t.Fatalf("Space2A[50009126] = %d, want 2 (err=%v)", bag1.Space2A[50009126], err)
+	}
+
+	// 2. Try buying another 50009156 (only 2 left, need 3) -> refused with code 4.
+	if _, code2, err := w.handleNPCShopBuy(ctx, nil, []byte("buy-50009156-2"), makeBuy(50009156, 1), now); err == nil || code2 != 4 {
+		t.Fatalf("expected insufficient Space2A refusal code 4, got code=%d err=%v", code2, err)
+	}
+
+	// 3. Buy 50009180 (costs 10x 50009127 from Space2A) -> success, Space2A[50009127] deleted (0).
+	pkts3, code3, err := w.handleNPCShopBuy(ctx, nil, []byte("buy-50009180-1"), makeBuy(50009180, 1), now)
+	if err != nil || code3 != 0 {
+		t.Fatalf("buy 50009180 failed: code=%d err=%v", code3, err)
+	}
+	var sawS2A3 bool
+	for _, p := range pkts3 {
+		if p.Name == "npc_shop_space2a_sync" {
+			sawS2A3 = true
+		}
+	}
+	if !sawS2A3 {
+		t.Fatalf("expected space2a sync after buying 50009180, got %+v", pkts3)
+	}
+	bag3, err := inventory.ReadBag(w.role.State)
+	if err != nil || bag3.Space2A[50009127] != 0 {
+		t.Fatalf("Space2A[50009127] = %d, want 0 (err=%v)", bag3.Space2A[50009127], err)
+	}
+	var got50009156, got50009180 uint32
+	for _, it := range bag3.Items {
+		if it.Template == 50009156 {
+			got50009156 += it.Amount
+		}
+		if it.Template == 50009180 {
+			got50009180 += it.Amount
+		}
+	}
+	if got50009156 != 1 || got50009180 != 1 {
+		t.Fatalf("expected 1x 50009156 and 1x 50009180 in bag, got %d / %d", got50009156, got50009180)
+	}
+	// Verify weekly limit recorded for 50009180 (max 1/week).
+	acctLim := w.loadNPCShopLimits("account")
+	if acctLim.currentCount(50009180, "weekly", w.activityDay(now), w.eventPolicy().WeeklyCycleKey(now)) != 1 {
+		t.Fatalf("expected weekly limit count 1 for 50009180, got %+v", acctLim.Weekly)
 	}
 }

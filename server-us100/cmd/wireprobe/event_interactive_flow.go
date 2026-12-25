@@ -1013,7 +1013,7 @@ func (w *worldSession) onInteractiveEventTick(pol events.Policy, now time.Time) 
 		})
 	}
 	if pol.Extra.ExtendedEventsEnabled {
-		out = append(out, ev599StatusPacket(st.Ext), ev620StatusPacket(st.Ext))
+		out = append(out, ev599StatusPacket(st.Ext, now), ev620StatusPacket(st.Ext))
 	}
 	return out
 }

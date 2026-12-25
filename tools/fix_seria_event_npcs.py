@@ -51,14 +51,16 @@ MAP_ENTRY = 'map/common/(r)gate_seria.map'
 HIMAN_NPC_ENTRY = 'npc/100000827_event_himan_seria.npc'
 NPC_STR_ENTRY = 'string/npc.uv.str'
 ETC_STR_ENTRY = 'string/etc.uv.str'
+UI_STR_ENTRY = 'string/ui.uv.str'
 DNL_TUTORIAL_ENTRY = 'contents/2022/dungeonandlife/tutorial/tutorial.cos'
-TARGET_ENTRIES = (MAP_ENTRY, HIMAN_NPC_ENTRY, NPC_STR_ENTRY, ETC_STR_ENTRY, DNL_TUTORIAL_ENTRY)
+TARGET_ENTRIES = (MAP_ENTRY, HIMAN_NPC_ENTRY, NPC_STR_ENTRY, ETC_STR_ENTRY, DNL_TUTORIAL_ENTRY, UI_STR_ENTRY)
 
 HIMAN_NPC_ID = 100000827
 HIMAN_TARGET_EVENT_ID = 614
 LIA_LAB_NPC_ID = 500000169
 SOUL_ANVIL_NPC_ID = 100000592
 ATSO_WALKER_NPC_ID = 100001505
+NEWBIE_HELPER_NPC_ID = 100001526
 DNL_INTRO_NPC_POS = (225, 225)
 
 # Non-overlapping, walkable positions inside map/common/(r)gate_seria.map
@@ -66,7 +68,7 @@ DNL_INTRO_NPC_POS = (225, 225)
 #   Upper ledges: CoinShop (20673) at (340,0), EnchantBook (100001774) at (630,11).
 #   Back row (left -> right): AvatarCloset (20543) at (105,255), Ah-yi at (225,225),
 #     Storage (22) at (350,185), WisdomSimulator (500000076) at (485,215), Seria (2) at (555,146),
-#     HimanStella (100000827) at (730,195), PostBox (32) at (875,185).
+#     NewbieHelper (100001526) at (640,210), HimanStella (100000827) at (730,195), PostBox (32) at (875,185).
 #   Front row (left -> right): ATSO (100001505) at (165,340), LiaLab (500000169) at (295,325),
 #     DawnSeria (500000209) at (425,330), HalloweenSau (100001806) at (675,320),
 #     SoulAnvil (100000592) at (845,345).
@@ -75,6 +77,7 @@ SERIA_EVENT_NPCS: tuple[tuple[int, str, int, int, int], ...] = (
     (LIA_LAB_NPC_ID, '[right]', 295, 325, 0),
     (SOUL_ANVIL_NPC_ID, '[left]', 845, 345, 0),
     (ATSO_WALKER_NPC_ID, '[right]', 165, 340, 0),
+    (NEWBIE_HELPER_NPC_ID, '[left]', 640, 210, 0),
 )
 
 SERIA_NPC_LAYOUT: dict[int, tuple[str, int, int, int]] = {
@@ -84,6 +87,7 @@ SERIA_NPC_LAYOUT: dict[int, tuple[str, int, int, int]] = {
     22: ('[right]', 350, 185, 0),
     500000076: ('[right]', 485, 215, 0),
     2: ('[right]', 555, 146, 0),
+    NEWBIE_HELPER_NPC_ID: ('[left]', 640, 210, 0),
     HIMAN_NPC_ID: ('[left]', 730, 195, 0),
     32: ('[right]', 875, 185, 0),
     ATSO_WALKER_NPC_ID: ('[right]', 165, 340, 0),
@@ -104,6 +108,10 @@ NPC_STRING_PATCHES: dict[str, str] = {
 
 ETC_STRING_PATCHES: dict[str, str] = {
     'popup_menu_640': '闪电动员准备',
+}
+
+UI_STRING_PATCHES: dict[str, str] = {
+    'common_event_00': '额外',
 }
 
 STAGE_DIR = ROOT / 'runtime' / 'seria-npc-pvf-build'
@@ -342,6 +350,12 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
             not raws[ETC_STR_ENTRY].endswith(b'\x00\x00\x00\x00')
             or '\x00' in raws[ETC_STR_ENTRY][:-4].decode('utf-16-le')
         )
+        orig_ui_str = parse_uv_str_utf16(raws[UI_STR_ENTRY])
+        missing_ui_str = {k: v for k, v in UI_STRING_PATCHES.items() if orig_ui_str.get(k) != v}
+        bad_ui_nul = (
+            not raws[UI_STR_ENTRY].endswith(b'\x00\x00\x00\x00')
+            or '\x00' in raws[UI_STR_ENTRY][:-4].decode('utf-16-le')
+        )
 
         if (
             not added_npcs
@@ -351,6 +365,8 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
             and not bad_nul
             and not missing_etc_str
             and not bad_etc_nul
+            and not missing_ui_str
+            and not bad_ui_nul
             and inner_override is None
         ):
             return {
@@ -378,6 +394,10 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
         tutorial_ov = tmp / '04-tutorial.cos'
         tutorial_ov.write_bytes(new_tutorial_raw)
         layers.append({'path': DNL_TUTORIAL_ENTRY, 'source': str(tutorial_ov), 'mod_id': 'seria-event-npcs', 'priority': 4})
+
+        ui_str_ov = tmp / '05-ui.uv.str'
+        ui_str_ov.write_text(render_uv_str_overlay(UI_STRING_PATCHES), encoding='utf-8')
+        layers.append({'path': UI_STR_ENTRY, 'source': str(ui_str_ov), 'mod_id': 'seria-event-npcs', 'priority': 5})
 
         plan_file = tmp / 'plan.json'
         plan_file.write_text(json.dumps({'layers': layers}, ensure_ascii=False), encoding='utf-8')
@@ -412,6 +432,7 @@ def build_and_apply(stage_only: bool = False, inner_override: Path | None = None
         for str_entry, orig_kv, patches in (
             (NPC_STR_ENTRY, orig_npc_str, NPC_STRING_PATCHES),
             (ETC_STR_ENTRY, orig_etc_str, ETC_STRING_PATCHES),
+            (UI_STR_ENTRY, orig_ui_str, UI_STRING_PATCHES),
         ):
             v_str_raw = v_raws[str_entry]
             if not v_str_raw.endswith(b'\x00\x00\x00\x00') or '\x00' in v_str_raw[:-4].decode('utf-16-le'):

@@ -114,8 +114,8 @@ type extendedEventState struct {
 	// Event 502: Newbie Party / Always Welcome! Season 5 (NewbiePartyEventScript.evt)
 	Ev502WeekKey        string `json:"ev502_week_key,omitempty"`
 	Ev502LastLoginDay   string `json:"ev502_last_login_day,omitempty"`
-	Ev502Coin0          uint32 `json:"ev502_coin0,omitempty"`          // 50009127 热情问候 (cap 300/week)
-	Ev502Coin1          uint32 `json:"ev502_coin1,omitempty"`          // 50009126 萌芽嫩芽 (cap 300/week)
+	Ev502Coin0          uint32 `json:"ev502_coin0,omitempty"`          // 50009127 萌芽嫩芽 (cap 300/week)
+	Ev502Coin1          uint32 `json:"ev502_coin1,omitempty"`          // 50009126 热情问候 (cap 300/week)
 	Ev502LoginDays      uint32 `json:"ev502_login_days,omitempty"`     // weekly login mission (target 3)
 	Ev502DungeonClears  uint32 `json:"ev502_dungeon_clears,omitempty"` // weekly proper dungeon mission (target 30)
 	Ev502LoginClaimed   bool   `json:"ev502_login_claimed,omitempty"`
@@ -154,8 +154,8 @@ const (
 	ev518CoinItem          uint32 = 10335315
 	ev519MaterialItem      uint32 = 50009379
 	ev320GiftItem          uint32 = 590004319
-	ev502WarmGreetingItem  uint32 = 50009127
-	ev502BuddingSproutItem uint32 = 50009126
+	ev502WarmGreetingItem  uint32 = 50009127 // PVF name_50009127 = 萌芽嫩芽; kept identifier for compatibility
+	ev502BuddingSproutItem uint32 = 50009126 // PVF name_50009126 = 热情问候; kept identifier for compatibility
 	ev502WeeklyRewardItem  uint32 = 50009128
 	ev502WeeklyCoinLimit   uint32 = 300
 	ev502ClearCoinGrant    uint32 = 2
@@ -251,8 +251,12 @@ var (
 		{{100, eventRewardItem{50009447, 1}}},
 	}
 
-	// Event 599 (AttendanceWarEvent.evt): weekday index 0=Sun..6=Sat -> reward template
-	ev599DailyReward    = eventRewardItem{Template: 10331880, Count: 1}
+	// Event 599 (AttendanceWarEvent.evt):
+	//   [daily reset time] = 6 (06:00 local rollover; matches DFO.exe 0x140422304)
+	//   [need second for reward] = 1800 (daily 30m -> weekday chest), 3600 (extra 60m -> 10331880)
+	//   [day of the week reward] weekday index 0=Sun..6=Sat -> 30m reward template
+	//   [every day reward] -> 60m extra reward template
+	ev599ExtraReward    = eventRewardItem{Template: 10331880, Count: 1}
 	ev599WeekdayRewards = [7]uint32{10331884, 10331885, 10331886, 10331887, 10331881, 10331882, 10331883}
 
 	// Event 615 (JarShopEvent.evt): coin + weighted pools (0..3) + draw count milestones (5/15/30/45/60)
@@ -986,10 +990,14 @@ func ev620StatusPacket(ext extendedEventState) outboundPacket {
 	}
 }
 
-func ev599StatusPacket(ext extendedEventState) outboundPacket {
+func ev599Weekday(now time.Time) time.Weekday {
+	return now.Add(-6 * time.Hour).Weekday()
+}
+
+func ev599StatusPacket(ext extendedEventState, now time.Time) outboundPacket {
 	return outboundPacket{
 		"event_599_attendance_war_status", 0, protocol.NotiEv599AttendanceWar,
-		protocol.Ev599AttendanceWarStatus(ext.Ev599OnlineSec, ext.Ev599OnlineSec, ext.Ev599ClaimedDaily, ext.Ev599ClaimedWeekday, -1),
+		protocol.Ev599AttendanceWarStatus(ext.Ev599OnlineSec, ext.Ev599OnlineSec, ext.Ev599ClaimedDaily, ext.Ev599ClaimedWeekday, int32(ev599Weekday(now))),
 	}
 }
 
@@ -1075,10 +1083,11 @@ func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedE
 		ev514StatusPacket(st.Ext, noRewards),
 		outboundPacket{"event_518_himan_stella_status", 0, protocol.NotiEv518HimanStella, protocol.Ev518HimanStellaStatus(st.Ext.Ev518Purchased)},
 		outboundPacket{"event_519_present_mintai_status", 0, protocol.NotiEv519PresentMintai, protocol.Ev519PresentMintaiStatus(st.Ext.Ev519Progress, st.Ext.Ev519Made)},
-		ev599StatusPacket(st.Ext),
+		ev599StatusPacket(st.Ext, now),
 		ev615StatusPacket(st.Ext),
 		ev620StatusPacket(st.Ext),
 		ev502StatusPacket(st.Ext),
+		outboundPacket{"event_413_friend_info", 0, protocol.NotiEv413FriendInfo, protocol.Ev413FriendInfo(0, 0, -1, -1)},
 		outboundPacket{"event_878_17th_birthday_status", 0, protocol.NotiEv878Birthday17th, protocol.Ev878Birthday17thStatus(1, st.Ext.Ev878Progress, st.Ext.Ev878Claimed)},
 		ev516StatusPacket(st.Ext),
 		ev516AuxPacket(st.Ext),
@@ -1457,23 +1466,30 @@ func (w *worldSession) handleEv514ValentineCommand(ctx context.Context, plaintex
 
 func (w *worldSession) claimEv599Rewards(
 	st *persistedEventUIState,
-	wantDaily, wantWeekday bool,
+	wantDaily30m, wantExtra60m bool,
 	day string,
 	now time.Time,
 	grantItem func(eventKey, model string, item eventRewardItem) ([]outboundPacket, error),
 ) ([]outboundPacket, error) {
+	const ev599GraceSec uint32 = 5
 	var out []outboundPacket
-	if wantDaily && !st.Ext.Ev599ClaimedDaily && st.Ext.Ev599OnlineSec >= ev599DailyTargetSec {
-		pkts, err := grantItem(fmt.Sprintf("ev599_daily:%s", day), "us100-ev599-daily-v1", ev599DailyReward)
+	if wantDaily30m && !st.Ext.Ev599ClaimedDaily && st.Ext.Ev599OnlineSec+ev599GraceSec >= ev599DailyTargetSec {
+		if st.Ext.Ev599OnlineSec < ev599DailyTargetSec {
+			st.Ext.Ev599OnlineSec = ev599DailyTargetSec
+		}
+		wd := int(ev599Weekday(now))
+		pkts, err := grantItem(fmt.Sprintf("ev599_daily:%s", day), "us100-ev599-daily-v1", eventRewardItem{ev599WeekdayRewards[wd], 1})
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, pkts...)
 		st.Ext.Ev599ClaimedDaily = true
 	}
-	if wantWeekday && !st.Ext.Ev599ClaimedWeekday && st.Ext.Ev599OnlineSec >= ev599WeekdayTargetSec {
-		wd := int(now.Weekday())
-		pkts, err := grantItem(fmt.Sprintf("ev599_weekday:%s", day), "us100-ev599-weekday-v1", eventRewardItem{ev599WeekdayRewards[wd], 1})
+	if wantExtra60m && !st.Ext.Ev599ClaimedWeekday && st.Ext.Ev599OnlineSec+ev599GraceSec >= ev599WeekdayTargetSec {
+		if st.Ext.Ev599OnlineSec < ev599WeekdayTargetSec {
+			st.Ext.Ev599OnlineSec = ev599WeekdayTargetSec
+		}
+		pkts, err := grantItem(fmt.Sprintf("ev599_weekday:%s", day), "us100-ev599-weekday-v1", ev599ExtraReward)
 		if err != nil {
 			return nil, err
 		}
@@ -1492,6 +1508,7 @@ func (w *worldSession) handleEv599AttendanceWarCommand(ctx context.Context, plai
 		return nil, err
 	}
 	st := w.loadEventUIState(now)
+	w.advanceOnlineEventTime(&st, now)
 	day := w.activityDay(now)
 	grantItem := func(eventKey, model string, item eventRewardItem) ([]outboundPacket, error) {
 		return w.grantActivityReward(ctx, eventKey, model, 0, item.Template, item.Count, 0, day, 0)
@@ -1501,7 +1518,7 @@ func (w *worldSession) handleEv599AttendanceWarCommand(ctx context.Context, plai
 		return nil, err
 	}
 	_ = w.saveEventUIState(st)
-	out = append(out, ev599StatusPacket(st.Ext))
+	out = append(out, ev599StatusPacket(st.Ext, now))
 	return out, nil
 }
 
@@ -1756,6 +1773,7 @@ func (w *worldSession) handleExtendedEventCommand(
 		return out, true, nil
 
 	case uint32(protocol.EventIDAttendanceWar): // 599
+		w.advanceOnlineEventTime(st, now)
 		kind := arg(1)
 		pkts, err := w.claimEv599Rewards(st, kind == 0 || kind == 1, kind == 0 || kind == 2, day, now, grantItem)
 		if err != nil {
@@ -1765,11 +1783,12 @@ func (w *worldSession) handleExtendedEventCommand(
 		_ = w.saveEventUIState(*st)
 		out = append(out,
 			outboundPacket{"event_599_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{arg(0), kind})},
-			ev599StatusPacket(st.Ext),
+			ev599StatusPacket(st.Ext, now),
 		)
 		return out, true, nil
 
 	case uint32(protocol.EventIDWeeklyTimeAttendance): // 620
+		w.advanceOnlineEventTime(st, now)
 		week := st.Ext.Ev620WeekKey
 		sub := arg(0)
 		stage := int(st.Ext.Ev620ClaimedWeeks)

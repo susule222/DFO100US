@@ -282,6 +282,9 @@ func countMaterialAvailable(bag inventory.Bag, acctMats map[uint32]uint32, templ
 	if inventory.IsAccountCubeOrSoul(template) && acctMats != nil {
 		total += uint64(acctMats[template])
 	}
+	if isAccountEventSpace2AItem(template) && bag.Space2A != nil {
+		total += uint64(bag.Space2A[template])
+	}
 	if total > 0xffffffff {
 		return 0xffffffff
 	}
@@ -321,6 +324,31 @@ func deductMaterialAvailable(
 			acctRem = acctHave
 		}
 	}
+	var space2ARem uint32
+	if isAccountEventSpace2AItem(template) && bag.Space2A != nil {
+		if s2aHave := bag.Space2A[template]; s2aHave > 0 && remNeed > 0 {
+			take := remNeed
+			if take > s2aHave {
+				take = s2aHave
+			}
+			nextMap := make(map[uint32]uint32, len(bag.Space2A))
+			for k, v := range bag.Space2A {
+				if v > 0 {
+					nextMap[k] = v
+				}
+			}
+			space2ARem = s2aHave - take
+			if space2ARem == 0 {
+				delete(nextMap, template)
+			} else {
+				nextMap[template] = space2ARem
+			}
+			bag.Space2A = nextMap
+			remNeed -= take
+		} else {
+			space2ARem = s2aHave
+		}
+	}
 	var bagRem uint32
 	var emptied []uint16
 	var ok bool
@@ -328,7 +356,7 @@ func deductMaterialAvailable(
 	if !ok {
 		return bag, 0, nil, false
 	}
-	totalRem := uint64(acctRem) + uint64(bagRem)
+	totalRem := uint64(acctRem) + uint64(space2ARem) + uint64(bagRem)
 	if totalRem > 0xffffffff {
 		totalRem = 0xffffffff
 	}
@@ -726,6 +754,21 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 				}
 				boughtSpace, boughtSlot = protocol.TalismanSpace, added[len(added)-1]
 				spaceRows = bag.TalismanRows()
+			case isAccountEventSpace2AItem(req.ItemTemplate):
+				if uint64(bag.Space2A[req.ItemTemplate])+uint64(req.Quantity) > 0xffffffff {
+					refuseCode = 10
+					return nil, nil, fmt.Errorf("space2a item %d overflow", req.ItemTemplate)
+				}
+				nextMap := make(map[uint32]uint32, len(bag.Space2A)+1)
+				for k, v := range bag.Space2A {
+					if v > 0 {
+						nextMap[k] = v
+					}
+				}
+				nextMap[req.ItemTemplate] += req.Quantity
+				bag.Space2A = nextMap
+				boughtSpace, boughtSlot = 0, 0
+				boughtRow = protocol.OrdinaryItem(0, req.ItemTemplate, nextMap[req.ItemTemplate])
 			case inventory.IsAccountCubeOrSoul(req.ItemTemplate):
 				if uint64(acctMats[req.ItemTemplate])+uint64(req.Quantity) > 0xffffffff {
 					refuseCode = 10

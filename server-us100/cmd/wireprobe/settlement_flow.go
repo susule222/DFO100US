@@ -107,16 +107,26 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 			}
 			w.cardPlan = &p
 		}
-		// Participant 0 receives the frozen card plan; AI party slots receive
-		// gold display rows so NOTI 35 renders cleanly for every party member.
+		// Participant 0 receives the frozen card plan; AI party slots mirror
+		// gold + item display rows so flipped AI cards render icons cleanly.
 		rewards.Cards[0] = []protocol.CardReward{{Template: 0, Amount: w.cardPlan.Gold}}
 		for _, it := range w.cardPlan.Items {
 			rewards.Cards[0] = append(rewards.Cards[0], protocol.CardReward{Template: it.Template, Amount: it.Amount})
 		}
-		if w.cardPlan.Gold > 0 {
-			memberCount := w.partyMemberCount()
-			for slot := 1; slot < memberCount && slot < len(rewards.Cards); slot++ {
-				rewards.Cards[slot] = []protocol.CardReward{{Template: 0, Amount: w.cardPlan.Gold}}
+		if memberCount := w.partyMemberCount(); memberCount > 1 {
+			aiCard := make([]protocol.CardReward, 0, 1+len(w.cardPlan.Items))
+			if w.cardPlan.Gold > 0 {
+				aiCard = append(aiCard, protocol.CardReward{Template: 0, Amount: w.cardPlan.Gold})
+			}
+			for _, it := range w.cardPlan.Items {
+				aiCard = append(aiCard, protocol.CardReward{Template: it.Template, Amount: it.Amount})
+			}
+			if len(aiCard) > 0 {
+				for slot := 1; slot < memberCount && slot < len(rewards.Cards); slot++ {
+					cp := make([]protocol.CardReward, len(aiCard))
+					copy(cp, aiCard)
+					rewards.Cards[slot] = cp
+				}
 			}
 		}
 		if len(w.cardPlan.PaidItems) > 0 {

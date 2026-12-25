@@ -3,6 +3,7 @@ package main
 import (
 	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
+	"dfolan/internal/loot"
 	"dfolan/internal/storage"
 	"encoding/binary"
 	"net"
@@ -488,4 +489,164 @@ func TestPartyP2PRelayRealClientsAndAI(t *testing.T) {
 		t.Fatalf("expected verbatim relayed pingA (%d bytes, slot 0), got %d bytes slot %d", len(pingA), n, buf[1])
 	}
 	_ = n
+}
+
+func TestPartyAIAutoFlipOnCardLayout(t *testing.T) {
+	hub := newWorldHub()
+	p1, _, _ := makeTestMPPlayer(hub, 501, 40, "SoloLead", 38, 0, 100, 200)
+	st := p1.aiState()
+	st.mu.Lock()
+	st.party = []uint16{20001, 20002}
+	st.inParty = true
+	st.mu.Unlock()
+
+	ds := &dungeon.Session{RunID: "ai-card-run-1", Loaded: true}
+	ds.Room.Boss = true
+	if !ds.CompletePassiveBossRoom() {
+		t.Fatal("expected passive boss room completion")
+	}
+	p1.activeDungeon = ds
+	p1.loot = &loot.Service{}
+	p1.resultSent = true
+	p1.cardScrolled = true
+	p1.cardPlan = &loot.CardPlan{
+		Run:          ds.RunID,
+		Gold:         50000,
+		GoldCardCost: 10000,
+		PaidItems:    []loot.CardItem{{Template: 104010674, Amount: 1}},
+	}
+
+	pkts, err := p1.cardStage(70, nil)
+	if err != nil {
+		t.Fatalf("cardStage(70): %v", err)
+	}
+	if len(pkts) != 2 {
+		t.Fatalf("expected ACK 70 + auto ACK 71 for AI party, got %d packets", len(pkts))
+	}
+	if pkts[0].Kind != 1 || pkts[0].ID != 70 {
+		t.Fatalf("expected first packet ACK 70, got %d/%d", pkts[0].Kind, pkts[0].ID)
+	}
+	if pkts[1].Kind != 1 || pkts[1].ID != 71 || pkts[1].Name != "card_ai_auto_select" {
+		t.Fatalf("expected second packet ACK 71 card_ai_auto_select, got %+v", pkts[1])
+	}
+	snap := pkts[1].Payload
+	off := 1
+	wantFree := [8]byte{255, 1, 2, 255, 255, 255, 255, 255}
+	wantPaid := [8]byte{255, 1, 2, 255, 255, 255, 255, 255}
+	for i := 0; i < 8; i++ {
+		fo, po, pc := snap[off], snap[off+1], snap[off+2]
+		off += 3 + int(pc)*8 + 1
+		if fo != wantFree[i] {
+			t.Fatalf("card %d freeOwner=%d want %d", i, fo, wantFree[i])
+		}
+		if po != wantPaid[i] {
+			t.Fatalf("card %d paidOwner=%d want %d", i, po, wantPaid[i])
+		}
+	}
+	if off != len(snap) {
+		t.Fatalf("snapshot parse len %d != %d", off, len(snap))
+	}
+
+	// Simulate player picking free card 0 and verify AI slots 1 & 2 stay flipped.
+	p1.cardReceipt = &loot.CardReceipt{Index: 0}
+	after := p1.cardSnapshot()
+	if after[1] != 0 {
+		t.Fatalf("expected player slot 0 on card 0, got %d", after[1])
+	}
+}
+
+func TestPartySharedCardSnapshotReservesPaidAfterFreePick(t *testing.T) {
+	hub := newWorldHub()
+	p1, _, _ := makeTestMPPlayer(hub, 601, 50, "LeadH", 38, 0, 100, 200)
+	p2, _, _ := makeTestMPPlayer(hub, 602, 51, "MateH", 38, 0, 100, 200)
+
+	inv := make([]byte, 7)
+	binary.LittleEndian.PutUint16(inv[0:2], p2.role.WireID)
+	inv[2] = protocol.PeerReqPartyInvite0
+	if _, err := p1.handlePeerRequest(inv); err != nil {
+		t.Fatalf("invite p2: %v", err)
+	}
+	acc := make([]byte, 7)
+	binary.LittleEndian.PutUint16(acc[0:2], p1.role.WireID)
+	acc[2] = protocol.PeerReqPartyInvite0
+	if _, err := p2.handlePeerResponse(acc); err != nil {
+		t.Fatalf("accept p2: %v", err)
+	}
+
+	// Fill slots 2 & 3 with AI teammates.
+	st := p1.aiState()
+	st.mu.Lock()
+	mgr := p1.ensureTownAILocked()
+	pop := mgr.EnsureAreaPopulationWithConfig(38, 0, 100, 200, nil, false, nil, p1.aiPolicy().Town)
+	st.mu.Unlock()
+	if len(pop) < 2 {
+		t.Fatalf("expected at least 2 town AI players, got %d", len(pop))
+	}
+	for i := 0; i < 2; i++ {
+		aiInv := make([]byte, 7)
+		binary.LittleEndian.PutUint16(aiInv[0:2], pop[i].ActorID)
+		aiInv[2] = protocol.PeerReqPartyInvite0
+		if _, err := p1.handlePeerRequest(aiInv); err != nil {
+			t.Fatalf("invite AI %d: %v", i, err)
+		}
+	}
+
+	snap, ok := hub.PartySnapshotOf(p1)
+	if !ok || len(snap.Members) != 4 {
+		t.Fatalf("expected 4 members (2 humans + 2 AI), got ok=%v len=%d", ok, len(snap.Members))
+	}
+
+	ds := &dungeon.Session{RunID: "mp-paid-reserve-1", Loaded: true}
+	ds.Room.Boss = true
+	p1.activeDungeon = ds
+	p1.cardPlan = &loot.CardPlan{
+		Run:          ds.RunID,
+		Gold:         50000,
+		GoldCardCost: 10000,
+		PaidItems:    []loot.CardItem{{Template: 104010674, Amount: 1}},
+	}
+	p2.cardPlan = p1.cardPlan
+	p1.partyStartDungeonRun(ds, nil)
+
+	parseSnap := func(t *testing.T, snap []byte) (freeOwners, paidOwners [8]byte) {
+		t.Helper()
+		off := 1
+		for i := 0; i < 8; i++ {
+			freeOwners[i] = snap[off]
+			paidOwners[i] = snap[off+1]
+			pc := snap[off+2]
+			off += 3 + int(pc)*8 + 1
+		}
+		if off != len(snap) {
+			t.Fatalf("snapshot parse len %d != %d", off, len(snap))
+		}
+		return freeOwners, paidOwners
+	}
+
+	// Before any human picks, slots 0 & 1 are reserved on both free and paid rows; AI takes cards 2 & 3.
+	before, err := p1.partySharedCardSnapshot(-1, -1, false, nil)
+	if err != nil {
+		t.Fatalf("partySharedCardSnapshot before: %v", err)
+	}
+	bf, bp := parseSnap(t, before)
+	wantPre := [8]byte{255, 255, 2, 3, 255, 255, 255, 255}
+	if bf != wantPre || bp != wantPre {
+		t.Fatalf("before pick got free=%v paid=%v, want %v", bf, bp, wantPre)
+	}
+
+	// Record p1 picking free card 0 with NO paid pick yet.
+	p1.partyRecordCardPick(0, 0, nil, false)
+	after, err := p1.partySharedCardSnapshot(0, -1, false, nil)
+	if err != nil {
+		t.Fatalf("partySharedCardSnapshot after free pick: %v", err)
+	}
+	af, ap := parseSnap(t, after)
+	wantFree := [8]byte{0, 255, 2, 3, 255, 255, 255, 255}
+	wantPaid := [8]byte{255, 255, 2, 3, 255, 255, 255, 255}
+	if af != wantFree {
+		t.Fatalf("after free pick got free=%v, want %v", af, wantFree)
+	}
+	if ap != wantPaid {
+		t.Fatalf("after free pick got paid=%v, want %v (AI must not claim reserved paid card)", ap, wantPaid)
+	}
 }

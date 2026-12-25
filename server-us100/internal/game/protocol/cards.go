@@ -68,14 +68,21 @@ func CardSelectedWithPaidRewards(freeIndex, paidIndex int, neoExtra bool, paidRe
 }
 
 // CardSelectedParty encodes the 8-card CMD 71 snapshot for 1..4 party members.
-// When memberCount > 1 and freeIndex >= 0, AI teammates (slots 1..memberCount-1)
-// are assigned sequentially to the remaining unpicked cards in 0..3 so the
-// party result screen flips AI cards immediately without waiting for peers.
+// When memberCount > 1, AI teammates (slots 1..memberCount-1) are assigned
+// sequentially to unpicked cards in 0..3 (skipping freeIndex if >= 0, else
+// reserving card 0 for the local player).
 func CardSelectedParty(freeIndex, paidIndex, memberCount int, neoExtra bool, paidRewards []CardReward) ([]byte, error) {
+	return CardSelectedPartyFull(freeIndex, paidIndex, memberCount, neoExtra, paidRewards, nil)
+}
+
+// CardSelectedPartyFull encodes the 8-card ACK 71 snapshot for 1..4 party members,
+// assigning both top-row free cards and (when aiPaidRewards is non-empty) bottom-row
+// gold cards for AI teammate slots 1..memberCount-1 without clobbering player slot 0.
+func CardSelectedPartyFull(freeIndex, paidIndex, memberCount int, neoExtra bool, playerPaidRewards, aiPaidRewards []CardReward) ([]byte, error) {
 	if freeIndex < -1 || freeIndex > 3 || paidIndex < -1 || paidIndex > 3 {
 		return nil, fmt.Errorf("invalid selected card")
 	}
-	if len(paidRewards) > 255 {
+	if len(playerPaidRewards) > 255 || len(aiPaidRewards) > 255 {
 		return nil, fmt.Errorf("too many paid card rewards")
 	}
 	if memberCount < 1 {
@@ -85,45 +92,53 @@ func CardSelectedParty(freeIndex, paidIndex, memberCount int, neoExtra bool, pai
 		memberCount = 4
 	}
 	var freeOwners [8]byte
-	for i := range freeOwners {
+	var paidOwners [8]byte
+	var neoExtras [8]bool
+	var allPaid [8][]CardReward
+	for i := 0; i < 8; i++ {
 		freeOwners[i] = 255
+		paidOwners[i] = 255
 	}
 	if freeIndex >= 0 {
 		freeOwners[freeIndex] = 0
+		if neoExtra {
+			neoExtras[0] = true
+		}
+	}
+	if memberCount > 1 {
+		reservedFree := freeIndex
+		if reservedFree < 0 {
+			reservedFree = 0
+		}
 		nextOwner := byte(1)
 		for card := 0; card < 4 && int(nextOwner) < memberCount; card++ {
-			if card == freeIndex {
+			if card == reservedFree {
 				continue
 			}
 			freeOwners[card] = nextOwner
 			nextOwner++
 		}
 	}
-	p := make([]byte, 0, 33+len(paidRewards)*8)
-	p = append(p, 1)
-	for i := 0; i < 8; i++ {
-		freeOwner := freeOwners[i]
-		paidOwner := byte(255)
-		if i == paidIndex {
-			paidOwner = 0
-		}
-		extra := byte(0)
-		if neoExtra && freeIndex >= 0 && i == 0 {
-			extra = 1
-		}
-		var paidCount byte
-		if i == paidIndex && len(paidRewards) > 0 {
-			paidCount = byte(len(paidRewards))
-		}
-		p = append(p, freeOwner, paidOwner, paidCount)
-		if paidCount > 0 {
-			for _, rw := range paidRewards {
-				p = add32(add32(p, rw.Template), rw.Amount)
-			}
-		}
-		p = append(p, extra)
+	if paidIndex >= 0 {
+		paidOwners[paidIndex] = 0
+		allPaid[paidIndex] = playerPaidRewards
 	}
-	return p, nil
+	if memberCount > 1 && len(aiPaidRewards) > 0 {
+		reservedPaid := paidIndex
+		if reservedPaid < 0 {
+			reservedPaid = 0
+		}
+		nextOwner := byte(1)
+		for card := 0; card < 4 && int(nextOwner) < memberCount; card++ {
+			if card == reservedPaid {
+				continue
+			}
+			paidOwners[card] = nextOwner
+			allPaid[card] = aiPaidRewards
+			nextOwner++
+		}
+	}
+	return CardSelectedPartyMulti(freeOwners, paidOwners, neoExtras, allPaid)
 }
 
 // CardSelectedPartyMulti encodes the 8-card ACK 71 snapshot when multiple real

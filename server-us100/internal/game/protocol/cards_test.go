@@ -95,4 +95,43 @@ func TestPartyCardLayoutAndSelection(t *testing.T) {
 			t.Fatalf("card %d freeOwner=%d want %d", i, got, wantOwners[i])
 		}
 	}
+
+	// Before human picks (freeIndex == -1), AI slots 1 and 2 must already pick cards 1 and 2, leaving card 0 open (255).
+	pre, err := CardSelectedParty(-1, -1, 3, false, nil)
+	if err != nil {
+		t.Fatalf("CardSelectedParty pre-pick: %v", err)
+	}
+	wantPre := [8]byte{255, 1, 2, 255, 255, 255, 255, 255}
+	for i := 0; i < 8; i++ {
+		if pre[1+i*4] != wantPre[i] {
+			t.Fatalf("pre-pick card %d freeOwner=%d want %d", i, pre[1+i*4], wantPre[i])
+		}
+	}
+
+	// CardSelectedPartyFull assigns both free and bottom-row gold cards for AI slots 1 and 2 without clobbering slot 0.
+	pRewards := []CardReward{{Template: 0, Amount: 0}, {Template: 1001, Amount: 1}}
+	aiRewards := []CardReward{{Template: 0, Amount: 0}, {Template: 2002, Amount: 1}}
+	full, err := CardSelectedPartyFull(0, 0, 3, true, pRewards, aiRewards)
+	if err != nil {
+		t.Fatalf("CardSelectedPartyFull: %v", err)
+	}
+	off := 1
+	wantFree := [8]byte{0, 1, 2, 255, 255, 255, 255, 255}
+	wantPaid := [8]byte{0, 1, 2, 255, 255, 255, 255, 255}
+	for i := 0; i < 8; i++ {
+		fo, po, pc := full[off], full[off+1], full[off+2]
+		off += 3 + int(pc)*8 + 1
+		if fo != wantFree[i] {
+			t.Fatalf("full card %d freeOwner=%d want %d", i, fo, wantFree[i])
+		}
+		if po != wantPaid[i] {
+			t.Fatalf("full card %d paidOwner=%d want %d", i, po, wantPaid[i])
+		}
+		if i < 3 && pc != 2 {
+			t.Fatalf("full card %d paidCount=%d want 2", i, pc)
+		}
+	}
+	if off != len(full) {
+		t.Fatalf("full snapshot length mismatch: parsed %d len %d", off, len(full))
+	}
 }

@@ -27,6 +27,24 @@ func (w *worldSession) cardsReady() error {
 	}
 	return nil
 }
+func (w *worldSession) aiPaidCardRewards() []protocol.CardReward {
+	if w == nil || w.cardPlan == nil {
+		return nil
+	}
+	if len(w.cardPlan.PaidItems) == 0 && w.cardPlan.GoldCardCost == 0 {
+		return nil
+	}
+	if len(w.cardPlan.PaidItems) > 0 {
+		out := make([]protocol.CardReward, 0, 1+len(w.cardPlan.PaidItems))
+		out = append(out, protocol.CardReward{Template: 0, Amount: 0})
+		for _, it := range w.cardPlan.PaidItems {
+			out = append(out, protocol.CardReward{Template: it.Template, Amount: it.Amount})
+		}
+		return out
+	}
+	return []protocol.CardReward{{Template: 0, Amount: w.cardPlan.Gold}}
+}
+
 func (w *worldSession) cardSnapshot() []byte {
 	freeIndex := -1
 	if w.cardReceipt != nil {
@@ -50,7 +68,11 @@ func (w *worldSession) cardSnapshot() []byte {
 			return p
 		}
 	}
-	p, _ := protocol.CardSelectedParty(freeIndex, paidIndex, w.partyMemberCount(), neoExtra, paidRewards)
+	var aiPaid []protocol.CardReward
+	if w.hasAIParty() {
+		aiPaid = w.aiPaidCardRewards()
+	}
+	p, _ := protocol.CardSelectedPartyFull(freeIndex, paidIndex, w.partyMemberCount(), neoExtra, paidRewards, aiPaid)
 	return p
 }
 func (w *worldSession) cardStage(id uint16, p []byte) ([]outboundPacket, error) {
@@ -66,7 +88,11 @@ func (w *worldSession) cardStage(id uint16, p []byte) ([]outboundPacket, error) 
 	if id != 70 || !w.cardScrolled {
 		return nil, fmt.Errorf("card layout before scroll")
 	}
-	return []outboundPacket{{"card_layout_ack", 1, 70, protocol.CardLayoutForParty(w.partyMemberCount())}}, nil
+	out := []outboundPacket{{"card_layout_ack", 1, 70, protocol.CardLayoutForParty(w.partyMemberCount())}}
+	if w.hasAIParty() {
+		out = append(out, outboundPacket{"card_ai_auto_select", 1, 71, w.cardSnapshot()})
+	}
+	return out, nil
 }
 func cardItemRow(it inventory.BagItem) [protocol.CurrentItemRecordSize]byte {
 	row := protocol.OrdinaryItem(it.Slot, it.Template, it.Amount)

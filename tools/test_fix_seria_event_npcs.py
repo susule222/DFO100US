@@ -33,8 +33,8 @@ class TestFixSeriaEventNPCs(unittest.TestCase):
         ]
         raw = b''.join(struct.pack('<Bi', t['type'], t['value']) for t in tokens)
         patched, changed = mod.patch_gate_seria_map_bytes(raw, tokens)
-        self.assertEqual(changed, [22, 100000827, 500000169, 100000592, 100001505])
-        self.assertEqual(len(patched), len(raw) + 4 * 25)
+        self.assertEqual(changed, [22, 100000827, 500000169, 100000592, 100001505, 100001526])
+        self.assertEqual(len(patched), len(raw) + 5 * 25)
         # Verify NPC 22 relocated in-place to (350, 185)
         self.assertEqual(struct.unpack_from('<Bi', patched, 13 * 5), (0, 350))
         self.assertEqual(struct.unpack_from('<Bi', patched, 14 * 5), (0, 185))
@@ -94,6 +94,14 @@ class TestFixSeriaEventNPCs(unittest.TestCase):
         raw = overlay.encode('utf-16-le') + b'\x00\x00\x00\x00'
         parsed = mod.parse_uv_str_utf16(raw)
         self.assertEqual(parsed, mod.ETC_STRING_PATCHES)
+
+    def test_ui_string_patches_common_event_00(self):
+        self.assertIn(mod.UI_STR_ENTRY, mod.TARGET_ENTRIES)
+        self.assertEqual(mod.UI_STRING_PATCHES.get('common_event_00'), '额外')
+        overlay = mod.render_uv_str_overlay(mod.UI_STRING_PATCHES)
+        raw = overlay.encode('utf-16-le') + b'\x00\x00\x00\x00'
+        parsed = mod.parse_uv_str_utf16(raw)
+        self.assertEqual(parsed, mod.UI_STRING_PATCHES)
 
 
 if __name__ == '__main__':

@@ -115,7 +115,7 @@ func TestDecreaseDurabilityFlow(t *testing.T) {
 	bag := inventory.Bag{
 		Version: "ordinary-bag-v1",
 		Worn: []inventory.BagEquipment{
-			{Slot: 12, Template: 101010938, Durability: 1, RentalUntil: 1798173456},
+			{Slot: 12, Template: 101010938, Durability: 1, RentalUntil: 9999999999},
 			{Slot: 13, Template: 100332587, Durability: 0},
 			{Slot: 14, Template: 100080927, Durability: 40},
 		},

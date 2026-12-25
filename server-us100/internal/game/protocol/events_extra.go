@@ -26,13 +26,14 @@ const (
 	EventIDJobSupport            uint16 = 852
 	EventIDDnf17thBirthday       uint16 = 878
 
-	CmdEv320DailyGift   uint16 = 1405 // 0x57d
-	CmdEv514Valentine   uint16 = 1964 // 0x7ac
+	CmdEv320DailyGift     uint16 = 1405 // 0x57d
+	CmdEv514Valentine     uint16 = 1964 // 0x7ac
 	CmdEv599AttendanceWar uint16 = 1970 // 0x7b2
 
 	NotiVariousBuffAdd     uint16 = 473  // 0x1d9 (0x14300f9d0)
 	NotiVariousBuffRemove  uint16 = 474  // 0x1da (0x1430102e0)
 	NotiEv320DailyGift     uint16 = 1340 // 0x53c
+	NotiEv413FriendInfo    uint16 = 1610 // 0x64a (0x1415f0bc0)
 	NotiEv502NewbieParty   uint16 = 1872 // 0x750 (0x140c5e8b0)
 	NotiEv511MusicStatus   uint16 = 2132
 	NotiEv511MusicSchedule uint16 = 2133
@@ -86,14 +87,15 @@ func VariousBuffRemove(buffIndices []uint32) []byte {
 
 // Ev511MusicFestivalStatus encodes NOTI 2132 (20 bytes, 0x1405393b0).
 // Field layout mapped to Event511 (+0x1a0..+0x1b4 & music schedule):
-//   [0:2]   int16  step (preparation progress 0..20; >=15 unlocks Lv2 buffs)
-//   [2:4]   int16  selectedBuff (active daily buff slot 0 or 1..14)
-//   [4:8]   uint32 usedBuffMask (weekly bitmask of selected buff slots, bit slot)
-//   [8]     uint8  encoreRight (1 = Encore weekly reset enabled)
-//   [9:11]  int16  buffUseCount (dungeon runs used on cooldown buff, 0..30)
-//   [11]    uint8  musicState (1 = active)
-//   [12:16] uint32 serverTime
-//   [16:20] uint32 curTime
+//
+//	[0:2]   int16  step (preparation progress 0..20; >=15 unlocks Lv2 buffs)
+//	[2:4]   int16  selectedBuff (active daily buff slot 0 or 1..14)
+//	[4:8]   uint32 usedBuffMask (weekly bitmask of selected buff slots, bit slot)
+//	[8]     uint8  encoreRight (1 = Encore weekly reset enabled)
+//	[9:11]  int16  buffUseCount (dungeon runs used on cooldown buff, 0..30)
+//	[11]    uint8  musicState (1 = active)
+//	[12:16] uint32 serverTime
+//	[16:20] uint32 curTime
 func Ev511MusicFestivalStatus(step, selectedBuff int16, usedBuffMask uint32, encoreRight byte, buffUseCount int16, musicState byte, serverTime, curTime uint32) []byte {
 	p := make([]byte, 20)
 	binary.LittleEndian.PutUint16(p[0:2], uint16(step))
@@ -212,11 +214,12 @@ func Ev599AttendanceWarStatus(dailyProgress, onlineSec uint32, claimedDaily, cla
 
 // Ev615JarShopStatus encodes NOTI 2151 (28 bytes, 0x1404dd050).
 // Layout copied into Event615 +0xf8..+0x114:
-//   [0:16]  [4]uint32 jarDrawnMask (Jar 0 unlimited stays 0; Jars 1..3 bitmask of drawn item indices)
-//   [16]    uint8     dailyFreeUsed (0=free draw available, 1=used)
-//   [17:20]           3 zero pad bytes
-//   [20:24] uint32    totalDraws (paid draw count for 5/15/30/45/60 milestones)
-//   [24:28] uint32    milestoneMask (bit 0..4 = milestone claimed)
+//
+//	[0:16]  [4]uint32 jarDrawnMask (Jar 0 unlimited stays 0; Jars 1..3 bitmask of drawn item indices)
+//	[16]    uint8     dailyFreeUsed (0=free draw available, 1=used)
+//	[17:20]           3 zero pad bytes
+//	[20:24] uint32    totalDraws (paid draw count for 5/15/30/45/60 milestones)
+//	[24:28] uint32    milestoneMask (bit 0..4 = milestone claimed)
 func Ev615JarShopStatus(jarDrawnMask [4]uint32, dailyFreeUsed bool, totalDraws, milestoneMask uint32) []byte {
 	p := make([]byte, 28)
 	for i := 0; i < 4; i++ {
@@ -242,6 +245,21 @@ func Ev878Birthday17thStatus(header uint32, progress [20]uint32, claimed [20]boo
 			p[off+4] = 1
 		}
 	}
+	return p
+}
+
+// Ev413FriendInfo encodes NOTI 1610 (16 bytes, 0x64a, handler 0x1415f0bc0):
+//
+//	[0:4]   uint32 val0 (stored at obj+0x20)
+//	[4:8]   uint32 val1 (stored at obj+0x28)
+//	[8:12]  int32  cap0 (stored at obj+0x24; -1 keeps current/default)
+//	[12:16] int32  cap1 (stored at obj+0x2c; -1 keeps script default 20/50)
+func Ev413FriendInfo(val0, val1 uint32, cap0, cap1 int32) []byte {
+	p := make([]byte, 16)
+	binary.LittleEndian.PutUint32(p[0:4], val0)
+	binary.LittleEndian.PutUint32(p[4:8], val1)
+	binary.LittleEndian.PutUint32(p[8:12], uint32(cap0))
+	binary.LittleEndian.PutUint32(p[12:16], uint32(cap1))
 	return p
 }
 

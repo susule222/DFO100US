@@ -4623,6 +4623,9 @@ static void install_panel_fill(void)
 #define UAP_FN_INIT_INP_BIND_RVA   0x3D07B50
 
 #define UAP_FN_SKILL_GET_MAX_RVA   0x3EDE1B0
+#define UAP_FN_SKILL_LEARN_LV_RVA  0x3EDE000
+#define UAP_FN_SKILL_IS_AWAK_RVA   0x3EE83C0
+#define UAP_FN_SKILL_GET_LV_RVA    0x3EDA290
 #define UAP_FN_SKILL_SET_LV_RVA    0x3EF0C00
 #define UAP_FN_SM_GET_SKILL_RVA    0x3EF8C80
 #define UAP_FN_SM_GET_EFF_SK_RVA   0x3EF8B80
@@ -4679,6 +4682,9 @@ typedef void (__fastcall *uap_init_inp_bind_fn)(void *ch, void *inp, unsigned ch
 typedef void (__fastcall *uap_charac_set_inp_fn)(void *ch, void *inp);
 
 typedef int (__fastcall *uap_skill_get_max_fn)(void *skill);
+typedef int (__fastcall *uap_skill_learn_lv_fn)(void *skill, void *ch, int charac_lv);
+typedef unsigned char (__fastcall *uap_skill_bool_fn)(void *skill);
+typedef int (__fastcall *uap_skill_get_lv_fn)(void *skill, int tab);
 typedef void (__fastcall *uap_skill_set_lv_fn)(void *skill, int tab, int lv);
 typedef void *(__fastcall *uap_sm_get_skill_fn)(void *sm, int skill_id);
 typedef const BYTE *(__fastcall *uap_skill_enc_id_fn)(void *skill);
@@ -4751,6 +4757,7 @@ typedef struct {
     int                party_slot;
     int                job;
     int                growtype;
+    int                second_grow;
     int                level;
     void              *ch;
     void              *pm;
@@ -4765,6 +4772,7 @@ typedef struct {
     int                vkey_count;
     int                off_skills[UAP_MAX_SKILLS];
     int                off_count;
+    int                sub_skill_count;
     int                next_skill_cursor;
     DWORD              last_skill_tick;
     DWORD              last_atk_tick;
@@ -5011,11 +5019,27 @@ static int uap_is_ai_party_slot(int pslot)
     return 0;
 }
 
-static int uap_has_active_ai(void)
+static int uap_party_slot_is_ai_live(int pslot)
 {
-    for (int i = 0; i < UAP_MAX_SLOTS; i++) {
-        if (g_uap_slots[i].active) {
-            return 1;
+    if (pslot < 0 || pslot >= 8) {
+        return 0;
+    }
+    if (uap_is_ai_party_slot(pslot)) {
+        return 1;
+    }
+    if (g_uap_in_dungeon == 0 && g_uap_exe != NULL) {
+        __try {
+            void *party = *(void **)(g_uap_exe + UAP_GLOBAL_PARTY_RVA);
+            void *local_pm = uap_get_local_pm();
+            if (party != NULL) {
+                uap_party_get_mem_fn fn_get = (uap_party_get_mem_fn)(g_uap_exe + UAP_FN_PARTY_GET_MEM_RVA);
+                void *pm = fn_get(party, pslot);
+                if (pm != NULL && pm != local_pm && uap_pm_is_ai(pm)) {
+                    return 1;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return 0;
         }
     }
     return 0;
@@ -5035,7 +5059,7 @@ static unsigned char __fastcall hook_uap_obj_is_my_control(void *obj)
     if (owner_slot == my_slot) {
         return 1;
     }
-    if (g_uap_in_dungeon != 0 && uap_is_ai_party_slot(owner_slot)) {
+    if (uap_party_slot_is_ai_live(owner_slot)) {
         return 1;
     }
     return 0;
@@ -5097,46 +5121,104 @@ static void uap_scale_and_collect_skills(uap_slot_t *s, void *ch)
     uap_sm_get_skill_fn fn_sm_get = (uap_sm_get_skill_fn)(g_uap_exe + UAP_FN_SM_GET_SKILL_RVA);
     uap_vtbl_get_skill_fn fn_get_sk = (uap_vtbl_get_skill_fn)vt[0x1DB0 / sizeof(void *)];
     uap_skill_get_max_fn fn_max = (uap_skill_get_max_fn)(g_uap_exe + UAP_FN_SKILL_GET_MAX_RVA);
+    uap_skill_learn_lv_fn fn_learn_lv = (uap_skill_learn_lv_fn)(g_uap_exe + UAP_FN_SKILL_LEARN_LV_RVA);
+    uap_skill_bool_fn fn_is_awak = (uap_skill_bool_fn)(g_uap_exe + UAP_FN_SKILL_IS_AWAK_RVA);
     uap_skill_set_lv_fn fn_set = (uap_skill_set_lv_fn)(g_uap_exe + UAP_FN_SKILL_SET_LV_RVA);
-    uap_skill_is_active_fn fn_is_active = (uap_skill_is_active_fn)(g_uap_exe + UAP_FN_SKILL_IS_ACTIVE_RVA);
     uap_skill_set_1b88_fn fn_set_1b88 = (uap_skill_set_1b88_fn)(g_uap_exe + UAP_FN_SKILL_SET_1B88_RVA);
     int lv = (s->level > 0 && s->level <= 200) ? s->level : 50;
+    int grow = s->growtype;
+    int sub_ids[UAP_MAX_SKILLS];
+    int base_ids[UAP_MAX_SKILLS];
+    int sub_cnt = 0;
+    int base_cnt = 0;
+
     s->off_count = 0;
+    s->sub_skill_count = 0;
     s->next_skill_cursor = 0;
 
-    for (int id = 1; id <= 511; id++) {
+    // Scan combat/class skill IDs 1..499 (exclude system tag skills >= 500 like tagin/tagout).
+    for (int id = 1; id < 500; id++) {
         void *sk = fn_get_sk(ch, id, 0);
         if (sk == NULL) {
             continue;
         }
-        int max_lv = fn_max(sk);
-        if (max_lv <= 0) {
+        // Native learnability check (0x143EDE000): validates required level, growtype,
+        // second_growtype/awakening tier, and per-level scaling so foreign-subclass skills
+        // (e.g. DW 0x82 on Swift Master) return 0 and are never touched.
+        int want_lv = fn_learn_lv(sk, ch, lv);
+        if (want_lv <= 0) {
+            int raw_max = fn_max(sk);
+            if (raw_max > 0) {
+                int req_lv = uap_decrypt_read((const BYTE *)sk + 0x1F8);
+                if (req_lv <= lv || req_lv > 200) {
+                    want_lv = (raw_max <= 1) ? 1 : ((raw_max * lv + 99) / 100);
+                    if (want_lv < 1) want_lv = 1;
+                    if (want_lv > raw_max) want_lv = raw_max;
+                }
+            }
+        }
+        if (want_lv <= 0) {
             continue;
         }
-        if (max_lv > 60) {
-            max_lv = 60;
+        if (want_lv > 60) {
+            want_lv = 60;
         }
-        int want_lv = (max_lv <= 1) ? 1 : ((max_lv * lv + 99) / 100);
-        if (want_lv < 1) want_lv = 1;
-        if (want_lv > max_lv) want_lv = max_lv;
+        // True skill type at [sk + 0x270] (CSkillData + 0x120): 0 = [active], 1 = [passive].
+        int sk_type = uap_decrypt_read((const BYTE *)sk + 0x270);
+        // Set both tab 0 and tab 1 for all verified own-class skills (active + passives).
         fn_set(sk, 0, want_lv);
         fn_set(sk, 1, want_lv);
 
-        if (id != UAP_SKILL_QUICK_REBOUND && id != UAP_SKILL_BACKSTEP &&
-            fn_is_active(sk) != 0 && ((BYTE *)sk)[0x1D5D] != 0 &&
-            (sm == NULL || fn_sm_get(sm, id) != NULL) &&
-            s->off_count < UAP_MAX_SKILLS) {
-            fn_set_1b88(sk, 1);
-            s->off_skills[s->off_count++] = id;
+        if (id == UAP_SKILL_QUICK_REBOUND || id == UAP_SKILL_BACKSTEP || id == 175 || id == 190) {
+            continue;
+        }
+        if (sk_type != 0 || ((BYTE *)sk)[0x1D5D] == 0) {
+            continue;
+        }
+        if (sm != NULL && fn_sm_get(sm, id) == NULL) {
+            continue;
+        }
+        fn_set_1b88(sk, 1);
+        int is_awak = (int)fn_is_awak(sk);
+        int base_max = uap_decrypt_read((const BYTE *)sk + 0x2B0);
+        if (is_awak != 0 || (grow > 0 && base_max == 0)) {
+            if (sub_cnt < UAP_MAX_SKILLS) {
+                sub_ids[sub_cnt++] = id;
+            }
+        } else {
+            if (base_cnt < UAP_MAX_SKILLS) {
+                base_ids[base_cnt++] = id;
+            }
         }
     }
+
+    // Prioritize subclass & awakening skills (higher-tier first), then base-class actives.
+    for (int i = sub_cnt - 1; i >= 0 && s->off_count < UAP_MAX_SKILLS; i--) {
+        s->off_skills[s->off_count++] = sub_ids[i];
+    }
+    s->sub_skill_count = s->off_count;
+    for (int i = 0; i < base_cnt && s->off_count < UAP_MAX_SKILLS; i++) {
+        s->off_skills[s->off_count++] = base_ids[i];
+    }
+
+    // Safety fallback only if no skills matched above (e.g. unusual unadvanced character).
     if (s->off_count == 0) {
-        for (int id = 1; id <= 511; id++) {
-            if (id == UAP_SKILL_QUICK_REBOUND || id == UAP_SKILL_BACKSTEP) {
+        for (int id = 1; id < 500; id++) {
+            if (id == UAP_SKILL_QUICK_REBOUND || id == UAP_SKILL_BACKSTEP || id == 175 || id == 190) {
                 continue;
             }
             void *sk = fn_get_sk(ch, id, 0);
-            if (sk == NULL || fn_is_active(sk) == 0 || ((BYTE *)sk)[0x1D5D] == 0) {
+            if (sk == NULL) {
+                continue;
+            }
+            int sk_type = uap_decrypt_read((const BYTE *)sk + 0x270);
+            if (sk_type != 0 || ((BYTE *)sk)[0x1D5D] == 0) {
+                continue;
+            }
+            if (grow > 0 && fn_max(sk) <= 0) {
+                continue;
+            }
+            if (sm != NULL && fn_sm_get(sm, id) == NULL) {
                 continue;
             }
             fn_set(sk, 0, 1);
@@ -5147,11 +5229,19 @@ static void uap_scale_and_collect_skills(uap_slot_t *s, void *ch)
             }
         }
     }
+
+    // Ensure Quick Rebound (46 / 190) and Backstep (169) are leveled on both tabs.
     void *qr = fn_get_sk(ch, UAP_SKILL_QUICK_REBOUND, 0);
     if (qr != NULL) {
         fn_set(qr, 0, 1);
         fn_set(qr, 1, 1);
         fn_set_1b88(qr, 1);
+    }
+    void *qr190 = fn_get_sk(ch, 190, 0);
+    if (qr190 != NULL) {
+        fn_set(qr190, 0, 1);
+        fn_set(qr190, 1, 1);
+        fn_set_1b88(qr190, 1);
     }
     void *bs = fn_get_sk(ch, UAP_SKILL_BACKSTEP, 0);
     if (bs != NULL) {
@@ -5290,6 +5380,7 @@ static void uap_sync_dungeon_party(void *stage, void *cur_map)
             s->cur_map = cur_map;
             s->job = ((uap_vtbl_get_state_fn)vt[0x10B8 / sizeof(void *)])(ch);
             s->growtype = ((uap_vtbl_get_state_fn)vt[0x10C8 / sizeof(void *)])(ch);
+            s->second_grow = *(int *)((BYTE *)ch + 0x6FB8);
             s->level = uap_decrypt_read((const BYTE *)pm + 0xD8 + 0x18);
             if (s->level <= 0 || s->level > 200) {
                 s->level = 50;
@@ -5323,6 +5414,19 @@ static void uap_sync_dungeon_party(void *stage, void *cur_map)
             if (need_init) {
                 uap_scale_and_collect_skills(s, ch);
                 ((uap_vtbl_rebuild_fn)vt[0x1BB0 / sizeof(void *)])(ch, 1);
+                // Ensure tab 1 levels survived RebuildStats.
+                {
+                    uap_vtbl_get_skill_fn fn_get_sk = (uap_vtbl_get_skill_fn)vt[0x1DB0 / sizeof(void *)];
+                    uap_skill_get_lv_fn fn_get_lv = (uap_skill_get_lv_fn)(g_uap_exe + UAP_FN_SKILL_GET_LV_RVA);
+                    uap_skill_set_lv_fn fn_set = (uap_skill_set_lv_fn)(g_uap_exe + UAP_FN_SKILL_SET_LV_RVA);
+                    for (int k = 0; k < s->off_count; k++) {
+                        void *sk = fn_get_sk(ch, s->off_skills[k], 0);
+                        if (sk != NULL && fn_get_lv(sk, 1) <= 0) {
+                            int lv0 = fn_get_lv(sk, 0);
+                            fn_set(sk, 1, (lv0 > 0) ? lv0 : 1);
+                        }
+                    }
+                }
                 __int64 max_hp = ((uap_vtbl_get_hp_fn)vt[0x0AF8 / sizeof(void *)])(ch);
                 if (max_hp > 0) {
                     ((uap_vtbl_set_hp_fn)vt[0x0AE8 / sizeof(void *)])(ch, max_hp, 0, 1);
@@ -5332,8 +5436,16 @@ static void uap_sync_dungeon_party(void *stage, void *cur_map)
                     ((uap_vtbl_set_mp_fn)vt[0x12B8 / sizeof(void *)])(ch, max_mp, 1);
                 }
                 s->log_budget = 8;
-                uap_log("uap: init slot=%d pslot=%d ch=%p job=%d grow=%d lv=%d hp=%lld mp=%d skills=%d inp=%p\n",
-                        active_count, pslot, ch, s->job, s->growtype, s->level, (long long)max_hp, max_mp, s->off_count, s->cinput);
+                uap_log("uap: init slot=%d pslot=%d ch=%p job=%d grow=%d sec=%d lv=%d hp=%lld mp=%d skills=%d(sub=%d) first=[%d,%d,%d,%d,%d,%d] inp=%p\n",
+                        active_count, pslot, ch, s->job, s->growtype, s->second_grow, s->level, (long long)max_hp, max_mp,
+                        s->off_count, s->sub_skill_count,
+                        s->off_count > 0 ? s->off_skills[0] : 0,
+                        s->off_count > 1 ? s->off_skills[1] : 0,
+                        s->off_count > 2 ? s->off_skills[2] : 0,
+                        s->off_count > 3 ? s->off_skills[3] : 0,
+                        s->off_count > 4 ? s->off_skills[4] : 0,
+                        s->off_count > 5 ? s->off_skills[5] : 0,
+                        s->cinput);
             }
             uap_ensure_walk_enabled(ch);
             active_count++;
@@ -5502,7 +5614,8 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
     // Busy-state guards: never move, flip facing, or overlap casts mid-animation.
     if (state == UAP_STATE_DOWN) {
         if ((now - s->last_qr_tick) >= 1200) {
-            if (uap_try_queue_skill(ch, UAP_SKILL_QUICK_REBOUND, 1, NULL, NULL, NULL, NULL)) {
+            if (uap_try_queue_skill(ch, UAP_SKILL_QUICK_REBOUND, 1, NULL, NULL, NULL, NULL) ||
+                uap_try_queue_skill(ch, 190, 1, NULL, NULL, NULL, NULL)) {
                 s->last_qr_tick = now;
             }
         }
@@ -5806,26 +5919,43 @@ static unsigned char __fastcall hook_uap_party_is_all_synced(void *party, int ma
     if (party == NULL) {
         return 1;
     }
-    if (InterlockedCompareExchange(&g_uap_in_dungeon, 0, 0) == 0 || !uap_has_active_ai()) {
-        return g_uap_orig_party_sync(party, max_retries);
-    }
+    int ai_count = 0;
+    int human_count = 0;
+    int ai_mask = 0;
     __try {
+        void *local_pm = uap_get_local_pm();
+        uap_party_get_mem_fn fn_get = (uap_party_get_mem_fn)(g_uap_exe + UAP_FN_PARTY_GET_MEM_RVA);
+        for (int pslot = 0; pslot < 4; pslot++) {
+            void *pm = fn_get(party, pslot);
+            if (pm == NULL || pm == local_pm) {
+                continue;
+            }
+            if (uap_pm_is_ai(pm)) {
+                ai_mask |= (1 << pslot);
+                ai_count++;
+            } else {
+                human_count++;
+            }
+        }
+        if (ai_count == 0) {
+            return g_uap_orig_party_sync(party, max_retries);
+        }
         int my_slot = ((uap_party_my_slot_fn)(g_uap_exe + UAP_FN_PARTY_MY_SLOT_RVA))(party);
         if (my_slot >= 0 && my_slot < 8) {
             int sc = *(int *)((BYTE *)party + my_slot * 8 + 0x240);
             int mp = *(int *)((BYTE *)party + my_slot * 8 + 0x244);
             if (sc != 0) {
-                for (int i = 0; i < UAP_MAX_SLOTS; i++) {
-                    if (!g_uap_slots[i].active) {
-                        continue;
-                    }
-                    int pslot = g_uap_slots[i].party_slot;
-                    if (pslot >= 0 && pslot < 8 && pslot != my_slot) {
+                for (int pslot = 0; pslot < 4; pslot++) {
+                    if ((ai_mask & (1 << pslot)) != 0 && pslot != my_slot) {
                         *(int *)((BYTE *)party + pslot * 8 + 0x240) = sc;
                         *(int *)((BYTE *)party + pslot * 8 + 0x244) = mp;
                     }
                 }
             }
+        }
+        if (human_count == 0) {
+            *(int *)((BYTE *)party + 0x2A0) = 0;
+            return 1;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }

@@ -269,7 +269,11 @@ func (w *worldSession) partyBroadcastBossComplete() {
 func (w *worldSession) partySharedCardSnapshot(localFree, localPaid int, neoExtra bool, paidRewards []protocol.CardReward) ([]byte, error) {
 	snap, ok := w.partySnapshot()
 	if !ok || len(snap.realSessions()) <= 1 || snap.Dungeon == nil {
-		return protocol.CardSelectedParty(localFree, localPaid, w.partyMemberCount(), neoExtra, paidRewards)
+		var aiPaid []protocol.CardReward
+		if w.hasAIParty() {
+			aiPaid = w.aiPaidCardRewards()
+		}
+		return protocol.CardSelectedPartyFull(localFree, localPaid, w.partyMemberCount(), neoExtra, paidRewards, aiPaid)
 	}
 	run := snap.Dungeon
 	run.mu.Lock()
@@ -283,6 +287,9 @@ func (w *worldSession) partySharedCardSnapshot(localFree, localPaid int, neoExtr
 	}
 	// Place each real human player's recorded pick.
 	takenFree := [4]bool{}
+	takenPaid := [4]bool{}
+	unpickedFreeHumans := 0
+	unpickedPaidHumans := 0
 	for slot, m := range snap.Members {
 		if slot >= 4 {
 			break
@@ -292,34 +299,58 @@ func (w *worldSession) partySharedCardSnapshot(localFree, localPaid int, neoExtr
 			if fc <= 3 {
 				freeOwners[fc] = byte(slot)
 				takenFree[fc] = true
+			} else {
+				unpickedFreeHumans++
 			}
 			pc := run.PaidChoices[slot]
 			if pc <= 3 {
 				paidOwners[pc] = byte(slot)
 				allPaid[pc] = run.PaidRewards[slot]
+				takenPaid[pc] = true
+			} else {
+				unpickedPaidHumans++
 			}
 			if run.NeoExtra[slot] && fc <= 3 {
 				neoExtras[slot] = true
 			}
 		}
 	}
-	// Auto-assign AI slots to remaining unpicked free cards once any human flips.
-	anyHumanFlipped := false
-	for slot, m := range snap.Members {
-		if slot < 4 && !m.IsAI && run.FreeChoices[slot] <= 3 {
-			anyHumanFlipped = true
-			break
+	// Reserve the lowest open cards for unpicked human players, then immediately
+	// auto-assign AI slots to remaining cards without waiting for any human to flip.
+	reservedFree := [4]bool{}
+	reservedPaid := [4]bool{}
+	remH := unpickedFreeHumans
+	for card := 0; card < 4 && remH > 0; card++ {
+		if !takenFree[card] {
+			reservedFree[card] = true
+			remH--
 		}
 	}
-	if anyHumanFlipped {
-		for slot, m := range snap.Members {
-			if slot >= 4 || !m.IsAI {
-				continue
+	aiPaid := w.aiPaidCardRewards()
+	remHP := unpickedPaidHumans
+	for card := 0; card < 4 && remHP > 0; card++ {
+		if !takenPaid[card] {
+			reservedPaid[card] = true
+			remHP--
+		}
+	}
+	for slot, m := range snap.Members {
+		if slot >= 4 || !m.IsAI {
+			continue
+		}
+		for card := 0; card < 4; card++ {
+			if !takenFree[card] && !reservedFree[card] {
+				freeOwners[card] = byte(slot)
+				takenFree[card] = true
+				break
 			}
+		}
+		if len(aiPaid) > 0 {
 			for card := 0; card < 4; card++ {
-				if !takenFree[card] {
-					freeOwners[card] = byte(slot)
-					takenFree[card] = true
+				if !takenPaid[card] && !reservedPaid[card] {
+					paidOwners[card] = byte(slot)
+					allPaid[card] = aiPaid
+					takenPaid[card] = true
 					break
 				}
 			}

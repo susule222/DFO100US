@@ -160,4 +160,13 @@ func TestExtendedEventNotiLayouts(t *testing.T) {
 		n1872[17] != 1 || n1872[18] != 0 {
 		t.Fatalf("unexpected NOTI 1872 bytes: %x", n1872)
 	}
+
+	n1610 := Ev413FriendInfo(3, 7, -1, 50)
+	if len(n1610) != 16 ||
+		binary.LittleEndian.Uint32(n1610[0:4]) != 3 ||
+		binary.LittleEndian.Uint32(n1610[4:8]) != 7 ||
+		int32(binary.LittleEndian.Uint32(n1610[8:12])) != -1 ||
+		int32(binary.LittleEndian.Uint32(n1610[12:16])) != 50 {
+		t.Fatalf("unexpected NOTI 1610 bytes: %x", n1610)
+	}
 }
