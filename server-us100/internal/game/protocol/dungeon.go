@@ -335,6 +335,7 @@ type DungeonMonster struct {
 	CampfireEmber             bool     `json:"-"` // Local Event 157 EventObject (500000292) marker; not written to NOTI 29.
 	SpecialPassiveObject      bool     // NOTI 29 byte [rbp-0x7c] -> [entry+0x18]; attaches monster to [special passive object] (0x143b68a20).
 	SpecialPassiveObjectIndex int8     // NOTI 29 int8 [rbp-0x7d] -> [entry+0x1c]; 0-based [special passive object] index when SpecialPassiveObject is true (wire default -1 = 0xFF).
+	HellWave                  uint16   // NOTI 29 US100 prefix u16[0] (0x1434e2d74 -> [entry+0x24] -> CSpecialPassiveObject wave index +0x10; 1 for Time Gate 16012 & compatible with 30528).
 }
 type StartMapState struct {
 	Position       [2]byte
@@ -435,7 +436,14 @@ func appendStartMapMonsters(p []byte, monsters []DungeonMonster, rowPrefix []byt
 			return nil, fmt.Errorf("invalid monster identity")
 		}
 		seen[m.Entity] = true
-		p = append(p, rowPrefix...)
+		if len(rowPrefix) == 5 && m.HellWave != 0 {
+			var prefix [5]byte
+			copy(prefix[:], rowPrefix)
+			binary.LittleEndian.PutUint16(prefix[0:2], m.HellWave)
+			p = append(p, prefix[:]...)
+		} else {
+			p = append(p, rowPrefix...)
+		}
 		p = add32(p, m.SourceIndex)
 		p = add16(p, m.Entity)
 		p = add32(p, m.Template)

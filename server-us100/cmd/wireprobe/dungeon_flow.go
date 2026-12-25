@@ -1651,6 +1651,20 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 		layerMode = 2
 		_, revisit = w.activeDungeon.Visited[next.Room.Map]
 	}
+	if !revisit && next.IsHellRoom() && next.HasEmbeddedHellPillar() && next.HellSpawned[next.Room.Map] {
+		if _, alreadyVisited := w.activeDungeon.Visited[next.Room.Map]; alreadyVisited {
+			normalAlive := false
+			for _, m := range next.LivingMonsters() {
+				if !m.SpecialPassiveObject && !m.NonCombat && !m.CanPass {
+					normalAlive = true
+					break
+				}
+			}
+			if !normalAlive {
+				revisit = true
+			}
+		}
+	}
 	var monsters []protocol.DungeonMonster
 	if !revisit {
 		if next.NeedsHellPillar() {

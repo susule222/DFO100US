@@ -757,12 +757,32 @@ func TestHellSealDoorMapFlowAndPillar16012DeathAck(t *testing.T) {
 			if len(pkt.Payload) < 23 {
 				t.Fatalf("unexpected NOTI 29 payload len=%d", len(pkt.Payload))
 			}
+			if pkt.Payload[7] != 2 {
+				t.Fatalf("expected HellDifficulty == 2 for embedded 16012 room, got %d", pkt.Payload[7])
+			}
+			if pkt.Payload[len(pkt.Payload)-3] != 0 {
+				t.Fatalf("expected trailing IsHellRoom == 0 for embedded 16012 room (no double pillar), got %x", pkt.Payload[len(pkt.Payload)-4:])
+			}
 			gotMap := binary.LittleEndian.Uint32(pkt.Payload[14:18])
 			if gotMap != 23373 {
 				t.Fatalf("NOTI 29 map ID = %d, want 23373", gotMap)
 			}
-			if pkt.Payload[18] < 6 {
-				t.Fatalf("expected >= 6 Hell wave actors in NOTI 29, got %d", pkt.Payload[18])
+			cnt := int(pkt.Payload[18])
+			if cnt < 6 {
+				t.Fatalf("expected >= 6 Hell wave actors in NOTI 29, got %d", cnt)
+			}
+			hellWaveRows := 0
+			for i := 0; i < cnt; i++ {
+				row := pkt.Payload[19+i*25 : 19+(i+1)*25]
+				if row[18] == 1 {
+					if row[0] != 1 || row[1] != 0 {
+						t.Fatalf("Hell wave row %d prefix HellWave = %x, want 0100", i, row[0:2])
+					}
+					hellWaveRows++
+				}
+			}
+			if hellWaveRows != 6 {
+				t.Fatalf("expected 6 Hell wave rows with HellWave=1, got %d", hellWaveRows)
 			}
 		}
 	}
@@ -771,14 +791,62 @@ func TestHellSealDoorMapFlowAndPillar16012DeathAck(t *testing.T) {
 	}
 	moved.MarkLoaded()
 	w.activeDungeon = moved
-	death := make([]byte, 64)
-	binary.LittleEndian.PutUint32(death[0:4], 16012)
-	binary.LittleEndian.PutUint16(death[4:6], 65535)
-	pkts, err := w.monsterDeathAt(death, time.Now())
-	if err != nil {
-		t.Fatalf("pillar 16012 death should succeed, got %v", err)
+	for _, tpl := range []uint32{16012, 16013, 16057} {
+		death := make([]byte, 64)
+		binary.LittleEndian.PutUint32(death[0:4], tpl)
+		binary.LittleEndian.PutUint16(death[4:6], 65535)
+		pkts, err := w.monsterDeathAt(death, time.Now())
+		if err != nil {
+			t.Fatalf("pillar %d death should succeed, got %v", tpl, err)
+		}
+		if len(pkts) != 1 || pkts[0].Kind != 1 || pkts[0].ID != 39 {
+			t.Fatalf("unexpected pillar %d ack packets: %+v", tpl, pkts)
+		}
 	}
-	if len(pkts) != 1 || pkts[0].Kind != 1 || pkts[0].ID != 39 {
-		t.Fatalf("unexpected pillar 16012 ack packets: %+v", pkts)
+
+	// Leave 23373 and re-enter with zero living normal monsters: must send Revisit=true (16 bytes, offset 13 == 0)
+	// so the client reuses its cached unlocked 16012 CMap instead of soft-locking on a fresh stage-0 pillar.
+	backReq := make([]byte, 144)
+	backReq[0] = 0
+	backReq[1] = 0
+	back, _, err := w.moveDungeonRoom(backReq)
+	if err != nil {
+		t.Fatalf("move back to (0,0) failed: %v", err)
+	}
+	back.MarkLoaded()
+	w.activeDungeon = back
+	reenter, reenterPlan, err := w.moveDungeonRoom(moveReq)
+	if err != nil {
+		t.Fatalf("re-enter 23373 failed: %v", err)
+	}
+	foundRevisit := false
+	for _, pkt := range reenterPlan {
+		if pkt.Kind == 0 && pkt.ID == 29 {
+			foundRevisit = true
+			if len(pkt.Payload) != 16 || pkt.Payload[13] != 0 {
+				t.Fatalf("expected Revisit=true 16-byte NOTI 29 on re-entering 23373, got len=%d firstLoad=%d", len(pkt.Payload), pkt.Payload[13])
+			}
+		}
+	}
+	if !foundRevisit {
+		t.Fatal("missing NOTI 29 on re-entering 23373")
+	}
+
+	// Killing all 6 Hell wave actors confirms cleanly and clears Hell room flags.
+	reenter.MarkLoaded()
+	w.activeDungeon = reenter
+	for _, m := range reenter.Monsters {
+		if !m.SpecialPassiveObject {
+			continue
+		}
+		death := make([]byte, 64)
+		binary.LittleEndian.PutUint32(death[0:4], uint32(m.Entity))
+		binary.LittleEndian.PutUint16(death[4:6], 10)
+		if _, err := w.monsterDeathAt(death, time.Now()); err != nil {
+			t.Fatalf("Hell wave monster %d death failed: %v", m.Entity, err)
+		}
+	}
+	if w.activeDungeon.HellRoomFlag() || w.activeDungeon.HellDifficultyFlag() != 0 {
+		t.Fatalf("expected cleared Hell room flags (false,0), got (%v,%d)", w.activeDungeon.HellRoomFlag(), w.activeDungeon.HellDifficultyFlag())
 	}
 }

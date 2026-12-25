@@ -8,7 +8,12 @@ import (
 
 // HellGatePillarTemplate is the classic Hell Party sealing pillar object ID
 // verified in US100 PVF etc/randomhell.etc and map/counterattack_r/21451_hell.map.
-const HellGatePillarTemplate uint32 = 30528
+const (
+	HellGatePillarTemplate  uint32 = 30528
+	TimeGateHellPillarLeft  uint32 = 16012
+	TimeGateHellPillarRight uint32 = 16013
+	TimeGateHellCrackObject uint32 = 16057
+)
 
 // Verified US100 PVF etc/hellparty.etc demon template IDs.
 var hellPartyDemons = []uint32{
@@ -167,9 +172,16 @@ func (s *Session) ApplyHellSealDoorMap(c catalog.DungeonCatalog) bool {
 	return true
 }
 
-// NeedsHellPillar reports whether the current room requires the native NOTI 29
-// g_bIsHellPartyRoom flag and Hell Party wave spawn (3 demons + 3 APCs).
-// Dedicated Inferno dungeons already spawn their native boss room without a pillar.
+// HasEmbeddedHellPillar reports whether the current room's loaded .map already
+// authors a [special passive object] [hellparty] sealing pillar (Path A,
+// e.g. 16012 in Time Gate or 30528 in 21451_hell.map / 60083).
+func (s *Session) HasEmbeddedHellPillar() bool {
+	return s != nil && len(s.HellPillarTemplates) > 0
+}
+
+// NeedsHellPillar reports whether the current room requires a Hell Party wave
+// spawn (3 demons + 3 APCs). Dedicated Inferno dungeons already spawn their
+// native boss room without a pillar.
 func (s *Session) NeedsHellPillar() bool {
 	return s != nil && s.IsHellRoom() && !s.Definition.IsInfernoDungeon() && s.Definition.IsHellDungeon()
 }
@@ -206,13 +218,15 @@ func (s *Session) isHellRoomCleared() bool {
 // HellRoomFlag reports the value to send in NOTI 29's trailing IsHellRoom byte
 // (client global g_bIsHellPartyRoom, 0x14978987d). The minimap renderer requires
 // this flag to be 1 to draw the Hell Pillar icon (frame 0x78) on s.HellRoom even
-// before entering it, while the pillar spawner checks CurrentRoom == HellRoom.
+// before entering it, while the random-hell pillar spawner (Path B, 0x143b69496)
+// spawns a second 30528 pillar if this flag is 1 inside a room whose .map
+// already embeds a [hellparty] sealing pillar (Path A).
 func (s *Session) HellRoomFlag() bool {
 	if s == nil || !s.HasHellRoom || s.Definition.IsInfernoDungeon() {
 		return false
 	}
 	if s.IsHellRoom() {
-		if s.isHellRoomCleared() {
+		if s.isHellRoomCleared() || s.HasEmbeddedHellPillar() {
 			return false
 		}
 		if s.HellSpawned[s.Room.Map] {
@@ -224,10 +238,11 @@ func (s *Session) HellRoomFlag() bool {
 }
 
 // HellDifficultyFlag returns the NOTI 29 offset-7 g_HellDifficulty byte
-// (0x149789b0a) whenever HellRoomFlag() is active (defaulting to 2 = Insane
-// when HellDifficulty was not explicitly set).
+// (0x149789b0a) while the Hell room remains uncleared (defaulting to 2 = Insane
+// when HellDifficulty was not explicitly set). It is decoupled from HellRoomFlag
+// so embedded-pillar maps keep g_HellDifficulty active while suppressing Path B.
 func (s *Session) HellDifficultyFlag() byte {
-	if !s.HellRoomFlag() {
+	if s == nil || !s.HasHellRoom || s.Definition.IsInfernoDungeon() || s.isHellRoomCleared() {
 		return 0
 	}
 	if s.HellDifficulty != 0 {
@@ -254,7 +269,7 @@ func (s *Session) EnsureHellPartyWave(seed uint32) []protocol.DungeonMonster {
 	if s.PassiveObjects == nil {
 		s.PassiveObjects = map[uint32]int{}
 	}
-	if s.PassiveObjects[HellGatePillarTemplate] == 0 {
+	if !s.HasEmbeddedHellPillar() && s.PassiveObjects[HellGatePillarTemplate] == 0 {
 		s.PassiveObjects[HellGatePillarTemplate] = 1
 	}
 
@@ -300,6 +315,7 @@ func (s *Session) EnsureHellPartyWave(seed uint32) []protocol.DungeonMonster {
 			Team:                      100,
 			SpecialPassiveObject:      true,
 			SpecialPassiveObjectIndex: -1,
+			HellWave:                  1,
 		})
 	}
 	for i := 0; i < 3; i++ {
@@ -318,6 +334,7 @@ func (s *Session) EnsureHellPartyWave(seed uint32) []protocol.DungeonMonster {
 			Team:                      100,
 			SpecialPassiveObject:      true,
 			SpecialPassiveObjectIndex: -1,
+			HellWave:                  1,
 		})
 	}
 

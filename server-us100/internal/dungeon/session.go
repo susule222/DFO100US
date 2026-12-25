@@ -400,13 +400,24 @@ func (s *Session) HasPassiveObject(template uint32) bool {
 }
 
 // IsHellPillarTemplate reports whether template is a Hell Gate sealing pillar
-// (either the classic random-hell pillar 30528 or an area-specific [hellparty]
-// special passive object such as Time Gate 16012).
+// (either the classic random-hell pillar 30528, an area-specific [hellparty]
+// special passive object such as Time Gate 16012, or Time Gate companion
+// objects 16013/16057 dynamically spawned by 16012).
 func (s *Session) IsHellPillarTemplate(template uint32) bool {
 	if template == HellGatePillarTemplate {
 		return true
 	}
-	return s != nil && s.HellPillarTemplates != nil && s.HellPillarTemplates[template]
+	if s == nil || s.HellPillarTemplates == nil {
+		return false
+	}
+	if s.HellPillarTemplates[template] {
+		return true
+	}
+	if s.HellPillarTemplates[TimeGateHellPillarLeft] &&
+		(template == TimeGateHellPillarRight || template == TimeGateHellCrackObject) {
+		return true
+	}
+	return false
 }
 
 // ConfirmPassiveObjectDeath validates a client-reported passive-object death

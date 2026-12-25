@@ -155,7 +155,7 @@ func TestHellModeSelectPrefersNonScenarioMazeAndAllowsExpanded(t *testing.T) {
 	}
 	var demons, apcs int
 	for _, m := range wave {
-		if !m.SpecialPassiveObject || m.SpecialPassiveObjectIndex != -1 || m.Team != 100 {
+		if !m.SpecialPassiveObject || m.SpecialPassiveObjectIndex != -1 || m.Team != 100 || m.HellWave != 1 {
 			t.Fatalf("unexpected Hell wave flags: %+v", m)
 		}
 		if protocol.IsAICharacterRank(m.Rank) {
@@ -299,6 +299,12 @@ func TestApplyHellSealDoorMapAndEmbeddedPillarWave(t *testing.T) {
 	if !s.ApplyHellSealDoorMap(cat) {
 		t.Fatal("ApplyHellSealDoorMap should replace (1,0) with 23373")
 	}
+	if !s.HellRoomFlag() {
+		t.Fatal("start room must keep HellRoomFlag() == true for minimap pillar icon")
+	}
+	if got := s.HellDifficultyFlag(); got != 2 {
+		t.Fatalf("start room HellDifficultyFlag() = %d, want 2", got)
+	}
 	s.MarkLoaded()
 	next, err := s.Move(cat, [2]byte{1, 0})
 	if err != nil {
@@ -307,17 +313,50 @@ func TestApplyHellSealDoorMapAndEmbeddedPillarWave(t *testing.T) {
 	if next.Room.Map != 23373 {
 		t.Fatalf("expected Hell room map 23373, got %d", next.Room.Map)
 	}
-	if !next.IsHellPillarTemplate(16012) {
-		t.Fatal("expected IsHellPillarTemplate(16012) == true for Time Gate embedded pillar")
+	if !next.HasEmbeddedHellPillar() {
+		t.Fatal("expected HasEmbeddedHellPillar() == true for map 23373")
+	}
+	if next.HellRoomFlag() {
+		t.Fatal("embedded-pillar map 23373 must suppress Path B (HellRoomFlag() == false)")
+	}
+	if got := next.HellDifficultyFlag(); got != 2 {
+		t.Fatalf("embedded-pillar map 23373 must keep HellDifficultyFlag() == 2, got %d", got)
+	}
+	for _, tpl := range []uint32{TimeGateHellPillarLeft, TimeGateHellPillarRight, TimeGateHellCrackObject} {
+		if !next.IsHellPillarTemplate(tpl) {
+			t.Fatalf("expected IsHellPillarTemplate(%d) == true for Time Gate embedded pillar room", tpl)
+		}
 	}
 	if !next.NeedsHellPillar() {
 		t.Fatal("expected NeedsHellPillar() == true for embedded 16012 seal door map")
 	}
-	if wave := next.EnsureHellPartyWave(0x11223344); len(wave) != 6 {
+	wave := next.EnsureHellPartyWave(0x11223344)
+	if len(wave) != 6 {
 		t.Fatalf("expected 6 Hell wave actors for map 23373, got %d", len(wave))
 	}
+	for _, m := range wave {
+		if m.HellWave != 1 || !m.SpecialPassiveObject || m.SpecialPassiveObjectIndex != -1 {
+			t.Fatalf("unexpected embedded 16012 wave flags: %+v", m)
+		}
+	}
+	if next.PassiveObjects[HellGatePillarTemplate] != 0 {
+		t.Fatalf("embedded 16012 room must not register 30528 in PassiveObjects, got %d", next.PassiveObjects[HellGatePillarTemplate])
+	}
+	next.MarkLoaded()
+	for _, m := range wave {
+		if _, err := next.ConfirmDeath(uint32(m.Entity), 10, 10); err != nil {
+			t.Fatalf("ConfirmDeath(%d) failed: %v", m.Entity, err)
+		}
+	}
+	if next.HellRoomFlag() {
+		t.Fatal("cleared Hell room must report HellRoomFlag() == false")
+	}
+	if got := next.HellDifficultyFlag(); got != 0 {
+		t.Fatalf("cleared Hell room must report HellDifficultyFlag() == 0, got %d", got)
+	}
 
-	// Verify maps embedding 30528 directly (e.g. Time Plaza 60083) also spawn their wave.
+	// Verify maps embedding 30528 directly (e.g. Time Plaza 60083) also spawn their wave
+	// while suppressing Path B so only the map's single 30528 spawns.
 	cat2 := makeHellTestCatalog()
 	def2 := cat2.Dungeons[85]
 	def2.Script.Cells = append([]pvf.Token{
@@ -351,10 +390,25 @@ func TestApplyHellSealDoorMapAndEmbeddedPillarWave(t *testing.T) {
 	if next2.Room.Map != 60083 {
 		t.Fatalf("expected Hell room map 60083, got %d", next2.Room.Map)
 	}
+	if !next2.HasEmbeddedHellPillar() {
+		t.Fatal("expected HasEmbeddedHellPillar() == true for map 60083")
+	}
+	if next2.HellRoomFlag() {
+		t.Fatal("embedded-pillar map 60083 must suppress Path B (HellRoomFlag() == false)")
+	}
+	if got := next2.HellDifficultyFlag(); got != 2 {
+		t.Fatalf("embedded-pillar map 60083 must keep HellDifficultyFlag() == 2, got %d", got)
+	}
 	if !next2.NeedsHellPillar() {
 		t.Fatal("expected NeedsHellPillar() == true even when map 60083 embeds 30528")
 	}
-	if wave := next2.EnsureHellPartyWave(0x55667788); len(wave) != 6 {
-		t.Fatalf("expected 6 Hell wave actors for map 60083, got %d", len(wave))
+	wave2 := next2.EnsureHellPartyWave(0x55667788)
+	if len(wave2) != 6 {
+		t.Fatalf("expected 6 Hell wave actors for map 60083, got %d", len(wave2))
+	}
+	for _, m := range wave2 {
+		if m.HellWave != 1 {
+			t.Fatalf("expected HellWave == 1 on map 60083 wave actor, got %+v", m)
+		}
 	}
 }
