@@ -11,7 +11,9 @@ import (
 	"strconv"
 	"sync"
 
+	"dfolan/internal/catalog"
 	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
 )
 
 //go:embed ai_loadout_catalog.json.gz
@@ -395,6 +397,311 @@ func pickNearLevelSet(sets []aiCatalogSet, level byte, rng *rand.Rand) (aiCatalo
 	return cands[rng.Intn(len(cands))], true
 }
 
+// aiAmplifyTypeForStatKind maps subclass primary stat to US100 PVF etc/amplifyitem.etc
+// [option mapping table]: 1=VIT, 2=SPR, 3=STR, 4=INT.
+func aiAmplifyTypeForStatKind(statKind string) byte {
+	switch statKind {
+	case "buf_vit":
+		return 1
+	case "buf_spr":
+		return 2
+	case "mag_pct", "mag_indep", "buf_int":
+		return 4
+	default: // phys_pct, phys_indep
+		return 3
+	}
+}
+
+func aiRollAmplify(statKind string, slot uint16, minLv, rarity, upg, level byte, rng *rand.Rand) (byte, uint16) {
+	if level < 75 || upg < 7 {
+		return 0, 0
+	}
+	if slot == 12 {
+		isFixedOrBuf := statKind == "phys_indep" || statKind == "mag_indep" ||
+			statKind == "buf_vit" || statKind == "buf_spr" || statKind == "buf_int"
+		if !isFixedOrBuf && rng != nil && rng.Intn(100) >= 35 {
+			return 0, 0
+		}
+	} else {
+		chance := 65
+		if level >= 90 {
+			chance = 85
+		}
+		if rng != nil && rng.Intn(100) >= chance {
+			return 0, 0
+		}
+	}
+	effLv := int32(minLv)
+	if effLv <= 0 {
+		effLv = int32(level)
+	}
+	ampType := aiAmplifyTypeForStatKind(statKind)
+	ampVal := (*catalog.TicketCatalog)(nil).ComputeAmplifyValue(effLv, int32(rarity), upg)
+	return ampType, ampVal
+}
+
+func aiSeparateUpgradeForWeapon(statKind string, level byte, rng *rand.Rand) byte {
+	if statKind != "phys_indep" && statKind != "mag_indep" {
+		return 0
+	}
+	switch {
+	case level >= 90:
+		if rng == nil {
+			return 8
+		}
+		return byte(7 + rng.Intn(2)) // +7..+8
+	case level >= 70:
+		if rng == nil {
+			return 6
+		}
+		return byte(5 + rng.Intn(3)) // +5..+7
+	case level >= 50:
+		if rng == nil {
+			return 4
+		}
+		return byte(3 + rng.Intn(3)) // +3..+5
+	default:
+		return 0
+	}
+}
+
+// aiEnchantCardForSlot returns PVF-verified US100 legendary Monster Card IDs
+// ([material expert job]) appropriate for the subclass primary stat and slot.
+func aiEnchantCardForSlot(statKind string, slot uint16, level byte) uint32 {
+	if level < 60 {
+		return 0
+	}
+	switch slot {
+	case 12: // Weapon
+		switch statKind {
+		case "buf_vit":
+			return 10336325 // +90 VIT
+		case "buf_spr":
+			return 10336327 // +90 SPR
+		case "buf_int":
+			return 10336622 // +80 INT
+		default:
+			return 10336624 // +60 P/M/I Atk, +30 STR/INT
+		}
+	case 14, 16: // Coat, Pants
+		switch statKind {
+		case "buf_vit":
+			return 10336325
+		case "buf_spr":
+			return 10336327
+		case "buf_int":
+			return 10336622
+		default:
+			if level >= 85 {
+				return 10337493 // +70 P/M/I Atk, +40 STR/INT
+			}
+			return 10336624
+		}
+	case 15, 17, 18: // Shoulder, Belt, Shoes
+		switch statKind {
+		case "buf_vit", "buf_spr":
+			return 10336618 // +80 VIT/SPR
+		case "mag_pct", "mag_indep", "buf_int":
+			return 10336330 // +90 INT
+		default:
+			return 10336324 // +90 STR
+		}
+	case 19, 20, 21: // Bracelet, Necklace, Ring
+		switch statKind {
+		case "buf_vit", "buf_spr", "buf_int":
+			return 10337645 // +70 All Stats
+		default:
+			return 10336632 // +28 All Elemental Damage
+		}
+	case 22: // Sub-Equipment
+		switch statKind {
+		case "buf_vit", "buf_spr", "buf_int":
+			return 10337637 // +90 All Stats
+		default:
+			return 10337705 // Siv: +3% Crit, +12 All Ele, +3% Skill Atk
+		}
+	case 23: // Magic Stone
+		switch statKind {
+		case "buf_vit", "buf_spr", "buf_int":
+			return 10337633 // +70 All Stats
+		default:
+			return 10336590 // +20 All Elemental Damage
+		}
+	case 25: // Earring
+		switch statKind {
+		case "buf_vit", "buf_spr", "buf_int":
+			return 10337984 // +175 All Stats
+		default:
+			return 10337985 // +11 All Ele, +50 All Stats
+		}
+	default:
+		return 0
+	}
+}
+
+// aiAvatarEmblemSockets populates native avatar sockets with PVF-verified Unique
+// (Lv.75+) or Rare (Lv.40..74) emblems matched to the subclass StatKind.
+func aiAvatarEmblemSockets(slot uint16, tmpl uint32, statKind string, level byte) protocol.AvatarEmblemSockets {
+	sockets := inventory.DefaultAvatarEmblemSockets(tmpl)
+	if level >= 80 && (slot == 8 || slot == 9) && !sockets.HasAny() {
+		sockets = protocol.AvatarEmblemSockets{
+			{Color: protocol.EmblemColorMulti},
+			{Color: protocol.EmblemColorMulti},
+		}
+	}
+	if level < 40 {
+		return sockets
+	}
+	isUnique := level >= 75
+	isMag := statKind == "mag_pct" || statKind == "mag_indep"
+	isBuf := statKind == "buf_vit" || statKind == "buf_spr" || statKind == "buf_int"
+	blueIdx := 0
+	for i := range sockets {
+		c := sockets[i].Color
+		if c == 0 {
+			continue
+		}
+		switch c {
+		case protocol.EmblemColorRed:
+			switch statKind {
+			case "buf_vit":
+				if isUnique {
+					sockets[i].Emblem = 2500039
+				} else {
+					sockets[i].Emblem = 2500026
+				}
+			case "buf_spr":
+				if isUnique {
+					sockets[i].Emblem = 2500042
+				} else {
+					sockets[i].Emblem = 2500029
+				}
+			case "mag_pct", "mag_indep", "buf_int":
+				if isUnique {
+					sockets[i].Emblem = 2500036
+				} else {
+					sockets[i].Emblem = 2500023
+				}
+			default:
+				if isUnique {
+					sockets[i].Emblem = 2500033
+				} else {
+					sockets[i].Emblem = 2500020
+				}
+			}
+		case protocol.EmblemColorYellow:
+			if statKind == "phys_pct" || statKind == "phys_indep" {
+				if isUnique {
+					sockets[i].Emblem = 2510046
+				} else {
+					sockets[i].Emblem = 2510031
+				}
+			} else {
+				if isUnique {
+					sockets[i].Emblem = 2510037
+				} else {
+					sockets[i].Emblem = 2510022
+				}
+			}
+		case protocol.EmblemColorGreen:
+			if isBuf {
+				if isUnique {
+					sockets[i].Emblem = 2520040
+				} else {
+					sockets[i].Emblem = 2520025
+				}
+			} else if isMag {
+				if isUnique {
+					sockets[i].Emblem = 2550091
+				} else {
+					sockets[i].Emblem = 2520028
+				}
+			} else {
+				if isUnique {
+					sockets[i].Emblem = 2550088
+				} else {
+					sockets[i].Emblem = 2520022
+				}
+			}
+		case protocol.EmblemColorBlue:
+			if blueIdx%2 == 0 {
+				sockets[i].Emblem = 2530040 // Move Speed
+			} else {
+				sockets[i].Emblem = 2530037 // Hit Rate
+			}
+			blueIdx++
+		case protocol.EmblemColorMulti:
+			switch statKind {
+			case "buf_vit":
+				sockets[i].Emblem = 2500039
+			case "buf_spr":
+				sockets[i].Emblem = 2500042
+			case "buf_int":
+				sockets[i].Emblem = 2500036
+			case "mag_pct", "mag_indep":
+				sockets[i].Emblem = 2550091
+			default:
+				sockets[i].Emblem = 2550088
+			}
+		case protocol.EmblemColorPlatinum:
+			sockets[i].Emblem = 0
+		}
+	}
+	return sockets
+}
+
+var aiVerifiedCreatures = []uint32{500990711, 500990607} // 黎明赛丽亚 / 纯白蝴蝶公主
+
+// computeAIAdventurerFame computes Adventurer Fame using the exact CNFameSystem
+// implementation in internal/inventory/fame.go so AI fame matches real players.
+func computeAIAdventurerFame(eqCat *inventory.EquipmentCatalog, worn []protocol.ActorWornUS224, equippedRunes []uint32, level byte) uint32 {
+	if eqCat == nil {
+		return 0
+	}
+	bag := inventory.Bag{Version: "ordinary-bag-v1"}
+	for _, w := range worn {
+		if w.Template == 0 {
+			continue
+		}
+		if w.Avatar || w.Slot < 12 {
+			emb := w.EmblemSockets
+			bag.WornAvatars = append(bag.WornAvatars, inventory.BagEquipment{
+				Slot:          w.Slot,
+				Template:      w.Template,
+				Durability:    w.Durability,
+				Upgrade:       w.Upgrade,
+				EmblemSockets: &emb,
+			})
+			continue
+		}
+		bag.Worn = append(bag.Worn, inventory.BagEquipment{
+			Slot:            w.Slot,
+			Template:        w.Template,
+			Durability:      w.Durability,
+			Upgrade:         w.Upgrade,
+			SeparateUpgrade: w.SeparateUpgrade,
+			CreatureID:      w.CreatureID,
+			EnchantCard:     w.EnchantCard,
+			EnchantUpgrade:  w.EnchantUpgrade,
+			AmplifyType:     w.AmplifyType,
+			AmplifyValue:    w.AmplifyValue,
+			RuneSockets:     w.RuneSockets,
+			FlagGems:        w.FlagGems,
+		})
+	}
+	for i, rid := range equippedRunes {
+		if rid == 0 || i >= 9 {
+			continue
+		}
+		bag.Runes = append(bag.Runes, inventory.BagItem{
+			Slot:     inventory.EquippedRuneStart + uint16(i),
+			Template: rid,
+			Amount:   1,
+		})
+	}
+	return eqCat.BagAdventurerFameAtLevel(bag, int32(level))
+}
+
 func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.Equipment, []protocol.ActorWornUS224, []uint32, uint32) {
 	cat := loadAILoadoutCatalog()
 	if cat == nil {
@@ -417,6 +724,8 @@ func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.E
 		usedSlots[w.Slot] = true
 		worn = append(worn, w)
 	}
+
+	profile := getAISubclassProfile(prof, adv)
 
 	// 1. Avatars (all 11 slots 0..10: ~55% full set + aura/weapon, ~45% random mix across slots)
 	if avProf, ok := cat.Avatars[strconv.Itoa(int(prof))]; ok {
@@ -452,15 +761,14 @@ func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.E
 			}
 			addBasic(byte(sl), tmpl)
 			addWorn(protocol.ActorWornUS224{
-				Slot:       sl,
-				Template:   tmpl,
-				Durability: 35,
-				Avatar:     true,
+				Slot:          sl,
+				Template:      tmpl,
+				Durability:    35,
+				Avatar:        true,
+				EmblemSockets: aiAvatarEmblemSockets(sl, tmpl, profile.StatKind, level),
 			})
 		}
 	}
-
-	profile := getAISubclassProfile(prof, adv)
 
 	// 2. Weapon (slot 12) matching profession + advancement weapon mastery
 	var wepPool []aiCatalogItem
@@ -485,19 +793,25 @@ func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.E
 		upg := byte(7)
 		if rng != nil {
 			if level >= 90 {
-				upg = byte(10 + rng.Intn(4)) // +10..+13
+				upg = byte(11 + rng.Intn(3)) // +11..+13
 			} else if level >= 60 {
 				upg = byte(7 + rng.Intn(6)) // +7..+12
 			} else {
 				upg = byte(4 + rng.Intn(7)) // +4..+10
 			}
 		}
+		ampType, ampVal := aiRollAmplify(profile.StatKind, 12, wep.MinLevel, wep.Rarity, upg, level, rng)
+		sepUpg := aiSeparateUpgradeForWeapon(profile.StatKind, level, rng)
 		addBasic(12, wep.ID)
 		addWorn(protocol.ActorWornUS224{
-			Slot:       12,
-			Template:   wep.ID,
-			Durability: aiItemDurability(wep),
-			Upgrade:    upg,
+			Slot:            12,
+			Template:        wep.ID,
+			Durability:      aiItemDurability(wep),
+			Upgrade:         upg,
+			SeparateUpgrade: sepUpg,
+			EnchantCard:     aiEnchantCardForSlot(profile.StatKind, 12, level),
+			AmplifyType:     ampType,
+			AmplifyValue:    ampVal,
 		})
 	}
 
@@ -518,18 +832,35 @@ func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.E
 
 	rollUpgrade := func(slot uint16) byte {
 		if rng == nil {
-			return 7
+			return 10
 		}
-		if level >= 85 {
-			if slot == 25 || rng.Intn(2) == 0 {
-				return byte(7 + rng.Intn(5)) // +7..+11
+		if level >= 90 {
+			if slot == 25 || rng.Intn(3) != 0 {
+				return byte(8 + rng.Intn(5)) // +8..+12
 			}
-			return byte(rng.Intn(8))
+			return byte(7 + rng.Intn(5)) // +7..+11
 		}
-		if rng.Intn(3) == 0 {
-			return byte(3 + rng.Intn(7))
+		if level >= 80 {
+			return byte(7 + rng.Intn(5)) // +7..+11
+		}
+		if rng.Intn(2) == 0 {
+			return byte(4 + rng.Intn(7))
 		}
 		return 0
+	}
+
+	makeCombatWorn := func(slot uint16, it aiCatalogItem) protocol.ActorWornUS224 {
+		upg := rollUpgrade(slot)
+		ampType, ampVal := aiRollAmplify(profile.StatKind, slot, it.MinLevel, it.Rarity, upg, level, rng)
+		return protocol.ActorWornUS224{
+			Slot:         slot,
+			Template:     it.ID,
+			Durability:   aiItemDurability(it),
+			Upgrade:      upg,
+			EnchantCard:  aiEnchantCardForSlot(profile.StatKind, slot, level),
+			AmplifyType:  ampType,
+			AmplifyValue: ampVal,
+		}
 	}
 
 	// 4. Armor (slots 14..18): ~60% complete 5-piece set matching ArmorType, ~40% random ArmorType pieces
@@ -538,12 +869,7 @@ func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.E
 		if aset, ok := pickNearLevelSet(cat.ArmorSets[profile.ArmorType], level, rng); ok {
 			for s := uint16(14); s <= 18; s++ {
 				if it, exists := aset.Slots[strconv.Itoa(int(s))]; exists {
-					addWorn(protocol.ActorWornUS224{
-						Slot:       s,
-						Template:   it.ID,
-						Durability: aiItemDurability(it),
-						Upgrade:    rollUpgrade(s),
-					})
+					addWorn(makeCombatWorn(s, it))
 				}
 			}
 		}
@@ -554,12 +880,7 @@ func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.E
 				continue
 			}
 			if it, ok := pickNearLevelItem(armorSingles[strconv.Itoa(int(s))], level, rng); ok {
-				addWorn(protocol.ActorWornUS224{
-					Slot:       s,
-					Template:   it.ID,
-					Durability: aiItemDurability(it),
-					Upgrade:    rollUpgrade(s),
-				})
+				addWorn(makeCombatWorn(s, it))
 			}
 		}
 	}
@@ -569,12 +890,7 @@ func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.E
 		if accSet, ok := pickNearLevelSet(cat.AccSets, level, rng); ok {
 			for s := uint16(19); s <= 21; s++ {
 				if it, exists := accSet.Slots[strconv.Itoa(int(s))]; exists {
-					addWorn(protocol.ActorWornUS224{
-						Slot:       s,
-						Template:   it.ID,
-						Durability: aiItemDurability(it),
-						Upgrade:    rollUpgrade(s),
-					})
+					addWorn(makeCombatWorn(s, it))
 				}
 			}
 		}
@@ -584,12 +900,7 @@ func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.E
 			continue
 		}
 		if it, ok := pickNearLevelItem(cat.AccSingles[strconv.Itoa(int(s))], level, rng); ok {
-			addWorn(protocol.ActorWornUS224{
-				Slot:       s,
-				Template:   it.ID,
-				Durability: aiItemDurability(it),
-				Upgrade:    rollUpgrade(s),
-			})
+			addWorn(makeCombatWorn(s, it))
 		}
 	}
 
@@ -598,12 +909,7 @@ func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.E
 		if spSet, ok := pickNearLevelSet(cat.SpecialSets, level, rng); ok {
 			for _, s := range []uint16{22, 23, 25} {
 				if it, exists := spSet.Slots[strconv.Itoa(int(s))]; exists {
-					addWorn(protocol.ActorWornUS224{
-						Slot:       s,
-						Template:   it.ID,
-						Durability: aiItemDurability(it),
-						Upgrade:    rollUpgrade(s),
-					})
+					addWorn(makeCombatWorn(s, it))
 				}
 			}
 		}
@@ -616,13 +922,26 @@ func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.E
 			continue
 		}
 		if it, ok := pickNearLevelItem(cat.SpecialSingles[strconv.Itoa(int(s))], level, rng); ok {
-			addWorn(protocol.ActorWornUS224{
-				Slot:       s,
-				Template:   it.ID,
-				Durability: aiItemDurability(it),
-				Upgrade:    rollUpgrade(s),
-			})
+			addWorn(makeCombatWorn(s, it))
 		}
+	}
+
+	// 6b. Creature (slot 26) & Red/Blue/Green Artifacts (slots 27..29) for Lv.50+
+	if level >= 50 {
+		cid := aiVerifiedCreatures[0]
+		if rng != nil {
+			cid = aiVerifiedCreatures[rng.Intn(len(aiVerifiedCreatures))]
+		}
+		addBasic(26, cid)
+		addWorn(protocol.ActorWornUS224{
+			Slot:       26,
+			Template:   cid,
+			Durability: 35,
+			CreatureID: 0,
+		})
+		addWorn(protocol.ActorWornUS224{Slot: 27, Template: 63526, Durability: 35})     // Red artifact (tail_carbuncle)
+		addWorn(protocol.ActorWornUS224{Slot: 28, Template: 64019, Durability: 35})     // Blue artifact (tooth_barghest)
+		addWorn(protocol.ActorWornUS224{Slot: 29, Template: 500970002, Durability: 35}) // Green artifact (apostle, +3% Crit)
 	}
 
 	// 7. Guild Insignia (slot 31) + 4 Guild Gems matching subclass stat type
@@ -639,7 +958,7 @@ func buildCompleteAILoadout(prof, adv, level byte, rng *rand.Rand) ([]protocol.E
 		return worn[i].Slot < worn[j].Slot
 	})
 
-	// Derive coherent Fame from level, rarity, upgrades, insignia, talismans
+	// Fallback Fame when no EquipmentCatalog is available (overridden by computeAIAdventurerFame in townAIManager).
 	fame := uint32(int(level)*110 + 1200 + int(wepRarity)*350 + len(talWorn)*650 + len(equippedRunes)*95)
 	if rng != nil {
 		fame += uint32(rng.Intn(2200))

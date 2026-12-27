@@ -141,6 +141,7 @@ func TestActorWornCombatModifiersAndStatusRefreshUS224(t *testing.T) {
 	}
 
 	modItem := baseItem
+	modItem.SeparateUpgrade = 8
 	modItem.EnchantCard = 490001234
 	modItem.EnchantUpgrade = 2
 	modItem.AmplifyType = 1
@@ -157,6 +158,11 @@ func TestActorWornCombatModifiersAndStatusRefreshUS224(t *testing.T) {
 	modRaw, err := appendActorWornUS224(nil, []ActorWornUS224{modItem})
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// Verify SeparateUpgrade defaults to 0 on baseItem at row offset 42.
+	if baseRaw[1+42] != 0 {
+		t.Fatalf("baseItem SeparateUpgrade byte=%d want=0", baseRaw[1+42])
 	}
 
 	// Extra bytes vs zero-modifier item:
@@ -186,8 +192,11 @@ func TestActorWornCombatModifiersAndStatusRefreshUS224(t *testing.T) {
 		t.Fatalf("serialized RuneSockets %x missing from %x", wantRunes, modRaw)
 	}
 
-	// SortLocked sits in the 5-byte block right after the 5-byte u8*3+u16 footer.
+	// SeparateUpgrade sits immediately after MagicSeal; SortLocked sits 5+4 bytes later.
 	sealIdx := bytes.Index(modRaw, wantMagicSeal)
+	if modRaw[sealIdx+len(wantMagicSeal)] != 8 {
+		t.Fatalf("SeparateUpgrade byte=%d want=8", modRaw[sealIdx+len(wantMagicSeal)])
+	}
 	sortLockOffset := sealIdx + len(wantMagicSeal) + 5 + 4
 	if modRaw[sortLockOffset] != 1 {
 		t.Fatalf("SortLocked byte=%d want=1", modRaw[sortLockOffset])

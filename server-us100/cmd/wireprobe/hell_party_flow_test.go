@@ -120,8 +120,9 @@ func TestSyncAIPartyLevelPacketsClampsGap(t *testing.T) {
 	st.inParty = true
 
 	pkts := w.syncAIPartyLevelPackets()
-	if len(pkts) != 1 || pkts[0].Kind != 0 || pkts[0].ID != 2 {
-		t.Fatalf("expected 1 NOTI 2 level sync packet, got %+v", pkts)
+	if len(pkts) != 2 || pkts[0].Kind != 0 || pkts[0].ID != 2 || pkts[0].Name != "town_ai_level_synced" ||
+		pkts[1].Kind != 0 || pkts[1].ID != 2 || pkts[1].Name != "town_ai_addition" {
+		t.Fatalf("expected NOTI 2 level sync + addition packets, got %+v", pkts)
 	}
 	if ai.Level != 86 {
 		t.Fatalf("expected AI level clamped to 86, got %d", ai.Level)

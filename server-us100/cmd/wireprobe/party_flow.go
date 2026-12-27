@@ -370,8 +370,12 @@ func (w *worldSession) syncAIPartyLevelPackets() []outboundPacket {
 		diff := int(ai.Level) - int(w.level)
 		if diff < -8 || diff > 8 {
 			ai.Level = w.level
+			mgr.rebuildAILoadoutForLevel(ai)
 			if payload, err := mgr.BasicPacket(ai, w.channelCtx); err == nil {
 				out = append(out, outboundPacket{Name: "town_ai_level_synced", Kind: 0, ID: 2, Payload: payload})
+			}
+			if addPkt, err := mgr.AdditionPacket(ai, w.channelCtx); err == nil {
+				out = append(out, addPkt)
 			}
 		}
 	}

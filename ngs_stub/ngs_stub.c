@@ -2354,6 +2354,123 @@ static void patch_ev500_soul_anvil_ui(void)
     }
 }
 
+static void (__fastcall *g_orig_expert_draw_in_rect)(void *renderer, const RECT *dst_rect, void **sprite_sp) = NULL;
+
+static void __fastcall hook_expert_produce_gauge_draw(void *renderer, RECT *dst_rect, void **sprite_sp)
+{
+    if (g_orig_expert_draw_in_rect == NULL) {
+        return;
+    }
+    if (renderer == NULL || dst_rect == NULL || sprite_sp == NULL || sprite_sp[0] == NULL ||
+        *(const int *)((const BYTE *)renderer + 0x24) != 7) {
+        g_orig_expert_draw_in_rect(renderer, dst_rect, sprite_sp);
+        return;
+    }
+
+    void *sprite = sprite_sp[0];
+    unsigned short sp_w = *(const unsigned short *)((const BYTE *)sprite + 0x3C);
+    unsigned short sp_h = *(const unsigned short *)((const BYTE *)sprite + 0x3E);
+    short off_x = *(const short *)((const BYTE *)sprite + 0x40);
+    short off_y = *(const short *)((const BYTE *)sprite + 0x42);
+    int track_h = dst_rect->bottom - dst_rect->top;
+    int orig_w  = dst_rect->right  - dst_rect->left;
+
+    if (sp_w == 0 || sp_h == 0 || (int)sp_h >= track_h || (off_x == 0 && off_y == 0)) {
+        g_orig_expert_draw_in_rect(renderer, dst_rect, sprite_sp);
+        return;
+    }
+
+    int track_w = (int)sp_w + 2 * (int)off_x;
+    if (track_w < (int)sp_w) {
+        track_w = (int)sp_w;
+    }
+    int fill_w = 0;
+    if (orig_w > 0) {
+        fill_w = (orig_w * (int)sp_w + track_w / 2) / track_w;
+        if (fill_w < 1) {
+            fill_w = 1;
+        }
+        if (fill_w > (int)sp_w) {
+            fill_w = (int)sp_w;
+        }
+    }
+    if (fill_w > 0) {
+        RECT src_rc   = { 0, 0, fill_w, (int)sp_h };
+        RECT fixed_rc = { dst_rect->left, dst_rect->top, dst_rect->left + fill_w, dst_rect->top + (int)sp_h };
+        void **vt = *(void ***)sprite;
+        ((void (__fastcall *)(void *, const RECT *, const RECT *, void *))vt[0x188 / 8])(sprite, &fixed_rc, &src_rc, renderer);
+    }
+
+    RECT empty_rc = { 0, 0, 0, 0 };
+    g_orig_expert_draw_in_rect(renderer, &empty_rc, sprite_sp);
+}
+
+static void patch_expert_produce_gauge_align(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    // 副职业窗口 (CExpertProduceWindow::Draw, RVA 0x04AFD930) 将 frame 1 (173x3, off=(3,3))
+    // 按 frame 2 轨道全尺寸 (179x9) 且 src_rect=NULL 拉伸绘制，导致 scale_y=3.0 纵向溢出到底框外。
+    // Hook 调用点 RVA 0x04AFDDF2，按等比 1:1 src_rect/dst_rect 裁切绘制以保留原生 off=(3,3) 居中对齐。
+    static const DWORD site_rva = 0x04AFDDF2;
+    static const DWORD draw_rva = 0x04F3F570;
+    static const DWORD renderer_ptr_rva = 0x0A4B8930;
+    static const BYTE expected[16] = {
+        0x48, 0x8D, 0x55, 0xD0,                         // lea rdx, [rbp - 0x30]
+        0x48, 0x8B, 0x0D, 0x33, 0xAB, 0x9B, 0x05,       // mov rcx, qword ptr [rip + 0x59bab33]
+        0xE8, 0x6E, 0x17, 0x44, 0x00                    // call 0x04F3F570
+    };
+    if (!is_rva_in_exe_image(exe, site_rva, sizeof(expected)) ||
+        !is_rva_in_exe_image(exe, draw_rva, 16) ||
+        !is_rva_in_exe_image(exe, renderer_ptr_rva, 8)) {
+        return;
+    }
+    BYTE *site = (BYTE *)exe + site_rva;
+    if (memcmp(site, expected, sizeof(expected)) != 0) {
+        return;
+    }
+    BYTE *stub = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (stub == NULL) {
+        return;
+    }
+    g_orig_expert_draw_in_rect = (void (__fastcall *)(void *, const RECT *, void **))((BYTE *)exe + draw_rva);
+
+    int k = 0;
+    stub[k++] = 0x48; stub[k++] = 0x8D; stub[k++] = 0x55; stub[k++] = 0xD0; // lea rdx, [rbp - 0x30]
+    stub[k++] = 0x48; stub[k++] = 0xB8;                                     // mov rax, &g_renderer_ptr
+    *(void **)(stub + k) = (void *)((BYTE *)exe + renderer_ptr_rva); k += 8;
+    stub[k++] = 0x48; stub[k++] = 0x8B; stub[k++] = 0x08;                   // mov rcx, [rax]
+    stub[k++] = 0x49; stub[k++] = 0xBB;                                     // mov r11, hook_fn
+    *(void **)(stub + k) = (void *)hook_expert_produce_gauge_draw; k += 8;
+    stub[k++] = 0x41; stub[k++] = 0xFF; stub[k++] = 0xD3;                   // call r11
+    stub[k++] = 0xFF; stub[k++] = 0x25;                                     // jmp [rip+0]
+    memset(stub + k, 0, 4); k += 4;
+    *(void **)(stub + k) = site + sizeof(expected); k += 8;
+
+    DWORD old_stub = 0;
+    DWORD old_site = 0;
+    if (!VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old_stub) ||
+        !VirtualProtect(site, sizeof(expected), PAGE_EXECUTE_READWRITE, &old_site)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return;
+    }
+    site[0] = 0x49; site[1] = 0xBB;
+    *(void **)(site + 2) = (void *)stub;
+    site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3;
+    site[13] = 0x90; site[14] = 0x90; site[15] = 0x90;
+    VirtualProtect(site, sizeof(expected), old_site, &old_site);
+    FlushInstructionCache(GetCurrentProcess(), stub, 64);
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(expected));
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "expert-gauge-fix: hooked 0x04AFDDF2 at %p\n", (void *)site);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
 static void patch_ev802_blitz_pass_select(void)
 {
     // Event 802 (合金通行证) 选角界面两处原生限制修复：
@@ -4315,6 +4432,7 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_game_bytes(0x4EC40B7, ngs_expected, ngs_replacement, 2);
 
     patch_ev500_soul_anvil_ui();
+    patch_expert_produce_gauge_align();
     patch_ev802_blitz_pass_select();
     patch_level_gap_chat_dedup();
     patch_equip_sell_price_fallback();
@@ -4787,6 +4905,8 @@ typedef struct {
     uap_key_provider_t key_prov;
     int                vkey_count;
     int                off_skills[UAP_MAX_SKILLS];
+    int                core_buff_sid;
+    DWORD              next_buff_try_tick;
     DWORD              skill_fail_until[UAP_MAX_SKILLS];
     DWORD              skill_cast_cd_until[UAP_MAX_SKILLS];
     unsigned char      skill_fail_cnt[UAP_MAX_SKILLS];
@@ -5184,6 +5304,131 @@ static void uap_ensure_private_cinput(uap_slot_t *s, void *ch, void *lp)
     uap_wire_virtual_provider(s, s->cinput);
 }
 
+// Primary self/party damage buff skill IDs verified from US100 skills.generated.json.
+static int uap_core_buff_skill_id(int job, int grow)
+{
+    switch (job) {
+    case 0: // M.Slayer
+        switch (grow) {
+        case 1: return 38;  // overdrive
+        case 2: return 18;  // ghoststep
+        case 3: return 76;  // frenzy
+        case 4: return 47;  // wavemark
+        case 5: return 290; // spiritconversion
+        }
+        break;
+    case 1: // F.Fighter
+        switch (grow) {
+        case 1: return 30;  // lightenchantweapon
+        case 2: return 37;  // slowdownpowerup
+        case 3: return 43;  // doublethrow
+        case 4: return 50;  // definitegrab
+        }
+        break;
+    case 2: // M.Gunner
+        switch (grow) {
+        case 1: return 60;  // revolvercriticaldamageup
+        case 2: return 62;  // subweaponstuckdown
+        case 3: return 46;  // robotics
+        case 4: return 261; // overcharge
+        case 5: return 365; // activation
+        }
+        break;
+    case 3: // F.Mage
+        switch (grow) {
+        case 1: return 29;  // elementalchain
+        case 2: return 81;  // summonmonsterreckless
+        case 3: return 40;  // chaserautocreate
+        case 4: return 41;  // mpregenrateup
+        case 5: return 335; // forbiddencurse
+        }
+        break;
+    case 4: // M.Priest
+        switch (grow) {
+        case 1: return 45;  // gloriousbless
+        case 2: return 13;  // willdriver
+        case 3: return 47;  // chakraofpassion
+        case 4: return 252; // metamorphosis
+        }
+        break;
+    case 5: // F.Gunner
+        switch (grow) {
+        case 1: return 60;  // revolvercriticaldamageup
+        case 2: return 62;  // subweaponstuckdown
+        case 3: return 46;  // robotics
+        case 4: return 261; // overcharge
+        }
+        break;
+    case 6: // Thief
+        switch (grow) {
+        case 1: return 235; // shakedown
+        case 2: return 50;  // darkritual
+        case 3: return 85;  // firehide
+        case 4: return 101; // assasinsattitude
+        }
+        break;
+    case 7: // M.Fighter
+        switch (grow) {
+        case 1: return 36;  // lighttoleranceup
+        case 2: return 37;  // slowdownpowerup
+        case 3: return 43;  // doublethrow
+        case 4: return 50;  // definitegrab
+        }
+        break;
+    case 8: // M.Mage
+        switch (grow) {
+        case 1: return 28;  // manaburst
+        case 2: return 31;  // resonance
+        case 3: return 119; // bloodburn
+        case 4: return 75;  // windiness
+        case 5: return 98;  // delusion
+        }
+        break;
+    case 11: // F.Slayer
+        switch (grow) {
+        case 1: return 14;  // overdrive
+        case 2: return 76;  // congest
+        case 3: return 32;  // frenzy
+        case 4: return 84;  // fivecircle
+        case 5: return 281; // trace
+        }
+        break;
+    case 12: // Knight
+        switch (grow) {
+        case 1: return 41;  // warcry
+        case 2: return 80;  // brainstorm
+        case 3: return 114; // faithful
+        case 4: return 137; // foodfighting
+        }
+        break;
+    case 13: // Demonic Lancer
+        switch (grow) {
+        case 1: return 56;  // demoniclancerelease
+        case 2: return 11;  // auralance
+        case 3: return 72;  // manaextract
+        case 4: return 94;  // darkness
+        }
+        break;
+    case 14: // F.Priest
+        switch (grow) {
+        case 1: return 21;  // blessofprotection
+        case 2: return 44;  // fanaticism
+        case 3: return 57;  // prayfororacle
+        case 4: return 82;  // thesevendeadlysins
+        }
+        break;
+    case 15: // Gunblader
+        switch (grow) {
+        case 1: return 62;  // tacticscommand
+        case 2: return 46;  // missionstart
+        case 3: return 24;  // theveteran
+        case 4: return 88;  // corepraxis
+        }
+        break;
+    }
+    return 0;
+}
+
 static void uap_scale_and_collect_skills(uap_slot_t *s, void *ch)
 {
     void **vt = *(void ***)ch;
@@ -5202,6 +5447,8 @@ static void uap_scale_and_collect_skills(uap_slot_t *s, void *ch)
     s->off_count = 0;
     s->sub_skill_count = 0;
     s->next_skill_cursor = 0;
+    s->core_buff_sid = uap_core_buff_skill_id(s->job, grow);
+    s->next_buff_try_tick = 0;
     memset(s->skill_fail_until, 0, sizeof(s->skill_fail_until));
 
     // Scan combat/class skill IDs 1..499 (exclude system tag skills >= 500 like tagin/tagout).
@@ -5240,7 +5487,10 @@ static void uap_scale_and_collect_skills(uap_slot_t *s, void *ch)
         fn_set(sk, 0, want_lv);
         fn_set(sk, 1, want_lv);
 
-        if (id == UAP_SKILL_QUICK_REBOUND || id == UAP_SKILL_BACKSTEP || id == 175 || id == 190) {
+        if (id == UAP_SKILL_QUICK_REBOUND || id == UAP_SKILL_BACKSTEP || id == 175 || id == 190 || id == s->core_buff_sid) {
+            if (id == s->core_buff_sid && sk_type == 0) {
+                fn_set_1b88(sk, 1);
+            }
             continue;
         }
         if (sk_type != 0 || ((BYTE *)sk)[0x1D5D] == 0) {
@@ -6189,6 +6439,24 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
     s->busy_last_sid = 0;
     s->busy_last_idx = -1;
     s->qr_hold_until = 0;
+
+    // Prioritize core class self/party buff on dungeon entry and refresh every 45s.
+    if (s->core_buff_sid > 0 && (s->next_buff_try_tick == 0 || (int)(now - s->next_buff_try_tick) >= 0)) {
+        int b_null = 0, b_d5d = 0, b_unuse = 0, b_ef = 0;
+        if (uap_try_queue_skill(ch, s->core_buff_sid, 0, &b_null, &b_d5d, &b_unuse, &b_ef)) {
+            s->next_buff_try_tick = now + 45000u;
+            uap_clear_keys(s);
+            s->move_dir_x = 0;
+            s->move_dir_y = 0;
+            if (s->log_budget > 0) {
+                s->log_budget--;
+                uap_log("uap: buff pslot=%d ch=%p sid=%d\n", s->party_slot, ch, s->core_buff_sid);
+            }
+            uap_flush_cinput(s);
+            return;
+        }
+        s->next_buff_try_tick = now + ((b_ef > 0 || b_null > 0) ? 15000u : 5000u);
+    }
 
     // Unified room enemy + passive hazard + boss mechanic scan.
     void *nearest = NULL;

@@ -337,6 +337,7 @@ type townAIManager struct {
 	weapons          map[byte][]aiWeaponCandidate
 	gearBySlot       map[uint16][]aiWeaponCandidate
 	titles           []uint32
+	eqCat            *inventory.EquipmentCatalog
 	profCat          catalog.Characters
 	channelCtx       [2]byte
 	nextArrivalMs    int64
@@ -359,6 +360,7 @@ func newTownAIManager(eqCat *inventory.EquipmentCatalog, profCat catalog.Charact
 		nextActor:  townAIActorBase,
 		weapons:    make(map[byte][]aiWeaponCandidate, 16),
 		gearBySlot: make(map[uint16][]aiWeaponCandidate, len(aiInspectSlotTags)),
+		eqCat:      eqCat,
 		profCat:    profCat,
 		playerDirX: 1,
 	}
@@ -638,6 +640,12 @@ func (m *townAIManager) spawnRandomAIWithLevelRange(town, area uint32, x, y uint
 			return detailWorn[i].Slot < detailWorn[j].Slot
 		})
 		fame = uint32(int(level)*95 + 800 + m.rng.Intn(4200))
+	}
+
+	if m.eqCat != nil && len(detailWorn) > 0 {
+		if realFame := computeAIAdventurerFame(m.eqCat, detailWorn, equippedRunes, level); realFame > 0 {
+			fame = realFame
+		}
 	}
 
 	aicID := pickAICombatTemplate(prof, adv, m.rng)
@@ -1118,37 +1126,151 @@ func (m *townAIManager) UserInfoPackets(players []*townAIPlayer, channelCtx [2]b
 	return out, nil
 }
 
+func (m *townAIManager) rebuildAILoadoutForLevel(ai *townAIPlayer) {
+	if m == nil || ai == nil {
+		return
+	}
+	adv, awaken := m.pickAdvancement(ai.Profession, ai.Level)
+	if ai.Level >= 15 && ai.Advancement != 0 && ai.Profession != 9 && ai.Profession != 10 {
+		adv = ai.Advancement
+	}
+	basicEq, detailWorn, equippedRunes, fame := buildCompleteAILoadout(ai.Profession, adv, ai.Level, m.rng)
+	if len(detailWorn) > 0 {
+		ai.Advancement = adv
+		ai.Awakening = awaken
+		ai.Equipment = basicEq
+		ai.Worn = detailWorn
+		ai.EquippedRunes = equippedRunes
+		if m.eqCat != nil {
+			if realFame := computeAIAdventurerFame(m.eqCat, detailWorn, equippedRunes, ai.Level); realFame > 0 {
+				fame = realFame
+			}
+		}
+		ai.Fame = fame
+	}
+	ai.AICTemplate = pickAICombatTemplate(ai.Profession, ai.Advancement, m.rng)
+}
+
+func aiChrAttrWireU32(initMap, growthMap map[string]float32, key string, lv int, fallback float64) uint32 {
+	val := fallback
+	if base, ok := initMap[key]; ok {
+		val = float64(base)
+		if lv > 1 {
+			val += float64(lv-1) * float64(growthMap[key])
+		}
+	}
+	wire := math.Round(val * 10)
+	if wire <= 0 || math.IsNaN(wire) || math.IsInf(wire, 0) {
+		return 0
+	}
+	if wire > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(wire)
+}
+
+func aiChrAttrWireU16(initMap, growthMap map[string]float32, key string, lv int, fallback float64) uint16 {
+	v := aiChrAttrWireU32(initMap, growthMap, key, lv, fallback)
+	if v > math.MaxUint16 {
+		return math.MaxUint16
+	}
+	return uint16(v)
+}
+
+func aiChrAttrWireS16(initMap, growthMap map[string]float32, key string, lv int, fallback float64) int16 {
+	val := fallback
+	if base, ok := initMap[key]; ok {
+		val = float64(base)
+		if lv > 1 {
+			val += float64(lv-1) * float64(growthMap[key])
+		}
+	}
+	wire := math.Round(val * 10)
+	switch {
+	case math.IsNaN(wire) || math.IsInf(wire, 0):
+		return 0
+	case wire > math.MaxInt16:
+		return math.MaxInt16
+	case wire < math.MinInt16:
+		return math.MinInt16
+	default:
+		return int16(wire)
+	}
+}
+
 func aiInspectData(ai *townAIPlayer) (protocol.EntryAdditionBlock, []byte) {
+	return (*townAIManager)(nil).aiInspectData(ai)
+}
+
+func (m *townAIManager) aiInspectData(ai *townAIPlayer) (protocol.EntryAdditionBlock, []byte) {
 	lv := int(ai.Level)
 	if lv < 1 {
 		lv = 1
 	}
-	hpMax := uint32((2500 + lv*380) * 10)
-	mpMax := uint32((1800 + lv*240) * 10)
-	core := uint16((140 + lv*12) * 10)
-	defCore := uint16((110 + lv*9) * 10)
-	blob := protocol.EntryStatBlobUS100{
-		HPMax:          hpMax,
-		MPMax:          mpMax,
-		Strength:       core,
-		Vitality:       defCore,
-		Intelligence:   core,
-		Spirit:         defCore,
-		InventoryLimit: 80000,
-		HPRegen:        100,
-		MPRegen:        100,
-		MoveSpeed:      12000,
-		AttackSpeed:    12000,
-		CastSpeed:      12000,
-		HitRecovery:    500,
-		JumpPower:      100,
-		Weight:         12000,
-		BasePercent:    100,
+	var slotMask byte
+	if lv >= 60 {
+		slotMask |= 0x01 // Sub-Equipment
+	}
+	if lv >= 65 {
+		slotMask |= 0x02 // Magic Stone
+	}
+	if lv >= 90 {
+		slotMask |= 0x10 // Earring
+	}
+	var blob protocol.EntryStatBlobUS100
+	if m != nil && m.profCat.Professions != nil {
+		if prof, ok := m.profCat.Professions[ai.Profession]; ok {
+			initM := prof.InitialAttributes
+			growM := prof.BaseGrowth
+			blob = protocol.EntryStatBlobUS100{
+				HPMax:          aiChrAttrWireU32(initM, growM, "[hp max]", lv, float64(180+lv*45)),
+				MPMax:          aiChrAttrWireU32(initM, growM, "[mp max]", lv, float64(140+lv*25)),
+				Strength:       aiChrAttrWireU16(initM, growM, "[physical attack]", lv, 10+float64(lv)*4.8),
+				Vitality:       aiChrAttrWireU16(initM, growM, "[physical defense]", lv, 10+float64(lv)*4.5),
+				Intelligence:   aiChrAttrWireU16(initM, growM, "[magical attack]", lv, 10+float64(lv)*4.8),
+				Spirit:         aiChrAttrWireU16(initM, growM, "[magical defense]", lv, 10+float64(lv)*4.5),
+				Fire:           aiChrAttrWireS16(initM, growM, "[fire resistance]", lv, 0),
+				Water:          aiChrAttrWireS16(initM, growM, "[water resistance]", lv, 0),
+				Dark:           aiChrAttrWireS16(initM, growM, "[dark resistance]", lv, 0),
+				Light:          aiChrAttrWireS16(initM, growM, "[light resistance]", lv, 0),
+				InventoryLimit: aiChrAttrWireU32(initM, growM, "[inventory limit]", lv, 80000),
+				HPRegen:        aiChrAttrWireU16(initM, growM, "[hp regen speed]", lv, 100),
+				MPRegen:        aiChrAttrWireU16(initM, growM, "[mp regen speed]", lv, 100),
+				MoveSpeed:      aiChrAttrWireU32(initM, growM, "[move speed]", lv, 850),
+				AttackSpeed:    aiChrAttrWireU16(initM, growM, "[attack speed]", lv, 850),
+				CastSpeed:      aiChrAttrWireU16(initM, growM, "[cast speed]", lv, 700),
+				HitRecovery:    aiChrAttrWireU16(initM, growM, "[hit recovery]", lv, 600),
+				JumpPower:      aiChrAttrWireU16(initM, growM, "[jump power]", lv, 430),
+				Weight:         aiChrAttrWireU32(initM, growM, "[weight]", lv, 50000),
+				BasePercent:    100,
+			}
+		}
+	}
+	if blob.HPMax == 0 {
+		blob = protocol.EntryStatBlobUS100{
+			HPMax:          uint32((180 + lv*45) * 10),
+			MPMax:          uint32((140 + lv*25) * 10),
+			Strength:       uint16(math.Round((10 + float64(lv)*4.8) * 10)),
+			Vitality:       uint16(math.Round((10 + float64(lv)*4.5) * 10)),
+			Intelligence:   uint16(math.Round((10 + float64(lv)*4.8) * 10)),
+			Spirit:         uint16(math.Round((10 + float64(lv)*4.5) * 10)),
+			InventoryLimit: 80000,
+			HPRegen:        100,
+			MPRegen:        100,
+			MoveSpeed:      8500,
+			AttackSpeed:    8500,
+			CastSpeed:      7000,
+			HitRecovery:    6000,
+			JumpPower:      4300,
+			Weight:         50000,
+			BasePercent:    100,
+		}
 	}
 	block := protocol.EntryAdditionBlock{
-		Level:      uint32(lv),
-		Experience: uint64(lv) * 10000,
-		Value19:    ai.Fame,
+		Level:             uint32(lv),
+		Experience:        uint64(lv) * 10000,
+		Value19:           ai.Fame,
+		SlotExpansionMask: slotMask,
 	}
 	return block, blob.Bytes()
 }
@@ -1159,7 +1281,7 @@ func (m *townAIManager) AdditionPacket(ai *townAIPlayer, channelCtx [2]byte) (ou
 	if ai == nil || ai.ActorID == 0 || ai.ActorID == 0xffff {
 		return outboundPacket{}, fmt.Errorf("invalid town ai inspect target")
 	}
-	block, blob := aiInspectData(ai)
+	block, blob := m.aiInspectData(ai)
 	payload, err := protocol.UserInfoAdditionWithWornAndRunesUS224(ai.ActorID, block, blob, [2][]protocol.EntrySkill{}, ai.Worn, ai.EquippedRunes)
 	if err != nil {
 		return outboundPacket{}, fmt.Errorf("town ai addition %d (%s): %w", ai.ActorID, ai.Name, err)
@@ -1178,7 +1300,7 @@ func (m *townAIManager) InspectMode3Packet(ai *townAIPlayer, channelCtx [2]byte)
 	if ai == nil || ai.ActorID == 0 || ai.ActorID == 0xffff {
 		return outboundPacket{}, fmt.Errorf("invalid town ai inspect target")
 	}
-	block, blob := aiInspectData(ai)
+	block, blob := m.aiInspectData(ai)
 	clubName := protocol.SanitizeWireASCII(ai.Name+"Club", 31)
 	payload, err := protocol.UserInfoInspectMode3WithRunesUS224(ai.ActorID, block, blob, [2][]protocol.EntrySkill{}, ai.Worn, ai.EquippedRunes, clubName)
 	if err != nil {

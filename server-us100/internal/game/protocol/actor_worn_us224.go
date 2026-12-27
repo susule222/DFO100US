@@ -24,6 +24,7 @@ type ActorWornUS224 struct {
 	CloneTemplate           uint32 // avatar slots 0..11: secondary appearance template (0x1434eafcb -> SetCloneAvatar 0x14400a340)
 	Durability              uint16
 	Upgrade                 byte
+	SeparateUpgrade         byte // 0..8 refining level (锻造), 0x1434eb2d1 -> [rsp+0x4a] -> 0xb1+0x4c -> [item+0xa0]
 	Avatar                  bool
 	CreatureID              uint32 // slot 26 ([creature], type 0x1a at 0x1434eb0b1 -> 0x14391da90)
 	EnchantCard             uint32
@@ -107,7 +108,9 @@ func appendActorWornWithRunesUS224(p []byte, worn []ActorWornUS224, equippedRune
 		} else {
 			p = append(p, 0) // nested auxiliary-option count
 		}
-		p = add16(append(p, 0, 0, 0), 0)
+		// Binary-verified at DFO_unpacked.exe 0x1434eb2d1 -> [rsp+0x4a] -> [rbp+0x7c]
+		// (0xb1+0x4c SeparateUpgradeRowOffset) -> [item+0xa0].
+		p = add16(append(p, w.SeparateUpgrade, 0, 0), 0)
 		var sortLock byte
 		if w.SortLocked {
 			sortLock = 1

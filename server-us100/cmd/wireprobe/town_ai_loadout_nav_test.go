@@ -729,3 +729,128 @@ func TestSpawnRandomAIExcludesCreator(t *testing.T) {
 		t.Fatalf("expected broad coverage across playable professions, got %d: %v", len(seen), seen)
 	}
 }
+
+func TestTownAIFullEnhancementsRealStatsFameAndLevelSync(t *testing.T) {
+	cfg := filepath.Join("..", "..", "configs", "us100")
+	charsCat, err := catalog.LoadCharacters(filepath.Join(cfg, "characters.generated.json"))
+	if err != nil {
+		t.Fatalf("load characters catalog: %v", err)
+	}
+	lootCat, err := catalog.LoadLoot(filepath.Join(cfg, "loot.generated.json"))
+	if err != nil {
+		t.Fatalf("load loot catalog: %v", err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog(filepath.Join(cfg, "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatalf("load equipment catalog: %v", err)
+	}
+
+	rng := rand.New(rand.NewSource(20261227))
+	mgr := newTownAIManager(eqCat, charsCat, 20261227)
+	mgr.SetChannelContext([2]byte{1, 10})
+
+	// 1. Check fixed-damage physical subclass (M.Slayer Berserker: prof=0, adv=3 -> phys_indep, STR=3).
+	_, wornB, runesB, _ := buildCompleteAILoadout(0, 3, 100, rng)
+	bySlotB := map[uint16]protocol.ActorWornUS224{}
+	for _, w := range wornB {
+		bySlotB[w.Slot] = w
+	}
+	if wep := bySlotB[12]; wep.SeparateUpgrade < 7 {
+		t.Fatalf("expected Berserker Lv.100 weapon SeparateUpgrade >= 7, got %d", wep.SeparateUpgrade)
+	} else if wep.EnchantCard == 0 {
+		t.Fatalf("expected Berserker weapon EnchantCard > 0")
+	}
+	ampCount := 0
+	for _, sl := range []uint16{14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25} {
+		w, ok := bySlotB[sl]
+		if !ok {
+			t.Fatalf("missing combat slot %d", sl)
+		}
+		if w.EnchantCard == 0 {
+			t.Fatalf("missing EnchantCard on slot %d", sl)
+		}
+		if w.AmplifyType != 0 {
+			if w.AmplifyType != 3 || w.AmplifyValue == 0 {
+				t.Fatalf("Berserker slot %d unexpected amplify type=%d val=%d (want type=3, val>0)", sl, w.AmplifyType, w.AmplifyValue)
+			}
+			ampCount++
+		}
+	}
+	if ampCount == 0 {
+		t.Fatalf("expected amplified pieces on Lv.100 Berserker")
+	}
+	// Check avatars carry socketed emblems.
+	emblemFilled := 0
+	for sl := uint16(0); sl <= 9; sl++ {
+		if bySlotB[sl].EmblemSockets.HasAny() {
+			for _, es := range bySlotB[sl].EmblemSockets {
+				if es.Emblem != 0 {
+					emblemFilled++
+				}
+			}
+		}
+	}
+	if emblemFilled < 8 {
+		t.Fatalf("expected >= 8 socketed avatar emblems at Lv.100, got %d", emblemFilled)
+	}
+	// Check Creature (26) + Artifacts (27..29).
+	for _, sl := range []uint16{26, 27, 28, 29} {
+		if bySlotB[sl].Template == 0 {
+			t.Fatalf("missing creature/artifact slot %d", sl)
+		}
+	}
+
+	// 2. Check buffer SPR subclass (M.Priest Crusader: prof=4, adv=1 -> buf_spr, SPR=2).
+	_, wornC, _, _ := buildCompleteAILoadout(4, 1, 100, nil)
+	for _, w := range wornC {
+		if w.Slot >= 14 && w.Slot <= 25 && w.Slot != 24 && w.AmplifyType != 0 && w.AmplifyType != 2 {
+			t.Fatalf("Crusader slot %d unexpected amplify type=%d (want 2=SPR)", w.Slot, w.AmplifyType)
+		}
+	}
+
+	// 3. Check real fame parity & real .chr base stats + SlotExpansionMask.
+	realFame := computeAIAdventurerFame(eqCat, wornB, runesB, 100)
+	if realFame == 0 {
+		t.Fatal("computeAIAdventurerFame returned 0 for Lv.100 loadout")
+	}
+	ai := mgr.spawnRandomAIWithLevelRange(1, 0, 100, 100, 96, 96)
+	wantFame := computeAIAdventurerFame(eqCat, ai.Worn, ai.EquippedRunes, ai.Level)
+	if ai.Fame != wantFame {
+		t.Fatalf("spawned AI fame=%d != real BagAdventurerFameAtLevel=%d", ai.Fame, wantFame)
+	}
+	block, blob := mgr.aiInspectData(ai)
+	if block.SlotExpansionMask != 0x13 {
+		t.Fatalf("Lv.96 AI SlotExpansionMask=%#x want=0x13", block.SlotExpansionMask)
+	}
+	prof := charsCat.Professions[ai.Profession]
+	wantHP := uint32(math.Round((float64(prof.InitialAttributes["[hp max]"]) + 95*float64(prof.BaseGrowth["[hp max]"])) * 10))
+	gotHP := binary.LittleEndian.Uint32(blob[0:4])
+	if gotHP != wantHP {
+		t.Fatalf("Lv.96 prof=%d HP wire=%d want real .chr growth=%d", ai.Profession, gotHP, wantHP)
+	}
+
+	// 4. Verify syncAIPartyLevelPackets rebuilds loadout & emits BOTH Basic + Addition when level shifts >8.
+	w := &worldSession{
+		level:      100,
+		channelCtx: [2]byte{1, 10},
+		ai:         &worldAIState{townAI: mgr},
+	}
+	lowAI := mgr.spawnRandomAIWithLevelRange(1, 0, 100, 100, 30, 30)
+	w.ai.party = []uint16{lowAI.ActorID}
+	pkts := w.syncAIPartyLevelPackets()
+	if len(pkts) != 2 || pkts[0].Name != "town_ai_level_synced" || pkts[1].Name != "town_ai_addition" {
+		t.Fatalf("expected [town_ai_level_synced, town_ai_addition], got %+v", pkts)
+	}
+	if lowAI.Level != 100 {
+		t.Fatalf("expected AI level synced to 100, got %d", lowAI.Level)
+	}
+	hasEarring := false
+	for _, eq := range lowAI.Worn {
+		if eq.Slot == 25 {
+			hasEarring = true
+		}
+	}
+	if !hasEarring {
+		t.Fatal("expected rebuilt Lv.100 AI loadout to include Earring (slot 25)")
+	}
+}

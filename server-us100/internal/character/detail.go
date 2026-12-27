@@ -147,6 +147,7 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 			Template:                item.Template,
 			Durability:              item.Durability,
 			Upgrade:                 item.EffectiveUpgrade(),
+			SeparateUpgrade:         item.SeparateUpgrade,
 			Avatar:                  false,
 			CreatureID:              item.CreatureID,
 			EnchantCard:             item.EnchantCard,
