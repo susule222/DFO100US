@@ -23,6 +23,8 @@ type FinishReceipt struct {
 	Source            string                   `json:"source"`
 	Model             string                   `json:"model"`
 	Items             []inventory.AwardReceipt `json:"items,omitempty"`
+	DNLConsumed       []ItemNeed               `json:"dnl_consumed,omitempty"`
+	DNLAwards         []ItemNeed               `json:"dnl_awards,omitempty"`
 	Consumed          bool                     `json:"consumed,omitempty"`
 }
 type FinishResult struct {
@@ -73,28 +75,57 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 	if !rewardUsable(d) {
 		return out, ErrRewardPending
 	}
+	var preDNLConsumed []ItemNeed
+	if model == CollectItems || model == SeekAndMeetNPC {
+		needs := collection(d)
+		if model == SeekAndMeetNPC {
+			obj, _ := SeekMeet(d)
+			needs = obj.Items
+		}
+		if s.DNL != nil {
+			for _, n := range needs {
+				if s.DNL.IsDNLItem(n.Template) {
+					preDNLConsumed = append(preDNLConsumed, n)
+				}
+			}
+			if len(preDNLConsumed) > 0 && !s.DNL.HasItems(role.AccountID, role.ID, preDNLConsumed) {
+				return out, fmt.Errorf("required quest items missing")
+			}
+		}
+	}
 	commit, e := s.Store.CommitQuestRewardWithMaterials(ctx, role.AccountID, role.ID, r.ID, s.Catalog.Source.Checksum, model, s.Progression.Rules.Model, func(current storage.Character, currentMats map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
 		var state character.State
 		var matDeltas map[uint32]int64
 		consumed := model == CollectItems || model == SeekAndMeetNPC
+		var dnlConsumed []ItemNeed
 		if consumed {
 			needs := collection(d)
 			if model == SeekAndMeetNPC {
 				obj, _ := SeekMeet(d)
 				needs = obj.Items
 			}
-			bag, err := inventory.ReadBag(current.State)
-			if err != nil {
-				return nil, nil, nil, err
+			var bagNeeds []ItemNeed
+			for _, n := range needs {
+				if s.DNL != nil && s.DNL.IsDNLItem(n.Template) {
+					dnlConsumed = append(dnlConsumed, n)
+				} else {
+					bagNeeds = append(bagNeeds, n)
+				}
 			}
-			var enough bool
-			bag, matDeltas, enough = takeItemsWithAccountMaterials(bag, currentMats, needs)
-			if !enough {
-				return nil, nil, nil, fmt.Errorf("required quest items missing")
-			}
-			current.State, err = inventory.SaveBag(current.State, bag)
-			if err != nil {
-				return nil, nil, nil, err
+			if len(bagNeeds) > 0 {
+				bag, err := inventory.ReadBag(current.State)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				var enough bool
+				bag, matDeltas, enough = takeItemsWithAccountMaterials(bag, currentMats, bagNeeds)
+				if !enough {
+					return nil, nil, nil, fmt.Errorf("required quest items missing")
+				}
+				current.State, err = inventory.SaveBag(current.State, bag)
+				if err != nil {
+					return nil, nil, nil, err
+				}
 			}
 		}
 		if e := json.Unmarshal(current.State, &state); e != nil {
@@ -243,7 +274,12 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 			}
 		}
 		var items []inventory.AwardReceipt
+		var dnlAwards []ItemNeed
 		for _, a := range awards {
+			if s.DNL != nil && s.DNL.IsDNLItem(a.Template) {
+				dnlAwards = append(dnlAwards, ItemNeed{Template: a.Template, Amount: a.Amount})
+				continue
+			}
 			if inventory.IsAccountCubeOrSoul(a.Template) {
 				if matDeltas == nil {
 					matDeltas = map[uint32]int64{}
@@ -267,7 +303,7 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 			}
 			items = append(items, item)
 		}
-		receipt, e := json.Marshal(FinishReceipt{Quest: r.ID, Experience: gain, Gold: gold, Awakening: grantedAwakening, TP: tpReward, ExpertJob: grantedExpertJob, SlotExpansionMask: grantedSlotMask, Source: s.Catalog.Source.Checksum, Model: s.Progression.Rules.Model, Items: items, Consumed: consumed})
+		receipt, e := json.Marshal(FinishReceipt{Quest: r.ID, Experience: gain, Gold: gold, Awakening: grantedAwakening, TP: tpReward, ExpertJob: grantedExpertJob, SlotExpansionMask: grantedSlotMask, Source: s.Catalog.Source.Checksum, Model: s.Progression.Rules.Model, Items: items, DNLConsumed: dnlConsumed, DNLAwards: dnlAwards, Consumed: consumed})
 		return saved.State, receipt, matDeltas, e
 	}, s.Index().Entries[uint32(r.ID)].Links)
 	if e != nil {
@@ -278,6 +314,11 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 	}
 	if out.Receipt.Quest != r.ID || out.Receipt.Source != s.Catalog.Source.Checksum {
 		return out, fmt.Errorf("quest reward receipt mismatch")
+	}
+	if commit.Applied && s.DNL != nil && (len(out.Receipt.DNLConsumed) > 0 || len(out.Receipt.DNLAwards) > 0) {
+		if _, derr := s.DNL.ConsumeAndAward(role.AccountID, role.ID, out.Receipt.DNLConsumed, out.Receipt.DNLAwards); derr != nil {
+			return out, derr
+		}
 	}
 	out.Role, out.Applied = commit.Character, commit.Applied
 	return out, nil

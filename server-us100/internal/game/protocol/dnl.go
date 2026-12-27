@@ -8,32 +8,38 @@ import (
 // Dungeon & Life ("地下城与生活" / Ah-yi event) client->server CMDs and server->client NOTIs
 // verified directly against DFO_unpacked.exe (handlers 0x140982250..0x1409be160).
 const (
-	CmdDNLStorageOpen      uint16 = 1892 // 0x764: open DNL storage
-	CmdDNLStorageAction    uint16 = 1893 // 0x765: storage move/swap action
+	CmdDNLStorageOpen      uint16 = 1892 // 0x764: companion 6-slot UI open (module 0x1409bf1e7)
+	CmdDNLStorageAction    uint16 = 1893 // 0x765: companion 6-slot UI action (module 0x1409bf1e7)
 	CmdDNLNPCGreeting      uint16 = 1907 // 0x773: Seria's Room Ah-yi (100001488 / 400001302) greeting
-	CmdDNLBuildingInteract uint16 = 1908 // 0x774: DNL building interaction
-	CmdDNLProduceAction    uint16 = 1909 // 0x775: craft/produce queue action
-	CmdDNLProduceCancel    uint16 = 1910 // 0x776: craft/produce cancel
-	CmdDNLProduceClaim     uint16 = 1911 // 0x777: craft/produce claim
+	CmdDNLBuildingInteract uint16 = 1908 // 0x774: DNL obstacle clear / area unlock
+	CmdDNLProduceAction    uint16 = 1909 // 0x775: BB storage deposit/withdraw
+	CmdDNLProduceCancel    uint16 = 1910 // 0x776: BB storage withdraw slot
+	CmdDNLProduceClaim     uint16 = 1911 // 0x777: BB storage tier expansion
 	CmdDNLNPCGift          uint16 = 1912 // 0x778: NPC intimacy gift/talk
-	CmdDNLFarmAction       uint16 = 1913 // 0x779: farm plant/water/expand action
-	CmdDNLFarmHarvest      uint16 = 1914 // 0x77a: farm harvest action
+	CmdDNLFarmAction       uint16 = 1913 // 0x779: building special skill (farm speed / archive refresh)
+	CmdDNLFarmHarvest      uint16 = 1914 // 0x77a: gathering object harvest
 	CmdDNLSimpleAck        uint16 = 1916 // 0x77c: simple acknowledge action
-	CmdDNLVisitAction      uint16 = 1917 // 0x77d: town visit action
-	CmdDNLTownList         uint16 = 1918 // 0x77e: DNL town directory query
-	CmdDNLLikeTown         uint16 = 1919 // 0x77f: like/recommend town
-	CmdDNLLeaveVisit       uint16 = 1920 // 0x780: return from visiting town
-	CmdDNLBuildAction      uint16 = 1921 // 0x781: place / move / remove building or deco
+	CmdDNLVisitAction      uint16 = 1917 // 0x77d: exchange area landmark like
+	CmdDNLTownList         uint16 = 1918 // 0x77e: exchange area landmark summon
+	CmdDNLLikeTown         uint16 = 1919 // 0x77f: fountain prayer buff
+	CmdDNLLeaveVisit       uint16 = 1920 // 0x780: fountain peace / explorer club buff
+	CmdDNLBuildAction      uint16 = 1921 // 0x781: place / move / upgrade / store / re-place building or deco
 	CmdDNLEnterTown        uint16 = 1922 // 0x782: enter Dungeon & Life town (136/0)
 	CmdDNLCraftAction      uint16 = 1923 // 0x783: manufacture / craft action
+	CmdDNLFarmCropAction   uint16 = 1924 // 0x784: farm crop plant / water / harvest (writer 0x140971f35)
 	CmdDNLCraftBooster     uint16 = 1925 // 0x785: craft booster action
 	CmdDNLFishingAction    uint16 = 1926 // 0x786: fishing mini-game action
 	CmdDNLTutorialSave     uint16 = 1927 // 0x787: save tutorial step
 
 	NotiDNLNPCList       uint16 = 2082 // 0x822: full NPC intimacy / tutorial state list
 	NotiDNLNPCSync       uint16 = 2083 // 0x823: incremental NPC list sync (shares 0x1409aea90)
+	NotiDNLLandmarkState uint16 = 2085 // 0x825: exchange area landmark state sync (0x140995e00)
 	NotiDNLSealSync      uint16 = 2086 // 0x826: Dungeon & Life seal count (490023875 -> [DNLInv+0x08])
+	NotiDNLThemeUnlock   uint16 = 2087 // 0x827: unlocked BG/tile/weather theme lists (0x1409af0e0)
+	NotiDNLLandmarkList  uint16 = 2088 // 0x828: exchange area landmark list (0x140995ea0)
 	NotiDNLOwnTown       uint16 = 2089 // 0x829: own Dungeon & Life town layout & blocks
+	NotiDNLFarmCropSync  uint16 = 2090 // 0x82a: farm crop timers & status sync (0x1409712c0)
+	NotiDNLVisitTown     uint16 = 2091 // 0x82b: visiting town layout (0x1409af4a0)
 	NotiDNLTutorialSync  uint16 = 2092 // 0x82c: town level & param sync
 	NotiDNLInventoryFull uint16 = 2094 // 0x82e: full DNL inventory (spaces 0..3)
 	NotiDNLInventorySync uint16 = 2095 // 0x82f: incremental DNL inventory space sync
@@ -63,6 +69,7 @@ func IsDNLCommand(cmdID uint16) bool {
 		CmdDNLBuildAction,
 		CmdDNLEnterTown,
 		CmdDNLCraftAction,
+		CmdDNLFarmCropAction,
 		CmdDNLCraftBooster,
 		CmdDNLFishingAction,
 		CmdDNLTutorialSave:
@@ -365,12 +372,221 @@ func DNLNPCGiftAck(npcID, itemID uint32, level byte, intimacy uint16) []byte {
 	return p
 }
 
-// DNLFarmActionAck encodes ACK 1913 (0x779, handler 0x1409adae0).
-func DNLFarmActionAck(op byte, slot uint32, state byte) []byte {
-	p := make([]byte, 0, 8)
+// DNLFarmActionPair is one (id, state) trailing record inside ACK 1913 (0x1409adae0).
+type DNLFarmActionPair struct {
+	ID    uint32
+	State byte
+}
+
+// DNLBuildingSkillRequest is CMD 1913 (0x779, writer 0x1409baaec): u8 op, u32 buildingID, u8 param.
+type DNLBuildingSkillRequest struct {
+	Op         byte
+	BuildingID uint32
+	Param      byte
+}
+
+func DecodeDNLBuildingSkillAction(p []byte) (DNLBuildingSkillRequest, error) {
+	if len(p) < 6 {
+		return DNLBuildingSkillRequest{}, fmt.Errorf("cmd 1913 requires >=6 bytes, got %d", len(p))
+	}
+	return DNLBuildingSkillRequest{
+		Op:         p[0],
+		BuildingID: binary.LittleEndian.Uint32(p[1:5]),
+		Param:      p[5],
+	}, nil
+}
+
+// DNLBuildingSkillAck encodes ACK 1913 (0x779, handler 0x1409adae0).
+func DNLBuildingSkillAck(op byte, buildingID uint32, param byte, pairs []DNLFarmActionPair) []byte {
+	count := len(pairs)
+	if count > 255 {
+		count = 255
+	}
+	p := make([]byte, 0, 8+count*5)
 	p = append(p, 1, op)
-	p = add32(p, slot)
-	p = append(p, state, 0)
+	p = add32(p, buildingID)
+	p = append(p, param, byte(count))
+	for _, pr := range pairs[:count] {
+		p = add32(p, pr.ID)
+		p = append(p, pr.State)
+	}
+	return p
+}
+
+// DNLFarmActionAck encodes ACK 1913 (0x779, handler 0x1409adae0) with 0 trailing pairs.
+func DNLFarmActionAck(op byte, slot uint32, state byte) []byte {
+	return DNLBuildingSkillAck(op, slot, state, nil)
+}
+
+// DNLFarmCropActionRequest is CMD 1924 (0x784, writer 0x140971f35): u8 op, u32 slot, u32 seedID.
+type DNLFarmCropActionRequest struct {
+	Op     byte
+	Slot   uint32
+	SeedID uint32
+}
+
+func DecodeDNLFarmCropAction(p []byte) (DNLFarmCropActionRequest, error) {
+	if len(p) < 9 {
+		return DNLFarmCropActionRequest{}, fmt.Errorf("cmd 1924 requires >=9 bytes, got %d", len(p))
+	}
+	return DNLFarmCropActionRequest{
+		Op:     p[0],
+		Slot:   binary.LittleEndian.Uint32(p[1:5]),
+		SeedID: binary.LittleEndian.Uint32(p[5:9]),
+	}, nil
+}
+
+// DNLFarmCropEntry is one planted crop record inside NOTI 2090 (0x1409712c0).
+type DNLFarmCropEntry struct {
+	Slot     uint32
+	SeedID   uint32
+	FinishAt uint32
+	Watered  byte
+}
+
+// NotiDNLFarmCropSyncPayload encodes NOTI 2090 (0x82a, handler 0x1409712c0).
+func NotiDNLFarmCropSyncPayload(crops []DNLFarmCropEntry) []byte {
+	count := len(crops)
+	if count > 255 {
+		count = 255
+	}
+	p := make([]byte, 0, 1+count*13)
+	p = append(p, byte(count))
+	for _, c := range crops[:count] {
+		p = add32(p, c.Slot)
+		p = add32(p, c.SeedID)
+		p = add32(p, c.FinishAt)
+		p = append(p, c.Watered)
+	}
+	return p
+}
+
+// NotiDNLThemeUnlockPayload encodes NOTI 2087 (0x827, handler 0x1409af0e0):
+// three u8-length-prefixed byte lists (bg, tile, weather).
+func NotiDNLThemeUnlockPayload(bgs, tiles, weathers []byte) []byte {
+	clamp := func(b []byte) []byte {
+		if len(b) > 255 {
+			return b[:255]
+		}
+		return b
+	}
+	bgs, tiles, weathers = clamp(bgs), clamp(tiles), clamp(weathers)
+	p := make([]byte, 0, 3+len(bgs)+len(tiles)+len(weathers))
+	p = append(p, byte(len(bgs)))
+	p = append(p, bgs...)
+	p = append(p, byte(len(tiles)))
+	p = append(p, tiles...)
+	p = append(p, byte(len(weathers)))
+	p = append(p, weathers...)
+	return p
+}
+
+// DNLLandmarkSummonRequest is CMD 1918 (0x77e, writer 0x140999c38): u8 flag, 3*u32, char[41] msg.
+type DNLLandmarkSummonRequest struct {
+	Flag    byte
+	A       uint32
+	B       uint32
+	C       uint32
+	Message [41]byte
+}
+
+func DecodeDNLLandmarkSummon(p []byte) (DNLLandmarkSummonRequest, error) {
+	if len(p) < 13 {
+		return DNLLandmarkSummonRequest{}, fmt.Errorf("cmd 1918 requires >=13 bytes, got %d", len(p))
+	}
+	req := DNLLandmarkSummonRequest{
+		Flag: p[0],
+		A:    binary.LittleEndian.Uint32(p[1:5]),
+		B:    binary.LittleEndian.Uint32(p[5:9]),
+		C:    binary.LittleEndian.Uint32(p[9:13]),
+	}
+	if len(p) > 13 {
+		copy(req.Message[:], p[13:])
+	}
+	return req, nil
+}
+
+// NotiDNLLandmarkStatePayload encodes NOTI 2085 (0x825, handler 0x140995e00).
+func NotiDNLLandmarkStatePayload(ids []uint32, flagA, flagB byte) []byte {
+	count := len(ids)
+	if count > 255 {
+		count = 255
+	}
+	p := make([]byte, 0, 3+count*4)
+	p = append(p, byte(count))
+	for _, id := range ids[:count] {
+		p = add32(p, id)
+	}
+	p = append(p, flagA, flagB)
+	return p
+}
+
+// DNLLandmarkEntry is one active landmark record inside NOTI 2088 (0x140995ea0).
+type DNLLandmarkEntry struct {
+	ActorID uint16
+	F1      uint32
+	F2      uint32
+	F3      uint32
+	F4      uint32
+	F5      uint32
+	Mode    byte
+	F6      uint32
+	F7      byte
+	Message [41]byte
+}
+
+// NotiDNLLandmarkListPayload encodes NOTI 2088 (0x828, handler 0x140995ea0).
+func NotiDNLLandmarkListPayload(entries []DNLLandmarkEntry) []byte {
+	p := make([]byte, 0, 4+len(entries)*69)
+	p = add32(p, uint32(len(entries)))
+	for _, e := range entries {
+		p = add16(p, e.ActorID)
+		p = add32(p, e.F1)
+		p = add32(p, e.F2)
+		p = add32(p, e.F3)
+		p = add32(p, e.F4)
+		p = add32(p, e.F5)
+		p = append(p, e.Mode)
+		p = add32(p, e.F6)
+		p = append(p, e.F7)
+		p = append(p, e.Message[:]...)
+	}
+	return p
+}
+
+// NotiDNLVisitTownPayload encodes NOTI 2091 (0x82b, handler 0x1409af4a0):
+// OwnerID..UnlockedBlocks (same layout as appendTownSharedHeader without FarmTier/FarmSlots/SealPoints).
+func NotiDNLVisitTownPayload(s DNLTownSnapshot) []byte {
+	p := make([]byte, 0, 128)
+	p = add32(p, s.OwnerID)
+	p = add32(p, s.AreaID)
+	p = add32(p, s.BGID)
+	p = add32(p, s.TileID)
+	p = add32(p, s.Skin3ID)
+	p = add32(p, uint32(len(s.Buildings)))
+	for _, b := range s.Buildings {
+		p = add32(p, b.TypeID)
+		p = add32(p, b.X)
+		p = add32(p, b.Y)
+		p = add32(p, b.Level)
+		p = add32(p, b.Extra1)
+		p = add32(p, b.Extra2)
+		p = append(p, b.SealFlag)
+	}
+	p = add32(p, uint32(len(s.Decos)))
+	for _, d := range s.Decos {
+		p = add32(p, d.DecoID)
+		p = add32(p, d.X)
+		p = add32(p, d.Y)
+		p = add32(p, d.Flip)
+		p = add32(p, d.Extra)
+	}
+	blkLen := len(s.UnlockedBlocks)
+	if blkLen > 255 {
+		blkLen = 255
+	}
+	p = append(p, byte(blkLen))
+	p = append(p, s.UnlockedBlocks[:blkLen]...)
 	return p
 }
 
@@ -419,13 +635,50 @@ func DNLCraftBoosterAck(a, b, c uint32) []byte {
 	return p
 }
 
-// DNLFishingActionAck encodes ACK 1926 (0x786, handler 0x140982250).
+// DNLFishingActionAck encodes ACK 1926 (0x786, handler 0x140982250): u8 ok + 3*u32.
 func DNLFishingActionAck(a, b, c uint32) []byte {
 	p := make([]byte, 0, 13)
 	p = append(p, 1)
 	p = add32(p, a)
 	p = add32(p, b)
 	p = add32(p, c)
+	return p
+}
+
+// DNLFishingStartAck encodes ACK 1926 for Mode=1 (start fishing -> opens minigame UI 0x489):
+// u8 ok=1, u32 actionRes=0, u32 param2=0, u32 subMode=1, u32 target (17 bytes total).
+func DNLFishingStartAck(target uint32) []byte {
+	p := make([]byte, 0, 17)
+	p = append(p, 1)
+	p = add32(p, 0)
+	p = add32(p, 0)
+	p = add32(p, 1)
+	p = add32(p, target)
+	return p
+}
+
+// DNLFishingCatchAck encodes ACK 1926 for Mode=2 success (0x14098262e -> 0x140981460):
+// u8 ok=1, u32 actionRes=1, u32 param2=0, u32 subMode=1, u32 fishID, u32 size (21 bytes total).
+func DNLFishingCatchAck(fishID, size uint32) []byte {
+	p := make([]byte, 0, 21)
+	p = append(p, 1)
+	p = add32(p, 1)
+	p = add32(p, 0)
+	p = add32(p, 1)
+	p = add32(p, fishID)
+	p = add32(p, size)
+	return p
+}
+
+// DNLFishingFailAck encodes ACK 1926 for Mode=2 fail/cancel (0x1409825f3 -> 0x140981400):
+// u8 ok=1, u32 actionRes=1, u32 param2=0, u32 subMode=2, u32 itemID (17 bytes total).
+func DNLFishingFailAck(itemID uint32) []byte {
+	p := make([]byte, 0, 17)
+	p = append(p, 1)
+	p = add32(p, 1)
+	p = add32(p, 0)
+	p = add32(p, 2)
+	p = add32(p, itemID)
 	return p
 }
 

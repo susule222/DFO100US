@@ -123,6 +123,9 @@ type worldSession struct {
 	hasLoginCipherKey         bool
 	channelType               uint32
 	arena                     *arenaSessionState
+	dnlFishRod                uint32
+	dnlFishBait               uint32
+	dnlActiveLandmarkMsg      [41]byte
 	disguiseType              byte
 	disguiseIndex             uint32
 	disguiseItem              uint32
@@ -241,7 +244,7 @@ func (w *worldSession) arenaSpawnPosition() storage.WorldPosition {
 }
 
 func (w *worldSession) isEphemeralTownPosition(town uint32) bool {
-	return w != nil && (w.channelType == 70 || town == 90 || isPvPChannelType(w.channelType) || town == 10)
+	return w != nil && (w.channelType == 70 || town == 90 || isPvPChannelType(w.channelType) || town == 10 || town == 136 || town == 150)
 }
 
 func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition) error {
@@ -271,8 +274,9 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 		// Override to Arena Lobby (Town 10) in memory only so normal-channel
 		// persisted coordinates are never clobbered.
 		saved.Position = w.arenaSpawnPosition()
-	} else if saved.Position.Town == 90 || saved.Position.Town == 10 {
-		// Recover automatically if a character ever had Town 90 or Town 10 persisted.
+	} else if saved.Position.Town == 90 || saved.Position.Town == 10 || saved.Position.Town == 136 || saved.Position.Town == 150 {
+		// Recover automatically if a character ever had ephemeral towns (Avatar Market 90,
+		// Arena Lobby 10, Homestead 136, Exchange Area 150) persisted.
 		if healed, saveErr := w.service.Store.SaveWorld(ctx, w.account, role.ID, saved, spawn); saveErr == nil {
 			saved = healed
 		} else {
@@ -349,7 +353,7 @@ func (w *worldSession) currentAreaWalkableAndSeria(town, area uint32) ([][4]int3
 	if !ok {
 		return nil, false
 	}
-	isSeria := a.SeriaReturnWarp || strings.Contains(strings.ToLower(a.MapPath), "seria")
+	isSeria := a.SeriaReturnWarp || strings.Contains(strings.ToLower(a.MapPath), "seria") || town == 136
 	return a.Walkable, isSeria
 }
 

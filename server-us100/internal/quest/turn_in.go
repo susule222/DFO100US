@@ -1,6 +1,32 @@
 package quest
 
-import "dfolan/internal/inventory"
+import (
+	"dfolan/internal/inventory"
+	"dfolan/internal/storage"
+)
+
+func (s *Service) hasRequiredItems(role storage.Character, bag inventory.Bag, acctMats map[uint32]uint32, needs []ItemNeed) bool {
+	if len(needs) == 0 {
+		return false
+	}
+	var dnlNeeds, bagNeeds []ItemNeed
+	for _, n := range needs {
+		if s.DNL != nil && s.DNL.IsDNLItem(n.Template) {
+			dnlNeeds = append(dnlNeeds, n)
+		} else {
+			bagNeeds = append(bagNeeds, n)
+		}
+	}
+	if len(dnlNeeds) > 0 && !s.DNL.HasItems(role.AccountID, role.ID, dnlNeeds) {
+		return false
+	}
+	if len(bagNeeds) > 0 {
+		if _, _, ok := takeItemsWithAccountMaterials(bag, acctMats, bagNeeds); !ok {
+			return false
+		}
+	}
+	return true
+}
 
 // Only loose bag contents can be handed in. Make a private copy so a later
 // missing ingredient or a full reward bag cannot partly consume the inputs.

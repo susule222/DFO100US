@@ -7,6 +7,8 @@ import (
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
+	"dfolan/internal/progression"
+	"dfolan/internal/quest"
 	"dfolan/internal/storage"
 	"encoding/binary"
 	"encoding/hex"
@@ -71,17 +73,18 @@ func TestDNLFlowInitGreetingEnterBuildAndTutorial(t *testing.T) {
 	ctx := context.Background()
 	store, w := newTestDNLSession(t)
 
-	// 1. Login bootstrap emits NOTI 2089, NOTI 2082, NOTI 2092, NOTI 2086, NOTI 2096, NOTI 2094
+	// 1. Login bootstrap emits NOTI 2089, NOTI 2082, NOTI 2092, NOTI 2086, NOTI 2096, NOTI 2094, NOTI 2087
 	initPkts := w.dnlInitPackets()
-	if len(initPkts) != 6 {
-		t.Fatalf("expected 6 DNL init packets, got %d", len(initPkts))
+	if len(initPkts) != 7 {
+		t.Fatalf("expected 7 DNL init packets, got %d", len(initPkts))
 	}
 	if initPkts[0].ID != protocol.NotiDNLOwnTown ||
 		initPkts[1].ID != protocol.NotiDNLNPCList ||
 		initPkts[2].ID != protocol.NotiDNLTutorialSync ||
 		initPkts[3].ID != protocol.NotiDNLSealSync ||
 		initPkts[4].ID != protocol.NotiDNLPlayPointSync ||
-		initPkts[5].ID != protocol.NotiDNLInventoryFull {
+		initPkts[5].ID != protocol.NotiDNLInventoryFull ||
+		initPkts[6].ID != protocol.NotiDNLThemeUnlock {
 		t.Fatalf("unexpected DNL init packet IDs: %+v", initPkts)
 	}
 
@@ -120,7 +123,7 @@ func TestDNLFlowInitGreetingEnterBuildAndTutorial(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CMD 1922 failed: %v", err)
 	}
-	if len(pkts) != 5 || pkts[0].ID != protocol.CmdDNLEnterTown || pkts[0].Payload[0] != 1 {
+	if len(pkts) != 6 || pkts[0].ID != protocol.CmdDNLEnterTown || pkts[0].Payload[0] != 1 {
 		t.Fatalf("unexpected CMD 1922 reply: %+v", pkts)
 	}
 	if gotArea := binary.LittleEndian.Uint32(pkts[0].Payload[5:9]); gotArea != 0 {
@@ -410,5 +413,273 @@ func TestDNLInitMigratesRepeatedSpace0Grants(t *testing.T) {
 	}
 	if st := w.loadDNLState(); st.SealPoints != 575 || st.MigrateSeq != 2 {
 		t.Fatalf("after 2nd migration: seals=%d seq=%d, want (575, 2)", st.SealPoints, st.MigrateSeq)
+	}
+}
+
+func TestDNLFullAuditFixes(t *testing.T) {
+	ctx := context.Background()
+	store, w := newTestDNLSession(t)
+	bc, err := catalog.LoadBoosters("../../configs/us100/boosters.generated.json.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, err := inventory.LoadBagRules("../../configs/us100/rules.bag.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.loot.Boosters = bc
+	w.loot.BagRules = rules
+
+	// 1. Account-shared migration from legacy dnl_char_%d_%d -> dnl_acct_%d
+	legacy := defaultDNLState()
+	legacy.SealPoints = 888
+	legacy.TownLevel = 3
+	if err := store.Database().Put(eventUIStateTable, dnlLegacyCharStateKey(w.account, w.role.ID), legacy); err != nil {
+		t.Fatal(err)
+	}
+	migrated := w.loadDNLState()
+	if migrated.SealPoints != 888 || migrated.TownLevel != 3 || len(migrated.NPCs) != 29 {
+		t.Fatalf("expected legacy migration + 29 NPCs, got seals=%d lv=%d npcs=%d", migrated.SealPoints, migrated.TownLevel, len(migrated.NPCs))
+	}
+	// Verify second character on same account sees the exact same DNL state
+	otherRole := storage.Character{AccountID: w.account, ID: w.role.ID + 999}
+	otherSt := loadDNLStateFromStore(store, w.account, otherRole.ID)
+	if otherSt.SealPoints != 888 || otherSt.TownLevel != 3 {
+		t.Fatalf("expected account-shared DNL state across characters, got %+v", otherSt)
+	}
+
+	// 2. CMD 1924 farm plant -> CMD 1913 speed boost -> CMD 1924 water -> CMD 1924 harvest
+	st := w.loadDNLState()
+	st.SealPoints = 2000
+	st.PlayPoints = 100
+	st.TownLevel = 1
+	st.BagItems[10332626] = 2 // strawberry seed
+	st.BagItems[10332523] = 20
+	st.BagItems[10332644] = 2 // fishing bait
+	_ = w.saveDNLState(st)
+
+	plantReq := make([]byte, 9)
+	plantReq[0] = 1
+	binary.LittleEndian.PutUint32(plantReq[1:5], 0)
+	binary.LittleEndian.PutUint32(plantReq[5:9], 10332626)
+	pPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLFarmCropAction, plantReq)
+	if err != nil || !hasPacket(pPkts, 0, protocol.NotiDNLFarmCropSync) || !hasPacket(pPkts, 0, protocol.NotiDNLPlayPointSync) {
+		t.Fatalf("CMD 1924 plant failed: pkts=%+v err=%v", pPkts, err)
+	}
+	// CMD 1913 (6B) speeds up active crops
+	boostReq := make([]byte, 6)
+	boostReq[0] = 1
+	binary.LittleEndian.PutUint32(boostReq[1:5], 6)
+	bPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLFarmAction, boostReq)
+	if err != nil || !hasPacket(bPkts, 0, protocol.NotiDNLFarmCropSync) {
+		t.Fatalf("CMD 1913 speed boost failed: pkts=%+v err=%v", bPkts, err)
+	}
+	// Harvest slot 0
+	harvReq := make([]byte, 9)
+	harvReq[0] = 3
+	binary.LittleEndian.PutUint32(harvReq[1:5], 0)
+	hPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLFarmCropAction, harvReq)
+	if err != nil || !hasPacket(hPkts, 0, protocol.NotiDNLFarmCropSync) || !hasPacket(hPkts, 0, protocol.NotiDNLInventorySync) {
+		t.Fatalf("CMD 1924 harvest failed: pkts=%+v err=%v", hPkts, err)
+	}
+	if got := w.loadDNLState(); got.BagItems[10332583] != 1 || got.BagItems[10332626] != 1 {
+		t.Fatalf("unexpected farm result: bag=%+v", got.BagItems)
+	}
+
+	// 3. CMD 1926 Mode=1 start (17B) -> Mode=2 success (21B) & Mode=2 fail (17B)
+	fStart := make([]byte, 40)
+	binary.LittleEndian.PutUint32(fStart[0:4], 1)
+	binary.LittleEndian.PutUint32(fStart[8:12], 10332639)  // rod
+	binary.LittleEndian.PutUint32(fStart[16:20], 10332644) // bait at 5th u32
+	binary.LittleEndian.PutUint32(fStart[20:24], 1)        // Mode=1
+	fsPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLFishingAction, fStart)
+	if err != nil || len(fsPkts) != 1 || len(fsPkts[0].Payload) != 17 {
+		t.Fatalf("CMD 1926 start failed: pkts=%+v err=%v", fsPkts, err)
+	}
+	fCatch := make([]byte, 40)
+	binary.LittleEndian.PutUint32(fCatch[0:4], 1)
+	binary.LittleEndian.PutUint32(fCatch[8:12], 1)  // result=1 success
+	binary.LittleEndian.PutUint32(fCatch[12:16], 5) // score=5
+	binary.LittleEndian.PutUint32(fCatch[20:24], 2) // Mode=2
+	fcPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLFishingAction, fCatch)
+	if err != nil || len(fcPkts[0].Payload) != 21 || !hasPacket(fcPkts, 0, protocol.NotiDNLPlayPointSync) {
+		t.Fatalf("CMD 1926 catch failed: pkts=%+v err=%v", fcPkts, err)
+	}
+	fFail := make([]byte, 40)
+	binary.LittleEndian.PutUint32(fFail[8:12], 2)  // result=2 fail
+	binary.LittleEndian.PutUint32(fFail[20:24], 2) // Mode=2
+	ffPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLFishingAction, fFail)
+	if err != nil || len(ffPkts) != 1 || len(ffPkts[0].Payload) != 17 {
+		t.Fatalf("CMD 1926 fail failed: pkts=%+v err=%v", ffPkts, err)
+	}
+
+	// 4. CMD 1921: landmark build -> upgrade Lv1->2->3 (costs deducted, TownLevel synced) -> Op=3 store -> Op=4 re-place preserves Lv3
+	mkBuild := func(op uint32, cat byte, id, x, y uint32) []byte {
+		b := make([]byte, 37)
+		binary.LittleEndian.PutUint32(b[0:4], op)
+		b[4] = cat
+		binary.LittleEndian.PutUint32(b[17:21], id)
+		binary.LittleEndian.PutUint32(b[21:25], x)
+		binary.LittleEndian.PutUint32(b[25:29], y)
+		return b
+	}
+	if _, err := w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, mkBuild(1, 2, 5, 10, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, mkBuild(2, 2, 5, 10, 5)); err != nil {
+		t.Fatal(err)
+	}
+	up3Pkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, mkBuild(2, 2, 5, 10, 5))
+	if err != nil || !hasPacket(up3Pkts, 0, protocol.NotiDNLSealSync) || !hasPacket(up3Pkts, 0, protocol.NotiDNLTutorialSync) {
+		t.Fatalf("landmark Lv2->3 should deduct seals and emit NOTI 2092: pkts=%+v err=%v", up3Pkts, err)
+	}
+	if got := w.loadDNLState(); got.TownLevel != 3 || got.SealPoints != 1940 || got.BagItems[10332523] != 17 {
+		t.Fatalf("unexpected landmark Lv3 state: lv=%d seals=%d mat=%d", got.TownLevel, got.SealPoints, got.BagItems[10332523])
+	}
+	// Store & re-place landmark
+	_, _ = w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, mkBuild(3, 2, 5, 10, 5))
+	_, _ = w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, mkBuild(4, 2, 5, 12, 6))
+	if got := w.loadDNLState(); len(got.Buildings) != 1 || got.Buildings[0].Level != 3 || got.Buildings[0].X != 12 {
+		t.Fatalf("Op=4 re-place must preserve level 3, got %+v", got.Buildings)
+	}
+
+	// Theme unlock (Category 1): give bg ingredient 10326115 (linked=1) and switch BG=1
+	st = w.loadDNLState()
+	st.BagItems[10326115] = 1
+	_ = w.saveDNLState(st)
+	themeReq := make([]byte, 37)
+	themeReq[4] = 1
+	binary.LittleEndian.PutUint32(themeReq[5:9], 1)
+	binary.LittleEndian.PutUint32(themeReq[9:13], 0xffff)
+	binary.LittleEndian.PutUint32(themeReq[13:17], 0xffff)
+	thPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, themeReq)
+	if err != nil || !hasPacket(thPkts, 0, protocol.NotiDNLThemeUnlock) {
+		t.Fatalf("theme unlock failed: pkts=%+v err=%v", thPkts, err)
+	}
+	if got := w.loadDNLState(); got.BGID != 1 || got.BagItems[10326115] != 0 || !containsByte(got.UnlockedBGs, 1) {
+		t.Fatalf("unexpected theme state: bg=%d unlocked=%v bag=%v", got.BGID, got.UnlockedBGs, got.BagItems[10326115])
+	}
+
+	// 5. CMD 1923 real PVF recipe crafting (recipe #1: 10332593 x1 + 10332585 x1 + 10332541 x1, PP=5 -> 10333259 x1)
+	craftReq := make([]byte, 8)
+	binary.LittleEndian.PutUint32(craftReq[0:4], 1)
+	binary.LittleEndian.PutUint32(craftReq[4:8], 1)
+	refusePkts, _ := w.handleDNLCommand(ctx, protocol.CmdDNLCraftAction, craftReq)
+	if len(refusePkts) != 1 || refusePkts[0].Payload[0] != 0 {
+		t.Fatalf("craft without materials must refuse, got %+v", refusePkts)
+	}
+	st = w.loadDNLState()
+	st.BagItems[10332593] = 1
+	st.BagItems[10332585] = 1
+	st.BagItems[10332541] = 1
+	_ = w.saveDNLState(st)
+	okCraft, err := w.handleDNLCommand(ctx, protocol.CmdDNLCraftAction, craftReq)
+	if err != nil || len(okCraft) == 0 || okCraft[0].Payload[0] != 1 || !hasPacket(okCraft, 0, protocol.NotiDNLInventorySync) {
+		t.Fatalf("craft with materials failed: pkts=%+v err=%v", okCraft, err)
+	}
+	if got := w.loadDNLState(); got.BagItems[10332593] != 0 || got.BagItems[10332585] != 0 || got.BagItems[10332541] != 0 {
+		t.Fatalf("craft materials not deducted: %+v", got.BagItems)
+	}
+
+	// 6. Exchange Area: CMD 1918 summon -> CMD 1917 like -> CMD 1919 prayer -> CMD 1920 buff
+	sumReq := make([]byte, 54)
+	sumReq[0] = 1
+	copy(sumReq[13:], "Welcome")
+	sPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLTownList, sumReq)
+	if err != nil || !hasPacket(sPkts, 0, protocol.NotiDNLLandmarkList) || !hasPacket(sPkts, 0, protocol.NotiDNLLandmarkState) {
+		t.Fatalf("CMD 1918 summon failed: pkts=%+v err=%v", sPkts, err)
+	}
+	lkPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLVisitAction, []byte{1, 1, 0, 1})
+	if err != nil || !hasPacket(lkPkts, 0, protocol.NotiDNLInventorySync) {
+		t.Fatalf("CMD 1917 like failed: pkts=%+v err=%v", lkPkts, err)
+	}
+	prPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLLikeTown, []byte{1})
+	if err != nil || !hasPacket(prPkts, 0, protocol.NotiDNLSealSync) {
+		t.Fatalf("CMD 1919 prayer failed: pkts=%+v err=%v", prPkts, err)
+	}
+	if got := w.loadDNLState(); got.BagItems[dnlLikeRewardItem] != 1 || got.SealPoints != 1790 {
+		t.Fatalf("unexpected exchange area state: likes_item=%d seals=%d", got.BagItems[dnlLikeRewardItem], got.SealPoints)
+	}
+
+	// 7. Town 136 / 150 ephemeral check + Town 136 private peer & AI isolation
+	if !w.isEphemeralTownPosition(136) || !w.isEphemeralTownPosition(150) {
+		t.Fatal("Town 136 and 150 must be ephemeral town positions")
+	}
+	hub := newWorldHub()
+	peer := &worldSession{role: storage.Character{ID: 999, WireID: 2}, state: storage.WorldState{Position: storage.WorldPosition{Town: 136, Area: 0}}}
+	hub.Register(peer)
+	if peers := hub.AreaPeersAt(w, [2]byte{}, 136, 0); len(peers) != 0 {
+		t.Fatalf("Town 136 must isolate peers, got %d", len(peers))
+	}
+
+	// 8. DNL Quest turn-in via dnlQuestBridge (Q15353: requires 10332540 x1, rewards 10333149 x3)
+	qCat, err := catalog.LoadQuests("../../configs/us100/quests.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pCat, err := catalog.LoadProgression("../../configs/us100/progression.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pRules, err := progression.LoadRules("../../configs/us100/rules.experience.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	charCat, err := catalog.LoadCharacters("../../configs/us100/characters.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0 := charCat.Professions[0]
+	qState, err := inventory.SaveBag(mustMarshalJSON(t, character.State{
+		Level:         100,
+		Experience:    pCat.Thresholds[98],
+		Advancement:   1,
+		SourcePath:    p0.Path,
+		SourceSHA256:  p0.RawSHA256,
+		Attributes:    p0.InitialAttributes,
+		InitialSkills: p0.InitialSkills,
+	}), inventory.Bag{Version: "ordinary-bag-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	qRole, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     w.account,
+		Name:          "DNLQuester",
+		Profession:    0,
+		ConfigVersion: qCat.Source.Checksum,
+		State:         qState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qSvc := &quest.Service{
+		Store:       store,
+		Catalog:     qCat,
+		Professions: charCat,
+		Progression: &character.ProgressionService{Store: store, Catalog: pCat, Professions: charCat, Rules: pRules},
+		Inventory:   &inventory.Awarder{Catalog: w.loot.Catalog, Rules: rules},
+		DNL:         &dnlQuestBridge{store: store, cat: bc.DNL},
+	}
+	if _, err := qSvc.Accept(ctx, qRole, 15353); err != nil {
+		t.Fatalf("accept Q15353 failed: %v", err)
+	}
+	if settled, err := qSvc.SettleCollection(ctx, qRole, 15353); err != nil || settled {
+		t.Fatalf("Q15353 must not settle when DNL item 10332540 is missing: settled=%v err=%v", settled, err)
+	}
+	if _, err := qSvc.Finish(ctx, qRole, protocol.QuestSubmitRequest{ID: 15353, Option: 1, RewardSelection: 65535}); err == nil {
+		t.Fatal("Q15353 must fail when DNL item 10332540 is missing")
+	}
+	st = w.loadDNLState()
+	st.BagItems[10332540] = 1
+	_ = w.saveDNLState(st)
+	if settled, err := qSvc.SettleCollection(ctx, qRole, 15353); err != nil || !settled {
+		t.Fatalf("Q15353 must settle once DNL item 10332540 is present: settled=%v err=%v", settled, err)
+	}
+	fRes, err := qSvc.Finish(ctx, qRole, protocol.QuestSubmitRequest{ID: 15353, Option: 1, RewardSelection: 65535})
+	if err != nil || !fRes.Applied {
+		t.Fatalf("Q15353 finish failed: res=%+v err=%v", fRes, err)
+	}
+	if got := w.loadDNLState(); got.BagItems[10332540] != 0 || got.BagItems[10333149] != 4 {
+		t.Fatalf("expected Q15353 to consume 10332540 & award 10333149 x3 (plus 1 from like = 4) in DNL bag, got %+v", got.BagItems)
 	}
 }

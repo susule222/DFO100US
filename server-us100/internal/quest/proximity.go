@@ -29,6 +29,13 @@ type NPCLocator func(npc uint32) ([2]uint16, bool)
 // server-side distance is an explicit local policy, not an official value.
 const ProximityRadius = 180
 
+// ReachRangeNPCRadius is a wider local acceptance distance for [reach the range]
+// objectives anchored to an NPC index (sub type 0). Wide map-object NPCs such
+// as the Hendon Myre bulletin board (NPC 15, Npc/Board.npc at (838, 156)) sit
+// behind the walkable street line (y >= 176, typical road y = 252), so a player
+// standing visually next to the board can exceed ProximityRadius horizontally.
+const ReachRangeNPCRadius = 260
+
 func near(a, b uint16) bool {
 	d := int(a) - int(b)
 	if d < 0 {
@@ -84,7 +91,7 @@ func (s *Service) SettleCollection(ctx context.Context, role storage.Character, 
 			break
 		}
 	}
-	if _, _, enough := takeItemsWithAccountMaterials(bag, mats, needs); !enough {
+	if !s.hasRequiredItems(role, bag, mats, needs) {
 		return false, nil
 	}
 	return s.Store.SettleQuestObjective(ctx, role.AccountID, role.ID, id, s.Catalog.Source.Checksum, CollectItems)
@@ -171,8 +178,8 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 							if dy < 0 {
 								dy = -dy
 							}
-							rx := max(int(en.Range.W), ProximityRadius)
-							ry := max(int(en.Range.H), ProximityRadius)
+							rx := max(int(en.Range.W), ReachRangeNPCRadius)
+							ry := max(int(en.Range.H), ReachRangeNPCRadius)
 							satisfied = dx <= rx && dy <= ry
 						}
 					}
@@ -191,10 +198,9 @@ func (s *Service) refreshObjectives(ctx context.Context, role storage.Character,
 				acctMats, _ = s.Store.AccountMaterials(role.AccountID)
 			}
 			if en.Model == CollectItems {
-				_, _, satisfied = takeItemsWithAccountMaterials(bag, acctMats, collection(s.Catalog.Quests[uint32(q.ID)]))
+				satisfied = s.hasRequiredItems(role, bag, acctMats, collection(s.Catalog.Quests[uint32(q.ID)]))
 			} else {
-				_, _, satisfied = takeItemsWithAccountMaterials(bag, acctMats, en.Seek.Items)
-				satisfied = satisfied && nearNPC(en.NPC, at, locate)
+				satisfied = s.hasRequiredItems(role, bag, acctMats, en.Seek.Items) && nearNPC(en.NPC, at, locate)
 			}
 		}
 		if !satisfied {

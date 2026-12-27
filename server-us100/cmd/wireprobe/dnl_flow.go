@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"dfolan/internal/catalog"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
+	"dfolan/internal/quest"
 	"dfolan/internal/storage"
 	"encoding/binary"
 	"encoding/json"
@@ -19,7 +21,15 @@ const (
 	dnlBBNPCID    uint32 = 400001303
 	dnlCelynNPCID uint32 = 400001304
 
-	defaultDNLPlayPoints uint32 = 100
+	dnlLandmarkBuildingID uint32 = 5 // verified in DFO_unpacked.exe (0x1409abdba, 0x140994f12)
+
+	defaultDNLPlayPoints  uint32 = 100
+	dnlMaxDecorations            = 30
+	dnlMaxDailyNPCDonates byte   = 5
+	dnlMaxDailyLikes      uint32 = 20
+	dnlLikeRewardItem     uint32 = 10333149
+	dnlPrayerSealCost     uint32 = 150
+	dnlMissionRewardItem  uint32 = 10335324
 )
 
 var dnlTutorialRewards = []eventRewardItem{
@@ -50,37 +60,56 @@ type dnlFarmSlotState struct {
 	SeedID   uint32 `json:"seed_id,omitempty"`
 }
 
+type dnlFarmCropState struct {
+	SeedID   uint32 `json:"seed_id"`
+	FinishAt uint32 `json:"finish_at"`
+	Watered  byte   `json:"watered,omitempty"`
+}
+
 type dnlSlotItem struct {
 	ItemID uint32 `json:"id"`
 	Count  uint32 `json:"c"`
 }
 
 type persistedDNLState struct {
-	TownLevel        uint32                `json:"town_level"`
-	SealPoints       uint32                `json:"seal_points"`
-	PlayPoints       uint32                `json:"play_points"`
-	PlayPointsInit   bool                  `json:"play_points_init"`
-	StorageTier      byte                  `json:"storage_tier"`
-	BGID             uint32                `json:"bg_id"`
-	TileID           uint32                `json:"tile_id"`
-	Skin3ID          uint32                `json:"skin3_id"`
-	Buildings        []protocol.DNLBuilding `json:"buildings,omitempty"`
-	Decos            []protocol.DNLDeco     `json:"decos,omitempty"`
-	UnlockedBlocks   []byte                `json:"unlocked_blocks,omitempty"`
-	ClearedObstacles []byte                `json:"cleared_obstacles,omitempty"`
-	FarmTier         byte                  `json:"farm_tier"`
-	FarmSlots        []dnlFarmSlotState    `json:"farm_slots,omitempty"`
-	BagItems         map[uint32]uint32     `json:"bag_items,omitempty"`
-	StorageSlots     map[byte]dnlSlotItem  `json:"storage_slots,omitempty"`
-	Recipes          []uint32              `json:"recipes,omitempty"`
-	NPCs             []dnlNPCState         `json:"npcs"`
-	Missions         []protocol.DNLMission `json:"missions"`
-	TutorialStep     uint32                `json:"tutorial_step"`
-	TutorialRewarded bool                  `json:"tutorial_rewarded"`
-	MigrateSeq       uint32                `json:"migrate_seq,omitempty"`
+	TownLevel        uint32                       `json:"town_level"`
+	SealPoints       uint32                       `json:"seal_points"`
+	PlayPoints       uint32                       `json:"play_points"`
+	PlayPointsInit   bool                         `json:"play_points_init"`
+	StorageTier      byte                         `json:"storage_tier"`
+	BGID             uint32                       `json:"bg_id"`
+	TileID           uint32                       `json:"tile_id"`
+	Skin3ID          uint32                       `json:"skin3_id"`
+	UnlockedBGs      []byte                       `json:"unlocked_bgs,omitempty"`
+	UnlockedTiles    []byte                       `json:"unlocked_tiles,omitempty"`
+	UnlockedWeathers []byte                       `json:"unlocked_weathers,omitempty"`
+	Buildings        []protocol.DNLBuilding       `json:"buildings,omitempty"`
+	BuildingLevels   map[uint32]uint32            `json:"building_levels,omitempty"`
+	Decos            []protocol.DNLDeco           `json:"decos,omitempty"`
+	UnlockedBlocks   []byte                       `json:"unlocked_blocks,omitempty"`
+	ClearedObstacles []byte                       `json:"cleared_obstacles,omitempty"`
+	FarmTier         byte                         `json:"farm_tier"`
+	FarmSlots        []dnlFarmSlotState           `json:"farm_slots,omitempty"`
+	FarmCrops        map[uint32]dnlFarmCropState  `json:"farm_crops,omitempty"`
+	BagItems         map[uint32]uint32            `json:"bag_items,omitempty"`
+	StorageSlots     map[byte]dnlSlotItem         `json:"storage_slots,omitempty"`
+	Recipes          []uint32                     `json:"recipes,omitempty"`
+	NPCs             []dnlNPCState                `json:"npcs"`
+	Missions         []protocol.DNLMission        `json:"missions"`
+	TutorialStep     uint32                       `json:"tutorial_step"`
+	TutorialRewarded bool                         `json:"tutorial_rewarded"`
+	MigrateSeq       uint32                       `json:"migrate_seq,omitempty"`
+	LastDailyReset   string                       `json:"last_daily_reset,omitempty"`
+	DailyLikes       uint32                       `json:"daily_likes,omitempty"`
+	PrayerBuff       uint32                       `json:"prayer_buff,omitempty"`
+	LandmarkMsg      string                       `json:"landmark_msg,omitempty"`
 }
 
-func dnlStateKey(account, charID int64) string {
+func dnlAccountStateKey(account int64) string {
+	return fmt.Sprintf("dnl_acct_%d", account)
+}
+
+func dnlLegacyCharStateKey(account, charID int64) string {
 	return fmt.Sprintf("dnl_char_%d_%d", account, charID)
 }
 
@@ -95,6 +124,8 @@ func defaultDNLState() persistedDNLState {
 		Skin3ID:        0xffff,
 		UnlockedBlocks: []byte{0},
 		FarmTier:       1,
+		BuildingLevels: map[uint32]uint32{},
+		FarmCrops:      map[uint32]dnlFarmCropState{},
 		BagItems:       map[uint32]uint32{},
 		StorageSlots:   map[byte]dnlSlotItem{},
 		NPCs: []dnlNPCState{
@@ -107,61 +138,46 @@ func defaultDNLState() persistedDNLState {
 			{ID: 22, Progress: 0, Target: 1, Rewarded: 0},
 			{ID: 23, Progress: 0, Target: 1, Rewarded: 0},
 		},
+		LastDailyReset: time.Now().UTC().Format("2006-01-02"),
 	}
 }
 
-func loadDNLStateFromStore(store *storage.Store, account, charID int64) persistedDNLState {
-	st := defaultDNLState()
-	if store != nil && account != 0 && charID != 0 {
-		var saved persistedDNLState
-		if ok, _ := store.Database().Get(eventUIStateTable, dnlStateKey(account, charID), &saved); ok {
-			if saved.TownLevel > 0 {
-				st.TownLevel = saved.TownLevel
-			}
-			st.SealPoints = saved.SealPoints
-			if saved.PlayPointsInit {
-				st.PlayPoints = saved.PlayPoints
-			} else {
-				st.PlayPoints = defaultDNLPlayPoints
-			}
-			st.PlayPointsInit = true
-			st.StorageTier = saved.StorageTier
-			if saved.BGID != 0 {
-				st.BGID = saved.BGID
-			}
-			if saved.TileID != 0 {
-				st.TileID = saved.TileID
-			}
-			if saved.Skin3ID != 0 {
-				st.Skin3ID = saved.Skin3ID
-			}
-			st.Buildings = saved.Buildings
-			st.Decos = saved.Decos
-			if len(saved.UnlockedBlocks) > 0 {
-				st.UnlockedBlocks = saved.UnlockedBlocks
-			}
-			st.ClearedObstacles = saved.ClearedObstacles
-			if saved.FarmTier > 0 {
-				st.FarmTier = saved.FarmTier
-			}
-			st.FarmSlots = saved.FarmSlots
-			if saved.BagItems != nil {
-				st.BagItems = saved.BagItems
-			}
-			if saved.StorageSlots != nil {
-				st.StorageSlots = saved.StorageSlots
-			}
-			st.Recipes = saved.Recipes
-			if len(saved.NPCs) > 0 {
-				st.NPCs = saved.NPCs
-			}
-			if len(saved.Missions) > 0 {
-				st.Missions = saved.Missions
-			}
-			st.TutorialStep = saved.TutorialStep
-			st.TutorialRewarded = saved.TutorialRewarded
-			st.MigrateSeq = saved.MigrateSeq
+func normalizeDNLState(st *persistedDNLState) {
+	if st.TownLevel == 0 {
+		st.TownLevel = 1
+	}
+	if !st.PlayPointsInit {
+		st.PlayPoints = defaultDNLPlayPoints
+		st.PlayPointsInit = true
+	}
+	if st.BGID == 0 {
+		st.BGID = 0xffff
+	}
+	if st.TileID == 0 {
+		st.TileID = 0xffff
+	}
+	if st.Skin3ID == 0 {
+		st.Skin3ID = 0xffff
+	}
+	if len(st.UnlockedBlocks) == 0 {
+		st.UnlockedBlocks = []byte{0}
+	}
+	if st.FarmTier == 0 {
+		st.FarmTier = 1
+	}
+	if st.BuildingLevels == nil {
+		st.BuildingLevels = map[uint32]uint32{}
+	}
+	for _, b := range st.Buildings {
+		if b.Level > st.BuildingLevels[b.TypeID] {
+			st.BuildingLevels[b.TypeID] = b.Level
 		}
+		if b.TypeID == dnlLandmarkBuildingID && b.Level > st.TownLevel {
+			st.TownLevel = b.Level
+		}
+	}
+	if st.FarmCrops == nil {
+		st.FarmCrops = map[uint32]dnlFarmCropState{}
 	}
 	if st.BagItems == nil {
 		st.BagItems = map[uint32]uint32{}
@@ -169,22 +185,108 @@ func loadDNLStateFromStore(store *storage.Store, account, charID int64) persiste
 	if st.StorageSlots == nil {
 		st.StorageSlots = map[byte]dnlSlotItem{}
 	}
+	if len(st.NPCs) == 0 {
+		st.NPCs = defaultDNLState().NPCs
+	}
+	if len(st.Missions) == 0 {
+		st.Missions = defaultDNLState().Missions
+	}
+}
+
+func ensureDNLCatalogNPCsAndDailyReset(st *persistedDNLState, dnlCat *catalog.DNLCatalog, now time.Time) bool {
+	changed := false
+	// Guarantee core NPCs exist first (so NPCs[0] stays Ah-yi).
+	for _, coreID := range []uint32{dnlAhYiNPCID, dnlBBNPCID, dnlCelynNPCID} {
+		if !hasDNLNPC(st.NPCs, coreID) {
+			st.findOrAddNPC(coreID)
+			changed = true
+		}
+	}
+	if dnlCat != nil {
+		for _, nid := range dnlCat.NPCIDs {
+			if nid > 0 && !hasDNLNPC(st.NPCs, nid) {
+				st.NPCs = append(st.NPCs, dnlNPCState{
+					NPCID:    nid,
+					Level:    1,
+					Unlocked: 1,
+					Subs:     []byte{0},
+				})
+				changed = true
+			}
+		}
+	}
+	today := now.UTC().Format("2006-01-02")
+	if st.LastDailyReset != today {
+		st.LastDailyReset = today
+		if st.PlayPoints < defaultDNLPlayPoints {
+			st.PlayPoints = defaultDNLPlayPoints
+		}
+		for i := range st.NPCs {
+			st.NPCs[i].DailyDonate = 0
+		}
+		st.DailyLikes = 0
+		if dnlCat != nil && len(dnlCat.DefaultMissions) > 0 {
+			for i := range st.Missions {
+				if st.Missions[i].Rewarded == 1 {
+					st.Missions[i].Progress = 0
+					st.Missions[i].Rewarded = 0
+					if spec, ok := dnlCat.Missions[st.Missions[i].ID]; ok && spec.TargetCount > 0 {
+						st.Missions[i].Target = spec.TargetCount
+					}
+				}
+			}
+		}
+		changed = true
+	}
+	return changed
+}
+
+func hasDNLNPC(npcs []dnlNPCState, npcID uint32) bool {
+	for _, n := range npcs {
+		if n.NPCID == npcID {
+			return true
+		}
+	}
+	return false
+}
+
+func loadDNLStateFromStore(store *storage.Store, account, charID int64) persistedDNLState {
+	st := defaultDNLState()
+	if store != nil && account != 0 {
+		var saved persistedDNLState
+		acctKey := dnlAccountStateKey(account)
+		if ok, _ := store.Database().Get(eventUIStateTable, acctKey, &saved); ok {
+			st = saved
+		} else if charID != 0 {
+			// Seamless migration from legacy per-character key to account-shared key.
+			if ok, _ := store.Database().Get(eventUIStateTable, dnlLegacyCharStateKey(account, charID), &saved); ok {
+				st = saved
+				normalizeDNLState(&st)
+				_ = store.Database().Put(eventUIStateTable, acctKey, st)
+			}
+		}
+	}
+	normalizeDNLState(&st)
 	return st
 }
 
 func saveDNLStateToStore(store *storage.Store, account, charID int64, st persistedDNLState) error {
-	if store == nil || account == 0 || charID == 0 {
+	if store == nil || account == 0 {
 		return nil
 	}
 	st.PlayPointsInit = true
-	return store.Database().Put(eventUIStateTable, dnlStateKey(account, charID), st)
+	return store.Database().Put(eventUIStateTable, dnlAccountStateKey(account), st)
 }
 
 func (w *worldSession) loadDNLState() persistedDNLState {
 	if w == nil || w.characters == nil {
 		return defaultDNLState()
 	}
-	return loadDNLStateFromStore(w.characters.Store, w.account, w.role.ID)
+	st := loadDNLStateFromStore(w.characters.Store, w.account, w.role.ID)
+	if ensureDNLCatalogNPCsAndDailyReset(&st, w.dnlCatalog(), time.Now()) {
+		_ = saveDNLStateToStore(w.characters.Store, w.account, w.role.ID, st)
+	}
+	return st
 }
 
 func (w *worldSession) saveDNLState(st persistedDNLState) error {
@@ -199,6 +301,72 @@ func (w *worldSession) dnlCatalog() *catalog.DNLCatalog {
 		return w.loot.Boosters.DNL
 	}
 	return nil
+}
+
+// dnlQuestBridge adapts DNLInventory storage for quest turn-in validation and rewards.
+type dnlQuestBridge struct {
+	store *storage.Store
+	cat   *catalog.DNLCatalog
+}
+
+func (b *dnlQuestBridge) IsDNLItem(template uint32) bool {
+	if b == nil || template == 0 {
+		return false
+	}
+	return template == protocol.DNLSealTemplate || (b.cat != nil && b.cat.IsDNLInventoryRouted(template))
+}
+
+func (b *dnlQuestBridge) HasItems(account, charID int64, needs []quest.ItemNeed) bool {
+	if b == nil || b.store == nil || len(needs) == 0 {
+		return true
+	}
+	st := loadDNLStateFromStore(b.store, account, charID)
+	for _, n := range needs {
+		if n.Template == protocol.DNLSealTemplate || (b.cat != nil && b.cat.IsSeal(n.Template)) {
+			if st.SealPoints < n.Amount {
+				return false
+			}
+			continue
+		}
+		if st.BagItems[n.Template] < n.Amount {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *dnlQuestBridge) ConsumeAndAward(account, charID int64, consume []quest.ItemNeed, award []quest.ItemNeed) (bool, error) {
+	if b == nil || b.store == nil || (len(consume) == 0 && len(award) == 0) {
+		return false, nil
+	}
+	st := loadDNLStateFromStore(b.store, account, charID)
+	for _, n := range consume {
+		if n.Template == protocol.DNLSealTemplate || (b.cat != nil && b.cat.IsSeal(n.Template)) {
+			if st.SealPoints < n.Amount {
+				return false, fmt.Errorf("insufficient DNL seals for quest")
+			}
+			st.SealPoints -= n.Amount
+			continue
+		}
+		if !st.takeBagItem(n.Template, n.Amount) {
+			return false, fmt.Errorf("insufficient DNL item %d for quest", n.Template)
+		}
+	}
+	for _, a := range award {
+		qty := a.Amount
+		if qty == 0 {
+			qty = 1
+		}
+		if a.Template == protocol.DNLSealTemplate || (b.cat != nil && b.cat.IsSeal(a.Template)) {
+			st.addSealPoints(qty)
+		} else {
+			st.addBagItem(a.Template, qty)
+		}
+	}
+	if err := saveDNLStateToStore(b.store, account, charID, st); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func addSaturatingU32(cur, delta, limit uint32) uint32 {
@@ -248,6 +416,38 @@ func (st persistedDNLState) sealNoti() outboundPacket {
 
 func (st persistedDNLState) playPointNoti() outboundPacket {
 	return outboundPacket{"dnl_play_point_sync", 0, protocol.NotiDNLPlayPointSync, protocol.NotiDNLPlayPointPayload(st.PlayPoints)}
+}
+
+func (st persistedDNLState) themeUnlockNoti() outboundPacket {
+	return outboundPacket{"dnl_theme_unlock_sync", 0, protocol.NotiDNLThemeUnlock, protocol.NotiDNLThemeUnlockPayload(st.UnlockedBGs, st.UnlockedTiles, st.UnlockedWeathers)}
+}
+
+func (st persistedDNLState) farmCropSyncNoti() outboundPacket {
+	slots := make([]uint32, 0, len(st.FarmCrops))
+	for sl := range st.FarmCrops {
+		slots = append(slots, sl)
+	}
+	sort.Slice(slots, func(i, j int) bool { return slots[i] < slots[j] })
+	entries := make([]protocol.DNLFarmCropEntry, 0, len(slots))
+	for _, sl := range slots {
+		c := st.FarmCrops[sl]
+		entries = append(entries, protocol.DNLFarmCropEntry{
+			Slot:     sl,
+			SeedID:   c.SeedID,
+			FinishAt: c.FinishAt,
+			Watered:  c.Watered,
+		})
+	}
+	return outboundPacket{"dnl_farm_crop_sync", 0, protocol.NotiDNLFarmCropSync, protocol.NotiDNLFarmCropSyncPayload(entries)}
+}
+
+func (st persistedDNLState) singleFarmCropSyncNoti(slot uint32, c dnlFarmCropState) outboundPacket {
+	return outboundPacket{"dnl_farm_crop_sync", 0, protocol.NotiDNLFarmCropSync, protocol.NotiDNLFarmCropSyncPayload([]protocol.DNLFarmCropEntry{{
+		Slot:     slot,
+		SeedID:   c.SeedID,
+		FinishAt: c.FinishAt,
+		Watered:  c.Watered,
+	}})}
 }
 
 func (st persistedDNLState) space0AllEntries() []protocol.DNLInventoryEntry {
@@ -533,6 +733,10 @@ func (w *worldSession) dnlInitPackets() []outboundPacket {
 		st.sealNoti(),
 		st.playPointNoti(),
 		st.fullInventoryNoti(),
+		st.themeUnlockNoti(),
+	}
+	if len(st.FarmCrops) > 0 {
+		out = append(out, st.farmCropSyncNoti())
 	}
 	if len(emptyRows) > 0 {
 		if upd, err := protocol.US224InventoryUpdate(emptyRows); err == nil {
@@ -540,6 +744,61 @@ func (w *worldSession) dnlInitPackets() []outboundPacket {
 		}
 	}
 	return out
+}
+
+func (w *worldSession) advanceDNLMission(ctx context.Context, st *persistedDNLState, dnlCat *catalog.DNLCatalog, kind string, itemID uint32) []outboundPacket {
+	var extra []outboundPacket
+	for i := range st.Missions {
+		m := &st.Missions[i]
+		if m.Rewarded == 1 {
+			continue
+		}
+		if dnlCat != nil {
+			spec, ok := dnlCat.Missions[m.ID]
+			if !ok {
+				continue
+			}
+			if kind != "" && spec.Kind != kind {
+				continue
+			}
+			if spec.TargetItem != 0 && itemID != 0 && spec.TargetItem != itemID {
+				continue
+			}
+			if m.Progress < m.Target {
+				m.Progress++
+			}
+			if m.Progress >= m.Target && m.Rewarded == 0 {
+				m.Rewarded = 1
+				rewID := spec.RewardItem
+				rewCnt := spec.RewardCount
+				if rewID == 0 {
+					rewID = dnlMissionRewardItem
+				}
+				if rewCnt == 0 {
+					rewCnt = 1
+				}
+				if dnlCat.IsSeal(rewID) {
+					st.addSealPoints(rewCnt)
+					extra = append(extra, st.sealNoti())
+				} else if dnlCat.IsDNLBagItem(rewID) {
+					st.addBagItem(rewID, rewCnt)
+					extra = append(extra, st.space0SyncNoti(rewID))
+				} else {
+					key := fmt.Sprintf("dnl_mission:%d:%d:%s", w.account, m.ID, st.LastDailyReset)
+					if pkts, err := w.grantActivityReward(ctx, key, "us100-dnl-mission-v1", 0, rewID, rewCnt, 0, "dnl-mission", 0); err == nil && len(pkts) > 0 {
+						extra = append(extra, pkts...)
+					}
+				}
+			}
+			break
+		} else {
+			if m.Progress < m.Target {
+				m.Progress++
+				break
+			}
+		}
+	}
+	return extra
 }
 
 func (w *worldSession) handleDNLCommand(ctx context.Context, cmdID uint16, plaintext []byte) ([]outboundPacket, error) {
@@ -585,7 +844,7 @@ func (w *worldSession) handleDNLCommand(ctx context.Context, cmdID uint16, plain
 					sealAwarded = true
 					continue
 				}
-				pkts, gerr := w.grantActivityReward(ctx, fmt.Sprintf("dnl_tutorial:%d:%d", w.role.ID, item.Template), "us100-dnl-tutorial-v1", 0, item.Template, item.Count, 0, "dnl-tutorial", 0)
+				pkts, gerr := w.grantActivityReward(ctx, fmt.Sprintf("dnl_tutorial:%d:%d", w.account, item.Template), "us100-dnl-tutorial-v1", 0, item.Template, item.Count, 0, "dnl-tutorial", 0)
 				if gerr == nil && len(pkts) > 0 {
 					out = append(out, pkts...)
 				}
@@ -605,26 +864,47 @@ func (w *worldSession) handleDNLCommand(ctx context.Context, cmdID uint16, plain
 	case protocol.CmdDNLEnterTown: // 1922
 		_, _ = protocol.DecodeDNLEnterTown(plaintext)
 		snap := st.snapshot(ownerID)
-		return []outboundPacket{
+		out := []outboundPacket{
 			{"dnl_enter_town_ack", 1, cmdID, protocol.DNLEnterTownAck(snap)},
 			{"dnl_own_town_sync", 0, protocol.NotiDNLOwnTown, protocol.NotiDNLOwnTownPayload(snap)},
 			st.sealNoti(),
 			st.playPointNoti(),
 			st.fullInventoryNoti(),
-		}, nil
+			st.themeUnlockNoti(),
+		}
+		if len(st.FarmCrops) > 0 {
+			out = append(out, st.farmCropSyncNoti())
+		}
+		return out, nil
 
 	case protocol.CmdDNLBuildAction: // 1921
 		req, err := protocol.DecodeDNLBuildAction(plaintext)
 		if err != nil {
 			return nil, err
 		}
-		applyDNLBuildMutation(&st, req)
+		res, mutErr := applyDNLBuildMutation(&st, dnlCat, req)
+		if mutErr != nil {
+			return []outboundPacket{{"dnl_build_action_refuse", 1, cmdID, []byte{0}}}, nil
+		}
 		_ = w.saveDNLState(st)
 		snap := st.snapshot(ownerID)
-		return []outboundPacket{
+		out := []outboundPacket{
 			{"dnl_build_action_ack", 1, cmdID, protocol.DNLBuildActionAck(req)},
 			{"dnl_own_town_sync", 0, protocol.NotiDNLOwnTown, protocol.NotiDNLOwnTownPayload(snap)},
-		}, nil
+		}
+		if res.sealChanged {
+			out = append(out, st.sealNoti())
+		}
+		if len(res.bagTouched) > 0 {
+			out = append(out, st.space0SyncNoti(res.bagTouched...))
+		}
+		if res.themeChanged {
+			out = append(out, st.themeUnlockNoti())
+		}
+		if res.townLevelChanged {
+			out = append(out, outboundPacket{"dnl_tutorial_sync", 0, protocol.NotiDNLTutorialSync, protocol.NotiDNLTutorialSyncPayload(st.TownLevel, st.TutorialStep)})
+		}
+		return out, nil
 
 	case protocol.CmdDNLBuildingInteract: // 1908: clear obstacle / area unlock
 		var arg byte
@@ -661,8 +941,12 @@ func (w *worldSession) handleDNLCommand(ctx context.Context, cmdID uint16, plain
 			return []outboundPacket{{"dnl_building_interact_refuse", 1, cmdID, []byte{0}}}, nil
 		}
 		st.SealPoints -= spec.RequireSeal
-		st.ClearedObstacles = append(st.ClearedObstacles, arg)
-		st.UnlockedBlocks = appendUniqueByte(st.UnlockedBlocks, spec.Group)
+		st.ClearedObstacles = appendUniqueByte(st.ClearedObstacles, arg)
+		// Client NOTI 2089 compares each obstacle ID against UnlockedBlocks (0x1409ae638).
+		// Only include spec.Group when > 0 so group 0 isn't duplicated.
+		if spec.Group > 0 {
+			st.UnlockedBlocks = appendUniqueByte(st.UnlockedBlocks, spec.Group)
+		}
 		st.UnlockedBlocks = appendUniqueByte(st.UnlockedBlocks, arg)
 		st.addBagItem(spec.RewardItem, spec.RewardCount)
 		_ = w.saveDNLState(st)
@@ -684,17 +968,30 @@ func (w *worldSession) handleDNLCommand(ctx context.Context, cmdID uint16, plain
 		bagChanged := false
 		delta := uint16(10)
 		if itemID != 0 {
+			if npc.DailyDonate >= dnlMaxDailyNPCDonates {
+				return []outboundPacket{{"dnl_npc_gift_refuse", 1, cmdID, []byte{0}}}, nil
+			}
 			if !st.takeBagItem(itemID, 1) {
 				return []outboundPacket{{"dnl_npc_gift_refuse", 1, cmdID, []byte{0}}}, nil
 			}
 			bagChanged = true
-			delta = 20
+			delta = 15
+			if dnlCat != nil {
+				if pref := dnlCat.NPCIntimacy[npcID]; pref != nil {
+					if v := pref[itemID]; v > 0 {
+						delta = v
+					}
+				}
+			}
 			npc.DailyDonate++
 		}
 		npc.Intimacy += delta
-		for npc.Intimacy >= 100 && npc.Level < 10 {
-			npc.Intimacy -= 100
+		for npc.Intimacy >= 200 && npc.Level < 10 {
+			npc.Intimacy -= 200
 			npc.Level++
+		}
+		if npc.Level >= 10 && npc.Intimacy > 200 {
+			npc.Intimacy = 200
 		}
 		_ = w.saveDNLState(st)
 		out := []outboundPacket{
@@ -706,51 +1003,140 @@ func (w *worldSession) handleDNLCommand(ctx context.Context, cmdID uint16, plain
 		}
 		return out, nil
 
-	case protocol.CmdDNLFarmAction: // 1913
-		var op, state byte
-		var slot uint32
-		if len(plaintext) >= 6 {
+	case protocol.CmdDNLFarmAction: // 1913: building special skill (6B: op, buildingID, param)
+		var op, param byte
+		var buildingID uint32
+		if req, err := protocol.DecodeDNLBuildingSkillAction(plaintext); err == nil {
+			op, buildingID, param = req.Op, req.BuildingID, req.Param
+		} else if len(plaintext) >= 5 {
 			op = plaintext[0]
-			slot = binary.LittleEndian.Uint32(plaintext[1:5])
-			state = plaintext[5]
+			buildingID = binary.LittleEndian.Uint32(plaintext[1:5])
 		}
-		var seedID uint32
-		if len(plaintext) >= 10 {
-			seedID = binary.LittleEndian.Uint32(plaintext[6:10])
-		}
-		idx := int(slot)
-		if idx < 0 || idx >= 64 {
-			idx = 0
-		}
-		for len(st.FarmSlots) <= idx {
-			st.FarmSlots = append(st.FarmSlots, dnlFarmSlotState{})
-		}
-		var touched []uint32
-		if seedID != 0 && st.takeBagItem(seedID, 1) {
-			st.FarmSlots[idx] = dnlFarmSlotState{FieldA: op, FieldB: state, Occupied: 1, SeedID: seedID}
-			touched = append(touched, seedID)
-		} else if op == 2 && st.FarmSlots[idx].Occupied == 1 {
-			cropID := uint32(10332583)
-			if st.FarmSlots[idx].SeedID != 0 && dnlCat != nil {
-				if mapped := dnlCat.SeedCrops[st.FarmSlots[idx].SeedID]; mapped != 0 {
-					cropID = mapped
+		nowSec := uint32(time.Now().Unix())
+		cropsChanged := false
+		if op == 1 && len(st.FarmCrops) > 0 {
+			// Farm growth speed boost (matches client string 0x5f739e9).
+			for sl, c := range st.FarmCrops {
+				if c.FinishAt > nowSec {
+					rem := c.FinishAt - nowSec
+					c.FinishAt = nowSec + rem/2
+					c.Watered = 1
+					st.FarmCrops[sl] = c
+					cropsChanged = true
 				}
 			}
-			st.FarmSlots[idx] = dnlFarmSlotState{}
-			st.addBagItem(cropID, 1)
-			touched = append(touched, cropID)
-		} else {
-			st.FarmSlots[idx].FieldA = op
-			st.FarmSlots[idx].FieldB = state
 		}
 		_ = w.saveDNLState(st)
 		snap := st.snapshot(ownerID)
 		out := []outboundPacket{
-			{"dnl_farm_action_ack", 1, cmdID, protocol.DNLFarmActionAck(op, slot, state)},
+			{"dnl_farm_action_ack", 1, cmdID, protocol.DNLBuildingSkillAck(op, buildingID, param, nil)},
 			{"dnl_own_town_sync", 0, protocol.NotiDNLOwnTown, protocol.NotiDNLOwnTownPayload(snap)},
 		}
+		if cropsChanged {
+			out = append(out, st.farmCropSyncNoti())
+		}
+		return out, nil
+
+	case protocol.CmdDNLFarmCropAction: // 1924: farm crop plant / water / harvest
+		req, err := protocol.DecodeDNLFarmCropAction(plaintext)
+		if err != nil {
+			return []outboundPacket{{"dnl_farm_crop_refuse", 1, cmdID, []byte{0}}}, nil
+		}
+		nowSec := uint32(time.Now().Unix())
+		var out []outboundPacket
+		var touched []uint32
+		var ppChanged bool
+		switch req.Op {
+		case 1: // plant seed
+			if req.SeedID == 0 || !st.takeBagItem(req.SeedID, 1) {
+				return []outboundPacket{{"dnl_farm_crop_refuse", 1, cmdID, []byte{0}}}, nil
+			}
+			ppCost := uint32(2)
+			growSec := uint32(300)
+			if dnlCat != nil {
+				if c := dnlCat.SeedPlayPoints[req.SeedID]; c > 0 {
+					ppCost = c
+				}
+				if g := dnlCat.SeedGrowSec[req.SeedID]; g > 0 {
+					growSec = g
+				}
+			}
+			if st.PlayPoints < ppCost {
+				st.addBagItem(req.SeedID, 1)
+				return []outboundPacket{{"dnl_farm_crop_refuse", 1, cmdID, []byte{0}}}, nil
+			}
+			st.PlayPoints -= ppCost
+			ppChanged = true
+			crop := dnlFarmCropState{
+				SeedID:   req.SeedID,
+				FinishAt: nowSec + growSec,
+				Watered:  0,
+			}
+			st.FarmCrops[req.Slot] = crop
+			touched = append(touched, req.SeedID)
+			out = append(out,
+				outboundPacket{"dnl_farm_crop_ack", 1, cmdID, protocol.DNLSimpleOK()},
+				st.singleFarmCropSyncNoti(req.Slot, crop),
+			)
+
+		case 2: // water / accelerate / clear
+			crop, exists := st.FarmCrops[req.Slot]
+			if !exists {
+				return []outboundPacket{{"dnl_farm_crop_refuse", 1, cmdID, []byte{0}}}, nil
+			}
+			if req.SeedID == 0 {
+				delete(st.FarmCrops, req.Slot)
+				crop = dnlFarmCropState{}
+			} else {
+				if crop.FinishAt > nowSec {
+					if crop.Watered == 1 {
+						crop.FinishAt = nowSec
+					} else {
+						crop.FinishAt = nowSec + (crop.FinishAt-nowSec)/2
+					}
+				}
+				crop.Watered = 1
+				st.FarmCrops[req.Slot] = crop
+			}
+			out = append(out,
+				outboundPacket{"dnl_farm_crop_ack", 1, cmdID, protocol.DNLSimpleOK()},
+				st.singleFarmCropSyncNoti(req.Slot, crop),
+			)
+
+		case 3: // harvest
+			crop, exists := st.FarmCrops[req.Slot]
+			seedID := crop.SeedID
+			if !exists && req.SeedID != 0 {
+				seedID = req.SeedID
+			}
+			if seedID == 0 {
+				return []outboundPacket{{"dnl_farm_crop_refuse", 1, cmdID, []byte{0}}}, nil
+			}
+			cropID := uint32(10332583)
+			if dnlCat != nil {
+				if mapped := dnlCat.SeedCrops[seedID]; mapped != 0 {
+					cropID = mapped
+				}
+			}
+			delete(st.FarmCrops, req.Slot)
+			st.addBagItem(cropID, 1)
+			touched = append(touched, cropID)
+			extraMissions := w.advanceDNLMission(ctx, &st, dnlCat, "harvest", cropID)
+			out = append(out,
+				outboundPacket{"dnl_farm_crop_ack", 1, cmdID, protocol.DNLSimpleOK()},
+				st.singleFarmCropSyncNoti(req.Slot, dnlFarmCropState{}),
+			)
+			out = append(out, extraMissions...)
+
+		default:
+			out = append(out, outboundPacket{"dnl_farm_crop_ack", 1, cmdID, protocol.DNLSimpleOK()})
+		}
+		_ = w.saveDNLState(st)
 		if len(touched) > 0 {
 			out = append(out, st.space0SyncNoti(touched...))
+		}
+		if ppChanged {
+			out = append(out, st.playPointNoti())
 		}
 		return out, nil
 
@@ -770,17 +1156,22 @@ func (w *worldSession) handleDNLCommand(ctx context.Context, cmdID uint16, plain
 			}
 		}
 		st.addBagItem(itemID, 1)
-		for i := range st.Missions {
-			if st.Missions[i].Progress < st.Missions[i].Target {
-				st.Missions[i].Progress++
-				break
-			}
+		ppChanged := false
+		if st.PlayPoints > 0 {
+			st.PlayPoints--
+			ppChanged = true
 		}
+		missionExtra := w.advanceDNLMission(ctx, &st, dnlCat, "collect", itemID)
 		_ = w.saveDNLState(st)
-		return []outboundPacket{
+		out := []outboundPacket{
 			{"dnl_farm_harvest_ack", 1, cmdID, protocol.DNLFarmHarvestAck(a, b, 1)},
 			st.space0SyncNoti(itemID),
-		}, nil
+		}
+		if ppChanged {
+			out = append(out, st.playPointNoti())
+		}
+		out = append(out, missionExtra...)
+		return out, nil
 
 	case protocol.CmdDNLProduceAction: // 1909: BB storage move (flag=0 deposit bag->storage, else withdraw)
 		req, err := protocol.DecodeDNLStorageMove(plaintext)
@@ -872,7 +1263,7 @@ func (w *worldSession) handleDNLCommand(ctx context.Context, cmdID uint16, plain
 			st.space1SyncNoti(nil, nil),
 		}, nil
 
-	case protocol.CmdDNLVisitAction: // 1917
+	case protocol.CmdDNLVisitAction: // 1917: exchange area landmark like
 		var a, c byte
 		var b uint16
 		if len(plaintext) >= 4 {
@@ -880,15 +1271,57 @@ func (w *worldSession) handleDNLCommand(ctx context.Context, cmdID uint16, plain
 			b = binary.LittleEndian.Uint16(plaintext[1:3])
 			c = plaintext[3]
 		}
-		return []outboundPacket{{"dnl_visit_action_ack", 1, cmdID, protocol.DNLVisitActionAck(a, b, c)}}, nil
+		out := []outboundPacket{{"dnl_visit_action_ack", 1, cmdID, protocol.DNLVisitActionAck(a, b, c)}}
+		if st.DailyLikes < dnlMaxDailyLikes {
+			st.DailyLikes++
+			st.addBagItem(dnlLikeRewardItem, 1)
+			_ = w.saveDNLState(st)
+			out = append(out, st.space0SyncNoti(dnlLikeRewardItem))
+		}
+		out = append(out, outboundPacket{"dnl_landmark_state_sync", 0, protocol.NotiDNLLandmarkState, protocol.NotiDNLLandmarkStatePayload([]uint32{ownerID}, 1, 1)})
+		return out, nil
 
-	case protocol.CmdDNLTownList: // 1918
-		return []outboundPacket{{"dnl_town_list_ack", 1, cmdID, protocol.DNLTownListAck(0, 0, 0, 0)}}, nil
+	case protocol.CmdDNLTownList: // 1918: exchange area landmark summon
+		var msg [41]byte
+		if req, err := protocol.DecodeDNLLandmarkSummon(plaintext); err == nil {
+			msg = req.Message
+			st.LandmarkMsg = string(bytes.TrimRight(msg[:], "\x00"))
+			w.dnlActiveLandmarkMsg = msg
+			_ = w.saveDNLState(st)
+		} else {
+			copy(msg[:], st.LandmarkMsg)
+		}
+		entry := protocol.DNLLandmarkEntry{
+			ActorID: w.role.WireID,
+			F1:      ownerID,
+			F2:      st.TownLevel,
+			F3:      1,
+			Mode:    1,
+			F7:      1,
+			Message: msg,
+		}
+		return []outboundPacket{
+			{"dnl_town_list_ack", 1, cmdID, protocol.DNLTownListAck(ownerID, st.TownLevel, 1, 0)},
+			{"dnl_landmark_list_sync", 0, protocol.NotiDNLLandmarkList, protocol.NotiDNLLandmarkListPayload([]protocol.DNLLandmarkEntry{entry})},
+			{"dnl_landmark_state_sync", 0, protocol.NotiDNLLandmarkState, protocol.NotiDNLLandmarkStatePayload([]uint32{ownerID}, 1, 1)},
+		}, nil
 
-	case protocol.CmdDNLLikeTown: // 1919
-		return []outboundPacket{{"dnl_like_town_ack", 1, cmdID, protocol.DNLLikeTownAck(1)}}, nil
+	case protocol.CmdDNLLikeTown: // 1919: fountain prayer buff (150 seals)
+		if st.SealPoints < dnlPrayerSealCost {
+			return []outboundPacket{{"dnl_like_town_refuse", 1, cmdID, []byte{0}}}, nil
+		}
+		st.SealPoints -= dnlPrayerSealCost
+		st.PrayerBuff = 390 + (st.PrayerBuff % 3)
+		_ = w.saveDNLState(st)
+		return []outboundPacket{
+			{"dnl_like_town_ack", 1, cmdID, protocol.DNLLikeTownAck(1)},
+			st.sealNoti(),
+		}, nil
 
-	case protocol.CmdDNLCraftAction: // 1923
+	case protocol.CmdDNLLeaveVisit: // 1920: claim fountain peace / explorer club buff
+		return []outboundPacket{{"dnl_simple_ack", 1, cmdID, protocol.DNLSimpleOK()}}, nil
+
+	case protocol.CmdDNLCraftAction: // 1923: manufacture / craft recipe
 		var a, b uint32
 		if len(plaintext) >= 8 {
 			a = binary.LittleEndian.Uint32(plaintext[0:4])
@@ -899,6 +1332,70 @@ func (w *worldSession) handleDNLCommand(ctx context.Context, cmdID uint16, plain
 			cnt = 1
 		}
 		var out []outboundPacket
+		if dnlCat != nil {
+			rec, found := resolveDNLRecipe(dnlCat, a)
+			if found {
+				ppNeed := rec.PlayPoint * cnt
+				if st.PlayPoints < ppNeed {
+					return []outboundPacket{{"dnl_craft_action_refuse", 1, cmdID, []byte{0}}}, nil
+				}
+				// Verify every material first before deducting anything.
+				var sealNeed uint32
+				for _, m := range rec.Materials {
+					need := m.Count * cnt
+					if dnlCat.IsSeal(m.ID) {
+						sealNeed += need
+					} else if st.BagItems[m.ID] < need {
+						return []outboundPacket{{"dnl_craft_action_refuse", 1, cmdID, []byte{0}}}, nil
+					}
+				}
+				if st.SealPoints < sealNeed {
+					return []outboundPacket{{"dnl_craft_action_refuse", 1, cmdID, []byte{0}}}, nil
+				}
+				// Deduct materials, seals, and play points.
+				st.PlayPoints -= ppNeed
+				var touched []uint32
+				sealChanged := sealNeed > 0
+				st.SealPoints -= sealNeed
+				for _, m := range rec.Materials {
+					if dnlCat.IsSeal(m.ID) {
+						continue
+					}
+					st.takeBagItem(m.ID, m.Count*cnt)
+					touched = append(touched, m.ID)
+				}
+				outQty := rec.ResultCount * cnt
+				if outQty == 0 {
+					outQty = cnt
+				}
+				out = append(out, outboundPacket{"dnl_craft_action_ack", 1, cmdID, protocol.DNLCraftActionAck(a, cnt)})
+				if dnlCat.IsSeal(rec.ResultID) {
+					st.addSealPoints(outQty)
+					sealChanged = true
+				} else if dnlCat.IsDNLBagItem(rec.ResultID) {
+					st.addBagItem(rec.ResultID, outQty)
+					touched = append(touched, rec.ResultID)
+				} else {
+					// Ordinary Space 0 bag product (beads, boxes, consumables, potions, etc.).
+					craftKey := fmt.Sprintf("dnl_craft:%d:%d:%d:%d", w.account, rec.No, cnt, time.Now().UnixNano())
+					pkts, gerr := w.grantActivityReward(ctx, craftKey, "us100-dnl-craft-v1", 0, rec.ResultID, outQty, 0, "dnl-craft", 0)
+					if gerr == nil && len(pkts) > 0 {
+						out = append(out, pkts...)
+					}
+				}
+				_ = w.saveDNLState(st)
+				if sealChanged {
+					out = append(out, st.sealNoti())
+				}
+				if len(touched) > 0 {
+					out = append(out, st.space0SyncNoti(touched...))
+				}
+				if ppNeed > 0 {
+					out = append(out, st.playPointNoti())
+				}
+				return out, nil
+			}
+		}
 		out = append(out, outboundPacket{"dnl_craft_action_ack", 1, cmdID, protocol.DNLCraftActionAck(a, b)})
 		if a != 0 {
 			if dnlCat == nil || dnlCat.IsDNLBagItem(a) {
@@ -933,33 +1430,105 @@ func (w *worldSession) handleDNLCommand(ctx context.Context, cmdID uint16, plain
 			}
 			return []outboundPacket{{"dnl_fishing_action_ack", 1, cmdID, protocol.DNLFishingActionAck(a, b, c)}}, nil
 		}
-		if req.Mode == 2 {
-			caught := defaultDNLFishRewards[int(req.RodID+req.BaitID)%len(defaultDNLFishRewards)]
-			var touched []uint32
-			if req.BaitID != 0 && st.takeBagItem(req.BaitID, 1) {
-				touched = append(touched, req.BaitID)
+		if req.Mode == 1 {
+			rodID := req.RodID
+			baitID := req.C
+			if baitID == 0 {
+				baitID = req.BaitID
 			}
+			ppCost := uint32(3)
+			if dnlCat != nil && dnlCat.RodPlayPoints[rodID] > 0 {
+				ppCost = dnlCat.RodPlayPoints[rodID]
+			}
+			if st.PlayPoints < ppCost {
+				return []outboundPacket{{"dnl_fishing_action_refuse", 1, cmdID, []byte{0}}}, nil
+			}
+			w.dnlFishRod = rodID
+			w.dnlFishBait = baitID
+			return []outboundPacket{{"dnl_fishing_action_ack", 1, cmdID, protocol.DNLFishingStartAck(1)}}, nil
+		}
+		if req.Mode == 2 {
+			// Real client Mode=2: RodID is result (1=ok, 2=fail), BaitID is score.
+			// Legacy calls pass RodID >= 10000000 directly as rod template ID.
+			if req.RodID == 2 {
+				w.dnlFishRod, w.dnlFishBait = 0, 0
+				return []outboundPacket{{"dnl_fishing_action_ack", 1, cmdID, protocol.DNLFishingFailAck(0)}}, nil
+			}
+			rodID := w.dnlFishRod
+			baitID := w.dnlFishBait
+			score := req.BaitID
+			if req.RodID >= 10000000 {
+				rodID = req.RodID
+				baitID = req.BaitID
+				score = 0
+			}
+			w.dnlFishRod, w.dnlFishBait = 0, 0
+
+			ppCost := uint32(3)
+			if dnlCat != nil && dnlCat.RodPlayPoints[rodID] > 0 {
+				ppCost = dnlCat.RodPlayPoints[rodID]
+			}
+			var touched []uint32
+			ppChanged := false
+			if st.PlayPoints >= ppCost {
+				st.PlayPoints -= ppCost
+				ppChanged = true
+			}
+			if baitID != 0 && st.takeBagItem(baitID, 1) {
+				touched = append(touched, baitID)
+			}
+			pool := defaultDNLFishRewards
+			if dnlCat != nil && len(dnlCat.FishPool) > 0 {
+				pool = dnlCat.FishPool
+			}
+			caught := pool[int(rodID+baitID+score+uint32(time.Now().Unix()))%len(pool)]
+			size := uint32(10) + (rodID+baitID+score)%90
 			st.addBagItem(caught, 1)
 			touched = append(touched, caught)
+			missionExtra := w.advanceDNLMission(ctx, &st, dnlCat, "collect", caught)
 			_ = w.saveDNLState(st)
-			return []outboundPacket{
-				{"dnl_fishing_action_ack", 1, cmdID, protocol.DNLFishingActionAck(1, caught, 1)},
+			out := []outboundPacket{
+				{"dnl_fishing_action_ack", 1, cmdID, protocol.DNLFishingCatchAck(caught, size)},
 				st.space0SyncNoti(touched...),
-			}, nil
+			}
+			if ppChanged {
+				out = append(out, st.playPointNoti())
+			}
+			out = append(out, missionExtra...)
+			return out, nil
 		}
 		return []outboundPacket{{"dnl_fishing_action_ack", 1, cmdID, protocol.DNLFishingActionAck(req.A, req.B, req.RodID)}}, nil
 
-	case protocol.CmdDNLStorageAction: // 1893
+	case protocol.CmdDNLStorageAction: // 1893 (companion 6-slot UI)
 		return []outboundPacket{{"dnl_storage_action_ack", 1, cmdID, protocol.DNLStorageActionAck()}}, nil
 
 	case protocol.CmdDNLStorageOpen,
-		protocol.CmdDNLSimpleAck,
-		protocol.CmdDNLLeaveVisit:
+		protocol.CmdDNLSimpleAck:
 		return []outboundPacket{{"dnl_simple_ack", 1, cmdID, protocol.DNLSimpleOK()}}, nil
 
 	default:
 		return []outboundPacket{{"dnl_simple_ack", 1, cmdID, protocol.DNLSimpleOK()}}, nil
 	}
+}
+
+func resolveDNLRecipe(dnlCat *catalog.DNLCatalog, id uint32) (catalog.DNLRecipeSpec, bool) {
+	if dnlCat == nil || id == 0 {
+		return catalog.DNLRecipeSpec{}, false
+	}
+	if rec, ok := dnlCat.Recipes[id]; ok {
+		return rec, true
+	}
+	if no, ok := dnlCat.RecipeItemToNo[id]; ok {
+		if rec, ok2 := dnlCat.Recipes[no]; ok2 {
+			return rec, true
+		}
+	}
+	for _, rec := range dnlCat.Recipes {
+		if rec.ResultID == id {
+			return rec, true
+		}
+	}
+	return catalog.DNLRecipeSpec{}, false
 }
 
 var defaultStorageTiers = []catalog.DNLStorageTier{
@@ -980,6 +1549,15 @@ func appendUniqueByte(dst []byte, v byte) []byte {
 		}
 	}
 	return append(dst, v)
+}
+
+func containsByte(dst []byte, v byte) bool {
+	for _, x := range dst {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *worldSession) applyDNLStackableAction(usedTemplate uint32, applied bool) []outboundPacket {
@@ -1051,59 +1629,179 @@ func (w *worldSession) applyDNLStackableAction(usedTemplate uint32, applied bool
 	return nil
 }
 
-func applyDNLBuildMutation(st *persistedDNLState, req protocol.DNLBuildActionRequest) {
+type dnlBuildMutationResult struct {
+	sealChanged      bool
+	bagTouched       []uint32
+	themeChanged     bool
+	townLevelChanged bool
+}
+
+func deductBuildingLevelCost(st *persistedDNLState, spec catalog.DNLBuildingSpec, targetLv uint32, res *dnlBuildMutationResult) error {
+	var lvSpec *catalog.DNLBuildingLevelSpec
+	for i := range spec.Levels {
+		if spec.Levels[i].Level == targetLv {
+			lvSpec = &spec.Levels[i]
+			break
+		}
+	}
+	if lvSpec == nil {
+		return nil
+	}
+	if st.SealPoints < lvSpec.Seal {
+		return fmt.Errorf("insufficient seals: have %d need %d", st.SealPoints, lvSpec.Seal)
+	}
+	for _, m := range lvSpec.Materials {
+		if st.BagItems[m.ID] < m.Count {
+			return fmt.Errorf("insufficient material %d: have %d need %d", m.ID, st.BagItems[m.ID], m.Count)
+		}
+	}
+	if lvSpec.Seal > 0 {
+		st.SealPoints -= lvSpec.Seal
+		res.sealChanged = true
+	}
+	for _, m := range lvSpec.Materials {
+		st.takeBagItem(m.ID, m.Count)
+		res.bagTouched = append(res.bagTouched, m.ID)
+	}
+	return nil
+}
+
+func applyDNLBuildMutation(st *persistedDNLState, dnlCat *catalog.DNLCatalog, req protocol.DNLBuildActionRequest) (dnlBuildMutationResult, error) {
+	var res dnlBuildMutationResult
+	if st.BuildingLevels == nil {
+		st.BuildingLevels = map[uint32]uint32{}
+	}
 	id, x, y := req.Fields[3], req.Fields[4], req.Fields[5]
 	prevX, prevY := req.Fields[6], req.Fields[7]
 	switch req.Category {
-	case 1:
-		if req.Fields[0] != 0xffff {
-			st.BGID = req.Fields[0]
+	case 1: // BG / Tile / Weather theme switch & unlock
+		applyTheme := func(slotKey string, val uint32, dst *uint32, unlocked *[]byte) error {
+			if val == 0xffff {
+				return nil
+			}
+			idx := byte(val)
+			if val > 0 && !containsByte(*unlocked, idx) {
+				if dnlCat != nil {
+					if m := dnlCat.ThemeByLinked[slotKey]; m != nil {
+						if ingID := m[val]; ingID > 0 {
+							if !st.takeBagItem(ingID, 1) {
+								return fmt.Errorf("missing theme ingredient %d", ingID)
+							}
+							res.bagTouched = append(res.bagTouched, ingID)
+						}
+					}
+				}
+				*unlocked = appendUniqueByte(*unlocked, idx)
+				res.themeChanged = true
+			}
+			*dst = val
+			return nil
 		}
-		if req.Fields[1] != 0xffff {
-			st.TileID = req.Fields[1]
+		if err := applyTheme("bg", req.Fields[0], &st.BGID, &st.UnlockedBGs); err != nil {
+			return res, err
 		}
-		if req.Fields[2] != 0xffff {
-			st.Skin3ID = req.Fields[2]
+		if err := applyTheme("tile", req.Fields[1], &st.TileID, &st.UnlockedTiles); err != nil {
+			return res, err
 		}
-	case 2:
+		if err := applyTheme("weather", req.Fields[2], &st.Skin3ID, &st.UnlockedWeathers); err != nil {
+			return res, err
+		}
+
+	case 2: // Buildings
 		switch req.Op {
-		case 1, 2:
-			if req.Op == 2 && (prevX != 0 || prevY != 0) {
+		case 1: // Place new building
+			if dnlCat != nil {
+				if spec, ok := dnlCat.Buildings[id]; ok {
+					if spec.RequireLandmark > 0 && st.TownLevel < spec.RequireLandmark {
+						return res, fmt.Errorf("landmark level %d required", spec.RequireLandmark)
+					}
+					if err := deductBuildingLevelCost(st, spec, 1, &res); err != nil {
+						return res, err
+					}
+				}
+			}
+			st.Buildings = append(st.Buildings, protocol.DNLBuilding{TypeID: id, X: x, Y: y, Level: 1})
+			if st.BuildingLevels[id] < 1 {
+				st.BuildingLevels[id] = 1
+			}
+			if id == dnlLandmarkBuildingID && st.TownLevel < 1 {
+				st.TownLevel = 1
+				res.townLevelChanged = true
+			}
+
+		case 2: // Move (prevX/prevY set) or Upgrade (prevX==0 && prevY==0)
+			if prevX != 0 || prevY != 0 {
 				for i := range st.Buildings {
 					if st.Buildings[i].X == prevX && st.Buildings[i].Y == prevY {
 						st.Buildings[i].X = x
 						st.Buildings[i].Y = y
-						return
+						return res, nil
 					}
 				}
 			}
+			targetIdx := -1
 			for i := range st.Buildings {
 				if st.Buildings[i].TypeID == id && st.Buildings[i].X == x && st.Buildings[i].Y == y {
-					st.Buildings[i].Level++
-					return
+					targetIdx = i
+					break
 				}
 			}
-			st.Buildings = append(st.Buildings, protocol.DNLBuilding{TypeID: id, X: x, Y: y, Level: 1})
-		case 3:
+			if targetIdx < 0 {
+				st.Buildings = append(st.Buildings, protocol.DNLBuilding{TypeID: id, X: x, Y: y, Level: 1})
+				if st.BuildingLevels[id] < 1 {
+					st.BuildingLevels[id] = 1
+				}
+				return res, nil
+			}
+			nextLv := st.Buildings[targetIdx].Level + 1
+			if dnlCat != nil {
+				if spec, ok := dnlCat.Buildings[id]; ok {
+					if err := deductBuildingLevelCost(st, spec, nextLv, &res); err != nil {
+						return res, err
+					}
+				}
+			}
+			st.Buildings[targetIdx].Level = nextLv
+			st.BuildingLevels[id] = nextLv
+			if id == dnlLandmarkBuildingID && nextLv > st.TownLevel {
+				st.TownLevel = nextLv
+				res.townLevelChanged = true
+			}
+
+		case 3: // Store / remove building (preserve its built level!)
 			filtered := st.Buildings[:0]
 			for _, b := range st.Buildings {
 				if b.X == x && b.Y == y {
+					if b.Level > st.BuildingLevels[b.TypeID] {
+						st.BuildingLevels[b.TypeID] = b.Level
+					}
 					continue
 				}
 				filtered = append(filtered, b)
 			}
 			st.Buildings = filtered
+
+		case 4: // Re-place previously stored building preserving its saved level
+			lv := st.BuildingLevels[id]
+			if lv == 0 {
+				lv = 1
+			}
+			st.Buildings = append(st.Buildings, protocol.DNLBuilding{TypeID: id, X: x, Y: y, Level: lv})
 		}
-	case 3:
+
+	case 3: // Decorations (max 30)
 		switch req.Op {
 		case 1:
+			if len(st.Decos) >= dnlMaxDecorations {
+				return res, fmt.Errorf("decoration limit reached")
+			}
 			st.Decos = append(st.Decos, protocol.DNLDeco{DecoID: id, X: x, Y: y})
 		case 2:
 			for i := range st.Decos {
 				if st.Decos[i].X == prevX && st.Decos[i].Y == prevY {
 					st.Decos[i].X = x
 					st.Decos[i].Y = y
-					return
+					return res, nil
 				}
 			}
 		case 3:
@@ -1117,4 +1815,5 @@ func applyDNLBuildMutation(st *persistedDNLState, req protocol.DNLBuildActionReq
 			st.Decos = filtered
 		}
 	}
+	return res, nil
 }

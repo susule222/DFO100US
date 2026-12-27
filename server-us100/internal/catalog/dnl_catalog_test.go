@@ -28,4 +28,22 @@ func TestBoostersAndDNLCatalog(t *testing.T) {
 	if bc.DNL.SeedCrops[10332626] != 10332583 {
 		t.Fatalf("expected strawberry seed 10332626 -> crop 10332583, got %d", bc.DNL.SeedCrops[10332626])
 	}
+	if len(bc.DNL.Recipes) != 119 {
+		t.Fatalf("expected 119 DNL recipes, got %d", len(bc.DNL.Recipes))
+	}
+	if len(bc.DNL.Buildings) < 8 || len(bc.DNL.Buildings[5].Levels) != 20 {
+		t.Fatalf("expected DNL buildings with landmark 20 levels, got %+v", bc.DNL.Buildings[5])
+	}
+	if len(bc.DNL.NPCIDs) != 29 || len(bc.DNL.NPCIntimacy) == 0 {
+		t.Fatalf("expected 29 DNL NPCs & intimacy tables, got npcs=%d intimacy=%d", len(bc.DNL.NPCIDs), len(bc.DNL.NPCIntimacy))
+	}
+	if len(bc.DNL.Missions) != 21 || len(bc.DNL.DefaultMissions) != 3 {
+		t.Fatalf("expected 21 DNL missions & 3 defaults, got %d / %v", len(bc.DNL.Missions), bc.DNL.DefaultMissions)
+	}
+	if len(bc.DNL.FishPool) != 16 {
+		t.Fatalf("expected 16 DNL fish in pool, got %d", len(bc.DNL.FishPool))
+	}
+	if len(bc.DNL.ThemeByLinked["bg"]) != 16 || len(bc.DNL.ThemeByLinked["tile"]) != 10 || len(bc.DNL.ThemeByLinked["weather"]) != 8 {
+		t.Fatalf("unexpected theme_by_linked counts: %+v", bc.DNL.ThemeByLinked)
+	}
 }

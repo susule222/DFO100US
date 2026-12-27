@@ -11,12 +11,21 @@ import (
 	"fmt"
 )
 
+// DNLInventoryBridge connects quest turn-in validation and rewards with the
+// Dungeon & Life (Homestead) account inventory without creating package cycles.
+type DNLInventoryBridge interface {
+	IsDNLItem(template uint32) bool
+	HasItems(account, charID int64, needs []ItemNeed) bool
+	ConsumeAndAward(account, charID int64, consume []ItemNeed, award []ItemNeed) (changed bool, err error)
+}
+
 type Service struct {
 	Store       *storage.Store
 	Catalog     catalog.QuestCatalog
 	Professions catalog.Characters
 	Progression *character.ProgressionService
 	Inventory   *inventory.Awarder
+	DNL         DNLInventoryBridge
 	index       *Index
 }
 

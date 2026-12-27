@@ -1011,6 +1011,9 @@ func main() {
 				}
 			}
 			questService.Inventory = &inventory.Awarder{Catalog: lootService.Catalog, Rules: lootService.BagRules, Equipment: equipment}
+			if lootService.Boosters != nil && lootService.Boosters.DNL != nil {
+				questService.DNL = &dnlQuestBridge{store: characters.Store, cat: lootService.Boosters.DNL}
+			}
 			if *wearRulesFile != "" {
 				rules, err := inventory.LoadWearRules(*wearRulesFile, data.Source.Checksum)
 				if err != nil {
@@ -4666,6 +4669,83 @@ func main() {
 					}
 					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID})
 				}
+				continue
+			}
+			if questService != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdQuestClearCheck || frame.ID == protocol.CmdQuestClearCheckAlt) {
+				if !verified || worldState == nil || worldState.role.ID == 0 {
+					event(map[string]any{"kind": "quest_clear_check_refused", "id": frame.ID, "error": "invalid checksum or no character"})
+					continue
+				}
+				if _, e := protocol.DecodeQuestClearCheck(plaintext); e != nil {
+					event(map[string]any{"kind": "quest_clear_check_refused", "id": frame.ID, "error": e.Error()})
+					continue
+				}
+				if e := sendPayload(1, frame.ID, protocol.QuestClearCheckAck(true)); e != nil {
+					return
+				}
+				event(map[string]any{"kind": "quest_clear_check_ack", "id": frame.ID, "character_id": worldState.role.ID})
+				continue
+			}
+			if questService != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdQuestClearByButton || frame.ID == protocol.CmdQuestQuickClear || frame.ID == protocol.CmdQuestSkipByButton || frame.ID == protocol.CmdEpisodeQuestClearButton) {
+				if !verified || worldState == nil || worldState.role.ID == 0 {
+					event(map[string]any{"kind": "quest_clear_button_refused", "id": frame.ID, "error": "invalid checksum or no character"})
+					continue
+				}
+				var targetID uint16
+				var includeEpisode bool
+				var decErr error
+				switch frame.ID {
+				case protocol.CmdQuestClearByButton:
+				case protocol.CmdQuestQuickClear:
+					_, decErr = protocol.DecodeQuestQuickClear(plaintext)
+				case protocol.CmdQuestSkipByButton:
+					var req protocol.QuestSkipByButtonRequest
+					req, decErr = protocol.DecodeQuestSkipByButton(plaintext)
+					if decErr == nil && req.TargetQuestID > 0 && req.TargetQuestID <= 0xffff {
+						targetID = uint16(req.TargetQuestID)
+					}
+				case protocol.CmdEpisodeQuestClearButton:
+					var req protocol.EpisodeQuestClearRequest
+					req, decErr = protocol.DecodeEpisodeQuestClearButton(plaintext)
+					if decErr == nil && req.QuestID > 0 && req.QuestID <= 0xffff {
+						targetID = uint16(req.QuestID)
+					}
+					includeEpisode = true
+				}
+				if decErr != nil {
+					event(map[string]any{"kind": "quest_clear_button_refused", "id": frame.ID, "character_id": worldState.role.ID, "error": decErr.Error()})
+					if frame.ID == protocol.CmdEpisodeQuestClearButton {
+						if e := sendPayload(1, frame.ID, protocol.EpisodeQuestClearAck()); e != nil {
+							return
+						}
+					}
+					continue
+				}
+				cleared, plan, e := worldState.clearQuestsByButton(frame.ID, targetID, includeEpisode)
+				if e != nil {
+					event(map[string]any{"kind": "quest_clear_button_refused", "id": frame.ID, "character_id": worldState.role.ID, "target": targetID, "error": e.Error()})
+					if frame.ID == protocol.CmdEpisodeQuestClearButton {
+						if e2 := sendPayload(1, frame.ID, protocol.EpisodeQuestClearAck()); e2 != nil {
+							return
+						}
+					}
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "quest_clear_button_encode_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "trigger_cmd": frame.ID, "cleared_count": len(cleared)})
+				}); e != nil {
+					event(map[string]any{"kind": "quest_clear_button_write_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				for _, qid := range cleared {
+					delete(acceptedReplies, qid)
+				}
+				event(map[string]any{"kind": "quest_clear_button_done", "id": frame.ID, "character_id": worldState.role.ID, "target": targetID, "cleared": cleared})
 				continue
 			}
 			if questService != nil && bootstrapped && frame.ID == 34 {

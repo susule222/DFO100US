@@ -324,7 +324,7 @@ func (h *worldHub) AreaPeers(w *worldSession) []*worldSession {
 }
 
 func (h *worldHub) AreaPeersAt(exclude *worldSession, ch [2]byte, town, area uint32) []*worldSession {
-	if h == nil || town == 0 {
+	if h == nil || town == 0 || town == 136 {
 		return nil
 	}
 	h.mu.Lock()

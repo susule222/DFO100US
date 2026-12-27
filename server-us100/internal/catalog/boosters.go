@@ -174,15 +174,67 @@ type DNLClothesSpec struct {
 	Index byte   `json:"idx"`
 }
 
+// DNLMaterialCost describes one item cost pair inside a DNL recipe or building upgrade.
+type DNLMaterialCost struct {
+	ID    uint32 `json:"id"`
+	Count uint32 `json:"c"`
+}
+
+// DNLRecipeSpec describes one crafting recipe from dungeonandlifeitem.cos.
+type DNLRecipeSpec struct {
+	No          uint32            `json:"no"`
+	PlayPoint   uint32            `json:"pp,omitempty"`
+	Materials   []DNLMaterialCost `json:"mats,omitempty"`
+	ResultID    uint32            `json:"out"`
+	ResultCount uint32            `json:"cnt"`
+}
+
+// DNLBuildingLevelSpec describes one level entry inside building.cos.
+type DNLBuildingLevelSpec struct {
+	Level     uint32            `json:"lv"`
+	Seal      uint32            `json:"seal,omitempty"`
+	Materials []DNLMaterialCost `json:"mats,omitempty"`
+}
+
+// DNLBuildingSpec describes one buildable structure from building.cos.
+type DNLBuildingSpec struct {
+	TypeID          uint32                 `json:"id"`
+	Kind            string                 `json:"kind"`
+	RequireLandmark uint32                 `json:"req_lm,omitempty"`
+	Levels          []DNLBuildingLevelSpec `json:"levels,omitempty"`
+}
+
+// DNLMissionSpec describes one daily/default mission from missions.cos.
+type DNLMissionSpec struct {
+	ID          uint32 `json:"id"`
+	Kind        string `json:"kind"`
+	TargetItem  uint32 `json:"item,omitempty"`
+	TargetCount uint32 `json:"cnt,omitempty"`
+	RewardItem  uint32 `json:"rew,omitempty"`
+	RewardCount uint32 `json:"rcnt,omitempty"`
+}
+
 // DNLCatalog holds static Dungeon & Life metadata extracted from US100 PVF .cos files.
 type DNLCatalog struct {
-	Items            map[uint32]string         `json:"items,omitempty"`
-	SeedCrops        map[uint32]uint32         `json:"seed_crops,omitempty"`
-	PlayPointAmounts map[uint32]uint32         `json:"play_point_amounts,omitempty"`
-	Clothes          map[uint32]DNLClothesSpec `json:"clothes,omitempty"`
-	GatherRewards    map[byte]uint32           `json:"gather_rewards,omitempty"`
-	Obstacles        map[byte]DNLObstacleSpec  `json:"obstacles,omitempty"`
-	StorageTiers     []DNLStorageTier          `json:"storage_tiers,omitempty"`
+	Items            map[uint32]string            `json:"items,omitempty"`
+	SeedCrops        map[uint32]uint32            `json:"seed_crops,omitempty"`
+	SeedGrowSec      map[uint32]uint32            `json:"seed_grow_sec,omitempty"`
+	SeedPlayPoints   map[uint32]uint32            `json:"seed_play_points,omitempty"`
+	RodPlayPoints    map[uint32]uint32            `json:"rod_play_points,omitempty"`
+	PlayPointAmounts map[uint32]uint32            `json:"play_point_amounts,omitempty"`
+	Clothes          map[uint32]DNLClothesSpec    `json:"clothes,omitempty"`
+	GatherRewards    map[byte]uint32              `json:"gather_rewards,omitempty"`
+	Obstacles        map[byte]DNLObstacleSpec     `json:"obstacles,omitempty"`
+	StorageTiers     []DNLStorageTier             `json:"storage_tiers,omitempty"`
+	RecipeItemToNo   map[uint32]uint32            `json:"recipe_item_to_no,omitempty"`
+	Recipes          map[uint32]DNLRecipeSpec     `json:"recipes,omitempty"`
+	Buildings        map[uint32]DNLBuildingSpec   `json:"buildings,omitempty"`
+	ThemeByLinked    map[string]map[uint32]uint32 `json:"theme_by_linked,omitempty"`
+	NPCIDs           []uint32                     `json:"npc_ids,omitempty"`
+	NPCIntimacy      map[uint32]map[uint32]uint16 `json:"npc_intimacy,omitempty"`
+	Missions         map[uint32]DNLMissionSpec    `json:"missions,omitempty"`
+	DefaultMissions  []uint32                     `json:"default_missions,omitempty"`
+	FishPool         []uint32                     `json:"fish_pool,omitempty"`
 }
 
 // KindOf returns the DNL kind string from dungeonandlifeitem.cos (e.g. "seal", "seed", "ingredient").
@@ -1394,14 +1446,59 @@ func cosBacktick(s string) string {
 	return s[a+1 : a+1+b]
 }
 
+func dnlBuildingTypeID(kind string) uint32 {
+	switch kind {
+	case "a house":
+		return 1
+	case "bb house":
+		return 2
+	case "celyn house":
+		return 3
+	case "item manufacturer":
+		return 4
+	case "landmark":
+		return 5
+	case "farm":
+		return 6
+	case "fishing":
+		return 7
+	case "archive":
+		return 8
+	case "farm field 1":
+		return 9
+	default:
+		return 0
+	}
+}
+
+func parseDNLMaterialPairs(body string) []DNLMaterialCost {
+	nums := cosInts(body)
+	var out []DNLMaterialCost
+	for i := 0; i+1 < len(nums); i += 2 {
+		if nums[i] > 0 && nums[i+1] > 0 {
+			out = append(out, DNLMaterialCost{ID: uint32(nums[i]), Count: uint32(nums[i+1])})
+		}
+	}
+	return out
+}
+
 func importDNLCatalog(a *pvf.Archive) *DNLCatalog {
 	dnl := &DNLCatalog{
 		Items:            map[uint32]string{},
 		SeedCrops:        map[uint32]uint32{},
+		SeedGrowSec:      map[uint32]uint32{},
+		SeedPlayPoints:   map[uint32]uint32{},
+		RodPlayPoints:    map[uint32]uint32{},
 		PlayPointAmounts: map[uint32]uint32{},
 		Clothes:          map[uint32]DNLClothesSpec{},
 		GatherRewards:    map[byte]uint32{},
 		Obstacles:        map[byte]DNLObstacleSpec{},
+		RecipeItemToNo:   map[uint32]uint32{},
+		Recipes:          map[uint32]DNLRecipeSpec{},
+		Buildings:        map[uint32]DNLBuildingSpec{},
+		ThemeByLinked:    map[string]map[uint32]uint32{},
+		NPCIntimacy:      map[uint32]map[uint32]uint16{},
+		Missions:         map[uint32]DNLMissionSpec{},
 	}
 
 	if raw, err := a.ReadRaw("contents/2022/dungeonandlife/item/dungeonandlifeitem.cos"); err == nil {
@@ -1417,10 +1514,21 @@ func importDNLCatalog(a *pvf.Archive) *DNLCatalog {
 				dnl.Items[id] = kind
 			}
 			vars := cosInts(cosSectionBody(blk, "[variables]"))
+			ppNums := cosInts(cosSectionBody(blk, "[play point]"))
 			switch kind {
 			case "seed":
+				if len(vars) >= 1 && vars[0] > 0 {
+					dnl.SeedGrowSec[id] = uint32(vars[0])
+				}
 				if len(vars) >= 3 && vars[2] > 0 {
 					dnl.SeedCrops[id] = uint32(vars[2])
+				}
+				if len(ppNums) >= 1 && ppNums[0] > 0 {
+					dnl.SeedPlayPoints[id] = uint32(ppNums[0])
+				}
+			case "fishingrod":
+				if len(ppNums) >= 1 && ppNums[0] > 0 {
+					dnl.RodPlayPoints[id] = uint32(ppNums[0])
 				}
 			case "play point":
 				if len(vars) >= 1 && vars[0] > 0 {
@@ -1430,6 +1538,171 @@ func importDNLCatalog(a *pvf.Archive) *DNLCatalog {
 				if len(vars) >= 2 && vars[0] > 0 && vars[1] > 0 {
 					dnl.Clothes[id] = DNLClothesSpec{NPCID: uint32(vars[0]), Index: byte(vars[1])}
 				}
+			case "recipe":
+				if len(vars) >= 1 && vars[0] > 0 {
+					dnl.RecipeItemToNo[id] = uint32(vars[0])
+				}
+			case "background ingredient", "tile ingredient", "weather ingredient":
+				if li := cosInts(cosSectionBody(blk, "[linked index]")); len(li) >= 1 && li[0] > 0 {
+					tkey := "weather"
+					if kind == "background ingredient" {
+						tkey = "bg"
+					} else if kind == "tile ingredient" {
+						tkey = "tile"
+					}
+					if dnl.ThemeByLinked[tkey] == nil {
+						dnl.ThemeByLinked[tkey] = map[uint32]uint32{}
+					}
+					dnl.ThemeByLinked[tkey][uint32(li[0])] = id
+				}
+			}
+		}
+		for _, blk := range extractCOSBlocks(txt, "[recipe]", "[/recipe]") {
+			noNums := cosInts(cosSectionBody(blk, "[no]"))
+			if len(noNums) == 0 || noNums[0] <= 0 {
+				continue
+			}
+			rec := DNLRecipeSpec{No: uint32(noNums[0])}
+			if pp := cosInts(cosSectionBody(blk, "[play point]")); len(pp) >= 1 && pp[0] > 0 {
+				rec.PlayPoint = uint32(pp[0])
+			}
+			if matBlks := extractCOSBlocks(blk, "[material]", "[/material]"); len(matBlks) > 0 {
+				rec.Materials = parseDNLMaterialPairs(matBlks[0])
+			}
+			if resBlks := extractCOSBlocks(blk, "[result item]", "[/result item]"); len(resBlks) > 0 {
+				resNums := cosInts(resBlks[0])
+				if len(resNums) >= 1 && resNums[0] > 0 {
+					rec.ResultID = uint32(resNums[0])
+					if len(resNums) >= 2 && resNums[1] > 0 {
+						rec.ResultCount = uint32(resNums[1])
+					} else {
+						rec.ResultCount = 1
+					}
+				}
+			}
+			if rec.ResultID > 0 {
+				dnl.Recipes[rec.No] = rec
+			}
+		}
+	}
+
+	if raw, err := a.ReadRaw("contents/2022/dungeonandlife/town/building.cos"); err == nil {
+		txt := decodeCOSText(raw)
+		for _, blk := range extractCOSBlocks(txt, "[building info]", "[/building info]") {
+			kind := cosBacktick(cosSectionBody(blk, "[type]"))
+			typeID := dnlBuildingTypeID(kind)
+			if typeID == 0 {
+				continue
+			}
+			spec := DNLBuildingSpec{TypeID: typeID, Kind: kind}
+			condBody := cosSectionBody(blk, "[build condition]")
+			if cosBacktick(condBody) == "landmark" {
+				if cn := cosInts(condBody); len(cn) >= 1 && cn[0] > 0 {
+					spec.RequireLandmark = uint32(cn[0])
+				}
+			}
+			for _, bu := range extractCOSBlocks(blk, "[build up]", "[/build up]") {
+				lvNums := cosInts(cosSectionBody(bu, "[level]"))
+				if len(lvNums) == 0 || lvNums[0] <= 0 {
+					continue
+				}
+				lvSpec := DNLBuildingLevelSpec{Level: uint32(lvNums[0])}
+				if sl := cosInts(cosSectionBody(bu, "[seal]")); len(sl) >= 1 && sl[0] > 0 {
+					lvSpec.Seal = uint32(sl[0])
+				}
+				if matBlks := extractCOSBlocks(bu, "[upgrade material items]", "[/upgrade material items]"); len(matBlks) > 0 {
+					lvSpec.Materials = parseDNLMaterialPairs(matBlks[0])
+				}
+				spec.Levels = append(spec.Levels, lvSpec)
+			}
+			dnl.Buildings[typeID] = spec
+		}
+	}
+
+	if raw, err := a.ReadRaw("contents/2022/dungeonandlife/town/dungeonandlifetown.cos"); err == nil {
+		txt := decodeCOSText(raw)
+		seenNPC := map[uint32]bool{}
+		for _, blk := range extractCOSBlocks(txt, "[npc]", "[/npc]") {
+			nidNums := cosInts(cosSectionBody(blk, "[npc index]"))
+			if len(nidNums) == 0 || nidNums[0] <= 0 {
+				continue
+			}
+			nid := uint32(nidNums[0])
+			if !seenNPC[nid] {
+				seenNPC[nid] = true
+				dnl.NPCIDs = append(dnl.NPCIDs, nid)
+			}
+			if listBlks := extractCOSBlocks(blk, "[intimacy item list]", "[/intimacy item list]"); len(listBlks) > 0 {
+				body := listBlks[0]
+				// Entries are: <itemID> <value> <dialog...>
+				for _, line := range strings.Split(body, "\n") {
+					nums := cosInts(line)
+					for i := 0; i+1 < len(nums); i += 2 {
+						if nums[i] >= 10000000 && nums[i+1] > 0 && nums[i+1] <= 500 {
+							if dnl.NPCIntimacy[nid] == nil {
+								dnl.NPCIntimacy[nid] = map[uint32]uint16{}
+							}
+							dnl.NPCIntimacy[nid][uint32(nums[i])] = uint16(nums[i+1])
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if raw, err := a.ReadRaw("contents/2022/dungeonandlife/mission/missions.cos"); err == nil {
+		txt := decodeCOSText(raw)
+		for _, dm := range cosInts(cosSectionBody(txt, "[default mission index]")) {
+			if dm > 0 {
+				dnl.DefaultMissions = append(dnl.DefaultMissions, uint32(dm))
+			}
+		}
+		for _, blk := range extractCOSBlocks(txt, "[mission]", "[/mission]") {
+			idNums := cosInts(cosSectionBody(blk, "[index]"))
+			if len(idNums) == 0 || idNums[0] <= 0 {
+				continue
+			}
+			ms := DNLMissionSpec{
+				ID:   uint32(idNums[0]),
+				Kind: cosBacktick(cosSectionBody(blk, "[type]")),
+			}
+			if cn := cosInts(cosSectionBody(blk, "[condition]")); len(cn) >= 1 && cn[0] > 0 {
+				ms.TargetItem = uint32(cn[0])
+				if len(cn) >= 2 && cn[1] > 0 {
+					ms.TargetCount = uint32(cn[1])
+				} else {
+					ms.TargetCount = 1
+				}
+			}
+			if rw := cosInts(cosSectionBody(blk, "[reward]")); len(rw) >= 1 && rw[0] > 0 {
+				ms.RewardItem = uint32(rw[0])
+				if len(rw) >= 2 && rw[1] > 0 {
+					ms.RewardCount = uint32(rw[1])
+				} else {
+					ms.RewardCount = 1
+				}
+			}
+			dnl.Missions[ms.ID] = ms
+		}
+	}
+
+	if raw, err := a.ReadRaw("contents/2022/dungeonandlife/fishing/fishingcontent.evt"); err == nil {
+		seenFish := map[uint32]bool{}
+		for pos := 0; pos+5 <= len(raw); pos += 5 {
+			if raw[pos] != 0 {
+				continue
+			}
+			val := int32(uint32(raw[pos+1]) | uint32(raw[pos+2])<<8 | uint32(raw[pos+3])<<16 | uint32(raw[pos+4])<<24)
+			if val <= 0 {
+				continue
+			}
+			id := uint32(val)
+			if seenFish[id] {
+				continue
+			}
+			if dnl.Items[id] == "ingredient" && id >= 10332595 && id <= 10332610 {
+				seenFish[id] = true
+				dnl.FishPool = append(dnl.FishPool, id)
 			}
 		}
 	}

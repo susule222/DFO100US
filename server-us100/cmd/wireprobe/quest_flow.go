@@ -175,6 +175,32 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 		plan = append(plan, w.levelUpStatusPackets()...)
 	}
 	plan = append(plan, w.onInteractiveEventQuestFinish(time.Now())...)
+	if len(result.Receipt.DNLConsumed) > 0 || len(result.Receipt.DNLAwards) > 0 {
+		dnlSt := w.loadDNLState()
+		dnlCat := w.dnlCatalog()
+		var sealChanged bool
+		var touched []uint32
+		for _, item := range result.Receipt.DNLConsumed {
+			if item.Template == protocol.DNLSealTemplate || (dnlCat != nil && dnlCat.IsSeal(item.Template)) {
+				sealChanged = true
+			} else {
+				touched = append(touched, item.Template)
+			}
+		}
+		for _, item := range result.Receipt.DNLAwards {
+			if item.Template == protocol.DNLSealTemplate || (dnlCat != nil && dnlCat.IsSeal(item.Template)) {
+				sealChanged = true
+			} else {
+				touched = append(touched, item.Template)
+			}
+		}
+		if sealChanged {
+			plan = append(plan, dnlSt.sealNoti())
+		}
+		if len(touched) > 0 {
+			plan = append(plan, dnlSt.space0SyncNoti(touched...))
+		}
+	}
 	plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	available, e := w.availableQuestPayload(ctx)
 	if e != nil {
@@ -437,6 +463,66 @@ type questRefusalKey struct {
 	Town   uint32
 	Area   uint32
 	Reason string
+}
+
+func (w *worldSession) clearQuestsByButton(cmd uint16, targetQuestID uint16, includeEpisode bool) ([]uint16, []outboundPacket, error) {
+	if w == nil || w.quests == nil || w.role.ID == 0 {
+		return nil, nil, fmt.Errorf("quest clear button before character selection")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cleared, err := w.quests.ClearEligibleQuests(ctx, w.role, targetQuestID, includeEpisode)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(cleared) > 0 {
+		if w.answeredQuests == nil {
+			w.answeredQuests = map[uint16]bool{}
+		}
+		idx := w.quests.Index()
+		for _, qid := range cleared {
+			if en := idx.Entries[uint32(qid)]; en != nil && en.Repeatable != "" {
+				delete(w.answeredQuests, qid)
+			} else {
+				w.answeredQuests[qid] = true
+			}
+		}
+	}
+	active, err := w.quests.Active(ctx, w.role)
+	if err != nil {
+		return nil, nil, err
+	}
+	done, err := w.quests.Completed(ctx, w.role)
+	if err != nil {
+		return nil, nil, err
+	}
+	triggers, err := w.mergedQuestTriggers(active)
+	if err != nil {
+		return nil, nil, err
+	}
+	done, err = w.mergedCompletedQuestIDs(ctx, w.role, done)
+	if err != nil {
+		return nil, nil, err
+	}
+	completed, err := protocol.CompletedQuests(done)
+	if err != nil {
+		return nil, nil, err
+	}
+	available, err := w.availableQuestPayload(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var plan []outboundPacket
+	if cmd == protocol.CmdEpisodeQuestClearButton {
+		plan = append(plan, outboundPacket{"episode_quest_clear_ack", 1, protocol.CmdEpisodeQuestClearButton, protocol.EpisodeQuestClearAck()})
+	}
+	plan = append(plan,
+		outboundPacket{"quest_triggers_updated", 0, 291, triggers},
+		outboundPacket{"completed_quests_updated", 0, 342, completed},
+	)
+	plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
+	plan = append(plan, outboundPacket{"available_quests_updated", 0, 21, available})
+	return cleared, plan, nil
 }
 
 func recordQuestInteractionRefusal(counts map[questRefusalKey]int, key questRefusalKey) (int, bool) {
