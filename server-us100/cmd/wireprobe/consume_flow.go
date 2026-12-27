@@ -35,6 +35,27 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if isMonsterCollectionDisguise(r.Template) {
+		bag, berr := inventory.ReadBag(w.role.State)
+		if berr != nil {
+			return nil, berr
+		}
+		owned := false
+		for _, it := range bag.Items {
+			if it.Slot == r.Slot && it.Template == r.Template && it.Amount > 0 {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			return nil, fmt.Errorf("monster collection disguise %d not owned at slot %d", r.Template, r.Slot)
+		}
+		ack, e := protocol.UseStackableSuccess(r)
+		if e != nil {
+			return nil, e
+		}
+		return []outboundPacket{{"mc_disguise_use_ack", 1, 44, ack}}, nil
+	}
 	if w.expertJob != nil && w.expertJob.IsRecipeTemplate(r.Template) {
 		return w.tryLearnExpertJobRecipe(ctx, r, rawFrame)
 	}
@@ -316,6 +337,9 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 	}
 	if dnlPkts := w.applyDNLStackableAction(usedTemplate, applied); len(dnlPkts) > 0 {
 		plan = append(plan, dnlPkts...)
+	}
+	if mcPkts, isMCPiece := w.grantMonsterCollectionStackable(ctx, usedTemplate, applied); isMCPiece && len(mcPkts) > 0 {
+		plan = append(plan, mcPkts...)
 	}
 	if applied {
 		plan = append(plan, w.checkTitleBookAfterItemUse(usedTemplate, 1)...)

@@ -21,32 +21,34 @@ type preparedPacket struct {
 }
 type entryPayloads struct {
 	Select, Basic, Addition, Skills, Vault, Vault2, AccountVault, UserArea, Area, Fatigue, FatigueExpress, Complete []byte
-	Experience, CompletedQuests, Inventory                                    []byte
-	DanjiInventory                                                            []byte
-	Avatars                                                                   []byte
-	CreatureInfo                                                              []byte
-	Creatures                                                                 []byte
-	Insignias                                                                 []byte
-	Talismans                                                                 []byte
-	AvailableQuests                                                           []byte
-	Worn                                                                      []byte
-	TitleBookSpaces                                                           [protocol.TitleBookTabCount][]byte
-	TitleBookQuests                                                           []byte
-	ExpertJobInfo                                                             []byte
-	ItemLocks                                                                 []byte
-	AccountMaterials                                                          []byte
-	GeneralOptions                                                            []byte
-	CharacterOptions                                                          []byte
-	SeenCinematics                                                            []byte
-	StoryDigestLevel                                                          []byte
-	GuideFlags                                                                []byte
-	AccountOptions                                                            []byte
-	TimeSync                                                                  []byte
-	Events                                                                    []byte
-	DanjiStatus                                                               []byte
-	AuctionState                                                              []byte
-	WornUpdate                                                                []byte
-	Stat                                                                      []byte
+	Experience, CompletedQuests, Inventory                                                                          []byte
+	DanjiInventory                                                                                                  []byte
+	Avatars                                                                                                         []byte
+	CreatureInfo                                                                                                    []byte
+	Creatures                                                                                                       []byte
+	Insignias                                                                                                       []byte
+	Talismans                                                                                                       []byte
+	AvailableQuests                                                                                                 []byte
+	Worn                                                                                                            []byte
+	TitleBookSpaces                                                                                                 [protocol.TitleBookTabCount][]byte
+	TitleBookQuests                                                                                                 []byte
+	ExpertJobInfo                                                                                                   []byte
+	MonsterCollectionInfo                                                                                           []byte
+	MonsterCollectionGroupRewards                                                                                   []byte
+	ItemLocks                                                                                                       []byte
+	AccountMaterials                                                                                                []byte
+	GeneralOptions                                                                                                  []byte
+	CharacterOptions                                                                                                []byte
+	SeenCinematics                                                                                                  []byte
+	StoryDigestLevel                                                                                                []byte
+	GuideFlags                                                                                                      []byte
+	AccountOptions                                                                                                  []byte
+	TimeSync                                                                                                        []byte
+	Events                                                                                                          []byte
+	DanjiStatus                                                                                                     []byte
+	AuctionState                                                                                                    []byte
+	WornUpdate                                                                                                      []byte
+	Stat                                                                                                            []byte
 	// StatResend is the end-of-sequence mode-6 copy. It must carry DIFFERENT
 	// marker values than Stat: the pair setters skip unchanged values, so an
 	// identical resend never runs the consumption chain — and that chain is the
@@ -131,6 +133,8 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"fatigue_express_initialized", 0, protocol.NotiFatigueExpress, p.FatigueExpress},
 		{"titlebook_quests_restored", 0, protocol.NotiTitleBookQuests, p.TitleBookQuests},
 		{"expert_job_info_restored", 0, protocol.NotiExpertJobInfo, p.ExpertJobInfo},
+		{"monster_collection_info_restored", 0, protocol.NotiMonsterCollectionInfo, p.MonsterCollectionInfo},
+		{"monster_collection_group_rewards_restored", 0, protocol.NotiMonsterCollectionGroupRewardInfo, p.MonsterCollectionGroupRewards},
 		{"auction_state_initialized", 0, protocol.NotiAuctionState, p.AuctionState},
 		{"completed_quests_restored", 0, 342, p.CompletedQuests},
 		{"available_quests_restored", 0, 21, p.AvailableQuests},

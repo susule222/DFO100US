@@ -39,6 +39,8 @@ type worldSession struct {
 	quests                    *quest.Service
 	titleBook                 *catalog.TitleBookCatalog
 	expertJob                 *catalog.ExpertJobCatalog
+	monsterCollection         *catalog.MonsterCollectionCatalog
+	mcRand                    func(int) int
 	progression               *character.ProgressionService
 	loot                      *loot.Service
 	drops                     *loot.Session

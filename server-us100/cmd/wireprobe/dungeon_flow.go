@@ -1597,6 +1597,11 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 		plan = append(plan, w.onActivityKill(ctx)...)
 		cancel()
 	}
+	if mcDynHell := w.activeDungeon.IsHellRoom() && w.activeDungeon.DynamicEntities != nil && w.activeDungeon.DynamicEntities[uint16(r.Entity)]; !unowned && (hasSourceMonster || mcDynHell) && !w.nativeLegacyDungeonRun() && !w.activeDungeon.Definition.Tournament {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		plan = append(plan, w.onMonsterCollectionKill(ctx, uint16(r.Entity), mcDynHell)...)
+		cancel()
+	}
 	if !w.activeDungeon.Completed() && w.activeDungeon.RoomCleared() && w.quests != nil && w.dungeons != nil && !w.nativeLegacyDungeonRun() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		active, changed, err := w.quests.SettleClearedRoomMaps(ctx, w.role, w.activeDungeon, w.dungeons.Source.Checksum)

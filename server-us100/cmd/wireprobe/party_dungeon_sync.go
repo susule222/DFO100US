@@ -302,6 +302,11 @@ func (w *worldSession) partyBroadcastMonsterDeath(entity uint16, deathBody []byt
 			}
 			cancel()
 		}
+		if !unowned && (hasSourceMonster || isDynamicHell) && m.monsterCollection != nil && !m.nativeLegacyDungeonRun() && m.activeDungeon != nil && !m.activeDungeon.Definition.Tournament {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			pkts = append(pkts, m.onMonsterCollectionKill(ctx, entity, isDynamicHell)...)
+			cancel()
+		}
 		w.hub.pushPackets(m, pkts)
 	}
 }

@@ -962,6 +962,10 @@ func main() {
 	if expertJobCatalog != nil {
 		log.Printf("expert job catalog: loaded %d jobs, %d item meta entries", len(expertJobCatalog.Jobs), len(expertJobCatalog.ItemMeta))
 	}
+	monsterCollectionCatalog := catalog.LoadMonsterCollectionCatalogBestEffort(*questCatalogFile)
+	if monsterCollectionCatalog != nil {
+		log.Printf("monster collection catalog: loaded %d groups, %d collections, %d pieces", len(monsterCollectionCatalog.Groups), len(monsterCollectionCatalog.Collections), len(monsterCollectionCatalog.Pieces))
+	}
 	responses := map[uint16][]byte{}
 	if *questCatalogFile != "" {
 		if worldService == nil {
@@ -1503,7 +1507,7 @@ func main() {
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, expertJob: expertJobCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, channelType: chType, gateSet: gateSet, eventsPath: eventsPath, aiPolicyPath: aiPolicyPath, lastSyncedAISig: events.LoadAIPolicyBestEffort(aiPolicyPath).Signature(), halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, hub: globalWorldHub(), localIP: parseIPv4OrLoopback(c.LocalAddr()), remoteIP: parseIPv4OrLoopback(c.RemoteAddr()), ai: &worldAIState{}}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, expertJob: expertJobCatalog, monsterCollection: monsterCollectionCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, channelType: chType, gateSet: gateSet, eventsPath: eventsPath, aiPolicyPath: aiPolicyPath, lastSyncedAISig: events.LoadAIPolicyBestEffort(aiPolicyPath).Signature(), halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, hub: globalWorldHub(), localIP: parseIPv4OrLoopback(c.LocalAddr()), remoteIP: parseIPv4OrLoopback(c.RemoteAddr()), ai: &worldAIState{}}
 			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
 			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
 				ov := legacyPreviewPolicy
@@ -3970,6 +3974,31 @@ func main() {
 				}
 				continue
 			}
+			if worldState != nil && bootstrapped && protocol.IsMonsterCollectionCommand(frame.ID) {
+				if !verified {
+					event(map[string]any{"kind": "monster_collection_rejected", "id": frame.ID, "reason": "checksum failed"})
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, e := worldState.handleMonsterCollectionCommand(ctx, frame.ID, plaintext)
+				cancel()
+				if e != nil {
+					event(map[string]any{"kind": "monster_collection_error", "character_id": worldState.role.ID, "id": frame.ID, "reason": e.Error()})
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "monster_collection_encode_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID})
+				}); e != nil {
+					event(map[string]any{"kind": "monster_collection_write_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				continue
+			}
 			if worldState != nil && bootstrapped && (frame.ID == protocol.CmdTitleBookInsert || frame.ID == protocol.CmdTitleBookTake || frame.ID == protocol.CmdTitleBookQuestProgress || frame.ID == protocol.CmdTitleBookSkin) {
 				if !verified {
 					event(map[string]any{"kind": "titlebook_rejected", "id": frame.ID, "reason": "checksum failed"})
@@ -5212,6 +5241,15 @@ func main() {
 				}
 				if expertJobCatalog != nil {
 					plan.ExpertJobInfo = prepareExpertJobEntry(expertJobCatalog, characters, developmentAccount, role)
+				}
+				if monsterCollectionCatalog != nil {
+					mcInfo, mcRewards, mcErr := prepareMonsterCollectionEntry(characters.Store, monsterCollectionCatalog, developmentAccount)
+					if mcErr != nil {
+						event(map[string]any{"kind": "entry_monster_collection_error", "error": mcErr.Error(), "character_id": role.ID})
+					} else {
+						plan.MonsterCollectionInfo = mcInfo
+						plan.MonsterCollectionGroupRewards = mcRewards
+					}
 				}
 				if len(addition) > 0 {
 					plan.Skills, e = characters.EntrySkills(role)
