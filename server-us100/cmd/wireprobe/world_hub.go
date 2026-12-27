@@ -424,12 +424,18 @@ func (h *worldHub) mirrorPartyAIToSessions(snap partySnapshot) {
 	for _, sess := range snap.realSessions() {
 		st := sess.aiState()
 		st.mu.Lock()
-		st.inParty = inParty
 		if len(aiIDs) > 0 {
+			mgr := sess.ensureTownAILocked()
+			for _, m := range snap.Members {
+				if m.IsAI && m.AI != nil {
+					mgr.RegisterSharedPartyAI(m.AI)
+				}
+			}
 			st.party = append([]uint16(nil), aiIDs...)
 		} else {
 			st.party = nil
 		}
+		st.inParty = inParty
 		if snap.LeaderActor != sess.role.WireID && isTownAIActorID(snap.LeaderActor) {
 			st.leaderActor = snap.LeaderActor
 		} else {

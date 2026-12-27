@@ -687,6 +687,41 @@ func (m *townAIManager) Lookup(actorID uint16) (*townAIPlayer, bool) {
 	return ai, ok && ai != nil
 }
 
+// RegisterSharedPartyAI registers a party AI entity owned by another session's
+// townAIManager into this manager under its canonical ActorID so mixed human+AI
+// parties share a single AI identity (evicting any colliding random town AI).
+func (m *townAIManager) RegisterSharedPartyAI(ai *townAIPlayer) {
+	if m == nil || ai == nil || ai.ActorID == 0 {
+		return
+	}
+	if existing, ok := m.byID[ai.ActorID]; ok && existing != ai {
+		for k, roster := range m.areaRoster {
+			filtered := roster[:0]
+			changed := false
+			for _, r := range roster {
+				if r == existing {
+					changed = true
+					continue
+				}
+				filtered = append(filtered, r)
+			}
+			if changed {
+				m.areaRoster[k] = filtered
+			}
+		}
+		if existing != nil && existing.Name != "" && existing.Name != ai.Name {
+			delete(m.usedNames, existing.Name)
+		}
+	}
+	m.byID[ai.ActorID] = ai
+	if ai.Name != "" {
+		m.usedNames[ai.Name] = true
+	}
+	if m.nextActor <= ai.ActorID && ai.ActorID < townAIActorMax {
+		m.nextActor = ai.ActorID + 1
+	}
+}
+
 func (m *townAIManager) LookupByName(name string) (*townAIPlayer, bool) {
 	if m == nil {
 		return nil, false

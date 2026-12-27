@@ -137,7 +137,17 @@ func (w *worldSession) handleChat(p []byte) ([]outboundPacket, error) {
 		st.mu.Unlock()
 		if partyAI != nil {
 			if reply, err := protocol.EncodeChatNoti(protocol.ChatTypeParty, partyAI.ActorID, srvID, aiReplyText(partyAI, req.Message), partyAI.Name); err == nil {
-				out = append(out, outboundPacket{Name: "chat_ai_party_reply", Kind: 0, ID: protocol.NotiChat, Payload: reply})
+				replyPkt := outboundPacket{Name: "chat_ai_party_reply", Kind: 0, ID: protocol.NotiChat, Payload: reply}
+				out = append(out, replyPkt)
+				if w.hub != nil {
+					if snap, ok := w.hub.PartySnapshotOf(w); ok {
+						for _, peer := range snap.realSessions() {
+							if peer != w {
+								w.hub.pushPackets(peer, []outboundPacket{replyPkt})
+							}
+						}
+					}
+				}
 			}
 		}
 	}

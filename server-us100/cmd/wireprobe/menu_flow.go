@@ -8,6 +8,20 @@ import (
 
 func clearSelectedWorld(w *worldSession) {
 	if w != nil {
+		// Unregister BEFORE clearing role/state so BroadcastAreaLeave and
+		// RemovePartyMember still observe valid WireID, town, and area.
+		if w.hub != nil {
+			w.hub.Unregister(w)
+		}
+		globalPartyP2P().RemoveSession(w)
+		if w.ai != nil {
+			w.ai.mu.Lock()
+			w.ai.inParty = false
+			w.ai.party = nil
+			w.ai.leaderActor = 0
+			w.ai.allies = nil
+			w.ai.mu.Unlock()
+		}
 		w.role = storage.Character{}
 		w.level = 0
 		w.state = storage.WorldState{}
@@ -16,9 +30,6 @@ func clearSelectedWorld(w *worldSession) {
 		w.soloPartyReady = false
 		w.lastKnownMailIDs = nil
 		w.mailTrackerInit = false
-		if w.hub != nil {
-			w.hub.Unregister(w)
-		}
 	}
 }
 

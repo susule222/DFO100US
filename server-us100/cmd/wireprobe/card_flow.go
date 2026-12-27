@@ -365,6 +365,10 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 	var route []outboundPacket
 	switch r.Option {
 	case 0:
+		var aiSyncPkts []outboundPacket
+		if w.hasAIParty() {
+			aiSyncPkts = w.syncAIPartyLevelPackets()
+		}
 		copy := *w
 		copy.activeDungeon = nil
 		copy.activeDungeonCatalog = nil
@@ -375,6 +379,9 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 		binary.LittleEndian.PutUint16(request[9:], 65535)
 		binary.LittleEndian.PutUint32(request[16:], uint32(w.activeDungeon.Maze.Quest))
 		pending, route, e = copy.selectDungeon(request)
+		if e == nil && len(aiSyncPkts) > 0 {
+			route = append(aiSyncPkts, route...)
+		}
 		nextCatalog = copy.activeDungeonCatalog
 		nextRole = copy.role
 	case 1:

@@ -37,11 +37,32 @@ func (w *worldSession) ensurePlayerIsAIPartyLeaderPlan() []outboundPacket {
 	if !w.hasAIParty() {
 		return nil
 	}
+	changed := false
+	if w.hub != nil {
+		w.hub.mu.Lock()
+		if w.party != nil && isTownAIActorID(w.party.LeaderActor) {
+			for i, m := range w.party.Members {
+				if !m.IsAI && m.Session == w {
+					w.party.Members = append(w.party.Members[:i], w.party.Members[i+1:]...)
+					w.party.Members = append([]partyMember{m}, w.party.Members...)
+					w.party.LeaderActor = w.role.WireID
+					changed = true
+					break
+				}
+			}
+		}
+		w.hub.mu.Unlock()
+	}
 	st := w.aiState()
-	if st.leaderActor == 0 {
+	st.mu.Lock()
+	if st.leaderActor != 0 {
+		st.leaderActor = 0
+		changed = true
+	}
+	st.mu.Unlock()
+	if !changed {
 		return nil
 	}
-	st.leaderActor = 0
 	pkts, err := w.townPartyRestorePackets()
 	if err != nil {
 		return nil
@@ -765,7 +786,10 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		r.Party = 65535
 	}
 	if w.hasAIParty() && !w.hasMultiplayerParty() {
-		w.aiState().leaderActor = 0
+		st := w.aiState()
+		st.mu.Lock()
+		st.leaderActor = 0
+		st.mu.Unlock()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

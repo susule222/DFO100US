@@ -5071,8 +5071,13 @@ typedef struct {
     uap_key_provider_t key_prov;
     int                vkey_count;
     int                off_skills[UAP_MAX_SKILLS];
+    int                passive_skills[128];
+    int                passive_count;
     int                core_buff_sid;
     DWORD              next_buff_try_tick;
+    int                desired_skill_id;
+    DWORD              dead_since_tick;
+    DWORD              lp_in_door_since;
     DWORD              skill_fail_until[UAP_MAX_SKILLS];
     DWORD              skill_cast_cd_until[UAP_MAX_SKILLS];
     unsigned char      skill_fail_cnt[UAP_MAX_SKILLS];
@@ -5591,6 +5596,8 @@ static int uap_core_buff_skill_id(int job, int grow)
         case 4: return 88;  // corepraxis
         }
         break;
+    // Note: job 9 (Dark Knight) has no standalone active buff skill; its combo
+    // mechanics and weapon masteries are restored via passive_skills[] after RebuildStats.
     }
     return 0;
 }
@@ -5611,17 +5618,23 @@ static void uap_scale_and_collect_skills(uap_slot_t *s, void *ch)
     int base_cnt = 0;
 
     s->off_count = 0;
+    s->passive_count = 0;
     s->sub_skill_count = 0;
     s->next_skill_cursor = 0;
+    s->desired_skill_id = 0;
     s->core_buff_sid = uap_core_buff_skill_id(s->job, grow);
     s->next_buff_try_tick = 0;
     memset(s->skill_fail_until, 0, sizeof(s->skill_fail_until));
 
-    // Scan combat/class skill IDs 1..499 (exclude system tag skills >= 500 like tagin/tagout).
+    // Scan combat/class skill IDs 1..519 (includes >=500 awakening/mastery passives up to 511,
+    // while excluding system tagin/tagout skills 504/505).
     // Note: Remote party CUserCharac objects never receive NOTI 19, so CSkillManager's
     // [sm + 0xB0] table stays -1; use CUserCharac::GetSkill (vtable+0x1DB0, tab=1) directly
     // just like CUserCharac::UseSkill (0x143D698F5).
-    for (int id = 1; id < 500; id++) {
+    for (int id = 1; id < 520; id++) {
+        if (id == 504 || id == 505) {
+            continue;
+        }
         void *sk = fn_get_sk(ch, id, 1);
         if (sk == NULL) {
             continue;
@@ -5659,7 +5672,13 @@ static void uap_scale_and_collect_skills(uap_slot_t *s, void *ch)
             }
             continue;
         }
-        if (sk_type != 0 || ((BYTE *)sk)[0x1D5D] == 0) {
+        if (sk_type != 0) {
+            if (s->passive_count < 128) {
+                s->passive_skills[s->passive_count++] = id;
+            }
+            continue;
+        }
+        if (((BYTE *)sk)[0x1D5D] == 0) {
             continue;
         }
         fn_set_1b88(sk, 1);
@@ -5859,6 +5878,7 @@ static void uap_mark_skill_succeeded(uap_slot_t *s, int idx, DWORD now)
     }
     s->want_cast = 0;
     s->want_cast_since = 0;
+    s->desired_skill_id = 0;
     s->last_skill_tick = now;
     s->last_cmd_sid = 0;
     s->last_cmd_idx = -1;
@@ -5940,6 +5960,17 @@ static int __fastcall hook_uap_sm_check_cmd(void *sm, int skill_id, void *out_ke
             if (k < 0) {
                 return -1;
             }
+            // Enforce prioritized skill rotation: strictly match desired_skill_id for
+            // the first 110ms, then prefer subclass/awakening skills up to 170ms, and
+            // fall back to any ready offensive skill after 170ms to prevent stalls.
+            DWORD wait_ms = now - s->want_cast_since;
+            if (s->desired_skill_id > 0 && wait_ms < 110u && skill_id != s->desired_skill_id) {
+                return -1;
+            }
+            if (s->desired_skill_id > 0 && wait_ms >= 110u && wait_ms < 170u &&
+                s->sub_skill_count > 0 && k >= s->sub_skill_count) {
+                return -1;
+            }
             if (skill_id == s->last_fired_sid && s->off_count > 1 && (now - s->last_skill_tick) < 3800u) {
                 return -1;
             }
@@ -6011,7 +6042,8 @@ static unsigned char __fastcall hook_uap_use_skill(void *ch, int skill_id, unsig
                 uap_mark_skill_succeeded(s, k, now);
                 if (skill_id != UAP_SKILL_BACKSTEP &&
                     skill_id != UAP_SKILL_QUICK_REBOUND &&
-                    skill_id != 190) {
+                    skill_id != 190 &&
+                    skill_id != s->core_buff_sid) {
                     s->skill_burst_rem--;
                     if (s->skill_burst_rem <= 0 && s->job != 10) {
                         s->combat_mode = UAP_COMBAT_ATK_WEAVE;
@@ -6082,6 +6114,11 @@ static void uap_pre_sync_dungeon_party(void *stage, void *cur_map)
             uap_ensure_private_cinput(s, ch, lp);
             active_count++;
         }
+        for (int k = active_count; k < UAP_MAX_SLOTS; k++) {
+            g_uap_slots[k].active = 0;
+            g_uap_slots[k].ch = NULL;
+            uap_clear_keys(&g_uap_slots[k]);
+        }
         if (active_count > 0) {
             InterlockedExchange(&g_uap_in_dungeon, 1);
         }
@@ -6090,7 +6127,9 @@ static void uap_pre_sync_dungeon_party(void *stage, void *cur_map)
     }
 }
 
-static void uap_sync_dungeon_party(void *stage, void *cur_map)
+static void uap_revive_ai(uap_slot_t *s, void *ch, DWORD now);
+
+static void uap_sync_dungeon_party(void *stage, void *cur_map, int is_new_run)
 {
     __try {
         void *party = *(void **)(g_uap_exe + UAP_GLOBAL_PARTY_RVA);
@@ -6170,18 +6209,27 @@ static void uap_sync_dungeon_party(void *stage, void *cur_map)
                 }
             }
 
-            if (need_init) {
+            if (need_init || is_new_run) {
                 memset(s->skill_fail_until, 0, sizeof(s->skill_fail_until));
                 memset(s->skill_cast_cd_until, 0, sizeof(s->skill_cast_cd_until));
                 memset(s->skill_fail_cnt, 0, sizeof(s->skill_fail_cnt));
                 s->want_cast = 0;
+                s->want_cast_since = 0;
+                s->desired_skill_id = 0;
+                s->dead_since_tick = 0;
+                s->lp_in_door_since = 0;
+                s->next_buff_try_tick = 0;
+                s->next_skill_ready_tick = 0;
                 s->last_cmd_sid = 0;
                 s->last_cmd_idx = -1;
+                s->busy_state = 0;
                 s->busy_last_sid = 0;
                 s->busy_last_idx = -1;
+            }
+            if (need_init) {
                 uap_scale_and_collect_skills(s, ch);
                 ((uap_vtbl_rebuild_fn)vt[0x1BB0 / sizeof(void *)])(ch, 1);
-                // Ensure tab 1 levels survived RebuildStats.
+                // Ensure tab 1 levels survived RebuildStats for actives, passives, core buff, and utilities.
                 int lv1_ok = 0;
                 {
                     uap_vtbl_get_skill_fn fn_get_sk = (uap_vtbl_get_skill_fn)vt[0x1DB0 / sizeof(void *)];
@@ -6199,6 +6247,24 @@ static void uap_sync_dungeon_party(void *stage, void *cur_map)
                             }
                         }
                     }
+                    for (int k = 0; k < s->passive_count; k++) {
+                        void *sk = fn_get_sk(ch, s->passive_skills[k], 1);
+                        if (sk != NULL && fn_get_lv(sk, 1) <= 0) {
+                            int lv0 = fn_get_lv(sk, 0);
+                            if (lv0 > 0) {
+                                fn_set(sk, 1, lv0);
+                            }
+                        }
+                    }
+                    int extras[4] = { s->core_buff_sid, UAP_SKILL_QUICK_REBOUND, 190, UAP_SKILL_BACKSTEP };
+                    for (int e = 0; e < 4; e++) {
+                        if (extras[e] <= 0) continue;
+                        void *sk = fn_get_sk(ch, extras[e], 1);
+                        if (sk != NULL && fn_get_lv(sk, 1) <= 0) {
+                            int lv0 = fn_get_lv(sk, 0);
+                            fn_set(sk, 1, (lv0 > 0) ? lv0 : 1);
+                        }
+                    }
                 }
                 __int64 max_hp = ((uap_vtbl_get_hp_fn)vt[0x0AF8 / sizeof(void *)])(ch);
                 if (max_hp > 0) {
@@ -6209,9 +6275,9 @@ static void uap_sync_dungeon_party(void *stage, void *cur_map)
                     ((uap_vtbl_set_mp_fn)vt[0x12B8 / sizeof(void *)])(ch, max_mp, 1);
                 }
                 s->log_budget = 8;
-                uap_log("uap: init slot=%d pslot=%d ch=%p job=%d grow=%d sec=%d lv=%d hp=%lld mp=%d skills=%d(sub=%d,lv1=%d) first=[%d,%d,%d,%d,%d,%d] inp=%p\n",
+                uap_log("uap: init slot=%d pslot=%d ch=%p job=%d grow=%d sec=%d lv=%d hp=%lld mp=%d skills=%d(sub=%d,pas=%d,lv1=%d) first=[%d,%d,%d,%d,%d,%d] inp=%p\n",
                         active_count, pslot, ch, s->job, s->growtype, s->second_grow, s->level, (long long)max_hp, max_mp,
-                        s->off_count, s->sub_skill_count, lv1_ok,
+                        s->off_count, s->sub_skill_count, s->passive_count, lv1_ok,
                         s->off_count > 0 ? s->off_skills[0] : 0,
                         s->off_count > 1 ? s->off_skills[1] : 0,
                         s->off_count > 2 ? s->off_skills[2] : 0,
@@ -6219,6 +6285,8 @@ static void uap_sync_dungeon_party(void *stage, void *cur_map)
                         s->off_count > 4 ? s->off_skills[4] : 0,
                         s->off_count > 5 ? s->off_skills[5] : 0,
                         s->cinput);
+            } else if (is_new_run) {
+                uap_revive_ai(s, ch, GetTickCount());
             }
             uap_ensure_walk_enabled(ch);
             active_count++;
@@ -6238,7 +6306,7 @@ static void __fastcall hook_uap_add_party_users(void *stage, void *users_vec, vo
 {
     uap_pre_sync_dungeon_party(stage, cur_map);
     g_uap_orig_add_party_users(stage, users_vec, prev_map, cur_map, arg5, x, y);
-    uap_sync_dungeon_party(stage, cur_map);
+    uap_sync_dungeon_party(stage, cur_map, prev_map == NULL ? 1 : 0);
 }
 
 static int uap_try_queue_skill(void *ch, int skill_id, int allow_down,
@@ -6345,7 +6413,101 @@ static void uap_force_stand_state(void *ch, uap_slot_t *s)
     s->busy_last_idx = -1;
     s->move_dir_x = 0;
     s->move_dir_y = 0;
+    s->desired_skill_id = 0;
     uap_clear_keys(s);
+}
+
+static void uap_revive_ai(uap_slot_t *s, void *ch, DWORD now)
+{
+    if (s == NULL || ch == NULL) {
+        return;
+    }
+    __try {
+        // Clear ProtectedInt32 dead flag at [ch + 0x5810] (verified 0x143c4af90 / 0x144f1f2a0):
+        // enc = (0 + 4) ^ 0x1F2A025C = 0x1F2A0258, chk = enc + 0 + 0xC4 = 0x1F2A031C.
+        *(UINT32 *)((BYTE *)ch + 0x5810) = 0x1F2A0258u;
+        *(UINT32 *)((BYTE *)ch + 0x5814) = 0x1F2A031Cu;
+        void **vt = *(void ***)ch;
+        __int64 max_hp = ((uap_vtbl_get_hp_fn)vt[0x0AF8 / sizeof(void *)])(ch);
+        if (max_hp > 0) {
+            ((uap_vtbl_set_hp_fn)vt[0x0AE8 / sizeof(void *)])(ch, max_hp, 0, 1);
+            s->last_hp = max_hp;
+        }
+        int max_mp = ((uap_vtbl_get_mp_fn)vt[0x0B08 / sizeof(void *)])(ch);
+        if (max_mp > 0) {
+            ((uap_vtbl_set_mp_fn)vt[0x12B8 / sizeof(void *)])(ch, max_mp, 1);
+        }
+        uap_force_stand_state(ch, s);
+        s->dead_since_tick = 0;
+        s->next_buff_try_tick = 0;
+        s->desired_skill_id = 0;
+        s->dodge_until_tick = 0;
+        uap_log("uap: auto_revive pslot=%d ch=%p hp=%lld tick=%lu\n", s->party_slot, ch, (long long)max_hp, (unsigned long)now);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static int uap_select_desired_skill(uap_slot_t *s, void *ch, int adx, int ady, DWORD now)
+{
+    if (s == NULL || ch == NULL || s->off_count <= 0) {
+        return 0;
+    }
+    void **vt = *(void ***)ch;
+    uap_vtbl_get_skill_fn fn_get_sk = (uap_vtbl_get_skill_fn)vt[0x1DB0 / sizeof(void *)];
+    uap_skill_on_cd_fn fn_cd = (uap_skill_on_cd_fn)(g_uap_exe + UAP_FN_SKILL_IS_ON_CD_RVA);
+    uap_skill_is_cooltime_fn fn_cooltime = (uap_skill_is_cooltime_fn)(g_uap_exe + UAP_FN_SKILL_IS_COOLTIME_RVA);
+
+    int sub_end = s->sub_skill_count;
+    if (sub_end > s->off_count) {
+        sub_end = s->off_count;
+    }
+    int fallback_sid = 0;
+    // Pass 1: rotate through subclass/awakening skills first.
+    if (sub_end > 0 && adx <= 330 && ady <= 82) {
+        int start = s->next_skill_cursor % sub_end;
+        if (start < 0) start = 0;
+        for (int off = 0; off < sub_end; off++) {
+            int k = (start + off) % sub_end;
+            int sid = s->off_skills[k];
+            if (sid <= 0) continue;
+            if (s->skill_fail_until[k] != 0 && (int)(s->skill_fail_until[k] - now) > 0) continue;
+            if (s->skill_cast_cd_until[k] != 0 && (int)(s->skill_cast_cd_until[k] - now) > 0) continue;
+            void *sk = fn_get_sk(ch, sid, 1);
+            if (sk == NULL || ((BYTE *)sk)[0x1D5D] == 0) continue;
+            if (fn_cooltime(sk, 0) != 0 || fn_cd(sk) != 0) continue;
+            if (sid == s->last_fired_sid && sub_end > 1) {
+                fallback_sid = sid;
+                continue;
+            }
+            return sid;
+        }
+        if (fallback_sid > 0) {
+            return fallback_sid;
+        }
+    }
+    // Pass 2: base-class active skills when subclass skills are all on CD or out of range.
+    if (adx <= 220 && ady <= 58) {
+        int base_cnt = s->off_count - sub_end;
+        if (base_cnt > 0) {
+            int start = (s->next_skill_cursor >= sub_end) ? (s->next_skill_cursor - sub_end) % base_cnt : 0;
+            for (int off = 0; off < base_cnt; off++) {
+                int k = sub_end + ((start + off) % base_cnt);
+                int sid = s->off_skills[k];
+                if (sid <= 0) continue;
+                if (s->skill_fail_until[k] != 0 && (int)(s->skill_fail_until[k] - now) > 0) continue;
+                if (s->skill_cast_cd_until[k] != 0 && (int)(s->skill_cast_cd_until[k] - now) > 0) continue;
+                void *sk = fn_get_sk(ch, sid, 1);
+                if (sk == NULL || ((BYTE *)sk)[0x1D5D] == 0) continue;
+                if (fn_cooltime(sk, 0) != 0 || fn_cd(sk) != 0) continue;
+                if (sid == s->last_fired_sid && s->off_count > 1) {
+                    fallback_sid = sid;
+                    continue;
+                }
+                return sid;
+            }
+        }
+    }
+    return fallback_sid;
 }
 
 static void uap_ai_tick(uap_slot_t *s, void *ch)
@@ -6367,15 +6529,32 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
     }
 
     void **vt = *(void ***)ch;
+    DWORD now = GetTickCount();
     int dead = (int)((uap_vtbl_is_dead_fn)vt[0x0990 / sizeof(void *)])(ch);
     int state = ((uap_vtbl_get_state_fn)vt[0x0218 / sizeof(void *)])(ch);
     __int64 hp = ((uap_vtbl_get_hp_fn)vt[0x0AF0 / sizeof(void *)])(ch);
     if (dead || state == UAP_STATE_DIE || hp <= 0) {
-        s->move_dir_x = 0;
-        s->move_dir_y = 0;
-        s->last_hp = 0;
-        uap_flush_cinput(s);
-        return;
+        if (s->dead_since_tick == 0) {
+            s->dead_since_tick = now;
+        }
+        if ((now - s->dead_since_tick) >= 3500u) {
+            uap_obj_get_pos_fn fn_rx = (uap_obj_get_pos_fn)(g_uap_exe + UAP_FN_OBJ_GET_POS_X_RVA);
+            uap_obj_get_pos_fn fn_ry = (uap_obj_get_pos_fn)(g_uap_exe + UAP_FN_OBJ_GET_POS_Y_RVA);
+            int rx = fn_rx(lp) + ((s->party_slot & 1) ? -36 : 36);
+            int ry = fn_ry(lp);
+            uap_revive_ai(s, ch, now);
+            ((uap_vtbl_set_pos_fn)vt[0x01C0 / sizeof(void *)])(ch, rx, ry, 0);
+            s->last_pos_x = rx;
+            s->last_pos_y = ry;
+        } else {
+            s->move_dir_x = 0;
+            s->move_dir_y = 0;
+            s->last_hp = 0;
+            uap_flush_cinput(s);
+            return;
+        }
+    } else {
+        s->dead_since_tick = 0;
     }
     int took_damage = (s->last_hp > 0 && hp < s->last_hp);
     s->last_hp = hp;
@@ -6401,7 +6580,6 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
         ((uap_vtbl_set_mp_fn)vt[0x12B8 / sizeof(void *)])(ch, max_mp, 1);
     }
 
-    DWORD now = GetTickCount();
     uap_obj_get_pos_fn fn_x = (uap_obj_get_pos_fn)(g_uap_exe + UAP_FN_OBJ_GET_POS_X_RVA);
     uap_obj_get_pos_fn fn_y = (uap_obj_get_pos_fn)(g_uap_exe + UAP_FN_OBJ_GET_POS_Y_RVA);
     uap_anim_frame_fn fn_anim_frame = (uap_anim_frame_fn)(g_uap_exe + UAP_FN_ANIM_CUR_FRAME_RVA);
@@ -6410,49 +6588,6 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
     int ay = fn_y(ch);
     int lpx = fn_x(lp);
     int lpy = fn_y(lp);
-
-    // Portal-snap BEFORE enemy scan and busy-state guards so stray props or stuck
-    // animations never prevent AI teammates from following LocalPlayer through open doors.
-    {
-        void *cur_map = s->cur_map;
-        if (s->stage != NULL) {
-            void *live_map = *(void **)((BYTE *)s->stage + 0xC0);
-            if (live_map != NULL) {
-                cur_map = live_map;
-            }
-        }
-        if (cur_map != NULL) {
-            uap_map_has_door_fn fn_has_door = (uap_map_has_door_fn)(g_uap_exe + UAP_FN_MAP_HAS_DOOR_RVA);
-            uap_map_door_rect_fn fn_rect = (uap_map_door_rect_fn)(g_uap_exe + UAP_FN_MAP_DOOR_RECT_RVA);
-            uap_obj_in_rect_fn fn_in = (uap_obj_in_rect_fn)(g_uap_exe + UAP_FN_OBJ_IN_RECT_RVA);
-            for (int dir = 0; dir < 4; dir++) {
-                if (!fn_has_door(cur_map, dir)) continue;
-                void *rect = fn_rect(cur_map, dir);
-                if (rect == NULL) continue;
-                if (fn_in(lp, rect)) {
-                    if (!fn_in(ch, rect)) {
-                        if (state != UAP_STATE_STAND && state != UAP_STATE_MOVE && state != UAP_STATE_DIE) {
-                            uap_force_stand_state(ch, s);
-                        }
-                        ((uap_vtbl_set_pos_fn)vt[0x01C0 / sizeof(void *)])(ch, lpx, lpy, 0);
-                        s->last_pos_x = lpx;
-                        s->last_pos_y = lpy;
-                        if (s->log_budget > 0) {
-                            s->log_budget--;
-                            uap_log("uap: doorsnap pslot=%d dir=%d to=(%d,%d)\n", s->party_slot, dir, lpx, lpy);
-                        }
-                    }
-                    s->move_dir_x = 0;
-                    s->move_dir_y = 0;
-                    s->stuck_since_tick = 0;
-                    s->avoid_until_tick = 0;
-                    s->dodge_until_tick = 0;
-                    uap_flush_cinput(s);
-                    return;
-                }
-            }
-        }
-    }
 
     if (s->fake_sm == NULL) {
         uap_ensure_fake_sm(s);
@@ -6805,6 +6940,61 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
         s->target_lock_until = now + 800;
     }
 
+    // Portal-snap runs AFTER enemy scan so standing near an entrance door while
+    // enemies/pillars remain alive never freezes AI teammates; only snap when the
+    // room is cleared or the player holds inside a door rect for >= 1.8s.
+    {
+        void *cur_map = s->cur_map;
+        if (s->stage != NULL) {
+            void *live_map = *(void **)((BYTE *)s->stage + 0xC0);
+            if (live_map != NULL) {
+                cur_map = live_map;
+            }
+        }
+        int lp_in_door = 0;
+        if (cur_map != NULL) {
+            uap_map_has_door_fn fn_has_door = (uap_map_has_door_fn)(g_uap_exe + UAP_FN_MAP_HAS_DOOR_RVA);
+            uap_map_door_rect_fn fn_rect = (uap_map_door_rect_fn)(g_uap_exe + UAP_FN_MAP_DOOR_RECT_RVA);
+            uap_obj_in_rect_fn fn_in = (uap_obj_in_rect_fn)(g_uap_exe + UAP_FN_OBJ_IN_RECT_RVA);
+            for (int dir = 0; dir < 4; dir++) {
+                if (!fn_has_door(cur_map, dir)) continue;
+                void *rect = fn_rect(cur_map, dir);
+                if (rect == NULL) continue;
+                if (fn_in(lp, rect)) {
+                    lp_in_door = 1;
+                    if (s->lp_in_door_since == 0) {
+                        s->lp_in_door_since = now;
+                    }
+                    if (nearest == NULL || (now - s->lp_in_door_since) >= 1800u) {
+                        if (!fn_in(ch, rect)) {
+                            if (state != UAP_STATE_STAND && state != UAP_STATE_MOVE && state != UAP_STATE_DIE) {
+                                uap_force_stand_state(ch, s);
+                            }
+                            ((uap_vtbl_set_pos_fn)vt[0x01C0 / sizeof(void *)])(ch, lpx, lpy, 0);
+                            s->last_pos_x = lpx;
+                            s->last_pos_y = lpy;
+                            if (s->log_budget > 0) {
+                                s->log_budget--;
+                                uap_log("uap: doorsnap pslot=%d dir=%d to=(%d,%d) cleared=%d\n", s->party_slot, dir, lpx, lpy, nearest == NULL ? 1 : 0);
+                            }
+                        }
+                        s->move_dir_x = 0;
+                        s->move_dir_y = 0;
+                        s->stuck_since_tick = 0;
+                        s->avoid_until_tick = 0;
+                        s->dodge_until_tick = 0;
+                        uap_flush_cinput(s);
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+        if (!lp_in_door) {
+            s->lp_in_door_since = 0;
+        }
+    }
+
     if (boss_casting && boss_obj != NULL) {
         int lp_boss_dist = ((lpx - boss_x) < 0 ? (boss_x - lpx) : (lpx - boss_x)) +
                            ((lpy - boss_y) < 0 ? (boss_y - lpy) : (lpy - boss_y));
@@ -6989,6 +7179,7 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
                 if (!s->want_cast) {
                     s->want_cast_since = now;
                 }
+                s->desired_skill_id = uap_select_desired_skill(s, ch, adx, ady, now);
                 s->want_cast = 1;
                 s->pending_cast_dir = (dx >= 0) ? 1 : 0;
                 s->pending_adx = adx;
@@ -6997,6 +7188,7 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
             } else {
                 s->want_cast = 0;
                 s->want_cast_since = 0;
+                s->desired_skill_id = 0;
             }
             if (s->job != 10 && adx <= 140 && ady <= 52 && (now - s->last_atk_tick) >= 280 &&
                 (!s->want_cast || (now - s->want_cast_since) >= 220u)) {
@@ -7353,6 +7545,36 @@ static __int64 __fastcall hook_uap_noti9(__int64 a1, __int64 a2, __int64 a3, __i
         }
         if (!has_ai || local_pm == NULL || scene == 1) {
             uap_reset_all_slots(0);
+        } else if (scene == 3) {
+            // Resync surviving AI party_slot indices inside g_uap_slots if CParty changed mid-dungeon.
+            uap_party_get_mem_fn fn_get = (uap_party_get_mem_fn)(g_uap_exe + UAP_FN_PARTY_GET_MEM_RVA);
+            uap_pm_get_charac_fn fn_ch = (uap_pm_get_charac_fn)(g_uap_exe + UAP_FN_PM_GET_CHARAC_RVA);
+            for (int k = 0; k < UAP_MAX_SLOTS; k++) {
+                if (!g_uap_slots[k].active || g_uap_slots[k].pm == NULL) {
+                    continue;
+                }
+                int new_slot = -1;
+                void *new_ch = NULL;
+                for (int i = 0; i < 4; i++) {
+                    void *pm = fn_get(party, i);
+                    if (pm != NULL && pm == g_uap_slots[k].pm && uap_pm_is_ai(pm)) {
+                        new_slot = i;
+                        new_ch = fn_ch(pm);
+                        break;
+                    }
+                }
+                if (new_slot < 0) {
+                    g_uap_slots[k].active = 0;
+                    g_uap_slots[k].ch = NULL;
+                    g_uap_slots[k].pm = NULL;
+                    uap_clear_keys(&g_uap_slots[k]);
+                } else {
+                    g_uap_slots[k].party_slot = new_slot;
+                    if (new_ch != NULL) {
+                        g_uap_slots[k].ch = new_ch;
+                    }
+                }
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }

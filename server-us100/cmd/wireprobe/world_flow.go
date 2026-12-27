@@ -310,7 +310,9 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 	w.deathSent = nil
 	st := w.aiState()
 	st.mu.Lock()
+	st.inParty = false
 	st.party = nil
+	st.leaderActor = 0
 	st.allies = nil
 	st.viewActive = true
 	st.viewTown = saved.Position.Town

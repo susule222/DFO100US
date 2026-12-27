@@ -354,10 +354,12 @@ func (w *worldSession) syncAIPartyLevelPackets() []outboundPacket {
 	if w == nil || w.level == 0 {
 		return nil
 	}
+	// Read party snapshot BEFORE locking st.mu to preserve hub.mu -> st.mu order.
+	snap, hasSnap := w.partySnapshot()
 	st := w.aiState()
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	if len(st.party) == 0 {
+		st.mu.Unlock()
 		return nil
 	}
 	mgr := w.ensureTownAILocked()
@@ -376,6 +378,14 @@ func (w *worldSession) syncAIPartyLevelPackets() []outboundPacket {
 			}
 			if addPkt, err := mgr.AdditionPacket(ai, w.channelCtx); err == nil {
 				out = append(out, addPkt)
+			}
+		}
+	}
+	st.mu.Unlock()
+	if len(out) > 0 && hasSnap && w.hub != nil {
+		for _, peer := range snap.realSessions() {
+			if peer != w {
+				w.hub.pushPackets(peer, out)
 			}
 		}
 	}
@@ -1001,6 +1011,10 @@ func (w *worldSession) handlePartyLeaveOrKick(p []byte) ([]outboundPacket, error
 	if w == nil || w.role.WireID == 0 {
 		return out, nil
 	}
+	if target != 0 && target != uint32(w.role.WireID) && w.activeDungeon != nil {
+		w.sendPartySystemNotice("Cannot kick party members inside a dungeon.")
+		return out, nil
+	}
 	if w.hub != nil {
 		if snap, ok := w.hub.PartySnapshotOf(w); ok {
 			if target == 0 || target == uint32(w.role.WireID) {
@@ -1057,6 +1071,10 @@ func (w *worldSession) handlePartyKick(p []byte) ([]outboundPacket, error) {
 	}
 	out := []outboundPacket{{Name: "party_kick_ack", Kind: 1, ID: protocol.CmdPartyKick, Payload: []byte{1}}}
 	if w == nil || w.role.WireID == 0 {
+		return out, nil
+	}
+	if w.activeDungeon != nil {
+		w.sendPartySystemNotice("Cannot kick party members inside a dungeon.")
 		return out, nil
 	}
 	if w.hub != nil {
