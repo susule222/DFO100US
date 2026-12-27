@@ -69,13 +69,32 @@ func hellAPCPoolForLevel(lv int) hellAPCTier {
 	return hellPartyAPCTiers[len(hellPartyAPCTiers)-1]
 }
 
+// IsDedicatedHellDungeon reports whether the run is a dedicated Hell/Rift/Wisdom
+// dungeon whose boss room natively serves as the Hell encounter without a
+// classic Path B random-hell sealing pillar.
+func (s *Session) IsDedicatedHellDungeon() bool {
+	return s != nil && (s.Definition.IsInfernoDungeon() || s.Definition.IsParticularHell() || s.Definition.IsGuidanceOfWisdom())
+}
+
+// MarkHellPillarBroken records that the Hell Party sealing pillar in roomMap
+// has been destroyed so revisiting the room does not respawn it.
+func (s *Session) MarkHellPillarBroken(roomMap uint32) {
+	if s == nil || roomMap == 0 {
+		return
+	}
+	if s.HellPillarBroken == nil {
+		s.HellPillarBroken = map[uint32]bool{}
+	}
+	s.HellPillarBroken[roomMap] = true
+}
+
 // AssignHellParty marks the Hell Party room for an explicit Hell Mode run or
-// dedicated Inferno / Temporal Rift dungeon.
+// dedicated Inferno / Particular Hell / Guidance of Wisdom dungeon.
 func (s *Session) AssignHellParty(seed uint32) bool {
 	if s == nil || s.Definition.IsLostLand() || s.Definition.Tournament || s.Definition.ID == catalog.PoongjinTrainingRoomID {
 		return false
 	}
-	if s.Definition.IsInfernoDungeon() {
+	if s.IsDedicatedHellDungeon() {
 		s.HasHellRoom = true
 		s.HellRoom = s.Maze.Boss
 		s.HellMode = true
@@ -132,7 +151,7 @@ func (s *Session) AssignHellParty(seed uint32) bool {
 // 95238 -> 23373 Hell_23369_(2,1).map) so the client loads the native room with
 // its embedded [special passive object] [hellparty] sealing pillar.
 func (s *Session) ApplyHellSealDoorMap(c catalog.DungeonCatalog) bool {
-	if s == nil || !s.HellMode || !s.HasHellRoom || s.Definition.IsInfernoDungeon() {
+	if s == nil || !s.HasHellRoom || s.IsDedicatedHellDungeon() {
 		return false
 	}
 	sealMapID, ok := s.Definition.SealDoorMapIndex(s.Maze.Index)
@@ -180,10 +199,10 @@ func (s *Session) HasEmbeddedHellPillar() bool {
 }
 
 // NeedsHellPillar reports whether the current room requires a Hell Party wave
-// spawn (3 demons + 3 APCs). Dedicated Inferno dungeons already spawn their
-// native boss room without a pillar.
+// spawn (3 demons + 3 APCs). Dedicated Inferno / Particular Hell / Guidance of
+// Wisdom dungeons use their native room scripts and must not receive a classic wave.
 func (s *Session) NeedsHellPillar() bool {
-	return s != nil && s.IsHellRoom() && !s.Definition.IsInfernoDungeon() && s.Definition.IsHellDungeon()
+	return s != nil && s.IsHellRoom() && !s.IsDedicatedHellDungeon() && s.Definition.IsHellDungeon()
 }
 
 func (s *Session) isHellRoomCleared() bool {
@@ -205,7 +224,7 @@ func (s *Session) isHellRoomCleared() bool {
 		return false
 	}
 	for _, m := range monsters {
-		if m.NonCombat {
+		if m.NonCombat || m.CanPass || IsRidableMonster(m.Template) {
 			continue
 		}
 		if !s.Dead[m.Entity] {
@@ -222,11 +241,11 @@ func (s *Session) isHellRoomCleared() bool {
 // spawns a second 30528 pillar if this flag is 1 inside a room whose .map
 // already embeds a [hellparty] sealing pillar (Path A).
 func (s *Session) HellRoomFlag() bool {
-	if s == nil || !s.HasHellRoom || s.Definition.IsInfernoDungeon() {
+	if s == nil || !s.HasHellRoom || s.IsDedicatedHellDungeon() {
 		return false
 	}
 	if s.IsHellRoom() {
-		if s.isHellRoomCleared() || s.HasEmbeddedHellPillar() {
+		if s.isHellRoomCleared() || s.HasEmbeddedHellPillar() || s.HellPillarBroken[s.Room.Map] {
 			return false
 		}
 		if s.HellSpawned[s.Room.Map] {
@@ -242,7 +261,7 @@ func (s *Session) HellRoomFlag() bool {
 // when HellDifficulty was not explicitly set). It is decoupled from HellRoomFlag
 // so embedded-pillar maps keep g_HellDifficulty active while suppressing Path B.
 func (s *Session) HellDifficultyFlag() byte {
-	if s == nil || !s.HasHellRoom || s.Definition.IsInfernoDungeon() || s.isHellRoomCleared() {
+	if s == nil || !s.HasHellRoom || s.IsDedicatedHellDungeon() || s.isHellRoomCleared() {
 		return 0
 	}
 	if s.HellDifficulty != 0 {

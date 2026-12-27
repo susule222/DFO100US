@@ -505,7 +505,7 @@ func (w *worldSession) sourceGateRows() []protocol.DungeonPermissionRow {
 			status[q.ID] = q.Status
 		}
 	}
-	rows := gateRowsWithResolver(w.dungeons, w.dungeonPVF, w.gateWorldmap(), w.level, status)
+	rows := gateRowsWithResolverFilter(w.dungeons, w.dungeonPVF, w.gateWorldmap(), w.level, status, w.isPVFAllowedDungeon)
 	states := characterDungeonClearStates(w.role.State)
 	for i := range rows {
 		if unlocked := states[rows[i].ID]; unlocked > rows[i].State && unlocked <= 5 {
@@ -627,7 +627,23 @@ func gateRows(c *catalog.DungeonCatalog, gate uint32, level byte, status map[uin
 	return gateRowsWithResolver(c, nil, gate, level, status)
 }
 
+func (w *worldSession) isPVFAllowedDungeon(id uint32) bool {
+	if isSpacetimeRoute(id) || isHalloweenForest(id) {
+		return false
+	}
+	if id == catalog.WisdomDungeonID && w.useIsolatedWisdomPreview() {
+		return false
+	}
+	return true
+}
+
 func gateRowsWithResolver(c *catalog.DungeonCatalog, resolver *pvfDungeonResolver, gate uint32, level byte, status map[uint16]string) []protocol.DungeonPermissionRow {
+	return gateRowsWithResolverFilter(c, resolver, gate, level, status, func(id uint32) bool {
+		return !isSpecialIsolatedDungeon(id)
+	})
+}
+
+func gateRowsWithResolverFilter(c *catalog.DungeonCatalog, resolver *pvfDungeonResolver, gate uint32, level byte, status map[uint16]string, allowPVF func(uint32) bool) []protocol.DungeonPermissionRow {
 	var rows []protocol.DungeonPermissionRow
 	seen := map[uint32]bool{}
 	for _, n := range c.Gates[gate] {
@@ -635,7 +651,7 @@ func gateRowsWithResolver(c *catalog.DungeonCatalog, resolver *pvfDungeonResolve
 			continue
 		}
 		d, ok := c.Dungeons[n.Dungeon]
-		if !ok && resolver != nil && !isSpecialIsolatedDungeon(n.Dungeon) {
+		if !ok && resolver != nil && allowPVF(n.Dungeon) {
 			d, ok = resolver.LookupDefinition(n.Dungeon)
 		}
 		if !ok || d.Tutorial || d.MinimumLevel > uint32(level) {
@@ -720,7 +736,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	if e != nil {
 		return nil, nil, e
 	}
-	if r.ID == catalog.WisdomDungeonID && w.wisdom != nil && w.wisdom.entry != nil {
+	if r.ID == catalog.WisdomDungeonID && w.useIsolatedWisdomPreview() {
 		w.halloweenPermit, w.spacetimePermit = halloweenGatePermit{}, spacetimeGatePermit{}
 		return w.selectWisdomEntry(r, permit, now)
 	}
@@ -786,7 +802,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		pvfAccepted = nil
 	}
 	selectCat := w.dungeons
-	if _, ok := w.dungeons.Dungeons[r.ID]; !ok && w.dungeonPVF != nil && !isSpecialIsolatedDungeon(r.ID) {
+	if _, ok := w.dungeons.Dungeons[r.ID]; !ok && w.dungeonPVF != nil && w.isPVFAllowedDungeon(r.ID) {
 		overlay, err := w.dungeonPVF.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, r.ID, pvfAccepted)
 		if err != nil && hellRequested && r.SSO == 0 {
 			overlay, err = w.dungeonPVF.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, r.ID, accepted)
@@ -813,77 +829,44 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	if e = binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
 		return nil, nil, e
 	}
-	hellTicketPackets, err := w.chargeHellEntryTickets(ctx, s, r, now)
-	if err != nil {
-		return nil, nil, err
-	}
 	var campfirePackets []outboundPacket
 	if r.ID != catalog.PoongjinTrainingRoomID && !s.Definition.Tournament {
 		if s.HellMode {
 			s.AssignHellParty(seed)
-			if s.HasHellRoom && !s.Definition.IsInfernoDungeon() {
-				if sealMapID, ok := s.Definition.SealDoorMapIndex(s.Maze.Index); ok && sealMapID != 0 {
-					if _, exists := selectCat.Maps[sealMapID]; !exists && w.dungeonPVF != nil {
-						if rec, err := w.dungeonPVF.lookupMap(sealMapID); err == nil {
-							copied := *selectCat
-							copied.Maps = make(map[uint32]catalog.ScriptRecord, len(selectCat.Maps)+1)
-							for k, v := range selectCat.Maps {
-								copied.Maps[k] = v
-							}
-							copied.Maps[sealMapID] = rec
-							selectCat = &copied
+		}
+		if s.HasHellRoom && !s.IsDedicatedHellDungeon() {
+			if sealMapID, ok := s.Definition.SealDoorMapIndex(s.Maze.Index); ok && sealMapID != 0 {
+				if _, exists := selectCat.Maps[sealMapID]; !exists && w.dungeonPVF != nil {
+					if rec, err := w.dungeonPVF.lookupMap(sealMapID); err == nil {
+						copied := *selectCat
+						copied.Maps = make(map[uint32]catalog.ScriptRecord, len(selectCat.Maps)+1)
+						for k, v := range selectCat.Maps {
+							copied.Maps[k] = v
 						}
+						copied.Maps[sealMapID] = rec
+						selectCat = &copied
 					}
-					s.ApplyHellSealDoorMap(*selectCat)
 				}
+				s.ApplyHellSealDoorMap(*selectCat)
 			}
 		}
 		w.addHalloweenWisp(s, now)
 		campfirePackets = w.addCampfireEmber(s, now)
 	}
-	w.setTownAIView(false, 0, 0)
-	w.clearDisguiseState()
-	w.dungeonStatusSynced = false
-	w.tournamentReward = nil
-	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
+	var partyPkts []outboundPacket
 	if w.hasAIParty() || w.hasMultiplayerParty() {
-		partyPkts, e := w.townPartyRestorePackets()
+		partyPkts, e = w.townPartyRestorePackets()
 		if e != nil {
 			return nil, nil, e
 		}
-		plan = append(plan, partyPkts...)
 	} else if w.soloPartyBootstrap {
-		party, e := w.dungeonEntrySoloPartyPacket()
-		if e != nil {
-			return nil, nil, e
+		party, err := w.dungeonEntrySoloPartyPacket()
+		if err != nil {
+			return nil, nil, err
 		}
-		plan = append(plan, outboundPacket{"solo_party_initialized", 0, 9, party})
+		partyPkts = []outboundPacket{{"solo_party_initialized", 0, 9, party}}
 	}
-	plan = append(plan, hellTicketPackets...)
-	var dailyLimitPackets []outboundPacket
-	if limit := dungeonDailyLimit(r.ID); limit > 0 {
-		remain := byte(0)
-		if w.service != nil && w.service.Store != nil {
-			used, err := w.service.Store.ConsumeDungeonDailyEntry(ctx, w.account, w.role.ID, r.ID, w.dailyLimitDay(time.Now()), limit)
-			if err != nil {
-				return nil, nil, err
-			}
-			if used < limit {
-				diff := limit - used
-				if diff > 255 {
-					diff = 255
-				}
-				remain = byte(diff)
-			}
-		}
-		dailyLimitPackets = []outboundPacket{{
-			Name:    "dungeon_daily_enter_count",
-			Kind:    0,
-			ID:      protocol.NotiDungeonDailyEnterCount,
-			Payload: protocol.DungeonDailyEnterCount(r.ID, remain, remain),
-		}}
-	}
-	plan = append(plan, dailyLimitPackets...)
+	var bodyPkts []outboundPacket
 	if s.Definition.Tournament {
 		var rounds [4][]protocol.TournamentRoundEnemy
 		for i := 0; i < 4; i++ {
@@ -907,7 +890,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		if terr != nil {
 			return nil, nil, terr
 		}
-		plan = append(plan,
+		bodyPkts = append(bodyPkts,
 			outboundPacket{"tournament_info_sent", 0, protocol.NotiTournamentInfo, tInfo},
 			outboundPacket{"tournament_map_info_sent", 0, protocol.NotiTournamentMapInfo, tMap},
 		)
@@ -915,20 +898,59 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 		if s.NeedsHellPillar() {
 			s.EnsureHellPartyWave(seed)
 		}
-		start, e := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, IsHellRoom: s.HellRoomFlag(), HellDifficulty: s.HellDifficultyFlag(), Monsters: s.Monsters})
-		if e != nil {
-			return nil, nil, e
+		start, err := protocol.StartMapUS100(protocol.StartMapState{Position: s.Maze.Start, Seed: seed, Map: s.Room.Map, IsHellRoom: s.HellRoomFlag(), HellDifficulty: s.HellDifficultyFlag(), Monsters: s.Monsters})
+		if err != nil {
+			return nil, nil, err
 		}
 		var eventObjects []protocol.DungeonEventObject
 		if s.CampfireSpawned {
 			eventObjects = []protocol.DungeonEventObject{{ObjectIndex: campfireEmberTemplate, Room: s.Maze.Start}}
 		}
-		plan = append(plan, []outboundPacket{
-			{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss, HasRandomHell: s.HasHellRoom, RandomHell: s.HellRoom, EventObjects: eventObjects})},
-			{"dungeon_start_map_sent", 0, 29, start},
-		}...)
-		plan = append(plan, campfirePackets...)
+		bodyPkts = append(bodyPkts,
+			outboundPacket{"dungeon_info_sent", 0, 28, protocol.DungeonInfo(protocol.DungeonInfoState{ID: r.ID, Difficulty: r.Difficulty, Maze: s.Maze.Index, Boss: s.Maze.Boss, HasRandomHell: s.HasHellRoom, RandomHell: s.HellRoom, EventObjects: eventObjects})},
+			outboundPacket{"dungeon_start_map_sent", 0, 29, start},
+		)
+		bodyPkts = append(bodyPkts, campfirePackets...)
 	}
+	// Charge Hell tickets and daily entry limits only after all route, party,
+	// and packet-encoding checks have succeeded so failures never consume tickets.
+	hellTicketPackets, peerTicketPkts, err := w.chargePartyHellEntryTickets(ctx, s, r, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	var dailyLimitPackets []outboundPacket
+	if limit := dungeonDailyLimit(r.ID); limit > 0 {
+		remain := byte(0)
+		if w.service != nil && w.service.Store != nil {
+			used, err := w.service.Store.ConsumeDungeonDailyEntry(ctx, w.account, w.role.ID, r.ID, w.dailyLimitDay(time.Now()), limit)
+			if err != nil {
+				return nil, nil, err
+			}
+			if used < limit {
+				diff := limit - used
+				if diff > 255 {
+					diff = 255
+				}
+				remain = byte(diff)
+			}
+		}
+		dailyLimitPackets = []outboundPacket{{
+			Name:    "dungeon_daily_enter_count",
+			Kind:    0,
+			ID:      protocol.NotiDungeonDailyEnterCount,
+			Payload: protocol.DungeonDailyEnterCount(r.ID, remain, remain),
+		}}
+	}
+	w.pendingPeerHellTickets = peerTicketPkts
+	w.setTownAIView(false, 0, 0)
+	w.clearDisguiseState()
+	w.dungeonStatusSynced = false
+	w.tournamentReward = nil
+	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
+	plan = append(plan, partyPkts...)
+	plan = append(plan, hellTicketPackets...)
+	plan = append(plan, dailyLimitPackets...)
+	plan = append(plan, bodyPkts...)
 	if selectCat != w.dungeons {
 		w.activeDungeonCatalog = selectCat
 	} else {
@@ -1181,6 +1203,45 @@ func (w *worldSession) monsterDeath(p []byte) ([]outboundPacket, error) {
 	return w.monsterDeathAt(p, time.Now())
 }
 
+func (w *worldSession) ensureDropSession() error {
+	if w.drops != nil && w.drops.Run == w.activeDungeon.RunID {
+		return nil
+	}
+	if w.nativeHalloweenRun() {
+		drops, err := w.halloweenLootSession()
+		if err != nil {
+			return err
+		}
+		w.drops = drops
+		return nil
+	}
+	// Drops span every job's gear at every level by design; that
+	// breadth is a feature, not a bug, so the pool is not narrowed
+	// to what this character can wear.
+	w.drops = loot.NewSession(w.loot.Catalog, w.loot.Tables, w.loot.Rules, w.loot.Equipment, w.activeDungeon.RunID, w.account, w.role.ID, w.role.WireID)
+	w.drops.WishEpics = epicWishDropTemplates(w.role.State)
+	rule, ruleErr := loot.LoadAbyss(w.loot.AbyssPath, w.loot.Equipment)
+	if ruleErr == nil && (rule == nil || w.loot.Catalog.Items[rule.Template].Kind != "stackable") {
+		w.drops.Abyss = rule
+	}
+	if gd, gdErr := loot.LoadGlobalDrop(w.loot.GlobalDropPath, w.loot.Equipment, w.loot.Catalog); gdErr == nil {
+		w.drops.GlobalDrop = gd
+	}
+	ev := w.eventPolicy()
+	var activeContracts map[byte]bool
+	if w.characters != nil {
+		activeContracts, _ = w.characters.Store.ActivePremiumKinds(w.account, time.Now())
+	}
+	w.drops.DropMultiplier = ev.EffectiveDropMultiplier(activeContracts[storage.GrowthContractKind])
+	w.drops.GoldMultiplier = ev.EffectiveGoldMultiplier()
+	w.drops.UnstableRiftActive = ev.Contracts.UnstableRiftBonus && activeContracts[unstableRiftContractKind]
+	if ev.HellParty.Enabled {
+		hp := ev.HellParty
+		w.drops.HellParty = &hp
+	}
+	return nil
+}
+
 func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket, error) {
 	if w.activeDungeon == nil {
 		return nil, fmt.Errorf("death without active run")
@@ -1216,12 +1277,44 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 		defer cancel()
 		return w.sceneObjectDeath(ctx)
 	}
-	// Destroying the Hell Gate Pillar (30528) in an active Hell Party room is
-	// reported via CMD 39 (either Killer=0xFFFF or player WireID); acknowledge
-	// cleanly so pillar breaks never fail the room.
+	// Destroying the Hell Gate Pillar (30528 / 16012 / 16013 / 16057) in an active
+	// Hell Party room is reported via CMD 39 (either Killer=0xFFFF or player WireID);
+	// acknowledge cleanly and roll a one-time pickable pillar drop burst when loot is active.
 	if w.activeDungeon.IsHellRoom() && w.activeDungeon.IsHellPillarTemplate(r.Entity) && !w.activeDungeon.HasMonster(uint16(r.Entity)) {
 		if r.Killer == 65535 || r.Killer == w.role.WireID {
-			return []outboundPacket{{"monster_death_ack", 1, 39, []byte{1}}}, nil
+			w.activeDungeon.MarkHellPillarBroken(w.activeDungeon.Room.Map)
+			plan := []outboundPacket{{"monster_death_ack", 1, 39, []byte{1}}}
+			if w.loot != nil && !w.nativeSpacetimeRun() && !w.activeDungeon.Definition.Tournament {
+				if err := w.ensureDropSession(); err != nil {
+					return nil, err
+				}
+				var rows []protocol.SceneDrop
+				var err error
+				if w.activeDungeon.Definition.IsGuidanceOfWisdom() {
+					rows, err = w.drops.GuidancePillarBurst(w.activeDungeon)
+				} else {
+					rows, err = w.drops.HellPillarBreak(w.activeDungeon, r.Entity)
+				}
+				if err != nil {
+					return nil, err
+				}
+				if len(rows) > 0 {
+					body, err := protocol.MonsterDeathDrops(uint16(r.Entity), rows)
+					if err != nil {
+						return nil, err
+					}
+					plan = append(plan, outboundPacket{"monster_death_confirmed", 0, 38, body})
+					w.partyBroadcastHellPillarDrops(uint16(r.Entity))
+				}
+			}
+			if w.activeDungeon.CompleteGuidancePillarBossRoom() {
+				donePkts, err := w.completeDungeon()
+				if err != nil {
+					return nil, err
+				}
+				plan = append(plan, donePkts...)
+			}
+			return plan, nil
 		}
 	}
 	// General destructible passive object deaths (CMD 39 with Entity=templateID,
@@ -1354,39 +1447,10 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 				}
 			}
 		}
-		if w.loot != nil && !unowned && hasSourceMonster && !w.nativeSpacetimeRun() && !w.activeDungeon.Definition.Tournament {
-			if w.drops == nil || w.drops.Run != w.activeDungeon.RunID {
-				if w.nativeHalloweenRun() {
-					w.drops, e = w.halloweenLootSession()
-					if e != nil {
-						return nil, e
-					}
-				} else {
-					// Drops span every job's gear at every level by design; that
-					// breadth is a feature, not a bug, so the pool is not narrowed
-					// to what this character can wear.
-					w.drops = loot.NewSession(w.loot.Catalog, w.loot.Tables, w.loot.Rules, w.loot.Equipment, w.activeDungeon.RunID, w.account, w.role.ID, w.role.WireID)
-					w.drops.WishEpics = epicWishDropTemplates(w.role.State)
-					rule, ruleErr := loot.LoadAbyss(w.loot.AbyssPath, w.loot.Equipment)
-					if ruleErr == nil && (rule == nil || w.loot.Catalog.Items[rule.Template].Kind != "stackable") {
-						w.drops.Abyss = rule
-					}
-					if gd, gdErr := loot.LoadGlobalDrop(w.loot.GlobalDropPath, w.loot.Equipment, w.loot.Catalog); gdErr == nil {
-						w.drops.GlobalDrop = gd
-					}
-					ev := w.eventPolicy()
-					var activeContracts map[byte]bool
-					if w.characters != nil {
-						activeContracts, _ = w.characters.Store.ActivePremiumKinds(w.account, time.Now())
-					}
-					w.drops.DropMultiplier = ev.EffectiveDropMultiplier(activeContracts[storage.GrowthContractKind])
-					w.drops.GoldMultiplier = ev.EffectiveGoldMultiplier()
-					w.drops.UnstableRiftActive = ev.Contracts.UnstableRiftBonus && activeContracts[unstableRiftContractKind]
-					if ev.HellParty.Enabled {
-						hp := ev.HellParty
-						w.drops.HellParty = &hp
-					}
-				}
+		isDynamicHellEnemy := w.activeDungeon.IsHellRoom() && w.activeDungeon.DynamicEntities != nil && w.activeDungeon.DynamicEntities[uint16(r.Entity)]
+		if w.loot != nil && !unowned && (hasSourceMonster || isDynamicHellEnemy) && !w.nativeSpacetimeRun() && !w.activeDungeon.Definition.Tournament {
+			if err := w.ensureDropSession(); err != nil {
+				return nil, err
 			}
 			rows, err := w.drops.Death(w.activeDungeon, uint16(r.Entity))
 			if err != nil {
@@ -1396,6 +1460,24 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			if err != nil {
 				return nil, err
 			}
+		} else if w.loot != nil && isDynamicHellEnemy && w.activeDungeon.Definition.IsGuidanceOfWisdom() && w.activeDungeon.Room.Boss && w.activeDungeon.HasEmbeddedHellPillar() && w.activeDungeon.RoomCleared() && unowned {
+			if err := w.ensureDropSession(); err != nil {
+				return nil, err
+			}
+			rows, err := w.drops.GuidancePillarBurst(w.activeDungeon)
+			if err != nil {
+				return nil, err
+			}
+			if len(rows) > 0 {
+				body, err = protocol.MonsterDeathDrops(uint16(r.Entity), rows)
+				if err != nil {
+					return nil, err
+				}
+			}
+			w.activeDungeon.MarkHellPillarBroken(w.activeDungeon.Room.Map)
+		}
+		if w.activeDungeon.Definition.IsGuidanceOfWisdom() && w.activeDungeon.Room.Boss && w.activeDungeon.HasEmbeddedHellPillar() && w.activeDungeon.RoomCleared() && w.activeDungeon.HellPillarBroken[w.activeDungeon.Room.Map] {
+			w.activeDungeon.CompleteGuidancePillarBossRoom()
 		}
 		plan = append(plan, outboundPacket{"monster_death_confirmed", 0, 38, body})
 		w.partyBroadcastMonsterDeath(uint16(r.Entity), body, unowned, hasSourceMonster)
@@ -1653,7 +1735,7 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 		layerMode = 2
 		_, revisit = w.activeDungeon.Visited[next.Room.Map]
 	}
-	if !revisit && next.IsHellRoom() && next.HasEmbeddedHellPillar() && next.HellSpawned[next.Room.Map] {
+	if !revisit && next.IsHellRoom() && next.HasEmbeddedHellPillar() && next.HellSpawned[next.Room.Map] && next.HellPillarBroken[next.Room.Map] {
 		if _, alreadyVisited := w.activeDungeon.Visited[next.Room.Map]; alreadyVisited {
 			normalAlive := false
 			for _, m := range next.LivingMonsters() {
@@ -1675,6 +1757,20 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 		// Party AI teammates are real CUserCharac players transferred natively
 		// by MoveObjectsToNextRoom Loop 1; send only dungeon room monsters.
 		monsters = next.LivingMonsters()
+		// If a Path B Hell pillar was already broken before leaving this room,
+		// respawn surviving wave actors unlocked so they are not trapped inside a pillar.
+		if next.IsHellRoom() && !next.HasEmbeddedHellPillar() && next.HellPillarBroken[next.Room.Map] {
+			detached := make([]protocol.DungeonMonster, len(monsters))
+			copy(detached, monsters)
+			for i := range detached {
+				if detached[i].SpecialPassiveObject {
+					detached[i].SpecialPassiveObject = false
+					detached[i].SpecialPassiveObjectIndex = 0
+					detached[i].HellWave = 0
+				}
+			}
+			monsters = detached
+		}
 	}
 	body, e := protocol.StartMapUS100(protocol.StartMapState{Position: xy, LayerMode: layerMode, Revisit: revisit, IsHellRoom: next.HellRoomFlag(), HellDifficulty: next.HellDifficultyFlag(), Seed: seed, Map: next.Room.Map, Monsters: monsters})
 	if e != nil {

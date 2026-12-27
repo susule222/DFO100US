@@ -851,3 +851,288 @@ func TestHellSealDoorMapFlowAndPillar16012DeathAck(t *testing.T) {
 		t.Fatalf("expected cleared Hell room flags (false,0), got (%v,%d)", w.activeDungeon.HellRoomFlag(), w.activeDungeon.HellDifficultyFlag())
 	}
 }
+
+func TestHellPillarAndWaveDropAndPickupFlow(t *testing.T) {
+	conf := filepath.Join("..", "..", "configs", "us100")
+	lootCat, err := catalog.LoadLoot(filepath.Join(conf, "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tables, err := loot.Parse(lootCat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, err := loot.LoadRules(filepath.Join(conf, "rules.drop.compat.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gear, err := inventory.LoadEquipmentCatalog(filepath.Join(conf, "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules, err := inventory.LoadBagRules(filepath.Join(conf, "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	def := classicHellDef(75, 80, 0)
+	def.BasisLevel = 82
+	w, store := makeHellTicketFixture(t, 75, def, 17,
+		[]inventory.BagItem{{Slot: 121, Template: 3330, Amount: 50}}, nil)
+	w.dungeons.Source.Checksum = lootCat.Source.Checksum
+	w.service.Catalog.Source.Checksum = lootCat.Source.Checksum
+	w.role.ConfigVersion = lootCat.Source.Checksum
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		var m map[string]any
+		ok, err := tx.Get("characters", "1", &m)
+		if err != nil || !ok {
+			return err
+		}
+		m["config_version"] = lootCat.Source.Checksum
+		return tx.Put("characters", "1", m)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.loot = &loot.Service{
+		Store:     store,
+		Catalog:   lootCat,
+		Tables:    tables,
+		Rules:     rules,
+		BagRules:  bagRules,
+		Equipment: gear,
+	}
+
+	sess, _, err := w.selectDungeonAt(hellSelectReq(75, 2, 1), time.Now())
+	if err != nil {
+		t.Fatalf("selectDungeonAt(75) failed: %v", err)
+	}
+	sess.MarkLoaded()
+	w.activeDungeon = sess
+	moveReq := make([]byte, 144)
+	moveReq[0] = sess.HellRoom[0]
+	moveReq[1] = sess.HellRoom[1]
+	moved, _, err := w.moveDungeonRoom(moveReq)
+	if err != nil {
+		t.Fatalf("moveDungeonRoom failed: %v", err)
+	}
+	moved.MarkLoaded()
+	w.activeDungeon = moved
+
+	// 1. Breaking Hell Pillar 30528 via CMD 39 emits ack + NOTI 38 with drops.
+	pillarDeath := make([]byte, 64)
+	binary.LittleEndian.PutUint32(pillarDeath[0:4], dungeon.HellGatePillarTemplate)
+	binary.LittleEndian.PutUint16(pillarDeath[4:6], 65535)
+	pillarPkts, err := w.monsterDeathAt(pillarDeath, time.Now())
+	if err != nil {
+		t.Fatalf("pillar 30528 CMD 39 failed: %v", err)
+	}
+	var pillarNoti38 bool
+	for _, pkt := range pillarPkts {
+		if pkt.Kind == 0 && pkt.ID == 38 {
+			pillarNoti38 = true
+			if len(pkt.Payload) <= 8 {
+				t.Fatalf("expected NOTI 38 with scene drops for pillar break, got len=%d", len(pkt.Payload))
+			}
+		}
+	}
+	if !pillarNoti38 {
+		t.Fatal("missing NOTI 38 drop packet on Hell Pillar break")
+	}
+
+	// 2. Defeating all 6 attached Hell Demons & APCs emits NOTI 38 drops on every kill.
+	waveCount := 0
+	for _, m := range moved.Monsters {
+		if !m.SpecialPassiveObject {
+			continue
+		}
+		waveCount++
+		death := make([]byte, 64)
+		binary.LittleEndian.PutUint32(death[0:4], uint32(m.Entity))
+		binary.LittleEndian.PutUint16(death[4:6], 10)
+		pkts, err := w.monsterDeathAt(death, time.Now())
+		if err != nil {
+			t.Fatalf("wave actor %d death failed: %v", m.Entity, err)
+		}
+		var sawDrops bool
+		for _, pkt := range pkts {
+			if pkt.Kind == 0 && pkt.ID == 38 && len(pkt.Payload) > 8 {
+				sawDrops = true
+			}
+		}
+		if !sawDrops {
+			t.Fatalf("expected NOTI 38 drops for Hell wave actor %d (rank=%d)", m.Entity, m.Rank)
+		}
+	}
+	if waveCount != 6 {
+		t.Fatalf("expected 6 Hell wave actors, got %d", waveCount)
+	}
+	if w.drops == nil || len(w.drops.Objects) < 6 {
+		t.Fatalf("expected >= 6 dropped objects from pillar + wave, got %v", w.drops)
+	}
+
+	// 3. Pick up a dropped item via CMD 43 and confirm ack succeeds.
+	var firstObj uint32
+	for objID := range w.drops.Objects {
+		firstObj = objID
+		break
+	}
+	pickup := make([]byte, 24)
+	binary.LittleEndian.PutUint32(pickup[0:4], firstObj)
+	pickPkts, err := w.pickup(pickup)
+	if err != nil {
+		t.Fatalf("pickup(%d) failed: %v", firstObj, err)
+	}
+	if len(pickPkts) == 0 || pickPkts[0].ID != 43 {
+		t.Fatalf("expected CMD 43 pickup ack, got %+v", pickPkts)
+	}
+}
+
+func TestLiveWisdomEntryUsesGuidanceStonesAndRandomHellEvent(t *testing.T) {
+	prevLive := legacyLiveModeOverride
+	legacyLiveModeOverride = true
+	defer func() { legacyLiveModeOverride = prevLive }()
+
+	wisdomDef := catalog.DungeonDefinition{
+		ID:           catalog.WisdomDungeonID,
+		MinimumLevel: 96,
+		BasisLevel:   135,
+		DungeonType:  "guidance of wisdom",
+		Script: catalog.ScriptRecord{
+			Cells: []pvf.Token{
+				{Type: 3, Text: "[hell dungeon]"},
+				{Type: 0, Value: 1},
+				{Type: 3, Text: "[hell party required item count add]"},
+				{Type: 0, Value: -2},
+				{Type: 0, Value: 18},
+			},
+		},
+	}
+	w, store := makeHellTicketFixture(t, catalog.WisdomDungeonID, wisdomDef, 182,
+		[]inventory.BagItem{{Slot: 10, Template: catalog.WisdomNormalStone, Amount: 40}}, nil,
+	)
+	w.level = 100
+	w.wisdom = &wisdomRuntime{entry: &wisdomEntryRuntime{}}
+	if w.useIsolatedWisdomPreview() {
+		t.Fatal("expected live mode to bypass isolated 4165 Wisdom preview")
+	}
+	run, _, err := w.selectDungeonAt(hellSelectReq(catalog.WisdomDungeonID, 2, 0), time.Now())
+	if err != nil {
+		t.Fatalf("live Wisdom selectDungeonAt failed: %v", err)
+	}
+	if !run.HellMode || !run.HasHellRoom || run.HellRoom != [2]byte{1, 0} {
+		t.Fatalf("expected live Wisdom run with HellMode and boss HellRoom, got mode=%v has=%v room=%v", run.HellMode, run.HasHellRoom, run.HellRoom)
+	}
+	if got := bagQty(t, loadFixtureChar(t, store).State, catalog.WisdomNormalStone); got != 22 {
+		t.Fatalf("expected 40-18=22 Time's Guide Stones left, got %d", got)
+	}
+
+	// Verify normal runs (Mode2=0) never spawn random Hell even when GM TriggerChance=100 (contract 61d2de3).
+	hellDef := catalog.DungeonDefinition{
+		ID:           85,
+		MinimumLevel: 70,
+		BasisLevel:   73,
+		Script: catalog.ScriptRecord{
+			Cells: []pvf.Token{
+				{Type: 3, Text: "[maze info]"},
+				{Type: 3, Text: "[hell dungeon]"},
+				{Type: 0, Value: 1},
+			},
+		},
+	}
+	rw, rstore := makeHellTicketFixture(t, 85, hellDef, 17,
+		[]inventory.BagItem{{Slot: 10, Template: 3330, Amount: 50}}, nil,
+	)
+	evPath := filepath.Join(t.TempDir(), "events.json")
+	if err := os.WriteFile(evPath, []byte(`{"version":1,"hell_party":{"enabled":true,"trigger_chance":100,"min_dungeon_level":1,"drop_count":2,"epic_weight":85,"mythic_weight":15}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rw.eventsPath = evPath
+	rrun, _, err := rw.selectDungeonAt(hellSelectReq(85, 0, 0), time.Now())
+	if err != nil {
+		t.Fatalf("normal run selectDungeonAt failed: %v", err)
+	}
+	if rrun.HasHellRoom || rrun.HellMode {
+		t.Fatalf("normal run (Mode2=0) must keep HasHellRoom=false and HellMode=false, got has=%v mode=%v", rrun.HasHellRoom, rrun.HellMode)
+	}
+	if got := bagQty(t, loadFixtureChar(t, rstore).State, 3330); got != 50 {
+		t.Fatalf("normal run must not consume invitations, got %d", got)
+	}
+}
+
+func TestMultiplayerHellPreflightsTicketsAndSyncsCatalog(t *testing.T) {
+	hellDef := classicHellDef(85, 70, 22)
+	leader, lstore := makeHellTicketFixture(t, 85, hellDef, 17,
+		[]inventory.BagItem{{Slot: 10, Template: 3330, Amount: 40}}, nil,
+	)
+	peer, pstore := makeHellTicketFixture(t, 85, hellDef, 17,
+		[]inventory.BagItem{{Slot: 10, Template: 3330, Amount: 5}}, nil,
+	)
+	leader.role.WireID = 10
+	peer.role.WireID = 11
+	hub := newWorldHub()
+	leader.hub = hub
+	peer.hub = hub
+	party := &multiParty{
+		ID:          77,
+		LeaderActor: leader.role.WireID,
+		Members: []partyMember{
+			{ActorID: leader.role.WireID, Session: leader},
+			{ActorID: peer.role.WireID, Session: peer},
+		},
+	}
+	leader.party = party
+	peer.party = party
+	hub.parties[party.ID] = party
+
+	// Peer lacks invitations -> entire party refused and leader keeps all 40 invitations.
+	if _, _, err := leader.selectDungeonAt(hellSelectReq(85, 2, 1), time.Now()); !errors.Is(err, ErrHellTicketInsufficient) {
+		t.Fatalf("expected ErrHellTicketInsufficient when peer lacks tickets, got %v", err)
+	}
+	if got := bagQty(t, loadFixtureChar(t, lstore).State, 3330); got != 40 {
+		t.Fatalf("leader must not be charged when peer lacks tickets, got %d", got)
+	}
+
+	// Give peer enough invitations -> both charged, activeDungeonCatalog synced.
+	ch := loadFixtureChar(t, pstore)
+	bag, err := inventory.ReadBag(ch.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bag.Items[0].Amount = 30
+	st, err := inventory.SaveBag(ch.State, bag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer.role.State = st
+	if err := pstore.Database().Mutate(func(tx *db100.Tx) error {
+		var stMap map[string]any
+		if err := json.Unmarshal(st, &stMap); err != nil {
+			return err
+		}
+		return tx.Put("characters", "1", map[string]any{
+			"id":             ch.ID,
+			"account_id":     ch.AccountID,
+			"wire_id":        peer.role.WireID,
+			"config_version": ch.ConfigVersion,
+			"state":          stMap,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run, plan, err := leader.selectDungeonAt(hellSelectReq(85, 2, 1), time.Now())
+	if err != nil {
+		t.Fatalf("multiplayer Hell selectDungeonAt failed: %v", err)
+	}
+	altCat := *leader.dungeons
+	leader.activeDungeonCatalog = &altCat
+	leader.partyStartDungeonRun(run, plan)
+	if peer.activeDungeonCatalog != &altCat {
+		t.Fatal("expected partyStartDungeonRun to sync activeDungeonCatalog to peer")
+	}
+	if got := bagQty(t, loadFixtureChar(t, lstore).State, 3330); got != 18 {
+		t.Fatalf("leader expected 40-22=18 left, got %d", got)
+	}
+	if got := bagQty(t, loadFixtureChar(t, pstore).State, 3330); got != 8 {
+		t.Fatalf("peer expected 30-22=8 left, got %d", got)
+	}
+}

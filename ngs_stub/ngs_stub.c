@@ -4419,6 +4419,171 @@ static void patch_dynamic_apc_spawn(void)
     patch_game_bytes(0x3B62347, expected_init, replacement_init, sizeof(expected_init));
 }
 
+// ---- 深渊柱子修复（US100 100级客户端） ----
+// 1) SPO init case 5 (RVA 0x3B686FA / 0x3B6895E) 在调用 std::vector::erase (0x3B6E560)
+//    后仍然执行 inc r14d / inc r9 / add r15, 0x60，导致单遍扫描时每 2 个连续同类型深渊波次
+//    怪物/APC（如 30528 随机深渊）会漏掉第 2 个，既不刷出也不上报死亡，进而卡死深渊爆率结算。
+//    通过 RWX stub 完成 erase 后恢复 rsi/r9 并直接跳回循环判断 (0x3B6898B)，保持当前下标。
+// 2) 时空之门深渊柱子 16012 (TimeGateOfHellDungeonLeft) 的 OnHit (vtable+0x10D0，槽位 RVA
+//    0x735EE70 -> 0x38A0050) 没有像 30528 那样在阶段未完成时补满 HP，高伤技能会在到达 Stage 6
+//    前把柱子直接打死，导致无法触发 SpawnWave()，仅留下 Stage 1 的本地 64013 守卫 (EntityID=0xFFFF)。
+//    在 Stage < 6 时若 HP <= 0 则补满 HP，并把当前阶段命中/伤害计数补到阈值以便正常推进阶段。
+#define HELL_CASE5_ERASE1_RVA     0x3B686FA
+#define HELL_CASE5_ERASE2_RVA     0x3B6895E
+#define HELL_CASE5_ERASE_FN_RVA   0x3B6E560
+#define HELL_CASE5_LOOP_CHK_RVA   0x3B6898B
+#define HELL_16012_VTABLE_ONHIT   0x735EE70
+#define HELL_16012_ONHIT_FN_RVA   0x38A0050
+
+typedef void    (*fn_hell_16012_on_hit)(void *self, void *attacker, long long dmg, int a4, int a5, int a6);
+typedef long long (*fn_hell_po_get_hp)(void *self);
+typedef void    (*fn_hell_po_set_hp)(void *self, long long hp, int flag, BYTE sync);
+
+static fn_hell_16012_on_hit g_orig_16012_on_hit = NULL;
+
+static void hell_16012_refill_hp_if_dead(void *self, int advance_stage)
+{
+    if (self == NULL) {
+        return;
+    }
+    BYTE *obj = (BYTE *)self;
+    void **vt = *(void ***)self;
+    if (vt == NULL) {
+        return;
+    }
+    fn_hell_po_get_hp fn_get_cur = (fn_hell_po_get_hp)vt[0xAF0 / 8];
+    fn_hell_po_get_hp fn_get_max = (fn_hell_po_get_hp)vt[0xAF8 / 8];
+    fn_hell_po_set_hp fn_set_hp  = (fn_hell_po_set_hp)vt[0xAE8 / 8];
+    if (fn_get_cur == NULL || fn_get_max == NULL || fn_set_hp == NULL) {
+        return;
+    }
+    long long cur_hp = fn_get_cur(self);
+    long long max_hp = fn_get_max(self);
+    if (max_hp > 0 && cur_hp <= 0) {
+        fn_set_hp(self, max_hp, 0, 1);
+        if (advance_stage) {
+            int hit_need = *(int *)(obj + 0x2A18);
+            int dmg_need = *(int *)(obj + 0x2A1C);
+            if (*(int *)(obj + 0x29A4) < hit_need) {
+                *(int *)(obj + 0x29A4) = hit_need;
+            }
+            if (*(int *)(obj + 0x29A8) < dmg_need) {
+                *(int *)(obj + 0x29A8) = dmg_need;
+            }
+        }
+    }
+}
+
+static void hook_hell_16012_on_hit(void *self, void *attacker, long long dmg, int a4, int a5, int a6)
+{
+    fn_hell_16012_on_hit orig = g_orig_16012_on_hit;
+    if (orig == NULL) {
+        return;
+    }
+    if (self != NULL && *(int *)((BYTE *)self + 0x29AC) < 6) {
+        hell_16012_refill_hp_if_dead(self, 1);
+    }
+    orig(self, attacker, dmg, a4, a5, a6);
+    if (self != NULL && *(int *)((BYTE *)self + 0x29AC) < 6) {
+        hell_16012_refill_hp_if_dead(self, 0);
+    }
+}
+
+static void patch_hell_party_pillar_fixes(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    BYTE *base = (BYTE *)exe;
+    int case5_ok = 0;
+    int p16012_ok = 0;
+
+    static const BYTE exp_erase_1[17] = {
+        0x4C, 0x8D, 0x45, 0xD0, 0x48, 0x8D, 0x55, 0x08,
+        0x49, 0x8D, 0x4D, 0x08, 0xE8, 0x55, 0x5E, 0x00, 0x00
+    };
+    static const BYTE exp_erase_2[17] = {
+        0x4C, 0x8D, 0x45, 0xD0, 0x48, 0x8D, 0x55, 0x08,
+        0x49, 0x8D, 0x4D, 0x08, 0xE8, 0xF1, 0x5B, 0x00, 0x00
+    };
+    if (is_rva_in_exe_image(exe, HELL_CASE5_ERASE1_RVA, sizeof(exp_erase_1)) &&
+        is_rva_in_exe_image(exe, HELL_CASE5_ERASE2_RVA, sizeof(exp_erase_2)) &&
+        is_rva_in_exe_image(exe, HELL_CASE5_ERASE_FN_RVA, 1) &&
+        is_rva_in_exe_image(exe, HELL_CASE5_LOOP_CHK_RVA, 1) &&
+        memcmp(base + HELL_CASE5_ERASE1_RVA, exp_erase_1, sizeof(exp_erase_1)) == 0 &&
+        memcmp(base + HELL_CASE5_ERASE2_RVA, exp_erase_2, sizeof(exp_erase_2)) == 0) {
+        BYTE *stub = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (stub != NULL) {
+            int p = 0;
+            // lea r8, [rbp - 0x30]; lea rdx, [rbp + 0x08]; lea rcx, [r13 + 0x08]
+            stub[p++] = 0x4C; stub[p++] = 0x8D; stub[p++] = 0x45; stub[p++] = 0xD0;
+            stub[p++] = 0x48; stub[p++] = 0x8D; stub[p++] = 0x55; stub[p++] = 0x08;
+            stub[p++] = 0x49; stub[p++] = 0x8D; stub[p++] = 0x4D; stub[p++] = 0x08;
+            // mov rax, exe + 0x3B6E560; call rax
+            stub[p++] = 0x48; stub[p++] = 0xB8;
+            *(void **)(stub + p) = (void *)(base + HELL_CASE5_ERASE_FN_RVA);
+            p += 8;
+            stub[p++] = 0xFF; stub[p++] = 0xD0;
+            // movabs rsi, 0x2aaaaaaaaaaaaaab
+            stub[p++] = 0x48; stub[p++] = 0xBE;
+            *(unsigned long long *)(stub + p) = 0x2AAAAAAAAAAAAAABULL;
+            p += 8;
+            // mov r9, [rbp - 0x78]
+            stub[p++] = 0x4C; stub[p++] = 0x8B; stub[p++] = 0x4D; stub[p++] = 0x88;
+            // mov rax, exe + 0x3B6898B; jmp rax
+            stub[p++] = 0x48; stub[p++] = 0xB8;
+            *(void **)(stub + p) = (void *)(base + HELL_CASE5_LOOP_CHK_RVA);
+            p += 8;
+            stub[p++] = 0xFF; stub[p++] = 0xE0;
+            FlushInstructionCache(GetCurrentProcess(), stub, (SIZE_T)p);
+
+            BYTE patch17[17];
+            patch17[0] = 0x48;
+            patch17[1] = 0xB8;
+            *(void **)(patch17 + 2) = (void *)stub;
+            patch17[10] = 0xFF;
+            patch17[11] = 0xE0;
+            memset(patch17 + 12, 0x90, 5);
+
+            DWORD old1 = 0, old2 = 0;
+            if (VirtualProtect(base + HELL_CASE5_ERASE1_RVA, 17, PAGE_EXECUTE_READWRITE, &old1)) {
+                memcpy(base + HELL_CASE5_ERASE1_RVA, patch17, 17);
+                VirtualProtect(base + HELL_CASE5_ERASE1_RVA, 17, old1, &old1);
+                FlushInstructionCache(GetCurrentProcess(), base + HELL_CASE5_ERASE1_RVA, 17);
+                case5_ok++;
+            }
+            if (VirtualProtect(base + HELL_CASE5_ERASE2_RVA, 17, PAGE_EXECUTE_READWRITE, &old2)) {
+                memcpy(base + HELL_CASE5_ERASE2_RVA, patch17, 17);
+                VirtualProtect(base + HELL_CASE5_ERASE2_RVA, 17, old2, &old2);
+                FlushInstructionCache(GetCurrentProcess(), base + HELL_CASE5_ERASE2_RVA, 17);
+                case5_ok++;
+            }
+        }
+    }
+
+    if (is_rva_in_exe_image(exe, HELL_16012_VTABLE_ONHIT, sizeof(void *))) {
+        void **slot = (void **)(base + HELL_16012_VTABLE_ONHIT);
+        void *expected = (void *)(base + HELL_16012_ONHIT_FN_RVA);
+        if (*slot == expected) {
+            DWORD old = 0;
+            if (VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old)) {
+                g_orig_16012_on_hit = (fn_hell_16012_on_hit)expected;
+                *slot = (void *)hook_hell_16012_on_hit;
+                VirtualProtect(slot, sizeof(void *), old, &old);
+                p16012_ok = 1;
+            }
+        }
+    }
+
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "hell-pillar: case5_erase_fix=%d/2 pillar_16012_onhit=%d\n", case5_ok, p16012_ok);
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
 static void *pf_trampoline(BYTE *p, int nbytes);
 static int pf_patch_jmp(BYTE *p, void *hook, int nbytes);
 static void install_ai_party_hooks(void);
@@ -4442,6 +4607,7 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_channel_utf8_mb2wc();
     patch_global_hp_hooks();
     patch_dynamic_apc_spawn();
+    patch_hell_party_pillar_fixes();
     install_ai_party_hooks();
 
     if (ime_fix) {
@@ -6491,12 +6657,29 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
                 }
                 __try {
                     UINT32 tmask = *(UINT32 *)((BYTE *)obj + 0x1AC);
-                    if ((tmask & 0x211u) == 0x211u) {
+                    int is_monster = ((tmask & 0x211u) == 0x211u);
+                    int is_enemy_ai = ((tmask & 0x111u) == 0x111u);
+                    int is_passive_pillar = 0;
+                    if (!is_monster && !is_enemy_ai && (tmask & 0x21u) == 0x21u && (tmask & 0x200u) == 0) {
+                        void **ovt_p = *(void ***)obj;
+                        BYTE *cpillar_vt = g_uap_exe + 0x76E3208;
+                        UINT32 ptpl = *(UINT32 *)((BYTE *)obj + 0x2400);
+                        int is_hell_tpl = (ptpl == 30528u || ptpl == 16012u || ptpl == 16013u || ptpl == 16057u || ptpl == 109054514u);
+                        if ((BYTE *)ovt_p == cpillar_vt) {
+                            UINT32 phase = *(UINT32 *)((BYTE *)obj + 0x1930);
+                            if (phase < 9u) {
+                                is_passive_pillar = 1;
+                            }
+                        } else if (is_hell_tpl) {
+                            is_passive_pillar = 1;
+                        }
+                    }
+                    if (is_monster || is_enemy_ai || is_passive_pillar) {
                         if (!fn_enemy(ch, obj)) {
                             continue;
                         }
                         void **ovt = *(void ***)obj;
-                        if (((uap_vtbl_is_dead_fn)ovt[0x0990 / sizeof(void *)])(obj)) {
+                        if (!is_passive_pillar && ((uap_vtbl_is_dead_fn)ovt[0x0990 / sizeof(void *)])(obj)) {
                             continue;
                         }
                         if (((uap_vtbl_get_team_fn)ovt[0x0988 / sizeof(void *)])(obj) == 0) {
@@ -6513,10 +6696,8 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
                         int ady_e = (dy < 0) ? -dy : dy;
                         int d2 = dx * dx + dy * dy;
 
-                        int est = ((uap_vtbl_get_state_fn)ovt[0x0218 / sizeof(void *)])(obj);
-                        int edir = ((uap_vtbl_get_int_fn)ovt[0x02D0 / sizeof(void *)])(obj);
                         int tier = 0;
-                        if ((tmask & 0x111u) == 0x111u) {
+                        if (is_monster) {
                             BYTE is_boss = ((uap_vtbl_bool_fn)ovt[0x1798 / sizeof(void *)])(obj);
                             BYTE is_named = ((uap_vtbl_bool_fn)ovt[0x1790 / sizeof(void *)])(obj);
                             int rank = *(INT32 *)((BYTE *)obj + 0x5EB0);
@@ -6525,34 +6706,44 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
                             } else if (is_named || rank == 1 || rank == 2 || rank == 6 || rank == 7) {
                                 tier = 1;
                             }
+                        } else {
+                            /* Enemy APCs (0x111) and Hell Pillars take elite priority. */
+                            tier = 1;
                         }
-                        int is_special = (est != 0 && est != 1 && est != 3 && est != 4 && est != 5 && est != 8 && est != 14);
-                        int is_atk = (est == 8);
-                        int in_front = (edir == 1 && ax >= ex - 25) || (edir == 0 && ax <= ex + 25);
 
-                        if (tier == 2 && is_special) {
-                            boss_obj = obj;
-                            boss_x = ex;
-                            boss_y = ey;
-                            boss_casting = 1;
-                        }
-                        if (adx_e <= 115 && ady_e <= 55) {
+                        if (!is_passive_pillar) {
+                            int est = ((uap_vtbl_get_state_fn)ovt[0x0218 / sizeof(void *)])(obj);
+                            int edir = ((uap_vtbl_get_int_fn)ovt[0x02D0 / sizeof(void *)])(obj);
+                            int is_special = (est != 0 && est != 1 && est != 3 && est != 4 && est != 5 && est != 8 && est != 14);
+                            int is_atk = (est == 8);
+                            int in_front = (edir == 1 && ax >= ex - 25) || (edir == 0 && ax <= ex + 25);
+
+                            if (tier == 2 && is_special) {
+                                boss_obj = obj;
+                                boss_x = ex;
+                                boss_y = ey;
+                                boss_casting = 1;
+                            }
+                            if (adx_e <= 115 && ady_e <= 55) {
+                                close_enemies++;
+                            }
+                            if (tier >= 1 && is_special && ((adx_e <= 230 && ady_e <= 85) || (in_front && adx_e <= 300 && ady_e <= 90))) {
+                                if (threat_level < 3) {
+                                    threat_level = 3;
+                                    threat_x = ex;
+                                    threat_y = ey;
+                                    threat_is_hazard = 0;
+                                }
+                            } else if ((is_special || (is_atk && in_front)) && adx_e <= 160 && ady_e <= 56) {
+                                if (threat_level < 2) {
+                                    threat_level = 2;
+                                    threat_x = ex;
+                                    threat_y = ey;
+                                    threat_is_hazard = 0;
+                                }
+                            }
+                        } else if (adx_e <= 115 && ady_e <= 55) {
                             close_enemies++;
-                        }
-                        if (tier >= 1 && is_special && ((adx_e <= 230 && ady_e <= 85) || (in_front && adx_e <= 300 && ady_e <= 90))) {
-                            if (threat_level < 3) {
-                                threat_level = 3;
-                                threat_x = ex;
-                                threat_y = ey;
-                                threat_is_hazard = 0;
-                            }
-                        } else if ((is_special || (is_atk && in_front)) && adx_e <= 160 && ady_e <= 56) {
-                            if (threat_level < 2) {
-                                threat_level = 2;
-                                threat_x = ex;
-                                threat_y = ey;
-                                threat_is_hazard = 0;
-                            }
                         }
 
                         if (d2 < nearest_d2) {

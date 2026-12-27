@@ -33,6 +33,7 @@ type Session struct {
 	HellMode2               byte
 	HellDifficulty          byte
 	HellSpawned             map[uint32]bool
+	HellPillarBroken        map[uint32]bool
 	PassiveObjects          map[uint32]int
 	HellPillarTemplates     map[uint32]bool
 	DestroyedPassiveObjects map[uint32]int
@@ -121,7 +122,8 @@ func Select(c catalog.DungeonCatalog, r protocol.DungeonSelection, level byte, a
 	if _, expanded := c.Expanded[r.ID]; expanded && (r.EntryOption != 0 || (r.Mode2 != 0 && r.Mode2 != 1 && r.Mode2 != 7) || r.SSO != 0) {
 		return nil, fmt.Errorf("special mode not verified for dungeon %d", r.ID)
 	}
-	hellRequested := r.Mode2 == 1 || r.Mode2 == 7 || d.IsInfernoDungeon()
+	isDedicatedHell := d.IsInfernoDungeon() || d.IsParticularHell() || d.IsGuidanceOfWisdom()
+	hellRequested := isDedicatedHell || ((r.Mode2 == 1 || r.Mode2 == 7) && d.IsHellDungeon())
 	// The Stage3 body carries no quest id, so the maze is the one a currently
 	// accepted quest connects to; the reference's start-room resolver does the
 	// same from the character's own quest sets. When Hell Party is explicitly
@@ -144,7 +146,7 @@ func Select(c catalog.DungeonCatalog, r protocol.DungeonSelection, level byte, a
 	}
 	s.Difficulty = byte(r.Difficulty)
 	s.HellMode = hellRequested
-	if hellRequested {
+	if hellRequested && (r.Mode2 == 1 || r.Mode2 == 7) {
 		s.HellMode2 = r.Mode2
 	}
 	return s, nil

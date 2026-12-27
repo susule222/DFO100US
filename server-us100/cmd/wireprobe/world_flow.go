@@ -109,6 +109,7 @@ type worldSession struct {
 	wisdomTerminalPickup      *wisdomReplayPickupScene
 	wisdomTerminalArcade      *wisdomWorldArcade
 	wisdomNativeArcadeTap     *wisdomNativeArcadeTap
+	pendingPeerHellTickets    map[*worldSession][]outboundPacket
 	pixelOpenView             pixelActivityReplay
 	pixelWorldFight           *pixelEncounterReplay
 	pixelOpenedDay            string

@@ -202,8 +202,10 @@ func (s *Session) tryComplete() {
 	}
 	// Non-tutorial boss rooms with no [boss] row and no enemy APC / layered boss
 	// (e.g. Q3295 map 92066, Q7906 map 655614, D517 map 15351) complete when all
-	// combat monsters in the boss room are defeated.
-	if !s.Definition.Tutorial && s.EnemyAIBossCount == 0 && len(s.Room.LayeredMaps) == 0 && s.hasCombatMonster() && s.RoomCleared() {
+	// combat monsters in the boss room are defeated. Guidance of Wisdom boss rooms
+	// embed a [hellparty] pillar whose normal mobs precede the pillar, so they
+	// wait for CompleteGuidancePillarBossRoom instead.
+	if !s.Definition.Tutorial && s.EnemyAIBossCount == 0 && len(s.Room.LayeredMaps) == 0 && !(s.Definition.IsGuidanceOfWisdom() && s.HasEmbeddedHellPillar()) && s.hasCombatMonster() && s.RoomCleared() {
 		s.completed = true
 		return
 	}
@@ -218,6 +220,17 @@ func (s *Session) tryComplete() {
 			}
 		}
 	}
+}
+
+// CompleteGuidancePillarBossRoom completes a Guidance of Wisdom boss room
+// (e.g. 100000151 map 100000222) once its embedded [hellparty] sealing pillar
+// and terminal fixture have been cleared.
+func (s *Session) CompleteGuidancePillarBossRoom() bool {
+	if !s.isLoadedBossRoom() || s.Definition.Tutorial || s.completed || !s.Definition.IsGuidanceOfWisdom() || !s.HasEmbeddedHellPillar() {
+		return false
+	}
+	s.completed = true
+	return true
 }
 
 // CompletePassiveBossRoom completes a non-tutorial boss room that has no bosses,

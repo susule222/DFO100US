@@ -412,3 +412,145 @@ func TestApplyHellSealDoorMapAndEmbeddedPillarWave(t *testing.T) {
 		}
 	}
 }
+
+func TestDedicatedHellModesNonHellGuardAndPillarBroken(t *testing.T) {
+	wisdomDef := catalog.DungeonDefinition{
+		ID:           catalog.WisdomDungeonID,
+		MinimumLevel: 96,
+		BasisLevel:   135,
+		DungeonType:  "guidance of wisdom",
+		Script: catalog.ScriptRecord{
+			Cells: []pvf.Token{
+				{Type: 3, Text: "[hell dungeon]"},
+				{Type: 0, Value: 1},
+			},
+		},
+		Mazes: []catalog.DungeonMaze{{
+			Index: 0,
+			Start: [2]byte{0, 0},
+			Boss:  [2]byte{1, 0},
+			Rooms: []catalog.DungeonRoom{
+				{X: 0, Y: 0, Map: catalog.WisdomDungeonStart},
+				{X: 1, Y: 0, Map: catalog.WisdomDungeonBoss, Boss: true},
+			},
+		}},
+	}
+	particularDef := catalog.DungeonDefinition{
+		ID:           316,
+		MinimumLevel: 90,
+		BasisLevel:   92,
+		DungeonType:  "particular hell",
+		Mazes: []catalog.DungeonMaze{{
+			Index: 0,
+			Start: [2]byte{0, 0},
+			Boss:  [2]byte{1, 0},
+			Rooms: []catalog.DungeonRoom{
+				{X: 0, Y: 0, Map: 44150},
+				{X: 1, Y: 0, Map: 44151, Boss: true},
+			},
+		}},
+	}
+	plainDef := catalog.DungeonDefinition{
+		ID:           999,
+		MinimumLevel: 1,
+		BasisLevel:   10,
+		Mazes: []catalog.DungeonMaze{{
+			Index: 0,
+			Start: [2]byte{0, 0},
+			Boss:  [2]byte{1, 0},
+			Rooms: []catalog.DungeonRoom{
+				{X: 0, Y: 0, Map: 55001},
+				{X: 1, Y: 0, Map: 55002, Boss: true},
+			},
+		}},
+	}
+	cat := catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{
+			catalog.WisdomDungeonID: wisdomDef,
+			316:                     particularDef,
+			999:                     plainDef,
+		},
+		Maps: map[uint32]catalog.ScriptRecord{
+			catalog.WisdomDungeonStart: {},
+			catalog.WisdomDungeonBoss:  makeEmbeddedPillarScript(109054514),
+			44150:                      {},
+			44151:                      {},
+			55001:                      {},
+			55002:                      {},
+		},
+	}
+
+	// 1. Guidance of Wisdom (Mode2=0) enables HellMode/HasHellRoom, suppresses classic wave & premature normal-mob clear.
+	wis, err := Select(cat, protocol.DungeonSelection{ID: catalog.WisdomDungeonID, Difficulty: 0, Mode2: 0}, 100, nil)
+	if err != nil {
+		t.Fatalf("Select(Wisdom) failed: %v", err)
+	}
+	if !wis.HellMode || !wis.AssignHellParty(0x1234) || !wis.HasHellRoom || wis.HellRoom != [2]byte{1, 0} {
+		t.Fatalf("expected Wisdom HellMode/HasHellRoom at boss (1,0), got mode=%v has=%v room=%v", wis.HellMode, wis.HasHellRoom, wis.HellRoom)
+	}
+	wis.MarkLoaded()
+	wisBoss, err := wis.Move(cat, [2]byte{1, 0})
+	if err != nil {
+		t.Fatalf("Move to Wisdom boss failed: %v", err)
+	}
+	if wisBoss.NeedsHellPillar() || wisBoss.HellRoomFlag() {
+		t.Fatalf("Wisdom boss must not spawn Path B pillar or classic wave (needs=%v flag=%v)", wisBoss.NeedsHellPillar(), wisBoss.HellRoomFlag())
+	}
+	wisBoss.Monsters = []protocol.DungeonMonster{{Entity: 4096, Template: 109010636, Level: 100, Rank: 0, Team: 100}}
+	wisBoss.MarkLoaded()
+	if _, err := wisBoss.ConfirmDeath(4096, 10, 10); err != nil {
+		t.Fatalf("ConfirmDeath failed: %v", err)
+	}
+	if wisBoss.Completed() {
+		t.Fatal("Wisdom boss room with embedded pillar must NOT complete when only normal mobs die")
+	}
+	if !wisBoss.CompleteGuidancePillarBossRoom() || !wisBoss.Completed() {
+		t.Fatal("expected CompleteGuidancePillarBossRoom to complete Wisdom boss room")
+	}
+
+	// 2. Particular Hell (316, Mode2=0) enables HellMode/HasHellRoom at boss without classic wave.
+	part, err := Select(cat, protocol.DungeonSelection{ID: 316, Difficulty: 0, Mode2: 0}, 100, nil)
+	if err != nil {
+		t.Fatalf("Select(316) failed: %v", err)
+	}
+	if !part.HellMode || !part.AssignHellParty(0x5678) || !part.HasHellRoom || part.HellRoom != [2]byte{1, 0} {
+		t.Fatalf("expected Particular Hell HellMode/HasHellRoom at boss, got mode=%v has=%v room=%v", part.HellMode, part.HasHellRoom, part.HellRoom)
+	}
+	part.MarkLoaded()
+	partBoss, err := part.Move(cat, [2]byte{1, 0})
+	if err != nil {
+		t.Fatalf("Move to 316 boss failed: %v", err)
+	}
+	if partBoss.NeedsHellPillar() || partBoss.HellRoomFlag() {
+		t.Fatalf("Particular Hell boss must suppress Path B/classic wave")
+	}
+
+	// 3. Non-hell dungeon with Mode2=1 must NOT set HellMode or light up minimap Hell flags.
+	plain, err := Select(cat, protocol.DungeonSelection{ID: 999, Difficulty: 0, Mode2: 1}, 50, nil)
+	if err != nil {
+		t.Fatalf("Select(999, Mode2=1) failed: %v", err)
+	}
+	if plain.HellMode || plain.HellMode2 != 0 || plain.AssignHellParty(0x1) || plain.HellRoomFlag() {
+		t.Fatalf("non-hell dungeon must reject HellMode flags, got mode=%v mode2=%d has=%v flag=%v", plain.HellMode, plain.HellMode2, plain.HasHellRoom, plain.HellRoomFlag())
+	}
+
+	// 4. MarkHellPillarBroken suppresses Path B HellRoomFlag on revisit.
+	hellCat := makeHellTestCatalog()
+	hs, err := Select(hellCat, protocol.DungeonSelection{ID: 85, Difficulty: 2, Mode2: 1}, 86, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.AssignHellParty(0x1234)
+	hs.MarkLoaded()
+	hr, err := hs.Move(hellCat, [2]byte{1, 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hr.HellRoomFlag() {
+		t.Fatal("expected HellRoomFlag=true before pillar broken")
+	}
+	hr.MarkHellPillarBroken(hr.Room.Map)
+	if hr.HellRoomFlag() {
+		t.Fatal("expected HellRoomFlag=false after MarkHellPillarBroken")
+	}
+}

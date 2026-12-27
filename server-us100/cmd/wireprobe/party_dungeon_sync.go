@@ -127,6 +127,8 @@ func (w *worldSession) partyStartDungeonRun(s *dungeon.Session, leaderPlan []out
 	snap := snapshotPartyLocked(w.party)
 	w.hub.mu.Unlock()
 
+	peerTickets := w.pendingPeerHellTickets
+	w.pendingPeerHellTickets = nil
 	realPeers := snap.realSessions()
 	if len(realPeers) <= 1 {
 		return
@@ -144,6 +146,7 @@ func (w *worldSession) partyStartDungeonRun(s *dungeon.Session, leaderPlan []out
 		}
 		oldPos := m.state.Position
 		m.activeDungeon = s
+		m.activeDungeonCatalog = w.activeDungeonCatalog
 		m.selectingDungeon = false
 		m.wornScenePending = true
 		m.dungeonStatusSynced = false
@@ -163,6 +166,9 @@ func (w *worldSession) partyStartDungeonRun(s *dungeon.Session, leaderPlan []out
 		}
 		if perr == nil {
 			pkts = append(pkts, outboundPacket{Name: "party_info_dungeon_start", Kind: 0, ID: 9, Payload: partyPayload})
+		}
+		if len(peerTickets[m]) > 0 {
+			pkts = append(pkts, peerTickets[m]...)
 		}
 		pkts = append(pkts, sharedNotis...)
 		w.hub.pushPackets(m, pkts)
@@ -240,8 +246,26 @@ func (w *worldSession) partyBroadcastMonsterDeath(entity uint16, deathBody []byt
 		}
 		m.deathSent[entity] = true
 		var pkts []outboundPacket
-		if len(deathBody) > 0 {
-			pkts = append(pkts, outboundPacket{Name: "monster_death_confirmed", Kind: 0, ID: 38, Payload: deathBody})
+		peerDeathBody := deathBody
+		if m.activeDungeon != nil && m.activeDungeon.IsHellRoom() && m.loot != nil && !unowned && hasSourceMonster &&
+			!m.nativeSpacetimeRun() && !m.activeDungeon.Definition.Tournament {
+			peerDeathBody = protocol.MonsterDeathConfirmed(entity)
+			if snap.Dungeon != nil {
+				snap.Dungeon.mu.Lock()
+			}
+			if err := m.ensureDropSession(); err == nil {
+				if rows, derr := m.drops.Death(m.activeDungeon, entity); derr == nil {
+					if encoded, eerr := protocol.MonsterDeathDrops(entity, rows); eerr == nil {
+						peerDeathBody = encoded
+					}
+				}
+			}
+			if snap.Dungeon != nil {
+				snap.Dungeon.mu.Unlock()
+			}
+		}
+		if len(peerDeathBody) > 0 {
+			pkts = append(pkts, outboundPacket{Name: "monster_death_confirmed", Kind: 0, ID: 38, Payload: peerDeathBody})
 		}
 		if m.quests != nil && hasSourceMonster && !m.nativeLegacyDungeonRun() && m.activeDungeon != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -277,6 +301,42 @@ func (w *worldSession) partyBroadcastMonsterDeath(entity uint16, deathBody []byt
 			cancel()
 		}
 		w.hub.pushPackets(m, pkts)
+	}
+}
+
+func (w *worldSession) partyBroadcastHellPillarDrops(entity uint16) {
+	if w == nil || w.hub == nil {
+		return
+	}
+	snap, ok := w.hub.PartySnapshotOf(w)
+	if !ok || len(snap.realSessions()) <= 1 {
+		return
+	}
+	for _, m := range snap.realSessions() {
+		if m == w || m.activeDungeon == nil || m.loot == nil || m.nativeSpacetimeRun() || m.activeDungeon.Definition.Tournament {
+			continue
+		}
+		var rows []protocol.SceneDrop
+		var derr error
+		if snap.Dungeon != nil {
+			snap.Dungeon.mu.Lock()
+		}
+		if derr = m.ensureDropSession(); derr == nil {
+			if m.activeDungeon.Definition.IsGuidanceOfWisdom() {
+				rows, derr = m.drops.GuidancePillarBurst(m.activeDungeon)
+			} else {
+				rows, derr = m.drops.HellPillarBreak(m.activeDungeon, uint32(entity))
+			}
+		}
+		if snap.Dungeon != nil {
+			snap.Dungeon.mu.Unlock()
+		}
+		if derr != nil || len(rows) == 0 {
+			continue
+		}
+		if body, eerr := protocol.MonsterDeathDrops(entity, rows); eerr == nil {
+			w.hub.pushPackets(m, []outboundPacket{{Name: "monster_death_confirmed", Kind: 0, ID: 38, Payload: body}})
+		}
 	}
 }
 

@@ -286,30 +286,87 @@ func (w *worldSession) hellTicketStore() *storage.Store {
 	return nil
 }
 
+func isHellTicketRequired(s *dungeon.Session, mode2 byte) bool {
+	if s == nil {
+		return false
+	}
+	isGuidance := s.Definition.IsGuidanceOfWisdom()
+	isParticular := s.Definition.IsParticularHell()
+	isInferno := s.Definition.IsInfernoDungeon()
+	isExplicitHell := (mode2 == 1 || mode2 == 7) && (s.Definition.IsHellDungeon() || isInferno)
+	return isGuidance || isParticular || isInferno || isExplicitHell
+}
+
+func (w *worldSession) hellVIPActive(now time.Time) bool {
+	store := w.hellTicketStore()
+	if store == nil {
+		return false
+	}
+	if activeContracts, err := store.ActivePremiumKinds(w.account, now); err == nil {
+		return activeContracts[vipHellDiscountContractKind]
+	}
+	return false
+}
+
+// chargePartyHellEntryTickets preflights all real human party members before
+// deducting tickets from anyone, so a single member lacking materials refuses
+// entry for the entire party without partial charges.
+func (w *worldSession) chargePartyHellEntryTickets(ctx context.Context, s *dungeon.Session, r protocol.DungeonSelection, now time.Time) ([]outboundPacket, map[*worldSession][]outboundPacket, error) {
+	if w == nil || s == nil || !isHellTicketRequired(s, r.Mode2) {
+		return nil, nil, nil
+	}
+	var peers []*worldSession
+	if w.hub != nil {
+		if snap, ok := w.hub.PartySnapshotOf(w); ok {
+			for _, m := range snap.realSessions() {
+				if m != nil && m != w {
+					peers = append(peers, m)
+				}
+			}
+		}
+	}
+	if len(peers) == 0 {
+		pkts, err := w.chargeHellEntryTickets(ctx, s, r, now)
+		return pkts, nil, err
+	}
+	rules := w.dungeonPVF.LookupHellTicketRules(w.gateWorldmap())
+	if _, _, err := applyHellEntryTicketDebit(w.role.State, s, r.Mode2, rules, w.hellVIPActive(now)); err != nil {
+		return nil, nil, err
+	}
+	for _, m := range peers {
+		if _, _, err := applyHellEntryTicketDebit(m.role.State, s, r.Mode2, rules, m.hellVIPActive(now)); err != nil {
+			return nil, nil, err
+		}
+	}
+	leaderPkts, err := w.chargeHellEntryTickets(ctx, s, r, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	peerPkts := make(map[*worldSession][]outboundPacket, len(peers))
+	for _, m := range peers {
+		pkts, err := m.chargeHellEntryTickets(ctx, s, r, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(pkts) > 0 {
+			peerPkts[m] = pkts
+		}
+	}
+	return leaderPkts, peerPkts, nil
+}
+
 // chargeHellEntryTickets verifies and atomically consumes entry tickets for explicit
 // Hell Mode (Mode2=1/7), dedicated Inferno dungeons, Particular Hell dungeons, and
 // Guidance of Wisdom dungeons entered through selectDungeonAt.
 // Normal runs (Mode2=0) and Random Hell triggers never consume tickets.
 func (w *worldSession) chargeHellEntryTickets(ctx context.Context, s *dungeon.Session, r protocol.DungeonSelection, now time.Time) ([]outboundPacket, error) {
-	if w == nil || s == nil {
-		return nil, nil
-	}
-	isGuidance := s.Definition.IsGuidanceOfWisdom()
-	isParticular := s.Definition.IsParticularHell()
-	isInferno := s.Definition.IsInfernoDungeon()
-	isExplicitHell := (r.Mode2 == 1 || r.Mode2 == 7) && (s.Definition.IsHellDungeon() || isInferno)
-	if !isGuidance && !isParticular && !isInferno && !isExplicitHell {
+	if w == nil || s == nil || !isHellTicketRequired(s, r.Mode2) {
 		return nil, nil
 	}
 
 	rules := w.dungeonPVF.LookupHellTicketRules(w.gateWorldmap())
 	store := w.hellTicketStore()
-	var vipActive bool
-	if store != nil {
-		if activeContracts, err := store.ActivePremiumKinds(w.account, now); err == nil {
-			vipActive = activeContracts[vipHellDiscountContractKind]
-		}
-	}
+	vipActive := w.hellVIPActive(now)
 
 	if store == nil {
 		nextState, bagUpdate, err := applyHellEntryTicketDebit(w.role.State, s, r.Mode2, rules, vipActive)

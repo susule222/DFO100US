@@ -11,6 +11,7 @@ import (
 	"dfolan/internal/catalog"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/events"
+	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 )
 
@@ -294,6 +295,7 @@ type wisdomNativeArcadeTap struct {
 	scope      events.WisdomTerminalScope
 	fragment   *catalog.WisdomFragmentSpec
 	bagRules   inventory.BagRules
+	liveMode   bool
 	read       wisdomLocalRoomReader
 	sendFrames func([]outboundPacket) error
 	emit       func(map[string]any)
@@ -375,6 +377,9 @@ func allocateWisdomGroundObject(clear events.WisdomTerminalClear, run *dungeon.S
 func (t *wisdomNativeArcadeTap) step(ctx context.Context, room wisdomNativeRoom) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.liveMode {
+		return t.stepLive(room)
+	}
 	w := t.session
 	if w == nil || !w.nativeWisdomEntryRun() || w.wisdom == nil || w.wisdom.arcade == nil || t.clearDispatched {
 		return nil
@@ -545,6 +550,120 @@ func (t *wisdomNativeArcadeTap) step(ctx context.Context, room wisdomNativeRoom)
 		t.trace(map[string]any{"kind": "event_4165_native_settlement_published", "ground_object": groundObj, "frames": len(frames)})
 	}
 	return nil
+}
+
+func (t *wisdomNativeArcadeTap) stepLive(room wisdomNativeRoom) error {
+	w := t.session
+	if w == nil || t.clearDispatched || w.activeDungeon == nil || !w.activeDungeon.Loaded ||
+		!w.activeDungeon.Definition.IsGuidanceOfWisdom() || w.activeDungeon.Room.Map != catalog.WisdomDungeonBoss {
+		return nil
+	}
+	if w.completionSent {
+		t.clearDispatched = true
+		return nil
+	}
+	p := room.Pillar
+	if p == nil || p.State != 4 || p.DummyPtr != 0 {
+		return nil
+	}
+	w.activeDungeon.MarkHellPillarBroken(w.activeDungeon.Room.Map)
+	var frames []outboundPacket
+	if w.loot != nil {
+		if err := w.ensureDropSession(); err != nil {
+			return err
+		}
+		rows, err := w.drops.GuidancePillarBurst(w.activeDungeon)
+		if err != nil {
+			return err
+		}
+		if len(rows) > 0 {
+			anchor := p.DummyInstance
+			if anchor == 0 {
+				anchor = p.Instance
+			}
+			body, err := protocol.MonsterDeathDrops(anchor, rows)
+			if err != nil {
+				return err
+			}
+			frames = append(frames, outboundPacket{"wisdom_live_pillar_drops", 0, 38, body})
+			w.partyBroadcastHellPillarDrops(anchor)
+		}
+	}
+	if w.activeDungeon.CompleteGuidancePillarBossRoom() {
+		donePkts, err := w.completeDungeon()
+		if err != nil {
+			return err
+		}
+		frames = append(frames, donePkts...)
+	}
+	if len(frames) > 0 && t.sendFrames != nil {
+		if err := t.sendFrames(frames); err != nil {
+			return err
+		}
+		for _, pkt := range frames {
+			if pkt.Name == "dungeon_clear_enabled" {
+				w.completionSent = true
+				w.partyBroadcastBossComplete()
+			}
+		}
+	}
+	t.clearDispatched = true
+	t.trace(map[string]any{"kind": "wisdom_live_pillar_settled", "pillar": p.Instance, "dummy": p.DummyInstance, "frames": len(frames)})
+	return nil
+}
+
+func (w *worldSession) startWisdomLiveClearTap(read wisdomLocalRoomReader, sendFrames func([]outboundPacket) error,
+	emit func(map[string]any),
+) {
+	if read == nil || w == nil || w.nativeWisdomEntryRun() || w.activeDungeon == nil || !w.activeDungeon.Loaded ||
+		!w.activeDungeon.Definition.IsGuidanceOfWisdom() || w.activeDungeon.Room.Map != catalog.WisdomDungeonBoss {
+		return
+	}
+	scope, err := wisdomTerminalRoomScope(w.activeDungeon, w.role)
+	if err != nil {
+		return
+	}
+	if t := w.wisdomNativeArcadeTap; t != nil && t.liveMode && t.scope == scope {
+		select {
+		case <-t.done:
+		default:
+			return
+		}
+	}
+	w.stopWisdomNativeArcadeTap()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	t := &wisdomNativeArcadeTap{
+		session:    w,
+		scope:      scope,
+		liveMode:   true,
+		read:       read,
+		sendFrames: sendFrames,
+		emit:       emit,
+		cancel:     cancel,
+		done:       make(chan struct{}),
+	}
+	w.wisdomNativeArcadeTap = t
+	go func() {
+		defer close(t.done)
+		tick := time.NewTicker(150 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				stepCtx, stepCancel := context.WithTimeout(ctx, 3*time.Second)
+				_ = t.pollNow(stepCtx)
+				stepCancel()
+				t.mu.Lock()
+				done := t.clearDispatched
+				t.mu.Unlock()
+				if done {
+					return
+				}
+			}
+		}
+	}()
 }
 
 func (w *worldSession) stopWisdomNativeArcadeTap() {

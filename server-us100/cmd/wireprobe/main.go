@@ -4273,8 +4273,7 @@ func main() {
 				if frame.ID == 37 {
 					worldState.activeDungeon.Loaded = true
 				}
-				if readWisdomNativePeer != nil && worldState.nativeWisdomEntryRun() &&
-					worldState.activeDungeon != nil && worldState.activeDungeon.Loaded &&
+				if readWisdomNativePeer != nil && worldState.activeDungeon != nil && worldState.activeDungeon.Loaded &&
 					worldState.activeDungeon.Room.Map == catalog.WisdomDungeonBoss {
 					sendWisdomFrames := func(frames []outboundPacket) error {
 						for _, pkt := range frames {
@@ -4285,7 +4284,11 @@ func main() {
 						}
 						return nil
 					}
-					worldState.startWisdomNativeArcadeTap(readWisdomNativePeer, sendWisdomFrames, event)
+					if worldState.nativeWisdomEntryRun() {
+						worldState.startWisdomNativeArcadeTap(readWisdomNativePeer, sendWisdomFrames, event)
+					} else if worldState.activeDungeon.Definition.IsGuidanceOfWisdom() {
+						worldState.startWisdomLiveClearTap(readWisdomNativePeer, sendWisdomFrames, event)
+					}
 				}
 				for _, p := range plan {
 					if p.Name == "solo_party_initialized" {

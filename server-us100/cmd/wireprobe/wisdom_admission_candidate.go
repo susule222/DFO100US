@@ -96,8 +96,12 @@ func loadWisdomEntryRuntime(dir, source string) (*wisdomEntryRuntime, error) {
 	return &wisdomEntryRuntime{c, spec}, nil
 }
 
+func (w *worldSession) useIsolatedWisdomPreview() bool {
+	return !legacyLiveModeOverride && w != nil && w.wisdom != nil && w.wisdom.entry != nil
+}
+
 func (w *worldSession) wisdomEntryScope(now time.Time) (string, bool) {
-	if w == nil || w.wisdom == nil || w.wisdom.entry == nil || w.service == nil || w.dungeons == nil || w.dungeons.Gates == nil ||
+	if !w.useIsolatedWisdomPreview() || w.service == nil || w.dungeons == nil || w.dungeons.Gates == nil ||
 		w.characters == nil || w.characters.Store == nil || w.service.Store != w.characters.Store || w.fatigue == nil ||
 		w.fatigue.Store != w.characters.Store || w.inTutorial || w.activeDungeon != nil || w.wisdomPlay.round != (events.WisdomRunID{}) ||
 		w.account <= 0 || w.role.ID <= 0 || w.role.AccountID != w.account || w.level < w.wisdom.entry.spec.MinLevel() ||
@@ -132,6 +136,9 @@ func (w *worldSession) primeWisdomEntryPermit(now time.Time) {
 }
 
 func (w *worldSession) wisdomEntryOffered() bool {
+	if !w.useIsolatedWisdomPreview() {
+		return false
+	}
 	p := w.wisdomEntryPermit
 	// Called while framing the just-opened gate; the authoritative clock
 	// and complete owner scope are revalidated before taking payment.
@@ -140,7 +147,7 @@ func (w *worldSession) wisdomEntryOffered() bool {
 }
 
 func (w *worldSession) nativeWisdomEntryRun() bool {
-	return w != nil && w.wisdom != nil && w.wisdom.entry != nil && w.wisdomEntryRun != "" &&
+	return w.useIsolatedWisdomPreview() && w.wisdomEntryRun != "" &&
 		w.activeDungeon != nil && w.activeDungeon.RunID == w.wisdomEntryRun && w.activeDungeon.Definition.ID == catalog.WisdomDungeonID
 }
 
