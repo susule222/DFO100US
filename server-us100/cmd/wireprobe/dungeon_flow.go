@@ -1285,15 +1285,21 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			w.activeDungeon.MarkHellPillarBroken(w.activeDungeon.Room.Map)
 			plan := []outboundPacket{{"monster_death_ack", 1, 39, []byte{1}}}
 			if w.loot != nil && !w.nativeSpacetimeRun() && !w.activeDungeon.Definition.Tournament {
-				if err := w.ensureDropSession(); err != nil {
-					return nil, err
-				}
 				var rows []protocol.SceneDrop
 				var err error
-				if w.activeDungeon.Definition.IsGuidanceOfWisdom() {
-					rows, err = w.drops.GuidancePillarBurst(w.activeDungeon)
-				} else {
-					rows, err = w.drops.HellPillarBreak(w.activeDungeon, r.Entity)
+				partyRun, hasPartyRun := w.partyRun()
+				if hasPartyRun {
+					partyRun.mu.Lock()
+				}
+				if err = w.ensureDropSession(); err == nil {
+					if w.activeDungeon.Definition.IsGuidanceOfWisdom() {
+						rows, err = w.drops.GuidancePillarBurst(w.activeDungeon)
+					} else {
+						rows, err = w.drops.HellPillarBreak(w.activeDungeon, r.Entity)
+					}
+				}
+				if hasPartyRun {
+					partyRun.mu.Unlock()
 				}
 				if err != nil {
 					return nil, err
@@ -1448,11 +1454,20 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			}
 		}
 		isDynamicHellEnemy := w.activeDungeon.IsHellRoom() && w.activeDungeon.DynamicEntities != nil && w.activeDungeon.DynamicEntities[uint16(r.Entity)]
+		guidanceDummyBurst := false
 		if w.loot != nil && !unowned && (hasSourceMonster || isDynamicHellEnemy) && !w.nativeSpacetimeRun() && !w.activeDungeon.Definition.Tournament {
-			if err := w.ensureDropSession(); err != nil {
-				return nil, err
+			partyRun, hasPartyRun := w.partyRun()
+			if hasPartyRun {
+				partyRun.mu.Lock()
 			}
-			rows, err := w.drops.Death(w.activeDungeon, uint16(r.Entity))
+			var rows []protocol.SceneDrop
+			err := w.ensureDropSession()
+			if err == nil {
+				rows, err = w.drops.Death(w.activeDungeon, uint16(r.Entity))
+			}
+			if hasPartyRun {
+				partyRun.mu.Unlock()
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1461,10 +1476,18 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 				return nil, err
 			}
 		} else if w.loot != nil && isDynamicHellEnemy && w.activeDungeon.Definition.IsGuidanceOfWisdom() && w.activeDungeon.Room.Boss && w.activeDungeon.HasEmbeddedHellPillar() && w.activeDungeon.RoomCleared() && unowned {
-			if err := w.ensureDropSession(); err != nil {
-				return nil, err
+			partyRun, hasPartyRun := w.partyRun()
+			if hasPartyRun {
+				partyRun.mu.Lock()
 			}
-			rows, err := w.drops.GuidancePillarBurst(w.activeDungeon)
+			var rows []protocol.SceneDrop
+			err := w.ensureDropSession()
+			if err == nil {
+				rows, err = w.drops.GuidancePillarBurst(w.activeDungeon)
+			}
+			if hasPartyRun {
+				partyRun.mu.Unlock()
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1473,6 +1496,7 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 				if err != nil {
 					return nil, err
 				}
+				guidanceDummyBurst = true
 			}
 			w.activeDungeon.MarkHellPillarBroken(w.activeDungeon.Room.Map)
 		}
@@ -1480,7 +1504,14 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			w.activeDungeon.CompleteGuidancePillarBossRoom()
 		}
 		plan = append(plan, outboundPacket{"monster_death_confirmed", 0, 38, body})
-		w.partyBroadcastMonsterDeath(uint16(r.Entity), body, unowned, hasSourceMonster)
+		if guidanceDummyBurst {
+			// Record peer death dedupe without forwarding leader's own Guidance drops,
+			// then roll each real peer's independent GuidancePillarBurst.
+			w.partyBroadcastMonsterDeath(uint16(r.Entity), nil, unowned, hasSourceMonster)
+			w.partyBroadcastHellPillarDrops(uint16(r.Entity))
+		} else {
+			w.partyBroadcastMonsterDeath(uint16(r.Entity), body, unowned, hasSourceMonster)
+		}
 		if w.loot != nil && w.quests != nil && !unowned && hasSourceMonster && !w.nativeSpacetimeRun() && !w.nativeLegacyDungeonRun() {
 			qctx, qcancel := context.WithTimeout(context.Background(), 5*time.Second)
 			questDrops, qdErr := w.quests.QuestDropsForKill(qctx, w.role, w.activeDungeon, uint16(r.Entity), nil)

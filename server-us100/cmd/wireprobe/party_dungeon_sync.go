@@ -247,7 +247,9 @@ func (w *worldSession) partyBroadcastMonsterDeath(entity uint16, deathBody []byt
 		m.deathSent[entity] = true
 		var pkts []outboundPacket
 		peerDeathBody := deathBody
-		if m.activeDungeon != nil && m.activeDungeon.IsHellRoom() && m.loot != nil && !unowned && hasSourceMonster &&
+		isDynamicHell := m.activeDungeon != nil && m.activeDungeon.IsHellRoom() &&
+			m.activeDungeon.DynamicEntities != nil && m.activeDungeon.DynamicEntities[entity]
+		if m.activeDungeon != nil && m.activeDungeon.IsHellRoom() && m.loot != nil && !unowned && (hasSourceMonster || isDynamicHell) &&
 			!m.nativeSpacetimeRun() && !m.activeDungeon.Definition.Tournament {
 			peerDeathBody = protocol.MonsterDeathConfirmed(entity)
 			if snap.Dungeon != nil {

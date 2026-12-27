@@ -581,6 +581,11 @@ func (s *Session) applyHellPartyDrop(d *dungeon.Session, monster *protocol.Dunge
 	if s.hellRoomDropped || (!d.HellMode && !eventEnabled) || !d.IsHellRoom() || s.Equipment == nil || monster == nil || monster.NonCombat {
 		return
 	}
+	// Guidance of Wisdom boss rooms with an embedded [hellparty] pillar burst via
+	// GuidancePillarBurst when the pillar/terminal breaks, not on preceding mobs.
+	if d.Definition.IsGuidanceOfWisdom() && d.Room.Boss && d.HasEmbeddedHellPillar() {
+		return
+	}
 	allCombatDead := true
 	allBossesDead := true
 	bossCount := 0

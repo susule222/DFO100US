@@ -569,10 +569,18 @@ func (t *wisdomNativeArcadeTap) stepLive(room wisdomNativeRoom) error {
 	w.activeDungeon.MarkHellPillarBroken(w.activeDungeon.Room.Map)
 	var frames []outboundPacket
 	if w.loot != nil {
-		if err := w.ensureDropSession(); err != nil {
-			return err
+		var rows []protocol.SceneDrop
+		var err error
+		partyRun, hasPartyRun := w.partyRun()
+		if hasPartyRun {
+			partyRun.mu.Lock()
 		}
-		rows, err := w.drops.GuidancePillarBurst(w.activeDungeon)
+		if err = w.ensureDropSession(); err == nil {
+			rows, err = w.drops.GuidancePillarBurst(w.activeDungeon)
+		}
+		if hasPartyRun {
+			partyRun.mu.Unlock()
+		}
 		if err != nil {
 			return err
 		}

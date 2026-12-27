@@ -1136,3 +1136,111 @@ func TestMultiplayerHellPreflightsTicketsAndSyncsCatalog(t *testing.T) {
 		t.Fatalf("peer expected 30-22=8 left, got %d", got)
 	}
 }
+
+func TestMultiplayerDynamicHellEnemyAndGuidanceDummyRollPeerDrops(t *testing.T) {
+	conf := filepath.Join("..", "..", "configs", "us100")
+	lootCat, err := catalog.LoadLoot(filepath.Join(conf, "loot.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tables, err := loot.Parse(lootCat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, err := loot.LoadRules(filepath.Join(conf, "rules.drop.compat.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gear, err := inventory.LoadEquipmentCatalog(filepath.Join(conf, "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bagRules, err := inventory.LoadBagRules(filepath.Join(conf, "rules.bag.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wisdomDef := catalog.DungeonDefinition{
+		ID:          catalog.WisdomDungeonID,
+		BasisLevel:  100,
+		DungeonType: "guidance of wisdom",
+	}
+	hub := newWorldHub()
+	leader, _, _ := makeTestMPPlayer(hub, 961, 61, "WisLead", 38, 0, 100, 200)
+	peer, peerGot, peerMu := makeTestMPPlayer(hub, 962, 62, "WisPeer", 38, 0, 100, 200)
+	inviteAcceptMP(t, leader, peer)
+
+	leader.loot = &loot.Service{Catalog: lootCat, Tables: tables, Rules: rules, BagRules: bagRules, Equipment: gear}
+	peer.loot = &loot.Service{Catalog: lootCat, Tables: tables, Rules: rules, BagRules: bagRules, Equipment: gear}
+
+	ds := &dungeon.Session{
+		RunID:       "mp-dyn-hell-1",
+		Definition:  wisdomDef,
+		Maze:        catalog.DungeonMaze{Start: [2]byte{0, 0}, Boss: [2]byte{1, 0}},
+		Room:        catalog.DungeonRoom{X: 1, Y: 0, Map: catalog.WisdomDungeonBoss, Boss: true},
+		HellMode:    true,
+		HasHellRoom: true,
+		HellRoom:    [2]byte{1, 0},
+		NextEntity:  4300,
+		Loaded:      true,
+		Dead:        map[uint16]bool{},
+		Monsters:    []protocol.DungeonMonster{},
+		HellPillarTemplates: map[uint32]bool{
+			109054514: true,
+		},
+	}
+	leader.activeDungeon = ds
+	leader.partyStartDungeonRun(ds, nil)
+	drainCaptured(peerGot, peerMu)
+
+	// 1. Dynamic Hell enemy (entity 4210, killer = leader WireID) must roll independent drops for peer.
+	dynEnemy := make([]byte, 64)
+	binary.LittleEndian.PutUint32(dynEnemy[0:4], 4210)
+	binary.LittleEndian.PutUint16(dynEnemy[4:6], leader.role.WireID)
+	if _, err := leader.monsterDeathAt(dynEnemy, time.Now()); err != nil {
+		t.Fatalf("dynamic enemy death failed: %v", err)
+	}
+	pkts1 := drainCaptured(peerGot, peerMu)
+	if peer.drops == nil || len(peer.drops.Objects) == 0 {
+		t.Fatalf("expected peer to receive independent drops for dynamic Hell enemy, pkts=%+v", pkts1)
+	}
+	for objID, d := range peer.drops.Objects {
+		if d.Owner != peer.role.WireID {
+			t.Fatalf("peer drop %d owned by %d, want peer WireID %d", objID, d.Owner, peer.role.WireID)
+		}
+		if _, dup := leader.drops.Objects[objID]; dup {
+			t.Fatalf("drop object %d collided between leader and peer", objID)
+		}
+	}
+
+	// 2. Unowned Guidance pillar dummy (entity 4211, killer = 0xFFFF) must trigger peer GuidancePillarBurst,
+	// NOT forward leader's own drops.
+	prevPeerCount := len(peer.drops.Objects)
+	dynDummy := make([]byte, 64)
+	binary.LittleEndian.PutUint32(dynDummy[0:4], 4211)
+	binary.LittleEndian.PutUint16(dynDummy[4:6], 65535)
+	if _, err := leader.monsterDeathAt(dynDummy, time.Now()); err != nil {
+		t.Fatalf("guidance dummy death failed: %v", err)
+	}
+	pkts2 := drainCaptured(peerGot, peerMu)
+	noti38Count := 0
+	for _, p := range pkts2 {
+		if p.Kind == 0 && p.ID == 38 {
+			noti38Count++
+		}
+	}
+	if noti38Count != 1 {
+		t.Fatalf("expected exactly 1 NOTI 38 Guidance burst packet on peer, got %d (%+v)", noti38Count, pkts2)
+	}
+	if len(peer.drops.Objects) <= prevPeerCount {
+		t.Fatalf("expected peer GuidancePillarBurst to add drops (%d -> %d)", prevPeerCount, len(peer.drops.Objects))
+	}
+	for objID, d := range peer.drops.Objects {
+		if d.Owner != peer.role.WireID {
+			t.Fatalf("peer burst drop %d owned by %d, want peer WireID %d", objID, d.Owner, peer.role.WireID)
+		}
+		if _, dup := leader.drops.Objects[objID]; dup {
+			t.Fatalf("burst object %d collided between leader and peer", objID)
+		}
+	}
+}

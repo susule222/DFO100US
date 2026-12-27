@@ -243,7 +243,8 @@ func TestInfernoBossKillBurstsWithStragglersAndGuidancePillarBurst(t *testing.T)
 		t.Fatal("expected Inferno boss kill to burst Hell drops even with surviving straggler")
 	}
 
-	// 2. GuidancePillarBurst is idempotent and awards Lv.100 gear + gold + Wisdom Crystal Fragments (when in catalog).
+	// 2. GuidancePillarBurst is idempotent, awards Lv.100 gear + gold + Wisdom Crystal Fragments,
+	// and is NOT prematurely consumed by killing preceding mobs in an embedded-pillar Wisdom boss room.
 	wd := &dungeon.Session{
 		RunID: "guidance-live-burst",
 		Definition: catalog.DungeonDefinition{
@@ -258,8 +259,19 @@ func TestInfernoBossKillBurstsWithStragglersAndGuidancePillarBurst(t *testing.T)
 		Room:        catalog.DungeonRoom{X: 1, Y: 0, Map: catalog.WisdomDungeonBoss, Boss: true},
 		NextEntity:  4200,
 		Loaded:      true,
+		Dead:        map[uint16]bool{4096: true},
+		Monsters:    []protocol.DungeonMonster{{Entity: 4096, Template: 109010636, Level: 100, Rank: 0, Team: 100}},
+		HellPillarTemplates: map[uint32]bool{
+			109054514: true,
+		},
 	}
 	wsess := NewSession(c, tables, rules, gear, wd.RunID, 1, 1, 10)
+	if _, err := wsess.Death(wd, 4096); err != nil {
+		t.Fatalf("preceding Wisdom mob Death failed: %v", err)
+	}
+	if wsess.hellRoomDropped {
+		t.Fatal("preceding mob in embedded-pillar Guidance boss room must NOT consume hellRoomDropped before pillar breaks")
+	}
 	rows, err := wsess.GuidancePillarBurst(wd)
 	if err != nil {
 		t.Fatalf("GuidancePillarBurst failed: %v", err)
