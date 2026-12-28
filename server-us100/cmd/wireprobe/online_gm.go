@@ -371,6 +371,12 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 				return err
 			}
 			event(map[string]any{"kind": "gm_skills_update_sent", "character_id": id, "advancement": nextState.Advancement, "awakening": nextState.Awakening})
+			if pkt, ok := darkKnightComboPacket(w.characters, role); ok {
+				if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+					return err
+				}
+				event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
+			}
 		}
 		if nextState.Awakening != prevState.Awakening && w.activeDungeon == nil && !w.selectingDungeon && role.WireID != 0 && role.WireID != 0xffff && role.Name != "" {
 			if appearanceBody, aerr := w.characters.EntryBasicProbe(role, w.channelCtx); aerr == nil {

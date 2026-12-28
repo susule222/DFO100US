@@ -33,7 +33,12 @@ func TestNewActiveSkillsUseFreeShortcutsWithoutOverwritingPlayerBindings(t *test
 		}
 		rows := []protocol.LearnedSkill{{ID: 65530, Slot: 0, Level: 1}, {ID: 65531, Slot: 2, Level: 1}, {ID: active, Slot: 14, Level: 1}, {ID: passive, Slot: 15, Level: 1}}
 		s.placeNewShortcuts(job, rows, []uint16{passive, active})
-		if rows[0].Slot != 0 || rows[1].Slot != 2 || rows[2].Slot != 1 || rows[3].Slot != 15 {
+		wantActiveSlot := uint16(1)
+		if job == DarkKnightProfession {
+			// Dark Knight reserves slots 0..5 (A..H) for comboset0..5 (118..123).
+			wantActiveSlot = 7
+		}
+		if rows[0].Slot != 0 || rows[1].Slot != 2 || rows[2].Slot != wantActiveSlot || rows[3].Slot != 15 {
 			t.Fatal(job, rows)
 		}
 		rows[2].Slot = 20

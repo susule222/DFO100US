@@ -18,6 +18,24 @@ type skillSession struct {
 	initialized bool
 }
 
+func darkKnightComboPacket(cs *character.Service, role storage.Character) (outboundPacket, bool) {
+	if cs == nil || role.Profession != character.DarkKnightProfession {
+		return outboundPacket{}, false
+	}
+	body, err := cs.EntryDarkKnightCombos(role, true)
+	if err != nil || len(body) == 0 {
+		return outboundPacket{}, false
+	}
+	return outboundPacket{"dark_knight_combos_restored", 0, protocol.NotiDarkKnightComboInfo, body}, true
+}
+
+func appendDarkKnightCombos(plan []outboundPacket, cs *character.Service, role storage.Character) []outboundPacket {
+	if pkt, ok := darkKnightComboPacket(cs, role); ok {
+		return append(plan, pkt)
+	}
+	return plan
+}
+
 func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16, p, raw []byte) ([]outboundPacket, error) {
 	if cs == nil || w == nil || w.role.ID == 0 {
 		return nil, fmt.Errorf("skill request requires owned selected character")
@@ -78,6 +96,29 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 			body, e = cs.LearningResponse(saved, r)
 			ackOnly = e == nil && applied && cs.AshenFirstRankAckOnly(saved, r)
 		}
+	case protocol.CmdDarkKnightComboSave:
+		r, err := protocol.DecodeDarkKnightComboSave(p)
+		if err != nil {
+			return nil, err
+		}
+		saved, _, err = cs.SaveDarkKnightCombos(ctx, w.role, key, r)
+		if err != nil {
+			return nil, err
+		}
+		w.role = saved
+		// DFO.exe has no ACK handler for CMD 500 (NOTI 500 is unrelated).
+		return nil, nil
+	case protocol.CmdDarkKnightComboClear:
+		r, err := protocol.DecodeDarkKnightComboClear(p)
+		if err != nil {
+			return nil, err
+		}
+		saved, _, err = cs.ClearDarkKnightCombos(ctx, w.role, key, r)
+		if err != nil {
+			return nil, err
+		}
+		w.role = saved
+		return []outboundPacket{{"dark_knight_combo_clear_ack", 1, protocol.CmdDarkKnightComboClear, protocol.DarkKnightComboClearAck()}}, nil
 	case protocol.CmdSkillTreeSwitch:
 		curTree, err := protocol.DecodeSkillTreeSwitch(p)
 		if err != nil {
@@ -121,6 +162,7 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 			return nil, e
 		}
 		plan = append(plan, outboundPacket{"skill_state_restored", 0, 19, restore})
+		plan = appendDarkKnightCombos(plan, cs, saved)
 	}
 	if id == 29 || id == protocol.CmdSkillInit {
 		plan = append(plan, statusRecalcPacket("skill_status_recalculated"))
@@ -168,6 +210,9 @@ func (s *skillSession) handleAdvancement(ctx context.Context, cs *character.Serv
 	}
 	plan = append(plan,
 		outboundPacket{"advancement_skills_updated", 0, 19, skillsBody},
+	)
+	plan = appendDarkKnightCombos(plan, cs, saved)
+	plan = append(plan,
 		outboundPacket{"advancement_committed_response", 1, id, ackBody},
 	)
 	if w.quests != nil {

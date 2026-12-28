@@ -442,6 +442,7 @@ func (s *Service) execAdvancement(role *storage.Character, op CharacterOp) (json
 	if op.ResetSkills {
 		state.LearnedSkills = [2]map[uint16]byte{}
 		state.SkillSlots = [2]map[uint16]uint16{}
+		state.DarkKnightCombos = [2]map[uint16][]uint16{}
 		state.TacticianRanks = nil
 		if s.Progression != nil {
 			sp := cumulativeSP(s.Progression.Catalog, state.Level)
@@ -456,6 +457,8 @@ func (s *Service) execAdvancement(role *storage.Character, op CharacterOp) (json
 		} else {
 			character.ApplySPDiscountTransition(s.Characters.Learning, role.Profession, &state)
 		}
+	} else if op.Awakening != nil && !op.ResetSkills {
+		character.PruneIneligibleAwakeningSkills(s.Characters.Learning, role.Profession, &state)
 	}
 	newState, err := mergeCharacterState(role.State, state)
 	if err != nil {

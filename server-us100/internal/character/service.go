@@ -63,9 +63,10 @@ type State struct {
 	InitialSkills          []int32            `json:"initial_skill_cells"`
 	// Only ranks bought above the natural level using an active Tactician contract.
 	TacticianRanks map[uint16]map[int]int `json:"tactician_paid_ranks"`
-	LearnedSkills  [2]map[uint16]byte     `json:"learned_skills,omitempty"`
-	SkillCommands  [2]map[uint16][]byte   `json:"custom_skill_commands,omitempty"`
-	SkillSlots     [2]map[uint16]uint16   `json:"skill_slots,omitempty"`
+	LearnedSkills    [2]map[uint16]byte     `json:"learned_skills,omitempty"`
+	SkillCommands    [2]map[uint16][]byte   `json:"custom_skill_commands,omitempty"`
+	SkillSlots       [2]map[uint16]uint16   `json:"skill_slots,omitempty"`
+	DarkKnightCombos [2]map[uint16][]uint16 `json:"dark_knight_combos,omitempty"`
 	SourcePath     string                 `json:"source_path"`
 	SourceSHA256   string                 `json:"source_sha256"`
 	// Create equipment cells are intentionally unresolved until the native

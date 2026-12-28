@@ -62,6 +62,21 @@ func (s *Service) skillRows(role storage.Character, state State, tree int) ([]pr
 	return s.skillRowsWithDiscount(role, state, tree, s.isSPDiscountActive(role, state))
 }
 
+// isCreatorSeriesSkill reports whether id is a Creator (profession 10)
+// auto-granted active Series skill that must be placed on the hotbar (0..13)
+// so mouse skills can be selected and cast.
+func isCreatorSeriesSkill(job byte, id uint16) bool {
+	if job != 10 {
+		return false
+	}
+	switch id {
+	case 250, 251, 252, 253, 255, 257, 259, 261, 265, 276, 408, 410:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Service) skillRowsWithDiscount(role storage.Character, state State, tree int, discountActive bool) ([]protocol.LearnedSkill, error) {
 	known, e := s.effectiveSkillRanksWithDiscount(role, state, tree, discountActive)
 	if e != nil {
@@ -79,6 +94,12 @@ func (s *Service) skillRowsWithDiscount(role storage.Character, state State, tre
 		slot := uint16(65535)
 		if v, ok := state.SkillSlots[tree][id]; ok {
 			slot = v
+		} else if role.Profession == DarkKnightProfession {
+			if len(state.SkillSlots[tree]) == 0 {
+				if v, ok := darkKnightDefaultSkillSlots[id]; ok {
+					slot = v
+				}
+			}
 		} else if v, ok := prof.InitialSkillSlots[id]; ok {
 			slot = v
 		}
@@ -89,6 +110,33 @@ func (s *Service) skillRowsWithDiscount(role storage.Character, state State, tre
 			used[slot] = true
 		}
 		slots[id] = slot
+	}
+	if role.Profession == DarkKnightProfession {
+		migrateDarkKnightComboSlots(slots, used, func(id uint16) bool {
+			return s.Learning == nil || s.Learning.index[role.Profession][id].Active()
+		})
+	}
+	if role.Profession == 10 {
+		hasHotbarSeries := false
+		for _, raw := range ids {
+			id := uint16(raw)
+			if isCreatorSeriesSkill(role.Profession, id) && slots[id] < 14 {
+				hasHotbarSeries = true
+				break
+			}
+		}
+		if !hasHotbarSeries {
+			for _, raw := range ids {
+				id := uint16(raw)
+				if !isCreatorSeriesSkill(role.Profession, id) {
+					continue
+				}
+				if slot := slots[id]; slot >= 14 && slot != 65535 {
+					delete(used, slot)
+					slots[id] = 65535
+				}
+			}
+		}
 	}
 	// Current145c7a730 searches the first free slot at14 after the quickbar.
 	// The manager allocates512 entries, while CMD28/29 use an8-bit slot index;
@@ -103,7 +151,11 @@ func (s *Service) skillRowsWithDiscount(role storage.Character, state State, tre
 			if slots[id] != 65535 {
 				continue
 			}
-			for slot := uint16(14); slot < 255; slot++ {
+			startSlot := uint16(14)
+			if isCreatorSeriesSkill(role.Profession, id) {
+				startSlot = 0
+			}
+			for slot := startSlot; slot < 255; slot++ {
 				if !used[slot] {
 					slots[id] = slot
 					used[slot] = true
@@ -287,6 +339,9 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 		}
 		state.SkillPoints[tree] = uint16(sp)
 		state.TechniquePoints[tree] = uint16(tp)
+		if current.Profession == DarkKnightProfession && len(state.DarkKnightCombos[tree]) > 0 {
+			state.DarkKnightCombos[tree] = pruneDarkKnightCombos(state.DarkKnightCombos[tree], postKnown)
+		}
 		rows, e := s.skillRowsWithDiscount(current, state, int(tree), discountActive)
 		if e != nil {
 			return nil, nil, e
@@ -314,7 +369,16 @@ func (s *Service) placeNewShortcuts(job byte, rows []protocol.LearnedSkill, fres
 	for _, row := range rows {
 		used[row.Slot] = true
 	}
+	startSlot, endSlot := uint16(0), uint16(14)
+	if job == DarkKnightProfession {
+		// Reserve slots 0..5 (A..H) for comboset0..5 (118..123); auto-bind
+		// newly learned active skills only onto Q..Y (slots 7..12).
+		startSlot, endSlot = 7, 13
+	}
 	for _, id := range fresh {
+		if job == DarkKnightProfession && IsDarkKnightComboSlotSkill(id) {
+			continue
+		}
 		if !s.Learning.index[job][id].Active() {
 			continue
 		}
@@ -322,7 +386,7 @@ func (s *Service) placeNewShortcuts(job byte, rows []protocol.LearnedSkill, fres
 			if rows[i].ID != id || rows[i].Slot < 14 {
 				continue
 			}
-			for slot := uint16(0); slot < 14; slot++ {
+			for slot := startSlot; slot < endSlot; slot++ {
 				if !used[slot] {
 					delete(used, rows[i].Slot)
 					rows[i].Slot = slot
@@ -369,6 +433,14 @@ func (s *Service) MoveSkill(ctx context.Context, role storage.Character, key str
 		for _, id := range []uint16{from, to} {
 			if id != 0 && !s.Learning.index[current.Profession][id].Active() {
 				return nil, nil, fmt.Errorf("passive skill cannot occupy a shortcut")
+			}
+		}
+		if current.Profession == DarkKnightProfession {
+			if IsDarkKnightComboSlotSkill(from) && req.To >= 7 {
+				return nil, nil, fmt.Errorf("dark knight combo skill must stay on slots 0..6")
+			}
+			if to != 0 && IsDarkKnightComboSlotSkill(to) && req.From >= 7 {
+				return nil, nil, fmt.Errorf("dark knight combo skill must stay on slots 0..6")
 			}
 		}
 		slots[from] = uint16(req.To)

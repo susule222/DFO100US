@@ -193,6 +193,7 @@ func (s *Service) ResetSkills(ctx context.Context, role storage.Character, key s
 		state.TechniquePoints[tree] = tp
 		state.LearnedSkills[tree] = nil
 		state.SkillSlots[tree] = nil
+		state.DarkKnightCombos[tree] = nil
 		if tree == 0 {
 			state.TacticianRanks = nil
 		}

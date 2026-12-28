@@ -415,9 +415,11 @@ func (s *Service) EntrySkills(role storage.Character) ([]byte, error) {
 	if e := json.Unmarshal(role.State, &state); e != nil {
 		return nil, e
 	}
-	for id, keys := range state.SkillCommands[0] {
-		if sameNativeCommand(s.nativeCommand(role.Profession, id), keys) {
-			delete(state.SkillCommands[0], id)
+	for tree := range state.SkillCommands {
+		for id, keys := range state.SkillCommands[tree] {
+			if sameNativeCommand(s.nativeCommand(role.Profession, id), keys) {
+				delete(state.SkillCommands[tree], id)
+			}
 		}
 	}
 	preDiscount := s.precomputedSPDiscount(role)
@@ -459,7 +461,9 @@ func (s *Service) EntrySkills(role storage.Character) ([]byte, error) {
 			rows = omitUnlearnedAshen(rows)
 		}
 		if i == 1 {
-			rows = omitStyleIICommandShadows(trees[0].Skills, rows, func(id uint16) bool { return s.nativeCommand(role.Profession, id) != "" })
+			rows = omitStyleIICommandShadows(trees[0].Skills, rows, func(id uint16) bool {
+				return s.nativeCommand(role.Profession, id) != "" || len(state.SkillCommands[0][id]) > 0
+			})
 		}
 		trees[i] = protocol.SkillTree{SP: state.SkillPoints[i], TP: state.TechniquePoints[i], Skills: rows, Commands: state.SkillCommands[i]}
 	}

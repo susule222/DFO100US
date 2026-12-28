@@ -211,6 +211,17 @@ func (s *Service) applyAdvancementSkillGrantsWithDiscount(role storage.Character
 			break
 		}
 	}
+	if role.Profession == DarkKnightProfession && s.Learning != nil {
+		for _, id := range []uint16{506, 502, 503} {
+			d, ok := s.Learning.index[DarkKnightProfession][id]
+			if !ok {
+				continue
+			}
+			if int(state.Level) >= d.rankNeed(1) && known[id] < 1 {
+				known[id] = 1
+			}
+		}
+	}
 	if !(discountActive || state.Awakening >= 3 || state.SPDiscountUnlocked) || s.Learning == nil {
 		return
 	}
@@ -288,6 +299,17 @@ func (s *Service) advancementSkillGrants(role storage.Character, state State) []
 			}
 		}
 	}
+	if role.Profession == DarkKnightProfession && s.Learning != nil {
+		for _, id := range []uint16{506, 502, 503} {
+			if seen[id] {
+				continue
+			}
+			if r := known[id]; r > initRanks[id] {
+				seen[id] = true
+				out = append(out, protocol.EntrySkill{ID: id, Level: r})
+			}
+		}
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
@@ -322,13 +344,119 @@ func (s *Service) isUneditableAutoSkill(role storage.Character, state State, dis
 	return s != nil && s.V224 && advancementGrants.set[role.Profession][state.Advancement][id] == d.SHA256
 }
 
+// PruneIneligibleAwakeningSkills removes learned skills that are no longer
+// eligible for the character's current (advancement, awakening) tier (for
+// example, obsolete 2A-only Lv.95/100 realization skills after 3A), refunding
+// their paid SP/TP back to each skill tree and clearing their slot bindings.
+func PruneIneligibleAwakeningSkills(learning *LearningCatalog, job byte, state *State) bool {
+	if state == nil || learning == nil {
+		return false
+	}
+	floor := map[uint16]byte{}
+	if base, err := initialSkills(*state); err == nil {
+		for _, v := range base {
+			floor[v.ID] = v.Level
+		}
+	}
+	adv := int(state.Advancement)
+	awk := int(state.Awakening)
+	discountActive := awk >= 3 || state.SPDiscountUnlocked
+	changed := false
+	for tree := 0; tree < 2; tree++ {
+		learned := state.LearnedSkills[tree]
+		if len(learned) == 0 {
+			continue
+		}
+		var refundSP, refundTP uint32
+		var toRemove []uint16
+		for id, rank := range learned {
+			d, ok := learning.index[job][id]
+			if !ok || d.ForAdvancementAwakening(adv, awk) {
+				continue
+			}
+			isTP := d.IsTechnique()
+			var prices []int
+			if isTP {
+				prices = d.Ints("[special purchase cost]")
+			} else {
+				prices = d.Ints("[purchase cost]")
+			}
+			if len(prices) > 0 {
+				isSteal := !isTP && d.IsStealSkill(adv, awk)
+				stealPct, _, _ := d.stealParams()
+				hasDiscount := !isTP && !isSteal && discountActive && d.SPDiscountQuestID() > 0
+				start := int(floor[id])
+				for lv := start + 1; lv <= int(rank); lv++ {
+					idx := lv - 1
+					if idx >= len(prices) {
+						idx = len(prices) - 1
+					}
+					price := prices[idx]
+					if price <= 0 {
+						continue
+					}
+					if isSteal {
+						price = applyStealCost(price, stealPct)
+					} else if hasDiscount {
+						price -= d.SPDiscountForRank(lv)
+						if price < 0 {
+							price = 0
+						}
+					}
+					if price > 0 {
+						if isTP {
+							refundTP += uint32(price)
+						} else {
+							refundSP += uint32(price)
+						}
+					}
+				}
+			}
+			toRemove = append(toRemove, id)
+		}
+		if len(toRemove) == 0 {
+			continue
+		}
+		changed = true
+		if refundSP > 0 {
+			nextSP := uint32(state.SkillPoints[tree]) + refundSP
+			if nextSP > 65535 {
+				nextSP = 65535
+			}
+			state.SkillPoints[tree] = uint16(nextSP)
+		}
+		if refundTP > 0 {
+			nextTP := uint32(state.TechniquePoints[tree]) + refundTP
+			if nextTP > 65535 {
+				nextTP = 65535
+			}
+			state.TechniquePoints[tree] = uint16(nextTP)
+		}
+		for _, id := range toRemove {
+			delete(state.LearnedSkills[tree], id)
+			delete(state.SkillSlots[tree], id)
+			if tree == 0 {
+				delete(state.TacticianRanks, id)
+				if len(state.TacticianRanks) == 0 {
+					state.TacticianRanks = nil
+				}
+			}
+		}
+	}
+	return changed
+}
+
 // ApplySPDiscountTransition unlocks Q6413/Q12313 SP discounts on state, refunds
 // previously paid SP for discounted skills across both skill trees, and removes
 // zero-cost discounted 2nd Awakening active skills from LearnedSkills while
-// preserving their hotbar Slot assignments.
+// preserving their hotbar Slot assignments. It also prunes any obsolete skills
+// ineligible at the character's current awakening stage.
 func ApplySPDiscountTransition(learning *LearningCatalog, job byte, state *State) bool {
-	if state == nil || state.SPDiscountUnlocked {
+	if state == nil {
 		return false
+	}
+	if state.SPDiscountUnlocked {
+		return PruneIneligibleAwakeningSkills(learning, job, state)
 	}
 	state.SPDiscountUnlocked = true
 	if learning == nil {
@@ -397,5 +525,6 @@ func ApplySPDiscountTransition(learning *LearningCatalog, job byte, state *State
 			}
 		}
 	}
+	PruneIneligibleAwakeningSkills(learning, job, state)
 	return true
 }

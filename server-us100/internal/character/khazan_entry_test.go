@@ -42,7 +42,7 @@ func TestKhazanEntryCommandProjection(t *testing.T) {
 					t.Fatal(err)
 				}
 				cmds := protocol.SkillCommands{25: tc.keys, 175: {1, 4}}
-				if tc.omit && i == 0 {
+				if tc.omit {
 					delete(cmds, 25)
 				}
 				trees[i] = protocol.SkillTree{Skills: rows, Commands: cmds}

@@ -3520,14 +3520,20 @@ func main() {
 				}
 				continue
 			}
-			if characters != nil && bootstrapped && frame.Type == 1 && (frame.ID == 28 || frame.ID == 29 || frame.ID == 331 || frame.ID == protocol.CmdSkillTreeSwitch || frame.ID == protocol.CmdSkillInit || frame.ID == protocol.CmdUseRightChangeGrowType || frame.ID == protocol.CmdReGrowupChange || frame.ID == protocol.CmdChangeGrowType) {
+			if characters != nil && bootstrapped && frame.Type == 1 && (frame.ID == 28 || frame.ID == 29 || frame.ID == 331 || frame.ID == protocol.CmdSkillTreeSwitch || frame.ID == protocol.CmdSkillInit || frame.ID == protocol.CmdDarkKnightComboSave || frame.ID == protocol.CmdDarkKnightComboClear || frame.ID == protocol.CmdUseRightChangeGrowType || frame.ID == protocol.CmdReGrowupChange || frame.ID == protocol.CmdChangeGrowType) {
 				if !verified {
 					continue
 				}
 				plan, e := skillState.handle(characters, worldState, frame.ID, plaintext, frame.Raw)
 				if e != nil {
 					event(map[string]any{"kind": "skill_refused", "id": frame.ID, "reason": e.Error()})
+					if frame.ID == protocol.CmdDarkKnightComboSave {
+						// DFO.exe has no ACK handler for CMD 500.
+						continue
+					}
 					plan = []outboundPacket{{"skill_refused_response", 1, frame.ID, protocol.Refusal(4)}}
+				} else if frame.ID == protocol.CmdDarkKnightComboSave && len(plan) == 0 {
+					event(map[string]any{"kind": "dark_knight_combo_saved", "id": frame.ID, "character_id": selectedCharacterID})
 				}
 				for _, packet := range plan {
 					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
@@ -5364,6 +5370,12 @@ func main() {
 						event(map[string]any{"kind": "entry_skills_error", "error": e.Error(), "character_id": role.ID})
 						plan.Skills = nil
 						e = nil
+					} else if len(plan.Skills) > 0 && role.Profession == character.DarkKnightProfession {
+						if combos, cerr := characters.EntryDarkKnightCombos(role, true); cerr != nil {
+							event(map[string]any{"kind": "entry_dark_knight_combos_error", "error": cerr.Error(), "character_id": role.ID})
+						} else {
+							plan.DarkKnightCombos = combos
+						}
 					}
 				}
 				if len(areaPayload) > 0 {

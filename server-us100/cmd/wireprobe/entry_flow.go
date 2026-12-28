@@ -20,7 +20,7 @@ type preparedPacket struct {
 	Raw []byte
 }
 type entryPayloads struct {
-	Select, Basic, Addition, Skills, Vault, Vault2, AccountVault, UserArea, Area, Fatigue, FatigueExpress, Complete []byte
+	Select, Basic, Addition, Skills, DarkKnightCombos, Vault, Vault2, AccountVault, UserArea, Area, Fatigue, FatigueExpress, Complete []byte
 	Experience, CompletedQuests, Inventory                                                                          []byte
 	DanjiInventory                                                                                                  []byte
 	Avatars                                                                                                         []byte
@@ -87,6 +87,7 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"entry_addition_sent", 0, 2, p.Addition},
 		{"entry_stat_probe_sent", 0, 2, p.Stat},
 		{"entry_skills_sent", 0, 19, p.Skills},
+		{"dark_knight_combos_restored", 0, protocol.NotiDarkKnightComboInfo, p.DarkKnightCombos},
 		{"vault_initialized", 0, 13, p.Vault},
 		{"vault2_initialized", 0, 13, p.Vault2},
 		{"account_vault_initialized", 0, 13, p.AccountVault},
