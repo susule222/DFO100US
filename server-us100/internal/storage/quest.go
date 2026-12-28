@@ -243,6 +243,67 @@ func (s *Store) AbandonQuest(ctx context.Context, account, characterID int64, qi
 	})
 }
 
+// ForceCompleteQuestSpec names a quest to mark completed atomically via the
+// Clear Quest button without granting combat or item-settlement side effects.
+type ForceCompleteQuestSpec struct {
+	ID    uint16
+	Model string
+}
+
+// ForceCompleteQuests marks each specified quest completed inside a single
+// transaction, skipping entries that are already completed or duplicated.
+// Returns the quest IDs that transitioned to completed.
+func (s *Store) ForceCompleteQuests(ctx context.Context, account, characterID int64, specs []ForceCompleteQuestSpec, version string) ([]uint16, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	var completed []uint16
+	err := s.db.Mutate(func(tx *db100.Tx) error {
+		if _, ok, e := charRowTx(tx, account, characterID, false); e != nil {
+			return e
+		} else if !ok {
+			return ErrNoRows
+		}
+		stamp := nowStamp()
+		seen := make(map[uint16]bool, len(specs))
+		for _, spec := range specs {
+			if spec.ID == 0 || seen[spec.ID] {
+				continue
+			}
+			seen[spec.ID] = true
+			key := questKey(characterID, spec.ID)
+			var existing questRow
+			found, e := tx.Get("character_quests", key, &existing)
+			if e != nil {
+				return e
+			}
+			if found && existing.Status == "completed" {
+				continue
+			}
+			acceptedAt := existing.AcceptedAt
+			if acceptedAt == "" {
+				acceptedAt = stamp
+			}
+			rec := questRow{
+				CharacterID:   characterID,
+				QuestID:       int(spec.ID),
+				Status:        "completed",
+				Progress:      0,
+				ConfigVersion: version,
+				ProgressModel: spec.Model,
+				AcceptedAt:    acceptedAt,
+				CompletedAt:   &stamp,
+			}
+			if e := tx.Put("character_quests", key, rec); e != nil {
+				return e
+			}
+			completed = append(completed, spec.ID)
+		}
+		return nil
+	})
+	return completed, err
+}
+
 // DeleteCharacterQuests removes the specified quest rows (accepted or completed)
 // for a character inside one transaction. Used by ExpertJob give-up ([clear quests]).
 func (s *Store) DeleteCharacterQuests(ctx context.Context, account, characterID int64, questIDs []uint16) error {
