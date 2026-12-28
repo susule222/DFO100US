@@ -953,3 +953,195 @@ func TestMoveDungeonRoomLayeredFlashbackReturnEmitsLayerMode2Revisit(t *testing.
 		t.Fatalf("layered #2 NOTI 29 = %x (len=%d), want 16-byte LayerMode=2 roomFlag=0", noti2, len(noti2))
 	}
 }
+
+func TestMoveDungeonRoomClearedRevisitEmitsFlag0ForStrongleg235(t *testing.T) {
+	w, _ := setupScenarioTestWorld(t, 84, nil, 0)
+	dcat := catalog.DungeonCatalog{
+		Dungeons: map[uint32]catalog.DungeonDefinition{
+			235: {
+				ID:           235,
+				MinimumLevel: 84,
+				BasisLevel:   84,
+				Mazes: []catalog.DungeonMaze{{
+					Index: 0,
+					Quest: 3772,
+					Size:  [2]byte{3, 2},
+					Start: [2]byte{1, 1},
+					Boss:  [2]byte{1, 0},
+					Rooms: []catalog.DungeonRoom{
+						{X: 1, Y: 1, Map: 310023},
+						{X: 0, Y: 1, Map: 310024},
+						{X: 2, Y: 1, Map: 310025},
+						{X: 1, Y: 0, Map: 310026, Boss: true},
+					},
+				}},
+			},
+			236: {
+				ID:            236,
+				MinimumLevel:  84,
+				BasisLevel:    84,
+				MoveEvenEnemy: true,
+				Mazes: []catalog.DungeonMaze{{
+					Index: 0,
+					Size:  [2]byte{2, 1},
+					Start: [2]byte{0, 0},
+					Boss:  [2]byte{1, 0},
+					Rooms: []catalog.DungeonRoom{
+						{X: 0, Y: 0, Map: 410001},
+						{X: 1, Y: 0, Map: 410002, Boss: true},
+					},
+				}},
+			},
+		},
+		Maps: map[uint32]catalog.ScriptRecord{
+			310023: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 107005000}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 614}, {Type: 0, Value: 319}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+					{Type: 3, Text: "[monster team]"},
+					{Type: 0, Value: 0},
+				},
+			},
+			310024: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 56306}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 672}, {Type: 0, Value: 341}, {Type: 0, Value: 20000}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+				},
+			},
+			310025: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 56307}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 852}, {Type: 0, Value: 334}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+				},
+			},
+			310026: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 107005000}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 916}, {Type: 0, Value: 460}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+					{Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 1502}, {Type: 0, Value: -81}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[dummy]"}, {Type: 6, Text: "[boss]"},
+					{Type: 3, Text: "[monster team]"},
+					{Type: 0, Value: 0}, {Type: 0, Value: 100},
+				},
+			},
+			410001: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 56306}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 500}, {Type: 0, Value: 300}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[normal]"},
+				},
+			},
+			410002: {
+				Cells: []pvf.Token{
+					{Type: 3, Text: "[monster]"},
+					{Type: 0, Value: 56307}, {Type: 0, Value: 1}, {Type: 0, Value: 0}, {Type: 0, Value: 500}, {Type: 0, Value: 300}, {Type: 0, Value: 0}, {Type: 0, Value: 1}, {Type: 0, Value: 1}, {Type: 6, Text: "[fixed]"}, {Type: 6, Text: "[boss]"},
+				},
+			},
+		},
+	}
+	w.dungeons = &dcat
+
+	findNoti29 := func(plan []outboundPacket) []byte {
+		for _, pkt := range plan {
+			if pkt.Kind == 0 && pkt.ID == 29 {
+				return pkt.Payload
+			}
+		}
+		t.Fatalf("missing NOTI 29 in plan: %+v", plan)
+		return nil
+	}
+	move := func(x, y byte) (*dungeon.Session, []byte) {
+		body := make([]byte, 144)
+		body[0], body[1] = x, y
+		next, plan, err := w.moveDungeonRoom(body)
+		if err != nil {
+			t.Fatalf("moveDungeonRoom(%d,%d): %v", x, y, err)
+		}
+		return next, findNoti29(plan)
+	}
+
+	// 1. Start in (1,1) map 310023 (Team-0 bomb_soldier only).
+	sess, err := dungeon.Select(dcat, protocol.DungeonSelection{ID: 235}, 84, map[uint16]bool{3772: true})
+	if err != nil {
+		t.Fatalf("dungeon.Select(235): %v", err)
+	}
+	sess.MarkLoaded()
+	w.activeDungeon = sess
+
+	// 2. Move left to (0,1) map 310024: first load (flag=1, len>16). Kill 56306.
+	next, n29 := move(0, 1)
+	if len(n29) <= 16 || n29[13] != 1 {
+		t.Fatalf("310024 first load expected flag=1 len>16, got len=%d flag=%d", len(n29), n29[13])
+	}
+	next.MarkLoaded()
+	if _, err := next.ConfirmDeath(uint32(next.Monsters[0].Entity), w.role.WireID, w.role.WireID); err != nil {
+		t.Fatalf("kill 56306: %v", err)
+	}
+	w.activeDungeon = next
+
+	// 3. Return to (1,1) map 310023: cleared revisit must emit 16-byte flag=0 LayerMode=0.
+	next, n29 = move(1, 1)
+	if len(n29) != 16 || n29[0] != 1 || n29[1] != 1 || n29[2] != 0 || n29[13] != 0 {
+		t.Fatalf("310023 first return = %x (len=%d), want 16-byte LayerMode=0 flag=0", n29, len(n29))
+	}
+	next.MarkLoaded()
+	w.activeDungeon = next
+
+	// 4. Move right to (2,1) map 310025: first load (flag=1). Kill 56307.
+	next, n29 = move(2, 1)
+	if len(n29) <= 16 || n29[13] != 1 {
+		t.Fatalf("310025 first load expected flag=1 len>16, got len=%d flag=%d", len(n29), n29[13])
+	}
+	next.MarkLoaded()
+	if _, err := next.ConfirmDeath(uint32(next.Monsters[0].Entity), w.role.WireID, w.role.WireID); err != nil {
+		t.Fatalf("kill 56307: %v", err)
+	}
+	w.activeDungeon = next
+
+	// 5. Return to (1,1) map 310023: cleared revisit must emit 16-byte flag=0 LayerMode=0.
+	next, n29 = move(1, 1)
+	if len(n29) != 16 || n29[0] != 1 || n29[1] != 1 || n29[2] != 0 || n29[13] != 0 {
+		t.Fatalf("310023 second return = %x (len=%d), want 16-byte LayerMode=0 flag=0", n29, len(n29))
+	}
+	next.MarkLoaded()
+	w.activeDungeon = next
+
+	// 6. Enter boss room (1,0) map 310026: first load (flag=1); script destroys dummy boss 1 -> Completed.
+	next, n29 = move(1, 0)
+	if len(n29) <= 16 || n29[13] != 1 {
+		t.Fatalf("310026 boss first load expected flag=1 len>16, got len=%d flag=%d", len(n29), n29[13])
+	}
+	next.MarkLoaded()
+	var dummyBoss uint16
+	for _, m := range next.Monsters {
+		if m.Template == 1 && m.Rank == 3 {
+			dummyBoss = m.Entity
+			break
+		}
+	}
+	if dummyBoss == 0 {
+		t.Fatalf("missing dummy boss in 310026: %+v", next.Monsters)
+	}
+	if _, err := next.ConfirmDeath(uint32(dummyBoss), 65535, w.role.WireID); err != nil {
+		t.Fatalf("dummy boss death: %v", err)
+	}
+	if !next.Completed() {
+		t.Fatal("expected dungeon 235 to complete after dummy boss 1 dies with killer=65535")
+	}
+
+	// 7. Revisit while normal combat monsters remain alive (MoveEvenEnemy=true): must stay flag=1.
+	sess2, err := dungeon.Select(dcat, protocol.DungeonSelection{ID: 236}, 84, nil)
+	if err != nil {
+		t.Fatalf("dungeon.Select(236): %v", err)
+	}
+	sess2.MarkLoaded()
+	w.activeDungeon = sess2
+	next2, n29 := move(1, 0)
+	if len(n29) <= 16 || n29[13] != 1 {
+		t.Fatalf("410002 first load expected flag=1 len>16, got len=%d flag=%d", len(n29), n29[13])
+	}
+	next2.MarkLoaded()
+	w.activeDungeon = next2
+	_, n29 = move(0, 0)
+	if len(n29) <= 16 || n29[13] != 1 {
+		t.Fatalf("410001 revisit with live normal monster expected flag=1 len>16, got len=%d flag=%d", len(n29), n29[13])
+	}
+}

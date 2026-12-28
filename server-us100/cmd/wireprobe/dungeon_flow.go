@@ -1782,39 +1782,41 @@ func (w *worldSession) moveDungeonRoom(p []byte) (*dungeon.Session, []outboundPa
 	if e = binary.Read(rand.Reader, binary.LittleEndian, &seed); e != nil {
 		return nil, nil, e
 	}
-	// Every room uses the US100 layout. This call site used the 2.38 encoder,
-	// which writes 0xFFFFFFFF at offset 9 and 0 at offset 13 — the exact shape
-	// StartMapUS100's own comment documents as "tells the client this is a
-	// revisit of an existing room, so it never built the dungeon room". The
-	// first room already used StartMapUS100, so a run could only ever load its
-	// first room.
-	//
-	// The reference's separate revisit body (room flag 0, 16 bytes, no map
-	// index) is deliberately not used: this client's reader branches heavily
-	// after offset 13 (handler 0x1434e26b0) and there is no evidence yet that it
-	// takes that branch, and a body shorter than the reader expects aborts the
-	// entry. Until the revisit path is measured, every room is sent as a first
-	// load, which is the shape the first room already uses.
+	// Every room uses the US100 layout. Returning to an already-visited cleared
+	// room emits the 16-byte revisit body (flag=0 -> 0x1434e2c5f -> 0x1434e32ad
+	// -> 0x143b6494e) so the client reuses its cached CMap instead of rebuilding
+	// it and re-firing [basic action] [LIMIT] 1 triggers. Fresh rooms and
+	// revisits that still have live combat monsters, an unbroken Hell pillar, or
+	// detached Path B Hell wave actors continue to send flag=1.
 	var layerMode byte
 	var revisit bool
+	_, alreadyVisited := w.activeDungeon.Visited[next.Room.Map]
 	if next.LayerStep > w.activeDungeon.LayerStep {
 		layerMode = 1
 	} else if next.LayerStep < w.activeDungeon.LayerStep && next.Room.X == w.activeDungeon.Room.X && next.Room.Y == w.activeDungeon.Room.Y {
 		layerMode = 2
-		_, revisit = w.activeDungeon.Visited[next.Room.Map]
-	}
-	if !revisit && next.IsHellRoom() && next.HasEmbeddedHellPillar() && next.HellSpawned[next.Room.Map] && next.HellPillarBroken[next.Room.Map] {
-		if _, alreadyVisited := w.activeDungeon.Visited[next.Room.Map]; alreadyVisited {
-			normalAlive := false
-			for _, m := range next.LivingMonsters() {
-				if !m.SpecialPassiveObject && !m.NonCombat && !m.CanPass {
-					normalAlive = true
-					break
-				}
+		revisit = alreadyVisited
+	} else if alreadyVisited {
+		// Re-entering a previously visited room whose normal combat monsters are
+		// cleared must use Revisit=true (16-byte NOTI 29, flag=0 -> 0x1434e2c5f ->
+		// 0x1434e32ad -> 0x143b6494e) so the client reuses its cached CMap instead
+		// of recreating it and re-firing [basic action] [LIMIT] 1 triggers (e.g.,
+		// Anton Strongleg 310023.act `[DUNGEON SYMBOL SET] Strongleg 0`, which
+		// otherwise resets Strongleg back to 0 and keeps dummy_barr 61226 sealed).
+		// Keep flag=1 only when living normal combat monsters still need spawning,
+		// an unbroken Hell pillar still needs to spawn, or a Path B (non-embedded)
+		// Hell room still has living wave actors that must respawn detached.
+		normalAlive := false
+		for _, m := range next.LivingMonsters() {
+			if !m.SpecialPassiveObject && !m.NonCombat && !m.CanPass && !dungeon.IsRidableMonster(m.Template) {
+				normalAlive = true
+				break
 			}
-			if !normalAlive {
-				revisit = true
-			}
+		}
+		needsHellSpawn := next.NeedsHellPillar() && !(next.HellSpawned[next.Room.Map] && next.HellPillarBroken[next.Room.Map])
+		pathBHellWaveAlive := next.IsHellRoom() && !next.HasEmbeddedHellPillar() && next.HellPillarBroken[next.Room.Map] && len(next.LivingMonsters()) > 0
+		if !normalAlive && !needsHellSpawn && !pathBHellWaveAlive {
+			revisit = true
 		}
 	}
 	var monsters []protocol.DungeonMonster
