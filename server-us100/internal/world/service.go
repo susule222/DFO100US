@@ -49,6 +49,17 @@ func Walkable(a catalog.WorldArea, x, y uint16) bool {
 type QuestAccess struct{ Account, Character int64 }
 
 func (s *Service) ValidatePosition(level byte, p storage.WorldPosition, owner ...QuestAccess) error {
+	return s.validatePosition(level, p, true, owner...)
+}
+
+// ValidateInAreaMove validates movement within the character's current area
+// (CMD 35) without re-enforcing quest locks such as [off quest], so a player
+// who completes an episode town's final quest can still walk to the exit portal.
+func (s *Service) ValidateInAreaMove(level byte, p storage.WorldPosition) error {
+	return s.validatePosition(level, p, false)
+}
+
+func (s *Service) validatePosition(level byte, p storage.WorldPosition, enforceQuests bool, owner ...QuestAccess) error {
 	a, ok := s.Catalog.Areas[catalog.AreaKey(p.Town, p.Area)]
 	if !ok {
 		return errors.New("unknown area")
@@ -79,7 +90,7 @@ func (s *Service) ValidatePosition(level byte, p storage.WorldPosition, owner ..
 	if !Walkable(a, p.X, p.Y) && !inPortalBounds(a, p.X, p.Y) {
 		return errors.New("position outside source walkable rectangles")
 	}
-	if checkQuests {
+	if enforceQuests && checkQuests {
 		if len(owner) != 1 || s.Store == nil {
 			return errors.New("area requires owned quest ledger")
 		}
@@ -93,7 +104,13 @@ func (s *Service) ValidatePosition(level byte, p storage.WorldPosition, owner ..
 				status[q.ID] = q.Status
 			}
 		}
-		if e = checkSourceAreaQuests(a, status); e != nil {
+		var ep *catalog.EpisodeTown
+		if s.Catalog.EpisodeTowns != nil {
+			if v, ok := s.Catalog.EpisodeTowns[a.Town]; ok {
+				ep = &v
+			}
+		}
+		if e = checkSourceAreaQuests(a, status, ep); e != nil {
 			return e
 		}
 	}
@@ -119,6 +136,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	adjacent := false
 	seriaWarp := false
 	dockOrAirshipWarp := false
+	episodeWarp := false
 	seriaReturnExact := false
 	seriaReturnCrossArea := false
 	atReturnWarp := src.SeriaReturnWarp && inReturnWarpBoundsWithMargin(src, old.X, old.Y, s.Rules.PortalMargin)
@@ -186,6 +204,17 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 			}
 		}
 	}
+	if !adjacent && s.Catalog.EpisodeTowns != nil {
+		if _, isEpDest := s.Catalog.EpisodeTowns[r.Town]; isEpDest {
+			adjacent = true
+			episodeWarp = true
+			next.Return = nil
+		} else if _, isEpSrc := s.Catalog.EpisodeTowns[old.Town]; isEpSrc && r.Town != old.Town {
+			adjacent = true
+			episodeWarp = true
+			next.Return = nil
+		}
+	}
 	if !adjacent {
 		return old, errors.New("no authorized source portal to destination")
 	}
@@ -194,7 +223,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	// (e.g. Elvengard 38/0 -> 38/3 lands inside return portal [207,134,120,40]
 	// slightly above walkable [207,165,120,30]). Clamp legitimate portal landings
 	// onto the nearest walkable point while still rejecting arbitrary far-out coordinates.
-	if !Walkable(dest, next.X, next.Y) && (seriaWarp || dockOrAirshipWarp || seriaReturnCrossArea || (!seriaReturnExact && nearDestinationEntry(dest, next.X, next.Y))) {
+	if !Walkable(dest, next.X, next.Y) && (seriaWarp || dockOrAirshipWarp || episodeWarp || seriaReturnCrossArea || (!seriaReturnExact && nearDestinationEntry(dest, next.X, next.Y))) {
 		if sx, sy, ok := nearestWalkable(dest, int32(int16(next.X)), int32(int16(next.Y))); ok {
 			next.X, next.Y = sx, sy
 		}
@@ -985,7 +1014,14 @@ func nearDestinationEntry(dest catalog.WorldArea, x, y uint16) bool {
 	return false
 }
 
-func checkSourceAreaQuests(a catalog.WorldArea, status map[uint16]string) error {
+func checkSourceAreaQuests(a catalog.WorldArea, status map[uint16]string, ep *catalog.EpisodeTown) error {
+	hasOffQuest := false
+	for _, t := range a.Definition {
+		if t.Type == 3 && t.Text == "[off quest]" {
+			hasOffQuest = true
+			break
+		}
+	}
 	found := false
 	for i := 0; i < len(a.Definition); i++ {
 		t := a.Definition[i]
@@ -1008,7 +1044,11 @@ func checkSourceAreaQuests(a catalog.WorldArea, status map[uint16]string) error 
 					return fmt.Errorf("area blocked by completed quest %d", v.Value)
 				}
 			case "[in progress quest]":
-				ok = status[uint16(v.Value)] == "accepted"
+				if hasOffQuest {
+					ok = status[uint16(v.Value)] == "accepted" || status[uint16(v.Value)] == "completed"
+				} else {
+					ok = status[uint16(v.Value)] == "accepted"
+				}
 			default:
 				ok = status[uint16(v.Value)] == "completed"
 				if !ok && t.Text != "[need quest or]" {
@@ -1017,6 +1057,22 @@ func checkSourceAreaQuests(a catalog.WorldArea, status map[uint16]string) error 
 			}
 			matched = matched || ok
 			count++
+		}
+		if t.Text == "[in progress quest]" && !matched && ep != nil && len(ep.GuideQuests) > 0 {
+			for _, gq := range ep.GuideQuests {
+				if status[gq] == "accepted" {
+					matched = true
+					break
+				}
+			}
+			if !matched && len(ep.GuideQuests) == 2 && ep.GuideQuests[0] < ep.GuideQuests[1] {
+				for gq := ep.GuideQuests[0]; gq <= ep.GuideQuests[1]; gq++ {
+					if status[gq] == "accepted" {
+						matched = true
+						break
+					}
+				}
+			}
 		}
 		if i >= len(a.Definition) || a.Definition[i].Text != end || count == 0 || !matched {
 			return fmt.Errorf("area quest condition not met: %s", t.Text)

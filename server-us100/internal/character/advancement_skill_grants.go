@@ -61,6 +61,8 @@ var advancementGrants = func() struct {
 	}
 }()
 
+const CreatorProfession byte = 10
+
 func (s *Service) supportsAdvancementGrants(role storage.Character, state State) bool {
 	if s == nil || !s.V224 || s.Learning == nil {
 		return false
@@ -211,9 +213,9 @@ func (s *Service) applyAdvancementSkillGrantsWithDiscount(role storage.Character
 			break
 		}
 	}
-	if role.Profession == DarkKnightProfession && s.Learning != nil {
+	if (role.Profession == DarkKnightProfession || role.Profession == CreatorProfession) && s.Learning != nil {
 		for _, id := range []uint16{506, 502, 503} {
-			d, ok := s.Learning.index[DarkKnightProfession][id]
+			d, ok := s.Learning.index[role.Profession][id]
 			if !ok {
 				continue
 			}
@@ -299,7 +301,7 @@ func (s *Service) advancementSkillGrants(role storage.Character, state State) []
 			}
 		}
 	}
-	if role.Profession == DarkKnightProfession && s.Learning != nil {
+	if (role.Profession == DarkKnightProfession || role.Profession == CreatorProfession) && s.Learning != nil {
 		for _, id := range []uint16{506, 502, 503} {
 			if seen[id] {
 				continue

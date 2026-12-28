@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"dfolan/internal/catalog"
+	"dfolan/internal/db100"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/storage"
 	"encoding/json"
@@ -1023,5 +1024,125 @@ func TestLastSeriaRoomPersistenceAndExcludedPreTowns(t *testing.T) {
 		if reExcl.Position.Town != 38 || reExcl.Position.Area != 1 || reExcl.Position.Return == nil || reExcl.Position.Return.Town != 40 {
 			t.Fatalf("re-entry after excluded %d/%d expected 38/1->40/0, got %+v", excl.town, excl.area, reExcl.Position)
 		}
+	}
+}
+
+func TestEpisodeTownRoomForMemoryEntryMoveAndExit(t *testing.T) {
+	cat, err := catalog.LoadWorld("../../configs/us100/world.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep82, ok := cat.EpisodeTowns[82]
+	if !ok {
+		t.Fatalf("expected Town 82 in EpisodeTowns, got %+v", cat.EpisodeTowns)
+	}
+	if ep82.ReturnNPC != 352 {
+		t.Fatalf("expected Town 82 ReturnNPC=352, got %d", ep82.ReturnNPC)
+	}
+	if len(ep82.GuideQuests) != 2 || ep82.GuideQuests[0] != 6420 || ep82.GuideQuests[1] != 6423 {
+		t.Fatalf("expected Town 82 GuideQuests=[6420 6423], got %v", ep82.GuideQuests)
+	}
+	ep75, ok := cat.EpisodeTowns[75]
+	if !ok || ep75.ReturnNPC != 353 {
+		t.Fatalf("expected Town 75 with ReturnNPC=353 in EpisodeTowns, got ok=%v %+v", ok, ep75)
+	}
+
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "episode_town.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	acctID, err := store.DevelopmentAccount(ctx, "ep-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "EpWalker",
+		ConfigVersion: cat.Source.Checksum,
+		State:         []byte(`{"level":100}`),
+	}, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := QuestAccess{Account: acctID, Character: role.ID}
+	svc := Service{Store: store, Catalog: cat, Rules: Rules{RequirePortalProximity: false, PortalMargin: 32}}
+	setQuest := func(id uint16, status string) {
+		t.Helper()
+		if err := store.Database().Mutate(func(tx *db100.Tx) error {
+			return tx.Put("character_quests", catalog.AreaKey(uint32(role.ID), uint32(id)), map[string]any{
+				"character_id":   role.ID,
+				"quest_id":       id,
+				"status":         status,
+				"progress":       0,
+				"config_version": cat.Source.Checksum,
+				"progress_model": "single-meet-npc-remaining-v1",
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	anchor := &storage.WorldSeriaAnchor{Town: 38, Area: 1, Return: &storage.WorldReturn{Town: 22, Area: 1, X: 929, Y: 220}}
+	jelva := storage.WorldPosition{Town: 22, Area: 4, X: 566, Y: 251, LastSeria: anchor}
+	enterReq := protocol.AreaChangeRequest{Town: 82, Area: 0, X: 383, Y: 240, PreviousTown: 22, PreviousArea: 4, Flag: 5}
+	exitReq := protocol.AreaChangeRequest{Town: 22, Area: 4, X: 566, Y: 251, PreviousTown: 82, PreviousArea: 0, Flag: 5}
+
+	// 22/4 requires [need quest] 3779 to enter back from 82/0.
+	setQuest(3779, "completed")
+	// 1. Before Q6420 is accepted or completed, entry must be rejected.
+	if _, err := svc.Transition(100, jelva, enterReq, owner); err == nil {
+		t.Fatal("expected entry to 82/0 rejected before Q6420")
+	}
+
+	// 2. When Q6420 is accepted, entry succeeds and preserves LastSeria.
+	setQuest(6420, "accepted")
+	in82, err := svc.Transition(100, jelva, enterReq, owner)
+	if err != nil {
+		t.Fatalf("expected entry to 82/0 with Q6420 accepted: %v", err)
+	}
+	if in82.Town != 82 || in82.Area != 0 || in82.LastSeria == nil || in82.LastSeria.Return == nil || in82.LastSeria.Return.Town != 22 {
+		t.Fatalf("unexpected 82/0 state: %+v", in82)
+	}
+
+	// 3. When Q6420 is completed and Q6421/Q6422/Q6423 are active, entry STILL succeeds.
+	setQuest(6420, "completed")
+	setQuest(6421, "accepted")
+	if _, err := svc.Transition(100, jelva, enterReq, owner); err != nil {
+		t.Fatalf("expected entry to 82/0 with Q6420 completed & Q6421 accepted: %v", err)
+	}
+	setQuest(6421, "completed")
+	setQuest(6422, "accepted")
+	if _, err := svc.Transition(100, jelva, enterReq, owner); err != nil {
+		t.Fatalf("expected entry to 82/0 with Q6420 completed & Q6422 accepted: %v", err)
+	}
+	setQuest(6422, "completed")
+	setQuest(6423, "accepted")
+	in82, err = svc.Transition(100, jelva, enterReq, owner)
+	if err != nil {
+		t.Fatalf("expected entry to 82/0 with Q6420 completed & Q6423 accepted: %v", err)
+	}
+	// Exit before Q6423 completes succeeds.
+	outBefore, err := svc.Transition(100, in82, exitReq, owner)
+	if err != nil || outBefore.Town != 22 || outBefore.Area != 4 {
+		t.Fatalf("expected exit 82/0 -> 22/4 before Q6423 completion: out=%+v err=%v", outBefore, err)
+	}
+
+	// 4. Once Q6423 is completed, re-entry is rejected, in-area move succeeds, and exit succeeds.
+	setQuest(6423, "completed")
+	if _, err := svc.Transition(100, jelva, enterReq, owner); err == nil {
+		t.Fatal("expected re-entry to 82/0 rejected after Q6423 completed")
+	}
+	moveIn82 := storage.WorldPosition{Town: 82, Area: 0, X: 200, Y: 250, LastSeria: anchor}
+	if err := svc.ValidateInAreaMove(100, moveIn82); err != nil {
+		t.Fatalf("expected ValidateInAreaMove in 82/0 to succeed after Q6423 completed: %v", err)
+	}
+	outAfter, err := svc.Transition(100, in82, exitReq, owner)
+	if err != nil || outAfter.Town != 22 || outAfter.Area != 4 {
+		t.Fatalf("expected exit 82/0 -> 22/4 after Q6423 completed: out=%+v err=%v", outAfter, err)
+	}
+	if outAfter.LastSeria == nil || outAfter.LastSeria.Return == nil || outAfter.LastSeria.Return.Town != 22 {
+		t.Fatalf("expected exit from 82/0 to preserve LastSeria, got %+v", outAfter.LastSeria)
 	}
 }

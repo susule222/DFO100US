@@ -42,6 +42,11 @@ type WorldArea struct {
 	Pending          []string             `json:"pending,omitempty"`
 }
 
+type EpisodeTown struct {
+	ReturnNPC   uint32
+	GuideQuests []uint16
+}
+
 type WorldCatalog struct {
 	Source    pvf.ArchiveSnapshot  `json:"source"`
 	TownIndex ScriptRecord         `json:"town_index"`
@@ -52,10 +57,11 @@ type WorldCatalog struct {
 	// dungeon gate's permission rows must be this set: the reference records
 	// that sending ids which do not belong to the gate's worldmap "will leave
 	// select UI slots empty" (flow-dungeon_enter._permission_entries).
-	Worldmaps        map[string][]uint32 `json:"worldmaps,omitempty"`
-	DungeonIndex     ScriptRecord        `json:"dungeon_index"`
-	Dungeons         []IndexEntry        `json:"dungeons"`
-	ExcludedPreTowns map[uint32]bool     `json:"-"`
+	Worldmaps        map[string][]uint32    `json:"worldmaps,omitempty"`
+	DungeonIndex     ScriptRecord           `json:"dungeon_index"`
+	Dungeons         []IndexEntry           `json:"dungeons"`
+	ExcludedPreTowns map[uint32]bool        `json:"-"`
+	EpisodeTowns     map[uint32]EpisodeTown `json:"-"`
 }
 
 func AreaKey(town, area uint32) string { return fmt.Sprintf("%d/%d", town, area) }
@@ -422,26 +428,62 @@ func populateExcludedPreTowns(w *WorldCatalog) {
 		}
 	}
 	excluded := make(map[uint32]bool)
+	episodes := make(map[uint32]EpisodeTown)
 	for _, t := range w.Towns {
-		hasExclude := false
-		for _, c := range t.Cells {
-			if c.Type == 3 && c.Text == "[exclude user pretown info]" {
-				hasExclude = true
-				break
-			}
+		norm := strings.ToLower(strings.ReplaceAll(t.Path, "\\", "/"))
+		id, ok := pathToID[norm]
+		if !ok {
+			id, ok = pathToID[strings.TrimPrefix(norm, "town/")]
 		}
-		if !hasExclude {
+		if !ok {
 			continue
 		}
-		norm := strings.ToLower(strings.ReplaceAll(t.Path, "\\", "/"))
-		if id, ok := pathToID[norm]; ok {
+		hasExclude := false
+		inEpisode := false
+		inGuide := false
+		var ep EpisodeTown
+		hasEpisode := false
+		for i := 0; i < len(t.Cells); i++ {
+			c := t.Cells[i]
+			if c.Type == 3 {
+				switch c.Text {
+				case "[exclude user pretown info]":
+					hasExclude = true
+				case "[episode town]":
+					inEpisode = true
+					hasEpisode = true
+				case "[/episode town]":
+					inEpisode = false
+					inGuide = false
+				case "[return npc]":
+					if inEpisode && i+1 < len(t.Cells) && t.Cells[i+1].Type == 0 && t.Cells[i+1].Value > 0 {
+						ep.ReturnNPC = uint32(t.Cells[i+1].Value)
+					}
+				case "[town go guide quest]":
+					if inEpisode {
+						inGuide = true
+					}
+				case "[/town go guide quest]":
+					inGuide = false
+				}
+				continue
+			}
+			if inEpisode && inGuide && c.Type == 0 && c.Value > 0 && c.Value < 40000 {
+				ep.GuideQuests = append(ep.GuideQuests, uint16(c.Value))
+			}
+		}
+		if hasExclude {
 			excluded[id] = true
-		} else if id, ok := pathToID[strings.TrimPrefix(norm, "town/")]; ok {
-			excluded[id] = true
+		}
+		if hasEpisode {
+			episodes[id] = ep
 		}
 	}
 	if len(excluded) > 0 {
 		w.ExcludedPreTowns = excluded
+	}
+	if len(episodes) > 0 {
+		w.EpisodeTowns = episodes
 	}
 }
 

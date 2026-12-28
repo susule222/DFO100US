@@ -353,7 +353,8 @@ func (w *worldSession) currentAreaWalkableAndSeria(town, area uint32) ([][4]int3
 	if !ok {
 		return nil, false
 	}
-	isSeria := a.SeriaReturnWarp || strings.Contains(strings.ToLower(a.MapPath), "seria") || town == 136
+	_, isEpisode := w.service.Catalog.EpisodeTowns[town]
+	isSeria := a.SeriaReturnWarp || strings.Contains(strings.ToLower(a.MapPath), "seria") || town == 136 || isEpisode
 	return a.Walkable, isSeria
 }
 
@@ -648,7 +649,7 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		}
 		next.X, next.Y = r.X, r.Y
 		moveMotion, moveSpeed = r.Motion, r.Speed
-		if e = w.service.ValidatePosition(w.level, next, w.questAccess()); e != nil {
+		if e = w.service.ValidateInAreaMove(w.level, next); e != nil {
 			return e
 		}
 	case 36:

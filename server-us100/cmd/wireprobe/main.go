@@ -61,6 +61,15 @@ const characterOptionSize = 512
 // the client's general-option reader has initialized its manager.
 const generalOptionBytes = 219 * 2
 const uiSizeIndex = 87
+const (
+	// Binary-verified DFO.exe v2.24.0.124 account option indices mirrored by NOTI 376.
+	// Legacy NOTI 376 rows left with 0xFFFF in CharacterOption[96..102] skip migration
+	// and write 0xFFFF back into these slots; ApplyOption(0x44, 0xFFFF) writes -0.01f
+	// to g_fMySkillEffectAlpha (0x14947874c), making all own skill effects invisible.
+	generalOptionCutsceneIndex       = 0x0d // 13, default 1
+	generalOptionMySkillOpacityIndex = 0x44 // 68, default 100
+	generalOptionPartyCutsceneIndex  = 0x61 // 97, default 1 (0x143794afb)
+)
 const generalOptionsTable = "account_game_options_v224"
 
 func validGeneralOptions(table []byte) bool {
@@ -101,6 +110,29 @@ func generalOptionsOnEntry(store *storage.Store, account int64) ([]byte, error) 
 	if !validGeneralOptions(table) {
 		return nil, fmt.Errorf("invalid stored v2.24 general options")
 	}
+	if ok {
+		repaired := append([]byte(nil), table...)
+		dirty := false
+		if val44 := binary.LittleEndian.Uint16(repaired[generalOptionMySkillOpacityIndex*2:]); val44 > 100 && val44 != 0x7fff {
+			binary.LittleEndian.PutUint16(repaired[generalOptionMySkillOpacityIndex*2:], 100)
+			dirty = true
+		}
+		if binary.LittleEndian.Uint16(repaired[generalOptionCutsceneIndex*2:]) == 0xffff {
+			binary.LittleEndian.PutUint16(repaired[generalOptionCutsceneIndex*2:], 1)
+			dirty = true
+		}
+		if binary.LittleEndian.Uint16(repaired[generalOptionPartyCutsceneIndex*2:]) == 0xffff {
+			binary.LittleEndian.PutUint16(repaired[generalOptionPartyCutsceneIndex*2:], 1)
+			dirty = true
+		}
+		if dirty {
+			key := strconv.FormatInt(account, 10)
+			_ = store.Database().Mutate(func(tx *db100.Tx) error {
+				return tx.Put(generalOptionsTable, key, repaired)
+			})
+			table = repaired
+		}
+	}
 	p := append(binary.LittleEndian.AppendUint32(nil, generalOptionBytes), table...)
 	// Two separate length-prefixed auxiliary option blocks. No data supplied:
 	// leave their initialized client contents alone; do not populate hotkeys.
@@ -109,6 +141,15 @@ func generalOptionsOnEntry(store *storage.Store, account int64) ([]byte, error) 
 
 const (
 	characterOptionsAuraMigratedTable = "character_options_aura_v1"
+	// characterOptionMySkillOpacityIndex is CharacterOption[96] (0x60, byte offset 192).
+	// DFO.exe NOTI 376 (0x1437921af..0x143792290) reads opt[96] and migration flag opt[97].
+	// When opt[97] != 0 (including 0xFFFF from an uninitialized table), it skips migrating
+	// from AccountOption[0x44], writes opt[96] to AccountOption[0x44], and calls
+	// ApplyOption(0x44, val) (0x1437894b7), which stores int16(val)*0.01f into
+	// g_fMySkillEffectAlpha (0x14947874c). Leaving opt[96]=0xFFFF sets alpha=-0.01f and
+	// hides all own attack skill effects (including Dark Knight and Creator).
+	characterOptionMySkillOpacityIndex         = 96
+	characterOptionMySkillOpacityMigratedIndex = 97
 	// characterOptionShowAuraIndex is CharacterOption[98] (0x62, byte offset 196),
 	// mapped to optiongrapic.xui checkbox ID="121" (EventSharingControl="auraeffect").
 	// DFO_unpacked.exe CTownUser::UpdateAura (0x143beefc8 -> 0x14378dc80 -> 0x143783e00)
@@ -118,6 +159,12 @@ const (
 	// (0x143792295) does not normalize 0xFFFF to 1, so leaving NOTI 376 unset or 0xFFFF
 	// hides all auras in both Town and the Avatar Window preview mannequin.
 	characterOptionShowAuraIndex = 98
+	// Cutscene/effect pairs migrated by 0x14378e760..0x14378e96b:
+	// opt[99]/opt[100] <-> AccountOption[0x0d], opt[101]/opt[102] <-> AccountOption[0x61].
+	characterOptionCutsceneIndex              = 99
+	characterOptionCutsceneMigratedIndex      = 100
+	characterOptionPartyCutsceneIndex         = 101
+	characterOptionPartyCutsceneMigratedIndex = 102
 )
 
 func characterOptionKey(account, role int64) string {
@@ -126,7 +173,13 @@ func characterOptionKey(account, role int64) string {
 
 func defaultCharacterOptionsTable() []byte {
 	table := bytes.Repeat([]byte{0xff}, characterOptionSize)
+	binary.LittleEndian.PutUint16(table[characterOptionMySkillOpacityIndex*2:], 100)
+	binary.LittleEndian.PutUint16(table[characterOptionMySkillOpacityMigratedIndex*2:], 1)
 	binary.LittleEndian.PutUint16(table[characterOptionShowAuraIndex*2:], 1)
+	binary.LittleEndian.PutUint16(table[characterOptionCutsceneIndex*2:], 1)
+	binary.LittleEndian.PutUint16(table[characterOptionCutsceneMigratedIndex*2:], 1)
+	binary.LittleEndian.PutUint16(table[characterOptionPartyCutsceneIndex*2:], 1)
+	binary.LittleEndian.PutUint16(table[characterOptionPartyCutsceneMigratedIndex*2:], 1)
 	return table
 }
 
@@ -182,9 +235,36 @@ func loadCharacterOptions(store *storage.Store, account, role int64) ([]byte, er
 		return nil, err
 	}
 	auraVal := binary.LittleEndian.Uint16(table[characterOptionShowAuraIndex*2:])
-	needRepair := auraVal == 0xffff || ((!mok || !migrated) && auraVal == 0)
-	if needRepair {
+	needAuraRepair := auraVal == 0xffff || ((!mok || !migrated) && auraVal == 0)
+	needRepair := needAuraRepair
+	if needAuraRepair {
 		binary.LittleEndian.PutUint16(table[characterOptionShowAuraIndex*2:], 1)
+	}
+	if binary.LittleEndian.Uint16(table[characterOptionMySkillOpacityIndex*2:]) > 100 {
+		binary.LittleEndian.PutUint16(table[characterOptionMySkillOpacityIndex*2:], 100)
+		binary.LittleEndian.PutUint16(table[characterOptionMySkillOpacityMigratedIndex*2:], 1)
+		needRepair = true
+	} else if binary.LittleEndian.Uint16(table[characterOptionMySkillOpacityMigratedIndex*2:]) == 0xffff {
+		binary.LittleEndian.PutUint16(table[characterOptionMySkillOpacityMigratedIndex*2:], 1)
+		needRepair = true
+	}
+	if binary.LittleEndian.Uint16(table[characterOptionCutsceneIndex*2:]) > 1 {
+		binary.LittleEndian.PutUint16(table[characterOptionCutsceneIndex*2:], 1)
+		binary.LittleEndian.PutUint16(table[characterOptionCutsceneMigratedIndex*2:], 1)
+		needRepair = true
+	} else if binary.LittleEndian.Uint16(table[characterOptionCutsceneMigratedIndex*2:]) == 0xffff {
+		binary.LittleEndian.PutUint16(table[characterOptionCutsceneMigratedIndex*2:], 1)
+		needRepair = true
+	}
+	if binary.LittleEndian.Uint16(table[characterOptionPartyCutsceneIndex*2:]) > 1 {
+		binary.LittleEndian.PutUint16(table[characterOptionPartyCutsceneIndex*2:], 1)
+		binary.LittleEndian.PutUint16(table[characterOptionPartyCutsceneMigratedIndex*2:], 1)
+		needRepair = true
+	} else if binary.LittleEndian.Uint16(table[characterOptionPartyCutsceneMigratedIndex*2:]) == 0xffff {
+		binary.LittleEndian.PutUint16(table[characterOptionPartyCutsceneMigratedIndex*2:], 1)
+		needRepair = true
+	}
+	if needRepair {
 		_ = store.Database().Mutate(func(tx *db100.Tx) error {
 			if err := tx.Put(characterOptionsTable, key, table); err != nil {
 				return err
