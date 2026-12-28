@@ -33,6 +33,14 @@ type pendingPartyInvite struct {
 	CreatedAt    time.Time
 }
 
+type pendingGuildInvite struct {
+	GuildID      uint32
+	CallerCharID int64
+	CallerActor  uint16
+	CallerName   string
+	CreatedAt    time.Time
+}
+
 type partyDungeonRun struct {
 	mu            sync.Mutex
 	Shared        *dungeon.Session
@@ -185,23 +193,25 @@ func (s *activePersonalShop) wireInfo() protocol.PersonalShopWireInfo {
 }
 
 type worldHub struct {
-	mu             sync.Mutex
-	byActor        map[uint16]*worldSession
-	bySession      map[*worldSession]uint16
-	parties        map[uint16]*multiParty
-	pendingInvites map[uint16]pendingPartyInvite
-	personalShops  map[uint16]*activePersonalShop
-	nextPartyID    uint16
+	mu                  sync.Mutex
+	byActor             map[uint16]*worldSession
+	bySession           map[*worldSession]uint16
+	parties             map[uint16]*multiParty
+	pendingInvites      map[uint16]pendingPartyInvite
+	pendingGuildInvites map[int64]pendingGuildInvite
+	personalShops       map[uint16]*activePersonalShop
+	nextPartyID         uint16
 }
 
 func newWorldHub() *worldHub {
 	return &worldHub{
-		byActor:        make(map[uint16]*worldSession),
-		bySession:      make(map[*worldSession]uint16),
-		parties:        make(map[uint16]*multiParty),
-		pendingInvites: make(map[uint16]pendingPartyInvite),
-		personalShops:  make(map[uint16]*activePersonalShop),
-		nextPartyID:    1,
+		byActor:             make(map[uint16]*worldSession),
+		bySession:           make(map[*worldSession]uint16),
+		parties:             make(map[uint16]*multiParty),
+		pendingInvites:      make(map[uint16]pendingPartyInvite),
+		pendingGuildInvites: make(map[int64]pendingGuildInvite),
+		personalShops:       make(map[uint16]*activePersonalShop),
+		nextPartyID:         1,
 	}
 }
 
@@ -330,6 +340,34 @@ func (h *worldHub) LookupByName(name string) *worldSession {
 		}
 	}
 	return nil
+}
+
+func (h *worldHub) LookupByCharID(charID int64) *worldSession {
+	if h == nil || charID <= 0 {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, s := range h.bySessionMapLocked() {
+		if s.role.ID == charID {
+			return s
+		}
+	}
+	return nil
+}
+
+// NotifyNewMail pushes NOTI 99 to an online character immediately when a new mail arrives.
+func (h *worldHub) NotifyNewMail(charID int64, unreadCount int) {
+	target := h.LookupByCharID(charID)
+	if target == nil {
+		return
+	}
+	h.pushPackets(target, []outboundPacket{{
+		Name:    "mailbox_new_mail_notify",
+		Kind:    0,
+		ID:      protocol.NotiNewMail,
+		Payload: protocol.NewMailNotify(unreadCount),
+	}})
 }
 
 func (h *worldHub) bySessionMapLocked() map[uint16]*worldSession {
@@ -525,6 +563,36 @@ func (h *worldHub) ClearPendingInvite(targetActor uint16) {
 	delete(h.pendingInvites, targetActor)
 }
 
+func (h *worldHub) SetPendingGuildInvite(targetCharID int64, inv pendingGuildInvite) {
+	if h == nil || targetCharID <= 0 {
+		return
+	}
+	inv.CreatedAt = time.Now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.pendingGuildInvites == nil {
+		h.pendingGuildInvites = make(map[int64]pendingGuildInvite)
+	}
+	h.pendingGuildInvites[targetCharID] = inv
+}
+
+func (h *worldHub) TakePendingGuildInvite(targetCharID int64) (pendingGuildInvite, bool) {
+	if h == nil || targetCharID <= 0 {
+		return pendingGuildInvite{}, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	inv, ok := h.pendingGuildInvites[targetCharID]
+	if !ok {
+		return pendingGuildInvite{}, false
+	}
+	delete(h.pendingGuildInvites, targetCharID)
+	if time.Since(inv.CreatedAt) > 5*time.Minute {
+		return pendingGuildInvite{}, false
+	}
+	return inv, true
+}
+
 func (h *worldHub) OpenPersonalShop(s *activePersonalShop) protocol.PersonalShopWireInfo {
 	if h == nil || s == nil || s.OwnerWireID == 0 {
 		return protocol.PersonalShopWireInfo{}
@@ -654,6 +722,9 @@ func (h *worldHub) Unregister(w *worldSession) {
 	oldCh = w.channelCtx
 	if w.party != nil {
 		hasParty = true
+	}
+	if w.role.ID > 0 {
+		delete(h.pendingGuildInvites, w.role.ID)
 	}
 	if actorID != 0 {
 		if s, found := h.personalShops[actorID]; found {

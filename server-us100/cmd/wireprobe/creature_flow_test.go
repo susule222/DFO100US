@@ -257,13 +257,14 @@ func TestCreatureBoosterHatchEquipSortAndAllCategoryMigrations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Awarder.Grant(rune) failed: %v", err)
 	}
-	// Verify previously unmapped PVF stackable types map cleanly via rules.bag.json slot_aliases.
+	// Verify previously unmapped PVF stackable types map cleanly via rules.bag.json slot_aliases
+	// (DFO_unpacked.exe 0x1439af540: [quest receive]=enum 19 and [material instant item]=enum 47 -> [throw]).
 	for stType, wantTarget := range map[string]string{
-		"[etc]":                  "[throw]",
-		"[recipe]":               "[throw]",
-		"[quest receive]":        "[quest]",
-		"[expert town potion]":   "[throw]",
-		"[material instant item]": "[material]",
+		"[etc]":                   "[throw]",
+		"[recipe]":                "[throw]",
+		"[quest receive]":         "[throw]",
+		"[expert town potion]":    "[throw]",
+		"[material instant item]": "[throw]",
 	} {
 		if got := r.SlotAliases[stType]; got != wantTarget {
 			t.Fatalf("rules.bag.json slot_aliases[%q]=%q, want %q", stType, got, wantTarget)

@@ -582,7 +582,9 @@ func (w *dmarketAIWorker) Tick(ctx context.Context, now time.Time, forcePlayerBu
 
 	if w.store != nil {
 		for _, p := range payouts {
-			_ = w.store.DeliverDMarketGoldMail(ctx, p.account, p.charID, p.gold)
+			if derr := w.store.DeliverDMarketGoldMail(ctx, p.account, p.charID, p.gold); derr == nil {
+				globalWorldHub().NotifyNewMail(p.charID, 1)
+			}
 		}
 	}
 	return replaced, playerSold

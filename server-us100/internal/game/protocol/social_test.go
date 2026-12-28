@@ -124,3 +124,151 @@ func TestSocialCodecsAndASCIISanitizer(t *testing.T) {
 		t.Fatalf("ACK 375 collection entry unexpected: %x", ack375[62:77])
 	}
 }
+
+func TestSocialUTF8AndCommunityCodecs(t *testing.T) {
+	// UTF-8 preservation in chat, friend, blacklist, mail
+	noti12, err := EncodeChatNoti(ChatTypeWhisper, 100, 1, "你好，一起刷图吗？", "剑魂小哥")
+	if err != nil {
+		t.Fatalf("EncodeChatNoti UTF8: %v", err)
+	}
+	msg, rest, err := readWireString(noti12[4:])
+	if err != nil || msg != "你好，一起刷图吗？" {
+		t.Fatalf("NOTI 12 UTF8 msg=%q err=%v", msg, err)
+	}
+	sender, tail, err := readWireString(rest)
+	if err != nil || sender != "剑魂小哥" || len(tail) != 0 {
+		t.Fatalf("NOTI 12 UTF8 sender=%q tail=%d err=%v", sender, len(tail), err)
+	}
+
+	if got := SanitizeWireUTF8("测试\x00\x07中文", 6); got != "测试" {
+		t.Fatalf("SanitizeWireUTF8 rune boundary truncation = %q, want 测试", got)
+	}
+
+	noti273, err := EncodeFriendAddNoti([]FriendRow{{
+		ServerID: 1, ChannelID: 3, CharName: "红眼大佬", Level: 100, Job: 0, GrowType: 1, Online: 1,
+	}})
+	if err != nil {
+		t.Fatalf("EncodeFriendAddNoti UTF8: %v", err)
+	}
+	fn, _, err := readWireString(noti273[11:])
+	if err != nil || fn != "红眼大佬" {
+		t.Fatalf("NOTI 273 UTF8 name=%q err=%v", fn, err)
+	}
+
+	blAck := EncodeBlacklistAddAck("坏人", 1, 88, 1, "公会名", "广告号")
+	bn, brest, err := readWireString(blAck[1:])
+	if err != nil || bn != "坏人" || len(brest) < 3 {
+		t.Fatalf("ACK 118 UTF8 name=%q err=%v", bn, err)
+	}
+	if !bytes.Contains(blAck, []byte("广告号")) {
+		t.Fatalf("ACK 118 missing UTF8 memo")
+	}
+
+	mailUTF8 := appendWireUTF8String([]byte{1}, "奶爸", 48)
+	if got := DecodeMailSendRecipient(mailUTF8); got != "奶爸" {
+		t.Fatalf("DecodeMailSendRecipient UTF8 = %q, want 奶爸", got)
+	}
+
+	// ACK 290 refusal
+	ref := EncodeFriendAddRefused(FriendErrDuplicate)
+	if len(ref) != 3 || ref[0] != 0 || binary.LittleEndian.Uint16(ref[1:3]) != FriendErrDuplicate {
+		t.Fatalf("EncodeFriendAddRefused = %x", ref)
+	}
+
+	// CMD/ACK 291 & NOTI 273 subType=2
+	cmd291 := appendWireUTF8String([]byte{2}, "旧好友", 32)
+	rmReq, err := DecodeFriendRemoveRequest(cmd291)
+	if err != nil || rmReq.ServerID != 2 || rmReq.CharName != "旧好友" {
+		t.Fatalf("DecodeFriendRemoveRequest = %+v err=%v", rmReq, err)
+	}
+	if !bytes.Equal(EncodeFriendRemoveAck(true, 0), []byte{1}) {
+		t.Fatalf("EncodeFriendRemoveAck(true) mismatch")
+	}
+	rmErr := EncodeFriendRemoveAck(false, FriendErrDuplicate)
+	if len(rmErr) != 3 || rmErr[0] != 0 || binary.LittleEndian.Uint16(rmErr[1:3]) != FriendErrDuplicate {
+		t.Fatalf("EncodeFriendRemoveAck(false) mismatch: %x", rmErr)
+	}
+	rmNoti := EncodeFriendRemoveNoti([]FriendRemoveRow{{ServerID: 2, CharName: "旧好友"}})
+	if binary.LittleEndian.Uint32(rmNoti[0:4]) != 2 || binary.LittleEndian.Uint32(rmNoti[4:8]) != 1 || rmNoti[8] != 2 {
+		t.Fatalf("NOTI 273 subType=2 header mismatch: %x", rmNoti[:9])
+	}
+	rmName, rmTail, err := readWireString(rmNoti[9:])
+	if err != nil || rmName != "旧好友" || len(rmTail) != 0 {
+		t.Fatalf("NOTI 273 subType=2 name=%q tail=%d err=%v", rmName, len(rmTail), err)
+	}
+
+	// CMD 119 both sender variants + ACK 119
+	var cmd119a []byte
+	cmd119a = appendWireUTF8String(cmd119a, "BlackA", 32)
+	cmd119a = append(cmd119a, 3)
+	cmd119a = appendWireUTF8String(cmd119a, "", 32)
+	reqA, err := DecodeBlacklistRemoveRequest(cmd119a)
+	if err != nil || reqA.CharName != "BlackA" || reqA.ServerID != 3 {
+		t.Fatalf("DecodeBlacklistRemoveRequest variant A = %+v err=%v", reqA, err)
+	}
+	var cmd119b []byte
+	cmd119b = appendWireUTF8String(cmd119b, "", 32)
+	cmd119b = append(cmd119b, 0)
+	cmd119b = appendWireUTF8String(cmd119b, "BlackB", 32)
+	reqB, err := DecodeBlacklistRemoveRequest(cmd119b)
+	if err != nil || reqB.CharName != "BlackB" || reqB.ServerID != 0 {
+		t.Fatalf("DecodeBlacklistRemoveRequest variant B = %+v err=%v", reqB, err)
+	}
+	ack119 := EncodeBlacklistRemoveAck([]string{"BlackA", "黑名单"})
+	if ack119[0] != 1 || binary.LittleEndian.Uint32(ack119[1:5]) != 2 {
+		t.Fatalf("ACK 119 header mismatch: %x", ack119[:5])
+	}
+	n1, r1, err := readWireString(ack119[5:])
+	n2, r2, err2 := readWireString(r1)
+	if err != nil || err2 != nil || n1 != "BlackA" || n2 != "黑名单" || len(r2) != 0 {
+		t.Fatalf("ACK 119 names=%q,%q tail=%d errs=%v,%v", n1, n2, len(r2), err, err2)
+	}
+
+	// ACK 120 exact layout (tm_year/tm_mon/tm_mday + job/level/serverID + clubName + memo)
+	ack120 := EncodeBlacklistListAck([]BlacklistListRow{{
+		CharName:  "Spammer",
+		AddedUnix: 1767225600, // 2026-01-01 00:00:00 UTC (in local tz >= 2025-12-31)
+		Job:       5,
+		Level:     99,
+		ServerID:  2,
+		ClubName:  "BadClub",
+		Memo:      "刷屏",
+	}})
+	if ack120[0] != 1 || binary.LittleEndian.Uint16(ack120[1:3]) != 1 {
+		t.Fatalf("ACK 120 header mismatch: %x", ack120[:3])
+	}
+	blName, blTail, err := readWireString(ack120[3:])
+	if err != nil || blName != "Spammer" || len(blTail) < 6 {
+		t.Fatalf("ACK 120 name=%q tail=%d err=%v", blName, len(blTail), err)
+	}
+	if blTail[0] < 125 || blTail[1] > 11 || blTail[2] < 1 || blTail[2] > 31 {
+		t.Fatalf("ACK 120 date bytes invalid: %v", blTail[:3])
+	}
+	if blTail[3] != 5 || blTail[4] != 99 || blTail[5] != 2 {
+		t.Fatalf("ACK 120 job/level/srv mismatch: %v", blTail[3:6])
+	}
+	club, memoTail, err := readWireString(blTail[6:])
+	memo, endTail, err2 := readWireString(memoTail)
+	if err != nil || err2 != nil || club != "BadClub" || memo != "刷屏" || len(endTail) != 0 {
+		t.Fatalf("ACK 120 club=%q memo=%q tail=%d errs=%v,%v", club, memo, len(endTail), err, err2)
+	}
+
+	// NOTI 147 CallGuildInviteToInvited
+	n147 := EncodeCallGuildInviteNoti(1001, "AradVanguard", "Leader", "Welcome!", 12, 500, "MyClub", 25, 0x00010002)
+	gn, t1, err := readWireString(n147)
+	cn, t2, err2 := readWireString(t1)
+	pm, t3, err3 := readWireString(t2)
+	if err != nil || err2 != nil || err3 != nil || gn != "AradVanguard" || cn != "Leader" || pm != "Welcome!" {
+		t.Fatalf("NOTI 147 strings mismatch: %q %q %q", gn, cn, pm)
+	}
+	if binary.LittleEndian.Uint32(t3[0:4]) != 1001 || binary.LittleEndian.Uint16(t3[4:6]) != 12 || t3[6] != 0 || binary.LittleEndian.Uint32(t3[7:11]) != 500 {
+		t.Fatalf("NOTI 147 fields mismatch: %x", t3[:11])
+	}
+	cl, t4, err4 := readWireString(t3[11:])
+	if err4 != nil || cl != "MyClub" || len(t4) != 16 {
+		t.Fatalf("NOTI 147 club=%q tail=%d err=%v", cl, len(t4), err4)
+	}
+	if binary.LittleEndian.Uint32(t4[0:4]) != 25 || binary.LittleEndian.Uint32(t4[4:8]) != 0x00010002 {
+		t.Fatalf("NOTI 147 lv/mark mismatch: %x", t4)
+	}
+}

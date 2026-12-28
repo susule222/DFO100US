@@ -275,6 +275,42 @@ func connectAuctionTCPPeer(t *testing.T, addr string, slot uint32) *auctionTCPPe
 	return p
 }
 
+func auctionTCPBagHasRow(t *testing.T, body []byte, slot uint16, item, amount uint32) {
+	t.Helper()
+	if len(body) < 3 || body[0] != 0 {
+		t.Fatalf("malformed auction inventory update: %x", body)
+	}
+	count := int(binary.LittleEndian.Uint16(body[1:]))
+	if count == 0 || len(body) < 3+count*0xb1 {
+		t.Fatalf("malformed auction inventory update count=%d len=%d", count, len(body))
+	}
+	for i := 0; i < count; i++ {
+		got := body[3+i*0xb1:]
+		if binary.LittleEndian.Uint16(got) == slot &&
+			binary.LittleEndian.Uint32(got[2:]) == item &&
+			binary.LittleEndian.Uint32(got[6:]) == amount {
+			return
+		}
+	}
+	t.Fatalf("auction inventory update (%d rows) missing slot [%d,%d,%d]", count, slot, item, amount)
+}
+
+func auctionFixtureReceive(ids ...uint64) []byte {
+	p := binary.LittleEndian.AppendUint32(nil, uint32(len(ids)))
+	for _, id := range ids {
+		p = binary.LittleEndian.AppendUint64(p, id)
+	}
+	return p
+}
+
+func auctionFixtureStateChange(mode uint16, ids ...uint64) []byte {
+	p := binary.LittleEndian.AppendUint32(nil, uint32(len(ids)))
+	for _, id := range ids {
+		p = binary.LittleEndian.AppendUint64(p, id)
+	}
+	return binary.LittleEndian.AppendUint16(p, mode)
+}
+
 func auctionTCPBagRow(t *testing.T, body []byte, slot uint16, item, amount uint32) {
 	t.Helper()
 	if len(body) < 3+0xb1 || body[0] != 0 || binary.LittleEndian.Uint16(body[1:]) != 1 {
@@ -410,12 +446,21 @@ func TestAuctionPilotGatewayTCP(t *testing.T) {
 	if len(bm) != 1 || bm[0].Template != 3166 || bm[0].Count != 7 || bm[0].Gold != 0 {
 		t.Fatalf("buyer attachment mismatch: %+v", bm)
 	}
-	request := auctionFixtureCollect(bm[0].ID)
-	buyer.send(t, 134, request)
-	auctionTCPBagRow(t, buyer.expect(t, 0, 14), 121, 3166, 7)
-	buyer.ack(t, 134, true)
-	buyer.send(t, 134, request)
-	buyer.ack(t, 134, true)
+	// Mark read via CMD 134 mode=2 must NOT collect or delete the auction delivery.
+	buyer.send(t, protocol.CmdMailboxStateChange, auctionFixtureStateChange(protocol.MailStateRead, bm[0].ID))
+	buyer.ack(t, protocol.CmdMailboxStateChange, true)
+	if still := buyer.mailbox(t); len(still) != 1 || still[0].ID != bm[0].ID {
+		t.Fatalf("mark-read unexpectedly removed buyer attachment: %+v", still)
+	}
+	// Receive via verified US100 CMD 95, replay idempotently, then post-receive delete via CMD 134 mode=0.
+	request := auctionFixtureReceive(bm[0].ID)
+	buyer.send(t, protocol.CmdMailboxReceive, request)
+	auctionTCPBagHasRow(t, buyer.expect(t, 0, 14), 121, 3166, 7)
+	buyer.ack(t, protocol.CmdMailboxReceive, true)
+	buyer.send(t, protocol.CmdMailboxReceive, request)
+	buyer.ack(t, protocol.CmdMailboxReceive, true)
+	buyer.send(t, protocol.CmdMailboxStateChange, auctionFixtureStateChange(protocol.MailStateDelete, bm[0].ID))
+	buyer.ack(t, protocol.CmdMailboxStateChange, true)
 	if m := buyer.mailbox(t); len(m) != 0 {
 		t.Fatalf("claimed buyer attachments still visible: %+v", m)
 	}
@@ -438,8 +483,10 @@ func TestAuctionPilotGatewayTCP(t *testing.T) {
 	if len(sm) != 2 || sm[0].Gold != 70 || sm[0].Template != 0 || sm[1].Count != 13 || sm[1].Template != 3166 {
 		t.Fatalf("seller attachments mismatch: %+v", sm)
 	}
-	seller.send(t, 134, auctionFixtureCollect(sm[0].ID, sm[1].ID))
-	seller.ack(t, 134, true)
+	seller.send(t, protocol.CmdMailboxReceive, auctionFixtureReceive(sm[0].ID, sm[1].ID))
+	seller.ack(t, protocol.CmdMailboxReceive, true)
+	seller.send(t, protocol.CmdMailboxStateChange, auctionFixtureStateChange(protocol.MailStateDelete, sm[0].ID, sm[1].ID))
+	seller.ack(t, protocol.CmdMailboxStateChange, true)
 	if m := seller.mailbox(t); len(m) != 0 {
 		t.Fatalf("claimed seller attachments still visible: %+v", m)
 	}

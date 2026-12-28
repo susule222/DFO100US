@@ -1082,7 +1082,9 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 			fee := uint64(target.Price) * dmarketAISellerFeeBps / 10000
 			payout := uint32(uint64(target.Price) - fee)
 			if payout > 0 {
-				_ = w.characters.Store.DeliverDMarketGoldMail(ctx, sellerAcct, int64(target.SellerCharacID), payout)
+				if derr := w.characters.Store.DeliverDMarketGoldMail(ctx, sellerAcct, int64(target.SellerCharacID), payout); derr == nil && w.worldHub() != nil {
+					w.worldHub().NotifyNewMail(int64(target.SellerCharacID), 1)
+				}
 			}
 		}
 

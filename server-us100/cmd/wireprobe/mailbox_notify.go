@@ -8,9 +8,7 @@ import (
 )
 
 func (w *worldSession) mailboxNotificationEnabled() bool {
-	return w != nil && w.characters != nil && w.characters.Store != nil &&
-		w.account > 0 && w.role.ID > 0 && w.role.AccountID == w.account &&
-		(w.legacyMailboxEnabled() || w.townAuctionEnabled)
+	return w.liveMailboxEnabled()
 }
 
 func (w *worldSession) pendingLiveMailIDs(ctx context.Context, now time.Time) (map[uint64]struct{}, error) {
@@ -19,6 +17,13 @@ func (w *worldSession) pendingLiveMailIDs(ctx context.Context, now time.Time) (m
 		return ids, nil
 	}
 	store := w.characters.Store
+	if pMails, err := store.ListPlayerMails(ctx, w.account, w.role.ID, now); err == nil {
+		for _, m := range pMails {
+			if m.State != 2 || m.HasUncollectedAttachment() {
+				ids[m.ID] = struct{}{}
+			}
+		}
+	}
 	if w.legacyMailboxEnabled() && w.loot != nil && w.role.ConfigVersion == w.loot.Catalog.Source.Checksum {
 		mail, err := store.ListLegacyPreviewMailbox(ctx, w.legacyMailboxScope(now), now)
 		if err != nil {
@@ -28,11 +33,7 @@ func (w *worldSession) pendingLiveMailIDs(ctx context.Context, now time.Time) (m
 			ids[m.ID] = struct{}{}
 		}
 	}
-	if w.townAuctionEnabled {
-		deliveries, err := store.TownAuctionDeliveries(ctx, w.account, w.role.ID)
-		if err != nil {
-			return nil, err
-		}
+	if deliveries, err := store.TownAuctionDeliveries(ctx, w.account, w.role.ID); err == nil {
 		for _, d := range deliveries {
 			ids[d.ID] = struct{}{}
 		}

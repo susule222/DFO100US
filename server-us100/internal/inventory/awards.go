@@ -120,6 +120,12 @@ func (a *Awarder) Grant(raw json.RawMessage, id, amount uint32) (json.RawMessage
 		b, slot, e = b.Add(a.Catalog, a.Rules, id, amount)
 		r.Slots = []uint16{slot}
 	default:
+		if _, isPVFStackable := LookupStackableMeta(id); isPVFStackable {
+			var slot uint16
+			b, slot, e = b.Add(a.Catalog, a.Rules, id, amount)
+			r.Slots = []uint16{slot}
+			break
+		}
 		if a.Equipment == nil || a.Equipment.Source.Checksum != a.Rules.Source {
 			return nil, r, fmt.Errorf("equipment award source missing")
 		}

@@ -53,11 +53,10 @@ func (s *Service) BootstrapWithAccountMaterials(role storage.Character, accountM
 	return protocol.US224InventoryRestoreWithExpansion(b.ExpandedSlots, rows)
 }
 
-// ConsolidateMaterialStacksOnEntry merges any legacy split same-template stacks
-// in the [material] / [material expert job] tabs (e.g. Abyss Fragment 10307438
-// split by the former 1000-cap), relocates any misplaced [expert town potion]
-// stackables from [material expert job] into Consumables ([throw]), and
-// persists the normalized bag once.
+// ConsolidateMaterialStacksOnEntry relocates any misplaced Space 0 stackables
+// into their authoritative PVF tabs and merges duplicate same-template,
+// same-upgrade stacks within every Space 0 tab (excluding quickslots 3..8),
+// persisting the normalized bag once.
 func (s *Service) ConsolidateMaterialStacksOnEntry(ctx context.Context, role storage.Character) storage.Character {
 	if s == nil || s.Store == nil || role.ID == 0 || role.ConfigVersion != s.Catalog.Source.Checksum {
 		return role
@@ -66,8 +65,8 @@ func (s *Service) ConsolidateMaterialStacksOnEntry(ctx context.Context, role sto
 	if err != nil {
 		return role
 	}
-	relocated := b.RelocateMisplacedExpertPotions(s.BagRules, s.Catalog)
-	consolidated := b.ConsolidateMaterialStacks(s.BagRules, s.Catalog)
+	relocated := b.RelocateMisplacedStackables(s.BagRules, s.Catalog)
+	consolidated := b.ConsolidateTabStacks(s.BagRules, s.Catalog)
 	if !relocated && !consolidated {
 		return role
 	}
@@ -84,8 +83,8 @@ func (s *Service) ConsolidateMaterialStacksOnEntry(ctx context.Context, role sto
 			if e != nil {
 				return nil, nil, e
 			}
-			curBag.RelocateMisplacedExpertPotions(s.BagRules, s.Catalog)
-			curBag.ConsolidateMaterialStacks(s.BagRules, s.Catalog)
+			curBag.RelocateMisplacedStackables(s.BagRules, s.Catalog)
+			curBag.ConsolidateTabStacks(s.BagRules, s.Catalog)
 			updated, e := inventory.SaveBag(current.State, curBag)
 			if e != nil {
 				return nil, nil, e

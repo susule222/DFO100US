@@ -99,10 +99,8 @@ func (b *Bag) ConsolidateMaterialStacks(r BagRules, c catalog.LootCatalog) bool 
 				continue
 			}
 			tpl := b.Items[dstIdx].Template
-			limit := r.DefaultStackLimitForCategory(cat)
-			if item, ok := c.Items[tpl]; ok && item.Kind == "stackable" && item.StackLimit > 0 {
-				limit = item.StackLimit
-			}
+			_, metaLimit, _ := ResolveStackableCategory(r, &c, tpl)
+			limit := EffectiveStackLimit(r, cat, metaLimit)
 			for next := pos + 1; next < len(indices); next++ {
 				srcIdx := indices[next]
 				if b.Items[srcIdx].Amount == 0 || b.Items[srcIdx].Template != tpl || b.Items[srcIdx].Upgrade != b.Items[dstIdx].Upgrade {
@@ -140,36 +138,129 @@ func (b *Bag) ConsolidateMaterialStacks(r BagRules, c catalog.LootCatalog) bool 
 	return true
 }
 
-// RelocateMisplacedExpertPotions moves or merges any [expert town potion]
-// stackables that were previously persisted inside [material expert job] slots
-// (233..288) into Consumable ([throw]) slots (65..120), preserving locks.
-func (b *Bag) RelocateMisplacedExpertPotions(r BagRules, c catalog.LootCatalog) bool {
+// ConsolidateTabStacks merges duplicate same-template, same-upgrade stacks
+// within every Space 0 tab ([throw], [material], [material expert job],
+// [quest], [avatar emblem]) up to each template's authoritative stack limit,
+// preserving primary slots and sort/safety locks. Quickslot belt slots (3..8)
+// are never touched.
+func (b *Bag) ConsolidateTabStacks(r BagRules, c catalog.LootCatalog) bool {
+	if b == nil || len(b.Items) < 2 {
+		return false
+	}
+	tabs := []string{"[throw]", "[material]", "[material expert job]", "[quest]", EmblemBagCategory}
+	changed := false
+	for _, cat := range tabs {
+		rng, ok := r.Slots[cat]
+		if !ok || rng[0] == 0 || rng[1] < rng[0] {
+			continue
+		}
+		var indices []int
+		for i, it := range b.Items {
+			if it.Slot >= rng[0] && it.Slot <= rng[1] && it.Amount > 0 {
+				indices = append(indices, i)
+			}
+		}
+		if len(indices) < 2 {
+			continue
+		}
+		sort.Slice(indices, func(a, cIdx int) bool {
+			ia, ib := b.Items[indices[a]], b.Items[indices[cIdx]]
+			if ia.SortLocked != ib.SortLocked {
+				return ia.SortLocked
+			}
+			return ia.Slot < ib.Slot
+		})
+		for pos := 0; pos < len(indices); pos++ {
+			dstIdx := indices[pos]
+			if b.Items[dstIdx].Amount == 0 {
+				continue
+			}
+			tpl := b.Items[dstIdx].Template
+			_, metaLimit, _ := ResolveStackableCategory(r, &c, tpl)
+			limit := EffectiveStackLimit(r, cat, metaLimit)
+			for next := pos + 1; next < len(indices); next++ {
+				srcIdx := indices[next]
+				if b.Items[srcIdx].Amount == 0 || b.Items[srcIdx].Template != tpl || b.Items[srcIdx].Upgrade != b.Items[dstIdx].Upgrade {
+					continue
+				}
+				if b.Items[dstIdx].Amount >= limit {
+					break
+				}
+				space := limit - b.Items[dstIdx].Amount
+				take := b.Items[srcIdx].Amount
+				if take > space {
+					take = space
+				}
+				b.Items[dstIdx].Amount += take
+				b.Items[dstIdx].SortLocked = b.Items[dstIdx].SortLocked || b.Items[srcIdx].SortLocked
+				if b.Items[dstIdx].ItemLock == 0 && b.Items[srcIdx].ItemLock != 0 {
+					b.Items[dstIdx].ItemLock = b.Items[srcIdx].ItemLock
+					b.Items[dstIdx].UnlockAt = b.Items[srcIdx].UnlockAt
+				}
+				b.Items[srcIdx].Amount -= take
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return false
+	}
+	kept := b.Items[:0]
+	for _, it := range b.Items {
+		if it.Amount > 0 {
+			kept = append(kept, it)
+		}
+	}
+	b.Items = kept
+	return true
+}
+
+// RelocateMisplacedStackables moves or merges any Space 0 stackable sitting
+// outside its authoritative PVF tab (including non-consumables erroneously
+// parked on the quickslot belt) into its true tab range, preserving Upgrade
+// separation and sort/safety locks. Items whose target tab is full remain
+// untouched with zero data loss.
+func (b *Bag) RelocateMisplacedStackables(r BagRules, c catalog.LootCatalog) bool {
 	if b == nil || len(b.Items) == 0 {
 		return false
 	}
-	if r.SlotAliases["[expert town potion]"] != "[throw]" {
-		return false
+	type moveJob struct {
+		idx       int
+		targetCat string
+		targetRng [2]uint16
+		limit     uint32
 	}
-	profRng, okProf := r.Slots["[material expert job]"]
-	consRng, okCons := r.Slots["[throw]"]
-	if !okProf || !okCons || profRng[0] == 0 || profRng[1] < profRng[0] || consRng[0] == 0 || consRng[1] < consRng[0] {
-		return false
-	}
-	var srcIndices []int
+	var jobs []moveJob
 	for i, it := range b.Items {
-		if it.Amount == 0 || it.Slot < profRng[0] || it.Slot > profRng[1] {
+		if it.Amount == 0 || it.Slot == GoldSlot || it.Slot == LifeTokenSlot || it.Slot == MedalSlot {
 			continue
 		}
-		item, ok := c.Items[it.Template]
-		if ok && item.Kind == "stackable" && item.StackableType == "[expert town potion]" {
-			srcIndices = append(srcIndices, i)
+		cat, explicitLim, known := ResolveStackableCategory(r, &c, it.Template)
+		if !known {
+			continue
 		}
+		rng, ok := r.Slots[cat]
+		if !ok || rng[0] == 0 || rng[1] < rng[0] {
+			continue
+		}
+		if it.Slot >= rng[0] && it.Slot <= rng[1] {
+			continue
+		}
+		if r.Quick(it.Slot) && cat == "[throw]" {
+			continue
+		}
+		jobs = append(jobs, moveJob{
+			idx:       i,
+			targetCat: cat,
+			targetRng: rng,
+			limit:     EffectiveStackLimit(r, cat, explicitLim),
+		})
 	}
-	if len(srcIndices) == 0 {
+	if len(jobs) == 0 {
 		return false
 	}
-	sort.Slice(srcIndices, func(a, cIdx int) bool {
-		return b.Items[srcIndices[a]].Slot < b.Items[srcIndices[cIdx]].Slot
+	sort.Slice(jobs, func(a, bIdx int) bool {
+		return b.Items[jobs[a].idx].Slot < b.Items[jobs[bIdx].idx].Slot
 	})
 	occupied := make(map[uint16]bool, len(b.Equipment)+len(b.Items))
 	for _, eq := range b.Equipment {
@@ -181,18 +272,19 @@ func (b *Bag) RelocateMisplacedExpertPotions(r BagRules, c catalog.LootCatalog) 
 		}
 	}
 	changed := false
-	for _, srcIdx := range srcIndices {
+	for _, job := range jobs {
+		srcIdx := job.idx
 		if b.Items[srcIdx].Amount == 0 {
 			continue
 		}
 		tpl := b.Items[srcIdx].Template
-		limit := c.Items[tpl].StackLimit
-		if limit == 0 {
-			limit = r.DefaultStackLimitForCategory("[throw]")
-		}
+		upg := b.Items[srcIdx].Upgrade
+		limit := job.limit
+		rng := job.targetRng
+
 		var dstIndices []int
 		for i, it := range b.Items {
-			if it.Amount > 0 && it.Template == tpl && it.Slot >= consRng[0] && it.Slot <= consRng[1] {
+			if it.Amount > 0 && it.Template == tpl && it.Upgrade == upg && it.Slot >= rng[0] && it.Slot <= rng[1] {
 				dstIndices = append(dstIndices, i)
 			}
 		}
@@ -224,7 +316,7 @@ func (b *Bag) RelocateMisplacedExpertPotions(r BagRules, c catalog.LootCatalog) 
 			delete(occupied, b.Items[srcIdx].Slot)
 			continue
 		}
-		for n := uint32(consRng[0]); n <= uint32(consRng[1]); n++ {
+		for n := uint32(rng[0]); n <= uint32(rng[1]); n++ {
 			slot := uint16(n)
 			if !occupied[slot] {
 				delete(occupied, b.Items[srcIdx].Slot)
@@ -246,6 +338,13 @@ func (b *Bag) RelocateMisplacedExpertPotions(r BagRules, c catalog.LootCatalog) 
 	}
 	b.Items = kept
 	return true
+}
+
+// RelocateMisplacedExpertPotions moves or merges any misplaced Space 0
+// stackables (including [expert town potion] previously stored inside
+// [material expert job] slots 233..288) into their authoritative tabs.
+func (b *Bag) RelocateMisplacedExpertPotions(r BagRules, c catalog.LootCatalog) bool {
+	return b.RelocateMisplacedStackables(r, c)
 }
 
 // Quick reports whether a slot is part of the quick-use belt.
@@ -1661,7 +1760,15 @@ func (b Bag) AddWithUpgrade(c catalog.LootCatalog, r BagRules, id, amount uint32
 		ok = true
 	}
 	if !ok || item.Kind != "stackable" {
-		if cardMeta, isCard := LookupMonsterCard(id); isCard || IsMonsterCardTemplate(id) {
+		if meta, isPVF := LookupStackableMeta(id); isPVF && meta.Type != "" {
+			item = catalog.LootItem{
+				ID:            id,
+				Kind:          "stackable",
+				StackableType: meta.Type,
+				StackLimit:    meta.StackLimit,
+			}
+			ok = true
+		} else if cardMeta, isCard := LookupMonsterCard(id); isCard || IsMonsterCardTemplate(id) {
 			lim := cardMeta.StackLimit
 			if lim == 0 {
 				lim = 1000
@@ -1690,8 +1797,8 @@ func (b Bag) AddWithUpgrade(c catalog.LootCatalog, r BagRules, id, amount uint32
 	if IsEmblemTemplate(id) && r.Slots[EmblemBagCategory][0] != 0 {
 		category = EmblemBagCategory
 	}
-	if target, ok := r.SlotAliases[category]; ok {
-		category = target
+	if resolved := ResolveCategoryAlias(r, category); resolved != "" {
+		category = resolved
 	}
 	slots, ok := r.Slots[category]
 	if !ok {
@@ -1699,10 +1806,15 @@ func (b Bag) AddWithUpgrade(c catalog.LootCatalog, r BagRules, id, amount uint32
 	}
 	limit := item.StackLimit
 	if limit == 0 {
+		if meta, isPVF := LookupStackableMeta(id); isPVF && meta.StackLimit > 0 {
+			limit = meta.StackLimit
+		}
+	}
+	if limit == 0 {
 		limit = r.DefaultStackLimitForCategory(category)
 	}
-	if amount > limit {
-		return b, 0, fmt.Errorf("award exceeds stack limit")
+	if limit == 0 {
+		limit = 1000
 	}
 	occupied := map[uint16]bool{}
 	for _, i := range b.Equipment {
@@ -1715,9 +1827,9 @@ func (b Bag) AddWithUpgrade(c catalog.LootCatalog, r BagRules, id, amount uint32
 			return b, row.Slot, nil
 		}
 	}
-	// If existing partial stacks hold part of the award and a free slot can
-	// take the remainder, top up existing stacks up to limit before allocating
-	// a new slot (all-or-nothing: check capacity before mutating).
+	// Atomically top up existing partial stacks (if any) and split any
+	// remainder (including awards with amount > limit) into free slots in
+	// ascending slot order so visible slots fill before expanded rows.
 	var partialIdx []int
 	var partialCap uint64
 	for i, row := range b.Items {
@@ -1726,7 +1838,7 @@ func (b Bag) AddWithUpgrade(c catalog.LootCatalog, r BagRules, id, amount uint32
 			partialCap += uint64(limit - row.Amount)
 		}
 	}
-	if len(partialIdx) > 0 {
+	if len(partialIdx) > 0 || amount > limit {
 		var freeSlots []uint16
 		for n := uint32(slots[0]); n <= uint32(slots[1]); n++ {
 			slot := uint16(n)

@@ -287,6 +287,27 @@ func EncodeGuildMemberGradeNoti(newGrade byte) []byte { return []byte{newGrade} 
 // EncodeGuildNoticeNoti encodes NOTI 141 (0x143521340).
 func EncodeGuildNoticeNoti(notice string) []byte { return appendGuildString(nil, notice, 0xff) }
 
+// EncodeCallGuildInviteNoti encodes NOTI 147 (0x14351a7c0):
+// str guildName(<=0x31) + str callerName(<=0x7f) + str promoteMsg(<=0xff) +
+// u32 guildID + u16 memberCount + u8 tagCount(0) + u32 callerCharID +
+// str clubName(<=0x2f) + u32 guildLevel + u32 mark + u32(0) + u32(0).
+func EncodeCallGuildInviteNoti(guildID uint32, guildName, callerName, promoteMsg string, memberCount uint16, callerCharID uint32, clubName string, guildLevel, mark uint32) []byte {
+	p := make([]byte, 0, 128+len(guildName)+len(callerName)+len(promoteMsg)+len(clubName))
+	p = appendGuildString(p, guildName, 0x31)
+	p = appendGuildString(p, callerName, 0x7f)
+	p = appendGuildString(p, promoteMsg, 0xff)
+	p = add32(p, guildID)
+	p = add16(p, memberCount)
+	p = append(p, 0) // tagCount
+	p = add32(p, callerCharID)
+	p = appendGuildString(p, clubName, 0x2f)
+	p = add32(p, guildLevel)
+	p = add32(p, mark)
+	p = add32(p, 0)
+	p = add32(p, 0)
+	return p
+}
+
 // EncodeGuildMemberMemoNoti encodes NOTI 197 (0x143521260).
 func EncodeGuildMemberMemoNoti(charName, memo string) []byte {
 	return appendGuildString(appendGuildString(nil, charName, 0x3f), memo, 0x3f)

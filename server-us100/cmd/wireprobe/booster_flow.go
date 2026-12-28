@@ -146,6 +146,9 @@ func stackableSlotType(src catalog.LootCatalog, tpl uint32) string {
 	if inventory.IsEmblemTemplate(tpl) {
 		return inventory.EmblemBagCategory
 	}
+	if meta, ok := inventory.LookupStackableMeta(tpl); ok && meta.Type != "" {
+		return meta.Type
+	}
 	switch tpl {
 	case 10307438, 50052385, 10327281, 10327282, 10327283, 10327286, 50061837, 590006231, 590006232,
 		10325889, 10325891, 10333179, 10330669, 10330670, 10330671, 10330672,
@@ -165,7 +168,9 @@ func stackableSlotType(src catalog.LootCatalog, tpl uint32) string {
 func localCatalogEntry(src catalog.LootCatalog, tpl, qty uint32) catalog.LootItem {
 	st := stackableSlotType(src, tpl)
 	limit := uint32(1000)
-	if inventory.IsMaterialCategory(st) {
+	if meta, ok := inventory.LookupStackableMeta(tpl); ok && meta.StackLimit > 0 {
+		limit = meta.StackLimit
+	} else if inventory.IsMaterialCategory(st) {
 		limit = inventory.DefaultMaterialStackLimit
 	}
 	if qty > limit {

@@ -30,7 +30,7 @@ func townAuctionMaterial(id uint32) bool {
 }
 
 func townAuctionMailboxCommand(id uint16) bool {
-	return id == protocol.CmdAuctionMailboxOpen || id == protocol.CmdAuctionMailboxCollect
+	return id == protocol.CmdMailboxReceive || id == protocol.CmdAuctionMailboxOpen || id == protocol.CmdAuctionMailboxCollect
 }
 
 func isTownAuctionSequentialID(id uint64) bool {
@@ -588,7 +588,7 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 		out := []outboundPacket{townAuctionAck(id, reply)}
 		if len(*inventoryPacketPtr) != 0 {
 			update := outboundPacket{Name: "auction_inventory", Kind: 0, ID: 14, Payload: *inventoryPacketPtr}
-			if id == protocol.CmdAuctionMailboxCollect {
+			if id == protocol.CmdAuctionMailboxCollect || id == protocol.CmdMailboxReceive {
 				return []outboundPacket{update, out[0]}, label
 			}
 			out = append(out, update)
@@ -1153,6 +1153,22 @@ func (w *worldSession) townAuctionPlan(ctx context.Context, id uint16, body, raw
 			{Name: "auction_mailbox", Kind: 0, ID: protocol.NotiAuctionMailbox, Payload: payload},
 			townAuctionAck(id, []byte{1, 0, 0}),
 		}, "town_auction_mailbox"
+
+	case protocol.CmdMailboxReceive:
+		ids, err := protocol.DecodeMailboxReceive(body)
+		if err != nil {
+			return bad()
+		}
+		saved, err := store.CollectTownAuctionDelivery(ctx, w.account, w.role.ID, ids, inv)
+		if err != nil {
+			return refused(err)
+		}
+		ack, err := protocol.MailboxReceiveCollected(ids)
+		if err != nil {
+			return refused(err)
+		}
+		w.refreshKnownMailIDs(ctx, time.Unix(nowSec, 0))
+		return finish(saved, ack, "town_auction_delivery")
 
 	case protocol.CmdAuctionMailboxCollect:
 		ids, err := protocol.DecodeAuctionMailboxCollect(body)

@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strings"
+	"time"
+	"unicode/utf8"
 )
 
 // Binary-verified US100 (v2.24.0.124) social / chat / popup-menu opcodes recovered from DFO_unpacked.exe.
@@ -12,9 +14,12 @@ const (
 	NotiChat            uint16 = 12   // 0x0c (0x143522b40)
 	CmdSocialOp         uint16 = 62   // 0x3e (0x144b41570 / ACK 0x143480f00)
 	CmdBlacklistAdd     uint16 = 118  // 0x76 (0x143f77482 / ACK 0x1434b8da0)
+	CmdBlacklistRemove  uint16 = 119  // 0x77 (0x143f77732 / 0x143f777b4, ACK 0x1434a4d00)
+	CmdBlacklistList    uint16 = 120  // 0x78 (ACK 0x1434ba370)
 	CmdMailSend         uint16 = 135  // 0x87 (ACK 0x143488670)
 	CmdPvPRecord        uint16 = 151  // deprecated alias for CmdCallGuildInvite (guild.go:24); real PvP score query is CmdIntegrateMatchPvPScore (374)
 	CmdFriendAdd        uint16 = 290  // 0x122 (0x143f77690 / ACK 0x14349a190)
+	CmdFriendRemove     uint16 = 291  // 0x123 (0x143f778ac, ACK 0x1434a4e10)
 	NotiFriendList      uint16 = 273  // 0x111 (0x143510570)
 	CmdExplorerClubInfo uint16 = 375  // 0x177 (ACK 0x144e52170)
 	CmdClubFriendAdd    uint16 = 1667 // 0x683 (0x144b40c40)
@@ -24,6 +29,11 @@ const (
 	ChatTypeWhisper  byte = 0x03
 	ChatTypeGuild    byte = 0x04
 	ChatTypeOneOnOne byte = 0x26
+
+	FriendErrGeneric   uint16 = 4
+	FriendErrNotFound  uint16 = 7
+	FriendErrDuplicate uint16 = 21
+	FriendErrFull      uint16 = 90
 )
 
 // SanitizeWireASCII enforces printable 7-bit ASCII for strings rendered by the
@@ -44,10 +54,52 @@ func SanitizeWireASCII(s string, maxLen int) string {
 	return strings.TrimSpace(b.String())
 }
 
+// SanitizeWireUTF8 preserves valid UTF-8 runes (including CJK), strips NUL and
+// ASCII control characters (< 0x20), trims surrounding whitespace, and truncates
+// safely on a UTF-8 rune boundary so len(out) <= maxBytes (when maxBytes > 0).
+func SanitizeWireUTF8(s string, maxBytes int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if r == utf8.RuneError && size == 1 {
+			continue
+		}
+		if r == 0x00 || r < 0x20 {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	trimmed := strings.TrimSpace(b.String())
+	if maxBytes <= 0 || len(trimmed) <= maxBytes {
+		return trimmed
+	}
+	end := 0
+	for i := 0; i < len(trimmed); {
+		_, size := utf8.DecodeRuneInString(trimmed[i:])
+		if i+size > maxBytes {
+			break
+		}
+		i += size
+		end = i
+	}
+	return strings.TrimSpace(trimmed[:end])
+}
+
 func appendWireString(dst []byte, s string, maxLen int) []byte {
 	b := []byte(SanitizeWireASCII(s, maxLen))
 	if len(b) > maxLen && maxLen > 0 {
 		b = b[:maxLen]
+	}
+	dst = add32(dst, uint32(len(b)))
+	return append(dst, b...)
+}
+
+func appendWireUTF8String(dst []byte, s string, maxBytes int) []byte {
+	b := []byte(SanitizeWireUTF8(s, maxBytes))
+	if maxBytes > 0 && len(b) > maxBytes {
+		b = b[:maxBytes]
 	}
 	dst = add32(dst, uint32(len(b)))
 	return append(dst, b...)
@@ -115,8 +167,8 @@ func EncodeChatNoti(chatType byte, senderActor uint16, serverID byte, message, s
 	p = append(p, chatType)
 	p = add16(p, senderActor)
 	p = append(p, serverID)
-	p = appendWireString(p, message, 255)
-	p = appendWireString(p, senderName, 16)
+	p = appendWireUTF8String(p, message, 255)
+	p = appendWireUTF8String(p, senderName, 16)
 	return p, nil
 }
 
@@ -170,13 +222,72 @@ func EncodeFriendAddNoti(rows []FriendRow) ([]byte, error) {
 		}
 		p = append(p, srv)
 		p = add16(p, r.ChannelID)
-		p = appendWireString(p, r.CharName, 255)
+		p = appendWireUTF8String(p, r.CharName, 255)
 		p = append(p, r.Level)
 		p = add32(p, r.Job)
 		p = append(p, r.GrowType, r.Online, r.Flag2, r.Flag3)
 		p = add32(p, r.Extra)
 	}
 	return p, nil
+}
+
+// EncodeFriendAddRefused encodes a failure ACK 290 (0x14349a190):
+// u8(0) + u16LE errCode (4=generic, 7=not found, 21=duplicate, 90=full).
+func EncodeFriendAddRefused(errCode uint16) []byte {
+	return []byte{0, byte(errCode), byte(errCode >> 8)}
+}
+
+// FriendRemoveRequest holds decoded fields from CMD 291 (0x143f778ac):
+// u8 serverID + str charName.
+type FriendRemoveRequest struct {
+	ServerID byte
+	CharName string
+}
+
+// DecodeFriendRemoveRequest decodes CMD 291 (0x143f778ac).
+func DecodeFriendRemoveRequest(p []byte) (FriendRemoveRequest, error) {
+	if len(p) < 5 {
+		return FriendRemoveRequest{}, fmt.Errorf("friend remove request too short: %d", len(p))
+	}
+	name, _, err := readWireString(p[1:])
+	if err != nil {
+		return FriendRemoveRequest{}, fmt.Errorf("friend remove charName: %w", err)
+	}
+	return FriendRemoveRequest{
+		ServerID: p[0],
+		CharName: name,
+	}, nil
+}
+
+// EncodeFriendRemoveAck encodes ACK 291 (0x1434a4e10).
+func EncodeFriendRemoveAck(ok bool, errCode uint16) []byte {
+	if ok {
+		return []byte{1}
+	}
+	return []byte{0, byte(errCode), byte(errCode >> 8)}
+}
+
+// FriendRemoveRow describes one removed friend inside NOTI 273 subType=2 (0x143f74060).
+type FriendRemoveRow struct {
+	ServerID byte
+	CharName string
+}
+
+// EncodeFriendRemoveNoti encodes NOTI 273 subType=2 (0x143f74060):
+// u32(2) + u32(count) + count * (u8 serverID + str charName[<=255]).
+func EncodeFriendRemoveNoti(rows []FriendRemoveRow) []byte {
+	p := make([]byte, 0, 8+len(rows)*24)
+	p = add32(p, 2)
+	p = add32(p, uint32(len(rows)))
+	for _, r := range rows {
+		srv := r.ServerID
+		if srv == 0 || srv >= 0x66 {
+			srv = 1
+		}
+		p = append(p, srv)
+		p = appendWireUTF8String(p, r.CharName, 255)
+	}
+	return p
 }
 
 // BlacklistAddRequest holds decoded fields from CMD 118 (0x143f77482).
@@ -215,10 +326,96 @@ func EncodeBlacklistAddAck(charName string, job, level, serverID byte, clubName,
 	}
 	p := make([]byte, 0, 24+len(charName)+len(clubName)+len(memo))
 	p = append(p, 1)
-	p = appendWireString(p, charName, 255)
+	p = appendWireUTF8String(p, charName, 255)
 	p = append(p, job, level, serverID)
-	p = appendWireString(p, clubName, 16)
-	p = appendWireString(p, memo, 255)
+	p = appendWireUTF8String(p, clubName, 16)
+	p = appendWireUTF8String(p, memo, 255)
+	return p
+}
+
+// BlacklistRemoveRequest holds decoded fields from CMD 119 (0x143f77732 / 0x143f777b4).
+type BlacklistRemoveRequest struct {
+	CharName string
+	ServerID byte
+}
+
+// DecodeBlacklistRemoveRequest decodes CMD 119: str first + u8 serverID + str second.
+// The client emits the name in either first (list delete, 0x143f777b4) or second (by-name delete, 0x143f77732).
+func DecodeBlacklistRemoveRequest(p []byte) (BlacklistRemoveRequest, error) {
+	first, rest, err := readWireString(p)
+	if err != nil {
+		return BlacklistRemoveRequest{}, fmt.Errorf("blacklist remove first: %w", err)
+	}
+	if len(rest) < 1 {
+		return BlacklistRemoveRequest{}, fmt.Errorf("blacklist remove missing serverID")
+	}
+	srv := rest[0]
+	var second string
+	if len(rest) >= 5 {
+		if s, _, serr := readWireString(rest[1:]); serr == nil {
+			second = s
+		}
+	}
+	name := strings.TrimSpace(first)
+	if name == "" {
+		name = strings.TrimSpace(second)
+	}
+	return BlacklistRemoveRequest{
+		CharName: name,
+		ServerID: srv,
+	}, nil
+}
+
+// EncodeBlacklistRemoveAck encodes ACK 119 (0x1434a4d00):
+// u8(1) + u32(count) + count * str charName[<=30].
+func EncodeBlacklistRemoveAck(names []string) []byte {
+	p := make([]byte, 0, 5+len(names)*20)
+	p = append(p, 1)
+	p = add32(p, uint32(len(names)))
+	for _, n := range names {
+		p = appendWireUTF8String(p, n, 30)
+	}
+	return p
+}
+
+// BlacklistListRow describes one entry in ACK 120 (0x1434ba370).
+type BlacklistListRow struct {
+	CharName  string
+	AddedUnix int64
+	Job       byte
+	Level     byte
+	ServerID  byte
+	ClubName  string
+	Memo      string
+}
+
+// EncodeBlacklistListAck encodes ACK 120 (0x1434ba370):
+// u8(1) + u16(count) + count * (str charName[<=30], u8 tm_year, u8 tm_mon, u8 tm_mday, u8 job, u8 level, u8 serverID, str clubName[<=16], str memo[<=40]).
+func EncodeBlacklistListAck(rows []BlacklistListRow) []byte {
+	p := make([]byte, 0, 3+len(rows)*64)
+	p = append(p, 1)
+	p = add16(p, uint16(len(rows)))
+	for _, r := range rows {
+		p = appendWireUTF8String(p, r.CharName, 30)
+		ts := time.Unix(r.AddedUnix, 0)
+		if r.AddedUnix <= 0 {
+			ts = time.Now()
+		}
+		yr := ts.Year() - 1900
+		if yr < 0 {
+			yr = 0
+		} else if yr > 255 {
+			yr = 255
+		}
+		srv := r.ServerID
+		if srv == 0 || srv >= 0x66 {
+			srv = 1
+		}
+		p = append(p, byte(yr), byte(ts.Month()-1), byte(ts.Day()))
+		p = append(p, r.Job, r.Level, srv)
+		p = appendWireUTF8String(p, r.ClubName, 16)
+		p = appendWireUTF8String(p, r.Memo, 40)
+	}
 	return p
 }
 
@@ -228,9 +425,9 @@ func EncodeClubFriendAddAck(serverID uint16, charName, clubName, memo string, le
 	p := make([]byte, 0, 32+len(charName)+len(clubName)+len(memo))
 	p = append(p, 1)
 	p = add16(p, serverID)
-	p = appendWireString(p, charName, 128)
-	p = appendWireString(p, clubName, 128)
-	p = appendWireString(p, memo, 128)
+	p = appendWireUTF8String(p, charName, 128)
+	p = appendWireUTF8String(p, clubName, 128)
+	p = appendWireUTF8String(p, memo, 128)
 	p = add32(p, level)
 	p = append(p, job)
 	p = add32(p, growType)
@@ -274,9 +471,12 @@ func DecodeMailSendRecipient(p []byte) string {
 			break
 		}
 		n := int(binary.LittleEndian.Uint32(p[off : off+4]))
-		if n > 0 && n <= 32 && off+4+n <= len(p) {
+		if n > 0 && n <= 48 && off+4+n <= len(p) {
 			s := string(p[off+4 : off+4+n])
-			clean := SanitizeWireASCII(s, 32)
+			if !utf8.ValidString(s) {
+				continue
+			}
+			clean := SanitizeWireUTF8(s, 48)
 			if len(clean) == n {
 				return clean
 			}

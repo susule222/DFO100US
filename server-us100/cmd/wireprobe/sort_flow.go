@@ -22,6 +22,56 @@ func sortInventory(
 	return sortInventoryWithVaults(ctx, store, nil, account, role, rawFrame, plaintext)
 }
 
+func sortTabIndex(space byte, slot uint16) int {
+	switch space {
+	case 0:
+		switch {
+		case slot >= 9 && slot <= 64:
+			return 0 // equipment
+		case slot >= 65 && slot <= 120:
+			return 1 // consumable
+		case slot >= 121 && slot <= 176:
+			return 2 // material
+		case slot >= 177 && slot <= 232:
+			return 3 // quest
+		case slot >= 233 && slot <= 288:
+			return 4 // profession
+		case slot >= inventory.EmblemSlotStart && slot <= inventory.EmblemSlotEnd:
+			return 5 // emblem
+		}
+	case protocol.CreatureSpace:
+		switch {
+		case slot <= inventory.CreatureSlotEnd:
+			return 0
+		case slot >= inventory.ArtifactSlotStart && slot <= inventory.ArtifactSlotEnd:
+			return 1
+		case slot >= inventory.CreatureItemSlotStart && slot <= inventory.CreatureItemSlotEnd:
+			return 2
+		}
+	case protocol.InsigniaSpace:
+		switch {
+		case slot <= inventory.InsigniaSlotEnd:
+			return 0
+		case slot >= inventory.GemSlotStart && slot <= inventory.GemSlotEnd:
+			return 1
+		}
+	case protocol.TalismanSpace:
+		switch {
+		case slot < inventory.TalismanSlotCount:
+			return 0
+		case slot >= inventory.RuneSlotStart && slot <= inventory.RuneSlotEnd:
+			return 1
+		}
+	}
+	return -1
+}
+
+func sameSortTab(space byte, from, to uint16) bool {
+	tf := sortTabIndex(space, from)
+	tt := sortTabIndex(space, to)
+	return tf >= 0 && tf == tt
+}
+
 func sortInventoryWithVaults(
 	ctx context.Context,
 	store *storage.Store,
@@ -56,6 +106,9 @@ func sortInventoryWithVaults(
 		}
 		if req.Space == protocol.TalismanSpace && (pair.From >= inventory.EquippedRuneStart || pair.To >= inventory.EquippedRuneStart) {
 			return role, nil, req.Space, fmt.Errorf("sort slot out of talisman/rune bag range: %d->%d", pair.From, pair.To)
+		}
+		if !isVault && req.Space != 1 && !sameSortTab(req.Space, pair.From, pair.To) {
+			return role, nil, req.Space, fmt.Errorf("cross-tab sort refused in space %d: %d->%d", req.Space, pair.From, pair.To)
 		}
 		if _, dup := moveMap[pair.From]; dup {
 			return role, nil, req.Space, fmt.Errorf("duplicate sort source slot %d", pair.From)

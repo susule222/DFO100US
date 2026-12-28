@@ -6,22 +6,25 @@ import "sync"
 //
 // Space 7 — Creature Inventory (宠物栏, 0x143a88674: cap 0x110 = 272 slots;
 // tab bounds verified at 0x14398d830..0x14398d89a & 0x143b1dcf0..0x143b1dde5):
-//   0..159   (0x00..0x9f): 160 Creatures & Creature Eggs ([equipment type] `[creature]`)
-//   160..215 (0xa0..0xd7):  56 Creature Artifacts (`[artifact red/blue/green]`)
-//   216..271 (0xd8..0x10f): 56 Creature Consumables (`[creature]`, `[creature expitem]`, `[feed]`)
+//
+//	0..159   (0x00..0x9f): 160 Creatures & Creature Eggs ([equipment type] `[creature]`)
+//	160..215 (0xa0..0xd7):  56 Creature Artifacts (`[artifact red/blue/green]`)
+//	216..271 (0xd8..0x10f): 56 Creature Consumables (`[creature]`, `[creature expitem]`, `[feed]`)
 //
 // Space 0x25 — Insignia & Gem Inventory (勋章/守护珠栏, 0x143a886b1: cap 0x70 = 112 slots;
 // tab bounds verified at 0x143b1dcfc & 0x143b1dde7):
-//   0..55    (0x00..0x37):  56 Insignias ([equipment type] `[flag]`)
-//   56..111  (0x38..0x6f):  56 Gems ([stackable type] `[flag gem]`)
+//
+//	0..55    (0x00..0x37):  56 Insignias ([equipment type] `[flag]`)
+//	56..111  (0x38..0x6f):  56 Gems ([stackable type] `[flag gem]`)
 //
 // Space 3 — Worn Equipment Slots (0..35, 0x143b1c36f):
-//   0..11    : Avatars
-//   12..25   : Ordinary Equipment (Weapon..Earring)
-//   26 (0x1a): Worn Creature (0x14391dab7)
-//   27..29   : Worn Creature Artifacts (Red=27, Blue=28, Green=29)
-//   31 (0x1f): Worn Insignia (0x143510aee)
-//   33..35   : Worn Talismans (0x21..0x23)
+//
+//	0..11    : Avatars
+//	12..25   : Ordinary Equipment (Weapon..Earring)
+//	26 (0x1a): Worn Creature (0x14391dab7)
+//	27..29   : Worn Creature Artifacts (Red=27, Blue=28, Green=29)
+//	31 (0x1f): Worn Insignia (0x143510aee)
+//	33..35   : Worn Talismans (0x21..0x23)
 const (
 	CreatureBagCapacity   uint16 = 272 // 0x110
 	CreatureSlotStart     uint16 = 0   // 0x00..0x9f (160 slots)
@@ -67,12 +70,12 @@ var (
 		{500990173, 500990175},
 	}
 
-	// 9 [stackable type] `[creature]`, `[creature expitem]`, `[feed]`.
+	// 4 [stackable type] `[creature]`, `[feed]` (verified from DFO_unpacked.exe
+	// 0x1439af540: only enum 9 and 10 route to Space 7 slots 216..271; enum 37
+	// `[creature expitem]` routes to Space 0 Consumables 65..120).
 	us100CreatureStackableBands = [][2]uint32{
 		{24, 26},
-		{10000002, 10000003},
 		{50005523, 50005523},
-		{50051600, 50051602},
 	}
 
 	// 48 [equipment type] `[flag]` (Guild Insignias / 勋章).
@@ -255,10 +258,10 @@ func IsOrdinaryEquipmentTemplate(id uint32) bool {
 }
 
 var (
-	catalogLookupMu        sync.RWMutex
-	creatureEggLookupFn    func(uint32) uint32
-	ordinaryEquipLookupFn  func(uint32) bool
-	ordinaryEquipDurFn     func(uint32) (uint16, bool)
+	catalogLookupMu       sync.RWMutex
+	creatureEggLookupFn   func(uint32) uint32
+	ordinaryEquipLookupFn func(uint32) bool
+	ordinaryEquipDurFn    func(uint32) (uint16, bool)
 )
 
 // RegisterCreatureEggLookup registers the PVF creature-egg -> hatched-creature

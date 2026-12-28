@@ -207,3 +207,186 @@ func TestInspectMode3PacketsTownAIAndFallback(t *testing.T) {
 		t.Fatalf("expected empty Mode 3 [3 0 0] for unknown uid, got %x", unkPayload)
 	}
 }
+
+func TestCommunityPersistenceBlacklistChatAndGuildInvite(t *testing.T) {
+	w1, store, _ := setupAdventureTestEnv(t, 58, 1)
+	defer store.Close()
+	ctx := context.Background()
+	hub := newWorldHub()
+
+	w1.role.Name = "玩家一"
+	w1.role.WireID = 10
+	w1.channelCtx = [2]byte{1, 2}
+	w1.state.Position.Town = 1
+	w1.state.Position.Area = 1
+	w1.level = 95
+
+	var w1Pushed []outboundPacket
+	w1.pushPacket = func(kind byte, id uint16, payload []byte) error {
+		w1Pushed = append(w1Pushed, outboundPacket{Kind: kind, ID: id, Payload: append([]byte(nil), payload...)})
+		return nil
+	}
+
+	// Second player sharing the same store and worldHub
+	w2 := &worldSession{
+		characters: w1.characters,
+		account:    2,
+		level:      100,
+		channelCtx: [2]byte{1, 2},
+	}
+	w2.role.ID = 2002
+	w2.role.AccountID = 2
+	w2.role.Name = "玩家二"
+	w2.role.Profession = 1
+	w2.role.WireID = 20
+	w2.state.Position.Town = 1
+	w2.state.Position.Area = 1
+
+	var w2Pushed []outboundPacket
+	w2.pushPacket = func(kind byte, id uint16, payload []byte) error {
+		w2Pushed = append(w2Pushed, outboundPacket{Kind: kind, ID: id, Payload: append([]byte(nil), payload...)})
+		return nil
+	}
+
+	hub.Register(w1)
+	hub.Register(w2)
+
+	// 1. Self-add friend refused (code 4)
+	var selfReq []byte
+	selfReq = append(selfReq, byte(w1.role.WireID), byte(w1.role.WireID>>8), 1)
+	selfReq = addSocialTestWireStr(selfReq, w1.role.Name)
+	selfPkts, err := w1.handleFriendAdd(selfReq)
+	if err != nil || len(selfPkts) != 1 || selfPkts[0].Payload[0] != 0 || binary.LittleEndian.Uint16(selfPkts[0].Payload[1:3]) != protocol.FriendErrGeneric {
+		t.Fatalf("self friend add unexpected: %+v err=%v", selfPkts, err)
+	}
+
+	// 2. Non-existent friend refused (code 7)
+	var missReq []byte
+	missReq = append(missReq, 0, 0, 1)
+	missReq = addSocialTestWireStr(missReq, "不存在的角色")
+	missPkts, err := w1.handleFriendAdd(missReq)
+	if err != nil || len(missPkts) != 1 || missPkts[0].Payload[0] != 0 || binary.LittleEndian.Uint16(missPkts[0].Payload[1:3]) != protocol.FriendErrNotFound {
+		t.Fatalf("missing friend add unexpected: %+v err=%v", missPkts, err)
+	}
+
+	// 3. Add real online player w2 -> OK + NOTI 273 subType=1; duplicate refused (code 21)
+	var addW2 []byte
+	addW2 = append(addW2, byte(w2.role.WireID), byte(w2.role.WireID>>8), 1)
+	addW2 = addSocialTestWireStr(addW2, w2.role.Name)
+	addPkts, err := w1.handleFriendAdd(addW2)
+	if err != nil || len(addPkts) != 2 || addPkts[0].Payload[0] != 1 || addPkts[1].ID != protocol.NotiFriendList {
+		t.Fatalf("add real friend unexpected: %+v err=%v", addPkts, err)
+	}
+	dupPkts, err := w1.handleFriendAdd(addW2)
+	if err != nil || len(dupPkts) != 1 || dupPkts[0].Payload[0] != 0 || binary.LittleEndian.Uint16(dupPkts[0].Payload[1:3]) != protocol.FriendErrDuplicate {
+		t.Fatalf("dup friend add unexpected: %+v err=%v", dupPkts, err)
+	}
+
+	// 4. Town entry restores persisted friends & pushes NOTI 273 subType=1
+	entryPkts := w1.socialEntryPackets(ctx)
+	if len(entryPkts) != 1 || entryPkts[0].ID != protocol.NotiFriendList {
+		t.Fatalf("socialEntryPackets unexpected: %+v", entryPkts)
+	}
+
+	// 5. Cross-session 1v1 chat (0x26) delivers Chinese UTF-8 cleanly
+	w2Pushed = nil
+	var oneOnOne []byte
+	oneOnOne = append(oneOnOne, protocol.ChatTypeOneOnOne, byte(w2.role.WireID), byte(w2.role.WireID>>8), 0, 0, 0, 0)
+	oneOnOne = addSocialTestWireStr(oneOnOne, "你好，组队刷深渊")
+	oneOnOne = addSocialTestWireStr(oneOnOne, w2.role.Name)
+	oneOnOne = append(oneOnOne, 1)
+	if _, err := w1.handleChat(oneOnOne); err != nil {
+		t.Fatalf("handleChat 1v1: %v", err)
+	}
+	if len(w2Pushed) != 1 || w2Pushed[0].ID != protocol.NotiChat || !bytes.Contains(w2Pushed[0].Payload, []byte("你好，组队刷深渊")) {
+		t.Fatalf("1v1 chat not delivered with UTF-8: %+v", w2Pushed)
+	}
+
+	// 6. Guild chat refused when sender is not in a guild
+	var gChat []byte
+	gChat = append(gChat, protocol.ChatTypeGuild, 0, 0, 0, 0, 0, 0)
+	gChat = addSocialTestWireStr(gChat, "guild hi")
+	gChat = addSocialTestWireStr(gChat, "")
+	gChat = append(gChat, 1)
+	gPkts, err := w1.handleChat(gChat)
+	if err != nil || len(gPkts) != 1 || gPkts[0].ID != protocol.CmdChat {
+		t.Fatalf("expected guild chat refused when not in guild, got %+v err=%v", gPkts, err)
+	}
+
+	// 7. Blacklist add -> CMD 120 list -> blocks 1v1 & general chat -> CMD 119 remove
+	var blAdd []byte
+	blAdd = addSocialTestWireStr(blAdd, w1.role.Name)
+	blAdd = append(blAdd, 1)
+	blAdd = addSocialTestWireStr(blAdd, "刷屏")
+	if pkts, err := w2.handleBlacklistAdd(blAdd); err != nil || len(pkts) != 1 || pkts[0].Payload[0] != 1 {
+		t.Fatalf("w2 blacklist add unexpected: %+v err=%v", pkts, err)
+	}
+	blList, err := w2.handleBlacklistList(nil)
+	if err != nil || len(blList) != 1 || blList[0].ID != protocol.CmdBlacklistList || binary.LittleEndian.Uint16(blList[0].Payload[1:3]) != 1 {
+		t.Fatalf("CMD 120 unexpected: %+v err=%v", blList, err)
+	}
+	w2Pushed = nil
+	if _, err := w1.handleChat(oneOnOne); err != nil {
+		t.Fatalf("handleChat blocked 1v1: %v", err)
+	}
+	if len(w2Pushed) != 0 {
+		t.Fatalf("expected blacklisted 1v1 chat blocked, got %+v", w2Pushed)
+	}
+	var blRm []byte
+	blRm = addSocialTestWireStr(blRm, w1.role.Name)
+	blRm = append(blRm, 1)
+	blRm = addSocialTestWireStr(blRm, "")
+	rmBLPkts, err := w2.handleBlacklistRemove(blRm)
+	if err != nil || len(rmBLPkts) != 1 || rmBLPkts[0].ID != protocol.CmdBlacklistRemove || binary.LittleEndian.Uint32(rmBLPkts[0].Payload[1:5]) != 1 {
+		t.Fatalf("CMD 119 unexpected: %+v err=%v", rmBLPkts, err)
+	}
+
+	// 8. Real online player Guild Invite (CMD 151 -> NOTI 147 -> CMD 152 accept -> join + broadcast)
+	g, err := store.CreateGuild(ctx, w1.currentGuildMemberSnapshot(), "测试公会", "欢迎加入")
+	if err != nil {
+		t.Fatalf("CreateGuild: %v", err)
+	}
+	w2Pushed = nil
+	invReq := addSocialTestWireStr([]byte{1}, w2.role.Name)
+	invPkts, err := w1.handleGuildCommand(protocol.CmdCallGuildInvite, invReq)
+	if err != nil || len(invPkts) != 1 || invPkts[0].Payload[0] != 1 {
+		t.Fatalf("CMD 151 real player invite unexpected: %+v err=%v", invPkts, err)
+	}
+	if len(w2Pushed) != 1 || w2Pushed[0].ID != protocol.NotiCallGuildInviteToInvited {
+		t.Fatalf("expected NOTI 147 pushed to w2, got %+v", w2Pushed)
+	}
+	w1Pushed = nil
+	repPkts, err := w2.handleGuildCommand(protocol.CmdReplyGuildInvite, []byte{1})
+	if err != nil || len(repPkts) < 2 || repPkts[0].ID != protocol.CmdReplyGuildInvite || repPkts[1].ID != protocol.NotiGuildEnter {
+		t.Fatalf("CMD 152 accept unexpected: %+v err=%v", repPkts, err)
+	}
+	if joinedG, _, ok, _ := store.GetGuildByChar(ctx, w2.role.ID); !ok || joinedG.ID != g.ID {
+		t.Fatalf("expected w2 joined guild %d, ok=%v", g.ID, ok)
+	}
+	if len(w1Pushed) == 0 || w1Pushed[0].ID != protocol.NotiGuildEnter {
+		t.Fatalf("expected NOTI 58 broadcast to w1, got %+v", w1Pushed)
+	}
+
+	// 9. Disconnect notifies online friends (NOTI 273 online=0) and guild peers (NOTI 64 online=0)
+	w1Pushed = nil
+	w2.onSocialDisconnect(ctx)
+	var sawFriendOffline, sawGuildOffline bool
+	for _, pkt := range w1Pushed {
+		if pkt.ID == protocol.NotiFriendList {
+			sawFriendOffline = true
+		}
+		if pkt.ID == protocol.NotiGuildMemberLoginOut && len(pkt.Payload) > 0 && pkt.Payload[0] == 0 {
+			sawGuildOffline = true
+		}
+	}
+	if !sawFriendOffline || !sawGuildOffline {
+		t.Fatalf("disconnect notifications missing: friend=%v guild=%v pushed=%+v", sawFriendOffline, sawGuildOffline, w1Pushed)
+	}
+
+	// 10. Remove friend (CMD 291) -> ACK 291 + NOTI 273 subType=2
+	fRmReq := addSocialTestWireStr([]byte{1}, w2.role.Name)
+	fRmPkts, err := w1.handleFriendRemove(fRmReq)
+	if err != nil || len(fRmPkts) != 2 || fRmPkts[0].ID != protocol.CmdFriendRemove || fRmPkts[1].ID != protocol.NotiFriendList || binary.LittleEndian.Uint32(fRmPkts[1].Payload[0:4]) != 2 {
+		t.Fatalf("CMD 291 unexpected: %+v err=%v", fRmPkts, err)
+	}
+}

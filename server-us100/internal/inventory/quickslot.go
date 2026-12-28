@@ -58,7 +58,7 @@ func (b Bag) MoveStackableWithLimit(rules BagRules, from, to uint16, template, c
 			return b, 0, fmt.Errorf("destination slot holds equipment")
 		}
 	}
-	if !rules.Quick(to) && !returnsHome(rules, from, to) {
+	if !canPlaceStackAt(rules, b.Items[source].Template, from, to) {
 		return b, 0, fmt.Errorf("destination slot is outside the belt and the item's own range")
 	}
 	moved := append([]BagItem(nil), b.Items...)
@@ -69,7 +69,10 @@ func (b Bag) MoveStackableWithLimit(rules BagRules, from, to uint16, template, c
 	if target >= 0 && moved[target].Template == moved[source].Template && moved[target].Upgrade == moved[source].Upgrade {
 		limit := stackLimit
 		if limit == 0 {
-			if rules.IsMaterialSlot(to) || rules.IsMaterialSlot(from) {
+			cat, explicitLim, known := ResolveStackableCategory(rules, nil, moved[source].Template)
+			if known {
+				limit = EffectiveStackLimit(rules, cat, explicitLim)
+			} else if rules.IsMaterialSlot(to) || rules.IsMaterialSlot(from) {
 				limit = DefaultMaterialStackLimit
 			} else {
 				limit = rules.MissingStackLimit
@@ -111,6 +114,9 @@ func (b Bag) MoveStackableWithLimit(rules BagRules, from, to uint16, template, c
 		b.Items = moved
 		return b, reqCount, nil
 	}
+	if target >= 0 && !canPlaceStackAt(rules, moved[target].Template, to, from) {
+		return b, 0, fmt.Errorf("swap destination slot does not accept target item")
+	}
 	moved[source].Slot = to
 	if target >= 0 {
 		moved[target].Slot = from
@@ -119,13 +125,33 @@ func (b Bag) MoveStackableWithLimit(rules BagRules, from, to uint16, template, c
 	return b, moved[source].Amount, nil
 }
 
+// isQuickSlotEligible reports whether template tpl may be placed on the
+// quick-use belt (slots 3..8). Only Consumables ([throw] and aliases) belong
+// on the belt; known Materials, Profession items, Quest items, and Emblems are
+// strictly refused.
+func isQuickSlotEligible(rules BagRules, tpl uint32, from uint16) bool {
+	if cat, _, known := ResolveStackableCategory(rules, nil, tpl); known {
+		return cat == "[throw]"
+	}
+	if consRng, ok := rules.Slots["[throw]"]; ok && consRng[0] > 0 && from >= consRng[0] && from <= consRng[1] {
+		return true
+	}
+	return rules.Quick(from)
+}
+
+func canPlaceStackAt(rules BagRules, tpl uint32, from, to uint16) bool {
+	if rules.Quick(to) {
+		return isQuickSlotEligible(rules, tpl, from)
+	}
+	return returnsHome(rules, tpl, from, to)
+}
+
 // returnsHome reports whether a move that is not onto the belt stays inside
-// the type range the stack already sits in - or, for a stack coming back off
-// the belt, lands in one of the type ranges at all. The belt is outside every
-// type range, so a stack on it has no range of its own to compare against;
-// what keeps that case honest is that the stack has to have been placed there
-// from a legal slot in the first place.
-func returnsHome(rules BagRules, from, to uint16) bool {
+// the type range the stack already sits in — or, for a stack coming back off
+// the belt, lands in the stack's own home tab (Consumables for [throw] or
+// unknown synthetic test items, or the resolved PVF tab if a legacy misplaced
+// item is being dragged off the belt).
+func returnsHome(rules BagRules, tpl uint32, from, to uint16) bool {
 	for _, v := range rules.Slots {
 		if from >= v[0] && from <= v[1] {
 			return to >= v[0] && to <= v[1]
@@ -134,10 +160,14 @@ func returnsHome(rules BagRules, from, to uint16) bool {
 	if !rules.Quick(from) {
 		return false
 	}
-	for _, v := range rules.Slots {
-		if to >= v[0] && to <= v[1] {
-			return true
+	if cat, _, known := ResolveStackableCategory(rules, nil, tpl); known {
+		if rng, ok := rules.Slots[cat]; ok && rng[0] > 0 {
+			return to >= rng[0] && to <= rng[1]
 		}
+		return false
+	}
+	if consRng, ok := rules.Slots["[throw]"]; ok && consRng[0] > 0 {
+		return to >= consRng[0] && to <= consRng[1]
 	}
 	return false
 }

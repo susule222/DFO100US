@@ -252,6 +252,23 @@ func (w *worldSession) guildCargoRows(g storage.Guild) [][protocol.CurrentItemRe
 	return rows
 }
 
+func (w *worldSession) broadcastGuildPeers(g storage.Guild, pkts []outboundPacket) {
+	if w == nil || w.hub == nil || len(pkts) == 0 {
+		return
+	}
+	memberChars := make(map[int64]bool, len(g.Members))
+	for _, gm := range g.Members {
+		if !gm.IsAI && gm.CharID > 0 {
+			memberChars[gm.CharID] = true
+		}
+	}
+	for _, peer := range w.hub.AllOnlinePeers(w) {
+		if memberChars[peer.role.ID] {
+			w.hub.pushPackets(peer, pkts)
+		}
+	}
+}
+
 func (w *worldSession) guildEntryPackets() []outboundPacket {
 	st := w.guildStore()
 	if st == nil || w.role.ID == 0 {
@@ -262,6 +279,12 @@ func (w *worldSession) guildEntryPackets() []outboundPacket {
 	snap := w.currentGuildMemberSnapshot()
 	day := time.Now().Format("2006-01-02")
 	if g, m, ok, err := st.UpdateMemberSnapshot(ctx, w.role.ID, snap.Name, snap.Job, snap.GrowType, snap.SecGrow, snap.Level, true, day); err == nil && ok {
+		w.broadcastGuildPeers(g, []outboundPacket{{
+			Name:    "guild_member_login_noti",
+			Kind:    0,
+			ID:      protocol.NotiGuildMemberLoginOut,
+			Payload: protocol.EncodeGuildMemberLoginOutNoti(1, w.socialServerID(), byte(w.socialChannelID()), 0, w.role.Name),
+		}})
 		out := w.guildStatusPackets(g, m)
 		if len(g.RecentChat) > 0 {
 			out = append(out, outboundPacket{Name: "guild_prev_chat_noti", Kind: 0, ID: protocol.NotiPrevGuildChat, Payload: protocol.EncodePrevGuildChatNoti(g.RecentChat)})
@@ -277,6 +300,23 @@ func (w *worldSession) guildEntryPackets() []outboundPacket {
 		}}
 	}
 	return nil
+}
+
+func (w *worldSession) onGuildDisconnect(ctx context.Context) {
+	st := w.guildStore()
+	if st == nil || w.role.ID == 0 {
+		return
+	}
+	snap := w.currentGuildMemberSnapshot()
+	day := time.Now().Format("2006-01-02")
+	if g, _, ok, err := st.UpdateMemberSnapshot(ctx, w.role.ID, snap.Name, snap.Job, snap.GrowType, snap.SecGrow, snap.Level, false, day); err == nil && ok {
+		w.broadcastGuildPeers(g, []outboundPacket{{
+			Name:    "guild_member_logout_noti",
+			Kind:    0,
+			ID:      protocol.NotiGuildMemberLoginOut,
+			Payload: protocol.EncodeGuildMemberLoginOutNoti(0, w.socialServerID(), byte(w.socialChannelID()), 0, w.role.Name),
+		}})
+	}
 }
 
 func (w *worldSession) onGuildDungeonClear(ctx context.Context) []outboundPacket {
@@ -323,20 +363,22 @@ func (w *worldSession) onGuildChatMessage(srvID byte, message string) []outbound
 		}
 		if echo, err := protocol.EncodeChatNoti(protocol.ChatTypeGuild, w.role.WireID, srvID, message, w.role.Name); err == nil {
 			for _, peer := range w.hub.AllOnlinePeers(w) {
-				if memberChars[peer.role.ID] {
+				if memberChars[peer.role.ID] && !w.isBlacklistedBy(peer, w.role.Name) {
 					w.hub.pushPackets(peer, []outboundPacket{{Name: "chat_peer_guild", Kind: 0, ID: protocol.NotiChat, Payload: echo}})
 				}
 			}
 		}
 	}
 	if aiReply != nil {
-		replyText := fmt.Sprintf("Roger that! (%s Lv.%d)", aiReply.Name, aiReply.Level)
+		replyText := fmt.Sprintf("收到！(%s Lv.%d)", aiReply.Name, aiReply.Level)
 		low := strings.ToLower(strings.TrimSpace(message))
 		switch {
-		case strings.Contains(low, "hi") || strings.Contains(low, "hello") || strings.Contains(low, "hey"):
-			replyText = fmt.Sprintf("Hey %s! Welcome to %s.", w.role.Name, g.Name)
-		case strings.Contains(low, "dungeon") || strings.Contains(low, "party") || strings.Contains(low, "run"):
-			replyText = "Count me in for the next dungeon run!"
+		case strings.Contains(low, "hi") || strings.Contains(low, "hello") || strings.Contains(low, "hey") ||
+			strings.Contains(low, "你好") || strings.Contains(low, "哈喽") || strings.Contains(low, "在吗"):
+			replyText = fmt.Sprintf("欢迎 %s 来到 %s！", w.role.Name, g.Name)
+		case strings.Contains(low, "dungeon") || strings.Contains(low, "party") || strings.Contains(low, "run") ||
+			strings.Contains(low, "组队") || strings.Contains(low, "刷图") || strings.Contains(low, "打团") || strings.Contains(low, "副本"):
+			replyText = "算我一个，随时可以开图！"
 		}
 		g.RecentChat = append(g.RecentChat, fmt.Sprintf("[%s] %s", aiReply.Name, replyText))
 		actorID := uint16(30000 + (uint32(aiReply.CharID) & 0x0fff))
@@ -626,9 +668,11 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 				return []outboundPacket{{Name: "guild_join_fail", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 			}
 			_, m := joined.FindMember(w.role.ID)
+			enterNoti := outboundPacket{Name: "guild_enter_noti", Kind: 0, ID: protocol.NotiGuildEnter, Payload: protocol.EncodeGuildEnterNoti(joined.ID, uint32(w.role.ID), joined.Name, w.role.Name)}
+			w.broadcastGuildPeers(joined, []outboundPacket{enterNoti})
 			out := []outboundPacket{
 				{Name: "guild_join_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeRequestJoinGuildAck(joined.ID, joined.Name, joined.MasterName(), uint32(joined.Level), joined.JoinMode)},
-				{Name: "guild_enter_noti", Kind: 0, ID: protocol.NotiGuildEnter, Payload: protocol.EncodeGuildEnterNoti(joined.ID, uint32(w.role.ID), joined.Name, w.role.Name)},
+				enterNoti,
 			}
 			out = append(out, w.guildUserInfoRefreshPacket()...)
 			if m != nil {
@@ -738,9 +782,22 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 				Online:    req.Online,
 			})
 			if err == nil {
+				enterNoti := outboundPacket{Name: "guild_enter_noti", Kind: 0, ID: protocol.NotiGuildEnter, Payload: protocol.EncodeGuildEnterNoti(joined.ID, uint32(charID), joined.Name, req.CharName)}
+				w.broadcastGuildPeers(joined, []outboundPacket{enterNoti})
+				if w.hub != nil {
+					if target := w.hub.LookupByCharID(charID); target != nil && target != w {
+						var tpkts []outboundPacket
+						tpkts = append(tpkts, enterNoti)
+						tpkts = append(tpkts, target.guildUserInfoRefreshPacket()...)
+						if _, tm := joined.FindMember(charID); tm != nil {
+							tpkts = append(tpkts, target.guildStatusPackets(joined, *tm)...)
+						}
+						w.hub.pushPackets(target, tpkts)
+					}
+				}
 				return []outboundPacket{
 					{Name: "guild_approve_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeApproveJoinGuildAck(uint32(charID), srvID)},
-					{Name: "guild_enter_noti", Kind: 0, ID: protocol.NotiGuildEnter, Payload: protocol.EncodeGuildEnterNoti(joined.ID, uint32(charID), joined.Name, req.CharName)},
+					enterNoti,
 				}, nil
 			}
 		}
@@ -776,6 +833,31 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if !ok {
 			return []outboundPacket{{Name: "guild_invite_noguild", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
+		// 1. Real online player invite via worldHub + NOTI 147
+		if target := w.worldHub().LookupByName(targetName); target != nil && target != w {
+			if w.isBlacklistedBy(target, w.role.Name) {
+				return []outboundPacket{{Name: "guild_invite_blocked", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+			}
+			if _, _, inGuild, _ := st.GetGuildByChar(ctx, target.role.ID); inGuild {
+				return []outboundPacket{{Name: "guild_invite_already", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x03)}}, nil
+			}
+			w.worldHub().SetPendingGuildInvite(target.role.ID, pendingGuildInvite{
+				GuildID:      g.ID,
+				CallerCharID: w.role.ID,
+				CallerActor:  w.role.WireID,
+				CallerName:   w.role.Name,
+			})
+			clubName := w.accountClubName(w.account, w.role.Name)
+			noti147 := protocol.EncodeCallGuildInviteNoti(g.ID, g.Name, w.role.Name, g.PromoteMsg, uint16(len(g.Members)), uint32(w.role.ID), clubName, uint32(g.Level), g.Mark)
+			w.worldHub().pushPackets(target, []outboundPacket{{
+				Name:    "guild_invite_noti",
+				Kind:    0,
+				ID:      protocol.NotiCallGuildInviteToInvited,
+				Payload: noti147,
+			}})
+			return []outboundPacket{{Name: "guild_invite_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
+		}
+		// 2. Town AI fallback
 		ai, aiOK := w.lookupTownAIByName(targetName)
 		if !aiOK || ai == nil {
 			return []outboundPacket{{Name: "guild_invite_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
@@ -797,18 +879,43 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 				g = joined
 			}
 		}
+		enterNoti := outboundPacket{Name: "guild_enter_noti", Kind: 0, ID: protocol.NotiGuildEnter, Payload: protocol.EncodeGuildEnterNoti(g.ID, uint32(aiCharID), g.Name, ai.Name)}
+		w.broadcastGuildPeers(g, []outboundPacket{enterNoti})
 		out := []outboundPacket{
 			{Name: "guild_invite_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
-			{Name: "guild_enter_noti", Kind: 0, ID: protocol.NotiGuildEnter, Payload: protocol.EncodeGuildEnterNoti(g.ID, uint32(aiCharID), g.Name, ai.Name)},
+			enterNoti,
 			{Name: "guild_member_info_noti", Kind: 0, ID: protocol.NotiGuildMemberInfo, Payload: protocol.EncodeGuildMemberInfoNoti(m.Grade)},
 		}
-		if msg, merr := protocol.EncodeChatNoti(protocol.ChatTypeGuild, ai.ActorID, w.socialServerID(), fmt.Sprintf("Thanks for inviting me to %s!", g.Name), ai.Name); merr == nil {
+		if msg, merr := protocol.EncodeChatNoti(protocol.ChatTypeGuild, ai.ActorID, w.socialServerID(), fmt.Sprintf("感谢邀请我加入 %s！", g.Name), ai.Name); merr == nil {
 			out = append(out, outboundPacket{Name: "guild_invite_ai_greet", Kind: 0, ID: protocol.NotiChat, Payload: msg})
 		}
 		return out, nil
 
 	case protocol.CmdReplyGuildInvite:
-		return []outboundPacket{{Name: "guild_reply_invite_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
+		inv, ok := w.worldHub().TakePendingGuildInvite(w.role.ID)
+		if !ok {
+			return []outboundPacket{{Name: "guild_reply_invite_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
+		}
+		if len(p) > 0 && p[0] == 0 {
+			return []outboundPacket{{Name: "guild_reply_invite_decline", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
+		}
+		snap := w.currentGuildMemberSnapshot()
+		snap.Grade = 4
+		joined, err := st.JoinGuild(ctx, inv.GuildID, snap)
+		if err != nil {
+			return []outboundPacket{{Name: "guild_reply_invite_fail", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		enterNoti := outboundPacket{Name: "guild_enter_noti", Kind: 0, ID: protocol.NotiGuildEnter, Payload: protocol.EncodeGuildEnterNoti(joined.ID, uint32(w.role.ID), joined.Name, w.role.Name)}
+		w.broadcastGuildPeers(joined, []outboundPacket{enterNoti})
+		out := []outboundPacket{
+			{Name: "guild_reply_invite_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
+			enterNoti,
+		}
+		out = append(out, w.guildUserInfoRefreshPacket()...)
+		if _, m := joined.FindMember(w.role.ID); m != nil {
+			out = append(out, w.guildStatusPackets(joined, *m)...)
+		}
+		return out, nil
 
 	// --- Member lists & grades ---
 	case protocol.CmdGuildAllMemberList, protocol.CmdGuildAllMemberListNext, protocol.CmdGuildMemberList, protocol.CmdGuildMemberListNext, protocol.CmdCallMemberList:
@@ -940,9 +1047,11 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		}
 		g.Notice = strings.TrimSpace(notice)
 		_ = st.SaveGuild(ctx, g)
+		noticeNoti := outboundPacket{Name: "guild_notice_noti", Kind: 0, ID: protocol.NotiGuildMessageToMember, Payload: protocol.EncodeGuildNoticeNoti(g.Notice)}
+		w.broadcastGuildPeers(g, []outboundPacket{noticeNoti})
 		return []outboundPacket{
 			{Name: "guild_notice_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
-			{Name: "guild_notice_noti", Kind: 0, ID: protocol.NotiGuildMessageToMember, Payload: protocol.EncodeGuildNoticeNoti(g.Notice)},
+			noticeNoti,
 			{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, m.Grade))},
 		}, nil
 
@@ -1162,17 +1271,28 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		}
 		guildName := g.Name
 		guildID := g.ID
-		_, _, _, err := st.LeaveGuild(ctx, guildID, targetID)
+		updatedGuild, _, _, err := st.LeaveGuild(ctx, guildID, targetID)
 		if err != nil {
 			return []outboundPacket{{Name: "guild_secede_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
+		secedeNoti := outboundPacket{Name: "guild_secede_noti", Kind: 0, ID: protocol.NotiGuildSecede, Payload: protocol.EncodeGuildSecedeNoti(guildID, uint32(targetID), reason, guildName, targetName)}
+		w.broadcastGuildPeers(updatedGuild, []outboundPacket{secedeNoti})
 		out := []outboundPacket{
 			{Name: "guild_secede_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeGuildSecedeAck(reason, guildName, w.socialServerID(), targetName)},
-			{Name: "guild_secede_noti", Kind: 0, ID: protocol.NotiGuildSecede, Payload: protocol.EncodeGuildSecedeNoti(guildID, uint32(targetID), reason, guildName, targetName)},
+			secedeNoti,
 		}
 		if targetID == w.role.ID {
 			out = append(out, outboundPacket{Name: "guild_secede_user_noti", Kind: 0, ID: protocol.NotiGuildSecedeToUser, Payload: protocol.GuildAckOK()})
 			out = append(out, w.guildUserInfoRefreshPacket()...)
+		} else if w.hub != nil {
+			if kicked := w.hub.LookupByCharID(targetID); kicked != nil && kicked != w {
+				kpkts := []outboundPacket{
+					secedeNoti,
+					{Name: "guild_secede_user_noti", Kind: 0, ID: protocol.NotiGuildSecedeToUser, Payload: protocol.GuildAckOK()},
+				}
+				kpkts = append(kpkts, kicked.guildUserInfoRefreshPacket()...)
+				w.hub.pushPackets(kicked, kpkts)
+			}
 		}
 		return out, nil
 

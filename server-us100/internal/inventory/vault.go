@@ -359,12 +359,19 @@ func (s *VaultService) AccountVaultRestorePayload(ctx context.Context, account i
 	return protocol.US224AccountVaultRestore(av.Slots, av.Gold, VaultRows(items))
 }
 
-func bagSlotAcceptsItem(rules BagRules, slot uint16, item VaultItem) bool {
+func bagSlotAcceptsItem(rules BagRules, cat *catalog.LootCatalog, slot uint16, item VaultItem) bool {
 	if slot == GoldSlot || slot == LifeTokenSlot || slot == MedalSlot {
 		return false
 	}
 	if item.isEquip() {
 		return rules.EquipmentSlots[0] > 0 && slot >= rules.EquipmentSlots[0] && slot <= rules.EquipmentSlots[1]
+	}
+	if category, _, known := ResolveStackableCategory(rules, cat, item.Template); known {
+		if rules.Quick(slot) {
+			return category == "[throw]"
+		}
+		rng, ok := rules.Slots[category]
+		return ok && rng[0] > 0 && slot >= rng[0] && slot <= rng[1]
 	}
 	if rules.Quick(slot) {
 		return true
@@ -584,7 +591,7 @@ func (s *VaultService) MoveItem(
 			}
 			writeSlot := func(space byte, slot uint16, item *VaultItem) error {
 				if space == 0 {
-					if item != nil && !bagSlotAcceptsItem(rules, slot, *item) {
+					if item != nil && !bagSlotAcceptsItem(rules, s.Catalog, slot, *item) {
 						return fmt.Errorf("bag slot %d does not accept template %d", slot, item.Template)
 					}
 					setBagSpace0Item(&b, slot, item)
@@ -699,16 +706,9 @@ func (s *VaultService) MoveItem(
 					// Merge same stackable template up to stack limit.
 					effLimit := stackLimit
 					hasCatalogLimit := false
-					if s.Catalog != nil {
-						if item, ok := s.Catalog.Items[fromItem.Template]; ok && item.Kind == "stackable" {
-							if item.StackLimit > 0 {
-								effLimit = item.StackLimit
-								hasCatalogLimit = true
-							} else if IsMaterialCategory(item.StackableType) {
-								effLimit = rules.DefaultStackLimitForCategory(item.StackableType)
-								hasCatalogLimit = true
-							}
-						}
+					if cat, explicitLim, known := ResolveStackableCategory(rules, s.Catalog, fromItem.Template); known {
+						effLimit = EffectiveStackLimit(rules, cat, explicitLim)
+						hasCatalogLimit = true
 					}
 					if !hasCatalogLimit && ((toList == 0 && rules.IsMaterialSlot(toSlot)) || (fromList == 0 && rules.IsMaterialSlot(fromSlot))) {
 						if DefaultMaterialStackLimit > effLimit {

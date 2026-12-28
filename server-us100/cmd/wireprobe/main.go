@@ -1627,6 +1627,11 @@ func main() {
 			worldState.summerMailboxCandidate = worldState.legacyBatchPreview && legacyPreviewPolicy.SummerAttendance.Enabled
 			worldState.legacyPassMailFlows = legacyPassMailFlows
 			defer func() {
+				if worldState.role.ID != 0 {
+					disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					worldState.onSocialDisconnect(disconnectCtx)
+					disconnectCancel()
+				}
 				globalWorldHub().Unregister(worldState)
 				globalPartyP2P().RemoveSession(worldState)
 				if worldState.role.ID != 0 {
@@ -1925,7 +1930,7 @@ func main() {
 			openPackage := frame.Type == 1 && frame.ID == 510
 			shopBuy := frame.Type == 1 && frame.ID == 64
 			adventureCmd := frame.Type == 1 && isAdventureCommand(frame.ID)
-			auctionCmd := frame.Type == 1 && (protocol.IsAuctionCommand(frame.ID) || (*townAuctionPilot && townAuctionMailboxCommand(frame.ID)))
+			auctionCmd := frame.Type == 1 && protocol.IsAuctionCommand(frame.ID)
 			auctionUIUsage := frame.Type == 1 && frame.ID == 585 && *townAuctionPilot
 			generalPreference := frame.Type == 1 && frame.ID == 197
 			openDanji := frame.Type == 1 && frame.ID == 2052
@@ -2247,20 +2252,23 @@ func main() {
 				}
 				continue
 			}
-			if frame.Type == 1 && (frame.ID == protocol.CmdMailboxReceive || frame.ID == protocol.CmdMailboxOpen || frame.ID == protocol.CmdMailboxAttachments) &&
-				worldState.legacyMailboxEnabled() {
-				if !verified || !bootstrapped || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+			if frame.Type == 1 && (frame.ID == protocol.CmdMailSendSingle || frame.ID == protocol.CmdMailboxReceive || frame.ID == protocol.CmdMailboxOpen || frame.ID == protocol.CmdMailboxStateChange || frame.ID == protocol.CmdMailSendMulti) {
+				if !verified || !bootstrapped || selectedCharacterID == 0 || worldState == nil || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					event(map[string]any{"kind": "live_mailbox_refused", "id": frame.ID, "reason": "unverified or no active character"})
+					ref := mailRefusalPacket(frame.ID, fmt.Errorf("no active character"))
+					if sendPayload(ref.Kind, ref.ID, ref.Payload) != nil {
+						return
+					}
 					continue
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				plan, err := worldState.handleLegacyPreviewMailbox(ctx, frame.ID, plaintext, time.Now())
+				plan, err := worldState.handleLiveMailbox(ctx, frame.ID, plaintext, time.Now())
 				cancel()
 				if err != nil {
-					event(map[string]any{"kind": "legacy_preview_mailbox_refused", "id": frame.ID, "reason": err.Error()})
-					if frame.ID == protocol.CmdMailboxReceive {
-						if sendPayload(1, protocol.CmdMailboxReceive, protocol.MailboxReceiveRefused(1)) != nil {
-							return
-						}
+					event(map[string]any{"kind": "live_mailbox_refused", "id": frame.ID, "character_id": selectedCharacterID, "code": mailErrCode(err), "reason": err.Error()})
+					ref := mailRefusalPacket(frame.ID, err)
+					if sendPayload(ref.Kind, ref.ID, ref.Payload) != nil {
+						return
 					}
 					continue
 				}
@@ -4662,7 +4670,7 @@ func main() {
 				}
 				continue
 			}
-			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdChat || frame.ID == protocol.CmdSocialOp || frame.ID == protocol.CmdBlacklistAdd || frame.ID == protocol.CmdMailSend || frame.ID == protocol.CmdPvPRecord || frame.ID == protocol.CmdFriendAdd || frame.ID == protocol.CmdExplorerClubInfo || frame.ID == protocol.CmdClubFriendAdd) {
+			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdChat || frame.ID == protocol.CmdSocialOp || frame.ID == protocol.CmdBlacklistAdd || frame.ID == protocol.CmdBlacklistRemove || frame.ID == protocol.CmdBlacklistList || frame.ID == protocol.CmdMailSend || frame.ID == protocol.CmdFriendAdd || frame.ID == protocol.CmdFriendRemove || frame.ID == protocol.CmdExplorerClubInfo || frame.ID == protocol.CmdClubFriendAdd) {
 				if worldState.role.ID == 0 {
 					continue
 				}
@@ -4679,12 +4687,16 @@ func main() {
 					out, err = worldState.handleSocialOp(plaintext)
 				case protocol.CmdBlacklistAdd:
 					out, err = worldState.handleBlacklistAdd(plaintext)
+				case protocol.CmdBlacklistRemove:
+					out, err = worldState.handleBlacklistRemove(plaintext)
+				case protocol.CmdBlacklistList:
+					out, err = worldState.handleBlacklistList(plaintext)
 				case protocol.CmdMailSend:
 					out, err = worldState.handleMailSend(plaintext)
-				case protocol.CmdPvPRecord:
-					out, err = worldState.handlePvPRecord(plaintext)
 				case protocol.CmdFriendAdd:
 					out, err = worldState.handleFriendAdd(plaintext)
+				case protocol.CmdFriendRemove:
+					out, err = worldState.handleFriendRemove(plaintext)
 				case protocol.CmdExplorerClubInfo:
 					out, err = worldState.handleExplorerClubInfo(plaintext)
 				case protocol.CmdClubFriendAdd:
@@ -5702,6 +5714,7 @@ func main() {
 				packets = append(packets, statusRecalcPacket("adventure_entry_status_recalculated"))
 				if worldState != nil {
 					packets = append(packets, worldState.guildEntryPackets()...)
+					packets = append(packets, worldState.socialEntryPackets(context.Background())...)
 				}
 				if characters != nil && characters.Store != nil {
 					packets = append(packets, npcFavorPacketsOnEntry(characters.Store, developmentAccount, role.ID, time.Now())...)

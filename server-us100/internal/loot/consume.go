@@ -52,7 +52,7 @@ func (s *Service) ConsumeWithKey(ctx context.Context, role storage.Character, r 
 			if e != nil {
 				return nil, nil, e
 			}
-			b, remaining, e := b.Consume(s.Catalog, r.Slot, r.Template)
+			b, remaining, e := b.ConsumeUsable(s.Catalog, r.Slot, r.Template)
 			if e != nil {
 				return nil, nil, e
 			}

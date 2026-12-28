@@ -17,8 +17,10 @@
   "missing_stack_limit": 1000,
   "slot_aliases": {
     "[achievement item]": "[throw]",
+    "[achievements item]": "[throw]",
     "[apc legacy]": "[throw]",
     "[auto enchant]": "[throw]",
+    "[auto use special buff]": "[throw]",
     "[booster]": "[throw]",
     "[booster random]": "[throw]",
     "[booster selection]": "[throw]",
@@ -26,6 +28,7 @@
     "[cera package]": "[throw]",
     "[contract]": "[throw]",
     "[coupon]": "[throw]",
+    "[creature expitem]": "[throw]",
     "[disguise]": "[throw]",
     "[dungeon and life booster]": "[throw]",
     "[dungeon and life recipe]": "[throw]",
@@ -37,16 +40,19 @@
     "[global effect]": "[throw]",
     "[grouped random box]": "[throw]",
     "[guild contents]": "[throw]",
+    "[item upgrad buff amplify upgrade]": "[throw]",
     "[item upgrad buff usual upgrade]": "[throw]",
     "[legacy]": "[throw]",
-    "[material instant item]": "[material]",
+    "[material instant item]": "[throw]",
     "[monster tarot card]": "[throw]",
+    "[motion usable]": "[throw]",
     "[multi upgradable legacy]": "[throw]",
     "[multi upgradable legacy bonus cera]": "[throw]",
     "[npc teleport potion]": "[throw]",
     "[only effect]": "[throw]",
-    "[quest receive]": "[quest]",
+    "[quest receive]": "[throw]",
     "[random disguise]": "[throw]",
+    "[random upgradable legacy]": "[throw]",
     "[recipe]": "[throw]",
     "[remodel lottery]": "[throw]",
     "[scale effect]": "[throw]",
@@ -63,6 +69,7 @@
     "[upgradable legacy]": "[throw]",
     "[upgrade limit cube]": "[throw]",
     "[usable cera package]": "[throw]",
+    "[virtual]": "[throw]",
     "[waste]": "[throw]",
     "[waste instant item]": "[throw]"
   },
@@ -71,8 +78,8 @@
     64
   ],
   "quick_slots": [
-    0,
+    3,
     8
   ],
-  "us100_note": "Space 0 tab ranges (0..8 quick, 9..64 equipment, 65..120 consumable, 121..176 material, 177..232 quest, 233..288 profession, 289..360 emblem) and all 47 stackable slot_aliases are verified against US100 DFO.exe and Script.pvf; [material]/[material expert job] default stack cap 999,999 is enforced in code (DFO_unpacked.exe 0x143255b72..0x143255cda)."
+  "us100_note": "Space 0 tab ranges (0..2 reserved currency, 3..8 quick, 9..64 equipment, 65..120 consumable, 121..176 material, 177..232 quest, 233..288 profession, 289..360 emblem) and all 56 stackable slot_aliases are verified against US100 DFO_unpacked.exe (0x1439af540, 0x143b1e070, 0x14518ab33) and Script.pvf; [material]/[material expert job] default stack cap 999,999 is enforced in code (DFO_unpacked.exe 0x143255b72..0x143255cda)."
 }

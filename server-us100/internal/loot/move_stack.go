@@ -58,7 +58,9 @@ func (s *Service) MoveStackKeyed(ctx context.Context, role storage.Character, ru
 			// dropping onto), so DestinationSlot is where the dragged stack sits.
 			from, to, template := r.DestinationSlot, r.SourceSlot, r.DestinationItem
 			var stackLimit uint32
-			if item, ok := s.Catalog.Items[template]; ok && item.Kind == "stackable" && item.StackLimit > 0 {
+			if cat, explicitLim, known := inventory.ResolveStackableCategory(rules, &s.Catalog, template); known {
+				stackLimit = inventory.EffectiveStackLimit(rules, cat, explicitLim)
+			} else if item, ok := s.Catalog.Items[template]; ok && item.Kind == "stackable" && item.StackLimit > 0 {
 				stackLimit = item.StackLimit
 			}
 			var moved uint32

@@ -78,14 +78,18 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 	if e != nil {
 		return nil, e
 	}
-	rows := b.Rows()
-	if receipt.Remaining == 0 {
-		rows = append(rows, protocol.EmptySlotItem(r.Slot))
-		sort.Slice(rows, func(i, j int) bool {
-			return binary.LittleEndian.Uint16(rows[i][:]) < binary.LittleEndian.Uint16(rows[j][:])
-		})
+	// Emit only the single touched slot in NOTI 14 so potion presses do not
+	// re-broadcast the entire inventory (and never fire unrelated acquire toasts).
+	row := protocol.EmptySlotItem(r.Slot)
+	if receipt.Remaining > 0 {
+		for _, it := range b.Items {
+			if it.Slot == r.Slot {
+				row = inventory.BagItemRow(it)
+				break
+			}
+		}
 	}
-	update, e := protocol.US224InventoryUpdate(rows)
+	update, e := protocol.US224InventoryUpdate([][protocol.CurrentItemRecordSize]byte{row})
 	if e != nil {
 		return nil, e
 	}
@@ -137,6 +141,9 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 // growthPotionEffect maps US100 Growth Potion templates to their PVF
 // [exp bonus rate] (additive rate, e.g. 2.0 = +200% = 3x EXP) and duration.
 func growthPotionEffect(tpl uint32) (float64, time.Duration, bool) {
+	if bonus, dur, ok := inventory.LookupGrowthPotion(tpl); ok {
+		return bonus, dur, true
+	}
 	switch tpl {
 	case 50020670: // 3倍成长秘药[30分钟] (growth_potion.stk: [exp bonus rate] 2, [stat change duration] 1800000)
 		return 2.0, 30 * time.Minute, true
@@ -322,14 +329,16 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 	if e != nil {
 		return nil, e
 	}
-	rows := b.Rows()
-	if remaining == 0 {
-		rows = append(rows, protocol.EmptySlotItem(r.Slot))
-		sort.Slice(rows, func(i, j int) bool {
-			return binary.LittleEndian.Uint16(rows[i][:]) < binary.LittleEndian.Uint16(rows[j][:])
-		})
+	row := protocol.EmptySlotItem(r.Slot)
+	if remaining > 0 {
+		for _, it := range b.Items {
+			if it.Slot == r.Slot {
+				row = inventory.BagItemRow(it)
+				break
+			}
+		}
 	}
-	update, e := protocol.US224InventoryUpdate(rows)
+	update, e := protocol.US224InventoryUpdate([][protocol.CurrentItemRecordSize]byte{row})
 	if e != nil {
 		return nil, e
 	}
@@ -778,6 +787,9 @@ func (w *worldSession) expandInventory(p, rawFrame []byte) ([]outboundPacket, er
 // levelUpTicketMinMaxSpec returns (levelsGranted, minUsableLevel, maxUsableLevel)
 // for US100 [action type] [level up ticket] items (including Explorer Club Shop 0).
 func levelUpTicketMinMaxSpec(template uint32) (levels byte, minUsableLevel byte, maxUsableLevel byte) {
+	if lv, mn, mx, ok := inventory.LookupLevelUpTicket(template); ok {
+		return lv, mn, mx
+	}
 	switch template {
 	case 10327296:
 		return 1, 10, 29

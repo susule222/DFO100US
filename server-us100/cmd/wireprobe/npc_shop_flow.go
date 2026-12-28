@@ -449,25 +449,39 @@ func shopCatalogLootEntry(base catalog.LootCatalog, rules inventory.BagRules, id
 		}
 		return "[throw]"
 	}
+	meta, hasMeta := inventory.LookupStackableMeta(id)
 	if it, ok := base.Items[id]; ok {
 		if it.StackLimit == 0 && entry.StackLimit > 0 {
 			it.StackLimit = entry.StackLimit
+		} else if it.StackLimit == 0 && hasMeta && meta.StackLimit > 0 {
+			it.StackLimit = meta.StackLimit
 		}
 		if it.StackableType == "" {
-			it.StackableType = entry.StackType
+			if hasMeta && meta.Type != "" {
+				it.StackableType = meta.Type
+			} else {
+				it.StackableType = entry.StackType
+			}
 		}
 		it.StackableType = resolveType(it.StackableType)
 		return it
 	}
-	st := resolveType(entry.StackType)
+	rawType := entry.StackType
+	if rawType == "" && hasMeta {
+		rawType = meta.Type
+	}
+	st := resolveType(rawType)
 	sl := entry.StackLimit
+	if sl == 0 && hasMeta && meta.StackLimit > 0 {
+		sl = meta.StackLimit
+	}
 	if sl == 0 {
 		if inventory.IsMaterialCategory(st) {
 			sl = inventory.DefaultMaterialStackLimit
 		} else {
 			sl = 1000
 		}
-		if entry.StackType == "[booster]" || entry.StackType == "[booster selection]" {
+		if rawType == "[booster]" || rawType == "[booster selection]" {
 			sl = 100
 		}
 	}
