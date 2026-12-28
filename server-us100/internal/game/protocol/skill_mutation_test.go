@@ -94,3 +94,60 @@ func TestUS100ManualSkillPurchase(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillInitDecodeAndAck(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		in       []byte
+		wantTree byte
+		wantMode byte
+	}{
+		{"1-byte", []byte{1}, 1, 0},
+		{"2-byte-auto", []byte{0, 1}, 0, 1},
+		{"8-byte-live-pve-auto", []byte{0, 1, 0, 0, 0, 0, 0, 0}, 0, 1},
+		{"8-byte-pvp-auto", []byte{1, 3, 0, 0, 0, 0, 0, 0}, 1, 3},
+		{"16-byte-padded", []byte{0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, 2},
+	} {
+		tree, mode, err := DecodeSkillInit(tc.in)
+		if err != nil || tree != tc.wantTree || mode != tc.wantMode {
+			t.Fatalf("%s: got (%d, %d, %v), want (%d, %d, nil)", tc.name, tree, mode, err, tc.wantTree, tc.wantMode)
+		}
+	}
+	for _, bad := range [][]byte{
+		{},
+		{0, 1, 0},
+		{0, 1, 0, 0, 0, 0, 0, 1},
+		{2, 0, 0, 0, 0, 0, 0, 0},
+		{0, 4, 0, 0, 0, 0, 0, 0},
+	} {
+		if _, _, err := DecodeSkillInit(bad); err == nil {
+			t.Fatalf("expected error for bad CMD 483 payload %x", bad)
+		}
+	}
+	if got := SkillInitSuccess(0, false); !bytes.Equal(got, []byte{1, 0, 0}) {
+		t.Fatalf("SkillInitSuccess(0, false) = %x, want 010000", got)
+	}
+	if got := SkillInitSuccess(1, true); !bytes.Equal(got, []byte{1, 1, 1}) {
+		t.Fatalf("SkillInitSuccess(1, true) = %x, want 010101", got)
+	}
+}
+
+func TestUS100AutoAllocateSkillPurchase(t *testing.T) {
+	makePkt := func(mode byte) []byte {
+		base := []byte{0, 2, 46, 0, 0, 1, 5, 0, 0, 1, mode}
+		full := append(base, requestDigest(base)...)
+		for len(full)%8 != 0 {
+			full = append(full, 0)
+		}
+		return full
+	}
+	for _, mode := range []byte{1, 3} {
+		r, err := DecodeSkillPurchase(makePkt(mode))
+		if err != nil || r.Mode != mode || len(r.Entries) != 2 {
+			t.Fatalf("mode %d: got %+v err=%v", mode, r, err)
+		}
+	}
+	if _, err := DecodeSkillPurchase(makePkt(2)); err == nil {
+		t.Fatal("expected mode 2 to be rejected")
+	}
+}

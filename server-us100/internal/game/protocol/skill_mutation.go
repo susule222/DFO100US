@@ -40,6 +40,7 @@ type SkillPurchaseEntry struct {
 type SkillPurchase struct {
 	Tree     byte
 	Selected bool
+	Mode     byte // 0 = manual, 1 = PvE auto-allocate, 3 = PvP auto-allocate
 	Entries  []SkillPurchaseEntry
 }
 
@@ -65,11 +66,13 @@ func DecodeSkillPurchase(p []byte) (SkillPurchase, error) {
 		}
 		r.Entries = append(r.Entries, v)
 	}
-	// US100 manual learning writes one zero mode byte before the digest.
-	// Both layouts can have the same padded length; verify the digest at
-	// its candidate boundary instead of reading its bytes as mode flags.
+	// US100 learning writes a mode byte (0=manual, 1=PvE auto-allocate,
+	// 3=PvP auto-allocate; sender 0x1439ea86a) before the digest. Both layouts
+	// can share the same padded length, so verify the digest at its boundary.
 	short := end + 1
-	if p[end] == 0 && len(p) == (short+4+7)/8*8 && short <= 400 && digestRequestTail(p, short, 8) == nil {
+	mode := p[end]
+	if (mode == 0 || mode == 1 || mode == 3) && len(p) == (short+4+7)/8*8 && short <= 520 && digestRequestTail(p, short, 8) == nil {
+		r.Mode = mode
 		return r, nil
 	}
 	if len(p) < end+4 {

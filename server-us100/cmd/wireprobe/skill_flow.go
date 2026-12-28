@@ -136,14 +136,19 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 		w.role = saved
 		return []outboundPacket{{"skill_tree_switch_ack", 1, protocol.CmdSkillTreeSwitch, protocol.SkillTreeSwitchSuccess(newTree)}}, nil
 	case protocol.CmdSkillInit:
-		var tree byte
-		tree, _, e = protocol.DecodeSkillInit(p)
+		var tree, mode byte
+		tree, mode, e = protocol.DecodeSkillInit(p)
+		autoAllocate := (mode & 1) != 0
+		isPvP := (mode & 2) != 0
 		if e == nil {
+			if isPvP {
+				return []outboundPacket{{"skill_committed_response", 1, id, protocol.SkillInitSuccess(tree, autoAllocate)}}, nil
+			}
 			saved, applied, e = cs.ResetSkills(ctx, w.role, key, tree, spByLevel)
-		}
-		if e == nil {
-			body = protocol.SkillInitSuccess(tree)
-			refreshPalette = true
+			if e == nil {
+				body = protocol.SkillInitSuccess(tree, autoAllocate)
+				refreshPalette = true
+			}
 		}
 	case protocol.CmdChangeGrowType, protocol.CmdReGrowupChange, protocol.CmdUseRightChangeGrowType:
 		return s.handleAdvancement(ctx, cs, w, id, key, p, spByLevel)

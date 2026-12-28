@@ -180,13 +180,59 @@ func TestUS100ClassAdvancementAndResetWireFlow(t *testing.T) {
 	requireAdvancementSkillRank(t, plan[1].Payload, 281, -1)
 	requireAdvancementSkillRank(t, plan[1].Payload, 305, -1)
 
-	// 4. CMD 483 (Skill Reset) with 2-byte payload (tree=0, mode=1).
+	// 4. CMD 483 (Skill Reset) with 2-byte payload (tree=0, mode=1 -> auto-allocate).
 	plan, err = sess.handle(cs, w, protocol.CmdSkillInit, req483, []byte("second reset frame"))
 	if err != nil {
 		t.Fatalf("CMD 483 failed: %v", err)
 	}
-	if len(plan) != 3 || plan[0].ID != 483 || len(plan[0].Payload) != 2 || plan[0].Payload[0] != 0 || plan[0].Payload[1] != 0 || plan[1].ID != 19 || plan[2].ID != 33 {
-		t.Fatalf("unexpected CMD 483 plan: %+v", plan)
+	if len(plan) != 3 || plan[0].ID != 483 || len(plan[0].Payload) != 3 ||
+		plan[0].Payload[0] != 1 || plan[0].Payload[1] != 0 || plan[0].Payload[2] != 1 ||
+		plan[1].ID != 19 || plan[2].ID != 33 {
+		t.Fatalf("unexpected CMD 483 auto-allocate plan: %+v", plan)
+	}
+
+	// 5. Live 8-byte cipher-padded CMD 483: PvE auto (mode=1) -> [1,0,1].
+	req483Auto := []byte{0x00, 0x01, 0, 0, 0, 0, 0, 0}
+	plan, err = sess.handle(cs, w, protocol.CmdSkillInit, req483Auto, []byte("padded auto reset frame"))
+	if err != nil {
+		t.Fatalf("padded CMD 483 auto failed: %v", err)
+	}
+	if len(plan) != 3 || plan[0].ID != 483 || string(plan[0].Payload) != string([]byte{1, 0, 1}) {
+		t.Fatalf("unexpected padded CMD 483 auto ACK: %+v", plan)
+	}
+
+	// 6. Live 8-byte cipher-padded CMD 483: PvE manual reset (mode=0) -> [1,0,0].
+	req483Manual := []byte{0x00, 0x00, 0, 0, 0, 0, 0, 0}
+	plan, err = sess.handle(cs, w, protocol.CmdSkillInit, req483Manual, []byte("padded manual reset frame"))
+	if err != nil {
+		t.Fatalf("padded CMD 483 manual failed: %v", err)
+	}
+	if len(plan) != 3 || plan[0].ID != 483 || string(plan[0].Payload) != string([]byte{1, 0, 0}) {
+		t.Fatalf("unexpected padded CMD 483 manual ACK: %+v", plan)
+	}
+
+	// 7. PvP auto-allocate reset (mode=3) -> [1,0,1] without wiping PvE learned skills.
+	learnedRole, _, err := cs.Learn(context.Background(), w.role, "learn-before-pvp-reset", protocol.SkillPurchase{
+		Tree: 0, Entries: []protocol.SkillPurchaseEntry{{ID: 20, Delta: 1}},
+	})
+	if err != nil {
+		t.Fatalf("Learn before PvP reset failed: %v", err)
+	}
+	w.role = learnedRole
+	req483PvP := []byte{0x00, 0x03, 0, 0, 0, 0, 0, 0}
+	plan, err = sess.handle(cs, w, protocol.CmdSkillInit, req483PvP, []byte("padded pvp reset frame"))
+	if err != nil {
+		t.Fatalf("padded CMD 483 PvP failed: %v", err)
+	}
+	if len(plan) != 1 || plan[0].ID != 483 || string(plan[0].Payload) != string([]byte{1, 0, 1}) {
+		t.Fatalf("unexpected PvP CMD 483 ACK: %+v", plan)
+	}
+	var afterPvP character.State
+	if err := json.Unmarshal(w.role.State, &afterPvP); err != nil {
+		t.Fatal(err)
+	}
+	if afterPvP.LearnedSkills[0][20] != 1 {
+		t.Fatalf("PvP CMD 483 wiped PvE skill 20: %+v", afterPvP.LearnedSkills[0])
 	}
 }
 

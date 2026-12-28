@@ -13,21 +13,42 @@ const (
 	CmdChangeGrowType         uint16 = 1880 // 0x758 (0x14226925b / ACK 0x143488860): ENUM_CMDPACKET_CHANGE_GROW_TYPE
 )
 
-// DecodeSkillInit decodes CMD 483 (0x1e3): u8 tree, optional u8 mode.
+// DecodeSkillInit decodes CMD 483 (0x1e3): u8 tree (0/1), optional u8 mode
+// (0=PvE reset, 1=PvE auto-allocate, 2=PvP reset, 3=PvP auto-allocate), and
+// optional block-cipher zero padding to 8 or 16 bytes.
 func DecodeSkillInit(p []byte) (tree byte, mode byte, err error) {
-	if len(p) < 1 || len(p) > 2 {
+	switch len(p) {
+	case 1, 2, 8, 16:
+	default:
 		return 0, 0, fmt.Errorf("invalid CMD 483 payload length %d", len(p))
+	}
+	if len(p) > 2 {
+		if err = padding(p[2:], len(p)); err != nil {
+			return 0, 0, fmt.Errorf("invalid CMD 483 tail: %w", err)
+		}
 	}
 	tree = p[0]
 	if len(p) >= 2 {
 		mode = p[1]
 	}
+	if tree > 1 {
+		return 0, 0, fmt.Errorf("invalid CMD 483 tree %d", tree)
+	}
+	if mode > 3 {
+		return 0, 0, fmt.Errorf("invalid CMD 483 mode %d", mode)
+	}
 	return tree, mode, nil
 }
 
-// SkillInitSuccess encodes ACK 483 (0x1437dd780): u8 tree, u8 silentFlag (0 shows SP reset toast).
-func SkillInitSuccess(tree byte) []byte {
-	return []byte{tree, 0}
+// SkillInitSuccess encodes ACK 483 (0x1437dd780, registered via 0x143a4c5a0):
+// u8 status (1=success), u8 tree, u8 autoFlag (0 shows SP reset toast; 1 sets
+// g_bTriggerAutoLearn at 0x1497739c4 to run auto-allocation after NOTI 19).
+func SkillInitSuccess(tree byte, autoAllocate bool) []byte {
+	var autoFlag byte
+	if autoAllocate {
+		autoFlag = 1
+	}
+	return []byte{1, tree, autoFlag}
 }
 
 // DecodeChangeGrowType decodes CMD 1880 (0x758). The native sender writes 14
