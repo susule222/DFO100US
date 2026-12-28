@@ -232,6 +232,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 		sp := int(state.SkillPoints[tree])
 		tp := int(state.TechniquePoints[tree])
 		changes := map[uint16]byte{}
+		skippedAuto := 0
 		var newlyLearned []uint16
 		for _, v := range req.Entries {
 			d, ok := s.Learning.index[current.Profession][v.ID]
@@ -239,6 +240,11 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 				return nil, nil, fmt.Errorf("invalid job skill learning request")
 			}
 			if s.isUneditableAutoSkill(current, state, discountActive, v.ID, d) {
+				if len(req.Entries) > 1 && v.Refund == 0 {
+					seen[v.ID] = true
+					skippedAuto++
+					continue
+				}
 				return nil, nil, fmt.Errorf("cannot manually modify automatic skill rank")
 			}
 			seen[v.ID] = true
@@ -306,6 +312,9 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 			changes[v.ID] = byte(target)
 		}
 		if len(changes) == 0 {
+			if skippedAuto > 0 {
+				return nil, nil, fmt.Errorf("cannot manually modify automatic skill rank")
+			}
 			return nil, nil, fmt.Errorf("empty learning request")
 		}
 		if state.LearnedSkills[tree] == nil {
@@ -467,7 +476,8 @@ func (s *Service) LearningResponse(role storage.Character, req protocol.SkillPur
 	if e != nil {
 		return nil, e
 	}
-	rows, e := s.skillRows(role, state, int(tree))
+	discountActive := s.precomputedSPDiscount(role)
+	rows, e := s.skillRowsWithDiscount(role, state, int(tree), discountActive)
 	if e != nil {
 		return nil, e
 	}
@@ -479,6 +489,11 @@ func (s *Service) LearningResponse(role storage.Character, req protocol.SkillPur
 	for _, v := range req.Entries {
 		row, ok := byID[v.ID]
 		if !ok {
+			if v.Refund == 0 && s.Learning != nil {
+				if d, exists := s.Learning.index[role.Profession][v.ID]; exists && s.isUneditableAutoSkill(role, state, discountActive, v.ID, d) {
+					continue
+				}
+			}
 			if v.Refund != 1 {
 				return nil, fmt.Errorf("learned response missing skill")
 			}

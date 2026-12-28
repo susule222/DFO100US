@@ -96,6 +96,9 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 		fame = s.Equipment.BagAdventurerFameAtLevel(bag, int32(state.Level))
 	}
 	slotMask := state.SlotExpansionMask
+	if slotMask&0x04 != 0 {
+		slotMask = (slotMask &^ 0x04) | SlotExpansionEarring
+	}
 	if s != nil {
 		slotMask |= s.CompletedSlotExpansionMask(role.AccountID, role.ID)
 	}

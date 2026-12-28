@@ -268,3 +268,34 @@ func TestCreatorClearQuestButtonEmitsAwakeningAndCollectionEntry(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendVirtualCompletedQuestIDsForSPDiscount(t *testing.T) {
+	rawAwk3, _ := json.Marshal(character.State{Level: 100, Awakening: 3})
+	got := appendVirtualCompletedQuestIDs(storage.Character{State: rawAwk3}, []uint32{3145})
+	if !slices.Contains(got, 6413) {
+		t.Fatalf("expected virtual Q6413 appended for Awakening=3, got %v", got)
+	}
+	if slices.Contains(got, 12313) {
+		t.Fatalf("must not append conflicting Q12313 alongside Q6413, got %v", got)
+	}
+
+	// If Q12313 is already completed, never append conflicting Q6413.
+	got12313 := appendVirtualCompletedQuestIDs(storage.Character{State: rawAwk3}, []uint32{3145, 12313})
+	if slices.Contains(got12313, 6413) {
+		t.Fatalf("must not append Q6413 when Q12313 is already completed, got %v", got12313)
+	}
+
+	// SPDiscountUnlocked without Awakening=3 also emits Q6413.
+	rawDisc, _ := json.Marshal(character.State{Level: 100, Awakening: 2, SPDiscountUnlocked: true})
+	gotDisc := appendVirtualCompletedQuestIDs(storage.Character{State: rawDisc}, nil)
+	if !slices.Contains(gotDisc, 6413) {
+		t.Fatalf("expected virtual Q6413 for SPDiscountUnlocked=true, got %v", gotDisc)
+	}
+
+	// Low-level unawakened character without discount must not receive Q6413.
+	rawBase, _ := json.Marshal(character.State{Level: 50, Awakening: 0})
+	gotBase := appendVirtualCompletedQuestIDs(storage.Character{State: rawBase}, []uint32{3145})
+	if slices.Contains(gotBase, 6413) || slices.Contains(gotBase, 12313) {
+		t.Fatalf("unexpected virtual discount quest for unawakened char: %v", gotBase)
+	}
+}

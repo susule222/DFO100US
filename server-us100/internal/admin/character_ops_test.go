@@ -4,6 +4,7 @@ import (
 	"context"
 	"dfolan/internal/catalog"
 	"dfolan/internal/character"
+	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/progression"
 	"dfolan/internal/quest"
@@ -11,6 +12,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -232,15 +234,23 @@ func TestCharacterOpsEndToEnd(t *testing.T) {
 		CharacterID: role.ID, Action: "quest", Op: "complete_objective", QuestID: 3145, Reason: "ready",
 	})
 	qs, _ := store.Quests(ctx, account, role.ID)
-	if len(qs) != 1 || qs[0].Status != "accepted" || qs[0].Progress != 0 {
-		t.Fatalf("quest objective not settled: %+v", qs)
+	findQ := func(list []storage.QuestState, id uint16) (storage.QuestState, bool) {
+		for _, q := range list {
+			if q.ID == id {
+				return q, true
+			}
+		}
+		return storage.QuestState{}, false
+	}
+	if q3145, ok := findQ(qs, 3145); !ok || q3145.Status != "accepted" || q3145.Progress != 0 {
+		t.Fatalf("quest 3145 objective not settled: %+v", qs)
 	}
 	runJob("55555555555555555555555555555553", CharacterOp{
 		CharacterID: role.ID, Action: "quest", Op: "finish", QuestID: 3145, Reason: "finish",
 	})
 	qs, _ = store.Quests(ctx, account, role.ID)
-	if len(qs) != 1 || qs[0].Status != "completed" {
-		t.Fatalf("quest not completed: %+v", qs)
+	if q3145, ok := findQ(qs, 3145); !ok || q3145.Status != "completed" {
+		t.Fatalf("quest 3145 not completed: %+v", qs)
 	}
 	recEpic := runJob("55555555555555555555555555555554", CharacterOp{
 		CharacterID: role.ID, Action: "quest", Op: "complete_epic_to_level", MaxLevel: 10, Reason: "skip epic",
@@ -329,5 +339,207 @@ func TestGMLevelSyncAndAwakening3ResetSyncTPAndSPDiscount(t *testing.T) {
 	}
 	if !after.SPDiscountUnlocked {
 		t.Fatal("expected SPDiscountUnlocked=true after Awakening=3")
+	}
+}
+
+func TestGMMaxLevelClearThenAdvanceAssaultLifecycle(t *testing.T) {
+	svc, store, account, _, _ := setupCharacterOpHarness(t)
+	ctx := context.Background()
+	cfg := filepath.Join("..", "..", "configs", "us100")
+	learn, err := character.LoadLearningCatalog(filepath.Join(cfg, "skills.generated.json"), svc.Characters.Catalog.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Characters.Learning = learn
+	svc.Characters.V224 = true
+	svc.Quests.Learning = learn
+
+	p2 := svc.Characters.Catalog.Professions[2]
+	initState, err := json.Marshal(character.State{
+		Level:         1,
+		Attributes:    p2.InitialAttributes,
+		InitialSkills: p2.InitialSkills,
+		SourcePath:    p2.Path,
+		SourceSHA256:  p2.RawSHA256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     account,
+		Name:          "AssaultGM52",
+		Profession:    2,
+		ConfigVersion: svc.Characters.Catalog.Source.Checksum,
+		State:         initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: GM Level -> 100 unlocks all 3 special equip slots (0x13) and completes Q649/Q650/Q2636.
+	recLv, applied, err := svc.ApplyOp(ctx, CharacterOp{
+		ID:          "op-char52-lv100",
+		AccountID:   account,
+		CharacterID: role.ID,
+		Action:      "level",
+		Level:       100,
+		SyncSP:      true,
+		Reason:      "gm lv100",
+	})
+	if err != nil || !applied || recLv.TP != 51 {
+		t.Fatalf("GM level 100 failed: rec=%+v applied=%v err=%v", recLv, applied, err)
+	}
+	live, err := store.LiveCharacter(account, role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st character.State
+	if err := json.Unmarshal(live.State, &st); err != nil {
+		t.Fatal(err)
+	}
+	wantSlots := character.SlotExpansionSubEquip | character.SlotExpansionMagicStone | character.SlotExpansionEarring
+	if st.SlotExpansionMask != wantSlots {
+		t.Fatalf("expected SlotExpansionMask=0x%02x, got 0x%02x", wantSlots, st.SlotExpansionMask)
+	}
+	doneAfterLv, err := svc.Quests.Completed(ctx, live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, qid := range []uint32{674, 649, 675, 650, 2635, 2636} {
+		if !slices.Contains(doneAfterLv, qid) {
+			t.Fatalf("expected slot unlock quest %d completed after GM Lv.100", qid)
+		}
+	}
+
+	// Step 2: Clear quests while still base class (adv=0, awk=0).
+	if _, err := svc.Quests.ClearEligibleQuestsWithState(ctx, live, 0, false); err != nil {
+		t.Fatalf("ClearEligibleQuestsWithState: %v", err)
+	}
+
+	// Step 3: GM Advance to branch 5 (Assault) + Awakening 3 + ResetSkills.
+	awk3 := 3
+	if _, _, err := svc.ApplyOp(ctx, CharacterOp{
+		ID:          "op-char52-adv5-awk3",
+		AccountID:   account,
+		CharacterID: role.ID,
+		Action:      "advancement",
+		Advancement: 5,
+		Awakening:   &awk3,
+		ResetSkills: true,
+		Reason:      "gm adv5 awk3",
+	}); err != nil {
+		t.Fatalf("GM adv5 awk3 failed: %v", err)
+	}
+	live, err = store.LiveCharacter(account, role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(live.State, &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.SPDiscountUnlocked {
+		t.Fatal("expected SPDiscountUnlocked=true")
+	}
+	if st.TechniquePoints != [2]uint16{51, 51} {
+		t.Fatalf("expected TP=[51 51], got %+v", st.TechniquePoints)
+	}
+	done, err := svc.Quests.Completed(ctx, live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(done, 6413) {
+		t.Fatal("expected Q6413 completed after GM Awakening=3")
+	}
+	if slices.Contains(done, 12313) {
+		t.Fatal("must not complete conflicting Q12313 alongside Q6413")
+	}
+	// Available list must NOT offer redundant slot expansion, awakening <= 3, or SP discount quests.
+	avail, err := svc.Quests.Available(ctx, live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := svc.Quests.Index()
+	for _, qid := range avail {
+		en := idx.Entries[qid]
+		if en == nil {
+			continue
+		}
+		if en.AwakeningReward > 0 && en.AwakeningReward <= st.Awakening {
+			t.Fatalf("redundant awakening quest %d (reward=%d) still available at awk=%d", qid, en.AwakeningReward, st.Awakening)
+		}
+		if en.SlotExpansionReward != 0 && st.SlotExpansionMask&en.SlotExpansionReward == en.SlotExpansionReward {
+			t.Fatalf("redundant slot expansion quest %d still available", qid)
+		}
+		if en.UnlocksSPDiscount {
+			t.Fatalf("redundant SP discount quest %d still available", qid)
+		}
+	}
+
+	// Step 4: Batch skill learning containing normal 378 + auto/discounted 379, 381 must succeed.
+	req := protocol.SkillPurchase{
+		Tree: 0,
+		Entries: []protocol.SkillPurchaseEntry{
+			{ID: 378, Delta: 1, Refund: 0},
+			{ID: 379, Delta: 1, Refund: 0},
+			{ID: 381, Delta: 1, Refund: 0},
+		},
+	}
+	saved, applied, err := svc.Characters.Learn(ctx, live, "gm-char52-batch-learn", req)
+	if err != nil || !applied {
+		t.Fatalf("batch Learn after GM lifecycle failed: applied=%v err=%v", applied, err)
+	}
+	if resp, err := svc.Characters.LearningResponse(saved, req); err != nil || len(resp) == 0 {
+		t.Fatalf("LearningResponse after GM lifecycle failed: len=%d err=%v", len(resp), err)
+	}
+}
+
+func TestGMCompleteEpicToLevelRespectsOrderConflictsAndSlots(t *testing.T) {
+	svc, store, account, role, _ := setupCharacterOpHarness(t)
+	ctx := context.Background()
+
+	// Add an orphaned accepted [sub] quest or check epic chain + slots at MaxLevel=100.
+	rec, applied, err := svc.ApplyOp(ctx, CharacterOp{
+		ID:          "op-epic-to-100",
+		AccountID:   account,
+		CharacterID: role.ID,
+		Action:      "quest",
+		Op:          "complete_epic_to_level",
+		MaxLevel:    100,
+		Reason:      "skip epic to 100",
+	})
+	if err != nil || !applied || rec.Affected == 0 {
+		t.Fatalf("complete_epic_to_level(100) failed: rec=%+v applied=%v err=%v", rec, applied, err)
+	}
+	live, err := store.LiveCharacter(account, role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st character.State
+	if err := json.Unmarshal(live.State, &st); err != nil {
+		t.Fatal(err)
+	}
+	wantSlots := character.SlotExpansionSubEquip | character.SlotExpansionMagicStone | character.SlotExpansionEarring
+	if st.SlotExpansionMask != wantSlots {
+		t.Fatalf("expected SlotExpansionMask=0x%02x after epic skip 100, got 0x%02x", wantSlots, st.SlotExpansionMask)
+	}
+	done, err := svc.Quests.Completed(ctx, live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneSet := make(map[uint16]bool, len(done))
+	for _, id := range done {
+		doneSet[uint16(id)] = true
+	}
+	idx := svc.Quests.Index()
+	for id := range doneSet {
+		en := idx.Entries[uint32(id)]
+		if en == nil {
+			continue
+		}
+		for _, cid := range en.Links.Conflicts {
+			if doneSet[cid] {
+				t.Fatalf("mutually conflicting quests %d and %d both completed by complete_epic_to_level", id, cid)
+			}
+		}
 	}
 }

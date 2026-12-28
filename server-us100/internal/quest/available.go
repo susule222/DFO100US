@@ -75,6 +75,15 @@ func characterEligible(en *Entry, job string, adv, awakening byte) bool {
 	return true
 }
 
+// PrerequisitesSatisfied reports whether all prerequisites (or at least one
+// prerequisite group) of en are marked "completed" in status.
+func PrerequisitesSatisfied(en *Entry, status map[uint32]string) bool {
+	if en == nil {
+		return false
+	}
+	return prerequisitesSatisfied(en, status)
+}
+
 func prerequisitesSatisfied(en *Entry, status map[uint32]string) bool {
 	if len(en.PrerequisiteGroups) > 0 {
 		for _, group := range en.PrerequisiteGroups {
@@ -121,6 +130,10 @@ func (s *Service) Available(ctx context.Context, role storage.Character) ([]uint
 	}
 	today := time.Now().UTC().Format("2006-01-02")
 	job := s.Professions.Professions[role.Profession].Job
+	slotMask := state.SlotExpansionMask
+	if slotMask&0x04 != 0 {
+		slotMask = (slotMask &^ 0x04) | character.SlotExpansionEarring
+	}
 	x := s.Index()
 	var ids []uint32
 	for _, id := range x.Ordered {
@@ -156,6 +169,15 @@ func (s *Service) Available(ctx context.Context, role storage.Character) ([]uint
 			continue
 		}
 		if en.ExpertJobReward != 0 && state.ExpertJob != 0 {
+			continue
+		}
+		if en.AwakeningReward > 0 && state.Awakening >= en.AwakeningReward {
+			continue
+		}
+		if en.SlotExpansionReward != 0 && slotMask&en.SlotExpansionReward == en.SlotExpansionReward {
+			continue
+		}
+		if en.UnlocksSPDiscount && (state.SPDiscountUnlocked || state.Awakening >= 3) {
 			continue
 		}
 		if !characterEligible(en, job, state.Advancement, state.Awakening) {

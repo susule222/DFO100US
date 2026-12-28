@@ -174,6 +174,7 @@ func (s *Service) ClearEligibleQuestsWithState(ctx context.Context, role storage
 	}
 	job := s.Professions.Professions[role.Profession].Job
 	x := s.Index()
+	curAwak := state.Awakening
 
 	isClearableEntry := func(en *Entry, allowEpisode, allowSub, allowCurrentLevel bool) bool {
 		if en == nil || en.ID == 0 || en.ID >= 40000 {
@@ -192,7 +193,7 @@ func (s *Service) ClearEligibleQuestsWithState(ctx context.Context, role storage
 		} else if en.MinimumLevel >= lvl {
 			return false
 		}
-		if !characterEligible(en, job, state.Advancement, state.Awakening) {
+		if !characterEligible(en, job, state.Advancement, curAwak) {
 			return false
 		}
 		switch en.Grade {
@@ -221,6 +222,9 @@ func (s *Service) ClearEligibleQuestsWithState(ctx context.Context, role storage
 		}
 		queued[id] = true
 		status[id] = "completed"
+		if en.AwakeningReward > curAwak {
+			curAwak = en.AwakeningReward
+		}
 		toClear = append(toClear, storage.ForceCompleteQuestSpec{
 			ID:    uint16(id),
 			Model: en.Model,
@@ -309,6 +313,9 @@ func (s *Service) ClearEligibleQuestsWithState(ctx context.Context, role storage
 				}
 				en := x.Entries[id]
 				if !isClearableEntry(en, includeEpisode, false, false) {
+					continue
+				}
+				if !en.Links.Allows(func(qid uint16) string { return status[uint32(qid)] }) {
 					continue
 				}
 				if status[id] == "accepted" || prerequisitesSatisfied(en, status) {
@@ -440,9 +447,15 @@ func (s *Service) ReconcileCompletedRewards(ctx context.Context, role storage.Ch
 			unlockSPDiscount = true
 		}
 	}
+	needsBaseTP := s.Learning != nil && state.Level >= 50 && state.TechniquePoints == [2]uint16{0, 0} && !character.HasLearnedTPSkills(s.Learning, role.Profession, state)
+	var addTP uint16
+	if needsBaseTP {
+		addTP = character.BaseTPForLevel(state.Level)
+	}
 	needsCheck := targetAwak > state.Awakening ||
 		(slotMask != 0 && state.SlotExpansionMask&slotMask != slotMask) ||
-		((targetAwak >= 3 || state.Awakening >= 3 || unlockSPDiscount) && !state.SPDiscountUnlocked)
+		((targetAwak >= 3 || state.Awakening >= 3 || unlockSPDiscount) && !state.SPDiscountUnlocked) ||
+		addTP > 0
 	if !needsCheck && s.Learning != nil {
 		probe := state
 		for i := range 2 {
@@ -481,7 +494,7 @@ func (s *Service) ReconcileCompletedRewards(ctx context.Context, role storage.Ch
 	}
 	changed := false
 	_, updatedRole, err := s.Store.ForceCompleteQuestsWithState(ctx, role.AccountID, role.ID, nil, s.Catalog.Source.Checksum, func(current storage.Character) (json.RawMessage, error) {
-		next, _, _, _, _, uerr := applyQuestStateUpgrades(current.State, current.Profession, s.Learning, targetAwak, 0, slotMask, unlockSPDiscount)
+		next, _, _, _, _, uerr := applyQuestStateUpgrades(current.State, current.Profession, s.Learning, targetAwak, addTP, slotMask, unlockSPDiscount)
 		if uerr != nil {
 			return nil, uerr
 		}

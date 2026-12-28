@@ -5522,6 +5522,7 @@ func main() {
 							ids = worldState.appendPixelIntroQuestDone(ids, time.Now())
 						}
 						if qe == nil {
+							ids = appendVirtualCompletedQuestIDs(role, ids)
 							entryCompletedQuests = append([]uint32(nil), ids...)
 							plan.CompletedQuests, qe = protocol.CompletedQuests(ids)
 							if worldState != nil {

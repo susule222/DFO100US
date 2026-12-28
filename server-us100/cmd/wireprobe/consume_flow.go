@@ -257,17 +257,17 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 					if cs.Level < 60 {
 						return nil, nil, fmt.Errorf("item %d requires level 60+", usedTemplate)
 					}
-					cs.SlotExpansionMask |= 1 // sub-equipment slot
+					cs.SlotExpansionMask |= character.SlotExpansionSubEquip // sub-equipment slot
 				case 10327302:
 					if cs.Level < 65 {
 						return nil, nil, fmt.Errorf("item %d requires level 65+", usedTemplate)
 					}
-					cs.SlotExpansionMask |= 2 // magic stone slot
+					cs.SlotExpansionMask |= character.SlotExpansionMagicStone // magic stone slot
 				case 10327303:
 					if cs.Level < 90 {
 						return nil, nil, fmt.Errorf("item %d requires level 90+", usedTemplate)
 					}
-					cs.SlotExpansionMask |= 4 // earring slot
+					cs.SlotExpansionMask |= character.SlotExpansionEarring // earring slot
 				}
 				if rawState, merr := mergeRawStateFields(current.State, map[string]any{"slot_expansion_mask": cs.SlotExpansionMask}); merr == nil {
 					current.State = rawState

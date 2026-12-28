@@ -658,3 +658,93 @@ func TestUS100Awakening3AutoGrants2AActiveAndAppliesSPDiscountAllProfessions(t *
 		}
 	}
 }
+
+func TestUS100AssaultBatchLearnSkipsAutoSkillsWhileSingleRejects(t *testing.T) {
+	const dir = "../../configs/us100/"
+	ctx := context.Background()
+	cat, err := catalog.LoadCharacters(dir + "characters.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := LoadLearningCatalog(dir+"skills.generated.json", cat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "assault_batch.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	acctID, err := store.DevelopmentAccount(ctx, "assault-batch-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2 := cat.Professions[2]
+	st := State{
+		Level:              100,
+		Advancement:        5,
+		Awakening:          3,
+		SPDiscountUnlocked: true,
+		InitialSkills:      p2.InitialSkills,
+		SourceSHA256:       p2.RawSHA256,
+		SkillPoints:        [2]uint16{14670, 14670},
+		TechniquePoints:    [2]uint16{51, 51},
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "Assault52",
+		Profession:    2,
+		ConfigVersion: cat.Source.Checksum,
+		State:         raw,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := Service{Store: store, Catalog: cat, Learning: tree, V224: true}
+
+	// Single-entry manual edit on auto/discounted skills (379 companion, 381 2A active) must still be rejected.
+	for _, autoID := range []uint16{379, 381} {
+		if _, _, err := svc.Learn(ctx, role, "assault-single-auto", protocol.SkillPurchase{
+			Tree:    0,
+			Entries: []protocol.SkillPurchaseEntry{{ID: autoID, Delta: 1, Refund: 0}},
+		}); err == nil {
+			t.Fatalf("expected single-entry rejection for auto skill %d", autoID)
+		}
+	}
+
+	// Batch containing normal skill 378 plus auto skills 379, 381, 502, 503 must succeed cleanly.
+	req := protocol.SkillPurchase{
+		Tree: 0,
+		Entries: []protocol.SkillPurchaseEntry{
+			{ID: 378, Delta: 1, Refund: 0},
+			{ID: 379, Delta: 1, Refund: 0},
+			{ID: 381, Delta: 1, Refund: 0},
+			{ID: 502, Delta: 1, Refund: 0},
+			{ID: 503, Delta: 1, Refund: 0},
+		},
+	}
+	saved, applied, err := svc.Learn(ctx, role, "assault-batch-mixed", req)
+	if err != nil || !applied {
+		t.Fatalf("batch Learn failed: applied=%v err=%v", applied, err)
+	}
+	var after State
+	if err := json.Unmarshal(saved.State, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.LearnedSkills[0][378] != 1 {
+		t.Fatalf("expected skill 378 learned rank 1, got %d", after.LearnedSkills[0][378])
+	}
+	for _, autoID := range []uint16{379, 381, 502, 503} {
+		if after.LearnedSkills[0][autoID] != 0 {
+			t.Fatalf("expected auto skill %d not stored in LearnedSkills, got %d", autoID, after.LearnedSkills[0][autoID])
+		}
+	}
+	if resp, err := svc.LearningResponse(saved, req); err != nil || len(resp) == 0 {
+		t.Fatalf("LearningResponse for mixed batch failed: len=%d err=%v", len(resp), err)
+	}
+}

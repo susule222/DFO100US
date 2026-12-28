@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"dfolan/internal/catalog"
+	"dfolan/internal/character"
 	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
@@ -255,9 +256,22 @@ func (w *worldSession) questTriggerPackets(name string, active []protocol.Active
 	return pkts, nil
 }
 
+func appendVirtualCompletedQuestIDs(role storage.Character, done []uint32) []uint32 {
+	var st character.State
+	if len(role.State) == 0 || json.Unmarshal(role.State, &st) != nil {
+		return done
+	}
+	if st.Awakening >= 3 || st.SPDiscountUnlocked {
+		if !slices.Contains(done, 6413) && !slices.Contains(done, 12313) {
+			done = append(done, 6413)
+		}
+	}
+	return done
+}
+
 func (w *worldSession) mergedCompletedQuestIDs(ctx context.Context, role storage.Character, done []uint32) ([]uint32, error) {
 	if w == nil {
-		return done, nil
+		return appendVirtualCompletedQuestIDs(role, done), nil
 	}
 	now := time.Now()
 	if w.spacetime != nil {
@@ -270,6 +284,7 @@ func (w *worldSession) mergedCompletedQuestIDs(ctx context.Context, role storage
 		}
 	}
 	done = w.appendPixelIntroQuestDone(done, now)
+	done = appendVirtualCompletedQuestIDs(role, done)
 	return done, nil
 }
 

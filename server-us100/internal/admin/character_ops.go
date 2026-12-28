@@ -192,9 +192,9 @@ func (s *Service) ApplyOp(ctx context.Context, op CharacterOp) (OpReceipt, bool,
 		case "currency":
 			return s.execCurrency(atx, role, op)
 		case "level":
-			return s.execLevel(role, op)
+			return s.execLevel(atx, role, op)
 		case "advancement":
-			return s.execAdvancement(role, op)
+			return s.execAdvancement(atx, role, op)
 		case "bag":
 			return s.execBag(role, op)
 		case "quest":
@@ -320,7 +320,262 @@ func (s *Service) execCurrency(atx *storage.AdminTx, role *storage.Character, op
 	return newState, b, err
 }
 
-func (s *Service) execLevel(role *storage.Character, op CharacterOp) (json.RawMessage, json.RawMessage, error) {
+func markQuestCompletedTx(atx *storage.AdminTx, qSvc *quest.Service, doneMap map[uint16]bool, qid uint16) (bool, error) {
+	if qid == 0 || qid == 65535 || doneMap[qid] || qSvc == nil {
+		return false, nil
+	}
+	d, ok := qSvc.Catalog.Quests[uint32(qid)]
+	if !ok {
+		return false, nil
+	}
+	_, model, err := quest.InitialProgress(d)
+	if err != nil {
+		model = "gm-completed-v1"
+	}
+	if err = atx.PutQuest(storage.QuestState{
+		ID:            qid,
+		Status:        "completed",
+		Progress:      0,
+		ConfigVersion: qSvc.Catalog.Source.Checksum,
+		ProgressModel: model,
+	}); err != nil {
+		return false, err
+	}
+	doneMap[qid] = true
+	return true, nil
+}
+
+func syncSlotExpansionForLevel(atx *storage.AdminTx, qSvc *quest.Service, state *character.State, level int) (int, error) {
+	if state == nil || level < 60 {
+		return 0, nil
+	}
+	var qids []uint16
+	if level >= 60 {
+		state.SlotExpansionMask |= character.SlotExpansionSubEquip
+		qids = append(qids, 674, 649)
+	}
+	if level >= 65 {
+		state.SlotExpansionMask |= character.SlotExpansionMagicStone
+		qids = append(qids, 675, 650)
+	}
+	if level >= 90 {
+		state.SlotExpansionMask |= character.SlotExpansionEarring
+		qids = append(qids, 2635, 2636)
+	}
+	if qSvc == nil || atx == nil {
+		return 0, nil
+	}
+	existing, err := atx.Quests()
+	if err != nil {
+		return 0, err
+	}
+	doneMap := map[uint16]bool{}
+	for _, q := range existing {
+		if q.Status == "completed" {
+			doneMap[q.ID] = true
+		}
+	}
+	marked := 0
+	for _, qid := range qids {
+		if ok, merr := markQuestCompletedTx(atx, qSvc, doneMap, qid); merr != nil {
+			return marked, merr
+		} else if ok {
+			marked++
+		}
+	}
+	return marked, nil
+}
+
+func hasConflictCompleted(en *quest.Entry, doneMap map[uint16]bool) bool {
+	if en == nil {
+		return false
+	}
+	for _, cid := range en.Links.Conflicts {
+		if doneMap[cid] {
+			return true
+		}
+	}
+	return false
+}
+
+func syncAwakeningQuestsForAdvancement(atx *storage.AdminTx, qSvc *quest.Service, job string, state *character.State) (int, error) {
+	if qSvc == nil || atx == nil || state == nil || state.Awakening == 0 {
+		return 0, nil
+	}
+	existing, err := atx.Quests()
+	if err != nil {
+		return 0, err
+	}
+	doneMap := map[uint16]bool{}
+	for _, q := range existing {
+		if q.Status == "completed" {
+			doneMap[q.ID] = true
+		}
+	}
+	idx := qSvc.Index()
+	marked := 0
+	visited := map[uint32]bool{}
+	var completeChain func(id uint32) error
+	completeChain = func(id uint32) error {
+		if id == 0 || id >= 40000 || visited[id] || doneMap[uint16(id)] {
+			return nil
+		}
+		visited[id] = true
+		en := idx.Entries[id]
+		if en == nil || !en.GrowUsable || en.Unverified != "" || en.Repeatable != "" {
+			return nil
+		}
+		if hasConflictCompleted(en, doneMap) {
+			return nil
+		}
+		// Walk non-epic prereq chain ([achievement]/[realization]) so journal chains stay consistent.
+		if en.Grade == "[achievement]" || en.Grade == "[realization]" {
+			if len(en.PrerequisiteGroups) > 0 {
+				for _, group := range en.PrerequisiteGroups {
+					eligible := true
+					for _, p := range group {
+						pe := idx.Entries[p]
+						if doneMap[uint16(p)] {
+							continue
+						}
+						if pe == nil || (pe.Grade != "[achievement]" && pe.Grade != "[realization]") || hasConflictCompleted(pe, doneMap) {
+							eligible = false
+							break
+						}
+					}
+					if eligible {
+						for _, p := range group {
+							if err := completeChain(p); err != nil {
+								return err
+							}
+						}
+						break
+					}
+				}
+			} else {
+				for _, p := range en.Prerequisites {
+					pe := idx.Entries[p]
+					if pe != nil && (pe.Grade == "[achievement]" || pe.Grade == "[realization]") {
+						if err := completeChain(p); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		if ok, err := markQuestCompletedTx(atx, qSvc, doneMap, uint16(id)); err != nil {
+			return err
+		} else if ok {
+			marked++
+		}
+		return nil
+	}
+
+	for _, id := range idx.Ordered {
+		if id == 0 || id >= 40000 || doneMap[uint16(id)] {
+			continue
+		}
+		en := idx.Entries[id]
+		if en == nil || en.AwakeningReward == 0 || en.AwakeningReward > state.Awakening {
+			continue
+		}
+		if !en.GrowUsable || en.Unverified != "" || en.Repeatable != "" {
+			continue
+		}
+		if !quest.CharacterEligible(en, job, state.Advancement, 0) && !quest.CharacterEligible(en, job, state.Advancement, state.Awakening) {
+			continue
+		}
+		if hasConflictCompleted(en, doneMap) {
+			continue
+		}
+		if err := completeChain(id); err != nil {
+			return marked, err
+		}
+	}
+	if (state.Awakening >= 3 || state.SPDiscountUnlocked) && !doneMap[6413] && !doneMap[12313] {
+		if ok, err := markQuestCompletedTx(atx, qSvc, doneMap, 6413); err != nil {
+			return marked, err
+		} else if ok {
+			marked++
+		}
+	}
+	return marked, nil
+}
+
+func questSlotExpansionMask(d catalog.QuestDefinition) byte {
+	on := false
+	isSlot := false
+	for _, c := range d.Script.Cells {
+		if c.Type == 3 {
+			on = c.Text == "[reward type]"
+			continue
+		}
+		if on && c.Text == "[slot expansion]" {
+			isSlot = true
+			break
+		}
+	}
+	if !isSlot || len(d.RewardCells) != 1 || d.RewardCells[0].Type != 0 {
+		return 0
+	}
+	return character.SlotExpansionBitForReward(d.RewardCells[0].Value)
+}
+
+func questUnlocksSPDiscount(d catalog.QuestDefinition, qid uint16) bool {
+	if qid == 6413 || qid == 12313 {
+		return true
+	}
+	on := false
+	for _, c := range d.Script.Cells {
+		if c.Type == 3 {
+			on = c.Text == "[check skill on clear]"
+			continue
+		}
+		if on && c.Text == "sp discount" {
+			return true
+		}
+	}
+	return false
+}
+
+func applyQuestStateEffects(s *Service, role *storage.Character, state *character.State, qids []uint16) bool {
+	if s == nil || s.Quests == nil || role == nil || state == nil {
+		return false
+	}
+	changed := false
+	unlockSD := false
+	for _, qid := range qids {
+		d, ok := s.Quests.Catalog.Quests[uint32(qid)]
+		if !ok {
+			continue
+		}
+		if aw := questAwakeningReward(d); aw > state.Awakening {
+			state.Awakening = aw
+			changed = true
+		}
+		if sm := questSlotExpansionMask(d); sm != 0 && state.SlotExpansionMask&sm != sm {
+			state.SlotExpansionMask |= sm
+			changed = true
+		}
+		if questUnlocksSPDiscount(d, qid) {
+			unlockSD = true
+		}
+	}
+	var learning *character.LearningCatalog
+	if s.Characters != nil {
+		learning = s.Characters.Learning
+	}
+	if (unlockSD || state.Awakening >= 3) && !state.SPDiscountUnlocked {
+		if character.ApplySPDiscountTransition(learning, role.Profession, state) {
+			changed = true
+		}
+	} else if changed && learning != nil {
+		character.PruneIneligibleAwakeningSkills(learning, role.Profession, state)
+	}
+	return changed
+}
+
+func (s *Service) execLevel(atx *storage.AdminTx, role *storage.Character, op CharacterOp) (json.RawMessage, json.RawMessage, error) {
 	if role == nil {
 		return nil, nil, fmt.Errorf("level op requires character_id")
 	}
@@ -367,6 +622,12 @@ func (s *Service) execLevel(role *storage.Character, op CharacterOp) (json.RawMe
 		if op.TP == nil && op.SyncSP {
 			tp := character.BaseTPForLevel(state.Level)
 			state.TechniquePoints = [2]uint16{tp, tp}
+		} else if op.TP == nil && !op.SyncSP && targetLevel >= 50 && state.TechniquePoints == [2]uint16{0, 0} && !character.HasLearnedTPSkills(s.Characters.Learning, role.Profession, state) {
+			tp := character.BaseTPForLevel(state.Level)
+			state.TechniquePoints = [2]uint16{tp, tp}
+		}
+		if _, err := syncSlotExpansionForLevel(atx, s.Quests, &state, targetLevel); err != nil {
+			return nil, nil, err
 		}
 	}
 	if op.Experience != nil {
@@ -418,7 +679,7 @@ func (s *Service) execLevel(role *storage.Character, op CharacterOp) (json.RawMe
 	return newState, b, err
 }
 
-func (s *Service) execAdvancement(role *storage.Character, op CharacterOp) (json.RawMessage, json.RawMessage, error) {
+func (s *Service) execAdvancement(atx *storage.AdminTx, role *storage.Character, op CharacterOp) (json.RawMessage, json.RawMessage, error) {
 	if role == nil {
 		return nil, nil, fmt.Errorf("advancement op requires character_id")
 	}
@@ -459,6 +720,16 @@ func (s *Service) execAdvancement(role *storage.Character, op CharacterOp) (json
 		}
 	} else if op.Awakening != nil && !op.ResetSkills {
 		character.PruneIneligibleAwakeningSkills(s.Characters.Learning, role.Profession, &state)
+	}
+	if !op.ResetSkills && state.Level >= 50 && state.TechniquePoints == [2]uint16{0, 0} && !character.HasLearnedTPSkills(s.Characters.Learning, role.Profession, state) {
+		tp := character.BaseTPForLevel(state.Level)
+		state.TechniquePoints = [2]uint16{tp, tp}
+	}
+	if s.Quests != nil && state.Awakening > 0 {
+		job := s.Characters.Catalog.Professions[role.Profession].Job
+		if _, err := syncAwakeningQuestsForAdvancement(atx, s.Quests, job, &state); err != nil {
+			return nil, nil, err
+		}
 	}
 	newState, err := mergeCharacterState(role.State, state)
 	if err != nil {
@@ -929,6 +1200,17 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 			return nil, nil, err
 		}
 		affected = 1
+		var state character.State
+		if err := json.Unmarshal(role.State, &state); err == nil {
+			if applyQuestStateEffects(s, role, &state, []uint16{op.QuestID}) {
+				merged, merr := mergeCharacterState(role.State, state)
+				if merr != nil {
+					return nil, nil, merr
+				}
+				updatedState = merged
+				relogHint = true
+			}
+		}
 		summary = fmt.Sprintf("任务 %d 已标记完成", op.QuestID)
 
 	case "finish_all_active":
@@ -936,6 +1218,7 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 		if err != nil {
 			return nil, nil, err
 		}
+		var finishedIDs []uint16
 		for _, q := range quests {
 			if q.Status != "accepted" {
 				continue
@@ -945,7 +1228,21 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 			if err = atx.PutQuest(q); err != nil {
 				return nil, nil, err
 			}
+			finishedIDs = append(finishedIDs, q.ID)
 			affected++
+		}
+		if len(finishedIDs) > 0 {
+			var state character.State
+			if err := json.Unmarshal(role.State, &state); err == nil {
+				if applyQuestStateEffects(s, role, &state, finishedIDs) {
+					merged, merr := mergeCharacterState(role.State, state)
+					if merr != nil {
+						return nil, nil, merr
+					}
+					updatedState = merged
+					relogHint = true
+				}
+			}
 		}
 		summary = fmt.Sprintf("已直接完成 %d 个进行中任务", affected)
 
@@ -966,78 +1263,175 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 		if err != nil {
 			return nil, nil, err
 		}
+		status := make(map[uint32]string, len(existing))
 		doneMap := map[uint16]bool{}
 		for _, q := range existing {
+			status[uint32(q.ID)] = q.Status
 			if q.Status == "completed" {
 				doneMap[q.ID] = true
 			}
 		}
 		idx := s.Quests.Index()
-		var ids []int
-		for id := range s.Quests.Catalog.Quests {
-			if id > 0 && id < 40000 {
-				ids = append(ids, int(id))
+		initialAwak := state.Awakening
+		initialSlotMask := state.SlotExpansionMask
+		initialSPDisc := state.SPDiscountUnlocked
+		curAwak := state.Awakening
+		var targetAwak byte
+		var slotMask byte
+		var unlockSD bool
+		for _, q := range existing {
+			if q.Status != "completed" {
+				continue
+			}
+			d, ok := s.Quests.Catalog.Quests[uint32(q.ID)]
+			if !ok {
+				continue
+			}
+			if aw := questAwakeningReward(d); aw > targetAwak {
+				targetAwak = aw
+			}
+			slotMask |= questSlotExpansionMask(d)
+			if questUnlocksSPDiscount(d, q.ID) {
+				unlockSD = true
 			}
 		}
-		sort.Ints(ids)
-		initialAwak := state.Awakening
-		for _, rawID := range ids {
-			qid := uint16(rawID)
-			d := s.Quests.Catalog.Quests[uint32(qid)]
-			if !questIsEpic(d) || d.MinimumLevel > maxLv {
-				continue
+		isClearable := func(en *quest.Entry, allowSub bool) bool {
+			if en == nil || en.ID == 0 || en.ID >= 40000 {
+				return false
 			}
-			en := idx.Entries[uint32(qid)]
-			if en != nil {
-				if !quest.CharacterEligible(en, job, state.Advancement, state.Awakening) {
-					continue
-				}
-				conflicted := false
-				for _, cid := range en.Links.Conflicts {
-					if doneMap[cid] {
-						conflicted = true
-						break
-					}
-				}
-				if conflicted && !doneMap[qid] {
-					continue
-				}
-			} else if !questJobMatches(d, job) || !questGrowMatches(d, state.Advancement) {
-				continue
+			if !en.GrowUsable || en.Unverified != "" || en.Repeatable != "" {
+				return false
 			}
-			if doneMap[qid] {
-				if awak := questAwakeningReward(d); awak > state.Awakening {
-					state.Awakening = awak
-				}
-				continue
+			if en.MinimumLevel > maxLv {
+				return false
 			}
+			if !quest.CharacterEligible(en, job, state.Advancement, curAwak) {
+				return false
+			}
+			return en.Grade == "[epic]" || (allowSub && en.Grade == "[sub]")
+		}
+		queued := map[uint32]bool{}
+		var enqueueErr error
+		var enqueue func(id uint32)
+		enqueue = func(id uint32) {
+			if enqueueErr != nil || id == 0 || id >= 40000 || status[id] == "completed" || queued[id] {
+				return
+			}
+			en := idx.Entries[id]
+			if en == nil {
+				return
+			}
+			d, ok := s.Quests.Catalog.Quests[id]
+			if !ok {
+				return
+			}
+			queued[id] = true
+			status[id] = "completed"
 			_, model, err := quest.InitialProgress(d)
 			if err != nil {
 				model = "gm-completed-v1"
 			}
 			if err = atx.PutQuest(storage.QuestState{
-				ID:            qid,
+				ID:            uint16(id),
 				Status:        "completed",
 				Progress:      0,
 				ConfigVersion: checksum,
 				ProgressModel: model,
 			}); err != nil {
-				return nil, nil, err
+				enqueueErr = err
+				return
 			}
-			doneMap[qid] = true
-			if awak := questAwakeningReward(d); awak > state.Awakening {
-				state.Awakening = awak
-			}
+			doneMap[uint16(id)] = true
 			affected++
-		}
-		if state.Awakening != initialAwak {
-			if s.Characters != nil {
-				if state.Awakening >= 3 && !state.SPDiscountUnlocked {
-					character.ApplySPDiscountTransition(s.Characters.Learning, role.Profession, &state)
-				} else {
-					character.PruneIneligibleAwakeningSkills(s.Characters.Learning, role.Profession, &state)
+			if aw := questAwakeningReward(d); aw > curAwak {
+				curAwak = aw
+			}
+			if aw := questAwakeningReward(d); aw > targetAwak {
+				targetAwak = aw
+			}
+			slotMask |= questSlotExpansionMask(d)
+			if questUnlocksSPDiscount(d, uint16(id)) {
+				unlockSD = true
+			}
+			if en.Model == quest.ClearNamedQuest {
+				for _, ref := range d.ObjectiveCells {
+					childID := uint32(ref.Value)
+					if childID > 0 && childID < 40000 && status[childID] != "completed" {
+						enqueue(childID)
+					}
 				}
 			}
+		}
+		for {
+			changed := false
+			for _, id := range idx.Ordered {
+				if status[id] == "completed" {
+					continue
+				}
+				en := idx.Entries[id]
+				if !isClearable(en, false) {
+					continue
+				}
+				if !en.Links.Allows(func(qid uint16) string { return status[uint32(qid)] }) {
+					continue
+				}
+				if status[id] == "accepted" || quest.PrerequisitesSatisfied(en, status) {
+					enqueue(id)
+					if enqueueErr != nil {
+						return nil, nil, enqueueErr
+					}
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+		// Clean up orphaned accepted [sub] quests whose parent is now completed.
+		for _, q := range existing {
+			if q.Status != "accepted" {
+				continue
+			}
+			qid := uint32(q.ID)
+			if status[qid] == "completed" {
+				continue
+			}
+			en := idx.Entries[qid]
+			if isClearable(en, true) && en.Links.Parent != 0 && status[uint32(en.Links.Parent)] == "completed" {
+				enqueue(qid)
+				if enqueueErr != nil {
+					return nil, nil, enqueueErr
+				}
+			}
+		}
+		if maxLv >= 60 {
+			if marked, err := syncSlotExpansionForLevel(atx, s.Quests, &state, int(maxLv)); err != nil {
+				return nil, nil, err
+			} else {
+				affected += marked
+			}
+		}
+		stateChanged := state.SlotExpansionMask != initialSlotMask
+		if targetAwak > state.Awakening {
+			state.Awakening = targetAwak
+			stateChanged = true
+		}
+		if slotMask != 0 && state.SlotExpansionMask&slotMask != slotMask {
+			state.SlotExpansionMask |= slotMask
+			stateChanged = true
+		}
+		if (unlockSD || state.Awakening >= 3) && !state.SPDiscountUnlocked {
+			var learning *character.LearningCatalog
+			if s.Characters != nil {
+				learning = s.Characters.Learning
+			}
+			if character.ApplySPDiscountTransition(learning, role.Profession, &state) {
+				stateChanged = true
+			}
+		} else if state.Awakening != initialAwak && s.Characters != nil {
+			character.PruneIneligibleAwakeningSkills(s.Characters.Learning, role.Profession, &state)
+		}
+		if stateChanged || state.SPDiscountUnlocked != initialSPDisc {
 			merged, err := mergeCharacterState(role.State, state)
 			if err != nil {
 				return nil, nil, err

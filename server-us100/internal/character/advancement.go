@@ -34,6 +34,25 @@ func baseTPForLevel(level byte) uint16 {
 	return BaseTPForLevel(level)
 }
 
+// HasLearnedTPSkills reports whether either skill tree contains a learned TP skill.
+func HasLearnedTPSkills(learning *LearningCatalog, job byte, state State) bool {
+	if learning == nil {
+		return false
+	}
+	jobSkills := learning.index[job]
+	for tree := 0; tree < 2; tree++ {
+		for id, rank := range state.LearnedSkills[tree] {
+			if rank == 0 {
+				continue
+			}
+			if d, ok := jobSkills[id]; ok && d.IsTechnique() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Service) computeTreeRefund(job byte, state State, tree int, discountActive bool, spByLevel map[uint16]uint16) (uint16, uint16, error) {
 	base, err := initialSkills(state)
 	if err != nil {

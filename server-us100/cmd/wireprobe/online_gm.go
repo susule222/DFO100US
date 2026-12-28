@@ -348,7 +348,17 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			}
 			event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
 		}
-	} else if nextState.Level != prevState.Level || nextState.Advancement != prevState.Advancement || nextState.Awakening != prevState.Awakening {
+		if w.characters != nil && w.characters.Store != nil {
+			if prevDigest, perr := storyDigestLevelOnEntry(w.characters.Store, account, id, int(prevState.Level)); perr == nil {
+				if nextDigest, nerr := storyDigestLevelOnEntry(w.characters.Store, account, id, int(nextState.Level)); nerr == nil && string(nextDigest) != string(prevDigest) {
+					if err = send(0, protocol.NotiStoryDigestLevel, nextDigest); err != nil {
+						return err
+					}
+					event(map[string]any{"kind": "story_digest_level_synced", "character_id": id, "level": binary.LittleEndian.Uint32(nextDigest)})
+				}
+			}
+		}
+	} else if nextState.Level != prevState.Level || nextState.Advancement != prevState.Advancement || nextState.Awakening != prevState.Awakening || nextState.SlotExpansionMask != prevState.SlotExpansionMask {
 		for _, pkt := range w.levelUpStatusPackets() {
 			if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
 				return err
@@ -378,12 +388,12 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 				event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
 			}
 		}
-		if nextState.Awakening != prevState.Awakening && w.activeDungeon == nil && !w.selectingDungeon && role.WireID != 0 && role.WireID != 0xffff && role.Name != "" {
+		if (nextState.Advancement != prevState.Advancement || nextState.Awakening != prevState.Awakening) && w.activeDungeon == nil && !w.selectingDungeon && role.WireID != 0 && role.WireID != 0xffff && role.Name != "" {
 			if appearanceBody, aerr := w.characters.EntryBasicProbe(role, w.channelCtx); aerr == nil {
 				if err = send(0, 2, appearanceBody); err != nil {
 					return err
 				}
-				event(map[string]any{"kind": "town_appearance_updated", "character_id": id, "awakening": nextState.Awakening})
+				event(map[string]any{"kind": "town_appearance_updated", "character_id": id, "advancement": nextState.Advancement, "awakening": nextState.Awakening})
 			}
 		}
 	}
@@ -402,6 +412,26 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			}
 		}
 		if done, err := w.quests.Completed(ctx, role); err == nil {
+			idx := w.quests.Index()
+			doneSet := make(map[uint16]bool, len(done))
+			for _, qid := range done {
+				doneSet[uint16(qid)] = true
+			}
+			if w.answeredQuests == nil {
+				w.answeredQuests = map[uint16]bool{}
+			}
+			for qid := range w.answeredQuests {
+				if !doneSet[qid] {
+					delete(w.answeredQuests, qid)
+				}
+			}
+			for qid := range doneSet {
+				if en := idx.Entries[uint32(qid)]; en != nil && en.Repeatable != "" {
+					delete(w.answeredQuests, qid)
+				} else {
+					w.answeredQuests[qid] = true
+				}
+			}
 			if merged, mer := w.mergedCompletedQuestIDs(ctx, role, done); mer == nil {
 				if p, err := protocol.CompletedQuests(merged); err == nil {
 					if err = send(0, 342, p); err != nil {
@@ -419,6 +449,20 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 			}
 			w.lastSyncedCompletedQuests = len(done)
 			w.lastSyncedCompletedInit = true
+		}
+		if nextState.Level != prevState.Level || nextState.Advancement != prevState.Advancement || nextState.Awakening != prevState.Awakening || nextState.SlotExpansionMask != prevState.SlotExpansionMask {
+			for _, pkt := range w.adventureSyncOverviewAndAchievements(ctx, time.Now()) {
+				if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+					return err
+				}
+				event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
+			}
+			for _, pkt := range w.checkTitleBookServerConditions(ctx) {
+				if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
+					return err
+				}
+				event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
+			}
 		}
 		if w.level > 0 {
 			if p, err := w.availableQuestPayload(ctx); err == nil {

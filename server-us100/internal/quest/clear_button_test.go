@@ -322,3 +322,115 @@ func TestCreatorClearEligibleQuestsGrantsAwakening1AndReconciles(t *testing.T) {
 		t.Fatalf("expected idempotent reconcile, got changed=%v err=%v", changedAgain, err)
 	}
 }
+
+func TestClearEligibleQuestsRespectsConflictsAndReconcilesTPAndSPDiscount(t *testing.T) {
+	dir := filepath.Join("..", "..", "configs", "us100")
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "clear_conflict_reconcile.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	qc, err := catalog.LoadQuests(filepath.Join(dir, "quests.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := catalog.LoadCharacters(filepath.Join(dir, "characters.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	learn, err := character.LoadLearningCatalog(filepath.Join(dir, "skills.generated.json"), qc.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progCat, err := catalog.LoadProgression(filepath.Join(dir, "progression.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expRules, err := progression.LoadRules(filepath.Join(dir, "rules.experience.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	progSvc := &character.ProgressionService{Store: store, Catalog: progCat, Professions: prof, Rules: expRules}
+	svc := &Service{Store: store, Catalog: qc, Professions: prof, Progression: progSvc, Learning: learn}
+
+	accID, err := store.DevelopmentAccount(ctx, "conflict_reconcile_tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2 := prof.Professions[2]
+	rawState, err := json.Marshal(character.State{
+		Level:         100,
+		Experience:    progCat.Thresholds[98],
+		Advancement:   5,
+		Awakening:     3,
+		SourceSHA256:  p2.RawSHA256,
+		Attributes:    p2.InitialAttributes,
+		InitialSkills: p2.InitialSkills,
+		// Legacy broken state: Awakening=3 but SPDiscountUnlocked=false and TP=[0,0].
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawState, err = inventory.SaveBag(rawState, inventory.Bag{Version: "ordinary-bag-v1", Gold: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "LegacyAwk3",
+		Profession:    2,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ReconcileCompletedRewards heals missing SPDiscountUnlocked and 0 TP on Awk=3 Lv.100 save.
+	healed, changed, err := svc.ReconcileCompletedRewards(ctx, role)
+	if err != nil || !changed {
+		t.Fatalf("expected ReconcileCompletedRewards to heal legacy Awk=3 0-TP save: changed=%v err=%v", changed, err)
+	}
+	var st character.State
+	if err := json.Unmarshal(healed.State, &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.SPDiscountUnlocked {
+		t.Fatal("expected SPDiscountUnlocked=true after reconcile")
+	}
+	if st.TechniquePoints != [2]uint16{51, 51} {
+		t.Fatalf("expected TechniquePoints=[51 51] after reconcile, got %+v", st.TechniquePoints)
+	}
+	// Idempotent on second call.
+	if _, changed2, err := svc.ReconcileCompletedRewards(ctx, healed); err != nil || changed2 {
+		t.Fatalf("expected idempotent second reconcile, got changed=%v err=%v", changed2, err)
+	}
+
+	// 2. Full clear never completes two mutually conflicting quests at once.
+	res, err := svc.ClearEligibleQuestsWithState(ctx, healed, 0, false)
+	if err != nil {
+		t.Fatalf("ClearEligibleQuestsWithState: %v", err)
+	}
+	done, err := svc.Completed(ctx, res.Role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneSet := make(map[uint16]bool, len(done))
+	for _, id := range done {
+		doneSet[uint16(id)] = true
+	}
+	idx := svc.Index()
+	for id := range doneSet {
+		en := idx.Entries[uint32(id)]
+		if en == nil {
+			continue
+		}
+		for _, cid := range en.Links.Conflicts {
+			if doneSet[cid] {
+				t.Fatalf("mutually conflicting quests %d and %d were both completed", id, cid)
+			}
+		}
+	}
+}

@@ -42,6 +42,9 @@ type Entry struct {
 	PreAnswerQuest      uint32
 	PreAnswerChoice     int32
 	ExpertJobReward     byte
+	AwakeningReward     byte
+	SlotExpansionReward byte
+	UnlocksSPDiscount   bool
 	NPC                 uint32
 	Range               RangeObjective
 	Seek                SeekObjective
@@ -251,6 +254,12 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 		}
 		if kind := cells(d.Script.Cells, "[reward type]"); len(kind) == 1 && kind[0].Text == "[expert job]" && len(d.RewardCells) == 1 && d.RewardCells[0].Type == 0 && d.RewardCells[0].Value >= 1 && d.RewardCells[0].Value <= 4 {
 			e.ExpertJobReward = byte(d.RewardCells[0].Value)
+		}
+		if id > 0 && id < 40000 {
+			aw, _, sm, sd := questClearStateEffects(d, uint16(id))
+			e.AwakeningReward = aw
+			e.SlotExpansionReward = sm
+			e.UnlocksSPDiscount = sd
 		}
 		e.Links.Repeatable = repeatable
 		if len(prereqGroups) > 1 {
