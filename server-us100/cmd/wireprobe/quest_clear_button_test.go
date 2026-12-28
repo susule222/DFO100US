@@ -8,6 +8,21 @@ import (
 )
 
 func TestQuestClearButtonProtocolAndScope(t *testing.T) {
+	// The guild dispatcher runs before the quest-clear handler; it must never
+	// claim any quest clear/skip command (1449 was previously swallowed as a
+	// bogus "guild all member grade" alias, so 清关任务 did nothing).
+	for _, cmd := range []uint16{
+		protocol.CmdQuestClearCheck,
+		protocol.CmdQuestClearCheckAlt,
+		protocol.CmdQuestClearByButton,
+		protocol.CmdQuestQuickClear,
+		protocol.CmdQuestSkipByButton,
+		protocol.CmdEpisodeQuestClearButton,
+	} {
+		if isGuildCommand(cmd) {
+			t.Fatalf("isGuildCommand(%d) = true; quest clear command would be swallowed by guild handler", cmd)
+		}
+	}
 	// All Clear/Skip button commands must always retain bodies in observedGameRequest.
 	for _, cmd := range []uint16{
 		protocol.CmdQuestClearCheck,
@@ -35,14 +50,29 @@ func TestQuestClearButtonProtocolAndScope(t *testing.T) {
 		t.Fatalf("QuestClearCheckAck(true) = %v, want [1]", ack)
 	}
 
-	// CMD 1726 decode
+	// CMD 1726 decode: u32 questID ([rec+4]), u32 [rec+0x13c], u32 [rec+0x140].
 	buf12 := make([]byte, 12)
-	binary.LittleEndian.PutUint32(buf12[0:4], 101)
-	binary.LittleEndian.PutUint32(buf12[4:8], 3672)
+	binary.LittleEndian.PutUint32(buf12[0:4], 3672)
+	binary.LittleEndian.PutUint32(buf12[4:8], 101)
 	binary.LittleEndian.PutUint32(buf12[8:12], 7)
 	skipReq, err := protocol.DecodeQuestSkipByButton(buf12)
-	if err != nil || skipReq.ScenarioID != 101 || skipReq.TargetQuestID != 3672 || skipReq.Param3 != 7 {
+	if err != nil || skipReq.QuestID != 3672 || skipReq.Arg1 != 101 || skipReq.Arg2 != 7 {
 		t.Fatalf("DecodeQuestSkipByButton = %+v, err=%v", skipReq, err)
+	}
+
+	// CMD 1706 decode: u32 questID.
+	if qid, err := protocol.DecodeQuestQuickClear([]byte{0x58, 0x0e, 0, 0}); err != nil || qid != 3672 {
+		t.Fatalf("DecodeQuestQuickClear = %d, %v", qid, err)
+	}
+
+	// CMD 1423 decode: u8 count, count x (u32, u32), cipher padding ignored.
+	batch := []byte{2, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0}
+	entries, err := protocol.DecodeQuestClearCheckBatch(batch)
+	if err != nil || len(entries) != 2 || entries[0].A != 1 || entries[0].B != 2 || entries[1].A != 3 || entries[1].B != 4 {
+		t.Fatalf("DecodeQuestClearCheckBatch = %+v, %v", entries, err)
+	}
+	if _, err := protocol.DecodeQuestClearCheckBatch([]byte{3, 0, 0, 0, 0}); err == nil {
+		t.Fatalf("truncated CMD 1423 batch accepted")
 	}
 
 	// CMD 1745 decode & ACK

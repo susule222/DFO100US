@@ -8,13 +8,21 @@ import (
 	"fmt"
 )
 
-// ClearEligibleQuests marks eligible lower-level [epic] (and optionally
-// [episode]) quests completed for the Clear Quest button ("清关任务").
+// ClearEligibleQuests marks eligible [epic] (and optionally [episode]) quests
+// completed for the Clear Quest button ("清关任务") and the quick-clear / skip
+// buttons. No combat or reward settlement happens: quests are force-completed.
 //
-// When targetQuestID != 0 and refers to an eligible lower-level quest, it
-// completes that quest along with any incomplete eligible prerequisites and
-// child quests. Otherwise (CMD 1449, CMD 1706, or non-specific targets), it
-// clears all eligible lower-level epic chains currently accepted or reachable.
+// targetQuestID != 0 (CMD 1706 quick clear, CMD 1726 skip, CMD 1745 episode
+// clear): completes that quest (MinimumLevel <= character level) together with
+// its incomplete eligible prerequisites and accepted child quests. A targeted
+// request never falls back to a full clear.
+//
+// targetQuestID == 0 (CMD 1449 clear by button): clears every reachable
+// lower-level (MinimumLevel < character level) epic chain.
+//
+// Server-unimplemented objective models and quests without a settleable reward
+// are still clearable: clearing grants nothing and exists precisely to unblock
+// such chains.
 func (s *Service) ClearEligibleQuests(ctx context.Context, role storage.Character, targetQuestID uint16, includeEpisode bool) ([]uint16, error) {
 	if s == nil || s.Store == nil {
 		return nil, nil
@@ -37,14 +45,21 @@ func (s *Service) ClearEligibleQuests(ctx context.Context, role storage.Characte
 	job := s.Professions.Professions[role.Profession].Job
 	x := s.Index()
 
-	isClearableEntry := func(en *Entry, allowEpisode, allowSub bool) bool {
+	isClearableEntry := func(en *Entry, allowEpisode, allowSub, allowCurrentLevel bool) bool {
 		if en == nil || en.ID == 0 || en.ID >= 40000 {
 			return false
 		}
-		if !en.Implemented || !en.RewardUsable || !en.GrowUsable || en.Unverified != "" {
+		// Keep the character-filter gates (Unverified / GrowUsable) so a quest
+		// belonging to another job or grow type is never cleared.
+		if !en.GrowUsable || en.Unverified != "" || en.Repeatable != "" {
 			return false
 		}
-		if en.MinimumLevel >= uint32(state.Level) {
+		lvl := uint32(state.Level)
+		if allowCurrentLevel {
+			if en.MinimumLevel > lvl {
+				return false
+			}
+		} else if en.MinimumLevel >= lvl {
 			return false
 		}
 		if !characterEligible(en, job, state.Advancement, state.Awakening) {
@@ -97,7 +112,7 @@ func (s *Service) ClearEligibleQuests(ctx context.Context, role storage.Characte
 	if targetQuestID != 0 {
 		tid := uint32(targetQuestID)
 		ten := x.Entries[tid]
-		if isClearableEntry(ten, includeEpisode, true) && status[tid] != "completed" {
+		if isClearableEntry(ten, includeEpisode, true, true) && status[tid] != "completed" {
 			visited := make(map[uint32]bool)
 			var walkPrereqs func(id uint32)
 			walkPrereqs = func(id uint32) {
@@ -106,7 +121,7 @@ func (s *Service) ClearEligibleQuests(ctx context.Context, role storage.Characte
 				}
 				visited[id] = true
 				en := x.Entries[id]
-				if !isClearableEntry(en, includeEpisode, true) {
+				if !isClearableEntry(en, includeEpisode, true, true) {
 					return
 				}
 				if len(en.PrerequisiteGroups) > 0 {
@@ -116,7 +131,7 @@ func (s *Service) ClearEligibleQuests(ctx context.Context, role storage.Characte
 							if status[p] == "completed" {
 								continue
 							}
-							if !isClearableEntry(x.Entries[p], includeEpisode, true) {
+							if !isClearableEntry(x.Entries[p], includeEpisode, true, true) {
 								eligibleGroup = false
 								break
 							}
@@ -145,15 +160,17 @@ func (s *Service) ClearEligibleQuests(ctx context.Context, role storage.Characte
 				if en == nil {
 					continue
 				}
-				if en.Links.Parent == targetQuestID || visited[uint32(q.ID)] {
+				if isClearableEntry(en, includeEpisode, true, true) &&
+					(en.Links.Parent == targetQuestID || (en.Links.Parent != 0 && visited[uint32(en.Links.Parent)])) {
 					enqueue(uint32(q.ID))
 				}
 			}
 		}
 	}
 
-	// Fallback / full lower-level clear path when nothing targeted was queued.
-	if len(toClear) == 0 {
+	// Full lower-level clear path (CMD 1449 only). A targeted request that
+	// matched nothing must not escalate into clearing every lower-level chain.
+	if targetQuestID == 0 {
 		for {
 			changed := false
 			for _, id := range x.Ordered {
@@ -161,7 +178,7 @@ func (s *Service) ClearEligibleQuests(ctx context.Context, role storage.Characte
 					continue
 				}
 				en := x.Entries[id]
-				if !isClearableEntry(en, includeEpisode, false) {
+				if !isClearableEntry(en, includeEpisode, false, false) {
 					continue
 				}
 				if status[id] == "accepted" || prerequisitesSatisfied(en, status) {
@@ -183,7 +200,7 @@ func (s *Service) ClearEligibleQuests(ctx context.Context, role storage.Characte
 				continue
 			}
 			en := x.Entries[qid]
-			if isClearableEntry(en, includeEpisode, true) && en.Links.Parent != 0 && status[uint32(en.Links.Parent)] == "completed" {
+			if isClearableEntry(en, includeEpisode, true, false) && en.Links.Parent != 0 && status[uint32(en.Links.Parent)] == "completed" {
 				enqueue(qid)
 			}
 		}

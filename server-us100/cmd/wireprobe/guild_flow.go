@@ -128,7 +128,6 @@ func isGuildCommand(id uint16) bool {
 		protocol.CmdRequestAccountGuildList,
 		protocol.CmdGuildAllMemberGrade,
 		protocol.CmdGuildAllMemberGradeNext,
-		protocol.CmdGuildAllMemberGradeNext2,
 		protocol.CmdGetJoinedGuildRankingInfo,
 		protocol.CmdSearchGuildRanking,
 		protocol.CmdGetGuildMemberRankingScore,
@@ -846,7 +845,7 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		}
 		return []outboundPacket{{Name: "guild_members_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeGuildAllMemberListAck(g.ID, g.MasterName(), g.MaxMembers, rows)}}, nil
 
-	case protocol.CmdGuildAllMemberGrade, protocol.CmdGuildAllMemberGradeNext, protocol.CmdGuildAllMemberGradeNext2:
+	case protocol.CmdGuildAllMemberGrade, protocol.CmdGuildAllMemberGradeNext:
 		is1447 := cmdID == protocol.CmdGuildAllMemberGrade
 		g, _, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
 		if !ok {

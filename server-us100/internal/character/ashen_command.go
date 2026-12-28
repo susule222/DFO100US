@@ -8,13 +8,16 @@ import (
 
 const ashenForkID uint16 = 16
 
-// This is the server catalogue paired with the tested US100 dungeon-jump client resource.
+// This is the server catalogue paired with the tested US100 dungeon-jump client resource
+// (original US100 PVF and localized/replay-patched US100 PVF; skill fields are identical).
 func (s *Service) ashenCommandProfile(job byte) bool {
 	if job != 0 || s.Learning == nil {
 		return false
 	}
 	d, ok := s.Learning.index[job][ashenForkID]
-	return ok && d.Path == "skill/swordman/ashenfork.skl" && d.SHA256 == "031f5a7abdf406eb28f9d6782c748d80fd80ee32e7a9eaf1d91deec4cbd1c8be"
+	return ok && d.Path == "skill/swordman/ashenfork.skl" &&
+		(d.SHA256 == "031f5a7abdf406eb28f9d6782c748d80fd80ee32e7a9eaf1d91deec4cbd1c8be" ||
+			d.SHA256 == "c4a3e2757fe02fc0cc8218753918f68b44abf4526c731e438fd45a8658775415")
 }
 
 // Omit the preview only after allocating all book slots. The stock client

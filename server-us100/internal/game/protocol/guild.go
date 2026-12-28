@@ -79,7 +79,9 @@ const (
 	CmdRequestAccountGuildList    uint16 = 1446 // 0x5a6
 	CmdGuildAllMemberGrade        uint16 = 1447 // 0x5a7
 	CmdGuildAllMemberGradeNext    uint16 = 1448 // 0x5a8
-	CmdGuildAllMemberGradeNext2   uint16 = 1449 // 0x5a9
+	// 1449 (0x5a9) is NOT a guild command: its only sender is the quest
+	// window "清关任务" path (0x14318FA67 -> CmdQuestClearByButton) and the
+	// client registers no ACK 1449 handler.
 	CmdGetJoinedGuildRankingInfo  uint16 = 1498 // 0x5da
 	CmdSearchGuildRanking         uint16 = 1499 // 0x5db
 	CmdGetGuildMemberRankingScore uint16 = 1500 // 0x5dc
