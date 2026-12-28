@@ -518,7 +518,7 @@ func (w *worldSession) ensureAreaPOIsLocked(mgr *townAIManager, town, area uint3
 }
 
 func (w *worldSession) refreshTownAIForCurrentArea() []*townAIPlayer {
-	if w == nil || w.isDMarketSession() {
+	if w == nil || w.isDMarketSession() || w.isArenaSession() {
 		return nil
 	}
 	p := w.state.Position
@@ -536,7 +536,7 @@ func (w *worldSession) refreshTownAIForCurrentArea() []*townAIPlayer {
 }
 
 func (w *worldSession) townAIUserInfoPackets() ([]outboundPacket, error) {
-	if w == nil || w.isDMarketSession() {
+	if w == nil || w.isDMarketSession() || w.isArenaSession() {
 		return nil, nil
 	}
 	p := w.state.Position
@@ -552,7 +552,7 @@ func (w *worldSession) townAIUserInfoPackets() ([]outboundPacket, error) {
 }
 
 func (w *worldSession) tickTownAIMovement(now time.Time) []outboundPacket {
-	if w == nil || w.isDMarketSession() {
+	if w == nil || w.isDMarketSession() || w.isArenaSession() || (w.arena != nil && w.arena.Room != nil) {
 		return nil
 	}
 	st := w.ai
@@ -595,7 +595,7 @@ func (w *worldSession) areaPayload() ([]byte, error) {
 	p := w.state.Position
 	player := protocol.AreaUser{ActorServerID: w.role.WireID, X: p.X, Y: p.Y, Flags: w.flags}
 	realPeers := w.realPeerAreaUsers()
-	if w.isDMarketSession() {
+	if w.isDMarketSession() || w.isArenaSession() {
 		users := make([]protocol.AreaUser, 0, 1+len(realPeers))
 		users = append(users, player)
 		users = append(users, realPeers...)
@@ -875,8 +875,8 @@ func (w *worldSession) handleAuraTeleport(p []byte, send func(byte, uint16, []by
 	if err != nil {
 		return err
 	}
-	if w.activeDungeon != nil || w.selectingDungeon {
-		event(map[string]any{"kind": "aura_teleport_refused", "character_id": w.role.ID, "reason": "in dungeon or select"})
+	if w.activeDungeon != nil || w.selectingDungeon || w.isArenaSession() {
+		event(map[string]any{"kind": "aura_teleport_refused", "character_id": w.role.ID, "reason": "in dungeon, select, or arena"})
 		return send(1, protocol.CmdAuraTeleport, protocol.AuraTeleportFailure(4, 0))
 	}
 	destTown, destArea, destX, destY := req.Town, uint32(req.Area), req.X, req.Y

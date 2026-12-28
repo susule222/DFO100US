@@ -59,20 +59,31 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 	var body []byte
 	var refreshPalette bool
 	var ackOnly bool
+	var isPvPMutation bool
 	var e error
 	switch id {
 	case 331:
 		var r protocol.SkillCommands
 		r, e = protocol.DecodeSkillCommands(p)
 		if e == nil {
-			saved, applied, e = cs.SaveSkillCommands(ctx, w.role, key, r)
+			if w.isArenaSession() {
+				isPvPMutation = true
+				saved, applied, e = cs.SavePvPSkillCommands(ctx, w.role, key, r)
+			} else {
+				saved, applied, e = cs.SaveSkillCommands(ctx, w.role, key, r)
+			}
 		}
 		body = []byte{1} // native ACK applies the pending edits; no echoed rows
 	case 28:
 		var r protocol.SkillMove
 		r, e = protocol.DecodeSkillMove(p)
 		if e == nil {
-			saved, applied, e = cs.MoveSkill(ctx, w.role, key, r)
+			if w.isArenaSession() || r.Mode != 0 {
+				isPvPMutation = true
+				saved, applied, e = cs.MovePvPSkill(ctx, w.role, key, r)
+			} else {
+				saved, applied, e = cs.MoveSkill(ctx, w.role, key, r)
+			}
 		}
 		if e == nil {
 			if r.Selected {
@@ -90,11 +101,19 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 		var r protocol.SkillPurchase
 		r, e = protocol.DecodeSkillPurchase(p)
 		if e == nil {
-			saved, applied, e = cs.Learn(ctx, w.role, key, r)
-		}
-		if e == nil {
-			body, e = cs.LearningResponse(saved, r)
-			ackOnly = e == nil && applied && cs.AshenFirstRankAckOnly(saved, r)
+			if r.Mode == 3 || w.isArenaSession() {
+				isPvPMutation = true
+				saved, applied, e = cs.LearnPvP(ctx, w.role, key, r)
+				if e == nil {
+					body, e = cs.LearningResponsePvP(saved, r)
+				}
+			} else {
+				saved, applied, e = cs.Learn(ctx, w.role, key, r)
+				if e == nil {
+					body, e = cs.LearningResponse(saved, r)
+					ackOnly = e == nil && applied && cs.AshenFirstRankAckOnly(saved, r)
+				}
+			}
 		}
 	case protocol.CmdDarkKnightComboSave:
 		r, err := protocol.DecodeDarkKnightComboSave(p)
@@ -141,13 +160,19 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 		autoAllocate := (mode & 1) != 0
 		isPvP := (mode & 2) != 0
 		if e == nil {
-			if isPvP {
-				return []outboundPacket{{"skill_committed_response", 1, id, protocol.SkillInitSuccess(tree, autoAllocate)}}, nil
-			}
-			saved, applied, e = cs.ResetSkills(ctx, w.role, key, tree, spByLevel)
-			if e == nil {
-				body = protocol.SkillInitSuccess(tree, autoAllocate)
-				refreshPalette = true
+			if isPvP || w.isArenaSession() {
+				isPvPMutation = true
+				saved, applied, e = cs.ResetPvPSkills(ctx, w.role, key, spByLevel)
+				if e == nil {
+					body = protocol.SkillInitSuccess(tree, autoAllocate)
+					refreshPalette = true
+				}
+			} else {
+				saved, applied, e = cs.ResetSkills(ctx, w.role, key, tree, spByLevel)
+				if e == nil {
+					body = protocol.SkillInitSuccess(tree, autoAllocate)
+					refreshPalette = true
+				}
 			}
 		}
 	case protocol.CmdChangeGrowType, protocol.CmdReGrowupChange, protocol.CmdUseRightChangeGrowType:
@@ -162,12 +187,20 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 	plan := []outboundPacket{{"skill_committed_response", 1, id, body}}
 	// Keep the in-play skill table synchronized with the acknowledged editor.
 	if !ackOnly && (id == 331 || id == 29 || !applied || refreshPalette) {
-		restore, e := cs.EntrySkills(saved)
-		if e != nil {
-			return nil, e
+		if isPvPMutation {
+			restore, err := cs.EntryPvPSkills(saved)
+			if err != nil {
+				return nil, err
+			}
+			plan = append(plan, outboundPacket{"pvp_skill_state_restored", 0, protocol.NotiPvPSkillProto, restore})
+		} else {
+			restore, e := cs.EntrySkills(saved)
+			if e != nil {
+				return nil, e
+			}
+			plan = append(plan, outboundPacket{"skill_state_restored", 0, 19, restore})
+			plan = appendDarkKnightCombos(plan, cs, saved)
 		}
-		plan = append(plan, outboundPacket{"skill_state_restored", 0, 19, restore})
-		plan = appendDarkKnightCombos(plan, cs, saved)
 	}
 	if id == 29 || id == protocol.CmdSkillInit {
 		plan = append(plan, statusRecalcPacket("skill_status_recalculated"))

@@ -93,11 +93,11 @@ func TestPopupSocialAndAIExplorerClubHandlers(t *testing.T) {
 		t.Fatalf("CMD 118 blacklist unexpected: %+v err=%v", blPkts, err)
 	}
 
-	// 6. CMD 151 (PvP Record) -> ACK 151 + AI arena whisper NOTI 12
+	// 6. CMD 151 is ENUM_CMDPACKET_CALL_GUILD_INVITE (NOT PvP record); returns clean 1-byte ACK.
 	pvpReq := addSocialTestWireStr([]byte{1}, ai.Name)
 	pvpPkts, err := w.handlePvPRecord(pvpReq)
-	if err != nil || len(pvpPkts) != 2 || pvpPkts[0].ID != protocol.CmdPvPRecord || pvpPkts[1].ID != protocol.NotiChat {
-		t.Fatalf("CMD 151 pvp unexpected: %+v err=%v", pvpPkts, err)
+	if err != nil || len(pvpPkts) != 1 || pvpPkts[0].ID != protocol.CmdCallGuildInvite || pvpPkts[0].Payload[0] != 1 {
+		t.Fatalf("CMD 151 guild invite ack unexpected: %+v err=%v", pvpPkts, err)
 	}
 
 	// 7. CMD 135 (Send Mail) & CMD 62 (Social Op)

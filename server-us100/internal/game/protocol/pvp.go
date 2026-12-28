@@ -22,18 +22,22 @@ const (
 	CmdPvPRequestFight           uint16 = 112  // ENUM_CMDPACKET_PVP_REQUEST_FIGHT
 	CmdPvPChannelInfo            uint16 = 195  // ENUM_CMDPACKET_PVP_CHANNEL_INFO
 	CmdRequestMatch              uint16 = 196  // ENUM_CMDPACKET_REQUEST_MATCH
-	CmdCompleteLoadPvP           uint16 = 298  // ENUM_CMDPACKET_COMPLETE_LOAD_PVP
-	CmdConnectP2PPvP             uint16 = 299  // ENUM_CMDPACKET_CONNECT_P2P_PVP
-	CmdRequestIntegratedMatching uint16 = 512  // ENUM_CMDPACKET_REQUEST_INTEGRATED_MATCHING
-	CmdCancelIntegratedMatching  uint16 = 513  // ENUM_CMDPACKET_CANCEL_INTEGRATED_MATCHING
-	CmdMatchingDungeonExit       uint16 = 514  // ENUM_CMDPACKET_MATCHING_DUNGEON_EXIT
-	CmdColosseumPurchaseTicket   uint16 = 518  // ENUM_CMDPACKET_REQUEST_COLOSSEUM_PURCHASE_TICKET
-	CmdColosseumUpdateReward     uint16 = 519  // ENUM_CMDPACKET_REQUEST_UPDATE_COLOSSEUM_REWARD
-	CmdIntegrateMatchingUserCnt  uint16 = 564  // ENUM_CMDPACKET_INTEGRATE_MATCHING_USER_COUNT
-	CmdPvPRoomForSimulation      uint16 = 635  // ENUM_CMDPACKET_PVP_ROOM_FOR_SIMULATION
-	CmdPvPSeasonReward           uint16 = 667  // ENUM_CMDPACKET_PVP_SEASON_REWARD
-	CmdCheckPvPPrivateChar       uint16 = 864  // ENUM_CMDPACKET_CHECK_PVP_PRIVATE_CHARACTER
-	CmdSetPvPUserState           uint16 = 875  // ENUM_CMDPACKET_SET_PVP_USER_STATE
+	CmdCompleteLoadPvP                 uint16 = 298  // ENUM_CMDPACKET_COMPLETE_LOAD_PVP
+	CmdConnectP2PPvP                   uint16 = 299  // ENUM_CMDPACKET_CONNECT_P2P_PVP
+	CmdIntegrateMatchPvPScore          uint16 = 374  // ENUM_CMDPACKET_INTEGRATE_MATCH_PVP_SCORE (0x1432d6e42 / ACK 0x144e52810)
+	CmdRequestIntegratedMatching       uint16 = 512  // ENUM_CMDPACKET_REQUEST_INTEGRATED_MATCHING
+	CmdCancelIntegratedMatching        uint16 = 513  // ENUM_CMDPACKET_CANCEL_INTEGRATED_MATCHING
+	CmdMatchingDungeonExit             uint16 = 514  // ENUM_CMDPACKET_MATCHING_DUNGEON_EXIT
+	CmdColosseumPurchaseTicket         uint16 = 518  // ENUM_CMDPACKET_REQUEST_COLOSSEUM_PURCHASE_TICKET
+	CmdColosseumUpdateReward           uint16 = 519  // ENUM_CMDPACKET_REQUEST_UPDATE_COLOSSEUM_REWARD
+	CmdIntegrateMatchingDirectComplete uint16 = 562  // ENUM_CMDPACKET_INTEGRATE_MATCHING_DIRECT_COMPLETE
+	CmdIntegrateMatchingModeChange     uint16 = 563  // ENUM_CMDPACKET_INTEGRATED_MATCHING_MODE_CHANGE
+	CmdIntegrateMatchingUserCnt        uint16 = 564  // ENUM_CMDPACKET_INTEGRATE_MATCHING_USER_COUNT
+	CmdPvPRoomForSimulation            uint16 = 635  // ENUM_CMDPACKET_PVP_ROOM_FOR_SIMULATION
+	CmdPvPSeasonReward                 uint16 = 667  // ENUM_CMDPACKET_PVP_SEASON_REWARD
+	CmdCheckPvPPrivateChar             uint16 = 864  // ENUM_CMDPACKET_CHECK_PVP_PRIVATE_CHARACTER
+	CmdPvPMissionArcadeMode            uint16 = 873  // ENUM_CMDPACKET_PVP_MISSION_ARCADE_MODE
+	CmdSetPvPUserState                 uint16 = 875  // ENUM_CMDPACKET_SET_PVP_USER_STATE
 	CmdArcadePvPDataCopy         uint16 = 1260 // ENUM_CMDPACKET_ARCADE_PVP_DATA_COPY
 	CmdAPCPvPStart               uint16 = 1262 // ENUM_CMDPACKET_APC_PVP_START
 	CmdAPCPvPDie                 uint16 = 1263 // ENUM_CMDPACKET_APC_PVP_DIE
@@ -66,6 +70,17 @@ const (
 	NotiPvPColosseumContext        uint16 = 596  // ENUM_NOTIPACKET_PVP_COLOSSEUM_CONTEXT
 	NotiPvPColosseumReward         uint16 = 597  // ENUM_NOTIPACKET_PVP_COLOSSEUM_REWARD
 	NotiAPCMatchingData            uint16 = 1218 // ENUM_NOTIPACKET_APC_MATCHING_DATA
+	NotiPvPSkillToggle             uint16 = 1221 // 0x142659150: u8 disabled (0=separate PvP skills active)
+	NotiPvPSkillBinary             uint16 = 1222 // 0x142658fe0: binary PvP skill trees
+	NotiPvPSkillProto              uint16 = 1223 // 0x142659180: u32 len + PB_ENUM_NOTIPACKET_SKILLINFO
+	NotiPvPSkillCommands           uint16 = 1224 // 0x142658d40: PvP custom skill commands
+)
+
+// Verified CMD 1263/1264 result codes from DFO_unpacked.exe (0x142676080):
+// 0x142676223..0x14267623e emits 1 on player win and 2 on player loss or draw (0 is never emitted).
+const (
+	APCPvPResultWin        byte = 1
+	APCPvPResultLossOrDraw byte = 2
 )
 
 // PvP game modes recognized by NOTI 41 / CNPVPArcadeSystem (0x143506c90).
@@ -91,18 +106,25 @@ type MakePvPRoomRequest struct {
 
 func DecodeMakePvPRoomRequest(body []byte) (MakePvPRoomRequest, error) {
 	var req MakePvPRoomRequest
-	if len(body) < 5 {
+	if len(body) < 1 {
 		return req, errors.New("make pvp room request truncated")
 	}
 	req.Flag0 = body[0]
-	nameLen := int(binary.LittleEndian.Uint32(body[1:5]))
-	pos := 5
-	if nameLen < 0 || pos+nameLen > len(body) {
-		return req, errors.New("make pvp room name length out of range")
-	}
-	if nameLen > 0 {
-		req.Name = string(body[pos : pos+nameLen])
-		pos += nameLen
+	pos := 1
+	// 0x144af5d48: when Flag0 != 0 (useDefaultName), client omits u32 nameLen + name completely.
+	if req.Flag0 == 0 {
+		if pos+4 > len(body) {
+			return req, errors.New("make pvp room name length truncated")
+		}
+		nameLen := int(binary.LittleEndian.Uint32(body[pos : pos+4]))
+		pos += 4
+		if nameLen < 0 || pos+nameLen > len(body) {
+			return req, errors.New("make pvp room name length out of range")
+		}
+		if nameLen > 0 {
+			req.Name = string(body[pos : pos+nameLen])
+			pos += nameLen
+		}
 	}
 	if pos+2 <= len(body) {
 		req.MapIndex = binary.LittleEndian.Uint16(body[pos : pos+2])
@@ -111,6 +133,18 @@ func DecodeMakePvPRoomRequest(body []byte) (MakePvPRoomRequest, error) {
 	if pos < len(body) {
 		req.Flag1 = body[pos]
 		pos++
+	}
+	// 0x144af5dae..0x144af5dc8: when Flag1 != 0 (hasPassword), skip u32 pwLen + password bytes.
+	if req.Flag1 != 0 {
+		if pos+4 > len(body) {
+			return req, errors.New("make pvp room password length truncated")
+		}
+		pwLen := int(binary.LittleEndian.Uint32(body[pos : pos+4]))
+		pos += 4
+		if pwLen < 0 || pos+pwLen > len(body) {
+			return req, errors.New("make pvp room password length out of range")
+		}
+		pos += pwLen
 	}
 	if pos < len(body) {
 		req.RoomType = body[pos]
@@ -188,9 +222,128 @@ func EncodePvPRoomStateNoti(roomID uint16, state, maxUsers byte, mapIndex uint16
 	return b[:]
 }
 
-// EncodeStartPvPNoti encodes NOTI 45 (0x14350f330).
-func EncodeStartPvPNoti(gameMode, flag byte) []byte {
-	return []byte{gameMode, flag}
+// EncodeStartPvPNoti encodes NOTI 45 (0x14350f330..0x14350f583):
+//   b[0] = chosen map slot index ([roomInfo+0x90])
+//   b[1] = gameMode (room->vtable[0x20])
+func EncodeStartPvPNoti(chosenMapSlot, gameMode byte) []byte {
+	return []byte{chosenMapSlot, gameMode}
+}
+
+// EncodeEnterPvPRoomAck encodes ACK 51 (0x1434a8a5e..0x1434a8aa8):
+//   u8 1 + 8 * {u8 ready, u8 team} = 17 bytes.
+func EncodeEnterPvPRoomAck(seats [8][2]byte) []byte {
+	var b [17]byte
+	b[0] = 1
+	for i := 0; i < 8; i++ {
+		b[1+i*2] = seats[i][0]
+		b[2+i*2] = seats[i][1]
+	}
+	return b[:]
+}
+
+type PvPSeatUpdate struct {
+	SeatIdx byte
+	State   byte
+	ActorID uint16
+}
+
+// EncodePvPSeatStateNoti encodes NOTI 43 (0x143507090):
+//   u16 roomID + u8 teamMode + u8 count + count * {u8 seatIdx, u8 state, u16 actorID}.
+func EncodePvPSeatStateNoti(roomID uint16, teamMode byte, seats []PvPSeatUpdate) []byte {
+	out := make([]byte, 4, 4+len(seats)*4)
+	binary.LittleEndian.PutUint16(out[0:2], roomID)
+	out[2] = teamMode
+	out[3] = byte(len(seats))
+	for _, s := range seats {
+		var row [4]byte
+		row[0] = s.SeatIdx
+		row[1] = s.State
+		binary.LittleEndian.PutUint16(row[2:4], s.ActorID)
+		out = append(out, row[:]...)
+	}
+	return out
+}
+
+// EncodePvPReadyStateNoti encodes NOTI 44 (0x143506150): u8 seatIdx + u8 ready.
+func EncodePvPReadyStateNoti(seatIdx, ready byte) []byte {
+	return []byte{seatIdx, ready}
+}
+
+// EncodeCompleteLoadPvPNoti encodes NOTI 281 (0x1434f1d30): u16 actorID.
+func EncodeCompleteLoadPvPNoti(actorID uint16) []byte {
+	var b [2]byte
+	binary.LittleEndian.PutUint16(b[0:2], actorID)
+	return b[:]
+}
+
+// EncodeConnectP2PPvPNoti encodes NOTI 282 (0x1434f2190): empty body.
+func EncodeConnectP2PPvPNoti() []byte {
+	return nil
+}
+
+// EncodePvPColosseumContextNoti encodes NOTI 596 (0x1435059f0): 10 bytes.
+func EncodePvPColosseumContextNoti(actorID uint16, f0, f1, f2, f3 byte, f4 uint32) []byte {
+	var b [10]byte
+	binary.LittleEndian.PutUint16(b[0:2], actorID)
+	b[2] = f0
+	b[3] = f1
+	b[4] = f2
+	b[5] = f3
+	binary.LittleEndian.PutUint32(b[6:10], f4)
+	return b[:]
+}
+
+// EncodePvPColosseumRewardNoti encodes NOTI 597 (0x143505ae0): u32 count + count*12B.
+func EncodePvPColosseumRewardNoti(rows [][3]uint32) []byte {
+	out := make([]byte, 4, 4+len(rows)*12)
+	binary.LittleEndian.PutUint32(out[0:4], uint32(len(rows)))
+	for _, r := range rows {
+		var row [12]byte
+		binary.LittleEndian.PutUint32(row[0:4], r[0])
+		binary.LittleEndian.PutUint32(row[4:8], r[1])
+		binary.LittleEndian.PutUint32(row[8:12], r[2])
+		out = append(out, row[:]...)
+	}
+	return out
+}
+
+// DecodeIntegrateMatchPvPScoreRequest decodes CMD 374 (0x1432d6e32): u16 targetActor.
+func DecodeIntegrateMatchPvPScoreRequest(body []byte) (uint16, error) {
+	if len(body) < 2 {
+		return 0, errors.New("integrate match pvp score request truncated")
+	}
+	return binary.LittleEndian.Uint16(body[0:2]), nil
+}
+
+// EncodeIntegrateMatchPvPScoreAck encodes ACK 374 (0x144e52810..0x144e52a3e):
+//   u8 1 + 68 bytes = 69 bytes total.
+func EncodeIntegrateMatchPvPScoreAck(targetActor uint16, rec PvPRecord) []byte {
+	var b [69]byte
+	b[0] = 1
+	binary.LittleEndian.PutUint16(b[1:3], targetActor)
+	// Mode 1v1 W/L/D at payload +2/+6/+10 (b[3:15])
+	binary.LittleEndian.PutUint32(b[3:7], rec.Wins)
+	binary.LittleEndian.PutUint32(b[7:11], rec.Losses)
+	// Overall RP/W/L/WinStreak/PvPExp at payload +50/+54/+58/+62/+64 (b[51:69])
+	binary.LittleEndian.PutUint32(b[51:55], rec.RP)
+	binary.LittleEndian.PutUint32(b[55:59], rec.Wins)
+	binary.LittleEndian.PutUint32(b[59:63], rec.Losses)
+	binary.LittleEndian.PutUint16(b[63:65], uint16(min(rec.WinStreak, 0xffff)))
+	binary.LittleEndian.PutUint32(b[65:69], rec.PvPExp)
+	return b[:]
+}
+
+// EncodePvPSkillToggleNoti encodes NOTI 1221 (0x142659150): 0 = separate PvP skills enabled.
+func EncodePvPSkillToggleNoti(disabled byte) []byte {
+	return []byte{disabled}
+}
+
+// EncodePvPSkillProtoNoti encodes NOTI 1223 (0x142659180): u32 len || PB_ENUM_NOTIPACKET_SKILLINFO.
+func EncodePvPSkillProtoNoti(skillInfoPB []byte) []byte {
+	out := make([]byte, 4+len(skillInfoPB))
+	binary.LittleEndian.PutUint32(out[0:4], uint32(len(skillInfoPB)))
+	copy(out[4:], skillInfoPB)
+	return out
 }
 
 // EncodeDiePvPCharacterNoti encodes NOTI 46 (0x1434f26e0).
@@ -202,6 +355,7 @@ type PvPEndPlayerResult struct {
 	ActorID    uint16
 	CharID     uint32
 	Team       byte
+	Grade      byte
 	RPDelta    uint32
 	NewRP      uint32
 	ExpGain    uint32
@@ -210,27 +364,33 @@ type PvPEndPlayerResult struct {
 	GoldReward uint32
 }
 
-// EncodeEndPvPNoti encodes NOTI 47 normal branch (0x1434f3760..0x1434f3a16).
-func EncodeEndPvPNoti(winTeam byte, winScore uint32, reason byte, durationSec uint32, players []PvPEndPlayerResult) []byte {
-	out := make([]byte, 11, 11+len(players)*31)
-	out[0] = winTeam
+// EncodeEndPvPNoti encodes NOTI 47 normal branch (0x1434f3760..0x1434f3fd6):
+//   11B header + N*31B player rows + 15B mandatory trailer (extraCount=0).
+// Header byte 5 and row byte 6 carry PvP Grade (0..22), written into [userInfo+0x314].
+func EncodeEndPvPNoti(winSeat byte, winScore uint32, localGrade byte, localPvPExp uint32, players []PvPEndPlayerResult) []byte {
+	out := make([]byte, 11, 11+len(players)*31+15)
+	out[0] = winSeat
 	binary.LittleEndian.PutUint32(out[1:5], winScore)
-	out[5] = reason
-	binary.LittleEndian.PutUint32(out[6:10], durationSec)
+	out[5] = localGrade
+	binary.LittleEndian.PutUint32(out[6:10], localPvPExp)
 	out[10] = byte(len(players))
 	for _, p := range players {
 		var row [31]byte
 		binary.LittleEndian.PutUint16(row[0:2], p.ActorID)
-		binary.LittleEndian.PutUint32(row[2:6], p.CharID)
-		row[6] = p.Team
-		binary.LittleEndian.PutUint32(row[7:11], p.RPDelta)
-		binary.LittleEndian.PutUint32(row[11:15], p.NewRP)
-		binary.LittleEndian.PutUint32(row[15:19], p.ExpGain)
+		binary.LittleEndian.PutUint32(row[2:6], p.ExpGain)
+		row[6] = p.Grade
+		// row[7:19] read & unused in normal branch (0x1434f39e9..0x1434f39fb)
 		binary.LittleEndian.PutUint32(row[19:23], p.Wins)
 		binary.LittleEndian.PutUint32(row[23:27], p.Losses)
-		binary.LittleEndian.PutUint32(row[27:31], p.GoldReward)
+		binary.LittleEndian.PutUint32(row[27:31], p.NewRP)
 		out = append(out, row[:]...)
 	}
+	// Mandatory 15-byte trailer (0x1434f3c3f..0x1434f3f6d):
+	// u16(0), u16(0xffff no MVP notice), u32(0), u8(0), u8(0xff), u32(0), u8(0 extraCount).
+	var trailer [15]byte
+	binary.LittleEndian.PutUint16(trailer[2:4], 0xffff)
+	trailer[9] = 0xff
+	out = append(out, trailer[:]...)
 	return out
 }
 
@@ -244,13 +404,40 @@ type PvPRecord struct {
 	WinStreak uint32
 }
 
+// PvPGradeFromExp maps cumulative PvP EXP to its 0-based grade (0..22) per
+// etc/newfairpvp/newfairpvpgrade.etc [CharacterExpertGrade].
+var pvpExpertGradeThresholds = [23]uint32{
+	0, 5000, 15000, 30000, 50000, 80000, 125000, 185000, 275000, 395000,
+	545000, 725000, 935000, 1175000, 1445000, 1745000, 2075000, 2435000,
+	2825000, 3245000, 4095000, 5095000, 6345000,
+}
+
+func PvPGradeFromExp(pvpExp uint32) byte {
+	var grade byte
+	for i := 1; i < len(pvpExpertGradeThresholds); i++ {
+		if pvpExp >= pvpExpertGradeThresholds[i] {
+			grade = byte(i)
+		} else {
+			break
+		}
+	}
+	return grade
+}
+
+// EncodePvPRecordNoti encodes NOTI 48 (0x1435061d0..0x143506611):
+//   b[0:4]   u32 Wins
+//   b[4:8]   u32 Losses
+//   b[8:12]  u32 PvPExp    -> actor->vtable[0x1b68] (SetPvPExp, 0x143d524d0)
+//   b[12]    u8  Grade     -> [userInfo+0x314] (0..22)
+//   b[13:17] u32 RP        -> [userInfo+0x324] (town) / vtable[0x1b88] (arena)
+//   b[17:21] u32 WinStreak -> [userInfo+0x32c]
 func EncodePvPRecordNoti(rec PvPRecord) []byte {
 	var b [21]byte
 	binary.LittleEndian.PutUint32(b[0:4], rec.Wins)
 	binary.LittleEndian.PutUint32(b[4:8], rec.Losses)
-	binary.LittleEndian.PutUint32(b[8:12], rec.RP)
+	binary.LittleEndian.PutUint32(b[8:12], rec.PvPExp)
 	b[12] = rec.Grade
-	binary.LittleEndian.PutUint32(b[13:17], rec.PvPExp)
+	binary.LittleEndian.PutUint32(b[13:17], rec.RP)
 	binary.LittleEndian.PutUint32(b[17:21], rec.WinStreak)
 	return b[:]
 }
@@ -398,15 +585,15 @@ func DecodeAPCPvPResultRequest(body []byte) (APCPvPResultRequest, error) {
 	return req, nil
 }
 
-// ArcadeRoundInfoRequest is sent in CMD 1279 (0x14267197d / 0x142675096).
+// ArcadeRoundInfoRequest is sent in CMD 1279 (0x14267196d / 0x142675050).
 type ArcadeRoundInfoRequest struct {
-	WinFlag     byte
+	EventType   byte // body[0]: 1=round end, 0=round start/abort
 	AICharIndex uint32
-	RoundNum    byte
-	MaxRound    byte
+	MaxRound    byte // body[5]
+	RoundNum    byte // body[6] (1-based)
 	ElapsedSec  uint32
 	CoinsUsed   byte
-	HPFlag      byte
+	WinFlag     byte // body[12]: 1=win, 0=loss
 }
 
 func DecodeArcadeRoundInfoRequest(body []byte) (ArcadeRoundInfoRequest, error) {
@@ -414,10 +601,10 @@ func DecodeArcadeRoundInfoRequest(body []byte) (ArcadeRoundInfoRequest, error) {
 	if len(body) < 7 {
 		return req, errors.New("arcade round info request truncated")
 	}
-	req.WinFlag = body[0]
+	req.EventType = body[0]
 	req.AICharIndex = binary.LittleEndian.Uint32(body[1:5])
-	req.RoundNum = body[5]
-	req.MaxRound = body[6]
+	req.MaxRound = body[5]
+	req.RoundNum = body[6]
 	if len(body) >= 11 {
 		req.ElapsedSec = binary.LittleEndian.Uint32(body[7:11])
 	}
@@ -425,7 +612,7 @@ func DecodeArcadeRoundInfoRequest(body []byte) (ArcadeRoundInfoRequest, error) {
 		req.CoinsUsed = body[11]
 	}
 	if len(body) >= 13 {
-		req.HPFlag = body[12]
+		req.WinFlag = body[12]
 	}
 	return req, nil
 }

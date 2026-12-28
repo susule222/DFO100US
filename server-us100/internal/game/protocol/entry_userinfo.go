@@ -34,6 +34,7 @@ type EntryBasicProbe struct {
 	GuildName            string // 0x143803e00: raw guild name (<=63B, NULs stripped)
 	GuildMark            uint32 // 0x143803e00 -> 0x143f28050
 	GuildRight           uint16 // 0x143803e00 -> [userInfo+0x33c]
+	PvPGrade             byte   // 0x1438081cf..0x14380847e -> [userInfo+0x314] (0..22)
 	Character            CharacterRow
 }
 
@@ -156,7 +157,7 @@ func UserInfoBasicProbe(s EntryBasicProbe) ([]byte, error) {
 	//   u8 grow_packed (low 4 bits -> [tmp+0x0c] grow, bits 4..6 -> [tmp+0x10] second_grow),
 	//   u8 level ([tmp+0x18]), u8 ([tmp+0x314]), u8 ([tmp+0x20]).
 	growPacked := packGrowTypeV224(r.Advancement, r.Awakening)
-	p = append(p, r.Profession, growPacked, r.Level, 0, 0)
+	p = append(p, r.Profession, growPacked, r.Level, s.PvPGrade, 0)
 
 	var err error
 	p, err = appendAppearanceRowsV224(p, r.Equipment)

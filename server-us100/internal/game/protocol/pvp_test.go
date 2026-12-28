@@ -68,8 +68,8 @@ func TestPvPRecordAndAPCMatchingEncoders(t *testing.T) {
 	if len(rec) != 21 {
 		t.Fatalf("record len=%d want 21", len(rec))
 	}
-	if binary.LittleEndian.Uint32(rec[8:12]) != 850 || rec[12] != 2 {
-		t.Fatalf("record field mismatch")
+	if binary.LittleEndian.Uint32(rec[8:12]) != 120 || rec[12] != 2 || binary.LittleEndian.Uint32(rec[13:17]) != 850 || binary.LittleEndian.Uint32(rec[17:21]) != 2 {
+		t.Fatalf("record field mismatch: %x", rec)
 	}
 	apc := EncodeAPCMatchingDataNoti(800, true)
 	if len(apc) != 5 || binary.LittleEndian.Uint32(apc[0:4]) != 800 || apc[4] != 1 {
@@ -109,13 +109,13 @@ func TestDecodeAPCPvPPackets(t *testing.T) {
 	rndBuf := make([]byte, 13)
 	rndBuf[0] = 1
 	binary.LittleEndian.PutUint32(rndBuf[1:5], 1201)
-	rndBuf[5] = 2
-	rndBuf[6] = 5
+	rndBuf[5] = 5 // MaxRound
+	rndBuf[6] = 2 // RoundNum (1-based)
 	binary.LittleEndian.PutUint32(rndBuf[7:11], 45)
 	rndBuf[11] = 0
-	rndBuf[12] = 1
+	rndBuf[12] = 1 // WinFlag
 	rnd, err := DecodeArcadeRoundInfoRequest(rndBuf)
-	if err != nil || rnd.WinFlag != 1 || rnd.AICharIndex != 1201 || rnd.RoundNum != 2 || rnd.MaxRound != 5 || rnd.ElapsedSec != 45 {
+	if err != nil || rnd.EventType != 1 || rnd.WinFlag != 1 || rnd.AICharIndex != 1201 || rnd.RoundNum != 2 || rnd.MaxRound != 5 || rnd.ElapsedSec != 45 {
 		t.Fatalf("round decode mismatch: %+v err=%v", rnd, err)
 	}
 }

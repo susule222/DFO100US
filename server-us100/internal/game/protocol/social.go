@@ -13,7 +13,7 @@ const (
 	CmdSocialOp         uint16 = 62   // 0x3e (0x144b41570 / ACK 0x143480f00)
 	CmdBlacklistAdd     uint16 = 118  // 0x76 (0x143f77482 / ACK 0x1434b8da0)
 	CmdMailSend         uint16 = 135  // 0x87 (ACK 0x143488670)
-	CmdPvPRecord        uint16 = 151  // 0x97 (0x144b4f9a0 / ACK 0x14349f500)
+	CmdPvPRecord        uint16 = 151  // deprecated alias for CmdCallGuildInvite (guild.go:24); real PvP score query is CmdIntegrateMatchPvPScore (374)
 	CmdFriendAdd        uint16 = 290  // 0x122 (0x143f77690 / ACK 0x14349a190)
 	NotiFriendList      uint16 = 273  // 0x111 (0x143510570)
 	CmdExplorerClubInfo uint16 = 375  // 0x177 (ACK 0x144e52170)

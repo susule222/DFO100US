@@ -4664,7 +4664,7 @@ func main() {
 				}
 				continue
 			}
-			if worldState != nil && bootstrapped && frame.Type == 1 {
+			if worldState != nil && bootstrapped && frame.Type == 1 && worldState.role.ID != 0 {
 				var arenaFn func() ([]outboundPacket, error)
 				switch frame.ID {
 				case protocol.CmdMakePvPRoom:
@@ -4673,9 +4673,9 @@ func main() {
 					arenaFn = func() ([]outboundPacket, error) { return worldState.handleAPCPvPStart(plaintext) }
 				case protocol.CmdAPCPvPDie, protocol.CmdAPCPvPTimeOut:
 					id := frame.ID
-					arenaFn = func() ([]outboundPacket, error) { return worldState.handleAPCPvPEnd(id, plaintext) }
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handleAPCPvPEndWithFrame(id, frame.Raw, plaintext) }
 				case protocol.CmdArcadeModePvPRoundInfo:
-					arenaFn = func() ([]outboundPacket, error) { return worldState.handleArcadeRoundInfo(plaintext) }
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handleArcadeRoundInfoWithFrame(frame.Raw, plaintext) }
 				case protocol.CmdRequestIntegratedMatching:
 					arenaFn = func() ([]outboundPacket, error) { return worldState.handleRequestIntegratedMatching(plaintext) }
 				case protocol.CmdCancelIntegratedMatching:
@@ -4684,6 +4684,8 @@ func main() {
 					arenaFn = func() ([]outboundPacket, error) { return worldState.handlePvPChannelInfo(plaintext) }
 				case protocol.CmdIntegrateMatchingUserCnt:
 					arenaFn = func() ([]outboundPacket, error) { return worldState.handleIntegrateMatchingUserCount(plaintext) }
+				case protocol.CmdIntegrateMatchPvPScore:
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handleIntegrateMatchPvPScore(plaintext) }
 				case protocol.CmdEnterPvPRoom,
 					protocol.CmdSetPvPSeatState,
 					protocol.CmdSetPvPReadyState,
@@ -4701,16 +4703,19 @@ func main() {
 					protocol.CmdMatchingDungeonExit,
 					protocol.CmdColosseumPurchaseTicket,
 					protocol.CmdColosseumUpdateReward,
+					protocol.CmdIntegrateMatchingDirectComplete,
+					protocol.CmdIntegrateMatchingModeChange,
 					protocol.CmdPvPRoomForSimulation,
 					protocol.CmdPvPSeasonReward,
 					protocol.CmdCheckPvPPrivateChar,
+					protocol.CmdPvPMissionArcadeMode,
 					protocol.CmdSetPvPUserState,
 					protocol.CmdArcadePvPDataCopy,
 					protocol.CmdUsagePvPFatigue,
 					protocol.CmdPvPFatigueReward,
 					protocol.CmdChangePvPPrivateToNormal:
 					id := frame.ID
-					arenaFn = func() ([]outboundPacket, error) { return worldState.handlePvPSimpleAck(id, plaintext) }
+					arenaFn = func() ([]outboundPacket, error) { return worldState.handlePvPSimpleAckWithFrame(id, frame.Raw, plaintext) }
 				}
 				if arenaFn != nil {
 					if !verified {
@@ -5601,6 +5606,8 @@ func main() {
 				}
 				if worldState != nil && worldState.isArenaSession() {
 					packets = append(packets, worldState.arenaEntryPackets()...)
+				} else if worldState != nil {
+					packets = append(packets, worldState.townPvPRecordPacket())
 				}
 				if body, ke := basicKeysOnEntry(characters.Store, developmentAccount); ke != nil {
 					event(map[string]any{"kind": "basic_keys_read_error", "error": ke.Error()})

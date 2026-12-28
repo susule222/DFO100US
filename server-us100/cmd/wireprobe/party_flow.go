@@ -511,7 +511,8 @@ func (w *worldSession) handlePeerRequest(p []byte) ([]outboundPacket, error) {
 			return out, nil
 
 		case protocol.PeerReqPartyInvite0, protocol.PeerReqPartyInvite2, protocol.PeerReqPartyJoin, protocol.PeerReqSquadInvite:
-			if target.activeDungeon != nil || target.selectingDungeon || w.activeDungeon != nil {
+			if target.activeDungeon != nil || target.selectingDungeon || w.activeDungeon != nil ||
+				w.isArenaSession() || target.isArenaSession() || w.channelCtx[1] != target.channelCtx[1] {
 				return out, nil
 			}
 			hub.mu.Lock()
@@ -593,6 +594,10 @@ func (w *worldSession) handlePeerRequest(p []byte) ([]outboundPacket, error) {
 		return out, nil
 
 	case protocol.PeerReqPartyInvite0, protocol.PeerReqPartyInvite2, protocol.PeerReqPartyJoin, protocol.PeerReqSquadInvite:
+		if w.isArenaSession() {
+			st.mu.Unlock()
+			return out, nil
+		}
 		addPkt, aerr := mgr.AdditionPacket(ai, w.channelCtx)
 		basicPayload, berr := mgr.BasicPacket(ai, w.channelCtx)
 		st.mu.Unlock()
@@ -690,7 +695,7 @@ func (w *worldSession) handlePeerResponse(p []byte) ([]outboundPacket, error) {
 		return nil, err
 	}
 	out := []outboundPacket{{Name: "peer_response_ack", Kind: 1, ID: 11, Payload: []byte{0, 0, 0}}}
-	if w == nil || w.role.WireID == 0 {
+	if w == nil || w.role.WireID == 0 || w.isArenaSession() {
 		return out, nil
 	}
 	hub := w.worldHub()
@@ -705,7 +710,8 @@ func (w *worldSession) handlePeerResponse(p []byte) ([]outboundPacket, error) {
 		}
 		return out, nil
 	}
-	if w.activeDungeon != nil || w.selectingDungeon || inviter == nil || inviter.activeDungeon != nil {
+	if w.activeDungeon != nil || w.selectingDungeon || inviter == nil || inviter.activeDungeon != nil ||
+		w.isArenaSession() || inviter.isArenaSession() || w.channelCtx[1] != inviter.channelCtx[1] {
 		return out, nil
 	}
 
@@ -788,7 +794,7 @@ func (w *worldSession) handlePartyCreate(p []byte) ([]outboundPacket, error) {
 	out := []outboundPacket{
 		{Name: "party_create_ack", Kind: 1, ID: 12, Payload: []byte{1}},
 	}
-	if w == nil || w.role.WireID == 0 {
+	if w == nil || w.role.WireID == 0 || w.isArenaSession() {
 		return out, nil
 	}
 	if w.hub != nil {
@@ -1070,7 +1076,7 @@ func (w *worldSession) handlePartyKick(p []byte) ([]outboundPacket, error) {
 		return nil, err
 	}
 	out := []outboundPacket{{Name: "party_kick_ack", Kind: 1, ID: protocol.CmdPartyKick, Payload: []byte{1}}}
-	if w == nil || w.role.WireID == 0 {
+	if w == nil || w.role.WireID == 0 || w.isArenaSession() {
 		return out, nil
 	}
 	if w.activeDungeon != nil {
@@ -1116,7 +1122,7 @@ func (w *worldSession) handlePartyPromoteLeader(p []byte) ([]outboundPacket, err
 		return nil, err
 	}
 	out := []outboundPacket{{Name: "party_leader_ack", Kind: 1, ID: protocol.CmdPartyLeaderChange, Payload: []byte{1}}}
-	if w == nil || w.role.WireID == 0 {
+	if w == nil || w.role.WireID == 0 || w.isArenaSession() {
 		return out, nil
 	}
 	if w.hub != nil {

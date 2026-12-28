@@ -302,23 +302,10 @@ func (w *worldSession) handleSocialOp(_ []byte) ([]outboundPacket, error) {
 	return []outboundPacket{{Name: "social_op_ack", Kind: 1, ID: protocol.CmdSocialOp, Payload: []byte{1, 0}}}, nil
 }
 
-// handlePvPRecord handles CMD 151 (0x97): acknowledges query and pushes an AI arena summary whisper.
-func (w *worldSession) handlePvPRecord(p []byte) ([]outboundPacket, error) {
-	req, err := protocol.DecodePvPRecordRequest(p)
-	if err != nil {
-		return nil, err
-	}
-	out := []outboundPacket{{Name: "pvp_record_ack", Kind: 1, ID: protocol.CmdPvPRecord, Payload: []byte{1}}}
-	if ai, ok := w.lookupTownAIByName(req.CharName); ok && ai != nil {
-		rp := 1100 + int(ai.Level)*5
-		wins := 8 + int(ai.Level)/4
-		losses := 3 + int(ai.Level)%5
-		summary := fmt.Sprintf("Arena record: RP %d | %dW %dL", rp, wins, losses)
-		if msg, err := protocol.EncodeChatNoti(protocol.ChatTypeWhisper, ai.ActorID, w.socialServerID(), summary, ai.Name); err == nil {
-			out = append(out, outboundPacket{Name: "pvp_record_ai_whisper", Kind: 0, ID: protocol.NotiChat, Payload: msg})
-		}
-	}
-	return out, nil
+// handlePvPRecord handles CMD 151 (0x97, ENUM_CMDPACKET_CALL_GUILD_INVITE).
+// Historically misidentified as a PvP record query; the real PvP score query is CMD 374.
+func (w *worldSession) handlePvPRecord(_ []byte) ([]outboundPacket, error) {
+	return []outboundPacket{{Name: "guild_invite_call_ack", Kind: 1, ID: protocol.CmdCallGuildInvite, Payload: []byte{1}}}, nil
 }
 
 // handleMailSend handles CMD 135 (0x87): cleanly acknowledges compose-mail submission

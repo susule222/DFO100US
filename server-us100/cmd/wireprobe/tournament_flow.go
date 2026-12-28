@@ -195,6 +195,9 @@ func (w *worldSession) tournamentSettlementExit(r protocol.SettlementExit) (*dun
 		binary.LittleEndian.PutUint32(request[16:], uint32(w.activeDungeon.Maze.Quest))
 		pending, route, e = copy.selectDungeon(request)
 		nextCatalog = copy.activeDungeonCatalog
+		if pending != nil {
+			w.role = copy.role
+		}
 	case 1:
 		copy := *w
 		copy.activeDungeon = nil

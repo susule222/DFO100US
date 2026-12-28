@@ -74,6 +74,9 @@ func (w *worldSession) dungeonGateAt(p []byte, now time.Time) ([]outboundPacket,
 	if w == nil || w.role.ID == 0 {
 		return nil, fmt.Errorf("dungeon gate without selected character")
 	}
+	if w.isArenaSession() {
+		return nil, fmt.Errorf("dungeons disabled in arena channel")
+	}
 	w.wisdomEntryPermit = wisdomEntryPermit{}
 	requested, e := protocol.DecodeDungeonGate(p)
 	if e != nil {
@@ -747,6 +750,9 @@ func (w *worldSession) selectDungeon(p []byte) (*dungeon.Session, []outboundPack
 func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Session, []outboundPacket, error) {
 	if w == nil || w.dungeons == nil || w.role.ID == 0 {
 		return nil, nil, fmt.Errorf("dungeon catalog or character unavailable")
+	}
+	if w.isArenaSession() {
+		return nil, nil, fmt.Errorf("dungeons disabled in arena channel")
 	}
 	if w.activeDungeon != nil {
 		return nil, nil, fmt.Errorf("dungeon entry already active")

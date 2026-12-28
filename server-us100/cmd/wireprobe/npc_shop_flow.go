@@ -516,6 +516,12 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 	if !ok {
 		return nil, 9, fmt.Errorf("item %d not found in shop %d (npc %d)", req.ItemTemplate, req.ShopID, req.NPCID)
 	}
+	// Arena shops 73 (Chobung) and 103 (Haru) contain 29 PvP booster boxes whose
+	// Victory Point prices were not extracted from PVF (0 gold, empty materials).
+	// Enforce a safe Colosseum Stamp (10092947) cost instead of allowing 0-cost buys.
+	if (req.ShopID == 73 || req.ShopID == 103) && entry.Gold == 0 && len(entry.Materials) == 0 && len(entry.VarMaterials) == 0 {
+		entry.Materials = []npcShopMaterialCost{{ID: arenaColosseumStampTemplate, Count: 5}}
+	}
 
 	dayKey := w.activityDay(now)
 	weekKey := w.eventPolicy().WeeklyCycleKey(now)

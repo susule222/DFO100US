@@ -74,7 +74,8 @@ type State struct {
 	EquipmentPending bool    `json:"equipment_pending"`
 	ExpBuffBonus     float64 `json:"exp_buff_bonus,omitempty"`
 	ExpBuffUntil     int64   `json:"exp_buff_until,omitempty"`
-	ProficiencyExp   uint64  `json:"proficiency_exp,omitempty"`
+	ProficiencyExp   uint64             `json:"proficiency_exp,omitempty"`
+	PvPSkills        *PvPSkillTreeState `json:"pvp_skills,omitempty"`
 }
 type Service struct {
 	Store     *storage.Store
@@ -313,6 +314,7 @@ func (s *Service) EntryBasicProbeWithDisguise(role storage.Character, channelCon
 	var guildID, guildMark uint32
 	var guildName string
 	var guildRight uint16
+	var pvpGrade byte
 	expertJob := state.ExpertJob
 	expertJobExp := state.ExpertJobExp
 	if s != nil {
@@ -331,6 +333,14 @@ func (s *Service) EntryBasicProbeWithDisguise(role storage.Character, channelCon
 			partyFrame, partyReqFrame, weaponSkin = s.equippedTownSkins(role.AccountID, role.ID)
 			if expertJob == 0 && state.ExpertJobGiveupCount == 0 && role.ID > 0 {
 				expertJob = s.CompletedExpertJob(role.AccountID, role.ID)
+			}
+			if role.ID > 0 {
+				var savedPvP struct {
+					PvPExp uint32 `json:"pvp_exp"`
+				}
+				if ok, perr := s.Store.Database().Get("pvp_records", fmt.Sprintf("%d/%d", role.AccountID, role.ID), &savedPvP); perr == nil && ok {
+					pvpGrade = protocol.PvPGradeFromExp(savedPvP.PvPExp)
+				}
 			}
 		}
 		if s.Store != nil && role.ID > 0 {
@@ -365,6 +375,7 @@ func (s *Service) EntryBasicProbeWithDisguise(role storage.Character, channelCon
 		GuildName:            guildName,
 		GuildMark:            guildMark,
 		GuildRight:           guildRight,
+		PvPGrade:             pvpGrade,
 		Character: protocol.CharacterRow{
 			Name:        role.Name,
 			Profession:  role.Profession,

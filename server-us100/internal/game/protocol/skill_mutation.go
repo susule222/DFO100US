@@ -6,8 +6,8 @@ import (
 )
 
 type SkillMove struct {
-	Tree, From, To byte
-	Selected       bool
+	Tree, From, To, Mode byte
+	Selected             bool
 }
 
 func DecodeSkillMove(p []byte) (SkillMove, error) {
@@ -24,9 +24,10 @@ func DecodeSkillMove(p []byte) (SkillMove, error) {
 	if r.Tree > 1 || int32(binary.LittleEndian.Uint32(p[3:])) != -1 {
 		return r, fmt.Errorf("unsupported skill move context")
 	}
-	// US100 appends a zero mode byte before the digest; older drags use
-	// seven semantic bytes. Both frames pad to 16, so check the digest.
-	if len(p) == 16 && p[7] == 0 && digestRequestTail(p, 8, 16) == nil {
+	// US100 appends a mode byte (0=PvE, non-zero=PvP) before the digest; older
+	// drags use seven semantic bytes. Both frames pad to 16, so check the digest.
+	if len(p) == 16 && digestRequestTail(p, 8, 16) == nil {
+		r.Mode = p[7]
 		return r, nil
 	}
 	return r, digestRequestTail(p, 7, 16)

@@ -64,7 +64,7 @@ func (s *Service) validatePosition(level byte, p storage.WorldPosition, enforceQ
 	if !ok {
 		return errors.New("unknown area")
 	}
-	if uint32(level) < a.MinimumLevel {
+	if uint32(level) < a.MinimumLevel && p.Town != 10 {
 		return ErrLevel
 	}
 	checkQuests := false
@@ -126,7 +126,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	if !exists {
 		return old, errors.New("unknown destination area")
 	}
-	if uint32(level) < dest.MinimumLevel {
+	if uint32(level) < dest.MinimumLevel && r.Town != 10 {
 		return old, ErrLevel
 	}
 	src, ok := s.Catalog.Areas[catalog.AreaKey(old.Town, old.Area)]
@@ -245,7 +245,7 @@ func (s *Service) AuraTeleport(level byte, old storage.WorldPosition, town, area
 	if !exists {
 		return old, errors.New("unknown destination area")
 	}
-	if uint32(level) < dest.MinimumLevel {
+	if uint32(level) < dest.MinimumLevel && town != 10 {
 		return old, ErrLevel
 	}
 	next := storage.WorldPosition{Town: town, Area: area, X: x, Y: y, LastSeria: cloneSeriaAnchor(old.LastSeria)}

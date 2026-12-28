@@ -187,14 +187,33 @@ func titleQuestSatisfiedServerSide(
 	accountMats map[uint32]uint32,
 	completedQuests map[uint32]bool,
 	eqCat *inventory.EquipmentCatalog,
+	pvpRec ...arenaRecordData,
 ) bool {
 	if entry == nil || entry.QuestID == 0 {
 		return false
 	}
-	if entry.MinLevel > 0 && uint16(cs.Level) < entry.MinLevel {
+	bypassLevelGate := entry.Kind == "[pvp quest]" && entry.SubType == 8
+	if !bypassLevelGate && entry.MinLevel > 0 && uint16(cs.Level) < entry.MinLevel {
 		return false
 	}
 	switch entry.Kind {
+	case "[pvp quest]":
+		var rec arenaRecordData
+		if len(pvpRec) > 0 {
+			rec = pvpRec[0]
+		}
+		switch entry.SubType {
+		case 1:
+			need := int32(entry.CheckCount)
+			if len(entry.ObjectiveInts) > 0 && entry.ObjectiveInts[0] > need {
+				need = entry.ObjectiveInts[0]
+			}
+			return need > 0 && rec.Wins >= uint32(need)
+		case 8:
+			return len(entry.ObjectiveInts) > 0 && entry.ObjectiveInts[0] > 0 && uint32(rec.Grade) >= uint32(entry.ObjectiveInts[0])
+		default:
+			return false
+		}
 	case "[clear quest]":
 		hasPositive := false
 		for _, id := range entry.ObjectiveInts {
@@ -297,6 +316,7 @@ func evaluateServerTitleQuests(
 	role storage.Character,
 	completedQuestIDs []uint32,
 	accountMats map[uint32]uint32,
+	pvpRec ...arenaRecordData,
 ) ([]*catalog.TitleBookEntry, bool) {
 	if st == nil || cat == nil {
 		return nil, false
@@ -343,7 +363,7 @@ func evaluateServerTitleQuests(
 			continue
 		}
 		entry := cat.ByQuest[qid]
-		if titleQuestSatisfiedServerSide(entry, cs, bag, itemCounts, accountMats, completedSet, eqCat) {
+		if titleQuestSatisfiedServerSide(entry, cs, bag, itemCounts, accountMats, completedSet, eqCat, pvpRec...) {
 			if u, isNew := recordCompletedTitleQuest(st, cat, qid, &bag); isNew {
 				changed = true
 				if u != nil {
@@ -418,7 +438,13 @@ func prepareTitleBookEntry(
 		return spaces, nil, nil, nil
 	}
 	st := loadTitleBook(store, account, role.ID)
-	if _, changed := evaluateServerTitleQuests(&st, cat, eqCat, role, completedQuestIDs, accountMats); changed {
+	var pvpRec arenaRecordData
+	if store != nil {
+		if ok, perr := store.Database().Get(pvpRecordsTable, characterOptionKey(account, role.ID), &pvpRec); perr == nil && ok {
+			pvpRec.Grade = computePvPGradeFromExp(pvpRec.PvPExp)
+		}
+	}
+	if _, changed := evaluateServerTitleQuests(&st, cat, eqCat, role, completedQuestIDs, accountMats, pvpRec); changed {
 		if saveErr := saveTitleBook(store, account, role.ID, st); saveErr != nil {
 			return spaces, nil, nil, saveErr
 		}
@@ -893,7 +919,8 @@ func (w *worldSession) checkTitleBookServerConditions(ctx context.Context) []out
 		acctMats, _ = store.AccountMaterials(w.account)
 	}
 	st := loadTitleBook(store, w.account, w.role.ID)
-	unlocked, changed := evaluateServerTitleQuests(&st, w.titleBook, w.titleBookEquipmentCatalog(), w.role, completedIDs, acctMats)
+	pvpRec := w.loadArenaRecord()
+	unlocked, changed := evaluateServerTitleQuests(&st, w.titleBook, w.titleBookEquipmentCatalog(), w.role, completedIDs, acctMats, pvpRec)
 	if !changed {
 		return nil
 	}

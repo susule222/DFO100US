@@ -149,7 +149,7 @@ func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
 	if _, err := ws.handleAPCPvPStart(startBuf); err != nil {
 		t.Fatalf("handleAPCPvPStart: %v", err)
 	}
-	endBuf := []byte{0, 0, 80, 1, 0x20, 0x03, 0, 0} // player win, apcRP=800
+	endBuf := []byte{protocol.APCPvPResultWin, 0, 80, 1, 0x20, 0x03, 0, 0} // player win (body[0]=1), apcRP=800
 	endOut, err := ws.handleAPCPvPEnd(protocol.CmdAPCPvPDie, endBuf)
 	if err != nil {
 		t.Fatalf("handleAPCPvPEnd: %v", err)
@@ -158,15 +158,18 @@ func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
 	for _, pkt := range endOut {
 		switch pkt.ID {
 		case protocol.NotiEndPvP:
-			sawEnd = true
+			sawEnd = len(pkt.Payload) == 11+31+15
 		case protocol.NotiPvPRecord:
-			sawRec = binary.LittleEndian.Uint32(pkt.Payload[0:4]) == 1 && binary.LittleEndian.Uint32(pkt.Payload[8:12]) == 825
+			sawRec = binary.LittleEndian.Uint32(pkt.Payload[0:4]) == 1 &&
+				binary.LittleEndian.Uint32(pkt.Payload[8:12]) == 120 &&
+				pkt.Payload[12] == 0 &&
+				binary.LittleEndian.Uint32(pkt.Payload[13:17]) == 825
 		case protocol.NotiEndPvPResult:
 			sawResult = true
 		}
 	}
 	if !sawEnd || !sawRec || !sawResult {
-		t.Fatalf("expected end=%v rec(1W/825RP)=%v result=%v", sawEnd, sawRec, sawResult)
+		t.Fatalf("expected end=%v rec(1W/120Exp/G0/825RP)=%v result=%v", sawEnd, sawRec, sawResult)
 	}
 
 	// Confirm reward gold persisted in character bag.
@@ -180,5 +183,47 @@ func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
 	}
 	if bag.Gold != 1000+arenaWinGold {
 		t.Fatalf("gold mismatch: got %d want %d", bag.Gold, 1000+arenaWinGold)
+	}
+}
+
+func TestTownPvPRecordPacketAndGradeCurve(t *testing.T) {
+	ws, _ := setupTestArenaSession(t, 38, 0)
+	ws.saveArenaRecord(arenaRecordData{
+		RP:        950,
+		Wins:      4,
+		Losses:    2,
+		WinStreak: 3,
+		PvPExp:    15000,
+		Grade:     15, // stale legacy grade must be normalized by loadArenaRecord
+	})
+	ws.arena.Loaded = false
+
+	pkt := ws.townPvPRecordPacket()
+	if pkt.Kind != 0 || pkt.ID != protocol.NotiPvPRecord || len(pkt.Payload) != 21 {
+		t.Fatalf("unexpected townPvPRecordPacket: %+v", pkt)
+	}
+	if got := binary.LittleEndian.Uint32(pkt.Payload[0:4]); got != 4 {
+		t.Fatalf("wins=%d want 4", got)
+	}
+	if got := binary.LittleEndian.Uint32(pkt.Payload[4:8]); got != 2 {
+		t.Fatalf("losses=%d want 2", got)
+	}
+	if got := binary.LittleEndian.Uint32(pkt.Payload[8:12]); got != 15000 {
+		t.Fatalf("pvpExp=%d want 15000", got)
+	}
+	if got := pkt.Payload[12]; got != 2 {
+		t.Fatalf("grade=%d want 2", got)
+	}
+	if got := binary.LittleEndian.Uint32(pkt.Payload[13:17]); got != 950 {
+		t.Fatalf("rp=%d want 950", got)
+	}
+	if got := binary.LittleEndian.Uint32(pkt.Payload[17:21]); got != 3 {
+		t.Fatalf("winStreak=%d want 3", got)
+	}
+	if g := computePvPGradeFromExp(0); g != 0 {
+		t.Fatalf("grade(0)=%d want 0", g)
+	}
+	if g := computePvPGradeFromExp(6345000); g != 22 {
+		t.Fatalf("grade(6345000)=%d want 22", g)
 	}
 }

@@ -27,6 +27,7 @@ func clearSelectedWorld(w *worldSession) {
 		w.state = storage.WorldState{}
 		w.activeDungeon = nil
 		w.activeDungeonCatalog = nil
+		w.arena = nil
 		w.soloPartyReady = false
 		w.lastKnownMailIDs = nil
 		w.mailTrackerInit = false
