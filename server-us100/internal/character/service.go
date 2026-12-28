@@ -57,6 +57,7 @@ type State struct {
 	ExpertJobShopEndurance uint32             `json:"expert_job_shop_endurance,omitempty"`
 	SkillStyleExpanded     bool               `json:"skill_style_expanded,omitempty"`
 	ActiveSkillTree        byte               `json:"active_skill_tree,omitempty"`
+	SPDiscountUnlocked     bool               `json:"sp_discount_unlocked,omitempty"`
 	SlotExpansionMask      byte               `json:"slot_expansion_mask,omitempty"`
 	Attributes             map[string]float32 `json:"attributes"`
 	InitialSkills          []int32            `json:"initial_skill_cells"`

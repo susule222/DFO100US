@@ -16,8 +16,9 @@ type FinishReceipt struct {
 	Quest             uint16                   `json:"quest"`
 	Experience        uint32                   `json:"experience"`
 	Gold              uint32                   `json:"gold,omitempty"`
-	Awakening         byte                     `json:"awakening,omitempty"`
-	TP                uint16                   `json:"tp,omitempty"`
+	Awakening          byte                     `json:"awakening,omitempty"`
+	SPDiscountUnlocked bool                     `json:"sp_discount_unlocked,omitempty"`
+	TP                 uint16                   `json:"tp,omitempty"`
 	ExpertJob         byte                     `json:"expert_job,omitempty"`
 	SlotExpansionMask byte                     `json:"slot_expansion_mask,omitempty"`
 	Source            string                   `json:"source"`
@@ -207,7 +208,18 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 		var grantedAwakening byte
 		var grantedExpertJob byte
 		var grantedSlotMask byte
-		if awakeningReward > state.Awakening || tpReward > 0 || (expertJobReward > 0 && expertJobReward != state.ExpertJob) || (slotExpansionReward != 0 && state.SlotExpansionMask&slotExpansionReward != slotExpansionReward) {
+		var grantedSPDiscount bool
+		questUnlocksSPDiscount := r.ID == 6413 || r.ID == 12313
+		if !questUnlocksSPDiscount {
+			for _, tok := range cells(d.Script.Cells, "[check skill on clear]") {
+				if tok.Text == "sp discount" {
+					questUnlocksSPDiscount = true
+					break
+				}
+			}
+		}
+		unlockSPDiscount := (questUnlocksSPDiscount || awakeningReward >= 3) && !state.SPDiscountUnlocked
+		if awakeningReward > state.Awakening || unlockSPDiscount || tpReward > 0 || (expertJobReward > 0 && expertJobReward != state.ExpertJob) || (slotExpansionReward != 0 && state.SlotExpansionMask&slotExpansionReward != slotExpansionReward) {
 			var doc map[string]json.RawMessage
 			if e := json.Unmarshal(saved.State, &doc); e != nil {
 				return nil, nil, nil, e
@@ -219,6 +231,30 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 				}
 				doc["awakening"] = rawAwak
 				grantedAwakening = awakeningReward
+			}
+			if unlockSPDiscount {
+				var nextSt character.State
+				if e := json.Unmarshal(saved.State, &nextSt); e != nil {
+					return nil, nil, nil, e
+				}
+				if awakeningReward > nextSt.Awakening {
+					nextSt.Awakening = awakeningReward
+				}
+				if character.ApplySPDiscountTransition(s.Learning, current.Profession, &nextSt) {
+					doc["sp_discount_unlocked"] = json.RawMessage("true")
+					if rawSP, e := json.Marshal(nextSt.SkillPoints); e == nil {
+						doc["skill_points"] = rawSP
+					}
+					if rawLS, e := json.Marshal(nextSt.LearnedSkills); e == nil {
+						doc["learned_skills"] = rawLS
+					}
+					if nextSt.TacticianRanks == nil {
+						delete(doc, "tactician_paid_ranks")
+					} else if rawTR, e := json.Marshal(nextSt.TacticianRanks); e == nil {
+						doc["tactician_paid_ranks"] = rawTR
+					}
+					grantedSPDiscount = true
+				}
 			}
 			if expertJobReward > 0 && expertJobReward != state.ExpertJob {
 				rawEJ, e := json.Marshal(expertJobReward)
@@ -303,7 +339,7 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 			}
 			items = append(items, item)
 		}
-		receipt, e := json.Marshal(FinishReceipt{Quest: r.ID, Experience: gain, Gold: gold, Awakening: grantedAwakening, TP: tpReward, ExpertJob: grantedExpertJob, SlotExpansionMask: grantedSlotMask, Source: s.Catalog.Source.Checksum, Model: s.Progression.Rules.Model, Items: items, DNLConsumed: dnlConsumed, DNLAwards: dnlAwards, Consumed: consumed})
+		receipt, e := json.Marshal(FinishReceipt{Quest: r.ID, Experience: gain, Gold: gold, Awakening: grantedAwakening, SPDiscountUnlocked: grantedSPDiscount, TP: tpReward, ExpertJob: grantedExpertJob, SlotExpansionMask: grantedSlotMask, Source: s.Catalog.Source.Checksum, Model: s.Progression.Rules.Model, Items: items, DNLConsumed: dnlConsumed, DNLAwards: dnlAwards, Consumed: consumed})
 		return saved.State, receipt, matDeltas, e
 	}, s.Index().Entries[uint32(r.ID)].Links)
 	if e != nil {

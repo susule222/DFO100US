@@ -19,7 +19,8 @@ func CumulativeSP(spByLevel map[uint16]uint16, level byte) uint16 {
 	return uint16(total)
 }
 
-func baseTPForLevel(level byte) uint16 {
+// BaseTPForLevel returns the base cumulative TP granted naturally by level (1 per level from Lv.50..100).
+func BaseTPForLevel(level byte) uint16 {
 	if level < 50 {
 		return 0
 	}
@@ -29,7 +30,11 @@ func baseTPForLevel(level byte) uint16 {
 	return uint16(level - 49)
 }
 
-func (s *Service) computeTreeRefund(job byte, state State, tree int, spByLevel map[uint16]uint16) (uint16, uint16, error) {
+func baseTPForLevel(level byte) uint16 {
+	return BaseTPForLevel(level)
+}
+
+func (s *Service) computeTreeRefund(job byte, state State, tree int, discountActive bool, spByLevel map[uint16]uint16) (uint16, uint16, error) {
 	base, err := initialSkills(state)
 	if err != nil {
 		return 0, 0, err
@@ -39,6 +44,8 @@ func (s *Service) computeTreeRefund(job byte, state State, tree int, spByLevel m
 		floor[v.ID] = v.Level
 	}
 	var spentSP, spentTP uint32
+	adv := int(state.Advancement)
+	awk := int(state.Awakening)
 	for id, rank := range state.LearnedSkills[tree] {
 		start := int(floor[id])
 		if int(rank) <= start {
@@ -61,16 +68,31 @@ func (s *Service) computeTreeRefund(job byte, state State, tree int, spByLevel m
 		if len(prices) == 0 {
 			continue
 		}
+		isSteal := !isTP && d.IsStealSkill(adv, awk)
+		stealPct, _, _ := d.stealParams()
+		hasDiscount := !isTP && !isSteal && (discountActive || awk >= 3) && d.SPDiscountQuestID() > 0
 		for lv := start + 1; lv <= int(rank); lv++ {
 			idx := lv - 1
 			if idx >= len(prices) {
 				idx = len(prices) - 1
 			}
-			if prices[idx] > 0 {
+			price := prices[idx]
+			if price <= 0 {
+				continue
+			}
+			if isSteal {
+				price = applyStealCost(price, stealPct)
+			} else if hasDiscount {
+				price -= d.SPDiscountForRank(lv)
+				if price < 0 {
+					price = 0
+				}
+			}
+			if price > 0 {
 				if isTP {
-					spentTP += uint32(prices[idx])
+					spentTP += uint32(price)
 				} else {
-					spentSP += uint32(prices[idx])
+					spentSP += uint32(price)
 				}
 			}
 		}
@@ -85,7 +107,7 @@ func (s *Service) computeTreeRefund(job byte, state State, tree int, spByLevel m
 		totalSP = 65535
 	}
 	totalTP := uint32(state.TechniquePoints[tree]) + spentTP
-	if minTP := uint32(baseTPForLevel(state.Level)); minTP > totalTP {
+	if minTP := uint32(BaseTPForLevel(state.Level)); minTP > totalTP {
 		totalTP = minTP
 	}
 	if totalTP > 65535 {
@@ -107,6 +129,7 @@ func (s *Service) ChangeAdvancement(ctx context.Context, role storage.Character,
 	if targetAdv < 1 || targetAdv > maxAdv {
 		return role, false, fmt.Errorf("invalid target advancement %d for profession %d", targetAdv, role.Profession)
 	}
+	preDiscount := s.precomputedSPDiscount(role)
 	saved, applied, err := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, role.ConfigVersion, key, "source-class-advancement-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		var state State
 		if e := json.Unmarshal(current.State, &state); e != nil {
@@ -121,8 +144,9 @@ func (s *Service) ChangeAdvancement(ctx context.Context, role storage.Character,
 		if allowRechange && state.Advancement == targetAdv {
 			return nil, nil, fmt.Errorf("character is already on branch %d", targetAdv)
 		}
+		discountActive := preDiscount || state.Awakening >= 3 || state.SPDiscountUnlocked
 		for tree := 0; tree < 2; tree++ {
-			sp, tp, e := s.computeTreeRefund(current.Profession, state, tree, spByLevel)
+			sp, tp, e := s.computeTreeRefund(current.Profession, state, tree, discountActive, spByLevel)
 			if e != nil {
 				return nil, nil, e
 			}
@@ -154,12 +178,14 @@ func (s *Service) ResetSkills(ctx context.Context, role storage.Character, key s
 	if s.Learning == nil || s.Learning.Source.Checksum != role.ConfigVersion || tree > 1 {
 		return role, false, fmt.Errorf("skill reset service/source unavailable")
 	}
+	preDiscount := s.precomputedSPDiscount(role)
 	saved, applied, err := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, role.ConfigVersion, key, "source-skill-reset-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		var state State
 		if e := json.Unmarshal(current.State, &state); e != nil {
 			return nil, nil, e
 		}
-		sp, tp, e := s.computeTreeRefund(current.Profession, state, int(tree), spByLevel)
+		discountActive := preDiscount || state.Awakening >= 3 || state.SPDiscountUnlocked
+		sp, tp, e := s.computeTreeRefund(current.Profession, state, int(tree), discountActive, spByLevel)
 		if e != nil {
 			return nil, nil, e
 		}

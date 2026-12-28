@@ -15,13 +15,15 @@ func (s *Service) SaveSkillCommands(ctx context.Context, role storage.Character,
 	if s.Learning == nil || s.Learning.Source.Checksum != role.ConfigVersion {
 		return role, false, fmt.Errorf("skill command source mismatch")
 	}
+	preDiscount := s.precomputedSPDiscount(role)
 	saved, applied, e := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, role.ConfigVersion, key, "us100-skill-commands-v1", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
 		var state State
 		if e := json.Unmarshal(cur.State, &state); e != nil {
 			return nil, nil, e
 		}
 		tree := int(activeSkillTree(state))
-		known, e := s.effectiveSkillRanks(cur, state, tree)
+		discountActive := preDiscount || state.Awakening >= 3 || state.SPDiscountUnlocked
+		known, e := s.effectiveSkillRanksWithDiscount(cur, state, tree, discountActive)
 		if e != nil {
 			return nil, nil, e
 		}

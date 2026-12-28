@@ -147,7 +147,7 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	previousLevel := w.level
 	plan = append(plan, outboundPacket{"quest_experience", 0, 37, experience}, outboundPacket{"quest_triggers_updated", 0, 291, triggers}, outboundPacket{"completed_quests_updated", 0, 342, completed})
 	if w.characters != nil {
-		if result.Receipt.Awakening > 0 || result.Receipt.TP > 0 || experience[0] > previousLevel {
+		if result.Receipt.Awakening > 0 || result.Receipt.SPDiscountUnlocked || result.Receipt.TP > 0 || experience[0] > previousLevel {
 			if skillsBody, serr := w.characters.EntrySkills(result.Role); serr == nil {
 				plan = append(plan, outboundPacket{"quest_awakening_skills_updated", 0, 19, skillsBody})
 			}

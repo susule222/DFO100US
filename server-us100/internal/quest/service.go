@@ -24,6 +24,7 @@ type Service struct {
 	Catalog     catalog.QuestCatalog
 	Professions catalog.Characters
 	Progression *character.ProgressionService
+	Learning    *character.LearningCatalog
 	Inventory   *inventory.Awarder
 	DNL         DNLInventoryBridge
 	index       *Index

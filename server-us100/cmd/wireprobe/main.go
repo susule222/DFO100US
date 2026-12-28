@@ -978,7 +978,7 @@ func main() {
 		if data.Source.Checksum != characters.Catalog.Source.Checksum {
 			log.Fatal("quest/character source versions differ")
 		}
-		questService = &quest.Service{Store: characters.Store, Catalog: data, Professions: characters.Catalog, Progression: progressionService}
+		questService = &quest.Service{Store: characters.Store, Catalog: data, Professions: characters.Catalog, Progression: progressionService, Learning: characters.Learning}
 		if *equipmentRewardFile != "" {
 			if lootService == nil {
 				log.Fatal("quest inventory requires the shared bag catalog")
@@ -4676,7 +4676,12 @@ func main() {
 					event(map[string]any{"kind": "quest_clear_check_refused", "id": frame.ID, "error": "invalid checksum or no character"})
 					continue
 				}
-				if _, e := protocol.DecodeQuestClearCheck(plaintext); e != nil {
+				if frame.ID == protocol.CmdQuestClearCheckAlt {
+					if _, e := protocol.DecodeQuestClearCheckBatch(plaintext); e != nil {
+						event(map[string]any{"kind": "quest_clear_check_refused", "id": frame.ID, "error": e.Error()})
+						continue
+					}
+				} else if _, e := protocol.DecodeQuestClearCheck(plaintext); e != nil {
 					event(map[string]any{"kind": "quest_clear_check_refused", "id": frame.ID, "error": e.Error()})
 					continue
 				}
@@ -4696,19 +4701,38 @@ func main() {
 				var decErr error
 				switch frame.ID {
 				case protocol.CmdQuestClearByButton:
+					// Full lower-level epic clear (targetID 0).
 				case protocol.CmdQuestQuickClear:
-					_, decErr = protocol.DecodeQuestQuickClear(plaintext)
+					var qid uint32
+					qid, decErr = protocol.DecodeQuestQuickClear(plaintext)
+					if decErr == nil {
+						if qid == 0 || qid > 0xffff {
+							decErr = fmt.Errorf("quick clear quest id %d out of range", qid)
+						} else {
+							targetID = uint16(qid)
+						}
+					}
+					includeEpisode = true
 				case protocol.CmdQuestSkipByButton:
 					var req protocol.QuestSkipByButtonRequest
 					req, decErr = protocol.DecodeQuestSkipByButton(plaintext)
-					if decErr == nil && req.TargetQuestID > 0 && req.TargetQuestID <= 0xffff {
-						targetID = uint16(req.TargetQuestID)
+					if decErr == nil {
+						if req.QuestID == 0 || req.QuestID > 0xffff {
+							decErr = fmt.Errorf("skip quest id %d out of range", req.QuestID)
+						} else {
+							targetID = uint16(req.QuestID)
+						}
 					}
+					includeEpisode = true
 				case protocol.CmdEpisodeQuestClearButton:
 					var req protocol.EpisodeQuestClearRequest
 					req, decErr = protocol.DecodeEpisodeQuestClearButton(plaintext)
-					if decErr == nil && req.QuestID > 0 && req.QuestID <= 0xffff {
-						targetID = uint16(req.QuestID)
+					if decErr == nil {
+						if req.QuestID == 0 || req.QuestID > 0xffff {
+							decErr = fmt.Errorf("episode clear quest id %d out of range", req.QuestID)
+						} else {
+							targetID = uint16(req.QuestID)
+						}
 					}
 					includeEpisode = true
 				}

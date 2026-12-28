@@ -420,9 +420,10 @@ func (s *Service) EntrySkills(role storage.Character) ([]byte, error) {
 			delete(state.SkillCommands[0], id)
 		}
 	}
+	preDiscount := s.precomputedSPDiscount(role)
 	var trees [2]protocol.SkillTree
 	for i := range trees {
-		rows, e := s.skillRows(role, state, i)
+		rows, e := s.skillRowsWithDiscount(role, state, i, preDiscount)
 		if e != nil {
 			return nil, e
 		}

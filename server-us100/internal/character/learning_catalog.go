@@ -213,7 +213,60 @@ func (d LearningDefinition) rankNeedFor(adv, awakening, rank int) int {
 	return need
 }
 
-func (d LearningDefinition) CostWithAwakening(level, advancement, awakening, target int, known map[uint16]byte) (int, bool, error) {
+// SPDiscountQuestID returns the quest ID recorded in [sp discount quest]
+// (e.g. 6413 for True Awakening 1 (4/4)), or 0 if the skill has no quest discount.
+func (d LearningDefinition) SPDiscountQuestID() int {
+	dq := d.Ints("[sp discount quest]")
+	if len(dq) < 2 || dq[0] <= 0 {
+		return 0
+	}
+	return dq[0]
+}
+
+// SPDiscountForRank returns the SP discount for 1-based rank, clamping to the
+// last entry in [sp discount quest][1:] to match DFO_unpacked.exe 0x143ed52e0.
+func (d LearningDefinition) SPDiscountForRank(rank int) int {
+	if rank < 1 {
+		return 0
+	}
+	dq := d.Ints("[sp discount quest]")
+	if len(dq) < 2 {
+		return 0
+	}
+	discounts := dq[1:]
+	idx := rank - 1
+	if idx >= len(discounts) {
+		idx = len(discounts) - 1
+	}
+	if discounts[idx] <= 0 {
+		return 0
+	}
+	return discounts[idx]
+}
+
+// IsZeroCostDiscountedAwakeningSkill reports whether the skill's SP discount
+// (unlocked via Q6413/Q12313 or Awakening >= 3) reduces every rank's SP cost to 0,
+// making it an auto-scaled zero-SP skill (matching DFO_unpacked.exe 0x1439deb69..0x1439decd4).
+func (d LearningDefinition) IsZeroCostDiscountedAwakeningSkill(adv, awakening int, discountActive bool) bool {
+	if !(discountActive || awakening >= 3) || d.IsTechnique() || !d.ForAdvancementAwakening(adv, awakening) {
+		return false
+	}
+	if d.SPDiscountQuestID() <= 0 {
+		return false
+	}
+	pc := d.Ints("[purchase cost]")
+	if len(pc) == 0 {
+		return false
+	}
+	for i := range pc {
+		if pc[i]-d.SPDiscountForRank(i+1) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (d LearningDefinition) CostWithDiscount(level, advancement, awakening int, discountActive bool, target int, known map[uint16]byte) (int, bool, error) {
 	if advancement < 0 || advancement > 5 || awakening < 0 || awakening > 3 || target < 1 || target > 255 || !d.ForAdvancementAwakening(advancement, awakening) {
 		return 0, false, fmt.Errorf("unsupported skill advancement/level")
 	}
@@ -242,6 +295,11 @@ func (d LearningDefinition) CostWithAwakening(level, advancement, awakening, tar
 	if !isTP && d.IsStealSkill(advancement, awakening) {
 		pct, _, _ := d.stealParams()
 		price = applyStealCost(price, pct)
+	} else if !isTP && (discountActive || awakening >= 3) && d.SPDiscountQuestID() > 0 {
+		price -= d.SPDiscountForRank(target)
+		if price < 0 {
+			price = 0
+		}
 	}
 	limit := max[0]
 	if gc := d.growCap(advancement, awakening); gc > 0 && gc < limit {
@@ -261,6 +319,9 @@ func (d LearningDefinition) CostWithAwakening(level, advancement, awakening, tar
 		}
 	}
 	return price, isTP, nil
+}
+func (d LearningDefinition) CostWithAwakening(level, advancement, awakening, target int, known map[uint16]byte) (int, bool, error) {
+	return d.CostWithDiscount(level, advancement, awakening, awakening >= 3, target, known)
 }
 func (d LearningDefinition) Cost(level, advancement, target int, known map[uint16]byte) (int, error) {
 	price, _, err := d.CostWithAwakening(level, advancement, 0, target, known)

@@ -381,3 +381,280 @@ func TestUS100AllProfessionsAutoGrantsAndEntrySkillsPalette(t *testing.T) {
 		t.Fatalf("expected 262 cleared and SP restored to 500 after refunding 82, got rank=%d sp=%d err=%v", ranksAfterRef[262], refSt.SkillPoints[0], err)
 	}
 }
+
+func TestUS100Awakening3AutoGrants2AActiveAndAppliesSPDiscountAllProfessions(t *testing.T) {
+	const dir = "../../configs/us100/"
+	ctx := context.Background()
+	cat, err := catalog.LoadCharacters(dir + "characters.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := LoadLearningCatalog(dir+"skills.generated.json", cat.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "awk3_2a.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	acctID, err := store.DevelopmentAccount(ctx, "awk3-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := Service{Store: store, Catalog: cat, Learning: tree, V224: true}
+
+	// 1. Chaos (Job 12, Adv 2): ID 105 (黑曜之眸：亚丁降临) scales automatically at Awk=3,
+	//    while staying manually purchasable at Awk=2 (200 SP for Lv.1, 100 SP for Lv.2+).
+	p12 := cat.Professions[12]
+	chaosBase := State{
+		Level:         100,
+		Advancement:   2,
+		Awakening:     3,
+		InitialSkills: p12.InitialSkills,
+		SourceSHA256:  p12.RawSHA256,
+		SkillPoints:   [2]uint16{2000, 2000},
+	}
+	for _, tc := range []struct {
+		level    byte
+		wantRank byte
+	}{
+		{84, 0},
+		{85, 1},
+		{89, 1},
+		{90, 2},
+		{94, 2},
+		{95, 3},
+		{99, 3},
+		{100, 4},
+	} {
+		st := chaosBase
+		st.Level = tc.level
+		raw, _ := json.Marshal(st)
+		ranks, err := svc.effectiveSkillRanks(storage.Character{Profession: 12, ConfigVersion: cat.Source.Checksum, State: raw}, st, 0)
+		if err != nil {
+			t.Fatalf("chaos lv=%d effectiveSkillRanks: %v", tc.level, err)
+		}
+		if ranks[105] != tc.wantRank {
+			t.Fatalf("chaos lv=%d awk=3 skill 105 rank=%d, want %d", tc.level, ranks[105], tc.wantRank)
+		}
+	}
+
+	chaosRaw, _ := json.Marshal(chaosBase)
+	chaosRole, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "ChaosAwk3",
+		Profession:    12,
+		ConfigVersion: cat.Source.Checksum,
+		State:         chaosRaw,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Manual Learn/Refund on 105 must be rejected at Awakening 3.
+	for _, refund := range []byte{0, 1} {
+		if _, _, err := svc.Learn(ctx, chaosRole, "chaos-manual-105", protocol.SkillPurchase{
+			Tree:    0,
+			Entries: []protocol.SkillPurchaseEntry{{ID: 105, Delta: 1, Refund: refund}},
+		}); err == nil {
+			t.Fatalf("expected rejection for manual Learn on auto-granted 2A active 105 at Awk=3 (refund=%d)", refund)
+		}
+	}
+	// MoveSkill onto quickbar succeeds for auto-granted 2A active 105.
+	rows, err := svc.skillRows(chaosRole, chaosBase, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var slot105 uint16
+	for _, r := range rows {
+		if r.ID == 105 {
+			slot105 = r.Slot
+			break
+		}
+	}
+	if slot105 < 14 {
+		t.Fatalf("expected unplaced slot >= 14 for newly granted 105, got %d", slot105)
+	}
+	moved, applied, err := svc.MoveSkill(ctx, chaosRole, "chaos-move-105", protocol.SkillMove{Tree: 0, From: byte(slot105), To: 6})
+	if err != nil || !applied {
+		t.Fatalf("MoveSkill on auto-granted 105 failed: applied=%v err=%v", applied, err)
+	}
+	var movedSt State
+	_ = json.Unmarshal(moved.State, &movedSt)
+	if movedSt.SkillSlots[0][105] != 6 || movedSt.LearnedSkills[0][105] != 0 {
+		t.Fatalf("unexpected moved state for 105: slot=%d learned=%d", movedSt.SkillSlots[0][105], movedSt.LearnedSkills[0][105])
+	}
+
+	// Verify discounted SP on 1A passive (87: 45-15=30) and 2A passive (102: 80-35=45) at Awk=3.
+	boughtPassives, applied, err := svc.Learn(ctx, moved, "chaos-buy-87-102", protocol.SkillPurchase{
+		Tree: 0,
+		Entries: []protocol.SkillPurchaseEntry{
+			{ID: 87, Delta: 1},
+			{ID: 102, Delta: 1},
+		},
+	})
+	if err != nil || !applied {
+		t.Fatalf("buy discounted 87+102 at Awk=3 failed: applied=%v err=%v", applied, err)
+	}
+	var bpSt State
+	_ = json.Unmarshal(boughtPassives.State, &bpSt)
+	if bpSt.SkillPoints[0] != 2000-30-45 {
+		t.Fatalf("Awk=3 SP after 87(30)+102(45) = %d, want %d", bpSt.SkillPoints[0], 2000-30-45)
+	}
+	// ResetSkills must refund exact discounted SP (no SP inflation).
+	resetRole, applied, err := svc.ResetSkills(ctx, boughtPassives, "chaos-reset-awk3", 0, nil)
+	if err != nil || !applied {
+		t.Fatalf("ResetSkills at Awk=3 failed: applied=%v err=%v", applied, err)
+	}
+	var rsSt State
+	_ = json.Unmarshal(resetRole.State, &rsSt)
+	if rsSt.SkillPoints[0] != 2000 {
+		t.Fatalf("ResetSkills refunded SP to %d, want 2000", rsSt.SkillPoints[0])
+	}
+
+	// 2. Verify Awk=2 charges full undiscounted SP (87=45, 102=80, 105=200/100) and
+	//    ApplySPDiscountTransition refunds exact discounts (500 + 75 + 175 = 750 SP)
+	//    and keeps 105 hotbar slot while removing 105 from LearnedSkills.
+	awk2State := State{
+		Level:         100,
+		Advancement:   2,
+		Awakening:     2,
+		InitialSkills: p12.InitialSkills,
+		SourceSHA256:  p12.RawSHA256,
+		SkillPoints:   [2]uint16{2000, 2000},
+	}
+	awk2Raw, _ := json.Marshal(awk2State)
+	awk2Role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "ChaosAwk2",
+		Profession:    12,
+		ConfigVersion: cat.Source.Checksum,
+		State:         awk2Raw,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boughtAwk2, applied, err := svc.Learn(ctx, awk2Role, "chaos-awk2-buy", protocol.SkillPurchase{
+		Tree: 0,
+		Entries: []protocol.SkillPurchaseEntry{
+			{ID: 87, Delta: 5},
+			{ID: 102, Delta: 5},
+			{ID: 105, Delta: 4},
+		},
+	})
+	if err != nil || !applied {
+		t.Fatalf("buy 87/102/105 at Awk=2 failed: applied=%v err=%v", applied, err)
+	}
+	var a2St State
+	_ = json.Unmarshal(boughtAwk2.State, &a2St)
+	// 87: 5*45 = 225; 102: 5*80 = 400; 105: 200 + 3*100 = 500; total = 1125 -> remaining 875.
+	if a2St.SkillPoints[0] != 2000-1125 {
+		t.Fatalf("Awk=2 SP after 87(5)+102(5)+105(4) = %d, want %d", a2St.SkillPoints[0], 2000-1125)
+	}
+	savedSlot105 := a2St.SkillSlots[0][105]
+	if !ApplySPDiscountTransition(tree, 12, &a2St) {
+		t.Fatal("expected ApplySPDiscountTransition to return true")
+	}
+	if a2St.SkillPoints[0] != 2000-1125+750 {
+		t.Fatalf("SP after discount transition = %d, want %d", a2St.SkillPoints[0], 2000-1125+750)
+	}
+	if a2St.LearnedSkills[0][105] != 0 || a2St.SkillSlots[0][105] != savedSlot105 {
+		t.Fatalf("expected 105 removed from LearnedSkills with slot %d preserved, got learned=%d slot=%d", savedSlot105, a2St.LearnedSkills[0][105], a2St.SkillSlots[0][105])
+	}
+	transRaw, _ := json.Marshal(a2St)
+	transRanks, err := svc.effectiveSkillRanks(storage.Character{Profession: 12, ConfigVersion: cat.Source.Checksum, State: transRaw}, a2St, 0)
+	if err != nil || transRanks[105] != 4 {
+		t.Fatalf("expected 105 projected at rank 4 after transition, got %d (err=%v)", transRanks[105], err)
+	}
+
+	// 3. Verify across ALL 16 professions × all valid advancements at Lv.100, Awk=3:
+	//    every zero-cost discounted 2A active auto-grants to rank >= 4 (including DK 255 & Creator 262),
+	//    Battle Mage 247 stays 0 at Awk=3, and EntrySkills fits in wire slots < 255.
+	for job := byte(0); job <= 15; job++ {
+		prof := cat.Professions[job]
+		maxAdv := MaxAdvancement(job)
+		startAdv := byte(1)
+		if maxAdv == 0 {
+			startAdv = 0
+		}
+		for adv := startAdv; adv <= maxAdv; adv++ {
+			st := State{
+				Level:         100,
+				Advancement:   adv,
+				Awakening:     3,
+				InitialSkills: prof.InitialSkills,
+				SourceSHA256:  prof.RawSHA256,
+			}
+			raw, _ := json.Marshal(st)
+			role := storage.Character{Profession: job, ConfigVersion: cat.Source.Checksum, State: raw}
+			ranks, err := svc.effectiveSkillRanks(role, st, 0)
+			if err != nil {
+				t.Fatalf("job=%d adv=%d effectiveSkillRanks: %v", job, adv, err)
+			}
+			var found2AActive bool
+			prereqMap := map[uint16]byte{}
+			for id, d := range tree.index[job] {
+				if !d.IsZeroCostDiscountedAwakeningSkill(int(adv), 3, true) {
+					continue
+				}
+				found2AActive = true
+				pre := d.Ints("[pre required skill]")
+				if len(pre) > 0 && len(pre)%2 == 0 {
+					for i := 0; i < len(pre); i += 2 {
+						pid := uint16(pre[i])
+						if prereqMap[pid] < byte(pre[i+1]) {
+							prereqMap[pid] = byte(pre[i+1])
+						}
+					}
+					continue
+				}
+				want := byte(4)
+				if gc := d.growCap(int(adv), 3); gc > 0 && gc < int(want) {
+					want = byte(gc)
+				}
+				if ranks[id] < want {
+					t.Fatalf("job=%d adv=%d 2A active %d (%s) at Lv100 Awk3 rank=%d, want >=%d", job, adv, id, d.Path, ranks[id], want)
+				}
+			}
+			if !found2AActive {
+				t.Fatalf("job=%d adv=%d missing zero-cost discounted 2A active at Awk=3", job, adv)
+			}
+			// Verify prerequisite-gated 2A actives (e.g. M/F Spitfire 116/165, DK 255, Creator 262)
+			// auto-grant once their prerequisite is satisfied.
+			if len(prereqMap) > 0 {
+				stPre := st
+				stPre.LearnedSkills = [2]map[uint16]byte{prereqMap, nil}
+				rawPre, _ := json.Marshal(stPre)
+				rolePre := storage.Character{Profession: job, ConfigVersion: cat.Source.Checksum, State: rawPre}
+				ranksPre, err := svc.effectiveSkillRanks(rolePre, stPre, 0)
+				if err != nil {
+					t.Fatalf("job=%d adv=%d effectiveSkillRanks(with prereqs): %v", job, adv, err)
+				}
+				for id, d := range tree.index[job] {
+					if !d.IsZeroCostDiscountedAwakeningSkill(int(adv), 3, true) {
+						continue
+					}
+					want := byte(4)
+					if gc := d.growCap(int(adv), 3); gc > 0 && gc < int(want) {
+						want = byte(gc)
+					}
+					if ranksPre[id] < want {
+						t.Fatalf("job=%d adv=%d prereq-gated 2A active %d (%s) at Lv100 Awk3 rank=%d, want >=%d", job, adv, id, d.Path, ranksPre[id], want)
+					}
+				}
+				if job == 9 && ranksPre[255] != 4 {
+					t.Fatalf("DarkKnight 2A active 255 rank=%d, want 4", ranksPre[255])
+				}
+			}
+			if job == 3 && adv == 3 && ranks[247] != 0 {
+				t.Fatalf("BattleMage avatar skill 247 must stay 0 at Awk=3, got %d", ranks[247])
+			}
+			if job == 10 && ranks[262] != 4 {
+				t.Fatalf("Creator 2A active 262 rank=%d, want 4", ranks[262])
+			}
+			if payload, err := svc.EntrySkills(role); err != nil || len(payload) == 0 {
+				t.Fatalf("EntrySkills job=%d adv=%d Awk=3 failed: %v", job, adv, err)
+			}
+		}
+	}
+}

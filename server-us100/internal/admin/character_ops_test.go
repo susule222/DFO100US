@@ -258,3 +258,76 @@ func TestCharacterOpsEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestGMLevelSyncAndAwakening3ResetSyncTPAndSPDiscount(t *testing.T) {
+	svc, store, account, role, _ := setupCharacterOpHarness(t)
+	ctx := context.Background()
+
+	// Level 100 with SyncSP=true and TP=nil must sync base TP to 51.
+	rec, applied, err := svc.ApplyOp(ctx, CharacterOp{
+		ID:          "op-gm-lv100-sync-tp",
+		AccountID:   account,
+		CharacterID: role.ID,
+		Action:      "level",
+		Level:       100,
+		SyncSP:      true,
+		Reason:      "gm boost lv100",
+	})
+	if err != nil || !applied {
+		t.Fatalf("level 100 SyncSP failed: applied=%v err=%v", applied, err)
+	}
+	if rec.TP != 51 {
+		t.Fatalf("expected receipt TP=51 at Lv.100, got %d", rec.TP)
+	}
+	live, err := store.LiveCharacter(account, role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st character.State
+	if err := json.Unmarshal(live.State, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.TechniquePoints != [2]uint16{51, 51} {
+		t.Fatalf("expected TechniquePoints=[51 51], got %+v", st.TechniquePoints)
+	}
+
+	// Zero out TP to simulate a legacy save, then run Awakening=3 + ResetSkills=true.
+	zeroTP := 0
+	if _, _, err := svc.ApplyOp(ctx, CharacterOp{
+		ID:          "op-gm-zero-tp",
+		AccountID:   account,
+		CharacterID: role.ID,
+		Action:      "level",
+		TP:          &zeroTP,
+		Reason:      "zero tp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	awk3 := 3
+	if _, _, err := svc.ApplyOp(ctx, CharacterOp{
+		ID:          "op-gm-awk3-reset",
+		AccountID:   account,
+		CharacterID: role.ID,
+		Action:      "advancement",
+		Advancement: 1,
+		Awakening:   &awk3,
+		ResetSkills: true,
+		Reason:      "gm awk3 reset",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	live, err = store.LiveCharacter(account, role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after character.State
+	if err := json.Unmarshal(live.State, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.TechniquePoints != [2]uint16{51, 51} {
+		t.Fatalf("expected ResetSkills to restore TP=[51 51], got %+v", after.TechniquePoints)
+	}
+	if !after.SPDiscountUnlocked {
+		t.Fatal("expected SPDiscountUnlocked=true after Awakening=3")
+	}
+}

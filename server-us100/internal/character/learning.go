@@ -29,11 +29,15 @@ func knownSkills(s State, tree int) (map[uint16]byte, error) {
 }
 
 func (s *Service) effectiveSkillRanks(role storage.Character, state State, tree int) (map[uint16]byte, error) {
+	return s.effectiveSkillRanksWithDiscount(role, state, tree, s.isSPDiscountActive(role, state))
+}
+
+func (s *Service) effectiveSkillRanksWithDiscount(role storage.Character, state State, tree int, discountActive bool) (map[uint16]byte, error) {
 	out, err := knownSkills(state, tree)
 	if err != nil {
 		return nil, err
 	}
-	s.applyAdvancementSkillGrants(role, state, out)
+	s.applyAdvancementSkillGrantsWithDiscount(role, state, out, discountActive)
 	return out, nil
 }
 
@@ -55,7 +59,11 @@ func skillOrder(state State, known map[uint16]byte) []int {
 	return append(ids, added...)
 }
 func (s *Service) skillRows(role storage.Character, state State, tree int) ([]protocol.LearnedSkill, error) {
-	known, e := s.effectiveSkillRanks(role, state, tree)
+	return s.skillRowsWithDiscount(role, state, tree, s.isSPDiscountActive(role, state))
+}
+
+func (s *Service) skillRowsWithDiscount(role storage.Character, state State, tree int, discountActive bool) ([]protocol.LearnedSkill, error) {
+	known, e := s.effectiveSkillRanksWithDiscount(role, state, tree, discountActive)
 	if e != nil {
 		return nil, e
 	}
@@ -143,6 +151,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 	if e != nil {
 		return role, false, e
 	}
+	preDiscount := s.precomputedSPDiscount(role)
 	saved, applied, e := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, role.ConfigVersion, key, "source-skill-learning-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		var state State
 		if e := json.Unmarshal(current.State, &state); e != nil {
@@ -152,14 +161,15 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 		if e != nil {
 			return nil, nil, e
 		}
-		known, e := s.effectiveSkillRanks(current, state, int(tree))
+		discountActive := preDiscount || state.Awakening >= 3 || state.SPDiscountUnlocked
+		known, e := s.effectiveSkillRanksWithDiscount(current, state, int(tree), discountActive)
 		if e != nil {
 			return nil, nil, e
 		}
 		seen := map[uint16]bool{}
 		floorState := state
 		floorState.LearnedSkills = [2]map[uint16]byte{}
-		floor, e := s.effectiveSkillRanks(current, floorState, int(tree))
+		floor, e := s.effectiveSkillRanksWithDiscount(current, floorState, int(tree), discountActive)
 		if e != nil {
 			return nil, nil, e
 		}
@@ -176,7 +186,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 			if !ok || seen[v.ID] || v.Delta == 0 || v.Refund > 1 {
 				return nil, nil, fmt.Errorf("invalid job skill learning request")
 			}
-			if s.isUneditableAutoSkill(current, state.Advancement, v.ID, d) {
+			if s.isUneditableAutoSkill(current, state, discountActive, v.ID, d) {
 				return nil, nil, fmt.Errorf("cannot manually modify automatic skill rank")
 			}
 			seen[v.ID] = true
@@ -188,7 +198,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 					return nil, nil, fmt.Errorf("cannot refund source initial ranks or absent skill")
 				}
 				for lv := int(known[v.ID]); lv > target; lv-- {
-					cost, isTP, err := d.CostWithAwakening(effLevel, int(state.Advancement), int(state.Awakening), lv, known)
+					cost, isTP, err := d.CostWithDiscount(effLevel, int(state.Advancement), int(state.Awakening), discountActive, lv, known)
 					if err != nil {
 						return nil, nil, err
 					}
@@ -212,7 +222,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 				}
 			}
 			for lv := int(known[v.ID]) + 1; lv <= target; lv++ {
-				cost, isTP, e := d.CostWithAwakening(effLevel, int(state.Advancement), int(state.Awakening), lv, known)
+				cost, isTP, e := d.CostWithDiscount(effLevel, int(state.Advancement), int(state.Awakening), discountActive, lv, known)
 				if e != nil {
 					return nil, nil, e
 				}
@@ -257,7 +267,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 				state.LearnedSkills[tree][id] = lv
 			}
 		}
-		postKnown, e := s.effectiveSkillRanks(current, state, int(tree))
+		postKnown, e := s.effectiveSkillRanksWithDiscount(current, state, int(tree), discountActive)
 		if e != nil {
 			return nil, nil, e
 		}
@@ -277,7 +287,7 @@ func (s *Service) Learn(ctx context.Context, role storage.Character, key string,
 		}
 		state.SkillPoints[tree] = uint16(sp)
 		state.TechniquePoints[tree] = uint16(tp)
-		rows, e := s.skillRows(current, state, int(tree))
+		rows, e := s.skillRowsWithDiscount(current, state, int(tree), discountActive)
 		if e != nil {
 			return nil, nil, e
 		}
@@ -327,6 +337,7 @@ func (s *Service) MoveSkill(ctx context.Context, role storage.Character, key str
 	if s.Learning == nil || s.Learning.Source.Checksum != role.ConfigVersion || req.Tree > 1 || req.From == 255 || req.To == 255 || req.From == req.To {
 		return role, false, fmt.Errorf("invalid ordinary skill move")
 	}
+	preDiscount := s.precomputedSPDiscount(role)
 	saved, applied, e := s.Store.CommitCharacterEvent(ctx, role.AccountID, role.ID, role.ConfigVersion, key, "source-skill-slots-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		var state State
 		if e := json.Unmarshal(current.State, &state); e != nil {
@@ -336,7 +347,8 @@ func (s *Service) MoveSkill(ctx context.Context, role storage.Character, key str
 		if e != nil {
 			return nil, nil, e
 		}
-		rows, e := s.skillRows(current, state, int(tree))
+		discountActive := preDiscount || state.Awakening >= 3 || state.SPDiscountUnlocked
+		rows, e := s.skillRowsWithDiscount(current, state, int(tree), discountActive)
 		if e != nil {
 			return nil, nil, e
 		}

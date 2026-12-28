@@ -364,6 +364,10 @@ func (s *Service) execLevel(role *storage.Character, op CharacterOp) (json.RawMe
 			sp := cumulativeSP(s.Progression.Catalog, state.Level)
 			state.SkillPoints = [2]uint16{sp, sp}
 		}
+		if op.TP == nil && op.SyncSP {
+			tp := character.BaseTPForLevel(state.Level)
+			state.TechniquePoints = [2]uint16{tp, tp}
+		}
 	}
 	if op.Experience != nil {
 		floor := uint64(0)
@@ -438,9 +442,19 @@ func (s *Service) execAdvancement(role *storage.Character, op CharacterOp) (json
 	if op.ResetSkills {
 		state.LearnedSkills = [2]map[uint16]byte{}
 		state.SkillSlots = [2]map[uint16]uint16{}
+		state.TacticianRanks = nil
 		if s.Progression != nil {
 			sp := cumulativeSP(s.Progression.Catalog, state.Level)
 			state.SkillPoints = [2]uint16{sp, sp}
+		}
+		tp := character.BaseTPForLevel(state.Level)
+		state.TechniquePoints = [2]uint16{tp, tp}
+	}
+	if op.Awakening != nil && *op.Awakening >= 3 {
+		if op.ResetSkills {
+			state.SPDiscountUnlocked = true
+		} else {
+			character.ApplySPDiscountTransition(s.Characters.Learning, role.Profession, &state)
 		}
 	}
 	newState, err := mergeCharacterState(role.State, state)
