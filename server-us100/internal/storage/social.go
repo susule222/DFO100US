@@ -11,10 +11,12 @@ import (
 )
 
 const (
-	friendsTable         = "us100_friends"
-	blacklistTable       = "us100_blacklist"
-	clubFriendsTable     = "us100_club_friends"
-	SocialListMaxEntries = 100
+	friendsTable            = "us100_friends"
+	blacklistTable          = "us100_blacklist"
+	clubFriendsTable        = "us100_club_friends"
+	clubFriendGroupsTable   = "us100_club_friend_groups"
+	clubFriendRequestsTable = "us100_club_friend_requests"
+	SocialListMaxEntries    = 100
 )
 
 var (
@@ -54,8 +56,27 @@ type ClubFriendEntry struct {
 	Job       byte   `json:"job,omitempty"`
 	GrowType  byte   `json:"grow_type,omitempty"`
 	Level     byte   `json:"level,omitempty"`
+	GroupID   byte   `json:"group_id,omitempty"`
+	IsAI      bool   `json:"is_ai,omitempty"`
 	Memo      string `json:"memo,omitempty"`
 	AddedUnix int64  `json:"added_unix,omitempty"`
+}
+
+type ClubFriendGroupEntry struct {
+	Order byte   `json:"order"`
+	Name  string `json:"name,omitempty"`
+}
+
+type ClubFriendRequestEntry struct {
+	Direction   byte   `json:"direction"` // 0=received, 1=sent
+	AccountID   int64  `json:"account_id,omitempty"`
+	CharID      int64  `json:"char_id,omitempty"`
+	CharName    string `json:"char_name,omitempty"`
+	ClubName    string `json:"club_name"`
+	Message     string `json:"message,omitempty"`
+	GroupID     byte   `json:"group_id,omitempty"`
+	Memo        string `json:"memo,omitempty"`
+	CreatedUnix int64  `json:"created_unix,omitempty"`
 }
 
 func socialKey(id int64) string { return strconv.FormatInt(id, 10) }
@@ -344,10 +365,12 @@ func (s *Store) AddClubFriend(ctx context.Context, accountID int64, entry ClubFr
 		return nil, ErrSocialNotFound
 	}
 	name := strings.TrimSpace(entry.CharName)
-	if name == "" {
+	clubName := strings.TrimSpace(entry.ClubName)
+	if name == "" && clubName == "" {
 		return nil, ErrSocialNotFound
 	}
 	entry.CharName = name
+	entry.ClubName = clubName
 	if entry.ServerID == 0 {
 		entry.ServerID = 1
 	}
@@ -365,7 +388,8 @@ func (s *Store) AddClubFriend(ctx context.Context, accountID int64, entry ClubFr
 			return err
 		}
 		for _, e := range list {
-			if strings.EqualFold(strings.TrimSpace(e.CharName), name) {
+			if (clubName != "" && e.ClubName != "" && strings.EqualFold(strings.TrimSpace(e.ClubName), clubName)) ||
+				(name != "" && e.CharName != "" && strings.EqualFold(strings.TrimSpace(e.CharName), name)) {
 				return ErrSocialDuplicate
 			}
 		}
@@ -402,7 +426,8 @@ func (s *Store) RemoveClubFriend(ctx context.Context, accountID int64, targetNam
 		}
 		idx := -1
 		for i, e := range list {
-			if strings.EqualFold(strings.TrimSpace(e.CharName), want) {
+			if strings.EqualFold(strings.TrimSpace(e.ClubName), want) ||
+				strings.EqualFold(strings.TrimSpace(e.CharName), want) {
 				idx = i
 				break
 			}
@@ -419,4 +444,201 @@ func (s *Store) RemoveClubFriend(ctx context.Context, accountID int64, targetNam
 		return tx.Put(clubFriendsTable, key, next)
 	})
 	return found, err
+}
+
+func (s *Store) UpdateClubFriend(ctx context.Context, accountID int64, clubName string, groupID byte, memo string) (ClubFriendEntry, bool, error) {
+	if accountID <= 0 {
+		return ClubFriendEntry{}, false, nil
+	}
+	want := strings.TrimSpace(clubName)
+	if want == "" {
+		return ClubFriendEntry{}, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return ClubFriendEntry{}, false, err
+	}
+	var updated ClubFriendEntry
+	var found bool
+	err := s.db.Mutate(func(tx *db100.Tx) error {
+		key := socialKey(accountID)
+		var list []ClubFriendEntry
+		if _, err := tx.Get(clubFriendsTable, key, &list); err != nil {
+			return err
+		}
+		for i, e := range list {
+			if strings.EqualFold(strings.TrimSpace(e.ClubName), want) ||
+				strings.EqualFold(strings.TrimSpace(e.CharName), want) {
+				list[i].GroupID = groupID
+				list[i].Memo = memo
+				updated = list[i]
+				found = true
+				return tx.Put(clubFriendsTable, key, list)
+			}
+		}
+		return nil
+	})
+	return updated, found, err
+}
+
+func (s *Store) ListClubFriendOwnerAccountIDs(ctx context.Context, clubName string) ([]int64, error) {
+	want := strings.TrimSpace(clubName)
+	if want == "" {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var owners []int64
+	for _, k := range s.db.Keys(clubFriendsTable) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var list []ClubFriendEntry
+		ok, err := s.db.Get(clubFriendsTable, k, &list)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		for _, e := range list {
+			if strings.EqualFold(strings.TrimSpace(e.ClubName), want) {
+				if id, perr := strconv.ParseInt(k, 10, 64); perr == nil && id > 0 {
+					owners = append(owners, id)
+				}
+				break
+			}
+		}
+	}
+	return owners, nil
+}
+
+func defaultClubFriendGroups() [4]ClubFriendGroupEntry {
+	return [4]ClubFriendGroupEntry{
+		{Order: 0},
+		{Order: 1},
+		{Order: 2},
+		{Order: 3},
+	}
+}
+
+func (s *Store) GetClubFriendGroups(ctx context.Context, accountID int64) ([4]ClubFriendGroupEntry, error) {
+	def := defaultClubFriendGroups()
+	if accountID <= 0 {
+		return def, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return def, err
+	}
+	var stored [4]ClubFriendGroupEntry
+	ok, err := s.db.Get(clubFriendGroupsTable, socialKey(accountID), &stored)
+	if err != nil {
+		return def, err
+	}
+	if !ok {
+		return def, nil
+	}
+	return stored, nil
+}
+
+func (s *Store) SaveClubFriendGroups(ctx context.Context, accountID int64, groups [4]ClubFriendGroupEntry) error {
+	if accountID <= 0 {
+		return ErrSocialNotFound
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.db.Mutate(func(tx *db100.Tx) error {
+		return tx.Put(clubFriendGroupsTable, socialKey(accountID), groups)
+	})
+}
+
+func (s *Store) ListClubFriendRequests(ctx context.Context, accountID int64) ([]ClubFriendRequestEntry, error) {
+	if accountID <= 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var list []ClubFriendRequestEntry
+	if _, err := s.db.Get(clubFriendRequestsTable, socialKey(accountID), &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func (s *Store) UpsertClubFriendRequest(ctx context.Context, accountID int64, req ClubFriendRequestEntry) error {
+	if accountID <= 0 {
+		return ErrSocialNotFound
+	}
+	clubName := strings.TrimSpace(req.ClubName)
+	if clubName == "" {
+		return ErrSocialNotFound
+	}
+	req.ClubName = clubName
+	if req.CreatedUnix <= 0 {
+		req.CreatedUnix = time.Now().Unix()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.db.Mutate(func(tx *db100.Tx) error {
+		key := socialKey(accountID)
+		var list []ClubFriendRequestEntry
+		if _, err := tx.Get(clubFriendRequestsTable, key, &list); err != nil {
+			return err
+		}
+		for i, e := range list {
+			if e.Direction == req.Direction && strings.EqualFold(strings.TrimSpace(e.ClubName), clubName) {
+				list[i] = req
+				return tx.Put(clubFriendRequestsTable, key, list)
+			}
+		}
+		if len(list) >= SocialListMaxEntries {
+			return ErrSocialFull
+		}
+		list = append(list, req)
+		return tx.Put(clubFriendRequestsTable, key, list)
+	})
+}
+
+func (s *Store) RemoveClubFriendRequest(ctx context.Context, accountID int64, direction byte, clubName string) (ClubFriendRequestEntry, bool, error) {
+	if accountID <= 0 {
+		return ClubFriendRequestEntry{}, false, nil
+	}
+	want := strings.TrimSpace(clubName)
+	if want == "" {
+		return ClubFriendRequestEntry{}, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return ClubFriendRequestEntry{}, false, err
+	}
+	var removed ClubFriendRequestEntry
+	var found bool
+	err := s.db.Mutate(func(tx *db100.Tx) error {
+		key := socialKey(accountID)
+		var list []ClubFriendRequestEntry
+		if _, err := tx.Get(clubFriendRequestsTable, key, &list); err != nil {
+			return err
+		}
+		idx := -1
+		for i, e := range list {
+			if e.Direction == direction && strings.EqualFold(strings.TrimSpace(e.ClubName), want) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return nil
+		}
+		removed = list[idx]
+		found = true
+		next := append(list[:idx], list[idx+1:]...)
+		if len(next) == 0 {
+			tx.Delete(clubFriendRequestsTable, key)
+			return nil
+		}
+		return tx.Put(clubFriendRequestsTable, key, next)
+	})
+	return removed, found, err
 }

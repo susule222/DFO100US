@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,6 +48,7 @@ func (w *worldSession) isBlacklistedBy(owner *worldSession, senderName string) b
 }
 
 type resolvedSocialTarget struct {
+	accountID     int64
 	charID        int64
 	name          string
 	job           byte
@@ -61,17 +63,34 @@ type resolvedSocialTarget struct {
 }
 
 func (w *worldSession) resolveSocialTarget(ctx context.Context, actorID uint16, name string) resolvedSocialTarget {
+	return w.resolveSocialTargetByQuery(ctx, actorID, name)
+}
+
+func (w *worldSession) resolveSocialTargetByQuery(ctx context.Context, actorID uint16, query string) resolvedSocialTarget {
 	if w == nil {
 		return resolvedSocialTarget{}
 	}
+	want := strings.TrimSpace(query)
 	hub := w.worldHub()
-	// 1. Real online player
+	// 1. Real online player (by actorID, char name, or club name)
 	var online *worldSession
 	if actorID != 0 && actorID != 0xffff && actorID != w.role.WireID {
 		online = hub.LookupByActor(actorID)
 	}
-	if online == nil && strings.TrimSpace(name) != "" {
-		online = hub.LookupByName(name)
+	if online == nil && want != "" {
+		online = hub.LookupByName(want)
+	}
+	if online == nil && want != "" && hub != nil {
+		for _, peer := range hub.AllOnlinePeers(w) {
+			if peer == nil || peer == w || peer.role.ID == 0 {
+				continue
+			}
+			cn := w.accountClubName(peer.account, peer.role.Name)
+			if cn != "" && strings.EqualFold(strings.TrimSpace(cn), want) {
+				online = peer
+				break
+			}
+		}
 	}
 	if online != nil && online != w && online.role.ID != 0 {
 		var cs character.State
@@ -84,6 +103,7 @@ func (w *worldSession) resolveSocialTarget(ctx context.Context, actorID uint16, 
 			lv = 1
 		}
 		return resolvedSocialTarget{
+			accountID:     online.account,
 			charID:        online.role.ID,
 			name:          online.role.Name,
 			job:           online.role.Profession,
@@ -95,13 +115,30 @@ func (w *worldSession) resolveSocialTarget(ctx context.Context, actorID uint16, 
 			found:         true,
 		}
 	}
-	// 2. Town AI
+	// 2. Town AI (by actorID, char name, or club name)
 	var ai *townAIPlayer
 	if actorID != 0 && actorID != 0xffff {
 		ai, _ = w.lookupTownAI(actorID)
 	}
-	if ai == nil && strings.TrimSpace(name) != "" {
-		ai, _ = w.lookupTownAIByName(name)
+	if ai == nil && want != "" {
+		ai, _ = w.lookupTownAIByName(want)
+	}
+	if ai == nil && want != "" {
+		st := w.aiState()
+		st.mu.Lock()
+		if st.townAI != nil {
+			for _, cand := range st.townAI.byID {
+				if cand == nil {
+					continue
+				}
+				cn := protocol.SanitizeWireUTF8(cand.Name+"Club", 16)
+				if cn != "" && strings.EqualFold(cn, want) {
+					ai = cand
+					break
+				}
+			}
+		}
+		st.mu.Unlock()
 	}
 	if ai != nil {
 		return resolvedSocialTarget{
@@ -117,9 +154,9 @@ func (w *worldSession) resolveSocialTarget(ctx context.Context, actorID uint16, 
 			found:    true,
 		}
 	}
-	// 3. Offline DB character
-	if store := w.socialStore(); store != nil && strings.TrimSpace(name) != "" {
-		if ch, ok, err := store.LookupCharacterByName(ctx, name); err == nil && ok {
+	// 3. Offline DB character (by char name, then by adventureClubTable club name)
+	if store := w.socialStore(); store != nil && want != "" {
+		if ch, ok, err := store.LookupCharacterByName(ctx, want); err == nil && ok {
 			var cs character.State
 			_ = json.Unmarshal(ch.State, &cs)
 			lv := cs.Level
@@ -127,18 +164,334 @@ func (w *worldSession) resolveSocialTarget(ctx context.Context, actorID uint16, 
 				lv = 1
 			}
 			return resolvedSocialTarget{
-				charID:   ch.ID,
-				name:     ch.Name,
-				job:      ch.Profession,
-				growType: cs.Advancement,
-				level:    lv,
-				clubName: w.accountClubName(ch.AccountID, ch.Name),
-				online:   false,
-				found:    true,
+				accountID: ch.AccountID,
+				charID:    ch.ID,
+				name:      ch.Name,
+				job:       ch.Profession,
+				growType:  cs.Advancement,
+				level:     lv,
+				clubName:  w.accountClubName(ch.AccountID, ch.Name),
+				online:    false,
+				found:     true,
+			}
+		}
+		var matchedAcct int64
+		var matchedClub string
+		myKey := adventureClubKey(w.account)
+		store.Database().Each(adventureClubTable, func(k string, raw json.RawMessage) bool {
+			if k == myKey {
+				return true
+			}
+			var rec struct {
+				ClubName    string `json:"club_name"`
+				ClubNameRaw []byte `json:"club_name_raw"`
+			}
+			if json.Unmarshal(raw, &rec) != nil {
+				return true
+			}
+			cn := rec.ClubName
+			if len(rec.ClubNameRaw) > 0 {
+				cn = string(rec.ClubNameRaw)
+			}
+			if cn != "" && strings.EqualFold(strings.TrimSpace(cn), want) {
+				if id, perr := strconv.ParseInt(k, 10, 64); perr == nil && id > 0 {
+					matchedAcct = id
+					matchedClub = cn
+					return false
+				}
+			}
+			return true
+		})
+		if matchedAcct > 0 {
+			chars, err := store.Characters(ctx, matchedAcct)
+			if err == nil && len(chars) > 0 {
+				best := chars[0]
+				var bestLv byte
+				var bestGrow byte
+				for _, ch := range chars {
+					var cs character.State
+					_ = json.Unmarshal(ch.State, &cs)
+					lv := cs.Level
+					if lv == 0 {
+						lv = 1
+					}
+					if lv > bestLv {
+						best = ch
+						bestLv = lv
+						bestGrow = cs.Advancement
+					}
+				}
+				return resolvedSocialTarget{
+					accountID: matchedAcct,
+					charID:    best.ID,
+					name:      best.Name,
+					job:       best.Profession,
+					growType:  bestGrow,
+					level:     bestLv,
+					clubName:  matchedClub,
+					online:    false,
+					found:     true,
+				}
 			}
 		}
 	}
 	return resolvedSocialTarget{}
+}
+
+func (w *worldSession) isSelfClubQuery(query string) bool {
+	want := strings.TrimSpace(query)
+	if want == "" || w == nil {
+		return false
+	}
+	if w.role.Name != "" && strings.EqualFold(want, strings.TrimSpace(w.role.Name)) {
+		return true
+	}
+	myClub := strings.TrimSpace(w.accountClubName(w.account, w.role.Name))
+	if myClub != "" && strings.EqualFold(want, myClub) {
+		return true
+	}
+	return false
+}
+
+func (w *worldSession) selfClubFriendRowFor(groupID byte, memo string, online bool) protocol.ClubFriendRow {
+	var cs character.State
+	_ = json.Unmarshal(w.role.State, &cs)
+	lv := w.level
+	if lv == 0 {
+		lv = cs.Level
+	}
+	if lv == 0 {
+		lv = 1
+	}
+	var chID uint16
+	if online {
+		chID = w.socialChannelID()
+		if chID == 0 {
+			chID = 1
+		}
+	}
+	return protocol.ClubFriendRow{
+		ActorOrChannel: w.role.WireID,
+		ServerID:       w.socialServerID(),
+		CharName:       w.role.Name,
+		Level:          lv,
+		Job:            w.role.Profession,
+		GrowType:       cs.Advancement,
+		ChannelID:      chID,
+		ClubName:       w.accountClubName(w.account, w.role.Name),
+		Memo:           memo,
+		LastLoginUnix:  uint32(time.Now().Unix()),
+		GroupID:        groupID,
+	}
+}
+
+func (w *worldSession) resolveClubFriendRow(f storage.ClubFriendEntry) protocol.ClubFriendRow {
+	srv := f.ServerID
+	if srv == 0 || srv >= 0x66 {
+		srv = w.socialServerID()
+	}
+	lv := f.Level
+	if lv == 0 {
+		lv = 1
+	}
+	row := protocol.ClubFriendRow{
+		ServerID:      srv,
+		CharName:      f.CharName,
+		Level:         lv,
+		Job:           f.Job,
+		GrowType:      f.GrowType,
+		ClubName:      f.ClubName,
+		Memo:          f.Memo,
+		LastLoginUnix: uint32(f.AddedUnix),
+		GroupID:       f.GroupID,
+	}
+	if row.LastLoginUnix == 0 {
+		row.LastLoginUnix = uint32(time.Now().Unix())
+	}
+	if f.IsAI {
+		row.ChannelID = w.socialChannelID()
+		if row.ChannelID == 0 {
+			row.ChannelID = 1
+		}
+		if ai, ok := w.lookupTownAIByName(f.CharName); ok && ai != nil {
+			row.ActorOrChannel = ai.ActorID
+			row.Level = ai.Level
+			row.Job = ai.Profession
+			row.GrowType = ai.Advancement
+		}
+		return row
+	}
+	if hub := w.worldHub(); hub != nil {
+		var peer *worldSession
+		if f.AccountID > 0 {
+			for _, cand := range hub.AllOnlinePeers(w) {
+				if cand != nil && cand.account == f.AccountID {
+					peer = cand
+					break
+				}
+			}
+		}
+		if peer == nil && f.CharName != "" {
+			peer = hub.LookupByName(f.CharName)
+		}
+		if peer == nil && f.ClubName != "" {
+			for _, cand := range hub.AllOnlinePeers(w) {
+				if cand == nil {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(w.accountClubName(cand.account, cand.role.Name)), strings.TrimSpace(f.ClubName)) {
+					peer = cand
+					break
+				}
+			}
+		}
+		if peer != nil {
+			var cs character.State
+			_ = json.Unmarshal(peer.role.State, &cs)
+			row.ActorOrChannel = peer.role.WireID
+			row.CharName = peer.role.Name
+			row.Job = peer.role.Profession
+			row.GrowType = cs.Advancement
+			if peer.level > 0 {
+				row.Level = peer.level
+			}
+			row.ChannelID = peer.socialChannelID()
+			if row.ChannelID == 0 {
+				row.ChannelID = 1
+			}
+			row.LastLoginUnix = uint32(time.Now().Unix())
+		}
+	}
+	return row
+}
+
+func (w *worldSession) clubFriendRequestsNotiPacket(ctx context.Context, accountID int64) []outboundPacket {
+	store := w.socialStore()
+	if store == nil || accountID <= 0 {
+		return nil
+	}
+	reqs, err := store.ListClubFriendRequests(ctx, accountID)
+	if err != nil {
+		return nil
+	}
+	rows := make([]protocol.ClubFriendRequestRow, 0, len(reqs))
+	for _, r := range reqs {
+		rows = append(rows, protocol.ClubFriendRequestRow{
+			Direction: r.Direction,
+			ClubName:  r.ClubName,
+			Message:   r.Message,
+			Timestamp: uint32(r.CreatedUnix),
+		})
+	}
+	return []outboundPacket{{
+		Name:    "club_friend_requests_noti",
+		Kind:    0,
+		ID:      protocol.NotiClubFriendRequests,
+		Payload: protocol.EncodeClubFriendRequestsNoti(rows),
+	}}
+}
+
+func (w *worldSession) buildClubFriendSyncPackets(ctx context.Context) []outboundPacket {
+	var groups [4]protocol.ClubFriendGroupSlot
+	for i := range groups {
+		groups[i] = protocol.ClubFriendGroupSlot{Order: byte(i)}
+	}
+	store := w.socialStore()
+	if store != nil && w != nil && w.account > 0 {
+		if stored, err := store.GetClubFriendGroups(ctx, w.account); err == nil {
+			for i := 0; i < 4; i++ {
+				groups[i] = protocol.ClubFriendGroupSlot{
+					Order: stored[i].Order,
+					Name:  stored[i].Name,
+				}
+			}
+		}
+	}
+	out := []outboundPacket{{
+		Name:    "club_friend_groups_noti",
+		Kind:    0,
+		ID:      protocol.NotiClubFriendGroups,
+		Payload: protocol.EncodeClubFriendGroupsNoti(groups),
+	}}
+	if store != nil && w != nil && w.account > 0 {
+		var rows []protocol.ClubFriendRow
+		if friends, err := store.ListClubFriends(ctx, w.account); err == nil {
+			rows = make([]protocol.ClubFriendRow, 0, len(friends))
+			st := w.aiState()
+			st.mu.Lock()
+			if st.clubFriends == nil {
+				st.clubFriends = make(map[uint16]string, len(friends))
+			}
+			st.mu.Unlock()
+			for _, f := range friends {
+				r := w.resolveClubFriendRow(f)
+				rows = append(rows, r)
+				if r.ActorOrChannel != 0 {
+					st.mu.Lock()
+					st.clubFriends[r.ActorOrChannel] = r.CharName
+					st.mu.Unlock()
+				}
+			}
+		}
+		out = append(out, outboundPacket{
+			Name:    "club_friend_list_noti",
+			Kind:    0,
+			ID:      protocol.NotiClubFriendList,
+			Payload: protocol.EncodeClubFriendListNoti(rows),
+		})
+		out = append(out, w.clubFriendRequestsNotiPacket(ctx, w.account)...)
+	}
+	return out
+}
+
+func (w *worldSession) notifyClubFriendOwnersOnlineStatus(ctx context.Context, online bool) {
+	store := w.socialStore()
+	if store == nil || w.hub == nil || w.account <= 0 || w.role.ID == 0 {
+		return
+	}
+	myClub := w.accountClubName(w.account, w.role.Name)
+	if myClub == "" {
+		return
+	}
+	owners, err := store.ListClubFriendOwnerAccountIDs(ctx, myClub)
+	if err != nil || len(owners) == 0 {
+		return
+	}
+	ownerSet := make(map[int64]struct{}, len(owners))
+	for _, oid := range owners {
+		if oid != w.account {
+			ownerSet[oid] = struct{}{}
+		}
+	}
+	if len(ownerSet) == 0 {
+		return
+	}
+	for _, peer := range w.hub.AllOnlinePeers(w) {
+		if peer == nil {
+			continue
+		}
+		if _, ok := ownerSet[peer.account]; !ok {
+			continue
+		}
+		var groupID byte
+		var memo string
+		if list, lerr := store.ListClubFriends(ctx, peer.account); lerr == nil {
+			for _, f := range list {
+				if strings.EqualFold(strings.TrimSpace(f.ClubName), strings.TrimSpace(myClub)) {
+					groupID = f.GroupID
+					memo = f.Memo
+					break
+				}
+			}
+		}
+		row := w.selfClubFriendRowFor(groupID, memo, online)
+		w.hub.pushPackets(peer, []outboundPacket{{
+			Name:    "club_friend_status_noti",
+			Kind:    0,
+			ID:      protocol.NotiClubFriendList,
+			Payload: protocol.EncodeClubFriendListNoti([]protocol.ClubFriendRow{row}),
+		}})
+	}
 }
 
 func (w *worldSession) selfFriendRow(online byte) protocol.FriendRow {
@@ -187,13 +540,17 @@ func (w *worldSession) notifyFriendOwnersOnlineStatus(ctx context.Context, onlin
 }
 
 // socialEntryPackets hydrates persisted friends/blacklist on town entry,
-// pushes the initial friend list (NOTI 273 subType=1), and notifies online friends.
+// pushes the initial friend list (NOTI 273 subType=1), Explorer Club friend groups/list/requests
+// (NOTI 1690/1364/1365 so Combobox_Group is never empty), and notifies online friends.
 func (w *worldSession) socialEntryPackets(ctx context.Context) []outboundPacket {
+	var out []outboundPacket
+	// Always push Explorer Club friend groups (NOTI 1690) so SocialWindow Combobox_Group is populated
+	// even before any friend is added (prevents NULL deref crash at DFO.exe+0xFB763).
+	out = append(out, w.buildClubFriendSyncPackets(ctx)...)
 	store := w.socialStore()
 	if store == nil || w.role.ID == 0 {
-		return nil
+		return out
 	}
-	var out []outboundPacket
 	st := w.aiState()
 	// Hydrate persisted blacklist into in-memory map for fast server-side filtering.
 	if bl, err := store.ListBlacklist(ctx, w.role.ID); err == nil {
@@ -269,6 +626,7 @@ func (w *worldSession) socialEntryPackets(ctx context.Context) []outboundPacket 
 	}
 	// Notify online friends that we logged in.
 	w.notifyFriendOwnersOnlineStatus(ctx, 1)
+	w.notifyClubFriendOwnersOnlineStatus(ctx, true)
 	return out
 }
 
@@ -278,6 +636,7 @@ func (w *worldSession) onSocialDisconnect(ctx context.Context) {
 		return
 	}
 	w.notifyFriendOwnersOnlineStatus(ctx, 0)
+	w.notifyClubFriendOwnersOnlineStatus(ctx, false)
 	w.onGuildDisconnect(ctx)
 }
 
@@ -584,7 +943,7 @@ func (w *worldSession) handleFriendRemove(p []byte) ([]outboundPacket, error) {
 }
 
 // handleClubFriendAdd handles CMD 1667 (0x683): records account-shared Explorer Club friendship
-// and returns ACK 1667 (exact 0x1426ae340 layout) + friendly AI whisper.
+// and returns ACK 1667 (exact 0x1426ae340 layout, trailing count=0) + NOTI 1364 + friendly AI whisper.
 func (w *worldSession) handleClubFriendAdd(p []byte) ([]outboundPacket, error) {
 	targetActor, err := protocol.DecodeClubFriendAddRequest(p)
 	if err != nil {
@@ -609,18 +968,20 @@ func (w *worldSession) handleClubFriendAdd(p []byte) ([]outboundPacket, error) {
 		if lv == 0 {
 			lv = 1
 		}
-		ackPayload = protocol.EncodeClubFriendAddAck(uint16(srv), target.role.Name, clubName, "", uint32(lv), target.role.Profession, uint32(cs.Advancement), 1)
+		ackPayload = protocol.EncodeClubFriendAddAck(uint16(srv), target.role.Name, clubName, "", uint32(lv), target.role.Profession, uint32(cs.Advancement), 0)
+		entry := storage.ClubFriendEntry{
+			AccountID: target.account,
+			CharID:    target.role.ID,
+			CharName:  target.role.Name,
+			ClubName:  clubName,
+			ServerID:  srv,
+			Job:       target.role.Profession,
+			GrowType:  cs.Advancement,
+			Level:     lv,
+			AddedUnix: time.Now().Unix(),
+		}
 		if store != nil && w.account > 0 {
-			_, _ = store.AddClubFriend(ctx, w.account, storage.ClubFriendEntry{
-				AccountID: target.account,
-				CharID:    target.role.ID,
-				CharName:  target.role.Name,
-				ClubName:  clubName,
-				ServerID:  srv,
-				Job:       target.role.Profession,
-				GrowType:  cs.Advancement,
-				Level:     lv,
-			})
+			_, _ = store.AddClubFriend(ctx, w.account, entry)
 		}
 		st := w.aiState()
 		st.mu.Lock()
@@ -629,36 +990,698 @@ func (w *worldSession) handleClubFriendAdd(p []byte) ([]outboundPacket, error) {
 		}
 		st.clubFriends[targetActor] = target.role.Name
 		st.mu.Unlock()
-		return []outboundPacket{{Name: "club_friend_add_ack", Kind: 1, ID: protocol.CmdClubFriendAdd, Payload: ackPayload}}, nil
+		row := w.resolveClubFriendRow(entry)
+		return []outboundPacket{
+			{Name: "club_friend_add_ack", Kind: 1, ID: protocol.CmdClubFriendAdd, Payload: ackPayload},
+			{Name: "club_friend_list_noti", Kind: 0, ID: protocol.NotiClubFriendList, Payload: protocol.EncodeClubFriendListNoti([]protocol.ClubFriendRow{row})},
+		}, nil
 	}
 	st := w.aiState()
 	st.mu.Lock()
-	defer st.mu.Unlock()
+	var ai *townAIPlayer
 	if st.clubFriends == nil {
 		st.clubFriends = make(map[uint16]string)
 	}
 	if st.townAI != nil {
-		if ai, ok := st.townAI.Lookup(targetActor); ok && ai != nil {
+		if foundAI, ok := st.townAI.Lookup(targetActor); ok && foundAI != nil {
+			ai = foundAI
 			st.clubFriends[ai.ActorID] = ai.Name
-			clubName := protocol.SanitizeWireUTF8(ai.Name+"Club", 16)
-			ackPayload = protocol.EncodeClubFriendAddAck(uint16(srv), ai.Name, clubName, "", uint32(ai.Level), ai.Profession, uint32(ai.Advancement), 1)
-			if store != nil && w.account > 0 {
-				_, _ = store.AddClubFriend(ctx, w.account, storage.ClubFriendEntry{
-					CharID:   -100000 - int64(ai.ActorID),
-					CharName: ai.Name,
-					ClubName: clubName,
-					ServerID: srv,
-					Job:      ai.Profession,
-					GrowType: ai.Advancement,
-					Level:    ai.Level,
-				})
-			}
-			if msg, err := protocol.EncodeChatNoti(protocol.ChatTypeWhisper, ai.ActorID, srv, "已添加你为冒险团好友！", ai.Name); err == nil {
-				out = append(out, outboundPacket{Name: "club_friend_ai_whisper", Kind: 0, ID: protocol.NotiChat, Payload: msg})
-			}
+		}
+	}
+	st.mu.Unlock()
+	if ai != nil {
+		clubName := protocol.SanitizeWireUTF8(ai.Name+"Club", 16)
+		ackPayload = protocol.EncodeClubFriendAddAck(uint16(srv), ai.Name, clubName, "", uint32(ai.Level), ai.Profession, uint32(ai.Advancement), 0)
+		entry := storage.ClubFriendEntry{
+			CharID:    -100000 - int64(ai.ActorID),
+			CharName:  ai.Name,
+			ClubName:  clubName,
+			ServerID:  srv,
+			Job:       ai.Profession,
+			GrowType:  ai.Advancement,
+			Level:     ai.Level,
+			IsAI:      true,
+			AddedUnix: time.Now().Unix(),
+		}
+		if store != nil && w.account > 0 {
+			_, _ = store.AddClubFriend(ctx, w.account, entry)
+		}
+		row := w.resolveClubFriendRow(entry)
+		out = append(out, outboundPacket{
+			Name:    "club_friend_list_noti",
+			Kind:    0,
+			ID:      protocol.NotiClubFriendList,
+			Payload: protocol.EncodeClubFriendListNoti([]protocol.ClubFriendRow{row}),
+		})
+		if msg, err := protocol.EncodeChatNoti(protocol.ChatTypeWhisper, ai.ActorID, srv, "已添加你为冒险团好友！", ai.Name); err == nil {
+			out = append(out, outboundPacket{Name: "club_friend_ai_whisper", Kind: 0, ID: protocol.NotiChat, Payload: msg})
 		}
 	}
 	return append([]outboundPacket{{Name: "club_friend_add_ack", Kind: 1, ID: protocol.CmdClubFriendAdd, Payload: ackPayload}}, out...), nil
+}
+
+// handleClubFriendGroupSync handles CMD 1676 (0x68c): pushes NOTI 1690 (groups), NOTI 1364 (friends), and NOTI 1365 (requests).
+func (w *worldSession) handleClubFriendGroupSync(_ []byte) ([]outboundPacket, error) {
+	return w.buildClubFriendSyncPackets(context.Background()), nil
+}
+
+// handleClubFriendGroupSave handles CMD 1675 (0x68b): persists 4 group orders/names and pushes ACK 1675 + NOTI 1690.
+func (w *worldSession) handleClubFriendGroupSave(p []byte) ([]outboundPacket, error) {
+	slots, err := protocol.DecodeClubFriendGroupSaveRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	var entries [4]storage.ClubFriendGroupEntry
+	for i := 0; i < 4; i++ {
+		entries[i] = storage.ClubFriendGroupEntry{
+			Order: slots[i].Order,
+			Name:  slots[i].Name,
+		}
+	}
+	if store := w.socialStore(); store != nil && w != nil && w.account > 0 {
+		if serr := store.SaveClubFriendGroups(context.Background(), w.account, entries); serr != nil {
+			return []outboundPacket{{
+				Name:    "club_friend_group_save_ack",
+				Kind:    1,
+				ID:      protocol.CmdClubFriendGroupSave,
+				Payload: protocol.EncodeClubFriendGroupSaveAck(false, protocol.ClubFriendErrGeneric),
+			}}, nil
+		}
+	}
+	return []outboundPacket{
+		{Name: "club_friend_group_save_ack", Kind: 1, ID: protocol.CmdClubFriendGroupSave, Payload: protocol.EncodeClubFriendGroupSaveAck(true, 0)},
+		{Name: "club_friend_groups_noti", Kind: 0, ID: protocol.NotiClubFriendGroups, Payload: protocol.EncodeClubFriendGroupsNoti(slots)},
+	}, nil
+}
+
+// handleClubNameRegister handles CMD 1430 (0x596): registers/updates Explorer Club name and returns ACK 1430.
+func (w *worldSession) handleClubNameRegister(p []byte) ([]outboundPacket, error) {
+	rawName, err := protocol.DecodeClubNameRegisterRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	clubName := protocol.SanitizeWireUTF8(rawName, 16)
+	if clubName == "" || !isValidClubName(clubName) {
+		return []outboundPacket{{
+			Name:    "club_name_register_ack",
+			Kind:    1,
+			ID:      protocol.CmdClubNameRegister,
+			Payload: protocol.EncodeClubNameRegisterAck(false, "", protocol.ClubFriendErrInvalid),
+		}}, nil
+	}
+	store := w.socialStore()
+	if store != nil && w != nil && w.account > 0 {
+		if taken, _ := isClubNameTakenByOtherAccount(store, w.account, clubName); taken {
+			return []outboundPacket{{
+				Name:    "club_name_register_ack",
+				Kind:    1,
+				ID:      protocol.CmdClubNameRegister,
+				Payload: protocol.EncodeClubNameRegisterAck(false, "", protocol.ClubFriendErrDuplicate),
+			}}, nil
+		}
+		ctx := context.Background()
+		st, _, _ := loadAdventureClub(ctx, store, w.account, time.Now())
+		st.Initialized = true
+		st.ClubName = clubName
+		st.ClubNameRaw = []byte(clubName)
+		if serr := saveAdventureClub(store, w.account, st); serr != nil {
+			return []outboundPacket{{
+				Name:    "club_name_register_ack",
+				Kind:    1,
+				ID:      protocol.CmdClubNameRegister,
+				Payload: protocol.EncodeClubNameRegisterAck(false, "", protocol.ClubFriendErrGeneric),
+			}}, nil
+		}
+	}
+	return []outboundPacket{{
+		Name:    "club_name_register_ack",
+		Kind:    1,
+		ID:      protocol.CmdClubNameRegister,
+		Payload: protocol.EncodeClubNameRegisterAck(true, clubName, 0),
+	}}, nil
+}
+
+// handleClubFriendSearch handles CMD 1436 (0x59c): resolves a player/club by char name or Explorer Club name.
+func (w *worldSession) handleClubFriendSearch(p []byte) ([]outboundPacket, error) {
+	query, err := protocol.DecodeClubFriendSearchRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	cleanQuery := protocol.SanitizeWireUTF8(query, 32)
+	if cleanQuery == "" || w.isSelfClubQuery(cleanQuery) {
+		return []outboundPacket{{
+			Name:    "club_friend_search_ack",
+			Kind:    1,
+			ID:      protocol.CmdClubFriendSearch,
+			Payload: protocol.EncodeClubFriendSearchAck(false, "", protocol.ClubFriendErrNotFound),
+		}}, nil
+	}
+	resolved := w.resolveSocialTargetByQuery(context.Background(), 0, cleanQuery)
+	if !resolved.found || resolved.clubName == "" {
+		return []outboundPacket{{
+			Name:    "club_friend_search_ack",
+			Kind:    1,
+			ID:      protocol.CmdClubFriendSearch,
+			Payload: protocol.EncodeClubFriendSearchAck(false, "", protocol.ClubFriendErrNotFound),
+		}}, nil
+	}
+	return []outboundPacket{{
+		Name:    "club_friend_search_ack",
+		Kind:    1,
+		ID:      protocol.CmdClubFriendSearch,
+		Payload: protocol.EncodeClubFriendSearchAck(true, resolved.clubName, 0),
+	}}, nil
+}
+
+// handleClubFriendRequest handles CMD 1431 (0x597): sends or immediately completes an Explorer Club friend request.
+func (w *worldSession) handleClubFriendRequest(p []byte) ([]outboundPacket, error) {
+	req, err := protocol.DecodeClubFriendRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	cleanQuery := protocol.SanitizeWireUTF8(req.ClubName, 32)
+	greeting := protocol.SanitizeWireUTF8(req.Greeting, 40)
+	memo := protocol.SanitizeWireUTF8(req.Memo, 40)
+	groupID := req.GroupID
+	if groupID > 4 {
+		groupID = 0
+	}
+	if cleanQuery == "" || w.isSelfClubQuery(cleanQuery) {
+		return []outboundPacket{{
+			Name:    "club_friend_request_ack",
+			Kind:    1,
+			ID:      protocol.CmdClubFriendRequest,
+			Payload: protocol.EncodeClubFriendRequestAck(false, "", 0, "", protocol.ClubFriendErrNotFound),
+		}}, nil
+	}
+	ctx := context.Background()
+	store := w.socialStore()
+	resolved := w.resolveSocialTargetByQuery(ctx, 0, cleanQuery)
+	if !resolved.found || resolved.clubName == "" {
+		return []outboundPacket{{
+			Name:    "club_friend_request_ack",
+			Kind:    1,
+			ID:      protocol.CmdClubFriendRequest,
+			Payload: protocol.EncodeClubFriendRequestAck(false, "", 0, "", protocol.ClubFriendErrNotFound),
+		}}, nil
+	}
+	targetClub := protocol.SanitizeWireUTF8(resolved.clubName, 16)
+	srv := w.socialServerID()
+	now := time.Now().Unix()
+
+	// Duplicate guard
+	if store != nil && w.account > 0 {
+		if existing, lerr := store.ListClubFriends(ctx, w.account); lerr == nil {
+			for _, f := range existing {
+				if strings.EqualFold(strings.TrimSpace(f.ClubName), targetClub) ||
+					(resolved.name != "" && strings.EqualFold(strings.TrimSpace(f.CharName), strings.TrimSpace(resolved.name))) {
+					return []outboundPacket{{
+						Name:    "club_friend_request_ack",
+						Kind:    1,
+						ID:      protocol.CmdClubFriendRequest,
+						Payload: protocol.EncodeClubFriendRequestAck(false, "", 0, "", protocol.ClubFriendErrDuplicate),
+					}}, nil
+				}
+			}
+		}
+	}
+
+	// Blacklist guard (online peer or offline DB recipient)
+	if (resolved.onlineSession != nil && w.isBlacklistedBy(resolved.onlineSession, w.role.Name)) ||
+		(store != nil && resolved.charID > 0 && store.IsBlacklisted(ctx, resolved.charID, w.role.Name)) {
+		return []outboundPacket{{
+			Name:    "club_friend_request_ack",
+			Kind:    1,
+			ID:      protocol.CmdClubFriendRequest,
+			Payload: protocol.EncodeClubFriendRequestAck(false, "", 0, "", protocol.ClubFriendErrGeneric),
+		}}, nil
+	}
+
+	// Real online player: handshake via NOTI 1365 (or auto-accept mutual pending request)
+	if peer := resolved.onlineSession; peer != nil && peer != w && store != nil && w.account > 0 && peer.account > 0 {
+		myClub := protocol.SanitizeWireUTF8(w.accountClubName(w.account, w.role.Name), 16)
+		// Check if peer already sent a request to us
+		if incoming, found, _ := store.RemoveClubFriendRequest(ctx, w.account, 0, targetClub); found {
+			_, _, _ = store.RemoveClubFriendRequest(ctx, peer.account, 1, myClub)
+			myEntry := storage.ClubFriendEntry{
+				AccountID: peer.account,
+				CharID:    peer.role.ID,
+				CharName:  peer.role.Name,
+				ClubName:  targetClub,
+				ServerID:  srv,
+				Job:       resolved.job,
+				GrowType:  resolved.growType,
+				Level:     resolved.level,
+				GroupID:   groupID,
+				Memo:      memo,
+				AddedUnix: now,
+			}
+			_, _ = store.AddClubFriend(ctx, w.account, myEntry)
+			var selfCS character.State
+			_ = json.Unmarshal(w.role.State, &selfCS)
+			selfLv := w.level
+			if selfLv == 0 {
+				selfLv = selfCS.Level
+			}
+			if selfLv == 0 {
+				selfLv = 1
+			}
+			peerEntry := storage.ClubFriendEntry{
+				AccountID: w.account,
+				CharID:    w.role.ID,
+				CharName:  w.role.Name,
+				ClubName:  myClub,
+				ServerID:  peer.socialServerID(),
+				Job:       w.role.Profession,
+				GrowType:  selfCS.Advancement,
+				Level:     selfLv,
+				GroupID:   incoming.GroupID,
+				Memo:      incoming.Memo,
+				AddedUnix: now,
+			}
+			_, _ = store.AddClubFriend(ctx, peer.account, peerEntry)
+			out := []outboundPacket{
+				{Name: "club_friend_request_ack", Kind: 1, ID: protocol.CmdClubFriendRequest, Payload: protocol.EncodeClubFriendRequestAck(true, targetClub, groupID, memo, 0)},
+				{Name: "club_friend_list_noti", Kind: 0, ID: protocol.NotiClubFriendList, Payload: protocol.EncodeClubFriendListNoti([]protocol.ClubFriendRow{w.resolveClubFriendRow(myEntry)})},
+			}
+			out = append(out, w.clubFriendRequestsNotiPacket(ctx, w.account)...)
+			peerOut := []outboundPacket{
+				{Name: "club_friend_list_noti", Kind: 0, ID: protocol.NotiClubFriendList, Payload: protocol.EncodeClubFriendListNoti([]protocol.ClubFriendRow{w.selfClubFriendRowFor(incoming.GroupID, incoming.Memo, true)})},
+			}
+			peerOut = append(peerOut, peer.clubFriendRequestsNotiPacket(ctx, peer.account)...)
+			w.worldHub().pushPackets(peer, peerOut)
+			return out, nil
+		}
+		_ = store.UpsertClubFriendRequest(ctx, w.account, storage.ClubFriendRequestEntry{
+			Direction:   1,
+			AccountID:   peer.account,
+			CharID:      peer.role.ID,
+			CharName:    peer.role.Name,
+			ClubName:    targetClub,
+			Message:     greeting,
+			GroupID:     groupID,
+			Memo:        memo,
+			CreatedUnix: now,
+		})
+		_ = store.UpsertClubFriendRequest(ctx, peer.account, storage.ClubFriendRequestEntry{
+			Direction:   0,
+			AccountID:   w.account,
+			CharID:      w.role.ID,
+			CharName:    w.role.Name,
+			ClubName:    myClub,
+			Message:     greeting,
+			CreatedUnix: now,
+		})
+		out := []outboundPacket{{
+			Name:    "club_friend_request_ack",
+			Kind:    1,
+			ID:      protocol.CmdClubFriendRequest,
+			Payload: protocol.EncodeClubFriendRequestAck(true, targetClub, groupID, memo, 0),
+		}}
+		out = append(out, w.clubFriendRequestsNotiPacket(ctx, w.account)...)
+		if peerPkts := peer.clubFriendRequestsNotiPacket(ctx, peer.account); len(peerPkts) > 0 {
+			w.worldHub().pushPackets(peer, peerPkts)
+		}
+		return out, nil
+	}
+
+	// Town AI or offline DB character: immediately add to Explorer Club friends
+	entry := storage.ClubFriendEntry{
+		AccountID: resolved.accountID,
+		CharID:    resolved.charID,
+		CharName:  resolved.name,
+		ClubName:  targetClub,
+		ServerID:  srv,
+		Job:       resolved.job,
+		GrowType:  resolved.growType,
+		Level:     resolved.level,
+		GroupID:   groupID,
+		IsAI:      resolved.isAI,
+		Memo:      memo,
+		AddedUnix: now,
+	}
+	if store != nil && w.account > 0 {
+		if _, aerr := store.AddClubFriend(ctx, w.account, entry); aerr != nil {
+			errCode := protocol.ClubFriendErrGeneric
+			if errors.Is(aerr, storage.ErrSocialDuplicate) {
+				errCode = protocol.ClubFriendErrDuplicate
+			}
+			return []outboundPacket{{
+				Name:    "club_friend_request_ack",
+				Kind:    1,
+				ID:      protocol.CmdClubFriendRequest,
+				Payload: protocol.EncodeClubFriendRequestAck(false, "", 0, "", errCode),
+			}}, nil
+		}
+	}
+	row := w.resolveClubFriendRow(entry)
+	out := []outboundPacket{
+		{Name: "club_friend_request_ack", Kind: 1, ID: protocol.CmdClubFriendRequest, Payload: protocol.EncodeClubFriendRequestAck(true, targetClub, groupID, memo, 0)},
+		{Name: "club_friend_list_noti", Kind: 0, ID: protocol.NotiClubFriendList, Payload: protocol.EncodeClubFriendListNoti([]protocol.ClubFriendRow{row})},
+	}
+	if resolved.ai != nil {
+		st := w.aiState()
+		st.mu.Lock()
+		if st.clubFriends == nil {
+			st.clubFriends = make(map[uint16]string)
+		}
+		st.clubFriends[resolved.ai.ActorID] = resolved.ai.Name
+		st.mu.Unlock()
+		if msg, merr := protocol.EncodeChatNoti(protocol.ChatTypeWhisper, resolved.ai.ActorID, srv, "已添加你为冒险团好友！", resolved.ai.Name); merr == nil {
+			out = append(out, outboundPacket{Name: "club_friend_ai_whisper", Kind: 0, ID: protocol.NotiChat, Payload: msg})
+		}
+	}
+	return out, nil
+}
+
+// handleClubFriendAccept handles CMD 1432 (0x598): accepts a pending Explorer Club friend request.
+func (w *worldSession) handleClubFriendAccept(p []byte) ([]outboundPacket, error) {
+	req, err := protocol.DecodeClubFriendAcceptRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	targetClub := protocol.SanitizeWireUTF8(req.ClubName, 16)
+	memo := protocol.SanitizeWireUTF8(req.Memo, 40)
+	groupID := req.GroupID
+	if groupID > 4 {
+		groupID = 0
+	}
+	if targetClub == "" || w == nil || w.account <= 0 {
+		return []outboundPacket{{
+			Name:    "club_friend_accept_ack",
+			Kind:    1,
+			ID:      protocol.CmdClubFriendAccept,
+			Payload: protocol.EncodeClubFriendAcceptAck(false, "", 0, "", protocol.ClubFriendErrNotFound),
+		}}, nil
+	}
+	ctx := context.Background()
+	store := w.socialStore()
+	srv := w.socialServerID()
+	now := time.Now().Unix()
+	myClub := protocol.SanitizeWireUTF8(w.accountClubName(w.account, w.role.Name), 16)
+
+	var senderReq storage.ClubFriendRequestEntry
+	var hasReq bool
+	if store != nil {
+		incoming, found, _ := store.RemoveClubFriendRequest(ctx, w.account, 0, targetClub)
+		if found {
+			hasReq = true
+			if incoming.AccountID > 0 {
+				if sent, sfound, _ := store.RemoveClubFriendRequest(ctx, incoming.AccountID, 1, myClub); sfound {
+					senderReq = sent
+				}
+			}
+			resolved := w.resolveSocialTargetByQuery(ctx, 0, targetClub)
+			targetAccount := incoming.AccountID
+			targetCharID := incoming.CharID
+			targetCharName := incoming.CharName
+			var targetJob, targetGrow, targetLv byte = 0, 0, 1
+			var isAI bool
+			if resolved.found {
+				if resolved.accountID > 0 {
+					targetAccount = resolved.accountID
+				}
+				if resolved.charID != 0 {
+					targetCharID = resolved.charID
+				}
+				if resolved.name != "" {
+					targetCharName = resolved.name
+				}
+				targetJob = resolved.job
+				targetGrow = resolved.growType
+				targetLv = resolved.level
+				isAI = resolved.isAI
+			}
+			myEntry := storage.ClubFriendEntry{
+				AccountID: targetAccount,
+				CharID:    targetCharID,
+				CharName:  targetCharName,
+				ClubName:  targetClub,
+				ServerID:  srv,
+				Job:       targetJob,
+				GrowType:  targetGrow,
+				Level:     targetLv,
+				GroupID:   groupID,
+				IsAI:      isAI,
+				Memo:      memo,
+				AddedUnix: now,
+			}
+			_, _ = store.AddClubFriend(ctx, w.account, myEntry)
+			var peerEntry storage.ClubFriendEntry
+			if targetAccount > 0 {
+				var selfCS character.State
+				_ = json.Unmarshal(w.role.State, &selfCS)
+				selfLv := w.level
+				if selfLv == 0 {
+					selfLv = selfCS.Level
+				}
+				if selfLv == 0 {
+					selfLv = 1
+				}
+				peerEntry = storage.ClubFriendEntry{
+					AccountID: w.account,
+					CharID:    w.role.ID,
+					CharName:  w.role.Name,
+					ClubName:  myClub,
+					ServerID:  srv,
+					Job:       w.role.Profession,
+					GrowType:  selfCS.Advancement,
+					Level:     selfLv,
+					GroupID:   senderReq.GroupID,
+					Memo:      senderReq.Memo,
+					AddedUnix: now,
+				}
+				_, _ = store.AddClubFriend(ctx, targetAccount, peerEntry)
+			}
+			out := []outboundPacket{
+				{Name: "club_friend_accept_ack", Kind: 1, ID: protocol.CmdClubFriendAccept, Payload: protocol.EncodeClubFriendAcceptAck(true, targetClub, groupID, memo, 0)},
+				{Name: "club_friend_list_noti", Kind: 0, ID: protocol.NotiClubFriendList, Payload: protocol.EncodeClubFriendListNoti([]protocol.ClubFriendRow{w.resolveClubFriendRow(myEntry)})},
+			}
+			out = append(out, w.clubFriendRequestsNotiPacket(ctx, w.account)...)
+			if targetAccount > 0 && w.hub != nil {
+				for _, peer := range w.hub.AllOnlinePeers(w) {
+					if peer != nil && peer.account == targetAccount {
+						peerOut := []outboundPacket{{
+							Name:    "club_friend_list_noti",
+							Kind:    0,
+							ID:      protocol.NotiClubFriendList,
+							Payload: protocol.EncodeClubFriendListNoti([]protocol.ClubFriendRow{w.selfClubFriendRowFor(peerEntry.GroupID, peerEntry.Memo, true)}),
+						}}
+						peerOut = append(peerOut, peer.clubFriendRequestsNotiPacket(ctx, peer.account)...)
+						w.hub.pushPackets(peer, peerOut)
+						break
+					}
+				}
+			}
+			return out, nil
+		}
+	}
+	if !hasReq {
+		return []outboundPacket{{
+			Name:    "club_friend_accept_ack",
+			Kind:    1,
+			ID:      protocol.CmdClubFriendAccept,
+			Payload: protocol.EncodeClubFriendAcceptAck(false, "", 0, "", protocol.ClubFriendErrNotFound),
+		}}, nil
+	}
+	return nil, nil
+}
+
+// handleClubFriendDelete handles CMD 1433 (0x599): removes an Explorer Club friend mutually and pushes NOTI 1366.
+func (w *worldSession) handleClubFriendDelete(p []byte) ([]outboundPacket, error) {
+	rawClub, err := protocol.DecodeClubFriendDeleteRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	targetClub := protocol.SanitizeWireUTF8(rawClub, 16)
+	if targetClub == "" || w == nil || w.account <= 0 {
+		return []outboundPacket{{
+			Name:    "club_friend_delete_ack",
+			Kind:    1,
+			ID:      protocol.CmdClubFriendDelete,
+			Payload: protocol.EncodeClubFriendDeleteAck(false, "", protocol.ClubFriendErrNotFound),
+		}}, nil
+	}
+	ctx := context.Background()
+	store := w.socialStore()
+	myClub := protocol.SanitizeWireUTF8(w.accountClubName(w.account, w.role.Name), 16)
+	var peerAccount int64
+	if store != nil {
+		if list, lerr := store.ListClubFriends(ctx, w.account); lerr == nil {
+			for _, f := range list {
+				if strings.EqualFold(strings.TrimSpace(f.ClubName), targetClub) ||
+					strings.EqualFold(strings.TrimSpace(f.CharName), targetClub) {
+					peerAccount = f.AccountID
+					if f.ClubName != "" {
+						targetClub = f.ClubName
+					}
+					break
+				}
+			}
+		}
+		_, _ = store.RemoveClubFriend(ctx, w.account, targetClub)
+		if peerAccount > 0 && myClub != "" {
+			_, _ = store.RemoveClubFriend(ctx, peerAccount, myClub)
+		}
+	}
+	st := w.aiState()
+	st.mu.Lock()
+	for id, name := range st.clubFriends {
+		if strings.EqualFold(strings.TrimSpace(name), targetClub) ||
+			strings.EqualFold(protocol.SanitizeWireUTF8(name+"Club", 16), targetClub) {
+			delete(st.clubFriends, id)
+		}
+	}
+	st.mu.Unlock()
+	if peerAccount > 0 && w.hub != nil && myClub != "" {
+		for _, peer := range w.hub.AllOnlinePeers(w) {
+			if peer != nil && peer.account == peerAccount {
+				w.hub.pushPackets(peer, []outboundPacket{{
+					Name:    "club_friend_remove_noti",
+					Kind:    0,
+					ID:      protocol.NotiClubFriendRemove,
+					Payload: protocol.EncodeClubFriendRemoveNoti(myClub),
+				}})
+				break
+			}
+		}
+	}
+	return []outboundPacket{
+		{Name: "club_friend_delete_ack", Kind: 1, ID: protocol.CmdClubFriendDelete, Payload: protocol.EncodeClubFriendDeleteAck(true, targetClub, 0)},
+		{Name: "club_friend_remove_noti", Kind: 0, ID: protocol.NotiClubFriendRemove, Payload: protocol.EncodeClubFriendRemoveNoti(targetClub)},
+	}, nil
+}
+
+// handleClubFriendRequestRespond handles CMD 1434 (0x59a): declines received (4) or cancels sent (5) friend request.
+func (w *worldSession) handleClubFriendRequestRespond(p []byte) ([]outboundPacket, error) {
+	req, err := protocol.DecodeClubFriendRespondRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	targetClub := protocol.SanitizeWireUTF8(req.ClubName, 16)
+	if targetClub == "" || w == nil || w.account <= 0 {
+		return []outboundPacket{{
+			Name:    "club_friend_respond_ack",
+			Kind:    1,
+			ID:      protocol.CmdClubFriendRequestRespond,
+			Payload: protocol.EncodeClubFriendRespondAck(false, req.Action, "", protocol.ClubFriendErrNotFound),
+		}}, nil
+	}
+	ctx := context.Background()
+	store := w.socialStore()
+	myClub := protocol.SanitizeWireUTF8(w.accountClubName(w.account, w.role.Name), 16)
+	var peerAccount int64
+	if store != nil {
+		var selfDir, peerDir byte
+		switch req.Action {
+		case 4: // decline received
+			selfDir, peerDir = 0, 1
+		case 5: // cancel sent
+			selfDir, peerDir = 1, 0
+		default:
+			selfDir, peerDir = 0, 1
+		}
+		if rm, found, _ := store.RemoveClubFriendRequest(ctx, w.account, selfDir, targetClub); found {
+			peerAccount = rm.AccountID
+			if peerAccount > 0 && myClub != "" {
+				_, _, _ = store.RemoveClubFriendRequest(ctx, peerAccount, peerDir, myClub)
+			}
+		}
+	}
+	out := []outboundPacket{{
+		Name:    "club_friend_respond_ack",
+		Kind:    1,
+		ID:      protocol.CmdClubFriendRequestRespond,
+		Payload: protocol.EncodeClubFriendRespondAck(true, req.Action, targetClub, 0),
+	}}
+	out = append(out, w.clubFriendRequestsNotiPacket(ctx, w.account)...)
+	if peerAccount > 0 && w.hub != nil {
+		for _, peer := range w.hub.AllOnlinePeers(w) {
+			if peer != nil && peer.account == peerAccount {
+				if peerPkts := peer.clubFriendRequestsNotiPacket(ctx, peer.account); len(peerPkts) > 0 {
+					w.hub.pushPackets(peer, peerPkts)
+				}
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// handleClubFriendUpdate handles CMD 1435 (0x59b): updates groupID and memo for an Explorer Club friend.
+func (w *worldSession) handleClubFriendUpdate(p []byte) ([]outboundPacket, error) {
+	req, err := protocol.DecodeClubFriendUpdateRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	targetClub := protocol.SanitizeWireUTF8(req.ClubName, 16)
+	memo := protocol.SanitizeWireUTF8(req.Memo, 40)
+	groupID := req.GroupID
+	if groupID > 4 {
+		groupID = 0
+	}
+	if store := w.socialStore(); store != nil && w != nil && w.account > 0 {
+		updated, found, uerr := store.UpdateClubFriend(context.Background(), w.account, targetClub, groupID, memo)
+		if uerr != nil || !found {
+			return []outboundPacket{{
+				Name:    "club_friend_update_ack",
+				Kind:    1,
+				ID:      protocol.CmdClubFriendUpdate,
+				Payload: protocol.EncodeClubFriendUpdateAck(false, "", "", 0, protocol.ClubFriendErrNotFound),
+			}}, nil
+		}
+		if updated.ClubName != "" {
+			targetClub = updated.ClubName
+		}
+	}
+	return []outboundPacket{{
+		Name:    "club_friend_update_ack",
+		Kind:    1,
+		ID:      protocol.CmdClubFriendUpdate,
+		Payload: protocol.EncodeClubFriendUpdateAck(true, targetClub, memo, groupID, 0),
+	}}, nil
+}
+
+// handleClubFriendAction handles CMD 1437 (0x59d): quick-action ack for Social window.
+func (w *worldSession) handleClubFriendAction(p []byte) ([]outboundPacket, error) {
+	if _, err := protocol.DecodeClubFriendActionRequest(p); err != nil {
+		return nil, err
+	}
+	return []outboundPacket{{
+		Name:    "club_friend_action_ack",
+		Kind:    1,
+		ID:      protocol.CmdClubFriendAction,
+		Payload: protocol.EncodeClubFriendActionAck(true, 0),
+	}}, nil
+}
+
+// handleClubFriendWhisper handles CMD 1530 (0x5fa): whispers to an Explorer Club friend by club name.
+func (w *worldSession) handleClubFriendWhisper(p []byte) ([]outboundPacket, error) {
+	targetClub, msg, err := protocol.DecodeClubFriendWhisperRequest(p)
+	if err != nil {
+		return nil, err
+	}
+	if w == nil || w.role.WireID == 0 {
+		return nil, nil
+	}
+	srvID := w.socialServerID()
+	var out []outboundPacket
+	if echo, eerr := protocol.EncodeChatNoti(protocol.ChatTypeWhisper, w.role.WireID, srvID, msg, w.role.Name); eerr == nil {
+		out = append(out, outboundPacket{Name: "club_whisper_echo", Kind: 0, ID: protocol.NotiChat, Payload: echo})
+		resolved := w.resolveSocialTargetByQuery(context.Background(), 0, targetClub)
+		if peer := resolved.onlineSession; peer != nil && peer != w {
+			if !w.isBlacklistedBy(peer, w.role.Name) && !w.isBlacklistedBy(w, peer.role.Name) {
+				w.worldHub().pushPackets(peer, []outboundPacket{{Name: "club_whisper_peer", Kind: 0, ID: protocol.NotiChat, Payload: echo}})
+			}
+			return out, nil
+		}
+		if resolved.ai != nil {
+			if reply, rerr := protocol.EncodeChatNoti(protocol.ChatTypeWhisper, resolved.ai.ActorID, srvID, aiReplyText(resolved.ai, msg), resolved.ai.Name); rerr == nil {
+				out = append(out, outboundPacket{Name: "club_whisper_ai_reply", Kind: 0, ID: protocol.NotiChat, Payload: reply})
+			}
+		}
+	}
+	return out, nil
 }
 
 // handleBlacklistAdd handles CMD 118 (0x76): adds target to persisted Community (L) blacklist

@@ -597,7 +597,6 @@ func isAdventureCommand(id uint16) bool {
 	case protocol.CmdAdventureOverview,
 		protocol.CmdAdventureShopBuy,
 		protocol.CmdAdventureClubNameSet,
-		protocol.CmdAdventureClubNameCheck,
 		protocol.CmdAdventureClubNameValidate,
 		protocol.CmdAdventureCollectionQuery,
 		protocol.CmdAdventureCollectionUpdate,
@@ -640,7 +639,6 @@ func isSelectScreenAdventureCommand(id uint16) bool {
 	switch id {
 	case protocol.CmdAdventureOverview,
 		protocol.CmdAdventureClubNameSet,
-		protocol.CmdAdventureClubNameCheck,
 		protocol.CmdAdventureClubNameValidate:
 		return true
 	}

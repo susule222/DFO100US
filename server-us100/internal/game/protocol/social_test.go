@@ -272,3 +272,190 @@ func TestSocialUTF8AndCommunityCodecs(t *testing.T) {
 		t.Fatalf("NOTI 147 lv/mark mismatch: %x", t4)
 	}
 }
+
+func TestExplorerClubFriendCodecs(t *testing.T) {
+	// ACK 1667 trailing count byte MUST be 0 (0x1426ae40e reads count*(u8+u32))
+	ack1667 := EncodeClubFriendAddAck(1, "Alice", "AliceClub", "hi", 100, 2, 1, 1)
+	if ack1667[len(ack1667)-1] != 0 {
+		t.Fatalf("ACK 1667 trailing pair count = %d, want 0", ack1667[len(ack1667)-1])
+	}
+
+	// NOTI 1690: 4 * (u8 order + str[<=10])
+	groups := [4]ClubFriendGroupSlot{
+		{Order: 0, Name: ""},
+		{Order: 2, Name: "固定团"},
+		{Order: 1, Name: "Friends"},
+		{Order: 3, Name: ""},
+	}
+	n1690 := EncodeClubFriendGroupsNoti(groups)
+	cur := n1690
+	for i, want := range groups {
+		if len(cur) < 5 {
+			t.Fatalf("NOTI 1690 truncated at slot %d", i)
+		}
+		gotOrder := cur[0]
+		gotName, tail, err := readWireString(cur[1:])
+		if err != nil {
+			t.Fatalf("NOTI 1690 slot %d str: %v", i, err)
+		}
+		if gotOrder != want.Order || gotName != want.Name {
+			t.Fatalf("NOTI 1690 slot %d = (%d,%q), want (%d,%q)", i, gotOrder, gotName, want.Order, want.Name)
+		}
+		if len(gotName) > 10 {
+			t.Fatalf("NOTI 1690 slot %d name len=%d > 10", i, len(gotName))
+		}
+		cur = tail
+	}
+	if len(cur) != 0 {
+		t.Fatalf("NOTI 1690 leftover bytes: %d", len(cur))
+	}
+
+	// CMD 1675 (61 bytes) -> decode & ACK 1675
+	cmd1675 := make([]byte, 61)
+	cmd1675[13] = 3
+	cmd1675[14] = 1
+	cmd1675[15] = 0
+	cmd1675[16] = 2
+	copy(cmd1675[17:28], "公会")
+	copy(cmd1675[28:39], "TeamA")
+	decodedGroups, err := DecodeClubFriendGroupSaveRequest(cmd1675)
+	if err != nil {
+		t.Fatalf("DecodeClubFriendGroupSaveRequest: %v", err)
+	}
+	if decodedGroups[0].Order != 3 || decodedGroups[0].Name != "公会" || decodedGroups[1].Order != 1 || decodedGroups[1].Name != "TeamA" {
+		t.Fatalf("DecodeClubFriendGroupSaveRequest = %+v", decodedGroups)
+	}
+	if !bytes.Equal(EncodeClubFriendGroupSaveAck(true, 0), []byte{1}) {
+		t.Fatalf("EncodeClubFriendGroupSaveAck(true) mismatch")
+	}
+
+	// NOTI 1364 exact row layout
+	n1364 := EncodeClubFriendListNoti([]ClubFriendRow{{
+		ActorOrChannel: 20001,
+		ServerID:       1,
+		CharName:       "剑魂大佬",
+		Level:          100,
+		Job:            0,
+		GrowType:       1,
+		ChannelID:      2,
+		ClubName:       "AradTeam",
+		Memo:           "深渊车头",
+		LastLoginUnix:  1700000000,
+		SpecialFlag:    0,
+		GroupID:        2,
+		StatusFlag:     0,
+		Extra:          0,
+	}})
+	if n1364[0] != 1 || binary.LittleEndian.Uint16(n1364[1:3]) != 20001 || n1364[3] != 1 {
+		t.Fatalf("NOTI 1364 header mismatch: %x", n1364[:4])
+	}
+	charName, r, err := readWireString(n1364[4:])
+	if err != nil || charName != "剑魂大佬" || len(r) < 5 {
+		t.Fatalf("NOTI 1364 charName=%q err=%v", charName, err)
+	}
+	if r[0] != 100 || r[1] != 0 || r[2] != 1 || binary.LittleEndian.Uint16(r[3:5]) != 2 {
+		t.Fatalf("NOTI 1364 stats mismatch: %x", r[:5])
+	}
+	clubName, r, err := readWireString(r[5:])
+	memo, r, err2 := readWireString(r)
+	if err != nil || err2 != nil || clubName != "AradTeam" || memo != "深渊车头" || len(r) != 11 {
+		t.Fatalf("NOTI 1364 club=%q memo=%q tail=%d errs=%v,%v", clubName, memo, len(r), err, err2)
+	}
+	if binary.LittleEndian.Uint32(r[0:4]) != 1700000000 || r[4] != 0 || r[5] != 2 || r[6] != 0 || binary.LittleEndian.Uint32(r[7:11]) != 0 {
+		t.Fatalf("NOTI 1364 trailer mismatch: %x", r)
+	}
+
+	// NOTI 1365 & NOTI 1366
+	n1365 := EncodeClubFriendRequestsNoti([]ClubFriendRequestRow{{Direction: 1, ClubName: "PeerClub", Message: "你好", Timestamp: 42}})
+	if n1365[0] != 1 || n1365[1] != 1 {
+		t.Fatalf("NOTI 1365 header mismatch: %x", n1365[:2])
+	}
+	n1366 := EncodeClubFriendRemoveNoti("PeerClub")
+	rmClub, rmTail, err := readWireString(n1366)
+	if err != nil || rmClub != "PeerClub" || len(rmTail) != 0 {
+		t.Fatalf("NOTI 1366 mismatch: %q tail=%d err=%v", rmClub, len(rmTail), err)
+	}
+
+	// CMD/ACK 1430..1437 & CMD 1530 round-trips
+	if got, err := DecodeClubNameRegisterRequest(appendWireUTF8String(nil, "新冒险团", 16)); err != nil || got != "新冒险团" {
+		t.Fatalf("CMD 1430 decode = %q err=%v", got, err)
+	}
+	if ack := EncodeClubNameRegisterAck(true, "新冒险团", 0); ack[0] != 1 {
+		t.Fatalf("ACK 1430 failed: %x", ack)
+	}
+
+	cmd1431 := appendWireUTF8String(nil, "TargetClub", 16)
+	cmd1431 = appendWireUTF8String(cmd1431, "求组队", 40)
+	cmd1431 = append(cmd1431, 3)
+	cmd1431 = appendWireUTF8String(cmd1431, "奶爸", 40)
+	r1431, err := DecodeClubFriendRequest(cmd1431)
+	if err != nil || r1431.ClubName != "TargetClub" || r1431.Greeting != "求组队" || r1431.GroupID != 3 || r1431.Memo != "奶爸" {
+		t.Fatalf("CMD 1431 decode = %+v err=%v", r1431, err)
+	}
+	if ack := EncodeClubFriendRequestAck(true, "TargetClub", 3, "奶爸", 0); ack[0] != 1 {
+		t.Fatalf("ACK 1431 failed: %x", ack)
+	}
+
+	cmd1432 := appendWireUTF8String(nil, "TargetClub", 16)
+	cmd1432 = append(cmd1432, 2)
+	cmd1432 = appendWireUTF8String(cmd1432, "好朋友", 40)
+	r1432, err := DecodeClubFriendAcceptRequest(cmd1432)
+	if err != nil || r1432.ClubName != "TargetClub" || r1432.GroupID != 2 || r1432.Memo != "好朋友" {
+		t.Fatalf("CMD 1432 decode = %+v err=%v", r1432, err)
+	}
+	if ack := EncodeClubFriendAcceptAck(true, "TargetClub", 2, "好朋友", 0); ack[0] != 1 {
+		t.Fatalf("ACK 1432 failed: %x", ack)
+	}
+
+	if got, err := DecodeClubFriendDeleteRequest(appendWireUTF8String(nil, "TargetClub", 16)); err != nil || got != "TargetClub" {
+		t.Fatalf("CMD 1433 decode = %q err=%v", got, err)
+	}
+	if ack := EncodeClubFriendDeleteAck(true, "TargetClub", 0); ack[0] != 1 {
+		t.Fatalf("ACK 1433 failed: %x", ack)
+	}
+
+	cmd1434 := appendWireUTF8String([]byte{4}, "TargetClub", 16)
+	r1434, err := DecodeClubFriendRespondRequest(cmd1434)
+	if err != nil || r1434.Action != 4 || r1434.ClubName != "TargetClub" {
+		t.Fatalf("CMD 1434 decode = %+v err=%v", r1434, err)
+	}
+	if ack := EncodeClubFriendRespondAck(true, 4, "TargetClub", 0); ack[0] != 1 || ack[1] != 4 {
+		t.Fatalf("ACK 1434 failed: %x", ack)
+	}
+
+	cmd1435 := appendWireUTF8String(nil, "TargetClub", 16)
+	cmd1435 = appendWireUTF8String(cmd1435, "新备注", 40)
+	cmd1435 = append(cmd1435, 1)
+	r1435, err := DecodeClubFriendUpdateRequest(cmd1435)
+	if err != nil || r1435.ClubName != "TargetClub" || r1435.Memo != "新备注" || r1435.GroupID != 1 {
+		t.Fatalf("CMD 1435 decode = %+v err=%v", r1435, err)
+	}
+	if ack := EncodeClubFriendUpdateAck(true, "TargetClub", "新备注", 1, 0); ack[0] != 1 {
+		t.Fatalf("ACK 1435 failed: %x", ack)
+	}
+
+	if got, err := DecodeClubFriendSearchRequest(appendWireUTF8String(nil, "剑魂大佬", 32)); err != nil || got != "剑魂大佬" {
+		t.Fatalf("CMD 1436 decode = %q err=%v", got, err)
+	}
+	if ack := EncodeClubFriendSearchAck(false, "", ClubFriendErrNotFound); ack[0] != 0 || binary.LittleEndian.Uint16(ack[1:3]) != ClubFriendErrNotFound {
+		t.Fatalf("ACK 1436 err failed: %x", ack)
+	}
+
+	cmd1437 := appendWireUTF8String(nil, "TargetClub", 16)
+	cmd1437 = add16(cmd1437, 0xffff)
+	cmd1437 = add16(cmd1437, 1)
+	r1437, err := DecodeClubFriendActionRequest(cmd1437)
+	if err != nil || r1437.ClubName != "TargetClub" || r1437.Param1 != 0xffff || r1437.Param2 != 1 {
+		t.Fatalf("CMD 1437 decode = %+v err=%v", r1437, err)
+	}
+	if !bytes.Equal(EncodeClubFriendActionAck(true, 0), []byte{1}) {
+		t.Fatalf("ACK 1437 failed")
+	}
+
+	cmd1530 := appendWireUTF8String(nil, "TargetClub", 16)
+	cmd1530 = appendWireUTF8String(cmd1530, "私聊消息", 255)
+	tc, tm, err := DecodeClubFriendWhisperRequest(cmd1530)
+	if err != nil || tc != "TargetClub" || tm != "私聊消息" {
+		t.Fatalf("CMD 1530 decode = (%q,%q) err=%v", tc, tm, err)
+	}
+}

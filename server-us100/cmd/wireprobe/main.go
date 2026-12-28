@@ -4670,7 +4670,8 @@ func main() {
 				}
 				continue
 			}
-			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdChat || frame.ID == protocol.CmdSocialOp || frame.ID == protocol.CmdBlacklistAdd || frame.ID == protocol.CmdBlacklistRemove || frame.ID == protocol.CmdBlacklistList || frame.ID == protocol.CmdMailSend || frame.ID == protocol.CmdFriendAdd || frame.ID == protocol.CmdFriendRemove || frame.ID == protocol.CmdExplorerClubInfo || frame.ID == protocol.CmdClubFriendAdd) {
+			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdChat || frame.ID == protocol.CmdSocialOp || frame.ID == protocol.CmdBlacklistAdd || frame.ID == protocol.CmdBlacklistRemove || frame.ID == protocol.CmdBlacklistList || frame.ID == protocol.CmdMailSend || frame.ID == protocol.CmdFriendAdd || frame.ID == protocol.CmdFriendRemove || frame.ID == protocol.CmdExplorerClubInfo || frame.ID == protocol.CmdClubFriendAdd ||
+				frame.ID == protocol.CmdClubFriendRequest || frame.ID == protocol.CmdClubFriendAccept || frame.ID == protocol.CmdClubFriendDelete || frame.ID == protocol.CmdClubFriendRequestRespond || frame.ID == protocol.CmdClubFriendUpdate || frame.ID == protocol.CmdClubFriendAction || frame.ID == protocol.CmdClubFriendWhisper || frame.ID == protocol.CmdClubFriendGroupSave || frame.ID == protocol.CmdClubFriendGroupSync) {
 				if worldState.role.ID == 0 {
 					continue
 				}
@@ -4701,6 +4702,24 @@ func main() {
 					out, err = worldState.handleExplorerClubInfo(plaintext)
 				case protocol.CmdClubFriendAdd:
 					out, err = worldState.handleClubFriendAdd(plaintext)
+				case protocol.CmdClubFriendRequest:
+					out, err = worldState.handleClubFriendRequest(plaintext)
+				case protocol.CmdClubFriendAccept:
+					out, err = worldState.handleClubFriendAccept(plaintext)
+				case protocol.CmdClubFriendDelete:
+					out, err = worldState.handleClubFriendDelete(plaintext)
+				case protocol.CmdClubFriendRequestRespond:
+					out, err = worldState.handleClubFriendRequestRespond(plaintext)
+				case protocol.CmdClubFriendUpdate:
+					out, err = worldState.handleClubFriendUpdate(plaintext)
+				case protocol.CmdClubFriendAction:
+					out, err = worldState.handleClubFriendAction(plaintext)
+				case protocol.CmdClubFriendWhisper:
+					out, err = worldState.handleClubFriendWhisper(plaintext)
+				case protocol.CmdClubFriendGroupSave:
+					out, err = worldState.handleClubFriendGroupSave(plaintext)
+				case protocol.CmdClubFriendGroupSync:
+					out, err = worldState.handleClubFriendGroupSync(plaintext)
 				}
 				if err != nil {
 					event(map[string]any{"kind": "social_request_error", "id": frame.ID, "error": err.Error()})

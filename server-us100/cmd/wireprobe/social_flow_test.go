@@ -11,6 +11,7 @@ import (
 
 	"dfolan/internal/catalog"
 	"dfolan/internal/game/protocol"
+	"dfolan/internal/storage"
 )
 
 func addSocialTestWireStr(dst []byte, s string) []byte {
@@ -75,11 +76,13 @@ func TestPopupSocialAndAIExplorerClubHandlers(t *testing.T) {
 		t.Fatalf("CMD 290 friend add unexpected: %+v err=%v", friendPkts, err)
 	}
 
-	// 4. CMD 1667 (Add Explorer Club Friend) -> ACK 1667 (Kind=1) + AI whisper NOTI 12 (never Kind=0 ID=1667!)
+	// 4. CMD 1667 (Add Explorer Club Friend) -> ACK 1667 (Kind=1, trailing count=0) + NOTI 1364 + AI whisper NOTI 12
 	var clubFriendReq [2]byte
 	binary.LittleEndian.PutUint16(clubFriendReq[:], ai.ActorID)
 	clubPkts, err := w.handleClubFriendAdd(clubFriendReq[:])
-	if err != nil || len(clubPkts) != 2 || clubPkts[0].Kind != 1 || clubPkts[0].ID != protocol.CmdClubFriendAdd || clubPkts[1].ID != protocol.NotiChat {
+	if err != nil || len(clubPkts) != 3 || clubPkts[0].Kind != 1 || clubPkts[0].ID != protocol.CmdClubFriendAdd ||
+		clubPkts[0].Payload[len(clubPkts[0].Payload)-1] != 0 ||
+		clubPkts[1].ID != protocol.NotiClubFriendList || clubPkts[2].ID != protocol.NotiChat {
 		t.Fatalf("CMD 1667 club friend unexpected: %+v err=%v", clubPkts, err)
 	}
 
@@ -282,10 +285,23 @@ func TestCommunityPersistenceBlacklistChatAndGuildInvite(t *testing.T) {
 		t.Fatalf("dup friend add unexpected: %+v err=%v", dupPkts, err)
 	}
 
-	// 4. Town entry restores persisted friends & pushes NOTI 273 subType=1
+	// 4. Town entry restores persisted friends & pushes NOTI 1690/1364/1365 + NOTI 273 subType=1
 	entryPkts := w1.socialEntryPackets(ctx)
-	if len(entryPkts) != 1 || entryPkts[0].ID != protocol.NotiFriendList {
-		t.Fatalf("socialEntryPackets unexpected: %+v", entryPkts)
+	var saw1690, saw1364, saw1365, saw273 bool
+	for _, ep := range entryPkts {
+		switch ep.ID {
+		case protocol.NotiClubFriendGroups:
+			saw1690 = true
+		case protocol.NotiClubFriendList:
+			saw1364 = true
+		case protocol.NotiClubFriendRequests:
+			saw1365 = true
+		case protocol.NotiFriendList:
+			saw273 = true
+		}
+	}
+	if !saw1690 || !saw1364 || !saw1365 || !saw273 {
+		t.Fatalf("socialEntryPackets missing expected NOTIs (1690=%v 1364=%v 1365=%v 273=%v): %+v", saw1690, saw1364, saw1365, saw273, entryPkts)
 	}
 
 	// 5. Cross-session 1v1 chat (0x26) delivers Chinese UTF-8 cleanly
@@ -388,5 +404,212 @@ func TestCommunityPersistenceBlacklistChatAndGuildInvite(t *testing.T) {
 	fRmPkts, err := w1.handleFriendRemove(fRmReq)
 	if err != nil || len(fRmPkts) != 2 || fRmPkts[0].ID != protocol.CmdFriendRemove || fRmPkts[1].ID != protocol.NotiFriendList || binary.LittleEndian.Uint32(fRmPkts[1].Payload[0:4]) != 2 {
 		t.Fatalf("CMD 291 unexpected: %+v err=%v", fRmPkts, err)
+	}
+}
+
+func TestExplorerClubFriendFullFlowAndGroupSync(t *testing.T) {
+	w1, store, _ := setupAdventureTestEnv(t, 58, 1)
+	defer store.Close()
+	ctx := context.Background()
+	hub := newWorldHub()
+
+	w1.role.Name = "HeroOne"
+	w1.role.WireID = 10
+	w1.channelCtx = [2]byte{1, 2}
+	w1.level = 95
+	if err := saveAdventureClub(store, w1.account, persistedAdventureClub{Initialized: true, ClubName: "ClubOne", ClubNameRaw: []byte("ClubOne")}); err != nil {
+		t.Fatalf("save club1: %v", err)
+	}
+	var w1Pushed []outboundPacket
+	w1.pushPacket = func(kind byte, id uint16, payload []byte) error {
+		w1Pushed = append(w1Pushed, outboundPacket{Kind: kind, ID: id, Payload: append([]byte(nil), payload...)})
+		return nil
+	}
+
+	w2 := &worldSession{
+		characters: w1.characters,
+		account:    2,
+		level:      100,
+		channelCtx: [2]byte{1, 3},
+	}
+	w2.role.ID = 2002
+	w2.role.AccountID = 2
+	w2.role.Name = "HeroTwo"
+	w2.role.Profession = 2
+	w2.role.WireID = 20
+	if err := saveAdventureClub(store, w2.account, persistedAdventureClub{Initialized: true, ClubName: "ClubTwo", ClubNameRaw: []byte("ClubTwo")}); err != nil {
+		t.Fatalf("save club2: %v", err)
+	}
+	var w2Pushed []outboundPacket
+	w2.pushPacket = func(kind byte, id uint16, payload []byte) error {
+		w2Pushed = append(w2Pushed, outboundPacket{Kind: kind, ID: id, Payload: append([]byte(nil), payload...)})
+		return nil
+	}
+
+	hub.Register(w1)
+	hub.Register(w2)
+
+	// Town AI population for immediate-add path
+	charsCat, err := catalog.LoadCharacters(filepath.Join("..", "..", "configs", "us100", "characters.generated.json"))
+	if err != nil {
+		t.Fatalf("load characters: %v", err)
+	}
+	st := w1.aiState()
+	st.mu.Lock()
+	mgr := newTownAIManager(nil, charsCat, 77)
+	pop := mgr.EnsureAreaPopulation(1, 1, 300, 160, [][4]int32{{40, 100, 600, 120}}, false, nil)
+	st.townAI = mgr
+	st.mu.Unlock()
+	if len(pop) == 0 {
+		t.Fatal("expected town AI")
+	}
+	ai := pop[0]
+
+	// 1. Entry & CMD 1676 always emit NOTI 1690 (prevents Combobox_Group NULL deref crash)
+	syncPkts, err := w1.handleClubFriendGroupSync(nil)
+	if err != nil || len(syncPkts) < 3 || syncPkts[0].ID != protocol.NotiClubFriendGroups || syncPkts[1].ID != protocol.NotiClubFriendList || syncPkts[2].ID != protocol.NotiClubFriendRequests {
+		t.Fatalf("CMD 1676 sync unexpected: %+v err=%v", syncPkts, err)
+	}
+
+	// 2. CMD 1675 saves custom group names and pushes ACK 1675 + NOTI 1690
+	saveBuf := make([]byte, 61)
+	saveBuf[13], saveBuf[14], saveBuf[15], saveBuf[16] = 0, 1, 2, 3
+	copy(saveBuf[17:28], "固定团")
+	copy(saveBuf[28:39], "TeamB")
+	gsPkts, err := w1.handleClubFriendGroupSave(saveBuf)
+	if err != nil || len(gsPkts) != 2 || gsPkts[0].ID != protocol.CmdClubFriendGroupSave || gsPkts[0].Payload[0] != 1 || gsPkts[1].ID != protocol.NotiClubFriendGroups || !bytes.Contains(gsPkts[1].Payload, []byte("固定团")) {
+		t.Fatalf("CMD 1675 unexpected: %+v err=%v", gsPkts, err)
+	}
+
+	// 3. CMD 1436 search: self rejected, unknown rejected, online peer by char & club name, Town AI by char name
+	for _, tc := range []struct {
+		query string
+		want  bool
+	}{
+		{"ClubOne", false},
+		{"HeroOne", false},
+		{"NoSuchPlayer", false},
+		{"HeroTwo", true},
+		{"ClubTwo", true},
+		{ai.Name, true},
+	} {
+		q := addSocialTestWireStr(nil, tc.query)
+		sp, err := w1.handleClubFriendSearch(q)
+		if err != nil || len(sp) != 1 || sp[0].ID != protocol.CmdClubFriendSearch || (sp[0].Payload[0] == 1) != tc.want {
+			t.Fatalf("CMD 1436 query=%q got=%+v err=%v wantOK=%v", tc.query, sp, err, tc.want)
+		}
+	}
+
+	// 4. CMD 1431 adding Town AI completes immediately -> ACK 1431 + NOTI 1364 + NOTI 12
+	var aiReq []byte
+	aiReq = addSocialTestWireStr(aiReq, ai.Name)
+	aiReq = addSocialTestWireStr(aiReq, "hi")
+	aiReq = append(aiReq, 1)
+	aiReq = addSocialTestWireStr(aiReq, "AI队友")
+	aiPkts, err := w1.handleClubFriendRequest(aiReq)
+	if err != nil || len(aiPkts) != 3 || aiPkts[0].ID != protocol.CmdClubFriendRequest || aiPkts[0].Payload[0] != 1 || aiPkts[1].ID != protocol.NotiClubFriendList || aiPkts[2].ID != protocol.NotiChat {
+		t.Fatalf("CMD 1431 AI add unexpected: %+v err=%v", aiPkts, err)
+	}
+
+	// 5. CMD 1431 -> CMD 1434 (decline) handshake between w1 and w2
+	var reqW2 []byte
+	reqW2 = addSocialTestWireStr(reqW2, "ClubTwo")
+	reqW2 = addSocialTestWireStr(reqW2, "求组队")
+	reqW2 = append(reqW2, 2)
+	reqW2 = addSocialTestWireStr(reqW2, "大哥")
+	w2Pushed = nil
+	rp, err := w1.handleClubFriendRequest(reqW2)
+	if err != nil || len(rp) != 2 || rp[0].ID != protocol.CmdClubFriendRequest || rp[0].Payload[0] != 1 || rp[1].ID != protocol.NotiClubFriendRequests {
+		t.Fatalf("CMD 1431 w1->w2 unexpected: %+v err=%v", rp, err)
+	}
+	if len(w2Pushed) != 1 || w2Pushed[0].ID != protocol.NotiClubFriendRequests || w2Pushed[0].Payload[0] != 1 {
+		t.Fatalf("expected NOTI 1365 pushed to w2, got %+v", w2Pushed)
+	}
+	w1Pushed = nil
+	decReq := addSocialTestWireStr([]byte{4}, "ClubOne")
+	dp, err := w2.handleClubFriendRequestRespond(decReq)
+	if err != nil || len(dp) != 2 || dp[0].ID != protocol.CmdClubFriendRequestRespond || dp[0].Payload[0] != 1 || dp[1].ID != protocol.NotiClubFriendRequests {
+		t.Fatalf("CMD 1434 decline unexpected: %+v err=%v", dp, err)
+	}
+	if len(w1Pushed) != 1 || w1Pushed[0].ID != protocol.NotiClubFriendRequests || w1Pushed[0].Payload[0] != 0 {
+		t.Fatalf("expected empty NOTI 1365 pushed to w1 after decline, got %+v", w1Pushed)
+	}
+
+	// 6. CMD 1431 -> CMD 1432 (accept) handshake -> mutual NOTI 1364 online
+	w2Pushed = nil
+	if _, err := w1.handleClubFriendRequest(reqW2); err != nil {
+		t.Fatalf("CMD 1431 retry: %v", err)
+	}
+	var accReq []byte
+	accReq = addSocialTestWireStr(accReq, "ClubOne")
+	accReq = append(accReq, 1)
+	accReq = addSocialTestWireStr(accReq, "好队友")
+	w1Pushed = nil
+	ap, err := w2.handleClubFriendAccept(accReq)
+	if err != nil || len(ap) != 3 || ap[0].ID != protocol.CmdClubFriendAccept || ap[0].Payload[0] != 1 || ap[1].ID != protocol.NotiClubFriendList || ap[2].ID != protocol.NotiClubFriendRequests {
+		t.Fatalf("CMD 1432 accept unexpected: %+v err=%v", ap, err)
+	}
+	if len(w1Pushed) < 2 || w1Pushed[0].ID != protocol.NotiClubFriendList || w1Pushed[1].ID != protocol.NotiClubFriendRequests {
+		t.Fatalf("expected NOTI 1364+1365 pushed to w1 after accept, got %+v", w1Pushed)
+	}
+
+	// 7. CMD 1435 update group & memo persists across CMD 1676 re-sync
+	var updReq []byte
+	updReq = addSocialTestWireStr(updReq, "ClubTwo")
+	updReq = addSocialTestWireStr(updReq, "新备注")
+	updReq = append(updReq, 3)
+	up, err := w1.handleClubFriendUpdate(updReq)
+	if err != nil || len(up) != 1 || up[0].ID != protocol.CmdClubFriendUpdate || up[0].Payload[0] != 1 {
+		t.Fatalf("CMD 1435 unexpected: %+v err=%v", up, err)
+	}
+	resync, _ := w1.handleClubFriendGroupSync(nil)
+	if !bytes.Contains(resync[1].Payload, []byte("新备注")) {
+		t.Fatalf("expected updated memo in CMD 1676 resync NOTI 1364")
+	}
+
+	// 8. CMD 1530 whisper via club name
+	var whisper []byte
+	whisper = addSocialTestWireStr(whisper, "ClubTwo")
+	whisper = addSocialTestWireStr(whisper, "团本走起")
+	w2Pushed = nil
+	wp, err := w1.handleClubFriendWhisper(whisper)
+	if err != nil || len(wp) != 1 || wp[0].ID != protocol.NotiChat {
+		t.Fatalf("CMD 1530 whisper unexpected: %+v err=%v", wp, err)
+	}
+	if len(w2Pushed) != 1 || w2Pushed[0].ID != protocol.NotiChat || !bytes.Contains(w2Pushed[0].Payload, []byte("团本走起")) {
+		t.Fatalf("CMD 1530 peer whisper not received: %+v", w2Pushed)
+	}
+
+	// 9. CMD 1433 mutual delete pushes NOTI 1366 to both sides
+	w2Pushed = nil
+	delReq := addSocialTestWireStr(nil, "ClubTwo")
+	delP, err := w1.handleClubFriendDelete(delReq)
+	if err != nil || len(delP) != 2 || delP[0].ID != protocol.CmdClubFriendDelete || delP[0].Payload[0] != 1 || delP[1].ID != protocol.NotiClubFriendRemove {
+		t.Fatalf("CMD 1433 delete unexpected: %+v err=%v", delP, err)
+	}
+	if len(w2Pushed) != 1 || w2Pushed[0].ID != protocol.NotiClubFriendRemove || !bytes.Contains(w2Pushed[0].Payload, []byte("ClubOne")) {
+		t.Fatalf("expected NOTI 1366 pushed to w2, got %+v", w2Pushed)
+	}
+
+	// 10. CMD 1430 register club name & CMD 1437 action
+	regP, err := w1.handleClubNameRegister(addSocialTestWireStr(nil, "NewClubOne"))
+	if err != nil || len(regP) != 1 || regP[0].ID != protocol.CmdClubNameRegister || regP[0].Payload[0] != 1 {
+		t.Fatalf("CMD 1430 unexpected: %+v err=%v", regP, err)
+	}
+	actReq := addSocialTestWireStr(nil, "ClubTwo")
+	actReq = append(actReq, 0xff, 0xff, 1, 0)
+	actP, err := w1.handleClubFriendAction(actReq)
+	if err != nil || len(actP) != 1 || actP[0].ID != protocol.CmdClubFriendAction || actP[0].Payload[0] != 1 {
+		t.Fatalf("CMD 1437 unexpected: %+v err=%v", actP, err)
+	}
+
+	// 11. Blacklisted sender cannot send CMD 1431 club friend request to recipient
+	if _, err := store.AddBlacklist(ctx, w2.role.ID, storage.BlacklistEntry{CharName: w1.role.Name}); err != nil {
+		t.Fatalf("AddBlacklist: %v", err)
+	}
+	w2Pushed = nil
+	blP, err := w1.handleClubFriendRequest(reqW2)
+	if err != nil || len(blP) != 1 || blP[0].ID != protocol.CmdClubFriendRequest || blP[0].Payload[0] != 0 || len(w2Pushed) != 0 {
+		t.Fatalf("expected blacklisted CMD 1431 refusal with no peer push, got pkts=%+v peer=%+v err=%v", blP, w2Pushed, err)
 	}
 }

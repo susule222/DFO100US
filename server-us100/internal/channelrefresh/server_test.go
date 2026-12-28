@@ -341,3 +341,43 @@ func TestLANAndWildcardEndpoints(t *testing.T) {
 		t.Fatalf("got %s, want 127.0.0.1", ip3)
 	}
 }
+
+func TestArenaChannelSourceValuesLevelRange(t *testing.T) {
+	c, err := Load("../../configs/us100/channel.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantByID := map[uint32]struct {
+		chType uint32
+		values []int32
+	}{
+		71: {chType: 8, values: []int32{0, 0, 29, 0, 1, 1, 110, 0, 0, 0, 0}},
+		72: {chType: 13, values: []int32{0, 0, 29, 4, 1, 1, 110, 0, 0, 0, 0}},
+	}
+	found := 0
+	for _, ch := range c.Channels {
+		want, ok := wantByID[ch.ID]
+		if !ok {
+			continue
+		}
+		found++
+		if ch.Type != want.chType {
+			t.Fatalf("channel %d type got %d, want %d", ch.ID, ch.Type, want.chType)
+		}
+		if len(ch.SourceValues) != len(want.values) {
+			t.Fatalf("channel %d SourceValues len got %d, want %d", ch.ID, len(ch.SourceValues), len(want.values))
+		}
+		for i, v := range want.values {
+			if ch.SourceValues[i] != v {
+				t.Fatalf("channel %d SourceValues[%d] got %d, want %d (full=%v)", ch.ID, i, ch.SourceValues[i], v, ch.SourceValues)
+			}
+		}
+		// DFO_unpacked.exe (0x142ff73c2..0x142ff748d): MinLevel = SourceValues[5], MaxLevel = SourceValues[6].
+		if ch.SourceValues[5] != 1 || ch.SourceValues[6] != 110 {
+			t.Fatalf("channel %d level range got [%d,%d], want [1,110]", ch.ID, ch.SourceValues[5], ch.SourceValues[6])
+		}
+	}
+	if found != len(wantByID) {
+		t.Fatalf("found %d arena channels, want %d", found, len(wantByID))
+	}
+}

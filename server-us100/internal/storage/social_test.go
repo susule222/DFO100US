@@ -74,18 +74,50 @@ func TestSocialStorageCRUDAndGuards(t *testing.T) {
 		t.Fatal("expected IsBlacklisted false after remove")
 	}
 
-	// Account-shared Club Friends
-	if _, err := store.AddClubFriend(ctx, 7, ClubFriendEntry{CharID: 30, CharName: "团友A", ClubName: "测试团"}); err != nil {
+	// Account-shared Club Friends + update/groups/requests/owners
+	if _, err := store.AddClubFriend(ctx, 7, ClubFriendEntry{CharID: 30, CharName: "团友A", ClubName: "测试团", GroupID: 1}); err != nil {
 		t.Fatalf("AddClubFriend: %v", err)
 	}
 	if _, err := store.AddClubFriend(ctx, 7, ClubFriendEntry{CharName: "团友A"}); !errors.Is(err, ErrSocialDuplicate) {
 		t.Fatalf("expected ErrSocialDuplicate for club friend, got %v", err)
 	}
+	if _, err := store.AddClubFriend(ctx, 7, ClubFriendEntry{CharName: "另一角色", ClubName: "测试团"}); !errors.Is(err, ErrSocialDuplicate) {
+		t.Fatalf("expected ErrSocialDuplicate by ClubName, got %v", err)
+	}
+	if upd, ok, err := store.UpdateClubFriend(ctx, 7, "测试团", 3, "新备注"); err != nil || !ok || upd.GroupID != 3 || upd.Memo != "新备注" {
+		t.Fatalf("UpdateClubFriend = %+v ok=%v err=%v", upd, ok, err)
+	}
+	if owners, err := store.ListClubFriendOwnerAccountIDs(ctx, "测试团"); err != nil || len(owners) != 1 || owners[0] != 7 {
+		t.Fatalf("ListClubFriendOwnerAccountIDs = %v err=%v", owners, err)
+	}
 	cf, err := store.ListClubFriends(ctx, 7)
-	if err != nil || len(cf) != 1 || cf[0].ClubName != "测试团" {
+	if err != nil || len(cf) != 1 || cf[0].ClubName != "测试团" || cf[0].GroupID != 3 || cf[0].Memo != "新备注" {
 		t.Fatalf("ListClubFriends = %+v err=%v", cf, err)
 	}
-	if ok, err := store.RemoveClubFriend(ctx, 7, "团友A"); err != nil || !ok {
-		t.Fatalf("RemoveClubFriend ok=%v err=%v", ok, err)
+	if ok, err := store.RemoveClubFriend(ctx, 7, "测试团"); err != nil || !ok {
+		t.Fatalf("RemoveClubFriend by clubName ok=%v err=%v", ok, err)
+	}
+
+	defGroups, err := store.GetClubFriendGroups(ctx, 7)
+	if err != nil || defGroups[0].Order != 0 || defGroups[3].Order != 3 || defGroups[0].Name != "" {
+		t.Fatalf("default GetClubFriendGroups = %+v err=%v", defGroups, err)
+	}
+	customGroups := [4]ClubFriendGroupEntry{{Order: 1, Name: "固定"}, {Order: 0, Name: "朋友"}, {Order: 2}, {Order: 3}}
+	if err := store.SaveClubFriendGroups(ctx, 7, customGroups); err != nil {
+		t.Fatalf("SaveClubFriendGroups: %v", err)
+	}
+	gotGroups, err := store.GetClubFriendGroups(ctx, 7)
+	if err != nil || gotGroups != customGroups {
+		t.Fatalf("GetClubFriendGroups = %+v want %+v err=%v", gotGroups, customGroups, err)
+	}
+
+	if err := store.UpsertClubFriendRequest(ctx, 7, ClubFriendRequestEntry{Direction: 0, AccountID: 8, ClubName: "PeerClub", Message: "hi"}); err != nil {
+		t.Fatalf("UpsertClubFriendRequest: %v", err)
+	}
+	if reqs, err := store.ListClubFriendRequests(ctx, 7); err != nil || len(reqs) != 1 || reqs[0].ClubName != "PeerClub" {
+		t.Fatalf("ListClubFriendRequests = %+v err=%v", reqs, err)
+	}
+	if rm, ok, err := store.RemoveClubFriendRequest(ctx, 7, 0, "peerclub"); err != nil || !ok || rm.AccountID != 8 {
+		t.Fatalf("RemoveClubFriendRequest = %+v ok=%v err=%v", rm, ok, err)
 	}
 }
