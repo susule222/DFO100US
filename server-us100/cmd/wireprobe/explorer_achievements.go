@@ -126,7 +126,8 @@ func explorerCategoryRecords(claims storage.ExplorerAchievementClaims) []protoco
 }
 
 func explorerAchievementSnapshot(ctx context.Context, store *storage.Store, account int64, eq *inventory.EquipmentCatalog, pinned uint32) protocol.AdventureAchievementSnapshot {
-	snapshot := protocol.AdventureAchievementSnapshot{MainChallengeID: pinned, MainChallengeExtra: uint16(pinned)}
+	// MainChallengeExtra is read as signed int16 at 0x140778863; never truncate >65535 COS IDs.
+	snapshot := protocol.AdventureAchievementSnapshot{MainChallengeID: pinned, MainChallengeExtra: 0}
 	if store == nil {
 		return snapshot
 	}
@@ -183,6 +184,13 @@ func (w *worldSession) grantExplorerReward(state json.RawMessage, reward explore
 	return out, err
 }
 
+func isValidExplorerMainChallenge(id uint32) bool {
+	if id == 0 {
+		return true
+	}
+	return id >= explorerFameObjective && id < explorerJobFameFirst+explorerJobCount
+}
+
 func isExplorerCategory(id uint32) bool {
 	for i := range explorerCategories {
 		if explorerCategories[i].id == id {
@@ -212,11 +220,13 @@ func (w *worldSession) handleExplorerAchievementClaim(ctx context.Context, paylo
 	var objectives, categories []protocol.AdventureAchievementRecord
 	var inventoryUpdate []byte
 	var points uint32
+	var stageAdvanced bool
 	saved, err := store.CommitExplorerAchievement(w.account, w.role.ID, func(current storage.Character, claims *storage.ExplorerAchievementClaims) (json.RawMessage, error) {
 		objectives = nil
 		categories = nil
 		inventoryUpdate = nil
 		points = 0
+		stageAdvanced = false
 		var state json.RawMessage
 		if mode == 2 {
 			value, targets := growth.objective(id)
@@ -234,7 +244,8 @@ func (w *worldSession) handleExplorerAchievementClaim(ctx context.Context, paylo
 			if !isExplorerCategory(id) {
 				return nil, errExplorerNotClaimable
 			}
-			if id == explorerCharacterCategory {
+			// Parent categories 1 (Total) and 100 (Growth) roll up child 101 (Character).
+			if id == 1 || id == 100 || id == explorerCharacterCategory {
 				for objID := uint32(explorerFameObjective); objID < explorerJobFameFirst+explorerJobCount; objID++ {
 					value, targets := growth.objective(objID)
 					prev := claims.Objectives[objID]
@@ -251,7 +262,6 @@ func (w *worldSession) handleExplorerAchievementClaim(ctx context.Context, paylo
 			}
 		}
 		points = explorerPoints(*claims)
-		stageAdvanced := false
 		var pendingRewards []explorerReward
 		for _, c := range explorerCategories {
 			prevCat := claims.Categories[c.id]
@@ -303,6 +313,10 @@ func (w *worldSession) handleExplorerAchievementClaim(ctx context.Context, paylo
 	saved.WireID = w.role.WireID
 	w.role = saved
 	plan := []outboundPacket{{"adventure_achievement_claim_ack", 1, protocol.CmdAdventureAchievementClaim, protocol.AdventureAchievementClaimAck(categories, objectives)}}
+	if stageAdvanced {
+		stagePts := uint16(min(points, 0xffff))
+		plan = append(plan, outboundPacket{"adventure_achievement_stage", 0, protocol.NotiAdventureAchievementStage, protocol.AdventureAchievementStageNoti(1, stagePts)})
+	}
 	if len(inventoryUpdate) != 0 {
 		plan = append(plan, outboundPacket{"adventure_achievement_reward_inventory", 0, 14, inventoryUpdate})
 	}

@@ -97,7 +97,7 @@ func TestExplorerAchievementClaimAndStageAtomic(t *testing.T) {
 		explorerClaimRequest(2, explorerFameObjective),            // no worn gear
 		explorerClaimRequest(2, explorerJobLevelFirst+1),          // wrong job
 		explorerClaimRequest(2, 8),                                // obsolete placeholder
-		explorerClaimRequest(1, 1),                                // no points
+		explorerClaimRequest(1, 999),                              // invalid category
 		explorerClaimRequest(3, explorerJobLevelFirst),            // invalid mode
 		append(explorerClaimRequest(2, explorerJobLevelFirst), 1), // invalid tail
 	} {
@@ -115,8 +115,8 @@ func TestExplorerAchievementClaimAndStageAtomic(t *testing.T) {
 	ws.loot.BagRules = rules
 
 	plan := claim(levelClaim, 1)
-	if len(plan) != 2 || plan[1].Kind != 0 || plan[1].ID != 14 {
-		t.Fatalf("claim reaching stage thresholds did not sync inventory: %+v", plan)
+	if len(plan) != 3 || plan[1].Kind != 0 || plan[1].ID != protocol.NotiAdventureAchievementStage || plan[2].Kind != 0 || plan[2].ID != 14 {
+		t.Fatalf("claim reaching stage thresholds did not emit stage noti + sync inventory: %+v", plan)
 	}
 	p := plan[0].Payload
 	// Both category and objective arrays in ACK 1982 use (id, tier, value).

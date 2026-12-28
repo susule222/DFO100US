@@ -33,6 +33,11 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 			return nil, err
 		}
 		plan = append(plan, w.onPassWisdomClear(time.Now())...)
+		if w.activeDungeon != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			plan = append(plan, w.onAdventureDungeonClearForRun(ctx, w.activeDungeon.Definition.ID, 0, true, time.Now())...)
+		}
 		return plan, nil
 	}
 	if w == nil || w.activeDungeon == nil || !w.activeDungeon.Completed() || !w.completionSent {
@@ -66,7 +71,11 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		if err != nil {
 			return nil, err
 		}
-		return append(plan, charge...), nil
+		plan = append(plan, charge...)
+		if w.activeDungeon != nil {
+			plan = append(plan, w.onAdventureDungeonClearForRun(ctx, w.activeDungeon.Definition.ID, 0, true, time.Now())...)
+		}
+		return plan, nil
 	}
 	if w.progression == nil {
 		return nil, fmt.Errorf("normal result requires source progression")
@@ -203,6 +212,7 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 	plan = append(plan, w.checkTitleBookAfterDungeonResult(clearSummary)...)
 	plan = append(plan, w.onGuildDungeonClear(ctx)...)
 	clearExp := uint64(receipt.Base) + uint64(receipt.Score) + uint64(receipt.NeoExperience) + uint64(receipt.GrowthExperience) + uint64(receipt.MonsterExperience)
-	plan = append(plan, w.onAdventureDungeonClear(ctx, clearExp, time.Now())...)
+	optimal := legacyOptimalClear(w.activeDungeon, previousLevel) || previousLevel >= 100
+	plan = append(plan, w.onAdventureDungeonClearForRun(ctx, clearSummary.DungeonID, clearExp, optimal, time.Now())...)
 	return plan, nil
 }

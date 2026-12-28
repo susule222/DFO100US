@@ -230,6 +230,62 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 		if step, ok := characterSlotExpandStep(usedTemplate); ok {
 			charSlotStep = step
 		}
+		// Explorer Club Shop 3: 10327350 ([add fatigue mileage] 16)
+		if usedTemplate == 10327350 {
+			var cs character.State
+			_ = json.Unmarshal(current.State, &cs)
+			// Save fatigue restore marker in receipt; applied after commit via store.
+		}
+		// Explorer Club Shop 3: 10332975 ([increase status type] [honorExpUp] 10000000)
+		var profExpGain uint64
+		if usedTemplate == 10332975 {
+			profExpGain = 10_000_000
+		}
+		// Explorer Club Shop 0: 10327301/10327302/10327303 ([any quest clear] slot unlock)
+		if usedTemplate == 10327301 || usedTemplate == 10327302 || usedTemplate == 10327303 {
+			var cs character.State
+			if err := json.Unmarshal(current.State, &cs); err == nil {
+				switch usedTemplate {
+				case 10327301:
+					if cs.Level < 60 {
+						return nil, nil, fmt.Errorf("item %d requires level 60+", usedTemplate)
+					}
+					cs.SlotExpansionMask |= 1 // sub-equipment slot
+				case 10327302:
+					if cs.Level < 65 {
+						return nil, nil, fmt.Errorf("item %d requires level 65+", usedTemplate)
+					}
+					cs.SlotExpansionMask |= 2 // magic stone slot
+				case 10327303:
+					if cs.Level < 90 {
+						return nil, nil, fmt.Errorf("item %d requires level 90+", usedTemplate)
+					}
+					cs.SlotExpansionMask |= 4 // earring slot
+				}
+				if rawState, merr := mergeRawStateFields(current.State, map[string]any{"slot_expansion_mask": cs.SlotExpansionMask}); merr == nil {
+					current.State = rawState
+				}
+			}
+		}
+		if usedTemplate == 10327304 {
+			var cs character.State
+			if err := json.Unmarshal(current.State, &cs); err == nil {
+				cs.ExpBuffBonus = max(cs.ExpBuffBonus, 0.10)
+				cs.ExpBuffUntil = max(cs.ExpBuffUntil, time.Now().Add(30*time.Minute).Unix())
+				if rawState, merr := mergeRawStateFields(current.State, map[string]any{"exp_buff_bonus": cs.ExpBuffBonus, "exp_buff_until": cs.ExpBuffUntil}); merr == nil {
+					current.State = rawState
+				}
+			}
+		}
+		if profExpGain > 0 {
+			var cs character.State
+			if err := json.Unmarshal(current.State, &cs); err == nil {
+				cs.ProficiencyExp += profExpGain
+				if rawState, merr := mergeRawStateFields(current.State, map[string]any{"proficiency_exp": cs.ProficiencyExp}); merr == nil {
+					current.State = rawState
+				}
+			}
+		}
 		if b.Items[idx].Amount > 1 {
 			b.Items[idx].Amount--
 			remaining = b.Items[idx].Amount
@@ -288,6 +344,12 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 		outboundPacket{"item_action_ack", 1, protocol.CmdUseStackableAction, protocol.UseStackableActionSuccess(r)},
 		outboundPacket{"item_action_inventory_updated", 0, 14, update},
 	)
+	if applied && usedTemplate == 10332975 {
+		plan = append(plan, w.adventureSyncOverviewAndAchievements(ctx, now)...)
+	}
+	if applied && (usedTemplate == 10327301 || usedTemplate == 10327302 || usedTemplate == 10327303) {
+		plan = append(plan, statusRecalcPacket("slot_unlock_status_recalculated"))
+	}
 	if didExpand || b.ExpandedSlots > 0 && (r.ActionType == 0x28) {
 		slots := expandedSlots
 		if slots == 0 {
@@ -349,6 +411,10 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 }
 
 func fatiguePotionAmount(boosters *catalog.BoosterCatalog, tpl uint32) (uint16, bool) {
+	if tpl == 10327350 {
+		// Explorer Club Shop 3 PVF [add fatigue mileage] 16.
+		return 16, true
+	}
 	if boosters == nil || tpl == 0 || len(boosters.FatiguePotions) == 0 {
 		return 0, false
 	}
@@ -709,35 +775,48 @@ func (w *worldSession) expandInventory(p, rawFrame []byte) ([]outboundPacket, er
 	}, nil
 }
 
-// levelUpTicketSpec returns the PVF [levelup range] (number of levels granted)
-// and optional [maximum level] for US100 [action type] [level up ticket] items.
-// All 12 multi-level tickets in US100 PVF are enumerated explicitly; all other
-// 684 [level up ticket] items (such as 50007821 Lv.1-99) grant +1 level.
-func levelUpTicketSpec(template uint32) (levels byte, maxUsableLevel byte) {
+// levelUpTicketMinMaxSpec returns (levelsGranted, minUsableLevel, maxUsableLevel)
+// for US100 [action type] [level up ticket] items (including Explorer Club Shop 0).
+func levelUpTicketMinMaxSpec(template uint32) (levels byte, minUsableLevel byte, maxUsableLevel byte) {
 	switch template {
+	case 10327296:
+		return 1, 10, 29
+	case 10327297:
+		return 1, 30, 49
+	case 10327298:
+		return 1, 50, 69
+	case 10327299:
+		return 1, 70, 89
+	case 10327300:
+		return 1, 90, 99
 	case 50005863:
-		return 3, 83
+		return 3, 1, 83
 	case 50005935:
-		return 3, 75
+		return 3, 1, 75
 	case 10000209:
-		return 10, 25
+		return 10, 1, 25
 	case 10000211:
-		return 10, 35
+		return 10, 1, 35
 	case 10000213:
-		return 10, 45
+		return 10, 1, 45
 	case 10000215:
-		return 10, 55
+		return 10, 1, 55
 	case 10000217:
-		return 10, 65
+		return 10, 1, 65
 	case 10099881:
-		return 10, 75
+		return 10, 1, 75
 	case 10151466, 10327594:
-		return 10, 89
+		return 10, 1, 89
 	case 10319069, 10334818:
-		return 10, 99
+		return 10, 1, 99
 	default:
-		return 1, 99
+		return 1, 1, 99
 	}
+}
+
+func levelUpTicketSpec(template uint32) (levels byte, maxUsableLevel byte) {
+	lv, _, maxLv := levelUpTicketMinMaxSpec(template)
+	return lv, maxLv
 }
 
 type levelUpTicketReceipt struct {
@@ -797,7 +876,10 @@ func (w *worldSession) useLevelUpTicket(p, rawFrame []byte) ([]outboundPacket, e
 		if st.Level == 0 || st.Level >= capLv {
 			return nil, nil, fmt.Errorf("character level %d already at or above cap %d", st.Level, capLv)
 		}
-		deltaLv, maxUsable := levelUpTicketSpec(tpl)
+		deltaLv, minUsable, maxUsable := levelUpTicketMinMaxSpec(tpl)
+		if minUsable > 0 && st.Level < minUsable {
+			return nil, nil, fmt.Errorf("character level %d below ticket min level %d", st.Level, minUsable)
+		}
 		if maxUsable > 0 && st.Level > maxUsable {
 			return nil, nil, fmt.Errorf("character level %d exceeds ticket max level %d", st.Level, maxUsable)
 		}
@@ -902,6 +984,11 @@ func (w *worldSession) useLevelUpTicket(p, rawFrame []byte) ([]outboundPacket, e
 	if w.level > prevLevel || rec.NewLevel > rec.OldLevel {
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
 		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
+		if rec.ExpGain > 0 {
+			plan = append(plan, w.grantAdventureClubExp(ctx, rec.ExpGain, time.Now())...)
+		} else {
+			plan = append(plan, w.adventureSyncOverviewAndAchievements(ctx, time.Now())...)
+		}
 	}
 	if applied {
 		plan = append(plan, w.checkTitleBookAfterItemUse(rec.Template, 1)...)
@@ -1139,6 +1226,9 @@ func (w *worldSession) useIncreaseStatusItem(p, rawFrame []byte) ([]outboundPack
 		}
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
 		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
+	}
+	if rec.ExpGain > 0 {
+		plan = append(plan, w.grantAdventureClubExp(ctx, rec.ExpGain, time.Now())...)
 	}
 	if applied && rec.UsedCount > 0 {
 		useCount := uint16(min(rec.UsedCount, uint32(math.MaxUint16)))

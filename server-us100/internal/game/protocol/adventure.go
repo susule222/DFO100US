@@ -71,6 +71,8 @@ const (
 	NotiAradAdventureNotice        uint16 = 1894 // 0x766 (0x140b7e150): adventure notice flag (u8)
 	NotiAradAdventureBoard         uint16 = 1969 // 0x7b1 (0x140f9faf0): adventure/subjugation board (u32 + 0x1f50B)
 	NotiAradAdventureMercs         uint16 = 1970 // 0x7b2 (0x140f9fbe0): mercenary/dungeon entrance table (0x800B)
+	NotiAradAdventureRefresh       uint16 = 2039 // 0x7f7 (0x140f9fa50): server refresh trigger prompting CMD 1876
+	NotiSquadDetail                uint16 = 1762 // 0x6e2 (0x14119a070): squad formation detail table (u8 + N*0x213B)
 
 	// Legacy Arad Adventure / Expedition tab (0x142854350)
 	// Note: 1438 is CmdStoryDigestUpdate (cinematics.go), NOT an Explorer Club command.
@@ -429,10 +431,12 @@ func AdventureClubNameAck(name string) []byte {
 	return append([]byte{1}, encodeAdventureString(name, 16)...)
 }
 
-// AdventureClubNameCheckAck encodes ACK 1431 (0x143498c70): u8 1 + club name + u8 flag.
+// AdventureClubNameCheckAck encodes ACK 1431 (0x143498c70):
+// u8 1 + str(<=16B) name + u8 flag + str(<=40B) extra.
 func AdventureClubNameCheckAck(name string, flag byte) []byte {
 	p := append([]byte{1}, encodeAdventureString(name, 16)...)
-	return append(p, flag)
+	p = append(p, flag)
+	return append(p, encodeAdventureString("", 40)...)
 }
 
 // AdventureClubNameValidateAck encodes ACK 1436 (0x1434b9fc0): u8 1 + length-prefixed club name (<=16B).
@@ -528,9 +532,16 @@ func AdventureExpeditionRunAck(val uint32) []byte {
 	return add32(p, val)
 }
 
-// AdventureExpeditionSyncAck encodes ACK 1700 (0x142857d90): u8 1 + u8 state.
+// AdventureExpeditionSyncNoti encodes NOTI 1700 (0x1428546c8 -> 0x142857d90):
+// Kind 0 (no status byte), single u8 state.
+func AdventureExpeditionSyncNoti(state byte) []byte {
+	return []byte{state}
+}
+
+// AdventureExpeditionSyncAck is kept for compatibility; callers must emit
+// NOTI 1700 (Kind 0) with AdventureExpeditionSyncNoti instead.
 func AdventureExpeditionSyncAck(state byte) []byte {
-	return []byte{1, state}
+	return []byte{state}
 }
 
 // DecodeAdventureAchievementClaim decodes CMD 1982:
@@ -683,7 +694,8 @@ func EncodeAradAdventureMercs(entries [][2]uint32) []byte {
 	return p
 }
 
-// AradAdventureBattleClaimAck encodes ACK 1794 / ACK 1799 (0x140f9efd0 / 0x140f9eee0):
+// AradAdventureBattleClaimAck encodes ACK 1794 (0x702, 0x140f9efd0):
+// Note: ACK 1799 (0x140f9eee0) reads 0 body bytes (status byte only).
 //
 //	u8 1 + u8 a + u8 b + u32 v1 + u32 v2 + u32 v3 + u32 v4 (19 bytes).
 func AradAdventureBattleClaimAck(a, b byte, v1, v2, v3, v4 uint32) []byte {
@@ -803,14 +815,21 @@ func DecodeSquadSave(p []byte) (charSlots, apcSlots []SquadSlot, err error) {
 	if len(p) < 0x33 {
 		return nil, nil, fmt.Errorf("short CMD 1718 payload: %d", len(p))
 	}
+	// Reject silent 0xFF truncation for out-of-range APC or character indices.
 	for i := 0; i < 3; i++ {
 		slotType := uint16(i + 1)
 		isAPC := p[0x10+i]
 		apcID := binary.LittleEndian.Uint32(p[0x17+i*4 : 0x1b+i*4])
 		charIdx := binary.LittleEndian.Uint32(p[0x27+i*4 : 0x2b+i*4])
-		if isAPC != 0 && apcID > 0 && apcID <= 0xFF {
+		if isAPC != 0 && apcID > 0 {
+			if apcID > 0xFF {
+				return nil, nil, fmt.Errorf("invalid squad apc id %d", apcID)
+			}
 			apcSlots = append(apcSlots, SquadSlot{SlotIdx: byte(apcID), SlotType: slotType})
-		} else if isAPC == 0 && charIdx != 0xFFFFFFFF && charIdx <= 0xFF {
+		} else if isAPC == 0 && charIdx != 0xFFFFFFFF {
+			if charIdx > 0xFF {
+				return nil, nil, fmt.Errorf("invalid squad char index %d", charIdx)
+			}
 			charSlots = append(charSlots, SquadSlot{SlotIdx: byte(charIdx), SlotType: slotType})
 		}
 	}

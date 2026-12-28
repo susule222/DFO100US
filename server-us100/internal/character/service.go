@@ -74,6 +74,7 @@ type State struct {
 	EquipmentPending bool    `json:"equipment_pending"`
 	ExpBuffBonus     float64 `json:"exp_buff_bonus,omitempty"`
 	ExpBuffUntil     int64   `json:"exp_buff_until,omitempty"`
+	ProficiencyExp   uint64  `json:"proficiency_exp,omitempty"`
 }
 type Service struct {
 	Store     *storage.Store

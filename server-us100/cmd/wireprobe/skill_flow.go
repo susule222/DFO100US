@@ -242,5 +242,6 @@ func (s *skillSession) handleAdvancement(ctx context.Context, cs *character.Serv
 		}
 	}
 	plan = append(plan, statusRecalcPacket("advancement_status_recalculated"))
+	plan = append(plan, w.adventureSyncOverviewAndAchievements(ctx, time.Now())...)
 	return plan, nil
 }

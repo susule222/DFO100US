@@ -38,8 +38,15 @@ func TestAdventureShopBuyAdventureGemRoutesOnlyToSpace2AAndSummons(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bag.Space2A[10316361] != 1 {
-		t.Fatalf("expected Space2A[10316361]=1, got %+v", bag.Space2A)
+	acct2A, err := store.AccountSpace2A(acctID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acct2A[10316361] != 1 {
+		t.Fatalf("expected account Space2A[10316361]=1, got %+v", acct2A)
+	}
+	if bag.Space2A[10316361] != 0 {
+		t.Fatalf("expected legacy per-character Space2A[10316361]=0, got %+v", bag.Space2A)
 	}
 	for _, it := range bag.Items {
 		if it.Template == 10316361 {
@@ -70,7 +77,7 @@ func TestAdventureShopBuyAdventureGemRoutesOnlyToSpace2AAndSummons(t *testing.T)
 	}
 
 	// Verify NOTI 13 Space 0x2a restore also reports {Slot: 2, Template: 10316361, Amount: 1}.
-	restore2A, err := danjiSpaceRestorePayload(ws.role.State)
+	restore2A, err := danjiSpaceRestorePayloadWithAccount(ws.role.State, acct2A)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,8 +96,12 @@ func TestAdventureShopBuyAdventureGemRoutesOnlyToSpace2AAndSummons(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bagAfter.Space2A[10316361] != 0 || bagTemplateTotal(bagAfter, 10316361) != 0 {
-		t.Fatalf("expected Adventure Gem balance 0 after summon, got Space2A=%+v", bagAfter.Space2A)
+	acct2AAfter, err := store.AccountSpace2A(acctID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acct2AAfter[10316361] != 0 || bagAfter.Space2A[10316361] != 0 || bagTemplateTotal(bagAfter, 10316361) != 0 {
+		t.Fatalf("expected Adventure Gem balance 0 after summon, got acct=%+v bag=%+v", acct2AAfter, bagAfter.Space2A)
 	}
 	var sawSpace2AClear bool
 	for _, p := range summonPlan {

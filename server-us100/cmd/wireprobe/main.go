@@ -5519,7 +5519,17 @@ func main() {
 				} else {
 					plan.DanjiStatus = danjiBody
 				}
-				if djInv, djErr := danjiSpaceRestorePayload(role.State); djErr != nil {
+				if characters != nil && characters.Store != nil {
+					if migrated, _, merr := characters.Store.MigrateCharacterSpace2A(context.Background(), developmentAccount, role.ID, extractLegacySpace2A); merr == nil && migrated.ID != 0 {
+						migrated.WireID = role.WireID
+						role = migrated
+					}
+				}
+				var acctSpace2A map[uint32]uint32
+				if characters != nil && characters.Store != nil {
+					acctSpace2A, _ = characters.Store.AccountSpace2A(developmentAccount)
+				}
+				if djInv, djErr := danjiSpaceRestorePayloadWithAccount(role.State, acctSpace2A); djErr != nil {
 					event(map[string]any{"kind": "danji_inventory_read_error", "error": djErr.Error()})
 				} else {
 					plan.DanjiInventory = djInv
@@ -5578,6 +5588,8 @@ func main() {
 					packets = append(packets, outboundPacket{"titlebook_skin_restored", 1, protocol.CmdTitleBookSkin, entryTitleBookSkin})
 				}
 				packets = append(packets, adventurePacketsOnEntryWithContext(characters.Store, developmentAccount, role.WireID, byte(serverID), characters.Equipment, time.Now())...)
+				// Re-apply character status after NOTI 1331 so Explorer Club level stat bonuses take effect on town entry.
+				packets = append(packets, statusRecalcPacket("adventure_entry_status_recalculated"))
 				if worldState != nil {
 					packets = append(packets, worldState.guildEntryPackets()...)
 				}
@@ -5837,9 +5849,15 @@ func main() {
 						deletedID, err = characters.Store.DeleteCharacter(ctx, developmentAccount, req.Slot, req.Name)
 					}
 					if err == nil {
+						cleanupAdventureOnCharacterDelete(ctx, characters.Store, developmentAccount, deletedID, req.Name, time.Now())
 						created = true // refresh complete roster after the native removal callback
 						payload = protocol.DeleteCharacterSuccess(req.Slot)
 						event(map[string]any{"kind": "character_archived", "character_id": deletedID, "slot": req.Slot, "name": req.Name})
+						if worldState != nil {
+							for _, pkt := range worldState.characterSelectAdventurePackets(time.Now()) {
+								_ = sendPayload(pkt.Kind, pkt.ID, pkt.Payload)
+							}
+						}
 					}
 				case 684:
 					payload, err = characters.CheckName(ctx, plaintext)
@@ -5864,6 +5882,11 @@ func main() {
 								}
 							}
 							event(map[string]any{"kind": "character_committed", "id": role.WireID, "slot": slot, "name": role.Name, "profession": role.Profession, "config_version": role.ConfigVersion, "starting_route": owed})
+							if worldState != nil {
+								for _, pkt := range worldState.characterSelectAdventurePackets(time.Now()) {
+									_ = sendPayload(pkt.Kind, pkt.ID, pkt.Payload)
+								}
+							}
 						}
 					}
 				case 8:

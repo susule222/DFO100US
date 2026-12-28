@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
@@ -212,15 +214,31 @@ func (w *worldSession) handleFriendAdd(p []byte) ([]outboundPacket, error) {
 }
 
 // handleClubFriendAdd handles CMD 1667 (0x683): records Explorer Club friendship
-// and returns ACK 1667 + friendly AI whisper (never Kind=0 ID=1667, which is unrelated NOTI 1667).
+// and returns ACK 1667 (exact 0x1426ae340 layout) + friendly AI whisper.
 func (w *worldSession) handleClubFriendAdd(p []byte) ([]outboundPacket, error) {
 	targetActor, err := protocol.DecodeClubFriendAddRequest(p)
 	if err != nil {
 		return nil, err
 	}
-	out := []outboundPacket{{Name: "club_friend_add_ack", Kind: 1, ID: protocol.CmdClubFriendAdd, Payload: []byte{1}}}
+	srv := w.socialServerID()
+	ackPayload := protocol.EncodeClubFriendAddAck(uint16(srv), "", "", "", 1, 0, 0, 0)
 	if w == nil || w.role.ID == 0 {
-		return out, nil
+		return []outboundPacket{{Name: "club_friend_add_ack", Kind: 1, ID: protocol.CmdClubFriendAdd, Payload: ackPayload}}, nil
+	}
+	var out []outboundPacket
+	if target := w.worldHub().LookupByActor(targetActor); target != nil && target != w {
+		clubName := w.accountClubName(target.account, target.role.Name)
+		var cs character.State
+		_ = json.Unmarshal(target.role.State, &cs)
+		ackPayload = protocol.EncodeClubFriendAddAck(uint16(srv), target.role.Name, clubName, "", uint32(max(target.level, 1)), target.role.Profession, uint32(cs.Advancement), 1)
+		st := w.aiState()
+		st.mu.Lock()
+		if st.clubFriends == nil {
+			st.clubFriends = make(map[uint16]string)
+		}
+		st.clubFriends[targetActor] = target.role.Name
+		st.mu.Unlock()
+		return []outboundPacket{{Name: "club_friend_add_ack", Kind: 1, ID: protocol.CmdClubFriendAdd, Payload: ackPayload}}, nil
 	}
 	st := w.aiState()
 	st.mu.Lock()
@@ -231,12 +249,13 @@ func (w *worldSession) handleClubFriendAdd(p []byte) ([]outboundPacket, error) {
 	if st.townAI != nil {
 		if ai, ok := st.townAI.Lookup(targetActor); ok && ai != nil {
 			st.clubFriends[ai.ActorID] = ai.Name
-			if msg, err := protocol.EncodeChatNoti(protocol.ChatTypeWhisper, ai.ActorID, w.socialServerID(), "Added you as Explorer Club friend!", ai.Name); err == nil {
+			ackPayload = protocol.EncodeClubFriendAddAck(uint16(srv), ai.Name, protocol.SanitizeWireASCII(ai.Name+"Club", 16), "", uint32(ai.Level), ai.Profession, uint32(ai.Advancement), 1)
+			if msg, err := protocol.EncodeChatNoti(protocol.ChatTypeWhisper, ai.ActorID, srv, "Added you as Explorer Club friend!", ai.Name); err == nil {
 				out = append(out, outboundPacket{Name: "club_friend_ai_whisper", Kind: 0, ID: protocol.NotiChat, Payload: msg})
 			}
 		}
 	}
-	return out, nil
+	return append([]outboundPacket{{Name: "club_friend_add_ack", Kind: 1, ID: protocol.CmdClubFriendAdd, Payload: ackPayload}}, out...), nil
 }
 
 // handleBlacklistAdd handles CMD 118 (0x76): adds target to Community (L) blacklist
@@ -270,6 +289,9 @@ func (w *worldSession) handleBlacklistAdd(p []byte) ([]outboundPacket, error) {
 	}
 	st.blacklist[name] = srv
 	clubName := protocol.SanitizeWireASCII(name+"Club", 16)
+	if target := w.worldHub().LookupByName(req.CharName); target != nil {
+		clubName = w.accountClubName(target.account, target.role.Name)
+	}
 	memo := protocol.SanitizeWireASCII(req.Memo, 200)
 	ack := protocol.EncodeBlacklistAddAck(name, job, level, srv, clubName, memo)
 	return []outboundPacket{{Name: "blacklist_add_ack", Kind: 1, ID: protocol.CmdBlacklistAdd, Payload: ack}}, nil
@@ -314,7 +336,7 @@ func (w *worldSession) handleMailSend(p []byte) ([]outboundPacket, error) {
 }
 
 // handleExplorerClubInfo handles CMD 375 (0x177): responds with ACK 375 (0x144e52170)
-// for inspecting a Town AI player's or the local player's Explorer Club ("冒险团信息").
+// for inspecting an online player's, Town AI player's, or the local player's Explorer Club ("冒险团信息").
 func (w *worldSession) handleExplorerClubInfo(p []byte) ([]outboundPacket, error) {
 	req, err := protocol.DecodeExplorerClubInfoRequest(p)
 	if err != nil {
@@ -327,14 +349,26 @@ func (w *worldSession) handleExplorerClubInfo(p []byte) ([]outboundPacket, error
 		HonorExp:    12500,
 		TotalClears: 25,
 	}
-	if ai, ok := w.lookupTownAI(req.TargetActor); ok && ai != nil {
-		clubLv := int(ai.Level) / 3
-		if clubLv < 10 {
-			clubLv = 10
+	if target := w.worldHub().LookupByActor(req.TargetActor); target != nil && target != w && target.characters != nil && target.characters.Store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if st, coll, lerr := loadAdventureClub(ctx, target.characters.Store, target.account, time.Now()); lerr == nil {
+			ack.TargetActor = target.role.WireID
+			ack.ClubLevel = byte(min(max(st.ClubLevel, 1), 50))
+			ack.SubLevel = byte(1 + (st.ClubLevel % 5))
+			ack.HonorExp = uint32(st.ClubExp)
+			ack.TotalClears = st.ContentMastery[0]
+			for _, e := range coll {
+				ack.Collection = append(ack.Collection, protocol.ExplorerClubEntry{
+					Job:      byte(e.Job),
+					GrowType: byte(e.GrowType),
+					Level:    e.Level,
+					ValB:     1,
+				})
+			}
 		}
-		if clubLv > 40 {
-			clubLv = 40
-		}
+	} else if ai, ok := w.lookupTownAI(req.TargetActor); ok && ai != nil {
+		clubLv := townAIClubLevel(ai.Level)
 		ack.TargetActor = ai.ActorID
 		ack.ClubLevel = byte(clubLv)
 		ack.SubLevel = byte(1 + (int(ai.ActorID) % 5))
@@ -347,31 +381,47 @@ func (w *worldSession) handleExplorerClubInfo(p []byte) ([]outboundPacket, error
 			ValB:     1,
 		}}
 	} else if w != nil && w.role.ID != 0 {
-		var cs character.State
-		_ = json.Unmarshal(w.role.State, &cs)
-		lv := w.level
-		if lv <= 0 {
-			lv = cs.Level
-		}
-		if lv <= 0 {
-			lv = 1
-		}
 		if ack.TargetActor == 0 || ack.TargetActor == 0xffff {
 			ack.TargetActor = w.role.WireID
 		}
-		clubLv := int(lv) / 3
-		if clubLv < 1 {
-			clubLv = 1
+		if w.characters != nil && w.characters.Store != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if st, coll, lerr := loadAdventureClub(ctx, w.characters.Store, w.account, time.Now()); lerr == nil {
+				ack.ClubLevel = byte(min(max(st.ClubLevel, 1), 50))
+				ack.SubLevel = byte(1 + (st.ClubLevel % 5))
+				ack.HonorExp = uint32(st.ClubExp)
+				ack.TotalClears = st.ContentMastery[0]
+				for _, e := range coll {
+					ack.Collection = append(ack.Collection, protocol.ExplorerClubEntry{
+						Job:      byte(e.Job),
+						GrowType: byte(e.GrowType),
+						Level:    e.Level,
+						ValB:     1,
+					})
+				}
+			}
 		}
-		ack.ClubLevel = byte(clubLv)
-		ack.HonorExp = uint32(lv) * 1000
-		ack.TotalClears = uint32(lv) * 2
-		ack.Collection = []protocol.ExplorerClubEntry{{
-			Job:      w.role.Profession,
-			GrowType: cs.Advancement,
-			Level:    uint32(lv),
-			ValB:     1,
-		}}
+		if len(ack.Collection) == 0 {
+			var cs character.State
+			_ = json.Unmarshal(w.role.State, &cs)
+			lv := w.level
+			if lv <= 0 {
+				lv = cs.Level
+			}
+			if lv <= 0 {
+				lv = 1
+			}
+			ack.ClubLevel = byte(max(uint32(lv)/3, 1))
+			ack.HonorExp = uint32(lv) * 1000
+			ack.TotalClears = uint32(lv) * 2
+			ack.Collection = []protocol.ExplorerClubEntry{{
+				Job:      w.role.Profession,
+				GrowType: cs.Advancement,
+				Level:    uint32(lv),
+				ValB:     1,
+			}}
+		}
 	}
 	payload := protocol.EncodeExplorerClubInfoAck(ack)
 	return []outboundPacket{{Name: "explorer_club_info_ack", Kind: 1, ID: protocol.CmdExplorerClubInfo, Payload: payload}}, nil
@@ -413,11 +463,11 @@ func (w *worldSession) inspectMode3Packets(uid uint16, channelCtx [2]byte) (pre 
 		}
 		payload, err = protocol.UserInfoInspectMode3US224(
 			w.role.WireID,
-			protocol.EntryAdditionBlock{Level: uint32(lv)},
+			protocol.EntryAdditionBlock{Level: uint32(lv), HonorLevel: 1, HasHonor: true},
 			protocol.EntryStatBlobUS100None(),
 			[2][]protocol.EntrySkill{},
 			nil,
-			protocol.SanitizeWireASCII(w.role.Name+"Club", 31),
+			w.accountClubName(w.account, w.role.Name),
 		)
 		return nil, payload, err
 	}

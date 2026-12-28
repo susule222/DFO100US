@@ -153,6 +153,11 @@ func stackableSlotType(src catalog.LootCatalog, tpl uint32) string {
 		return "[material]"
 	case 590006264:
 		return "[material expert job]"
+	// Explorer Club shop PVF [stackable type] values (verified via pvfinspect).
+	case 10327296, 10327297, 10327298, 10327299, 10327300, 10327301, 10327302, 10327303, 10332975:
+		return "[etc]"
+	case 10327304, 10327316, 10327350:
+		return "[waste]"
 	}
 	return "[throw]"
 }

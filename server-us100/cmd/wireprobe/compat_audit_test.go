@@ -1901,7 +1901,13 @@ func TestAdventureShopLegendarySoulAndReplayIdempotency(t *testing.T) {
 		t.Fatalf("expected adventure shop NOTI 14 with slot 373 LegendarySoul=1")
 	}
 
-	// Replay guard on CmdAradAdventureBattleClaim.
+	// Replay guard on CmdAradAdventureBattleClaim (requires an active battle from CMD 1793).
+	startReq := make([]byte, 12)
+	binary.LittleEndian.PutUint32(startReq[0:4], 1)
+	binary.LittleEndian.PutUint32(startReq[4:8], 1)
+	if _, _, err := ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureBattleStart, []byte("arad-battle-start-raw-1"), startReq, now); err != nil {
+		t.Fatal(err)
+	}
 	beforeReplay, _, _ := loadAdventureClub(ctx, store, acctID, now)
 	rawClaim := []byte("arad-battle-claim-raw-1")
 	if _, _, err := ws.handleAdventureCommandWithRaw(ctx, protocol.CmdAradAdventureBattleClaim, rawClaim, nil, now); err != nil {
@@ -2076,8 +2082,8 @@ func TestAradMercenarySummonReplayDoesNotDoubleGrant(t *testing.T) {
 	if len(plan1) == 0 || plan1[len(plan1)-1].Kind != 1 || plan1[len(plan1)-1].ID != protocol.CmdAradAdventureAction1 || plan1[len(plan1)-1].Payload[0] != 1 {
 		t.Fatalf("expected CMD 1801 success ACK on first summon, got %+v", plan1)
 	}
-	after1Bag, _ := inventory.ReadBag(ws.role.State)
-	if got := bagTemplateTotal(after1Bag, ticketTpl); got != 1 {
+	after1Acct2A, _ := store.AccountSpace2A(acctID)
+	if got := after1Acct2A[ticketTpl]; got != 1 {
 		t.Fatalf("first summon remaining tickets=%d, want 1", got)
 	}
 	st1, _, err := loadAdventureClub(ctx, store, acctID, now)
@@ -2103,8 +2109,8 @@ func TestAradMercenarySummonReplayDoesNotDoubleGrant(t *testing.T) {
 	if len(st2.AradMercs) != len(st1.AradMercs) || st2.AradGrowCapsules != st1.AradGrowCapsules {
 		t.Fatalf("replayed CMD 1801 mutated adventure state: before=%+v after=%+v", st1, st2)
 	}
-	after2Bag, _ := inventory.ReadBag(ws.role.State)
-	if got := bagTemplateTotal(after2Bag, ticketTpl); got != 1 {
+	after2Acct2A, _ := store.AccountSpace2A(acctID)
+	if got := after2Acct2A[ticketTpl]; got != 1 {
 		t.Fatalf("replayed CMD 1801 mutated ticket count: %d != 1", got)
 	}
 }

@@ -29,23 +29,50 @@ func collectionClassKey(c protocol.AdventureCollectionClass) uint16 {
 	return uint16(c.Job)<<8 | uint16(c.Grow)
 }
 
+// proficiencyTierFromExp converts Lv.100 character proficiency EXP into the
+// Tab 4 / Tab 1 Expertise tier (100M/500M/1.5B/3B/5B/10B thresholds).
+func proficiencyTierFromExp(exp uint64) uint32 {
+	switch {
+	case exp >= 10_000_000_000:
+		return 6
+	case exp >= 5_000_000_000:
+		return 5
+	case exp >= 3_000_000_000:
+		return 4
+	case exp >= 1_500_000_000:
+		return 3
+	case exp >= 500_000_000:
+		return 2
+	case exp >= 100_000_000:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func collectionEntry(ch storage.Character) (protocol.AdventureCollectionEntry, bool) {
 	var st character.State
 	if ch.ID <= 0 || ch.ID > math.MaxUint32 || ch.Profession > 15 ||
-		ch.Name == "" || json.Unmarshal(ch.State, &st) != nil || st.Advancement > 5 {
+		ch.Name == "" || json.Unmarshal(ch.State, &st) != nil {
+		return protocol.AdventureCollectionEntry{}, false
+	}
+	maxAdv := character.MaxAdvancement(ch.Profession)
+	if maxAdv > 0 && (st.Advancement == 0 || st.Advancement > maxAdv) {
+		return protocol.AdventureCollectionEntry{}, false
+	}
+	if maxAdv == 0 && st.Advancement > 5 {
 		return protocol.AdventureCollectionEntry{}, false
 	}
 	c := normalizeCollectionClass(protocol.AdventureCollectionClass{Job: ch.Profession, Grow: st.Advancement})
 	lv := max(uint32(st.Level), 1)
 	awakening := st.Awakening
-	if awakening > 3 || (c.Grow == 0 && character.MaxAdvancement(c.Job) > 0) {
+	if awakening > 3 || (c.Grow == 0 && maxAdv > 0) {
 		awakening = 0
 	}
 	return protocol.AdventureCollectionEntry{
 		Job: int8(c.Job), GrowType: int8(c.Grow), Level: lv,
 		CharID: uint32(ch.ID), Name: ch.Name, Awakening: awakening,
-		// The local character save has no separate native Expertise rank.
-		// Do not substitute character level or Expert Job (profession) EXP.
+		Expertise: proficiencyTierFromExp(st.ProficiencyExp),
 	}, true
 }
 
@@ -65,6 +92,9 @@ func adventureCollectionCandidates(ctx context.Context, store *storage.Store, ac
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].Level != candidates[j].Level {
 			return candidates[i].Level > candidates[j].Level
+		}
+		if candidates[i].Awakening != candidates[j].Awakening {
+			return candidates[i].Awakening > candidates[j].Awakening
 		}
 		return candidates[i].CharID < candidates[j].CharID
 	})
@@ -88,7 +118,7 @@ func saveAdventureRepresentative(store *storage.Store, account int64, class prot
 
 // Representatives are presentation state; selecting a lower-level main must
 // not change which character determines a class's achievement progression.
-func adventureRepresentatives(store *storage.Store, account int64, unlocked []protocol.AdventureCollectionEntry) []protocol.AdventureCollectionEntry {
+func adventureRepresentatives(store *storage.Store, account int64, unlocked []protocol.AdventureCollectionEntry, preloaded ...[]storage.Character) []protocol.AdventureCollectionEntry {
 	if store == nil || len(unlocked) == 0 {
 		return unlocked
 	}
@@ -96,9 +126,15 @@ func adventureRepresentatives(store *storage.Store, account int64, unlocked []pr
 	if _, err := store.Database().Get(adventureCollectionTable, adventureClubKey(account), &selected); err != nil || len(selected) == 0 {
 		return unlocked
 	}
-	chars, err := store.Characters(context.Background(), account)
-	if err != nil {
-		return unlocked
+	var chars []storage.Character
+	if len(preloaded) > 0 && preloaded[0] != nil {
+		chars = preloaded[0]
+	} else {
+		var err error
+		chars, err = store.Characters(context.Background(), account)
+		if err != nil {
+			return unlocked
+		}
 	}
 	byID := make(map[uint32]protocol.AdventureCollectionEntry, len(chars))
 	for _, ch := range chars {
@@ -119,6 +155,35 @@ func adventureRepresentatives(store *storage.Store, account int64, unlocked []pr
 		}
 	}
 	return out
+}
+
+func pruneAdventureCollectionTombstones(store *storage.Store, account int64, remaining []storage.Character) {
+	if store == nil {
+		return
+	}
+	present := make(map[uint16]bool, len(remaining))
+	for _, ch := range remaining {
+		if row, ok := collectionEntry(ch); ok {
+			present[collectionClassKey(collectionClass(row))] = true
+		}
+	}
+	_ = store.Database().Mutate(func(tx *db100.Tx) error {
+		var selected map[uint16]uint32
+		if _, err := tx.Get(adventureCollectionTable, adventureClubKey(account), &selected); err != nil || len(selected) == 0 {
+			return err
+		}
+		changed := false
+		for k, cid := range selected {
+			if cid == 0 && !present[k] {
+				delete(selected, k)
+				changed = true
+			}
+		}
+		if !changed {
+			return nil
+		}
+		return tx.Put(adventureCollectionTable, adventureClubKey(account), selected)
+	})
 }
 
 func (w *worldSession) handleAdventureCollection(ctx context.Context, cmd uint16, p []byte, st persistedAdventureClub) ([]outboundPacket, map[string]any, error) {

@@ -172,7 +172,9 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	w.role, w.level = result.Role, experience[0]
 	if w.level > previousLevel {
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+		plan = append(plan, w.adventureSyncOverviewAndAchievements(ctx, time.Now())...)
 	} else if result.Receipt.Awakening > 0 || result.Receipt.SlotExpansionMask != 0 {
+		plan = append(plan, w.adventureSyncOverviewAndAchievements(ctx, time.Now())...)
 		plan = append(plan, w.levelUpStatusPackets()...)
 	}
 	plan = append(plan, w.onInteractiveEventQuestFinish(time.Now())...)
@@ -542,6 +544,9 @@ func (w *worldSession) clearQuestsByButton(cmd uint16, targetQuestID uint16, inc
 		plan = append(plan, w.levelUpStatusPackets()...)
 	}
 	plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
+	if res.Awakening > 0 || res.SlotExpansionMask != 0 {
+		plan = append(plan, w.adventureSyncOverviewAndAchievements(ctx, time.Now())...)
+	}
 	plan = append(plan, outboundPacket{"available_quests_updated", 0, 21, available})
 	return cleared, plan, nil
 }

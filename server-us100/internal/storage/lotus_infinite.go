@@ -322,22 +322,27 @@ func (s *Store) LotusPublicRanking(ctx context.Context, version, season string, 
 			return nil, err
 		}
 		var club struct {
-			Name string `json:"club_name"`
+			Name    string `json:"club_name"`
+			NameRaw []byte `json:"club_name_raw"`
 		}
 		found, err := s.db.Get("adventure_club_v224", idKey(row.account), &club)
 		if err != nil {
 			return nil, err
 		}
+		clubName := club.Name
+		if len(club.NameRaw) > 0 {
+			clubName = string(club.NameRaw)
+		}
 		// Nameless accounts are not public, and are never represented by
 		// another identifier or a guessed name.
-		if !found || club.Name == "" {
+		if !found || clubName == "" {
 			continue
 		}
 		rank++
-		if exactName != "" && club.Name != exactName {
+		if exactName != "" && clubName != exactName {
 			continue
 		}
-		out = append(out, LotusPublicRank{Rank: rank, AdventureName: club.Name, Stage: row.best.Score})
+		out = append(out, LotusPublicRank{Rank: rank, AdventureName: clubName, Stage: row.best.Score})
 	}
 	return out, nil
 }

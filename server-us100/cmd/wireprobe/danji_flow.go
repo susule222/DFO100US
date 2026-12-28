@@ -230,11 +230,10 @@ func capsuleCoinTotal(b inventory.Bag) uint32 {
 	return uint32(total)
 }
 
-// danjiSpaceRestorePayload builds NOTI 13 for inventory space 0x2a (42, global
-// 0x149788e68, [stack in account inventory]), which the DANJI UI (590004385),
-// Event 4189 Neo Capsule Machine (590005793), and Arad Adventure Summon UI
-// (0x140fa4450) query for Rubies & Summon Tickets.
-func danjiSpaceRestorePayload(state json.RawMessage) ([]byte, error) {
+// danjiSpaceRestorePayloadWithAccount builds NOTI 13 for inventory space 0x2a
+// (42, global 0x149788e68, [stack in account inventory]), merging account-shared
+// Space 0x2a balances for Arad Adventure gems/tickets/event currencies (slots 2+).
+func danjiSpaceRestorePayloadWithAccount(state json.RawMessage, acctSpace2A map[uint32]uint32) ([]byte, error) {
 	b, err := inventory.ReadBag(state)
 	if err != nil {
 		return nil, err
@@ -247,11 +246,26 @@ func danjiSpaceRestorePayload(state json.RawMessage) ([]byte, error) {
 		rows = append(rows, protocol.OrdinaryItem(1, ev4189CoinItem, n))
 	}
 	for i, tpl := range aradAdventureSpace2AItems {
-		if n := bagTemplateTotal(b, tpl); n > 0 {
+		total := uint64(bagTemplateTotal(b, tpl))
+		if acctSpace2A != nil {
+			total += uint64(acctSpace2A[tpl])
+		}
+		if total > 0xffffffff {
+			total = 0xffffffff
+		}
+		if n := uint32(total); n > 0 {
 			rows = append(rows, protocol.OrdinaryItem(uint16(2+i), tpl, n))
 		}
 	}
 	return protocol.US224DanjiInventory(rows)
+}
+
+// danjiSpaceRestorePayload builds NOTI 13 for inventory space 0x2a (42, global
+// 0x149788e68, [stack in account inventory]), which the DANJI UI (590004385),
+// Event 4189 Neo Capsule Machine (590005793), and Arad Adventure Summon UI
+// (0x140fa4450) query for Rubies & Summon Tickets.
+func danjiSpaceRestorePayload(state json.RawMessage) ([]byte, error) {
+	return danjiSpaceRestorePayloadWithAccount(state, nil)
 }
 
 // space2ADeltaTemplates returns every Space 0x2a account-item template whose total count changed
@@ -312,7 +326,7 @@ func danjiSpaceUpdatePayloadFor(b inventory.Bag, touched ...uint32) ([]byte, err
 	return protocol.US224DanjiInventory(rows)
 }
 
-func aradAdventureSpace2AUpdatePayload(b inventory.Bag) ([]byte, error) {
+func aradAdventureSpace2AUpdatePayloadWithAccount(b inventory.Bag, acctSpace2A map[uint32]uint32) ([]byte, error) {
 	rows := make([][protocol.CurrentItemRecordSize]byte, 0, 2+len(aradAdventureSpace2AItems))
 	if n := danjiPotTotal(b); n > 0 {
 		rows = append(rows, protocol.OrdinaryItem(0, danjiPotTemplate, n))
@@ -326,13 +340,24 @@ func aradAdventureSpace2AUpdatePayload(b inventory.Bag) ([]byte, error) {
 	}
 	for i, tpl := range aradAdventureSpace2AItems {
 		slot := uint16(2 + i)
-		if n := bagTemplateTotal(b, tpl); n > 0 {
+		total := uint64(bagTemplateTotal(b, tpl))
+		if acctSpace2A != nil {
+			total += uint64(acctSpace2A[tpl])
+		}
+		if total > 0xffffffff {
+			total = 0xffffffff
+		}
+		if n := uint32(total); n > 0 {
 			rows = append(rows, protocol.OrdinaryItem(slot, tpl, n))
 		} else {
 			rows = append(rows, protocol.EmptySlotItem(slot))
 		}
 	}
 	return protocol.US224DanjiInventory(rows)
+}
+
+func aradAdventureSpace2AUpdatePayload(b inventory.Bag) ([]byte, error) {
+	return aradAdventureSpace2AUpdatePayloadWithAccount(b, nil)
 }
 
 func cryptoRandUint32(bound uint32) uint32 {

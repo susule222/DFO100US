@@ -714,7 +714,7 @@ func (w *worldSession) realUserInspectMode3Packet(target *worldSession, channelC
 		protocol.EntryStatBlobUS100None(),
 		[2][]protocol.EntrySkill{},
 		nil,
-		protocol.SanitizeWireASCII(target.role.Name+"Club", 31),
+		w.accountClubName(target.account, target.role.Name),
 	)
 	if err != nil {
 		return nil, nil, err

@@ -392,26 +392,26 @@ func TestAdventureOverviewShopBuyClubNameCollectionCapsuleAndDungeonClear(t *tes
 		t.Fatalf("capsule exp=%d want 60000000", st.GrowthCapsuleExp)
 	}
 
-	// 6. CMD 1491 Growth Capsule claim consumes 1 capsule (58,457,475) and grants 5,000,000 EXP.
+	// 6. CMD 1491 Growth Capsule claim refuses Lv.100 characters (preserves capsules & EXP).
 	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureCapsuleClaim, []byte{1}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sawExp37, sawCapAck bool
+	var sawExp37, sawCapRefused bool
 	for _, p := range plan {
 		if p.Kind == 0 && p.ID == 37 {
 			sawExp37 = true
 		}
-		if p.Kind == 1 && p.ID == protocol.CmdAdventureCapsuleClaim && p.Payload[0] == 1 {
-			sawCapAck = true
+		if p.Kind == 1 && p.ID == protocol.CmdAdventureCapsuleClaim && p.Payload[0] == 0 {
+			sawCapRefused = true
 		}
 	}
-	if !sawExp37 || !sawCapAck {
-		t.Fatalf("expected NOTI 37=%v and ACK 1491=%v", sawExp37, sawCapAck)
+	if sawExp37 || !sawCapRefused {
+		t.Fatalf("expected NOTI 37=%v (want false) and ACK 1491 refused=%v (want true)", sawExp37, sawCapRefused)
 	}
 	st, _, _ = loadAdventureClub(ctx, store, acctID, now)
-	if st.GrowthCapsuleClaimed != 1 || st.GrowthCapsuleExp != 60_000_000-adventureCapsuleExpPerUnit {
-		t.Fatalf("unexpected capsule state after claim: claimed=%d exp=%d", st.GrowthCapsuleClaimed, st.GrowthCapsuleExp)
+	if st.GrowthCapsuleClaimed != 0 || st.GrowthCapsuleExp != 60_000_000 {
+		t.Fatalf("unexpected capsule state after Lv.100 refusal: claimed=%d exp=%d", st.GrowthCapsuleClaimed, st.GrowthCapsuleExp)
 	}
 
 	// 7. CMD 1468/1469/1470 Collection, CMD 783 Weekly Dungeon config, CMD 1810/1718 Squad.
@@ -513,13 +513,13 @@ func TestAdventureAllEightModulesDeepFunctionality(t *testing.T) {
 
 	// --- Tab 3: Achievements (CMD 1982 claim + CMD 1983 Main Challenge pin + NOTI 2175) ---
 	pinReq := make([]byte, 4)
-	binary.LittleEndian.PutUint32(pinReq, 8) // Lv.100 challenge ID 8
+	binary.LittleEndian.PutUint32(pinReq, explorerJobLevelFirst)
 	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAdventureMainChallengeSet, pinReq, day2)
 	if err != nil || len(plan) != 2 || plan[1].ID != protocol.CmdAdventureMainChallengeSet || len(plan[1].Payload) != 5 {
 		t.Fatalf("CMD 1983 failed: err=%v plan=%+v", err, plan)
 	}
-	if got := binary.LittleEndian.Uint32(plan[1].Payload[1:5]); got != 8 {
-		t.Fatalf("ACK 1983 mainChallengeID=%d want 8", got)
+	if got := binary.LittleEndian.Uint32(plan[1].Payload[1:5]); got != explorerJobLevelFirst {
+		t.Fatalf("ACK 1983 mainChallengeID=%d want %d", got, explorerJobLevelFirst)
 	}
 
 	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAdventureAchievementClaim, explorerClaimRequest(2, explorerJobLevelFirst), day2)
@@ -531,7 +531,7 @@ func TestAdventureAllEightModulesDeepFunctionality(t *testing.T) {
 		t.Fatalf("achievement tier/points not persisted: claims=%+v err=%v", claims, err)
 	}
 	after, _, err := loadAdventureClub(ctx, store, acctID, day2)
-	if err != nil || after.MainChallengeID != 8 || after.AdventureCoins != st.AdventureCoins {
+	if err != nil || after.MainChallengeID != explorerJobLevelFirst || after.AdventureCoins != st.AdventureCoins {
 		t.Fatalf("claim altered pinned challenge or adventure coins: %+v err=%v", after, err)
 	}
 
@@ -539,6 +539,8 @@ func TestAdventureAllEightModulesDeepFunctionality(t *testing.T) {
 	dispatchReq := make([]byte, protocol.AradAdventureSubjugDispatchSize)
 	binary.LittleEndian.PutUint32(dispatchReq[0:4], 1)     // Oculus conquer tab 1
 	binary.LittleEndian.PutUint32(dispatchReq[4:8], 30001) // Dungeon 30001
+	binary.LittleEndian.PutUint32(dispatchReq[8:12], 1)    // Party member kind=character
+	binary.LittleEndian.PutUint32(dispatchReq[12:16], uint32(ws.role.ID))
 	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchReq, day2)
 	if err != nil || len(plan) != 3 || plan[0].ID != protocol.NotiAradAdventureBoard || len(plan[0].Payload) != 4+protocol.AradAdventureBoardSize || plan[2].ID != protocol.CmdAradAdventureSubjugDispatch || plan[2].Payload[0] != 1 {
 		t.Fatalf("CMD 1833 dispatch failed: err=%v plan=%+v", err, plan)
@@ -561,7 +563,13 @@ func TestAdventureAllEightModulesDeepFunctionality(t *testing.T) {
 	if st.AdventureCoins != coinsBeforeSubj+aradAdventureSubjugCoins || st.AradTabs[0].Slots[0].State != 0 || st.AradTabs[0].Slots[0].ClearCount != 1 || st.AradTotalRuns != 1 {
 		t.Fatalf("unexpected Arad subjug claim state: coins=%d state=%d clears=%d runs=%d", st.AdventureCoins, st.AradTabs[0].Slots[0].State, st.AradTabs[0].Slots[0].ClearCount, st.AradTotalRuns)
 	}
-	// Battle claim (CMD 1794) returns exact 19-byte ACK 1794 and awards Adventure Coins.
+	// Battle claim (CMD 1794) requires an active battle from CMD 1793, returns exact 19-byte ACK 1794, and awards Adventure Coins.
+	battleStartReq := make([]byte, 12)
+	binary.LittleEndian.PutUint32(battleStartReq[0:4], 1)
+	binary.LittleEndian.PutUint32(battleStartReq[4:8], 1)
+	if _, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureBattleStart, battleStartReq, later); err != nil {
+		t.Fatalf("CMD 1793 failed: %v", err)
+	}
 	plan, _, err = ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureBattleClaim, []byte{1, 0, 0, 0}, later)
 	if err != nil {
 		t.Fatalf("CMD 1794 failed: %v", err)
@@ -614,9 +622,9 @@ func TestAdventureAllEightModulesDeepFunctionality(t *testing.T) {
 
 	// --- Tab 8: Elite Characters / Squad (CMD 1718 decode/persist + CMD 1810 real NOTI 1889 sync) ---
 	squadBlob := make([]byte, protocol.SquadSaveBlobSize)
-	// Slot 0: Account character index 2
+	// Slot 0: Account character index 0 (in-range for single-character account)
 	squadBlob[0x10] = 0
-	binary.LittleEndian.PutUint32(squadBlob[0x27:0x2b], 2)
+	binary.LittleEndian.PutUint32(squadBlob[0x27:0x2b], 0)
 	// Slot 1: APC ID 11
 	squadBlob[0x11] = 1
 	binary.LittleEndian.PutUint32(squadBlob[0x1b:0x1f], 11)
@@ -629,9 +637,9 @@ func TestAdventureAllEightModulesDeepFunctionality(t *testing.T) {
 	if err != nil || len(plan) != 3 || plan[2].ID != protocol.NotiSquadSync {
 		t.Fatalf("CMD 1718 failed: err=%v plan=%+v", err, plan)
 	}
-	// Verify NOTI 1889 payload carries 1 char slot (idx=2, type=1) and 1 APC slot (idx=11, type=2):
-	// [01, 02, 01, 00, 01, 0b, 02, 00] (8 bytes).
-	wantSync := []byte{1, 2, 1, 0, 1, 11, 2, 0}
+	// Verify NOTI 1889 payload carries 1 char slot (idx=0, type=1) and 1 APC slot (idx=11, type=2):
+	// [01, 00, 01, 00, 01, 0b, 02, 00] (8 bytes).
+	wantSync := []byte{1, 0, 1, 0, 1, 11, 2, 0}
 	if string(plan[2].Payload) != string(wantSync) {
 		t.Fatalf("NOTI 1889 payload=%x want %x", plan[2].Payload, wantSync)
 	}
@@ -791,11 +799,11 @@ func TestAradAdventureMercSummon(t *testing.T) {
 	if ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureAction1); !ok || len(ack.Payload) != 1+4+17 || ack.Payload[0] != 1 {
 		t.Fatalf("expected 22-byte ruby_1 ACK, got ok=%v len=%d", ok, len(ack.Payload))
 	}
-	afterTicketBag, _ := inventory.ReadBag(ws.role.State)
-	if got := bagTemplateTotal(afterTicketBag, 10316385); got != 2 {
+	afterTicketAcct2A, _ := store.AccountSpace2A(acctID)
+	if got := afterTicketAcct2A[10316385]; got != 2 {
 		t.Fatalf("expected 2 tickets remaining, got %d", got)
 	}
-	if got := bagTemplateTotal(afterTicketBag, 10316361); got != 15 {
+	if got := afterTicketAcct2A[10316361]; got != 15 {
 		t.Fatalf("expected 15 rubies untouched when ticket available, got %d", got)
 	}
 
@@ -807,8 +815,8 @@ func TestAradAdventureMercSummon(t *testing.T) {
 	if ack, ok := findPkt(plan, 1, protocol.CmdAradAdventureAction1); !ok || len(ack.Payload) != 1+4+11*17 || ack.Payload[0] != 1 {
 		t.Fatalf("expected 192-byte ruby_10 ACK, got ok=%v len=%d", ok, len(ack.Payload))
 	}
-	afterRubyBag, _ := inventory.ReadBag(ws.role.State)
-	if got := bagTemplateTotal(afterRubyBag, 10316361); got != 5 {
+	afterRubyAcct2A, _ := store.AccountSpace2A(acctID)
+	if got := afterRubyAcct2A[10316361]; got != 5 {
 		t.Fatalf("expected 5 rubies remaining, got %d", got)
 	}
 
@@ -1382,6 +1390,8 @@ func TestAradSubjugationRemainTimeEncodingAndLegacyRepair(t *testing.T) {
 	dispatchReq := make([]byte, protocol.AradAdventureSubjugDispatchSize)
 	binary.LittleEndian.PutUint32(dispatchReq[0:4], 1)
 	binary.LittleEndian.PutUint32(dispatchReq[4:8], 30001)
+	binary.LittleEndian.PutUint32(dispatchReq[8:12], 1)
+	binary.LittleEndian.PutUint32(dispatchReq[12:16], uint32(ws.role.ID))
 	plan, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchReq, now)
 	if err != nil || len(plan) < 3 || plan[0].ID != protocol.NotiAradAdventureBoard {
 		t.Fatalf("dispatch failed: err=%v plan=%+v", err, plan)
@@ -1462,6 +1472,8 @@ func TestAradSubjugationRewardIconsWireEncodingAndClaim(t *testing.T) {
 	dispatchReq := make([]byte, protocol.AradAdventureSubjugDispatchSize)
 	binary.LittleEndian.PutUint32(dispatchReq[0:4], 1)
 	binary.LittleEndian.PutUint32(dispatchReq[4:8], 30001)
+	binary.LittleEndian.PutUint32(dispatchReq[8:12], 1)
+	binary.LittleEndian.PutUint32(dispatchReq[12:16], uint32(ws.role.ID))
 	if _, _, err := ws.handleAdventureCommand(ctx, protocol.CmdAradAdventureSubjugDispatch, dispatchReq, now); err != nil {
 		t.Fatalf("dispatch 30001: %v", err)
 	}
@@ -1513,8 +1525,9 @@ func TestAradSubjugationRewardIconsWireEncodingAndClaim(t *testing.T) {
 	if got := bagTemplateTotal(bagAfter, 10318826); got != 1 {
 		t.Fatalf("expected 10318826 x1 in bag, got %d", got)
 	}
-	if got := bagAfter.Space2A[10316361]; got != 3 {
-		t.Fatalf("expected Adventure Gem 10316361 x3 in Space2A, got %d", got)
+	acct2AAfter, _ := store.AccountSpace2A(acctID)
+	if got := acct2AAfter[10316361]; got != 3 {
+		t.Fatalf("expected Adventure Gem 10316361 x3 in account Space2A, got %d", got)
 	}
 	var afterBoard []byte
 	for _, p := range claimPlan {
@@ -2031,7 +2044,7 @@ func TestCharacterSelectAdventureClubCreationFlow(t *testing.T) {
 		t.Fatalf("NOTI 1331 actorID=%d want 0", actor)
 	}
 	reloadedPkts := ws.characterSelectAdventurePackets(now)
-	wantNoti1363 := append(encodeWireStr([]byte("SelectClub")), 1)
+	wantNoti1363 := append(encodeWireStr([]byte("SelectClub")), 0)
 	if len(reloadedPkts) != 2 || !bytes.Equal(reloadedPkts[1].Payload, wantNoti1363) {
 		t.Fatalf("reloaded NOTI 1363=%x want %x", reloadedPkts[1].Payload, wantNoti1363)
 	}
@@ -2047,8 +2060,8 @@ func TestCharacterSelectAdventureClubCreationFlow(t *testing.T) {
 		t.Fatalf("GBK CMD 1430 failed: plan=%+v err=%v", setPlan, err)
 	}
 	gbkInit := ws.characterSelectAdventurePackets(now)
-	if len(gbkInit) != 2 || !bytes.Equal(gbkInit[1].Payload, append(encodeWireStr(gbkName), 1)) {
-		t.Fatalf("GBK NOTI 1363 corrupted after DB reload: got %x want %x", gbkInit[1].Payload, append(encodeWireStr(gbkName), 1))
+	if len(gbkInit) != 2 || !bytes.Equal(gbkInit[1].Payload, append(encodeWireStr(gbkName), 0)) {
+		t.Fatalf("GBK NOTI 1363 corrupted after DB reload: got %x want %x", gbkInit[1].Payload, append(encodeWireStr(gbkName), 0))
 	}
 	if !bytes.Contains(gbkInit[0].Payload, encodeWireStr(gbkName)) {
 		t.Fatalf("GBK NOTI 1331 overview missing exact wire club name %x", gbkName)

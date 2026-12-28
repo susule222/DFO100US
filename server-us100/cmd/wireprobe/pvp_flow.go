@@ -509,6 +509,11 @@ func (w *worldSession) handleAPCPvPEnd(cmdID uint16, p []byte) ([]outboundPacket
 	if goldPkt != nil {
 		out = append(out, *goldPkt)
 	}
+	if winTeam == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		out = append(out, w.onAdventurePvPWin(ctx, time.Now())...)
+	}
 	if n := w.arenaNotice(fmt.Sprintf("AI Duel %s! RP %+d -> %d | %dW/%dL | +%d Gold", outcome, rpDelta, rec.RP, rec.Wins, rec.Losses, goldReward)); n != nil {
 		out = append(out, *n)
 	}
@@ -541,6 +546,11 @@ func (w *worldSession) handleArcadeRoundInfo(p []byte) ([]outboundPacket, error)
 	}
 	if goldPkt != nil {
 		out = append(out, *goldPkt)
+	}
+	if err == nil && req.WinFlag == 1 {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		out = append(out, w.onAdventurePvPWin(ctx, time.Now())...)
 	}
 	return out, nil
 }

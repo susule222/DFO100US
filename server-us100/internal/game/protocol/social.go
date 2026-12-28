@@ -222,6 +222,22 @@ func EncodeBlacklistAddAck(charName string, job, level, serverID byte, clubName,
 	return p
 }
 
+// EncodeClubFriendAddAck encodes ACK 1667 (0x683, 0x1426ae340):
+// u8 1 + u16 serverID + str charName + str clubName + str memo + u32 level + u8 job + u32 growType + u8 online.
+func EncodeClubFriendAddAck(serverID uint16, charName, clubName, memo string, level uint32, job byte, growType uint32, online byte) []byte {
+	p := make([]byte, 0, 32+len(charName)+len(clubName)+len(memo))
+	p = append(p, 1)
+	p = add16(p, serverID)
+	p = appendWireString(p, charName, 128)
+	p = appendWireString(p, clubName, 128)
+	p = appendWireString(p, memo, 128)
+	p = add32(p, level)
+	p = append(p, job)
+	p = add32(p, growType)
+	p = append(p, online)
+	return p
+}
+
 // PvPRecordRequest holds decoded fields from CMD 151 (0x144b4f9a0).
 type PvPRecordRequest struct {
 	ServerID byte
