@@ -5067,6 +5067,15 @@ func main() {
 						role = unlockedRole
 						event(map[string]any{"kind": "skill_style_unlocked", "character_id": role.ID, "slot": slot, "remaining": remaining})
 					}
+					if questService != nil {
+						if reconciled, changed, rerr := questService.ReconcileCompletedRewards(context.Background(), role); rerr != nil {
+							event(map[string]any{"kind": "quest_awakening_reconcile_error", "character_id": role.ID, "reason": rerr.Error()})
+						} else if changed {
+							reconciled.WireID = role.WireID
+							role = reconciled
+							event(map[string]any{"kind": "quest_awakening_reconciled", "character_id": role.ID})
+						}
+					}
 					basic, e = characters.EntryBasicProbe(role, channelCtx)
 					if e != nil {
 						event(map[string]any{"kind": "entry_basic_error", "error": e.Error()})

@@ -865,14 +865,55 @@ class LauncherMainWindow(QMainWindow):
         layout.setSpacing(12)
 
         header = QHBoxLayout()
+        header.setSpacing(10)
         title = QLabel("物品可视化添加")
         title.setObjectName("TitleLabel")
+        header.addWidget(title)
+
+        mode_style = (
+            "QPushButton{background:rgba(20,16,32,0.86);color:#cfc4ae;"
+            "border:1px solid rgba(212,175,55,0.28);border-radius:8px;"
+            "padding:5px 14px;font-size:12px;font-weight:bold;}"
+            "QPushButton:hover{border-color:#ffd700;color:#ffe28a;}"
+            "QPushButton:checked{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            "stop:0 rgba(242,196,76,0.94),stop:1 rgba(182,126,22,0.94));"
+            "color:#181105;border-color:#fff0b3;}"
+        )
+        self.item_mode_single_btn = QPushButton("单件物品")
+        self.item_mode_single_btn.setCheckable(True)
+        self.item_mode_single_btn.setChecked(True)
+        self.item_mode_single_btn.setCursor(Qt.PointingHandCursor)
+        self.item_mode_single_btn.setStyleSheet(mode_style)
+        self.item_mode_single_btn.clicked.connect(lambda: self._switch_item_mode(0))
+
+        self.item_mode_set_btn = QPushButton("套装添加")
+        self.item_mode_set_btn.setCheckable(True)
+        self.item_mode_set_btn.setChecked(False)
+        self.item_mode_set_btn.setCursor(Qt.PointingHandCursor)
+        self.item_mode_set_btn.setStyleSheet(mode_style)
+        self.item_mode_set_btn.clicked.connect(lambda: self._switch_item_mode(1))
+
+        header.addWidget(self.item_mode_single_btn)
+        header.addWidget(self.item_mode_set_btn)
+
         self.result_count_lbl = QLabel("共 0 件物品")
         self.result_count_lbl.setObjectName("SubLabel")
-        header.addWidget(title)
         header.addStretch()
         header.addWidget(self.result_count_lbl)
         layout.addLayout(header)
+
+        # 中部：左侧（单件物品 / 套装添加 双模式堆栈）+ 右侧共享待发送队列
+        body = QHBoxLayout()
+        body.setSpacing(12)
+
+        self.item_view_stack = CompactStackedWidget()
+        self.item_view_stack.setStyleSheet("QStackedWidget{background:transparent;}")
+
+        # 视图 0：原有单件物品浏览与筛选
+        single_page = QWidget()
+        single_lay = QVBoxLayout(single_page)
+        single_lay.setContentsMargins(0, 0, 0, 0)
+        single_lay.setSpacing(10)
 
         # 物品分类快捷切换条
         self._group_pills = {}
@@ -896,7 +937,7 @@ class LauncherMainWindow(QMainWindow):
             pill_row.addWidget(pb)
             self._group_pills[gname] = pb
         pill_row.addStretch()
-        layout.addLayout(pill_row)
+        single_lay.addLayout(pill_row)
 
         # 筛选栏：关键词、物品分类、部位/细分、稀有度（仅真实稀有度）、目标职业、仅匹配职业、仅可发放、单次数量
         filter_card = QFrame()
@@ -963,11 +1004,7 @@ class LauncherMainWindow(QMainWindow):
         f_lay.addWidget(self.qty_spin, 0, 6)
         f_lay.addWidget(reset_btn, 1, 6)
 
-        layout.addWidget(filter_card)
-
-        # 中部：左侧物品网格 + 右侧已选添加队列
-        body = QHBoxLayout()
-        body.setSpacing(12)
+        single_lay.addWidget(filter_card)
 
         left_box = QVBoxLayout()
         scroll = QScrollArea()
@@ -1009,7 +1046,14 @@ class LauncherMainWindow(QMainWindow):
         page_bar.addWidget(self.next_btn)
         left_box.addLayout(page_bar)
 
-        body.addLayout(left_box, 3)
+        single_lay.addLayout(left_box, 1)
+        self.item_view_stack.addWidget(single_page)
+
+        # 视图 1：装备套装批量添加面板
+        self.equip_set_panel = self.build_equip_set_panel()
+        self.item_view_stack.addWidget(self.equip_set_panel)
+
+        body.addWidget(self.item_view_stack, 3)
 
         # 右侧添加队列
         right_card = QFrame()
@@ -1043,6 +1087,21 @@ class LauncherMainWindow(QMainWindow):
 
         layout.addLayout(body, 1)
         return page
+
+    def _switch_item_mode(self, mode_idx: int):
+        self.item_view_stack.setCurrentIndex(mode_idx)
+        self.item_mode_single_btn.setChecked(mode_idx == 0)
+        self.item_mode_set_btn.setChecked(mode_idx == 1)
+        if mode_idx == 1 and hasattr(self, "equip_set_panel"):
+            self.equip_set_panel.refresh(reset_page=False)
+        self.update_item_mode_count()
+
+    def update_item_mode_count(self):
+        if hasattr(self, "item_view_stack") and self.item_view_stack.currentIndex() == 1:
+            n = self.equip_set_panel.total_count() if hasattr(self, "equip_set_panel") else 0
+            self.result_count_lbl.setText(f"共 {n} 套匹配装备")
+        else:
+            self.result_count_lbl.setText(f"共 {len(self.filtered_items)} 件匹配物品")
 
     def _is_job_matched(self, item: GameItem, selected_job: str) -> bool:
         if selected_job == "全部职业":

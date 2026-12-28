@@ -1,8 +1,17 @@
 package main
 
 import (
+	"context"
+	"dfolan/internal/catalog"
+	"dfolan/internal/character"
 	"dfolan/internal/game/protocol"
+	"dfolan/internal/inventory"
+	"dfolan/internal/progression"
+	"dfolan/internal/quest"
+	"dfolan/internal/storage"
 	"encoding/binary"
+	"encoding/json"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -130,5 +139,132 @@ func TestQuestClearButtonWorldSessionFlows(t *testing.T) {
 	}
 	if !slices.Contains(done, 3672) || !slices.Contains(done, 3673) {
 		t.Fatalf("expected 3672 and 3673 in completed quests")
+	}
+}
+
+func TestCreatorClearQuestButtonEmitsAwakeningAndCollectionEntry(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join("..", "..", "configs", "us100")
+	qc, err := catalog.LoadQuests(filepath.Join(dir, "quests.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := catalog.LoadCharacters(filepath.Join(dir, "characters.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	learn, err := character.LoadLearningCatalog(filepath.Join(dir, "skills.generated.json"), qc.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progCat, err := catalog.LoadProgression(filepath.Join(dir, "progression.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expRules, err := progression.LoadRules(filepath.Join(dir, "rules.experience.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "creator_clear_ws.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	accID, err := store.DevelopmentAccount(ctx, "creator_ws_tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p10 := prof.Professions[10]
+	rawState, err := json.Marshal(character.State{
+		Level:           100,
+		Experience:      progCat.Thresholds[98],
+		Advancement:     0,
+		Awakening:       0,
+		SkillPoints:     [2]uint16{14670, 14670},
+		TechniquePoints: [2]uint16{51, 51},
+		Attributes:      p10.InitialAttributes,
+		InitialSkills:   p10.InitialSkills,
+		SourcePath:      p10.Path,
+		SourceSHA256:    p10.RawSHA256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawState, err = inventory.SaveBag(rawState, inventory.Bag{Version: "ordinary-bag-v1", Gold: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "Creator124",
+		Profession:    10,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = 13
+
+	charSvc := &character.Service{
+		Store:    store,
+		Catalog:  prof,
+		Rules:    character.Rules{MaxCharacters: 16, InitialLevel: 1},
+		Learning: learn,
+		V224:     true,
+	}
+	progSvc := &character.ProgressionService{Store: store, Catalog: progCat, Professions: prof, Rules: expRules}
+	qSvc := &quest.Service{Store: store, Catalog: qc, Professions: prof, Progression: progSvc, Learning: learn}
+	w := &worldSession{
+		role:        role,
+		level:       100,
+		account:     accID,
+		quests:      qSvc,
+		characters:  charSvc,
+		progression: progSvc,
+		channelCtx:  [2]byte{1, 20},
+	}
+
+	cleared, plan, err := w.clearQuestsByButton(protocol.CmdQuestClearByButton, 0, false)
+	if err != nil {
+		t.Fatalf("clearQuestsByButton(Creator 1449): %v", err)
+	}
+	if !slices.Contains(cleared, 3424) {
+		t.Fatalf("expected Creator 1A quest Q3424 cleared")
+	}
+	for _, want := range []struct {
+		kind byte
+		id   uint16
+	}{
+		{0, 291},
+		{0, 342},
+		{0, 19},
+		{0, 2},
+		{0, 33},
+		{0, 21},
+	} {
+		if !hasPacket(plan, want.kind, want.id) {
+			t.Fatalf("expected packet kind=%d id=%d in Creator clear plan", want.kind, want.id)
+		}
+	}
+
+	var after character.State
+	if err := json.Unmarshal(w.role.State, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Awakening != 1 {
+		t.Fatalf("expected w.role Awakening=1 after Q3424 clear, got %d", after.Awakening)
+	}
+
+	// Verify Adventure Club collection preserves Awakening 1..3 for Creator (10) & Dark Knight (9).
+	for _, job := range []byte{9, 10} {
+		for _, awk := range []byte{1, 2, 3} {
+			stRaw, _ := json.Marshal(character.State{Level: 100, Advancement: 0, Awakening: awk})
+			entry, ok := collectionEntry(storage.Character{ID: 100, Name: "Gaiden", Profession: job, State: stRaw})
+			if !ok || entry.Awakening != awk {
+				t.Fatalf("job=%d awk=%d collectionEntry=(%+v, %v), want Awakening=%d", job, awk, entry, ok, awk)
+			}
+		}
 	}
 }

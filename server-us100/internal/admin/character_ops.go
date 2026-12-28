@@ -25,11 +25,11 @@ type CharacterOp struct {
 	Action      string `json:"action"` // currency | level | advancement | bag | quest
 
 	// currency
-	CeraMode    string `json:"cera_mode,omitempty"`    // add | set
+	CeraMode    string `json:"cera_mode,omitempty"` // add | set
 	Cera        int64  `json:"cera,omitempty"`
 	MileageMode string `json:"mileage_mode,omitempty"` // add | set
 	Mileage     int64  `json:"mileage,omitempty"`
-	GoldMode    string `json:"gold_mode,omitempty"`    // add | set
+	GoldMode    string `json:"gold_mode,omitempty"` // add | set
 	Gold        int64  `json:"gold,omitempty"`
 
 	// contract / activity ops
@@ -983,9 +983,6 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 		initialAwak := state.Awakening
 		for _, rawID := range ids {
 			qid := uint16(rawID)
-			if doneMap[qid] {
-				continue
-			}
 			d := s.Quests.Catalog.Quests[uint32(qid)]
 			if !questIsEpic(d) || d.MinimumLevel > maxLv {
 				continue
@@ -1002,10 +999,16 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 						break
 					}
 				}
-				if conflicted {
+				if conflicted && !doneMap[qid] {
 					continue
 				}
 			} else if !questJobMatches(d, job) || !questGrowMatches(d, state.Advancement) {
+				continue
+			}
+			if doneMap[qid] {
+				if awak := questAwakeningReward(d); awak > state.Awakening {
+					state.Awakening = awak
+				}
 				continue
 			}
 			_, model, err := quest.InitialProgress(d)
@@ -1028,6 +1031,13 @@ func (s *Service) execQuest(atx *storage.AdminTx, role *storage.Character, op Ch
 			affected++
 		}
 		if state.Awakening != initialAwak {
+			if s.Characters != nil {
+				if state.Awakening >= 3 && !state.SPDiscountUnlocked {
+					character.ApplySPDiscountTransition(s.Characters.Learning, role.Profession, &state)
+				} else {
+					character.PruneIneligibleAwakeningSkills(s.Characters.Learning, role.Profession, &state)
+				}
+			}
 			merged, err := mergeCharacterState(role.State, state)
 			if err != nil {
 				return nil, nil, err

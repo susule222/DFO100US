@@ -19,6 +19,7 @@ from activity_page import ActivityCenterPage
 from ai_page import AICenterPage
 from character_page import CharacterPage
 from drop_page import DropConfigPage
+from equip_set_panel import EquipSetPanel
 from hp_page import GlobalHPPage
 from epic_data import read_cards
 from epic_ui import GameItem, LauncherMainWindow, STYLESHEET, pix
@@ -404,6 +405,8 @@ class EpicWindow(LauncherMainWindow):
             self.fitting.sync_sources()
         if hasattr(self,'drop_page'):
             self.drop_page.sync_sources()
+        if hasattr(self,'equip_set_panel'):
+            self.equip_set_panel.refresh(reset_page=False)
         if self.stack.currentIndex()==1:
             self._render_page()
         self._apply_lv100_artwork()
@@ -430,6 +433,8 @@ class EpicWindow(LauncherMainWindow):
             self.fitting.sync_sources()
         if hasattr(self,'drop_page'):
             self.drop_page.sync_sources()
+        if hasattr(self,'equip_set_panel'):
+            self.equip_set_panel.refresh(reset_page=False)
         self._refresh_resource_ui()
         if message:
             self.statusBar().showMessage(message)
@@ -952,6 +957,52 @@ class EpicWindow(LauncherMainWindow):
             self.delivery.setText('最近一笔 · '+msg);return
         self.delivery.setText('未找到原单或回执，请先查询记录，不要重复提交。')
 
+    def build_equip_set_panel(self):
+        return EquipSetPanel(
+            self,
+            on_queue_pieces=self._on_add_set_to_queue,
+            on_grant_pieces=self._on_grant_set_now,
+            get_qty=lambda: self.qty_spin.value() if hasattr(self,'qty_spin') else 1,
+        )
+
+    def _on_add_set_to_queue(self, set_name, pieces):
+        role=self.recipient.currentData()
+        if role is None:
+            raise ValueError('请先创建并选择接收角色。')
+        for item_id, name, _qty in pieces:
+            if not self.source.grantmode(item_id):
+                raise ValueError(f'套装部件「{name}」({item_id}) 不支持普通背包发放。')
+        target=self.recipient.currentText()
+        added=0
+        for item_id, name, qty in pieces:
+            self.added_queue.append((role, item_id, qty))
+            self.queue_list.addItem(f'{name} × {qty} → {target}')
+            added+=1
+        self.statusBar().showMessage(f'已将套装「{set_name}」共 {added} 件加入待发送队列。')
+
+    def _on_grant_set_now(self, set_name, pieces):
+        role=self.recipient.currentData()
+        if role is None:
+            raise ValueError('请先创建并选择接收角色。')
+        reason=self.reason.text().strip()
+        if not reason:
+            raise ValueError('请填写发放原因。')
+        for item_id, name, _qty in pieces:
+            if not self.source.grantmode(item_id):
+                raise ValueError(f'套装部件「{name}」({item_id}) 不支持普通背包发放。')
+        target=self.recipient.currentText()
+        if QMessageBox.question(
+            self, '确认整套发放',
+            f'将套装「{set_name}」共 {len(pieces)} 件装备直接发放给 {target}？\n每件独立提交入账（在线角色无需退出）。',
+        )!=QMessageBox.Yes:
+            return
+        submitted=0
+        for item_id, _name, qty in pieces:
+            self.last_grant=core.submit(role, item_id, qty, reason, self.source)
+            submitted+=1
+        self.refresh_delivery(core.gateway())
+        self.statusBar().showMessage(f'已提交套装「{set_name}」共 {submitted} 件发放请求；以网关入包回执为准。')
+
     def _on_add_item_to_queue(self,item):
         if not item.grantmode:raise ValueError('该源物品不支持普通背包发放。')
         role=self.recipient.currentData()
@@ -1059,7 +1110,10 @@ class EpicWindow(LauncherMainWindow):
 
     def switch_page(self,index):
         super().switch_page(index)
-        if index==1:self._render_page()
+        if index==1:
+            self._render_page()
+            if hasattr(self,'equip_set_panel'):
+                self.equip_set_panel.refresh(reset_page=False)
         if index==3:self.fitting.activate()
         if index==4:self.refresh_mods();self.font_panel.refresh()
         if index==5:self.character_page.activate()

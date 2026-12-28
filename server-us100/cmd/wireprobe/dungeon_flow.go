@@ -1134,6 +1134,7 @@ func (w *worldSession) leaveDungeon() ([]outboundPacket, error) {
 		}
 		if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
 			plan = append(plan, outboundPacket{"dungeon_return_awakening_skills_updated", 0, 19, skillsBody})
+			plan = appendDarkKnightCombos(plan, w.characters, w.role)
 		}
 	}
 	if partyPkts, perr := w.townPartyRestorePackets(); perr != nil {
@@ -1578,6 +1579,7 @@ func (w *worldSession) monsterDeathAt(p []byte, now time.Time) ([]outboundPacket
 			if w.characters != nil {
 				if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
 					plan = append(plan, outboundPacket{"monster_levelup_skills_updated", 0, 19, skillsBody})
+					plan = appendDarkKnightCombos(plan, w.characters, w.role)
 				}
 			}
 			plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)

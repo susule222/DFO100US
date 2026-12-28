@@ -150,6 +150,7 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 		if result.Receipt.Awakening > 0 || result.Receipt.SPDiscountUnlocked || result.Receipt.TP > 0 || experience[0] > previousLevel {
 			if skillsBody, serr := w.characters.EntrySkills(result.Role); serr == nil {
 				plan = append(plan, outboundPacket{"quest_awakening_skills_updated", 0, 19, skillsBody})
+				plan = appendDarkKnightCombos(plan, w.characters, result.Role)
 			}
 		}
 		if result.Receipt.Awakening > 0 || result.Receipt.ExpertJob > 0 {
@@ -471,10 +472,13 @@ func (w *worldSession) clearQuestsByButton(cmd uint16, targetQuestID uint16, inc
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cleared, err := w.quests.ClearEligibleQuests(ctx, w.role, targetQuestID, includeEpisode)
+	res, err := w.quests.ClearEligibleQuestsWithState(ctx, w.role, targetQuestID, includeEpisode)
 	if err != nil {
 		return nil, nil, err
 	}
+	res.Role.WireID = w.role.WireID
+	w.role = res.Role
+	cleared := res.Cleared
 	if len(cleared) > 0 {
 		if w.answeredQuests == nil {
 			w.answeredQuests = map[uint16]bool{}
@@ -520,6 +524,23 @@ func (w *worldSession) clearQuestsByButton(cmd uint16, targetQuestID uint16, inc
 		outboundPacket{"quest_triggers_updated", 0, 291, triggers},
 		outboundPacket{"completed_quests_updated", 0, 342, completed},
 	)
+	if w.characters != nil && (res.Awakening > 0 || res.SPDiscountUnlocked || res.TP > 0 || res.SlotExpansionMask != 0) {
+		if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
+			plan = append(plan, outboundPacket{"quest_awakening_skills_updated", 0, 19, skillsBody})
+			plan = appendDarkKnightCombos(plan, w.characters, w.role)
+		}
+		if res.Awakening > 0 {
+			if w.activeDungeon == nil && !w.selectingDungeon && w.role.WireID != 0 && w.role.WireID != 0xffff && w.role.Name != "" {
+				w.pendingAppearanceSync = false
+				if appearanceBody, aerr := w.characters.EntryBasicProbe(w.role, w.channelCtx); aerr == nil {
+					plan = append(plan, outboundPacket{"quest_awakening_appearance_updated", 0, 2, appearanceBody})
+				}
+			} else {
+				w.pendingAppearanceSync = true
+			}
+		}
+		plan = append(plan, w.levelUpStatusPackets()...)
+	}
 	plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	plan = append(plan, outboundPacket{"available_quests_updated", 0, 21, available})
 	return cleared, plan, nil

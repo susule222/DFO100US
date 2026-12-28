@@ -294,6 +294,7 @@ func (w *worldSession) partyBroadcastMonsterDeath(entity uint16, deathBody []byt
 						if m.characters != nil {
 							if skillsBody, serr := m.characters.EntrySkills(m.role); serr == nil {
 								pkts = append(pkts, outboundPacket{Name: "monster_levelup_skills_updated", Kind: 0, ID: 19, Payload: skillsBody})
+								pkts = appendDarkKnightCombos(pkts, m.characters, m.role)
 							}
 						}
 						pkts = append(pkts, m.onInteractiveEventLevelUp(time.Now())...)

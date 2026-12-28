@@ -168,6 +168,7 @@ func (w *worldSession) dungeonResult(p []byte) ([]outboundPacket, error) {
 		if w.characters != nil {
 			if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
 				plan = append(plan, outboundPacket{"clear_levelup_skills_updated", 0, 19, skillsBody})
+				plan = appendDarkKnightCombos(plan, w.characters, w.role)
 			}
 		}
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)

@@ -205,3 +205,120 @@ func TestClearEligibleQuestsTargetedAndFull(t *testing.T) {
 		}
 	}
 }
+
+func TestCreatorClearEligibleQuestsGrantsAwakening1AndReconciles(t *testing.T) {
+	dir := filepath.Join("..", "..", "configs", "us100")
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "creator_clear.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	qc, err := catalog.LoadQuests(filepath.Join(dir, "quests.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := catalog.LoadCharacters(filepath.Join(dir, "characters.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	learn, err := character.LoadLearningCatalog(filepath.Join(dir, "skills.generated.json"), qc.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progCat, err := catalog.LoadProgression(filepath.Join(dir, "progression.generated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expRules, err := progression.LoadRules(filepath.Join(dir, "rules.experience.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	progSvc := &character.ProgressionService{Store: store, Catalog: progCat, Professions: prof, Rules: expRules}
+	svc := &Service{Store: store, Catalog: qc, Professions: prof, Progression: progSvc, Learning: learn}
+
+	accID, err := store.DevelopmentAccount(ctx, "creator_clear_tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p10 := prof.Professions[10]
+	rawState, err := json.Marshal(character.State{
+		Level:         100,
+		Experience:    progCat.Thresholds[98],
+		Advancement:   0,
+		Awakening:     0,
+		SourceSHA256:  p10.RawSHA256,
+		Attributes:    p10.InitialAttributes,
+		InitialSkills: p10.InitialSkills,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawState, err = inventory.SaveBag(rawState, inventory.Bag{Version: "ordinary-bag-v1", Gold: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "Creator124",
+		Profession:    10,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Full clear on a fresh Lv.100 Creator clears Q3424 and grants Awakening = 1.
+	res, err := svc.ClearEligibleQuestsWithState(ctx, role, 0, false)
+	if err != nil {
+		t.Fatalf("ClearEligibleQuestsWithState: %v", err)
+	}
+	if !slices.Contains(res.Cleared, 3424) {
+		t.Fatalf("expected Creator 1A quest Q3424 cleared, cleared=%d", len(res.Cleared))
+	}
+	if res.Awakening != 1 {
+		t.Fatalf("expected granted Awakening=1, got %d", res.Awakening)
+	}
+	var after character.State
+	if err := json.Unmarshal(res.Role.State, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Awakening != 1 {
+		t.Fatalf("expected persisted Awakening=1, got %d", after.Awakening)
+	}
+
+	// 2. Simulate legacy broken save (Q3424 already completed, Awakening reset to 0).
+	role2, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     accID,
+		Name:          "CreatorLegacy",
+		Profession:    10,
+		ConfigVersion: qc.Source.Checksum,
+		State:         rawState,
+	}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ForceCompleteQuests(ctx, accID, role2.ID, []storage.ForceCompleteQuestSpec{{ID: 3424, Model: SingleClearMap}}, qc.Source.Checksum); err != nil {
+		t.Fatal(err)
+	}
+	healed, changed, err := svc.ReconcileCompletedRewards(ctx, role2)
+	if err != nil {
+		t.Fatalf("ReconcileCompletedRewards: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected ReconcileCompletedRewards to heal legacy Creator Awakening=0 -> 1")
+	}
+	var healedSt character.State
+	if err := json.Unmarshal(healed.State, &healedSt); err != nil {
+		t.Fatal(err)
+	}
+	if healedSt.Awakening != 1 {
+		t.Fatalf("expected healed Awakening=1, got %d", healedSt.Awakening)
+	}
+	// Running again must be a no-op (idempotent).
+	if _, changedAgain, err := svc.ReconcileCompletedRewards(ctx, healed); err != nil || changedAgain {
+		t.Fatalf("expected idempotent reconcile, got changed=%v err=%v", changedAgain, err)
+	}
+}

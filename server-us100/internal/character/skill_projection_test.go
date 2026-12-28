@@ -23,8 +23,13 @@ func TestNewActiveSkillsUseFreeShortcutsWithoutOverwritingPlayerBindings(t *test
 		var active, passive uint16
 		for id, d := range l.index[job] {
 			if d.Active() {
-				active = id
-			} else {
+				if job == DarkKnightProfession && IsDarkKnightComboSlotSkill(id) {
+					continue
+				}
+				if active == 0 || id < active {
+					active = id
+				}
+			} else if passive == 0 || id < passive {
 				passive = id
 			}
 		}

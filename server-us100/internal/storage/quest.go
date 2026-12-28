@@ -254,12 +254,22 @@ type ForceCompleteQuestSpec struct {
 // transaction, skipping entries that are already completed or duplicated.
 // Returns the quest IDs that transitioned to completed.
 func (s *Store) ForceCompleteQuests(ctx context.Context, account, characterID int64, specs []ForceCompleteQuestSpec, version string) ([]uint16, error) {
-	if len(specs) == 0 {
-		return nil, nil
+	completed, _, err := s.ForceCompleteQuestsWithState(ctx, account, characterID, specs, version, nil)
+	return completed, err
+}
+
+// ForceCompleteQuestsWithState marks each specified quest completed and
+// optionally updates the character's JSON state atomically in one transaction.
+// When specs is empty and updateState is non-nil, only the state update runs.
+func (s *Store) ForceCompleteQuestsWithState(ctx context.Context, account, characterID int64, specs []ForceCompleteQuestSpec, version string, updateState func(current Character) (json.RawMessage, error)) ([]uint16, Character, error) {
+	if len(specs) == 0 && updateState == nil {
+		return nil, Character{}, nil
 	}
 	var completed []uint16
+	var outRole Character
 	err := s.db.Mutate(func(tx *db100.Tx) error {
-		if _, ok, e := charRowTx(tx, account, characterID, false); e != nil {
+		crow, ok, e := charRowTx(tx, account, characterID, true)
+		if e != nil {
 			return e
 		} else if !ok {
 			return ErrNoRows
@@ -299,9 +309,30 @@ func (s *Store) ForceCompleteQuests(ctx context.Context, account, characterID in
 			}
 			completed = append(completed, spec.ID)
 		}
+		role, e := crow.character()
+		if e != nil {
+			return e
+		}
+		if updateState != nil {
+			newState, e := updateState(role)
+			if e != nil {
+				return e
+			}
+			if len(newState) > 0 {
+				if !json.Valid(newState) {
+					return errors.New("invalid updated character state")
+				}
+				crow.State = newState
+				if e := tx.Put("characters", idKey(crow.ID), crow); e != nil {
+					return e
+				}
+				role.State = newState
+			}
+		}
+		outRole = role
 		return nil
 	})
-	return completed, err
+	return completed, outRole, err
 }
 
 // DeleteCharacterQuests removes the specified quest rows (accepted or completed)

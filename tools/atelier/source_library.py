@@ -268,3 +268,81 @@ class SourceLibrary:
             args+[page_size,page*page_size],
         ).fetchall()
         return rows,page,total
+    def has_equip_sets(self):
+        return self.db.execute(
+            "select 1 from sqlite_master where type='table' and name='equip_set' limit 1"
+        ).fetchone() is not None
+    def equip_set_kinds(self):
+        if not self.has_equip_sets():
+            return []
+        order=('防具套装','首饰套装','特殊装备套装','混搭/综合套装','异界套装','武器套装')
+        present={r[0] for r in self.db.execute('select distinct set_kind from equip_set')}
+        out=[k for k in order if k in present]
+        out.extend(sorted(present - set(out)))
+        return out
+    def equip_set_rarities(self):
+        if not self.has_equip_sets():
+            return []
+        present={r[0] for r in self.db.execute('select distinct rar from equip_set')}
+        if any(r[0] for r in self.db.execute('select distinct has_mythic from equip_set')):
+            present.add('神话')
+            present.add('史诗')
+        return [r for r in reversed(RARITY_ORDER) if r in present]
+    def equip_sets(self,kw='',set_kind='全部套装',rar='全部稀有度',level_band='全部等级',job='全部职业',page=0,page_size=12):
+        if not self.has_equip_sets():
+            return [],0,0
+        pred=[];args=[]
+        if set_kind and set_kind!='全部套装':
+            pred.append('set_kind=?');args.append(set_kind)
+        if rar and rar!='全部稀有度':
+            if rar=='神话':
+                pred.append("(has_mythic=1 or rar='神话')")
+            elif rar=='史诗':
+                pred.append("(rar='史诗' or has_mythic=1)")
+            else:
+                pred.append('rar=?');args.append(rar)
+        if level_band=='100级':
+            pred.append('min_lv>=100')
+        elif level_band=='95级':
+            pred.append('min_lv>=95 and min_lv<100')
+        elif level_band=='90级':
+            pred.append('min_lv>=90 and min_lv<95')
+        elif level_band=='85级':
+            pred.append('min_lv>=85 and min_lv<90')
+        elif level_band=='80级及以下':
+            pred.append('min_lv<85')
+        if job and job!='全部职业':
+            tok=next((k for k,v in JOBS_BY_TOKEN.items() if v==job),None)
+            if tok:
+                pred.append("(instr(jobs,'[all]') or instr('|'||jobs||'|',?))")
+                args.append('|'+tok+'|')
+        if kw and kw.strip():
+            pred.append('instr(search_text,?)')
+            args.append(kw.strip().casefold())
+        where=(' where '+' and '.join(pred)) if pred else ''
+        total=self.db.execute('select count(*) from equip_set'+where,args).fetchone()[0]
+        page=max(0,min(page,(max(1,total)-1)//page_size))
+        rows=self.db.execute(
+            'select id,psi,name,set_kind,rar,has_mythic,min_lv,piece_count,materials,jobs,img,frame,items_json '
+            'from equip_set'+where+' order by rank,id limit ? offset ?',
+            [*args,page_size,page*page_size],
+        ).fetchall()
+        out=[]
+        for r in rows:
+            payload=json.loads(r['items_json']) if r['items_json'] else {'default_material':'default','variants':{}}
+            out.append({
+                'id': r['id'],
+                'psi': r['psi'],
+                'name': ' '.join((r['name'] or '').split()),
+                'set_kind': r['set_kind'],
+                'rar': r['rar'],
+                'has_mythic': bool(r['has_mythic']),
+                'min_lv': r['min_lv'],
+                'piece_count': r['piece_count'],
+                'materials': [m for m in (r['materials'] or '').split('|') if m],
+                'jobs': [JOBS_BY_TOKEN.get(j,j) for j in (r['jobs'] or '').split('|') if j],
+                'icon': reference(r['img'], r['frame']),
+                'default_material': payload.get('default_material', 'default'),
+                'variants': payload.get('variants', {}),
+            })
+        return out,page,total

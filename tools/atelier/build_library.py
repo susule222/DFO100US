@@ -106,13 +106,30 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
     CREATE TABLE item(g TEXT,id INTEGER,name TEXT,alias TEXT,path TEXT,cat TEXT,rar TEXT,jobs TEXT,img TEXT,frame INTEGER,
                       grantmode INTEGER,rank INTEGER,slot TEXT,visual TEXT, PRIMARY KEY(g,id));
     CREATE TABLE wardrobe(job TEXT,mode TEXT,slot TEXT,g TEXT,id INTEGER);
+    CREATE TABLE equip_set(
+        id TEXT PRIMARY KEY,
+        psi INTEGER,
+        name TEXT,
+        set_kind TEXT,
+        rar TEXT,
+        has_mythic INTEGER,
+        min_lv INTEGER,
+        piece_count INTEGER,
+        materials TEXT,
+        jobs TEXT,
+        img TEXT,
+        frame INTEGER,
+        items_json TEXT,
+        search_text TEXT,
+        rank INTEGER
+    );
     CREATE TABLE meta(k TEXT PRIMARY KEY,v TEXT);
     """)
     db.execute('insert into meta values (?,?)',('poses',dump(header['poses'])))
     db.execute('insert into meta values (?,?)',('source',header['source']))
     if pvf_meta:
         db.execute('insert into meta values (?,?)',('pvf_meta',dump(pvf_meta)))
-    pkg_map={};pkg_meta={};avatars={};extra=0;ns=0;counts={}
+    pkg_map={};pkg_meta={};avatars={};gear_equip={};extra=0;ns=0;counts={}
     partset_names=header.get('partsets') or {}
     with (dest/'equipment.json').open('w',encoding='utf8') as out,gzip.open(raw,'rt',encoding='utf8') as src:
         next(src);out.write('{"source":'+dump(gear['source'])+',"rows":[')
@@ -182,6 +199,29 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
             if g=='stackable' and (r.get('Display') or r.get('Booster') or r.get('Package')):
                 pkg_map[i]=(r.get('Display') or [], r.get('Booster') or [], r.get('Package') or [], r.get('SuitableJobs') or [])
                 pkg_meta[i]=(name, rarity_num)
+            if g=='equipment' and not slot and mode>0:
+                r_set=r.get('Set') or []
+                r_master=int(r.get('SetMaster') or 0)
+                r_set_items=r.get('SetItems') or []
+                r_set_name=(r.get('SetName') or '').strip()
+                if r_set or r_master or r_set_items or r_set_name:
+                    fields=r.get('Fields') or {}
+                    min_lv=int(r.get('MinLevel') or 0)
+                    if not min_lv:
+                        lv_toks=fields.get('[minimum level]') or []
+                        if lv_toks and lv_toks[0].get('type')==0:
+                            min_lv=int(lv_toks[0].get('value') or 0)
+                    attach_toks=fields.get('[attach type]') or []
+                    is_sealing=any(str(t.get('text','')).lower()=='[sealing]' for t in attach_toks)
+                    non_drop=_is_non_drop_equipment(r, vals, name, nameless)
+                    gear_equip[i]=dict(
+                        id=i, name=name, cat=cat, kind=k, rar=rarity, rar_num=rarity_num,
+                        min_lv=min_lv, jobs=jobs, img=r['Img'], frame=r['Frame'], path=path,
+                        non_drop=non_drop, is_sealing=is_sealing,
+                        part_sets=[int(x) for x in r_set if int(x)>0],
+                        set_name=r_set_name, set_master=r_master,
+                        set_items=[int(x) for x in r_set_items if int(x)>0],
+                    )
             rank=(0 if mode==1 else 10 if mode==2 else 20)+{'神话':0,'史诗':1,'传说':2,'神器':3,'稀有':4,'高级':5}.get(rarity,6)
             db.execute('insert into item values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(g,i,name,' '.join(dict.fromkeys(vals)),path,cat,rarity,
                       '|'.join(jobs),r['Img'],r['Frame'],mode,rank,slot,visual))
@@ -572,11 +612,242 @@ def build_from_jsonl(raw_path=None, pvf_meta=None, activate=True):
         )
     db.executemany('insert into wardrobe values(?,?,?,?,?)', wardrobe_set_rows)
     sets = len({(grp, sid) for _j, _m, _sl, grp, sid in wardrobe_set_rows})
-    db.executescript('CREATE INDEX page ON item(rank,id,g);CREATE INDEX byid ON item(id,grantmode);CREATE INDEX category ON item(cat,rank,id);CREATE INDEX outfit ON wardrobe(job,mode,slot,id);ANALYZE;')
+
+    # 4. Build deduplicated combat equipment sets (equip_set table) for batch granting
+    ARMOR_MAT_MAP = {
+        'cloth': '布甲', 'leather': '皮甲', 'larmor': '轻甲', 'light': '轻甲',
+        'lightarmor': '轻甲', 'harmor': '重甲', 'heavy': '重甲', 'heavyarmor': '重甲', 'plate': '板甲',
+    }
+    MAT_ORDER = ('布甲', '皮甲', '轻甲', '重甲', '板甲')
+    SLOT_ORDER = {
+        '武器': 0, '防具-头肩': 1, '防具-上衣': 2, '防具-下装': 3, '防具-腰带': 4, '防具-鞋子': 5,
+        '首饰-手镯': 6, '首饰-项链': 7, '首饰-戒指': 8,
+        '特殊装备-辅助装备': 9, '特殊装备-魔法石': 10, '特殊装备-耳环': 11,
+        '称号': 12, '护石': 13,
+    }
+    SET_RAR_RANK = {'神话': 0, '史诗': 1, '传说': 2, '勇者': 3, '神器': 4, '稀有': 5, '高级': 6, '普通': 7}
+
+    def detect_armor_mat(item_info: dict) -> str:
+        if not item_info['cat'].startswith('防具-'):
+            return ''
+        parts = item_info['path'].lower().replace('\\', '/').split('/')
+        for p in parts:
+            if p in ARMOR_MAT_MAP:
+                return ARMOR_MAT_MAP[p]
+        return ''
+
+    def gear_is_old(item_info: dict) -> bool:
+        nm = (item_info['name'] or '').strip()
+        return nm.startswith('(旧)') or nm.startswith('[旧]') or nm.lower().startswith('(old)') or '/old/' in item_info['path'].lower()
+
+    def build_set_row(set_id: str, psi_val: int, members: list[dict], source_name: str = ''):
+        if len(members) < 2:
+            return None
+        dedup = {}
+        # Pick the single cleanest canonical item per (material_bucket, slot_cat, is_mythic)
+        ordered = sorted(
+            members,
+            key=lambda m: (
+                bool(m['non_drop']),
+                bool(m['is_sealing']),
+                gear_is_old(m),
+                is_placeholder_name(m['name']),
+                m['id'],
+            ),
+        )
+        for m in ordered:
+            mat = detect_armor_mat(m)
+            is_myth = 1 if m['rar_num'] == 7 else 0
+            key = (mat, m['cat'], is_myth)
+            if key not in dedup:
+                dedup[key] = dict(
+                    id=m['id'], name=m['name'], cat=m['cat'], rar=m['rar'],
+                    img=m['img'], frame=m['frame'], is_mythic=bool(is_myth),
+                    _min_lv=m['min_lv'], _jobs=m['jobs'], _rar_num=m['rar_num'],
+                    _set_name=m['set_name'], _mat=mat,
+                )
+        mat_list = [mt for mt in MAT_ORDER if any(k[0] == mt for k in dedup)]
+        shared_entries = [v for k, v in dedup.items() if k[0] == '']
+        variants = {}
+        if mat_list:
+            default_mat = '板甲' if '板甲' in mat_list else mat_list[0]
+            for mt in mat_list:
+                mat_entries = [v for k, v in dedup.items() if k[0] == mt]
+                combined = mat_entries + shared_entries
+                combined.sort(key=lambda x: (SLOT_ORDER.get(x['cat'], 99), int(x['is_mythic']), x['id']))
+                variants[mt] = combined
+        else:
+            default_mat = 'default'
+            combined = sorted(shared_entries, key=lambda x: (SLOT_ORDER.get(x['cat'], 99), int(x['is_mythic']), x['id']))
+            variants['default'] = combined
+
+        def_list = variants[default_mat]
+        def_slots = {x['cat'] for x in def_list}
+        if len(def_slots) < 2:
+            return None
+
+        # Strip placeholder/nameless sets where no piece has a real name
+        real_piece_names = [x['name'] for x in def_list if not is_placeholder_name(x['name'])]
+        if not real_piece_names:
+            return None
+
+        # Resolve display name
+        sname = (source_name or '').strip()
+        if not sname and psi_val > 0:
+            sname = partset_names.get(str(psi_val), '').strip()
+        if not sname:
+            for x in def_list:
+                if x['_set_name'] and not is_placeholder_name(x['_set_name']):
+                    sname = x['_set_name'].strip()
+                    break
+        if not sname:
+            cleaned = [clean_piece_prefix(n) for n in real_piece_names]
+            cleaned = [c for c in cleaned if len(c) >= 2]
+            if len(cleaned) >= 2:
+                pref = cleaned[0]
+                for c in cleaned[1:]:
+                    idx_k = 0
+                    while idx_k < len(pref) and idx_k < len(c) and pref[idx_k] == c[idx_k]:
+                        idx_k += 1
+                    pref = pref[:idx_k]
+                pref = pref.strip(' -·_[]()（）的之:')
+                if len(pref) >= 2:
+                    sname = pref + ' 套装'
+        if not sname:
+            sname = f'装备套装 #{psi_val}' if psi_val > 0 else f'装备套装 {set_id}'
+
+        has_mythic = int(any(x['is_mythic'] for plist in variants.values() for x in plist))
+        non_myth_rars = [x['_rar_num'] for x in def_list if not x['is_mythic'] and x['_rar_num'] >= 0]
+        base_rar_num = max(non_myth_rars) if non_myth_rars else max(x['_rar_num'] for x in def_list)
+        base_rar = RARITIES.get(base_rar_num, '普通')
+        top_rar = '神话' if has_mythic else base_rar
+
+        if base_rar == '勇者':
+            set_kind = '异界套装'
+        elif all(sl.startswith('防具-') for sl in def_slots):
+            set_kind = '防具套装'
+        elif all(sl.startswith('首饰-') for sl in def_slots):
+            set_kind = '首饰套装'
+        elif all(sl.startswith('特殊装备-') for sl in def_slots):
+            set_kind = '特殊装备套装'
+        elif all(sl == '武器' for sl in def_slots):
+            set_kind = '武器套装'
+        else:
+            set_kind = '混搭/综合套装'
+
+        lvs = [x['_min_lv'] for x in def_list if x['_min_lv'] > 0]
+        if 100 in lvs:
+            min_lv = 100
+        elif lvs:
+            min_lv = max(lvs)
+        else:
+            min_lv = 0
+
+        # Jobs: if any piece allows [all] or has no job restriction, mark [all]
+        job_set = set()
+        all_ok = False
+        for x in def_list:
+            jlist = x['_jobs']
+            if not jlist or '[all]' in jlist:
+                all_ok = True
+                break
+            job_set.update(jlist)
+        jobs_str = '[all]' if all_ok else '|'.join(sorted(job_set))
+
+        # Representative icon (prefer coat -> shoulder -> weapon -> wrist -> first item)
+        rep = None
+        for prefer_cat in ('防具-上衣', '防具-头肩', '武器', '首饰-手镯', '特殊装备-辅助装备'):
+            cands = [x for x in def_list if x['cat'] == prefer_cat]
+            if cands:
+                cands.sort(key=lambda x: (not x['is_mythic'], x['id']))
+                rep = cands[0]
+                break
+        if rep is None:
+            rep = def_list[0]
+
+        search_tokens = [set_id.lower(), sname.lower()]
+        if psi_val > 0:
+            search_tokens.append(str(psi_val))
+        clean_variants = {}
+        for vk, vlist in variants.items():
+            out_list = []
+            for x in vlist:
+                search_tokens.append(str(x['id']))
+                search_tokens.append((x['name'] or '').lower())
+                out_list.append(dict(
+                    id=x['id'], name=x['name'], cat=x['cat'], rar=x['rar'],
+                    img=x['img'], frame=x['frame'], is_mythic=x['is_mythic'],
+                ))
+            clean_variants[vk] = out_list
+
+        rar_idx = SET_RAR_RANK.get(top_rar, 8)
+        rank_val = (
+            (0 if min_lv >= 100 else 10_000_000)
+            + (0 if has_mythic else 2_000_000)
+            + rar_idx * 200_000
+            + max(0, 200 - min_lv) * 500
+            + max(0, 50 - len(def_slots)) * 5
+        )
+        items_payload = dict(default_material=default_mat, variants=clean_variants)
+        return (
+            set_id, psi_val, sname, set_kind, top_rar, has_mythic, min_lv,
+            len(def_slots), '|'.join(mat_list), jobs_str, rep['img'], rep['frame'],
+            dump(items_payload), ' '.join(dict.fromkeys(t for t in search_tokens if t)), rank_val,
+        )
+
+    psi_groups = defaultdict(list)
+    for info in gear_equip.values():
+        for psi in info['part_sets']:
+            psi_groups[psi].append(info)
+
+    covered_ids = set()
+    equip_set_rows = []
+    for psi in sorted(psi_groups.keys()):
+        members = psi_groups[psi]
+        row_data = build_set_row(f'psi:{psi}', psi, members)
+        if row_data is not None:
+            equip_set_rows.append(row_data)
+            for m in members:
+                covered_ids.add(m['id'])
+
+    # Source B: [set item master] / [set item] for any set not covered by multi-piece PSI
+    master_groups = defaultdict(dict)
+    for info in gear_equip.values():
+        if info['id'] in covered_ids:
+            continue
+        if info['set_master'] > 0:
+            master_groups[info['set_master']][info['id']] = info
+            if info['set_master'] in gear_equip:
+                master_groups[info['set_master']][info['set_master']] = gear_equip[info['set_master']]
+        if info['set_items']:
+            master_groups[info['id']][info['id']] = info
+            for sid in info['set_items']:
+                if sid in gear_equip:
+                    master_groups[info['id']][sid] = gear_equip[sid]
+    for mid in sorted(master_groups.keys()):
+        members = list(master_groups[mid].values())
+        row_data = build_set_row(f'master:{mid}', 0, members)
+        if row_data is not None:
+            equip_set_rows.append(row_data)
+
+    if equip_set_rows:
+        db.executemany(
+            'insert into equip_set values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            equip_set_rows,
+        )
+    db.executescript(
+        'CREATE INDEX page ON item(rank,id,g);'
+        'CREATE INDEX byid ON item(id,grantmode);'
+        'CREATE INDEX category ON item(cat,rank,id);'
+        'CREATE INDEX outfit ON wardrobe(job,mode,slot,id);'
+        'CREATE INDEX equip_set_rank ON equip_set(rank,id);'
+        'CREATE INDEX equip_set_kind ON equip_set(set_kind,rank,id);'
+        'ANALYZE;'
+    )
     db.commit();db.close()
     (dest/'loot.json').write_text(dump(loot),encoding='utf8')
     if rt.inputs()!=baseline:raise RuntimeError('基础目录在导入期间发生变化，未切换')
-    meta=dict(generation=generation,source=header['source'],inputs=baseline,counts=counts,sets=sets,extra_gear=extra,extra_stackable=ns)
+    meta=dict(generation=generation,source=header['source'],inputs=baseline,counts=counts,sets=sets,equip_sets=len(equip_set_rows),extra_gear=extra,extra_stackable=ns)
     if pvf_meta:
         meta['pvf']=dict(pvf_meta)
     if activate:

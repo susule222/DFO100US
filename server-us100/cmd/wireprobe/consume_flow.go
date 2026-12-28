@@ -892,6 +892,7 @@ func (w *worldSession) useLevelUpTicket(p, rawFrame []byte) ([]outboundPacket, e
 	}
 	if skillsBody, serr := w.characters.EntrySkills(saved); serr == nil {
 		plan = append(plan, outboundPacket{"levelup_ticket_skills_updated", 0, 19, skillsBody})
+		plan = appendDarkKnightCombos(plan, w.characters, saved)
 	}
 	if w.quests != nil {
 		if availBody, qerr := w.availableQuestPayload(ctx); qerr == nil {
@@ -1129,6 +1130,7 @@ func (w *worldSession) useIncreaseStatusItem(p, rawFrame []byte) ([]outboundPack
 	if w.level > prevLevel || rec.NewLevel > rec.OldLevel {
 		if skillsBody, serr := w.characters.EntrySkills(saved); serr == nil {
 			plan = append(plan, outboundPacket{"increase_status_skills_updated", 0, 19, skillsBody})
+			plan = appendDarkKnightCombos(plan, w.characters, saved)
 		}
 		if w.quests != nil {
 			if availBody, qerr := w.availableQuestPayload(ctx); qerr == nil {

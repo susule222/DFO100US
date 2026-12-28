@@ -2290,6 +2290,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			if w.characters != nil {
 				if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
 					plan = append(plan, outboundPacket{Name: "adventure_capsule_skills_updated", Kind: 0, ID: 19, Payload: skillsBody})
+					plan = appendDarkKnightCombos(plan, w.characters, w.role)
 				}
 			}
 			if availBody, qerr := w.availableQuestPayload(ctx); qerr == nil {

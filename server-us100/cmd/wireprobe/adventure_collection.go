@@ -38,7 +38,7 @@ func collectionEntry(ch storage.Character) (protocol.AdventureCollectionEntry, b
 	c := normalizeCollectionClass(protocol.AdventureCollectionClass{Job: ch.Profession, Grow: st.Advancement})
 	lv := max(uint32(st.Level), 1)
 	awakening := st.Awakening
-	if awakening > 3 || c.Grow == 0 {
+	if awakening > 3 || (c.Grow == 0 && character.MaxAdvancement(c.Job) > 0) {
 		awakening = 0
 	}
 	return protocol.AdventureCollectionEntry{

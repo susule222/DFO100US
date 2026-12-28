@@ -13,20 +13,20 @@ import (
 )
 
 type FinishReceipt struct {
-	Quest             uint16                   `json:"quest"`
-	Experience        uint32                   `json:"experience"`
-	Gold              uint32                   `json:"gold,omitempty"`
+	Quest              uint16                   `json:"quest"`
+	Experience         uint32                   `json:"experience"`
+	Gold               uint32                   `json:"gold,omitempty"`
 	Awakening          byte                     `json:"awakening,omitempty"`
 	SPDiscountUnlocked bool                     `json:"sp_discount_unlocked,omitempty"`
 	TP                 uint16                   `json:"tp,omitempty"`
-	ExpertJob         byte                     `json:"expert_job,omitempty"`
-	SlotExpansionMask byte                     `json:"slot_expansion_mask,omitempty"`
-	Source            string                   `json:"source"`
-	Model             string                   `json:"model"`
-	Items             []inventory.AwardReceipt `json:"items,omitempty"`
-	DNLConsumed       []ItemNeed               `json:"dnl_consumed,omitempty"`
-	DNLAwards         []ItemNeed               `json:"dnl_awards,omitempty"`
-	Consumed          bool                     `json:"consumed,omitempty"`
+	ExpertJob          byte                     `json:"expert_job,omitempty"`
+	SlotExpansionMask  byte                     `json:"slot_expansion_mask,omitempty"`
+	Source             string                   `json:"source"`
+	Model              string                   `json:"model"`
+	Items              []inventory.AwardReceipt `json:"items,omitempty"`
+	DNLConsumed        []ItemNeed               `json:"dnl_consumed,omitempty"`
+	DNLAwards          []ItemNeed               `json:"dnl_awards,omitempty"`
+	Consumed           bool                     `json:"consumed,omitempty"`
 }
 type FinishResult struct {
 	Role    storage.Character
@@ -232,7 +232,7 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 				doc["awakening"] = rawAwak
 				grantedAwakening = awakeningReward
 			}
-			if unlockSPDiscount {
+			if unlockSPDiscount || awakeningReward > state.Awakening {
 				var nextSt character.State
 				if e := json.Unmarshal(saved.State, &nextSt); e != nil {
 					return nil, nil, nil, e
@@ -240,20 +240,32 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 				if awakeningReward > nextSt.Awakening {
 					nextSt.Awakening = awakeningReward
 				}
-				if character.ApplySPDiscountTransition(s.Learning, current.Profession, &nextSt) {
+				skillsChanged := false
+				if unlockSPDiscount && character.ApplySPDiscountTransition(s.Learning, current.Profession, &nextSt) {
 					doc["sp_discount_unlocked"] = json.RawMessage("true")
+					grantedSPDiscount = true
+					skillsChanged = true
+				} else if awakeningReward > state.Awakening && character.PruneIneligibleAwakeningSkills(s.Learning, current.Profession, &nextSt) {
+					skillsChanged = true
+				}
+				if skillsChanged {
 					if rawSP, e := json.Marshal(nextSt.SkillPoints); e == nil {
 						doc["skill_points"] = rawSP
 					}
+					if rawTP, e := json.Marshal(nextSt.TechniquePoints); e == nil {
+						doc["technique_points"] = rawTP
+					}
 					if rawLS, e := json.Marshal(nextSt.LearnedSkills); e == nil {
 						doc["learned_skills"] = rawLS
+					}
+					if rawSS, e := json.Marshal(nextSt.SkillSlots); e == nil {
+						doc["skill_slots"] = rawSS
 					}
 					if nextSt.TacticianRanks == nil {
 						delete(doc, "tactician_paid_ranks")
 					} else if rawTR, e := json.Marshal(nextSt.TacticianRanks); e == nil {
 						doc["tactician_paid_ranks"] = rawTR
 					}
-					grantedSPDiscount = true
 				}
 			}
 			if expertJobReward > 0 && expertJobReward != state.ExpertJob {

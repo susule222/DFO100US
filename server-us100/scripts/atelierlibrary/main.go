@@ -44,6 +44,9 @@ type row struct {
 	ID                                        uint32
 	Group, Path, Name, DisplayName, Kind, Img string
 	Rarity, Frame, Grade, EffectSet, Color    int32
+	MinLevel                                  int32             `json:",omitempty"`
+	SetMaster                                 uint32            `json:",omitempty"`
+	SetItems                                  []uint32          `json:",omitempty"`
 	SetName                                   string            `json:",omitempty"`
 	Jobs                                      []string          `json:",omitempty"`
 	SuitableJobs                              []string          `json:",omitempty"`
@@ -355,6 +358,22 @@ func main() {
 					if rr.Grade < 0 && v[0].Type == 0 {
 						rr.Grade = v[0].Value
 					}
+				case "[minimum level]":
+					if isEquip && rr.MinLevel == 0 && v[0].Type == 0 && v[0].Value > 0 {
+						rr.MinLevel = v[0].Value
+					}
+				case "[set item master]":
+					if isEquip && rr.SetMaster == 0 && v[0].Type == 0 && v[0].Value > 0 {
+						rr.SetMaster = uint32(v[0].Value)
+					}
+				case "[set item]":
+					if isEquip {
+						for _, t := range v {
+							if t.Type == 0 && t.Value > 0 {
+								rr.SetItems = append(rr.SetItems, uint32(t.Value))
+							}
+						}
+					}
 				case "[effect part set index]":
 					if isEquip && rr.EffectSet == 0 && v[0].Type == 0 && v[0].Value > 0 {
 						rr.EffectSet = v[0].Value
@@ -490,9 +509,7 @@ func main() {
 			}
 			if !avatar {
 				rr.Layers = nil
-				rr.Set = nil
 				rr.EffectSet = 0
-				rr.SetName = ""
 			}
 			if rr.Kind == "[skin avatar]" {
 				for _, v := range variants {
