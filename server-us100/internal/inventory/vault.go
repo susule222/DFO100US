@@ -200,12 +200,13 @@ func vaultItemFromEquipment(slot uint16, eq BagEquipment) VaultItem {
 
 func vaultItemFromStack(slot uint16, it BagItem) VaultItem {
 	return VaultItem{
-		Slot:       slot,
-		Template:   it.Template,
-		Amount:     it.Amount,
-		SortLocked: it.SortLocked,
-		ItemLock:   it.ItemLock,
-		UnlockAt:   it.UnlockAt,
+		Slot:           slot,
+		Template:       it.Template,
+		Amount:         it.Amount,
+		EnchantUpgrade: it.Upgrade,
+		SortLocked:     it.SortLocked,
+		ItemLock:       it.ItemLock,
+		UnlockAt:       it.UnlockAt,
 	}
 }
 
@@ -214,6 +215,7 @@ func (v VaultItem) toBagItem(slot uint16) BagItem {
 		Slot:       slot,
 		Template:   v.Template,
 		Amount:     v.Amount,
+		Upgrade:    v.EnchantUpgrade,
 		SortLocked: v.SortLocked,
 		ItemLock:   v.ItemLock,
 		UnlockAt:   v.UnlockAt,
@@ -256,6 +258,9 @@ func VaultItemRow(it VaultItem) [protocol.CurrentItemRecordSize]byte {
 		return EquipmentRow(it.toBagEquipment(it.Slot))
 	}
 	row := protocol.OrdinaryItem(it.Slot, it.Template, it.Amount)
+	if it.EnchantUpgrade > 0 {
+		row[protocol.EnchantUpgradeRowOffset] = it.EnchantUpgrade
+	}
 	if it.SortLocked {
 		row[protocol.ItemSortLockOffset] = 1
 	}
@@ -478,11 +483,7 @@ func space0RowAt(b Bag, slot uint16) [protocol.CurrentItemRecordSize]byte {
 	}
 	for _, it := range b.Items {
 		if it.Slot == slot {
-			row := protocol.OrdinaryItem(it.Slot, it.Template, it.Amount)
-			if it.SortLocked {
-				row[protocol.ItemSortLockOffset] = 1
-			}
-			return row
+			return BagItemRow(it)
 		}
 	}
 	return protocol.EmptySlotItem(slot)
@@ -694,7 +695,7 @@ func (s *VaultService) MoveItem(
 						return nil, curPV, curAV, nil, err
 					}
 					movedCount = reqCount
-				} else if !toItem.isEquip() && toItem.Template == fromItem.Template {
+				} else if !toItem.isEquip() && toItem.Template == fromItem.Template && toItem.EnchantUpgrade == fromItem.EnchantUpgrade {
 					// Merge same stackable template up to stack limit.
 					effLimit := stackLimit
 					hasCatalogLimit := false

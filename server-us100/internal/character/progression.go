@@ -149,5 +149,13 @@ func ExperiencePayload(role storage.Character) ([]byte, error) {
 	if e := json.Unmarshal(role.State, &state); e != nil {
 		return nil, e
 	}
-	return protocol.ExperienceState(protocol.ExperienceUpdate{Level: state.Level, Total: state.Experience, SP: state.SkillPoints, TP: state.TechniquePoints, CurrencySlot2: state.CurrencySlot2})
+	return protocol.ExperienceState(protocol.ExperienceUpdate{
+		Level:         state.Level,
+		Total:         state.Experience,
+		SP:            state.SkillPoints,
+		TP:            state.TechniquePoints,
+		CurrencySlot2: state.CurrencySlot2,
+		HonorLevel:    state.EffectiveHonorLevel(),
+		HonorExp:      state.HonorExp,
+	})
 }

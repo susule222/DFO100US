@@ -66,7 +66,7 @@ func (b Bag) MoveStackableWithLimit(rules BagRules, from, to uint16, template, c
 	if reqCount == 0 || reqCount > moved[source].Amount {
 		reqCount = moved[source].Amount
 	}
-	if target >= 0 && moved[target].Template == moved[source].Template {
+	if target >= 0 && moved[target].Template == moved[source].Template && moved[target].Upgrade == moved[source].Upgrade {
 		limit := stackLimit
 		if limit == 0 {
 			if rules.IsMaterialSlot(to) || rules.IsMaterialSlot(from) {
@@ -106,6 +106,7 @@ func (b Bag) MoveStackableWithLimit(rules BagRules, from, to uint16, template, c
 			Slot:     to,
 			Template: moved[source].Template,
 			Amount:   reqCount,
+			Upgrade:  moved[source].Upgrade,
 		})
 		b.Items = moved
 		return b, reqCount, nil
@@ -117,7 +118,6 @@ func (b Bag) MoveStackableWithLimit(rules BagRules, from, to uint16, template, c
 	b.Items = moved
 	return b, moved[source].Amount, nil
 }
-
 
 // returnsHome reports whether a move that is not onto the belt stays inside
 // the type range the stack already sits in - or, for a stack coming back off

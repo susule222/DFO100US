@@ -46,6 +46,9 @@ func (s *Service) Accept(ctx context.Context, role storage.Character, id uint16)
 	if e := json.Unmarshal(role.State, &charState); e != nil {
 		return storage.QuestState{}, e
 	}
+	if en.ExpertJobReward != 0 && charState.ExpertJob != 0 {
+		return storage.QuestState{}, errors.New("character already has an expert job")
+	}
 	job := s.Professions.Professions[role.Profession].Job
 	if !characterEligible(en, job, charState.Advancement, charState.Awakening) {
 		return storage.QuestState{}, errors.New("quest profession or advancement requirement not met")

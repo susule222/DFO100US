@@ -198,7 +198,7 @@ func (w *worldSession) buildTownAuctionInventory() (storage.TownAuctionInventory
 					changes = append(changes, protocol.EmptySlotItem(slot))
 				} else {
 					b.Items[i].Amount -= count
-					changes = append(changes, protocol.OrdinaryItem(slot, item, b.Items[i].Amount))
+					changes = append(changes, inventory.BagItemRow(b.Items[i]))
 				}
 				return save(role, b)
 			}
@@ -268,12 +268,12 @@ func (w *worldSession) buildTownAuctionInventory() (storage.TownAuctionInventory
 		if !ok || mail.Count > limit {
 			return nil, storage.ErrAuctionItem
 		}
-		// Never merge delivered items into a locked stack or write beyond the verified slot range.
+		// Never merge delivered items into a locked or upgraded stack or write beyond the verified slot range.
 		for i, row := range b.Items {
-			if row.Template == mail.Template && row.Slot >= slots[0] && row.Slot <= slots[1] &&
+			if row.Template == mail.Template && row.Upgrade == 0 && row.Slot >= slots[0] && row.Slot <= slots[1] &&
 				townAuctionUnlocked(row) && uint64(row.Amount)+uint64(mail.Count) <= uint64(limit) {
 				b.Items[i].Amount += mail.Count
-				changes = append(changes, protocol.OrdinaryItem(row.Slot, row.Template, b.Items[i].Amount))
+				changes = append(changes, inventory.BagItemRow(b.Items[i]))
 				return save(role, b)
 			}
 		}

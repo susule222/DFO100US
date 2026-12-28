@@ -62,7 +62,7 @@ func TestEntryAdditionStatsUS100UsesSavedVitalsAndExperience(t *testing.T) {
 		{{ID: 10, Level: 1}, {ID: 3, Level: 4}, {ID: 7, Level: 1}},
 		{{ID: 10, Level: 3}, {ID: 3, Level: 2}, {ID: 2, Level: 5}},
 	}
-	want, err := protocol.UserInfoAdditionStatsWithSkillsUS100(1, protocol.EntryAdditionBlock{Level: 7, Experience: 4294967305},
+	want, err := protocol.UserInfoAdditionStatsWithSkillsUS100(1, protocol.EntryAdditionBlock{Level: 7, Experience: 4294967305, HonorLevel: 1, HasHonor: true},
 		protocol.EntryStatBlobUS100{HPMax: 4165, MPMax: 2932, BasePercent: 100}.Bytes(), skills)
 	if err != nil || !bytes.Equal(p, want) {
 		t.Fatalf("town entry did not preserve the saved attributes and experience: %v", err)
@@ -165,7 +165,7 @@ func TestEntryAdditionStatsUS100IncludesAllWornAvatarsAndSpecialSlots(t *testing
 	wantFame := (*inventory.EquipmentCatalog)(nil).AdventurerFame(role.State)
 	want, err := protocol.UserInfoAdditionWithWornUS224(
 		10,
-		protocol.EntryAdditionBlock{Level: 18, Experience: 12345, Value19: wantFame},
+		protocol.EntryAdditionBlock{Level: 18, Experience: 12345, HonorLevel: 1, HasHonor: true, Value19: wantFame},
 		wantBlob,
 		[2][]protocol.EntrySkill{},
 		wantWorn,
@@ -193,7 +193,7 @@ func TestEntryAdditionStatsUS100IncludesSlotExpansionMask(t *testing.T) {
 	wantBlob := protocol.EntryStatBlobUS100{HPMax: 4165, MPMax: 2932, BasePercent: 100}.Bytes()
 	want, err := protocol.UserInfoAdditionWithWornUS224(
 		1,
-		protocol.EntryAdditionBlock{Level: 70, Experience: 100, SlotExpansionMask: 0x13},
+		protocol.EntryAdditionBlock{Level: 70, Experience: 100, HonorLevel: 1, HasHonor: true, SlotExpansionMask: 0x13},
 		wantBlob,
 		[2][]protocol.EntrySkill{},
 		nil,

@@ -42,6 +42,17 @@ var (
 	supportTypeFameTable = map[int32]uint32{
 		1: 795, 2: 530, 3: 265,
 	}
+	// Enchant fame tables from US100 PVF etc/famevalueinfo.etc.
+	enchantFameTable = map[int32]uint32{
+		1: 69, 2: 86, 3: 106, 4: 130, 5: 156, 6: 178, 7: 196, 8: 210,
+		100: 180, 101: 203, 102: 221, 103: 240, 201: 221,
+	}
+	titleEnchantFameTable = map[int32]uint32{
+		1: 114, 2: 131, 3: 156, 100: 180, 101: 203, 102: 221, 103: 240, 200: 240, 201: 370,
+	}
+	creatureEnchantFameTable = map[int32]uint32{
+		100: 180, 101: 197, 102: 211, 103: 223, 104: 240, 200: 116,
+	}
 	// Separate upgrade (Refine) -> normal upgrade correspondence in etc/famevalueinfo.etc.
 	separateUpgradeToNormal = map[byte]byte{
 		1: 2, 2: 4, 3: 7, 4: 8, 5: 10, 6: 11, 7: 12, 8: 13,
@@ -178,9 +189,44 @@ func lookupFameTable(kind FameTableKind, key int32) (uint32, bool) {
 	case FameTableSupportType:
 		v, ok := supportTypeFameTable[key]
 		return v, ok
+	case FameTableEnchant:
+		v, ok := enchantFameTable[key]
+		return v, ok
+	case FameTableTitleEnchant:
+		v, ok := titleEnchantFameTable[key]
+		return v, ok
+	case FameTableCreatureEnchant:
+		v, ok := creatureEnchantFameTable[key]
+		return v, ok
 	default:
 		return 0, false
 	}
+}
+
+// EnchantCardFame returns the Adventurer Fame contributed by an applied
+// Monster Card at upgrade level upgrade, using etc/famevalueinfo.etc tables.
+func EnchantCardFame(cardID uint32, upgrade byte) uint32 {
+	if cardID == 0 {
+		return 0
+	}
+	meta, ok := LookupMonsterCard(cardID)
+	if !ok || meta.FameKind == 0 || len(meta.FameKeys) == 0 {
+		return 0
+	}
+	idx := int(upgrade)
+	if idx >= len(meta.FameKeys) {
+		idx = len(meta.FameKeys) - 1
+	}
+	key := meta.FameKeys[idx]
+	base, found := lookupFameTable(FameTableKind(meta.FameKind), key)
+	if !found {
+		return 0
+	}
+	var delta int32
+	if idx < len(meta.AddFame) {
+		delta = meta.AddFame[idx]
+	}
+	return addSignedFame(base, delta)
 }
 
 func effectiveMinLevel(meta FameMeta, charLevel int32) int32 {
@@ -291,7 +337,7 @@ func (c *EquipmentCatalog) wornEquipmentFame(item BagEquipment, charLevel int32)
 				base = v
 			}
 		}
-		return addSignedFame(base, meta.AddFame)
+		return addSignedFame(base, meta.AddFame) + EnchantCardFame(item.EnchantCard, item.EnchantUpgrade)
 	case WornCreatureSlot: // 26 (0x1a): worn creature (0x1453da670)
 		base := creatureFameTable[1]
 		if ok {
@@ -301,7 +347,7 @@ func (c *EquipmentCatalog) wornEquipmentFame(item BagEquipment, charLevel int32)
 				base = v
 			}
 		}
-		return addSignedFame(base, meta.AddFame)
+		return addSignedFame(base, meta.AddFame) + EnchantCardFame(item.EnchantCard, item.EnchantUpgrade)
 	case WornArtifactSlotMin, WornArtifactSlotMin + 1, WornArtifactSlotMax: // 27..29 (0x1b..0x1d): creature artifacts
 		base := artifactFameTable[1]
 		if ok {
@@ -345,7 +391,7 @@ func (c *EquipmentCatalog) wornEquipmentFame(item BagEquipment, charLevel int32)
 	} else {
 		fame = addSignedFame(OrdinaryEquipmentFameEx(item.Slot, effLv, meta.Rarity, item.EffectiveUpgrade(), item.AmplifyType != 0, item.SeparateUpgrade), meta.AddFame)
 	}
-	return fame
+	return fame + EnchantCardFame(item.EnchantCard, item.EnchantUpgrade)
 }
 
 func (c *EquipmentCatalog) wornAvatarFame(slot uint16, template uint32) uint32 {

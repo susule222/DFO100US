@@ -1099,7 +1099,7 @@ func main() {
 				if err != nil {
 					log.Fatal(err)
 				}
-				wearService = &inventory.WearService{Store: characters.Store, Catalog: equipment, Professions: characters.Catalog, BagRules: lootService.BagRules, Rules: rules, DisjointMeta: lookupDisjointMeta}
+				wearService = &inventory.WearService{Store: characters.Store, Catalog: equipment, Professions: characters.Catalog, BagRules: lootService.BagRules, Rules: rules, DisjointMeta: lookupDisjointMeta, ExpertJob: expertJobCatalog}
 			}
 			// The same source equipment catalog backs quest rewards,
 			// monster gear drops, and Adventurer Fame calculations.
@@ -2569,7 +2569,7 @@ func main() {
 				}
 				continue
 			}
-			if frame.Type == 1 && (frame.ID == protocol.CmdExpertJobCraft || frame.ID == protocol.CmdExpertJobEnchantCraft || frame.ID == protocol.CmdExpertJobGiveUp || frame.ID == protocol.CmdExpertJobRepair || frame.ID == protocol.CmdExpertJobRepairSelf || frame.ID == protocol.CmdExpertJobUpgrade) && bootstrapped && verified && worldState != nil && worldState.role.ID == selectedCharacterID {
+			if frame.Type == 1 && (frame.ID == protocol.CmdExpertJobCraft || frame.ID == protocol.CmdExpertJobEnchantCraft || frame.ID == protocol.CmdExpertJobGiveUp || frame.ID == protocol.CmdExpertJobRepair || frame.ID == protocol.CmdExpertJobRepairSelf || frame.ID == protocol.CmdExpertJobUpgrade || frame.ID == protocol.CmdPersonalShopOpen || frame.ID == protocol.CmdPersonalShopEnter || frame.ID == protocol.CmdPersonalShopClose || frame.ID == protocol.CmdPersonalDisassemble || frame.ID == protocol.CmdPersonalEnchant || frame.ID == protocol.CmdExpertJobAction) && bootstrapped && verified && worldState != nil && worldState.role.ID == selectedCharacterID {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				var plan []outboundPacket
 				var errCode uint16
@@ -2587,17 +2587,34 @@ func main() {
 					plan, errCode, e = worldState.handleExpertJobRepair(ctx, frame.Raw, true)
 				case protocol.CmdExpertJobUpgrade:
 					plan, errCode, e = worldState.handleExpertJobUpgrade(ctx, frame.Raw)
+				case protocol.CmdPersonalShopOpen:
+					plan, errCode, e = worldState.handlePersonalShopOpen(ctx, plaintext)
+				case protocol.CmdPersonalShopEnter:
+					plan, errCode, e = worldState.handlePersonalShopEnter(ctx, plaintext)
+				case protocol.CmdPersonalShopClose:
+					plan, errCode, e = worldState.handlePersonalShopClose()
+				case protocol.CmdPersonalDisassemble:
+					plan, errCode, e = worldState.handlePersonalDisassemble(ctx, wearService, plaintext, frame.Raw)
+				case protocol.CmdPersonalEnchant:
+					plan, errCode, e = worldState.handlePersonalEnchant(ctx, plaintext, frame.Raw)
+				case protocol.CmdExpertJobAction:
+					plan, errCode, e = worldState.handleExpertJobAction(plaintext)
 				}
 				cancel()
 				if e != nil {
 					event(map[string]any{"kind": "expert_job_refused", "character_id": selectedCharacterID, "id": frame.ID, "code": errCode, "reason": e.Error()})
-					if sendPayload(1, frame.ID, protocol.ExpertJobCraftRefusal(errCode)) != nil {
-						return
+					if frame.ID != protocol.CmdPersonalShopClose {
+						if sendPayload(1, frame.ID, protocol.ExpertJobCraftRefusal(errCode)) != nil {
+							return
+						}
 					}
 					continue
 				}
 				if len(plan) == 0 {
 					continue
+				}
+				if frame.ID == protocol.CmdPersonalEnchant && plan[0].ID == protocol.CmdPersonalEnchant && len(plan[0].Payload) >= 2 && plan[0].Payload[0] == 1 && plan[0].Payload[1] == 1 {
+					plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
 				}
 				prepared, e := preparePackets(keys, plan)
 				if e != nil {
@@ -3795,6 +3812,52 @@ func main() {
 				}
 				continue
 			}
+			if worldState != nil && bootstrapped && (frame.ID == protocol.CmdUpgradeCard || frame.ID == protocol.CmdMonsterCardBind || frame.ID == protocol.CmdUsePortableEnchant) {
+				if !verified {
+					event(map[string]any{"kind": "monstercard_cmd_rejected", "id": frame.ID, "reason": "checksum failed"})
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				var plan []outboundPacket
+				var errCode uint16
+				var e error
+				var refusePayload []byte
+				switch frame.ID {
+				case protocol.CmdUpgradeCard:
+					plan, errCode, e = worldState.handleUpgradeCard(ctx, plaintext, frame.Raw)
+					if e != nil {
+						refusePayload = protocol.UpgradeCardRefused(errCode)
+					}
+				case protocol.CmdMonsterCardBind:
+					plan, errCode, e = worldState.handleMonsterCardBind(ctx, plaintext, frame.Raw)
+					if e != nil {
+						refusePayload = protocol.MonsterCardBindRefused(errCode)
+					}
+				case protocol.CmdUsePortableEnchant:
+					plan, errCode, e = worldState.handleUsePortableEnchant(ctx, plaintext, frame.Raw)
+					if e != nil {
+						refusePayload = protocol.UsePortableEnchantRefused(errCode)
+					}
+				}
+				cancel()
+				if e != nil {
+					event(map[string]any{"kind": "monstercard_cmd_refused", "character_id": worldState.role.ID, "id": frame.ID, "code": errCode, "reason": e.Error()})
+					if e = sendPayload(1, frame.ID, refusePayload); e != nil {
+						return
+					}
+					continue
+				}
+				if frame.ID == protocol.CmdUsePortableEnchant {
+					plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
+				}
+				for _, packet := range plan {
+					if e = sendPayload(packet.Kind, packet.ID, packet.Payload); e != nil {
+						return
+					}
+					event(map[string]any{"kind": packet.Name, "character_id": worldState.role.ID, "id": packet.ID})
+				}
+				continue
+			}
 			if worldState != nil && bootstrapped && frame.ID == protocol.CmdUseLimitCube {
 				if !verified {
 					event(map[string]any{"kind": "use_limit_cube_rejected", "reason": "checksum failed"})
@@ -4202,6 +4265,7 @@ func main() {
 				worldState.selectingDungeon = true
 				worldState.stopPixelNativeSelfTap()
 				worldState.pixelWorldFight, worldState.pixelOpenedDay = nil, ""
+				worldState.closeOwnPersonalShopIfAny()
 				globalWorldHub().BroadcastAreaLeave(worldState, worldState.role.WireID, worldState.channelCtx, worldState.state.Position.Town, worldState.state.Position.Area)
 				worldState.partyEnterDungeonSelect(plaintext, plan)
 				continue
@@ -4473,6 +4537,9 @@ func main() {
 					worldState.delayTownAIArrival(4 * time.Second)
 					worldState.setTownAIView(true, pos.Town, pos.Area)
 					globalWorldHub().BroadcastAreaEnter(worldState)
+					if shopPkt := worldState.townPersonalShopListPacket(); shopPkt != nil {
+						globalWorldHub().pushPackets(worldState, []outboundPacket{*shopPkt})
+					}
 				}
 				continue
 			}
@@ -4675,7 +4742,9 @@ func main() {
 					id := frame.ID
 					arenaFn = func() ([]outboundPacket, error) { return worldState.handleAPCPvPEndWithFrame(id, frame.Raw, plaintext) }
 				case protocol.CmdArcadeModePvPRoundInfo:
-					arenaFn = func() ([]outboundPacket, error) { return worldState.handleArcadeRoundInfoWithFrame(frame.Raw, plaintext) }
+					arenaFn = func() ([]outboundPacket, error) {
+						return worldState.handleArcadeRoundInfoWithFrame(frame.Raw, plaintext)
+					}
 				case protocol.CmdRequestIntegratedMatching:
 					arenaFn = func() ([]outboundPacket, error) { return worldState.handleRequestIntegratedMatching(plaintext) }
 				case protocol.CmdCancelIntegratedMatching:
@@ -4715,7 +4784,9 @@ func main() {
 					protocol.CmdPvPFatigueReward,
 					protocol.CmdChangePvPPrivateToNormal:
 					id := frame.ID
-					arenaFn = func() ([]outboundPacket, error) { return worldState.handlePvPSimpleAckWithFrame(id, frame.Raw, plaintext) }
+					arenaFn = func() ([]outboundPacket, error) {
+						return worldState.handlePvPSimpleAckWithFrame(id, frame.Raw, plaintext)
+					}
 				}
 				if arenaFn != nil {
 					if !verified {
@@ -4759,6 +4830,40 @@ func main() {
 						return
 					}
 					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID})
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.Type == 1 && frame.ID == protocol.CmdVideoCommunicator {
+				if !verified || worldState.role.ID == 0 {
+					event(map[string]any{"kind": "video_communicator_refused", "error": "invalid checksum or no character"})
+					if sendPayload(1, protocol.CmdVideoCommunicator, protocol.VideoCommunicatorRefused(4)) != nil {
+						return
+					}
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, refuseCode, err := worldState.handleVideoCommunicator(ctx, frame.Raw, plaintext, time.Now())
+				cancel()
+				if err != nil {
+					if refuseCode == 0 {
+						refuseCode = 4
+					}
+					event(map[string]any{"kind": "video_communicator_refused", "character_id": worldState.role.ID, "code": refuseCode, "error": err.Error()})
+					if sendPayload(1, protocol.CmdVideoCommunicator, protocol.VideoCommunicatorRefused(refuseCode)) != nil {
+						return
+					}
+					continue
+				}
+				prepared, pe := preparePackets(keys, plan)
+				if pe != nil {
+					event(map[string]any{"kind": "video_communicator_encode_error", "error": pe.Error()})
+					return
+				}
+				if we := writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID})
+				}); we != nil {
+					event(map[string]any{"kind": "video_communicator_write_error", "error": we.Error()})
+					return
 				}
 				continue
 			}
@@ -5723,6 +5828,9 @@ func main() {
 					worldState.cachedBasic = basic
 					worldState.cachedAddition = addition
 					globalWorldHub().BroadcastAreaEnter(worldState)
+					if shopPkt := worldState.townPersonalShopListPacket(); shopPkt != nil {
+						globalWorldHub().pushPackets(worldState, []outboundPacket{*shopPkt})
+					}
 				}
 				if pluginHost != nil {
 					pluginHost.OnCharacterEnter(publishSnap())

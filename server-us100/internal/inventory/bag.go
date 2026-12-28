@@ -105,7 +105,7 @@ func (b *Bag) ConsolidateMaterialStacks(r BagRules, c catalog.LootCatalog) bool 
 			}
 			for next := pos + 1; next < len(indices); next++ {
 				srcIdx := indices[next]
-				if b.Items[srcIdx].Amount == 0 || b.Items[srcIdx].Template != tpl {
+				if b.Items[srcIdx].Amount == 0 || b.Items[srcIdx].Template != tpl || b.Items[srcIdx].Upgrade != b.Items[dstIdx].Upgrade {
 					continue
 				}
 				if b.Items[dstIdx].Amount >= limit {
@@ -354,10 +354,26 @@ type BagItem struct {
 	Slot       uint16 `json:"slot"`
 	Template   uint32
 	Amount     uint32
+	Upgrade    byte  `json:"upgrade,omitempty"`
 	SortLocked bool  `json:"sort_locked,omitempty"`
 	ItemLock   byte  `json:"item_lock,omitempty"`
 	UnlockAt   int64 `json:"unlock_at,omitempty"`
 }
+
+// BagItemRow encodes a Space 0 ordinary/stackable BagItem into the 0xb1-byte
+// US224 item row, preserving Monster Card / Bead upgrade level at +0x12 and
+// Ctrl+Click sort lock at +0x55.
+func BagItemRow(i BagItem) [protocol.CurrentItemRecordSize]byte {
+	row := protocol.OrdinaryItem(i.Slot, i.Template, i.Amount)
+	if i.Upgrade > 0 {
+		row[protocol.EnchantUpgradeRowOffset] = i.Upgrade
+	}
+	if i.SortLocked {
+		row[protocol.ItemSortLockOffset] = 1
+	}
+	return row
+}
+
 type Bag struct {
 	Version             string            `json:"version"`
 	Gold                uint32            `json:"gold"`
@@ -1120,11 +1136,7 @@ func (b Bag) Rows() [][protocol.CurrentItemRecordSize]byte {
 		protocol.OrdinaryItem(LifeTokenSlot, LifeTokenTemplate, b.Coins),
 	}
 	for _, i := range items {
-		row := protocol.OrdinaryItem(i.Slot, i.Template, i.Amount)
-		if i.SortLocked {
-			row[protocol.ItemSortLockOffset] = 1
-		}
-		rows = append(rows, row)
+		rows = append(rows, BagItemRow(i))
 	}
 	for _, i := range b.Equipment {
 		rows = append(rows, EquipmentRow(i))
@@ -1597,6 +1609,13 @@ func (b Bag) AddAvatars(ids []uint32) (Bag, []uint16, error) {
 // Add updates the whole bag in the caller's character transaction. It does
 // not silently spill, drop or partially grant a stack when the bag is full.
 func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uint16, error) {
+	return b.AddWithUpgrade(c, r, id, amount, 0)
+}
+
+// AddWithUpgrade adds amount units of template id (with Monster Card / Bead
+// upgrade level at 0xb1[+0x12]) into the bag, never merging stacks that have
+// different upgrade levels.
+func (b Bag) AddWithUpgrade(c catalog.LootCatalog, r BagRules, id, amount uint32, upgrade byte) (Bag, uint16, error) {
 	if amount == 0 || r.Source != c.Source.Checksum {
 		return b, 0, fmt.Errorf("invalid inventory award/source")
 	}
@@ -1642,6 +1661,29 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 		ok = true
 	}
 	if !ok || item.Kind != "stackable" {
+		if cardMeta, isCard := LookupMonsterCard(id); isCard || IsMonsterCardTemplate(id) {
+			lim := cardMeta.StackLimit
+			if lim == 0 {
+				lim = 1000
+			}
+			item = catalog.LootItem{
+				ID:            id,
+				Kind:          "stackable",
+				StackableType: "[material expert job]",
+				StackLimit:    lim,
+			}
+			ok = true
+		} else if IsEnchantBeadTemplate(id) {
+			item = catalog.LootItem{
+				ID:            id,
+				Kind:          "stackable",
+				StackableType: "[enchant waste]",
+				StackLimit:    1000,
+			}
+			ok = true
+		}
+	}
+	if !ok || item.Kind != "stackable" {
 		return b, 0, fmt.Errorf("unsupported source item")
 	}
 	category := item.StackableType
@@ -1668,7 +1710,7 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 	}
 	for i, row := range b.Items {
 		occupied[row.Slot] = true
-		if row.Template == id && row.Slot >= slots[0] && row.Slot <= slots[1] && uint64(row.Amount)+uint64(amount) <= uint64(limit) {
+		if row.Template == id && row.Upgrade == upgrade && row.Slot >= slots[0] && row.Slot <= slots[1] && uint64(row.Amount)+uint64(amount) <= uint64(limit) {
 			b.Items[i].Amount += amount
 			return b, row.Slot, nil
 		}
@@ -1679,7 +1721,7 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 	var partialIdx []int
 	var partialCap uint64
 	for i, row := range b.Items {
-		if row.Template == id && row.Slot >= slots[0] && row.Slot <= slots[1] && row.Amount < limit {
+		if row.Template == id && row.Upgrade == upgrade && row.Slot >= slots[0] && row.Slot <= slots[1] && row.Amount < limit {
 			partialIdx = append(partialIdx, i)
 			partialCap += uint64(limit - row.Amount)
 		}
@@ -1718,7 +1760,7 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 			if take > limit {
 				take = limit
 			}
-			b.Items = append(b.Items, BagItem{Slot: slot, Template: id, Amount: take})
+			b.Items = append(b.Items, BagItem{Slot: slot, Template: id, Amount: take, Upgrade: upgrade})
 			rem -= take
 			lastSlot = slot
 		}
@@ -1727,7 +1769,7 @@ func (b Bag) Add(c catalog.LootCatalog, r BagRules, id, amount uint32) (Bag, uin
 	for n := uint32(slots[0]); n <= uint32(slots[1]); n++ {
 		slot := uint16(n)
 		if !occupied[slot] {
-			b.Items = append(b.Items, BagItem{Slot: slot, Template: id, Amount: amount})
+			b.Items = append(b.Items, BagItem{Slot: slot, Template: id, Amount: amount, Upgrade: upgrade})
 			return b, slot, nil
 		}
 	}

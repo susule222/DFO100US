@@ -147,12 +147,50 @@ func (s partySnapshot) contains(actor uint16) bool {
 	return s.slotOf(actor) >= 0
 }
 
+type activePersonalShop struct {
+	OwnerWireID  uint16
+	OwnerCharID  int64
+	OwnerSession *worldSession
+	ChannelCtx   [2]byte
+	ShopType     byte
+	ShopLevel    byte
+	Fee          uint32
+	Endurance    uint32
+	TotalEarned  uint32
+	TownID       uint32
+	AreaID       uint32
+	X            uint16
+	Y            uint16
+	SkinParam    byte
+	Rarities     []byte
+}
+
+func (s *activePersonalShop) wireInfo() protocol.PersonalShopWireInfo {
+	var rars []byte
+	if len(s.Rarities) > 0 {
+		rars = append([]byte(nil), s.Rarities...)
+	}
+	return protocol.PersonalShopWireInfo{
+		ShopType:    s.ShopType,
+		OwnerWireID: s.OwnerWireID,
+		ShopLevel:   s.ShopLevel,
+		TownID:      s.TownID,
+		AreaID:      s.AreaID,
+		X:           s.X,
+		Y:           s.Y,
+		Fee:         s.Fee,
+		SkinParam:   s.SkinParam,
+		Rarities:    rars,
+	}
+}
+
 type worldHub struct {
 	mu             sync.Mutex
 	byActor        map[uint16]*worldSession
 	bySession      map[*worldSession]uint16
 	parties        map[uint16]*multiParty
 	pendingInvites map[uint16]pendingPartyInvite
+	personalShops  map[uint16]*activePersonalShop
 	nextPartyID    uint16
 }
 
@@ -162,6 +200,7 @@ func newWorldHub() *worldHub {
 		bySession:      make(map[*worldSession]uint16),
 		parties:        make(map[uint16]*multiParty),
 		pendingInvites: make(map[uint16]pendingPartyInvite),
+		personalShops:  make(map[uint16]*activePersonalShop),
 		nextPartyID:    1,
 	}
 }
@@ -486,16 +525,117 @@ func (h *worldHub) ClearPendingInvite(targetActor uint16) {
 	delete(h.pendingInvites, targetActor)
 }
 
+func (h *worldHub) OpenPersonalShop(s *activePersonalShop) protocol.PersonalShopWireInfo {
+	if h == nil || s == nil || s.OwnerWireID == 0 {
+		return protocol.PersonalShopWireInfo{}
+	}
+	cp := *s
+	if len(s.Rarities) > 0 {
+		cp.Rarities = append([]byte(nil), s.Rarities...)
+	}
+	h.mu.Lock()
+	if h.personalShops == nil {
+		h.personalShops = make(map[uint16]*activePersonalShop)
+	}
+	h.personalShops[cp.OwnerWireID] = &cp
+	info := cp.wireInfo()
+	h.mu.Unlock()
+	return info
+}
+
+func (h *worldHub) ClosePersonalShop(ownerWireID uint16) (*activePersonalShop, bool) {
+	if h == nil || ownerWireID == 0 {
+		return nil, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s, ok := h.personalShops[ownerWireID]
+	if !ok {
+		return nil, false
+	}
+	delete(h.personalShops, ownerWireID)
+	cp := *s
+	if len(s.Rarities) > 0 {
+		cp.Rarities = append([]byte(nil), s.Rarities...)
+	}
+	return &cp, true
+}
+
+func (h *worldHub) GetPersonalShop(ownerWireID uint16) (*activePersonalShop, bool) {
+	if h == nil || ownerWireID == 0 {
+		return nil, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s, ok := h.personalShops[ownerWireID]
+	if !ok {
+		return nil, false
+	}
+	cp := *s
+	if len(s.Rarities) > 0 {
+		cp.Rarities = append([]byte(nil), s.Rarities...)
+	}
+	return &cp, true
+}
+
+func (h *worldHub) UpdatePersonalShopStats(ownerWireID uint16, newEndurance, earnedDelta uint32) (uint32, bool) {
+	if h == nil || ownerWireID == 0 {
+		return 0, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s, ok := h.personalShops[ownerWireID]
+	if !ok {
+		return 0, false
+	}
+	s.Endurance = newEndurance
+	s.TotalEarned += earnedDelta
+	return s.TotalEarned, true
+}
+
+func (h *worldHub) ShopsInTown(ch [2]byte, townID, areaID uint32, excludeWireID uint16) []protocol.PersonalShopWireInfo {
+	if h == nil || townID == 0 {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []protocol.PersonalShopWireInfo
+	for id, s := range h.personalShops {
+		if s == nil || id == excludeWireID {
+			continue
+		}
+		if s.ChannelCtx == ch && s.TownID == townID && s.AreaID == areaID && s.Endurance > 0 {
+			out = append(out, s.wireInfo())
+		}
+	}
+	return out
+}
+
+func (h *worldHub) BroadcastTownPacket(exclude *worldSession, ch [2]byte, townID, areaID uint32, pkt outboundPacket) {
+	if h == nil || townID == 0 {
+		return
+	}
+	peers := h.AreaPeersAt(exclude, ch, townID, areaID)
+	if len(peers) == 0 {
+		return
+	}
+	pkts := []outboundPacket{pkt}
+	for _, peer := range peers {
+		h.pushPackets(peer, pkts)
+	}
+}
+
 func (h *worldHub) Unregister(w *worldSession) {
 	if h == nil || w == nil {
 		return
 	}
 	var (
-		actorID  uint16
-		oldTown  uint32
-		oldArea  uint32
-		oldCh    [2]byte
-		hasParty bool
+		actorID    uint16
+		oldTown    uint32
+		oldArea    uint32
+		oldCh      [2]byte
+		hasParty   bool
+		closedShop *activePersonalShop
 	)
 	h.mu.Lock()
 	id, ok := h.bySession[w]
@@ -515,8 +655,23 @@ func (h *worldHub) Unregister(w *worldSession) {
 	if w.party != nil {
 		hasParty = true
 	}
+	if actorID != 0 {
+		if s, found := h.personalShops[actorID]; found {
+			cp := *s
+			closedShop = &cp
+			delete(h.personalShops, actorID)
+		}
+	}
 	h.mu.Unlock()
 
+	if closedShop != nil {
+		h.BroadcastTownPacket(w, closedShop.ChannelCtx, closedShop.TownID, closedShop.AreaID, outboundPacket{
+			Name:    "personal_shop_closed",
+			Kind:    0,
+			ID:      protocol.NotiPersonalShopClosed,
+			Payload: protocol.NotiPersonalShopClosedPayload(closedShop.OwnerWireID),
+		})
+	}
 	if hasParty && actorID != 0 {
 		h.RemovePartyMember(w, actorID, 0)
 	}
@@ -710,7 +865,7 @@ func (w *worldSession) realUserInspectMode3Packet(target *worldSession, channelC
 	}
 	payload, err = protocol.UserInfoInspectMode3US224(
 		target.role.WireID,
-		protocol.EntryAdditionBlock{Level: uint32(lv)},
+		protocol.EntryAdditionBlock{Level: uint32(lv), HonorLevel: 1, HasHonor: true},
 		protocol.EntryStatBlobUS100None(),
 		[2][]protocol.EntrySkill{},
 		nil,

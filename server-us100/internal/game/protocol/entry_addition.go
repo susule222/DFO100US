@@ -122,8 +122,11 @@ func UserInfoAdditionMarkerUS100(actorID uint16, exp uint64) ([]byte, error) {
 // hp/mp pair in the same two slots instead, so one run can tell them apart by
 // what the HUD shows.
 type EntryAdditionBlock struct {
-	Level             uint32 // +0 -> actor+0x50c (u32)
-	Experience        uint64 // +4 -> actor+0x510 (u64)
+	Level             uint32 // +0 -> actor+0x50c / HonorLevel when HasHonor is true
+	Experience        uint64 // +4 -> actor+0x510 / HonorExp when HasHonor is true
+	HonorLevel        uint32 // +0 -> HonorLevel (0x142b58dc0) when HasHonor is true
+	HonorExp          uint64 // +4 -> HonorExp (0x142b58e30) when HasHonor is true
+	HasHonor          bool   // when true, header +0/+4 encode HonorLevel/HonorExp; post-actorID u64 still encodes Experience
 	Flag12            byte
 	Flag13            byte
 	Flag14            byte
@@ -137,8 +140,13 @@ type EntryAdditionBlock struct {
 
 func (b EntryAdditionBlock) bytes() []byte {
 	out := make([]byte, 23)
-	binary.LittleEndian.PutUint32(out[0:], b.Level)
-	binary.LittleEndian.PutUint64(out[4:], b.Experience)
+	if b.HasHonor {
+		binary.LittleEndian.PutUint32(out[0:], b.HonorLevel)
+		binary.LittleEndian.PutUint64(out[4:], b.HonorExp)
+	} else {
+		binary.LittleEndian.PutUint32(out[0:], b.Level)
+		binary.LittleEndian.PutUint64(out[4:], b.Experience)
+	}
 	out[12], out[13], out[14] = b.Flag12, b.Flag13, b.Flag14
 	out[15], out[16] = b.Value15, b.Value16
 	out[17], out[18] = byte(b.Signed17), byte(b.Signed18)
@@ -152,7 +160,11 @@ func (b EntryAdditionBlock) bytes() []byte {
 // includes 14 extra status/slot bytes (+11..+25) before Adventurer Fame (+25..+29).
 func (b EntryAdditionBlock) mode3Bytes() []byte {
 	out := make([]byte, 29)
-	binary.LittleEndian.PutUint32(out[0:], b.Level)
+	if b.HasHonor {
+		binary.LittleEndian.PutUint32(out[0:], b.HonorLevel)
+	} else {
+		binary.LittleEndian.PutUint32(out[0:], b.Level)
+	}
 	out[4], out[5], out[6] = b.Flag12, b.Flag13, b.Flag14
 	out[7], out[8] = b.Value15, b.Value16
 	out[9], out[10] = byte(b.Signed17), byte(b.Signed18)

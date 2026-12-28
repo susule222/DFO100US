@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -38,5 +39,26 @@ func TestCurrentExperienceNativeCursor(t *testing.T) {
 		if len(f.Effects) != 1 || f.Effects[0].Experience != tc.s.Total || f.Effects[0].Level != tc.s.Level {
 			t.Fatal("native EXP/level setter mismatch")
 		}
+	}
+}
+
+func TestExperienceStateEncodesHonorFields(t *testing.T) {
+	p, err := ExperienceState(ExperienceUpdate{
+		Level:      100,
+		Total:      5328497985,
+		HonorLevel: 3,
+		HonorExp:   1234567,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p) != 82 {
+		t.Fatalf("len=%d want 82", len(p))
+	}
+	if got := binary.LittleEndian.Uint32(p[58:62]); got != 3 {
+		t.Fatalf("honorLevel=%d want 3", got)
+	}
+	if got := binary.LittleEndian.Uint64(p[62:70]); got != 1234567 {
+		t.Fatalf("honorExp=%d want 1234567", got)
 	}
 }

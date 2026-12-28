@@ -142,10 +142,48 @@ func MonsterGain(c catalog.Progression, r Rules, d catalog.DungeonDefinition, m 
 	return product(float32(v)*penalty, math.MaxUint32)
 }
 
+const (
+	HonorMinLevel uint32 = 1
+	HonorMaxLevel uint32 = 305
+	HonorExpStep  uint64 = 10_000_000
+)
+
+// AddHonorExperience advances Honor/Training level and EXP matching
+// etc/honorlevel.etc (Lv.N -> Lv.N+1 requires N * 10,000,000 EXP, capped at 305).
+func AddHonorExperience(level uint32, exp uint64, gain uint64) (uint32, uint64) {
+	if level < HonorMinLevel {
+		level = HonorMinLevel
+	}
+	if level > HonorMaxLevel {
+		level = HonorMaxLevel
+	}
+	if math.MaxUint64-exp < gain {
+		exp = math.MaxUint64
+	} else {
+		exp += gain
+	}
+	for level < HonorMaxLevel {
+		req := uint64(level) * HonorExpStep
+		if exp < req {
+			break
+		}
+		exp -= req
+		level++
+	}
+	if level == HonorMaxLevel {
+		maxCap := uint64(HonorMaxLevel-1) * HonorExpStep
+		if exp > maxCap {
+			exp = maxCap
+		}
+	}
+	return level, exp
+}
+
 type Advance struct {
 	Level          byte
 	Experience     uint64
 	SkillPointGain uint32
+	OverflowGain   uint64
 }
 
 func AddExperience(c catalog.Progression, r Rules, level byte, total, gain uint64) (Advance, error) {
@@ -164,6 +202,17 @@ func AddExperience(c catalog.Progression, r Rules, level byte, total, gain uint6
 			return Advance{}, fmt.Errorf("missing crossed-level SP row")
 		}
 		out.SkillPointGain += uint32(sp)
+	}
+	if out.Level == r.LevelCap && int(r.LevelCap)-1 < len(c.Thresholds) {
+		capTotal := c.Thresholds[int(r.LevelCap)-1]
+		if level == r.LevelCap {
+			out.OverflowGain = gain
+		} else if out.Experience > capTotal {
+			out.OverflowGain = out.Experience - capTotal
+		}
+		if out.Experience > capTotal {
+			out.Experience = capTotal
+		}
 	}
 	return out, nil
 }

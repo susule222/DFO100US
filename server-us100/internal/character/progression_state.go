@@ -64,6 +64,12 @@ func (s *ProgressionService) ApplyGain(current storage.Character, gain uint64) (
 		}
 	}
 	state.Level, state.Experience = result.Level, result.Experience
+	if state.HonorLevel == 0 {
+		state.HonorLevel = progression.HonorMinLevel
+	}
+	if result.OverflowGain > 0 {
+		state.HonorLevel, state.HonorExp = progression.AddHonorExperience(state.HonorLevel, state.HonorExp, result.OverflowGain)
+	}
 	updated, e := json.Marshal(state)
 	if e != nil {
 		return fail(e)

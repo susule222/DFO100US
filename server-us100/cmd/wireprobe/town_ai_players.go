@@ -1304,6 +1304,8 @@ func (m *townAIManager) aiInspectData(ai *townAIPlayer) (protocol.EntryAdditionB
 	block := protocol.EntryAdditionBlock{
 		Level:             uint32(lv),
 		Experience:        uint64(lv) * 10000,
+		HonorLevel:        1,
+		HasHonor:          true,
 		Value19:           ai.Fame,
 		SlotExpansionMask: slotMask,
 	}

@@ -100,7 +100,7 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 	}
 
 	entries := []protocol.ActiveEventEntry{
-		makeEntry(protocol.EventIDDanji, 4, "DANJI Secret Jar", "DANJI Event",
+		makeEntry(protocol.EventIDDanji, 4, "", "DANJI Event",
 			"DANJI Secret Jar Event",
 			"Open DANJI Pots for rare rewards.",
 			"Stack milestones grant bonus items.",
@@ -123,7 +123,7 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 	if pol.ExpEventEnabled && pol.ExpMultiplier > 1.0 {
 		entries = append(entries, makeEntry(
 			eventIDExpHotTime, 1,
-			fmt.Sprintf("EXP Boost Event (x%.1f)", pol.ExpMultiplier),
+			"",
 			"Combat EXP Event",
 			fmt.Sprintf("Combat & Clear EXP x%.1f", pol.ExpMultiplier),
 			"Applies to monster kills and clears.",
@@ -152,7 +152,7 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 		}
 		entries = append(entries, makeEntry(
 			eventIDFatigueBurning, 1,
-			title,
+			"",
 			"Fatigue Bonus",
 			title,
 			fmt.Sprintf("Burning: %v / Weekend 2x: %v", pol.Fatigue.BurningEnabled, pol.Fatigue.WeekendDouble),
@@ -163,7 +163,7 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 	if pol.Mileage.Enabled {
 		entries = append(entries, makeEntry(
 			eventIDMileageBonus, 3,
-			fmt.Sprintf("Mileage Event (+%d/Clear)", pol.Mileage.DungeonClearPoints),
+			"",
 			"Mileage Shop",
 			"Mileage Shop Event",
 			fmt.Sprintf("Earn +%d Mileage per dungeon clear.", pol.Mileage.DungeonClearPoints),
@@ -196,7 +196,7 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 	if pol.DailyChallenge.Enabled {
 		entries = append(entries, makeEntry(
 			eventIDDailyChallenge, 2,
-			fmt.Sprintf("Daily Challenge (%d Kills / %d Clears)", pol.DailyChallenge.KillTarget, pol.DailyChallenge.ClearTarget),
+			"",
 			"Daily Mission",
 			"Daily Challenge Mission",
 			fmt.Sprintf("Goal: %d kills / %d clears.", pol.DailyChallenge.KillTarget, pol.DailyChallenge.ClearTarget),
@@ -207,7 +207,7 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 	if pol.WeeklyDungeon.Enabled {
 		entries = append(entries, makeEntry(
 			eventIDWeeklyDungeon, 2,
-			fmt.Sprintf("Weekly Dungeon Bonus (%d/Week)", pol.WeeklyDungeon.WeeklyLimit),
+			"",
 			"Weekly Mission",
 			"Weekly Dungeon Bonus",
 			fmt.Sprintf("Up to %d rewarded clears per week.", pol.WeeklyDungeon.WeeklyLimit),
@@ -233,7 +233,7 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 	if pol.Extra.SeriaWelcomeEnabled {
 		entries = append(entries, makeEntry(
 			eventIDSeriaWelcome, 3,
-			"Seria's Welcome Event",
+			"",
 			"Adventurer Gift",
 			"Seria's Welcome Gift",
 			"Auto-granted welcome supply:",
@@ -252,7 +252,7 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 	if pol.Extra.ReturneeCareEnabled {
 		entries = append(entries, makeEntry(
 			eventIDReturneeCare, 2,
-			"Returnee Care Event",
+			"",
 			"Weekly Supply",
 			"Returnee Care Weekly Supply",
 			"Auto-granted weekly care pack:",
@@ -267,7 +267,7 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 	if pol.Extra.OTPSecurityEnabled {
 		entries = append(entries, makeEntry(
 			eventIDOTPSecurity, 2,
-			"Security Protection Bonus",
+			"",
 			"Daily Security",
 			"Security Protection Bonus",
 			"Auto-granted daily reward:",

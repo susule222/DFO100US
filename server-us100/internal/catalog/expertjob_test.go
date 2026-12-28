@@ -61,4 +61,39 @@ func TestLoadExpertJobCatalog(t *testing.T) {
 			t.Fatalf("tool %d: ok=%v job=%d tool=%+v", tc.tpl, ok, job, tool)
 		}
 	}
+
+	// P0-2: Enchanter Legendary Card (rarity 6) uses index 5 (90% at rank 10, 100% at rank 11)
+	if rate, _, _ := cat.MonsterCardRateAndExp(ExpertJobIDEnchanter, 10, 6); rate != 90 {
+		t.Fatalf("legendary rate at rank 10 = %d, want 90", rate)
+	}
+	if rate, _, _ := cat.MonsterCardRateAndExp(ExpertJobIDEnchanter, 11, 6); rate != 100 {
+		t.Fatalf("legendary rate at rank 11 = %d, want 100", rate)
+	}
+
+	// P0-4: Reverse bead lookup & synthesized missing rare beads in MergeLootOverlay
+	if cardID, ok := cat.FindCardByBead(10305207); !ok || cardID != 10305193 {
+		t.Fatalf("FindCardByBead(10305207) = (%d, %v), want (10305193, true)", cardID, ok)
+	}
+	merged := cat.MergeLootOverlay(LootCatalog{})
+	for _, beadID := range []uint32{10305207, 10305208, 10305217} {
+		if it, ok := merged.Items[beadID]; !ok || it.Kind != "stackable" {
+			t.Fatalf("MergeLootOverlay missing synthesized bead %d: %+v", beadID, it)
+		}
+	}
+
+	// P1-6: Animator rarity 0..3 extraction yields base 1/2/3/4
+	for rar := int32(0); rar <= 3; rar++ {
+		outs, expGain, ok := cat.ResolveExtraction(ExpertJobIDAnimator, 2600474, 25, rar, []byte("seed-anim"))
+		if !ok || len(outs) == 0 || outs[0].Template != 2610042 || outs[0].Count != uint32(rar+1) || expGain == 0 {
+			t.Fatalf("Animator rarity %d extraction = (%+v, exp=%d, ok=%v), want tpl=2610042 qty=%d", rar, outs, expGain, ok, rar+1)
+		}
+	}
+
+	// P1-9: Enchanter shop level tracks rank 1..11; Disassembler preserves persisted level
+	if lvl := cat.ShopLevelForJob(ExpertJobIDEnchanter, 11, 1); lvl != 11 {
+		t.Fatalf("Enchanter ShopLevelForJob rank 11 = %d, want 11", lvl)
+	}
+	if lvl := cat.ShopLevelForJob(ExpertJobIDDisassembler, 11, 4); lvl != 4 {
+		t.Fatalf("Disassembler ShopLevelForJob persisted 4 = %d, want 4", lvl)
+	}
 }

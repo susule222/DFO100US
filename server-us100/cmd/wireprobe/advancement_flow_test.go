@@ -224,8 +224,10 @@ func TestUS100ClassAdvancementAndResetWireFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("padded CMD 483 PvP failed: %v", err)
 	}
-	if len(plan) != 1 || plan[0].ID != 483 || string(plan[0].Payload) != string([]byte{1, 0, 1}) {
-		t.Fatalf("unexpected PvP CMD 483 ACK: %+v", plan)
+	if len(plan) != 3 || plan[0].ID != 483 || string(plan[0].Payload) != string([]byte{1, 0, 1}) ||
+		plan[1].Kind != 0 || plan[1].ID != protocol.NotiPvPSkillProto ||
+		plan[2].Kind != 0 || plan[2].ID != 33 {
+		t.Fatalf("unexpected PvP CMD 483 plan: %+v", plan)
 	}
 	var afterPvP character.State
 	if err := json.Unmarshal(w.role.State, &afterPvP); err != nil {

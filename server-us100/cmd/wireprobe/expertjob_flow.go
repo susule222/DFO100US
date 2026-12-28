@@ -134,17 +134,18 @@ func mergeUniqueByte(base, add []byte) ([]byte, []byte) {
 }
 
 func defaultShopStats(cat *catalog.ExpertJobCatalog, job byte, st expertJobState) (level, endurance uint32) {
-	level = st.ExpertJobShopLevel
-	if level == 0 {
-		level = 1
-	}
+	rank := cat.RankForExp(job, st.ExpertJobExp)
+	level = cat.ShopLevelForJob(job, rank, st.ExpertJobShopLevel)
 	endurance = st.ExpertJobShopEndurance
+	tier, hasTier := cat.RepairTier(job, level)
+	maxEnd := uint32(300)
+	if hasTier && tier.MaxEndurance > 0 {
+		maxEnd = tier.MaxEndurance
+	}
 	if st.ExpertJobShopLevel == 0 && endurance == 0 {
-		if tier, ok := cat.RepairTier(job, level); ok && tier.MaxEndurance > 0 {
-			endurance = tier.MaxEndurance
-		} else {
-			endurance = 300
-		}
+		endurance = maxEnd
+	} else if endurance > maxEnd {
+		endurance = maxEnd
 	}
 	return level, endurance
 }
@@ -187,7 +188,8 @@ func prepareExpertJobEntry(cat *catalog.ExpertJobCatalog, charSvc *character.Ser
 }
 
 // expertJobRankUpAutoLearnNoti builds an incremental NOTI 205 after EXP gain
-// ONLY when crossing a rank threshold unlocks new [auto learn recipe] entries.
+// when crossing a rank threshold unlocks new [auto learn recipe] entries OR
+// updates Enchanter shop level / max endurance (ranks 1..11, 300..700).
 // For Enchanter, only newly-unlocked rarity bytes are included because the
 // client appends to ExpertJobInfo+0x38 without clearing it.
 func (w *worldSession) expertJobRankUpAutoLearnNoti(ctx context.Context, prevExp uint32) []byte {
@@ -212,8 +214,18 @@ func (w *worldSession) expertJobRankUpAutoLearnNoti(ctx context.Context, prevExp
 	allRcp, _ := mergeUniqueUint32(st.ExpertJobRecipes, newRcp)
 	_, rcpAdded := mergeUniqueUint32(prevRcp, newRcp)
 	_, rarAdded := mergeUniqueByte(prevRar, newRar)
-	if !rcpAdded && len(rarAdded) == 0 {
+	if !rcpAdded && len(rarAdded) == 0 && job != protocol.ExpertJobEnchanter {
 		return nil
+	}
+	if job == protocol.ExpertJobEnchanter {
+		oldTier, _ := w.expertJob.RepairTier(job, uint32(prevRank))
+		newTier, _ := w.expertJob.RepairTier(job, uint32(newRank))
+		if newTier.MaxEndurance > oldTier.MaxEndurance && st.ExpertJobShopEndurance > 0 {
+			st.ExpertJobShopEndurance += newTier.MaxEndurance - oldTier.MaxEndurance
+		} else if st.ExpertJobShopEndurance == 0 && newTier.MaxEndurance > 0 {
+			st.ExpertJobShopEndurance = newTier.MaxEndurance
+		}
+		st.ExpertJobShopLevel = uint32(newRank)
 	}
 	shopLevel, shopEndurance := defaultShopStats(w.expertJob, job, st)
 	return protocol.NotiExpertJobInfoPayload(st.ExpertJobGiveupCount, job, allRcp, rarAdded, shopLevel, shopEndurance)
@@ -484,14 +496,15 @@ func (w *worldSession) handleExpertJobCraft(ctx context.Context, p, rawFrame []b
 	key := fmt.Sprintf("expert-craft238/%d/%x", w.role.ID, seed)
 
 	var (
-		prevExp        uint32
-		successCount   uint32
-		failCount      uint32
-		outputs        []protocol.ExpertJobCraftOutput
-		touchedSlots   = map[uint16]bool{}
-		finalMats      map[uint32]uint32
-		savedRole      storage.Character
-		applied        bool
+		prevExp      uint32
+		successCount uint32
+		failCount    uint32
+		bonusCount   byte
+		outputs      []protocol.ExpertJobCraftOutput
+		touchedSlots = map[uint16]bool{}
+		finalMats    map[uint32]uint32
+		savedRole    storage.Character
+		applied      bool
 	)
 	mergedLoot := w.expertJob.MergeLootOverlay(w.loot.Catalog)
 	var equipCat *inventory.EquipmentCatalog
@@ -521,6 +534,7 @@ func (w *worldSession) handleExpertJobCraft(ctx context.Context, p, rawFrame []b
 		deltas := map[uint32]int64{}
 		var totalExpGain uint32
 		var outTpl, perCraftQty uint32
+		var cardUpgrade byte
 		outKind := "stackable"
 
 		if isNormal {
@@ -584,6 +598,7 @@ func (w *worldSession) handleExpertJobCraft(ctx context.Context, p, rawFrame []b
 				return nil, nil, nil, expertJobRefusalErr{code: 17, reason: "insufficient monster cards"}
 			}
 			cardTpl := b.Items[cardIdx].Template
+			cardUpgrade = b.Items[cardIdx].Upgrade
 			beadTpl, ok := rarityRcp.CardToBead[cardTpl]
 			if !ok || beadTpl == 0 {
 				return nil, nil, nil, expertJobRefusalErr{code: 23, reason: fmt.Sprintf("card %d not in rarity recipe %d", cardTpl, rarityRcp.Rarity)}
@@ -600,17 +615,7 @@ func (w *worldSession) handleExpertJobCraft(ctx context.Context, p, rawFrame []b
 					return nil, nil, nil, err
 				}
 			}
-			rate := 100
-			minExp, maxExp := uint32(3), uint32(6)
-			if def, ok := w.expertJob.Job(job); ok {
-				for _, mce := range def.MonsterCardExp {
-					if mce.Rank == rank && int(rarityRcp.Rarity) < len(mce.Rates) {
-						rate = mce.Rates[rarityRcp.Rarity]
-						minExp, maxExp = mce.MinExp, mce.MaxExp
-						break
-					}
-				}
-			}
+			rate, minExp, maxExp := w.expertJob.MonsterCardRateAndExp(job, rank, rarityRcp.Rarity)
 			for i := uint32(0); i < uint32(req.Count); i++ {
 				if deterministicRoll(seed[:], i) < rate {
 					successCount++
@@ -623,11 +628,27 @@ func (w *worldSession) handleExpertJobCraft(ctx context.Context, p, rawFrame []b
 			perCraftQty = 1
 		}
 
+		if isNormal && outKind != "equipment" && successCount > 0 && rank > normalRcp.NeedRank {
+			bonusChance := (rank - normalRcp.NeedRank) * 3
+			if bonusChance > 20 {
+				bonusChance = 20
+			}
+			for i := uint32(0); i < successCount && bonusCount < 255; i++ {
+				if deterministicRoll(seed[:], 50000+i) < bonusChance {
+					bonusCount++
+				}
+			}
+		}
+
 		if successCount > 0 {
-			totalOut := successCount * perCraftQty
-			if outKind == "equipment" && equipCat != nil && equipCat.Has(outTpl) {
+			totalOut := (successCount + uint32(bonusCount)) * perCraftQty
+			if outKind == "equipment" {
 				var eqSlots []uint16
-				b, eqSlots, err = b.AddEquipment(equipCat, w.loot.BagRules.EquipmentSlots, outTpl, totalOut)
+				if equipCat != nil && equipCat.Has(outTpl) {
+					b, eqSlots, err = b.AddEquipment(equipCat, w.loot.BagRules.EquipmentSlots, outTpl, totalOut)
+				} else {
+					b, eqSlots, err = b.AddRawEquipment(w.loot.BagRules.EquipmentSlots, outTpl, 35, totalOut)
+				}
 				if err != nil {
 					return nil, nil, nil, expertJobRefusalErr{code: 4, reason: err.Error()}
 				}
@@ -640,7 +661,7 @@ func (w *worldSession) handleExpertJobCraft(ctx context.Context, p, rawFrame []b
 				touchedSlots[acctSlot] = true
 			} else {
 				var outSlot uint16
-				b, outSlot, err = b.Add(mergedLoot, w.loot.BagRules, outTpl, totalOut)
+				b, outSlot, err = b.AddWithUpgrade(mergedLoot, w.loot.BagRules, outTpl, totalOut, cardUpgrade)
 				if err != nil {
 					return nil, nil, nil, expertJobRefusalErr{code: 4, reason: err.Error()}
 				}
@@ -650,11 +671,25 @@ func (w *worldSession) handleExpertJobCraft(ctx context.Context, p, rawFrame []b
 		}
 
 		maxExp := w.expertJob.MaxExp(job)
+		prevRank := w.expertJob.RankForExp(job, st.ExpertJobExp)
 		st.ExpertJob = job
 		if st.ExpertJobExp+totalExpGain > maxExp {
 			st.ExpertJobExp = maxExp
 		} else {
 			st.ExpertJobExp += totalExpGain
+		}
+		if job == protocol.ExpertJobEnchanter {
+			newRank := w.expertJob.RankForExp(job, st.ExpertJobExp)
+			if newRank > prevRank {
+				oldTier, _ := w.expertJob.RepairTier(job, uint32(prevRank))
+				newTier, _ := w.expertJob.RepairTier(job, uint32(newRank))
+				if newTier.MaxEndurance > oldTier.MaxEndurance && st.ExpertJobShopEndurance > 0 {
+					st.ExpertJobShopEndurance += newTier.MaxEndurance - oldTier.MaxEndurance
+				} else if st.ExpertJobShopEndurance == 0 && newTier.MaxEndurance > 0 {
+					st.ExpertJobShopEndurance = newTier.MaxEndurance
+				}
+			}
+			st.ExpertJobShopLevel = uint32(newRank)
 		}
 		out, err := inventory.SaveBag(current.State, b)
 		if err != nil {
@@ -666,7 +701,7 @@ func (w *worldSession) handleExpertJobCraft(ctx context.Context, p, rawFrame []b
 		}
 		rec, err := json.Marshal(map[string]any{
 			"recipe": req.RecipeID, "count": req.Count, "success": successCount,
-			"fail": failCount, "output": outTpl, "exp_gain": totalExpGain,
+			"bonus": bonusCount, "fail": failCount, "output": outTpl, "exp_gain": totalExpGain,
 		})
 		return out, rec, deltas, err
 	})
@@ -682,7 +717,7 @@ func (w *worldSession) handleExpertJobCraft(ctx context.Context, p, rawFrame []b
 	if err != nil {
 		return nil, 23, err
 	}
-	ack := protocol.ExpertJobCraftSuccess(outputs, successCount, failCount, 0)
+	ack := protocol.ExpertJobCraftSuccess(outputs, successCount, failCount, bonusCount)
 	result := append([]outboundPacket{{"expert_job_craft_ack", 1, protocol.CmdExpertJobCraft, ack}}, plan...)
 	if w.characters != nil && savedRole.WireID != 0 && savedRole.WireID != 0xffff && savedRole.Name != "" {
 		if profile, perr := w.characters.EntryBasicProbe(savedRole, w.channelCtx); perr == nil {
@@ -709,6 +744,9 @@ func (w *worldSession) handleExpertJobEnchantCraft(ctx context.Context, p, rawFr
 	req, err := protocol.DecodeExpertJobEnchantCraft(p)
 	if err != nil {
 		return nil, 19, err
+	}
+	if req.CardSlot == 0 && req.TargetSlot != 0 && req.TargetSlot != 0xffffffff {
+		return nil, 17, fmt.Errorf("invalid card slot 0 (target slot %d)", req.TargetSlot)
 	}
 	b, err := inventory.ReadBag(w.role.State)
 	if err != nil {
@@ -739,7 +777,9 @@ func (w *worldSession) handleExpertJobEnchantCraft(ctx context.Context, p, rawFr
 	if len(plan) == 0 {
 		return nil, 0, nil
 	}
-	// Replace CMD 238 ACK with CMD 1929 ACK format (u8(1), u8(count), [u32 tpl, u32 amount]...).
+	// Replace CMD 238 ACK with CMD 1929 ACK format (u8(1), u8(entryCount), [u32 tpl, u32 qty]...).
+	// Client 0x1404a1444 formats DSTR 0x5f73875 ("成功 x%d 次") using entryCount, so emit
+	// one entry per successful craft (up to 255).
 	outTpl := uint32(0)
 	var successCount uint32
 	if len(plan[0].Payload) >= 14 && plan[0].Payload[0] == 1 && plan[0].Payload[1] > 0 {
@@ -748,7 +788,14 @@ func (w *worldSession) handleExpertJobEnchantCraft(ctx context.Context, p, rawFr
 	}
 	var items []protocol.ExpertJobCraftOutput
 	if outTpl != 0 && successCount > 0 {
-		items = []protocol.ExpertJobCraftOutput{{Template: outTpl, PerCraftAmount: successCount}}
+		n := successCount
+		if n > 255 {
+			n = 255
+		}
+		items = make([]protocol.ExpertJobCraftOutput, 0, n)
+		for i := uint32(0); i < n; i++ {
+			items = append(items, protocol.ExpertJobCraftOutput{Template: outTpl, PerCraftAmount: 1})
+		}
 	}
 	plan[0] = outboundPacket{"expert_job_enchant_craft_ack", 1, protocol.CmdExpertJobEnchantCraft, protocol.ExpertJobEnchantCraftSuccess(items)}
 	return plan, 0, nil
@@ -789,15 +836,20 @@ func (w *worldSession) handleExpertJobGiveUp(ctx context.Context, rawFrame []byt
 		deletedSlots[inventory.GoldSlot] = true
 		if def, ok := w.expertJob.Job(oldJob); ok {
 			clearQuests = append([]uint16(nil), def.ClearQuests...)
+			delSet := make(map[uint32]bool, len(def.GiveupDeleteItems)+len(def.ExtractTools))
 			for _, delTpl := range def.GiveupDeleteItems {
-				for i := 0; i < len(b.Items); {
-					if b.Items[i].Template == delTpl {
-						deletedSlots[b.Items[i].Slot] = true
-						b.Items = slices.Delete(b.Items, i, i+1)
-						continue
-					}
-					i++
+				delSet[delTpl] = true
+			}
+			for _, tool := range def.ExtractTools {
+				delSet[tool.Template] = true
+			}
+			for i := 0; i < len(b.Items); {
+				if delSet[b.Items[i].Template] {
+					deletedSlots[b.Items[i].Slot] = true
+					b.Items = slices.Delete(b.Items, i, i+1)
+					continue
 				}
+				i++
 			}
 		}
 		st.ExpertJob = 0
@@ -834,6 +886,10 @@ func (w *worldSession) handleExpertJobGiveUp(ctx context.Context, rawFrame []byt
 	}
 	plan := []outboundPacket{
 		{"expert_job_giveup_ack", 1, protocol.CmdExpertJobGiveUp, protocol.ExpertJobGiveUpSuccess(newGold, newGiveupCount)},
+		{"expert_job_giveup_info", 0, protocol.NotiExpertJobInfo, protocol.NotiExpertJobInfoPayload(newGiveupCount, 0, nil, nil, 0, 0)},
+	}
+	if closed := w.closeOwnPersonalShopIfAny(); closed != nil {
+		plan = append(plan, *closed)
 	}
 	if invPkts, ierr := w.expertJobInventoryUpdatePackets(saved.State, nil, deletedSlots); ierr == nil {
 		plan = append(plan, invPkts...)
@@ -853,6 +909,11 @@ func (w *worldSession) handleExpertJobGiveUp(ctx context.Context, rawFrame []byt
 			}
 			if payload, perr := protocol.CompletedQuests(completed); perr == nil {
 				plan = append(plan, outboundPacket{"completed_quests_updated", 0, 342, payload})
+			}
+		}
+		if active, aerr := w.quests.Active(ctx, saved); aerr == nil {
+			if trig, terr := w.mergedQuestTriggers(active); terr == nil && trig != nil {
+				plan = append(plan, outboundPacket{"active_quests_triggers_updated", 0, 291, trig})
 			}
 		}
 		if avail, aerr := w.availableQuestPayload(ctx); aerr == nil {
@@ -1043,4 +1104,730 @@ func (w *worldSession) expertJobInventoryUpdatePackets(state json.RawMessage, ma
 		return nil, err
 	}
 	return []outboundPacket{{"expert_job_inventory_updated", 0, 14, update}}, nil
+}
+
+// --- Batch 2: Personal Disassembler & Enchanter Shops ---
+
+func (w *worldSession) closeOwnPersonalShopIfAny() *outboundPacket {
+	if w == nil || w.role.WireID == 0 || w.role.WireID == 0xffff {
+		return nil
+	}
+	hub := w.worldHub()
+	closed, ok := hub.ClosePersonalShop(w.role.WireID)
+	if !ok {
+		return nil
+	}
+	pkt := outboundPacket{
+		Name:    "personal_shop_closed",
+		Kind:    0,
+		ID:      protocol.NotiPersonalShopClosed,
+		Payload: protocol.NotiPersonalShopClosedPayload(closed.OwnerWireID),
+	}
+	hub.BroadcastTownPacket(w, closed.ChannelCtx, closed.TownID, closed.AreaID, pkt)
+	return &pkt
+}
+
+func (w *worldSession) townPersonalShopListPacket() *outboundPacket {
+	if w == nil || w.role.ID == 0 || w.activeDungeon != nil || w.selectingDungeon {
+		return nil
+	}
+	shops := w.worldHub().ShopsInTown(w.channelCtx, w.state.Position.Town, w.state.Position.Area, w.role.WireID)
+	if len(shops) == 0 {
+		return nil
+	}
+	return &outboundPacket{
+		Name:    "personal_shop_list",
+		Kind:    0,
+		ID:      protocol.NotiPersonalShopList,
+		Payload: protocol.NotiPersonalShopListPayload(shops),
+	}
+}
+
+// handlePersonalShopOpen answers CMD 590 (0x24e) for Disassembler (type 0) and Enchanter (type 3).
+func (w *worldSession) handlePersonalShopOpen(ctx context.Context, p []byte) ([]outboundPacket, uint16, error) {
+	if w == nil || w.expertJob == nil || w.role.ID == 0 || w.activeDungeon != nil || w.selectingDungeon {
+		return nil, 19, fmt.Errorf("personal shop requires town character")
+	}
+	req, err := protocol.DecodePersonalShopOpen(p)
+	if err != nil {
+		return nil, 19, err
+	}
+	st, err := readExpertJobState(w.role.State)
+	if err != nil {
+		return nil, 19, err
+	}
+	job := resolveEffectiveExpertJob(st, w.characters, w.account, w.role.ID)
+	var rarities []byte
+	switch req.ShopType {
+	case protocol.PersonalShopTypeDisassembler:
+		if job != protocol.ExpertJobDisassembler {
+			return nil, 22, fmt.Errorf("disassembler shop requires job 3 (have %d)", job)
+		}
+	case protocol.PersonalShopTypeEnchanter:
+		if job != protocol.ExpertJobEnchanter {
+			return nil, 22, fmt.Errorf("enchanter shop requires job 1 (have %d)", job)
+		}
+		rank := w.expertJob.RankForExp(job, st.ExpertJobExp)
+		_, autoRar := w.expertJob.AutoLearnRecipesForRank(job, rank)
+		rarities, _ = mergeUniqueByte(st.ExpertJobRarityRecipes, autoRar)
+	default:
+		return nil, 22, fmt.Errorf("unsupported personal shop type %d", req.ShopType)
+	}
+	shopLevel, endurance := defaultShopStats(w.expertJob, job, st)
+	if endurance == 0 {
+		return nil, 19, fmt.Errorf("personal shop endurance depleted")
+	}
+	fee := req.Fee
+	if fee > 10_000_000 {
+		fee = 10_000_000
+	}
+	posX, posY := req.X, req.Y
+	if posX == 0 && posY == 0 {
+		posX, posY = w.state.Position.X, w.state.Position.Y
+	}
+	shop := &activePersonalShop{
+		OwnerWireID:  w.role.WireID,
+		OwnerCharID:  w.role.ID,
+		OwnerSession: w,
+		ChannelCtx:   w.channelCtx,
+		ShopType:     req.ShopType,
+		ShopLevel:    byte(shopLevel),
+		Fee:          fee,
+		Endurance:    endurance,
+		TownID:       w.state.Position.Town,
+		AreaID:       w.state.Position.Area,
+		X:            posX,
+		Y:            posY,
+		SkinParam:    byte(req.SkinParam),
+		Rarities:     rarities,
+	}
+	hub := w.worldHub()
+	info := hub.OpenPersonalShop(shop)
+	opened := outboundPacket{
+		Name:    "personal_shop_opened",
+		Kind:    0,
+		ID:      protocol.NotiPersonalShopOpened,
+		Payload: protocol.NotiPersonalShopOpenedPayload(info),
+	}
+	hub.BroadcastTownPacket(w, shop.ChannelCtx, shop.TownID, shop.AreaID, opened)
+	return []outboundPacket{
+		{"personal_shop_open_ack", 1, protocol.CmdPersonalShopOpen, protocol.PersonalShopOpenSuccess()},
+		opened,
+	}, 0, nil
+}
+
+// handlePersonalShopEnter answers CMD 591 (0x24f).
+func (w *worldSession) handlePersonalShopEnter(ctx context.Context, p []byte) ([]outboundPacket, uint16, error) {
+	if w == nil || w.role.ID == 0 || w.activeDungeon != nil || w.selectingDungeon {
+		return nil, 22, fmt.Errorf("cannot enter personal shop outside town")
+	}
+	req, err := protocol.DecodePersonalShopEnter(p)
+	if err != nil {
+		return nil, 22, err
+	}
+	shop, ok := w.worldHub().GetPersonalShop(req.OwnerWireID)
+	if !ok || shop.Endurance == 0 {
+		return nil, 22, fmt.Errorf("personal shop %d not open", req.OwnerWireID)
+	}
+	var ack []byte
+	if shop.ShopType == protocol.PersonalShopTypeDisassembler {
+		ack = protocol.PersonalShopEnterDisassemblerSuccess(shop.ShopLevel, shop.Fee, shop.Endurance)
+	} else {
+		ack = protocol.PersonalShopEnterEnchanterSuccess(shop.OwnerWireID, shop.Endurance)
+	}
+	return []outboundPacket{{"personal_shop_enter_ack", 1, protocol.CmdPersonalShopEnter, ack}}, 0, nil
+}
+
+// handlePersonalShopClose answers CMD 592 (0x250) with NOTI 526 (no CMD ACK registered in client).
+func (w *worldSession) handlePersonalShopClose() ([]outboundPacket, uint16, error) {
+	if closed := w.closeOwnPersonalShopIfAny(); closed != nil {
+		return []outboundPacket{*closed}, 0, nil
+	}
+	return nil, 0, nil
+}
+
+// handleExpertJobAction answers CMD 237 (0x0ed).
+func (w *worldSession) handleExpertJobAction(p []byte) ([]outboundPacket, uint16, error) {
+	if w == nil || w.role.ID == 0 || w.activeDungeon != nil || w.selectingDungeon {
+		return nil, 0x13, fmt.Errorf("expert job action unavailable outside town")
+	}
+	req, err := protocol.DecodeExpertJobAction(p)
+	if err != nil {
+		return nil, 0x13, err
+	}
+	st, err := readExpertJobState(w.role.State)
+	if err != nil {
+		return nil, 0x13, err
+	}
+	job := resolveEffectiveExpertJob(st, w.characters, w.account, w.role.ID)
+	if job == 0 {
+		return nil, 0x13, fmt.Errorf("character has no expert job")
+	}
+	return []outboundPacket{
+		{"expert_job_action_ack", 1, protocol.CmdExpertJobAction, protocol.ExpertJobActionSuccess(req.Slot, req.ItemIndex, job)},
+	}, 0, nil
+}
+
+// handlePersonalDisassemble answers CMD 235 (0x0eb) for disassembling at a player's shop.
+func (w *worldSession) handlePersonalDisassemble(ctx context.Context, wear *inventory.WearService, p, rawFrame []byte) ([]outboundPacket, uint16, error) {
+	if w == nil || w.expertJob == nil || w.loot == nil || w.loot.Store == nil || w.role.ID == 0 || w.activeDungeon != nil || w.selectingDungeon {
+		return nil, 22, fmt.Errorf("personal disassemble requires town character")
+	}
+	req, err := protocol.DecodePersonalDisassemble(p)
+	if err != nil {
+		return nil, 23, err
+	}
+	hub := w.worldHub()
+	shop, ok := hub.GetPersonalShop(req.OwnerWireID)
+	if !ok || shop.ShopType != protocol.PersonalShopTypeDisassembler || shop.Endurance == 0 {
+		return nil, 22, fmt.Errorf("disassembler shop %d unavailable", req.OwnerWireID)
+	}
+	isSelf := shop.OwnerCharID == w.role.ID
+	var totalFee uint32
+	if !isSelf {
+		fee64 := uint64(shop.Fee) * uint64(len(req.Items))
+		if fee64 > 0xffffffff {
+			return nil, 10, fmt.Errorf("disassemble fee overflow")
+		}
+		totalFee = uint32(fee64)
+	}
+	enduranceCost := uint32(len(req.Items))
+	if enduranceCost > shop.Endurance {
+		enduranceCost = shop.Endurance
+	}
+	seed := sha256.Sum256(rawFrame)
+	key := fmt.Sprintf("personal-disassemble235/%d/%x", w.role.ID, seed)
+
+	var equipCat *inventory.EquipmentCatalog
+	var disjointMeta inventory.DisjointMetaLookup
+	if wear != nil {
+		equipCat = wear.Catalog
+		disjointMeta = wear.DisjointMeta
+	} else if w.characters != nil {
+		equipCat = w.characters.Equipment
+	}
+
+	var (
+		prevExp      uint32
+		expGain      uint32
+		newUserGold  uint32
+		newEndurance uint32
+		rewards      []protocol.DisjointReward
+		touchedSlots = map[uint16]bool{}
+		finalMats    map[uint32]uint32
+		savedRole    storage.Character
+		applied      bool
+	)
+	removeSlots := make(map[uint16]uint32, len(req.Items))
+	removedSlotList := make([]uint16, 0, len(req.Items))
+	for _, it := range req.Items {
+		removeSlots[it.Slot] = it.Template
+		removedSlotList = append(removedSlotList, it.Slot)
+	}
+
+	savedRole, finalMats, applied, err = w.loot.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, "personal-disassemble-v1", func(current storage.Character, mats map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+		b, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if b.Gold < totalFee {
+			return nil, nil, nil, expertJobRefusalErr{code: 10, reason: fmt.Sprintf("insufficient gold: need %d have %d", totalFee, b.Gold)}
+		}
+		if req.Space == 0 {
+			kept := make([]inventory.BagEquipment, 0, len(b.Equipment))
+			matched := 0
+			for _, eq := range b.Equipment {
+				wantTpl, rm := removeSlots[eq.Slot]
+				if !rm {
+					kept = append(kept, eq)
+					continue
+				}
+				if eq.Template != wantTpl {
+					return nil, nil, nil, expertJobRefusalErr{code: 17, reason: fmt.Sprintf("stale equipment at slot %d", eq.Slot)}
+				}
+				if eq.RentalUntil > 0 || eq.ItemLock == 1 || eq.ItemLock == 2 {
+					return nil, nil, nil, expertJobRefusalErr{code: 23, reason: "locked or rental equipment cannot be disassembled"}
+				}
+				if meta := inventory.ResolveDisjointMeta(equipCat, disjointMeta, eq.Template); meta.Impossible {
+					return nil, nil, nil, expertJobRefusalErr{code: 23, reason: "equipment cannot be disassembled"}
+				}
+				touchedSlots[eq.Slot] = true
+				matched++
+			}
+			if matched != len(req.Items) {
+				return nil, nil, nil, expertJobRefusalErr{code: 17, reason: "disassemble equipment slot missing"}
+			}
+			b.Equipment = kept
+		} else {
+			kept := make([]inventory.BagEquipment, 0, len(b.Avatars))
+			matched := 0
+			for _, av := range b.Avatars {
+				wantTpl, rm := removeSlots[av.Slot]
+				if !rm {
+					kept = append(kept, av)
+					continue
+				}
+				if av.Template != wantTpl || av.ItemLock == 1 || av.ItemLock == 2 {
+					return nil, nil, nil, expertJobRefusalErr{code: 23, reason: "avatar cannot be disassembled"}
+				}
+				matched++
+			}
+			if matched != len(req.Items) {
+				return nil, nil, nil, expertJobRefusalErr{code: 17, reason: "disassemble avatar slot missing"}
+			}
+			b.Avatars = kept
+			b.PruneMissingCloneAppearances()
+		}
+		if totalFee > 0 {
+			b.Gold -= totalFee
+			touchedSlots[inventory.GoldSlot] = true
+		}
+		newUserGold = b.Gold
+
+		yields, rew, gain := inventory.PersonalDisassemblerYields(equipCat, disjointMeta, req.Space, req.Items, uint32(shop.ShopLevel), seed[:])
+		rewards = rew
+		expGain = gain
+		deltas := map[uint32]int64{}
+		for tpl, delta := range yields {
+			deltas[tpl] += int64(delta)
+			mats[tpl] += delta
+			if slot, ok := inventory.AccountCubeSoulSlot(tpl); ok {
+				touchedSlots[slot] = true
+			}
+		}
+
+		out, err := inventory.SaveBag(current.State, b)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if isSelf {
+			st, err := readExpertJobState(current.State)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			prevExp = st.ExpertJobExp
+			_, curEnd := defaultShopStats(w.expertJob, protocol.ExpertJobDisassembler, st)
+			if curEnd <= enduranceCost {
+				newEndurance = 0
+			} else {
+				newEndurance = curEnd - enduranceCost
+			}
+			st.ExpertJob = protocol.ExpertJobDisassembler
+			st.ExpertJobShopLevel = uint32(shop.ShopLevel)
+			st.ExpertJobShopEndurance = newEndurance
+			maxExp := w.expertJob.MaxExp(protocol.ExpertJobDisassembler)
+			if st.ExpertJobExp+expGain > maxExp {
+				st.ExpertJobExp = maxExp
+			} else {
+				st.ExpertJobExp += expGain
+			}
+			out, err = writeExpertJobState(out, st)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		rec, err := json.Marshal(map[string]any{
+			"owner": req.OwnerWireID, "space": req.Space, "count": len(req.Items),
+			"fee": totalFee, "endurance_cost": enduranceCost, "exp_gain": expGain,
+		})
+		return out, rec, deltas, err
+	})
+	if err != nil {
+		return nil, expertJobRefusalCode(err), err
+	}
+	savedRole.WireID = w.role.WireID
+	w.role = savedRole
+	if !applied {
+		return nil, 0, nil
+	}
+
+	var ownerNewGold uint32
+	if !isSelf && shop.OwnerSession != nil && shop.OwnerSession.role.ID != 0 {
+		ownerKey := fmt.Sprintf("personal-disassemble235-owner/%d/%x", shop.OwnerCharID, seed)
+		ownerRole, oApplied, oErr := w.loot.Store.CommitCharacterEvent(ctx, shop.OwnerSession.account, shop.OwnerSession.role.ID, shop.OwnerSession.role.ConfigVersion, ownerKey, "personal-disassemble-owner-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+			ob, err := inventory.ReadBag(current.State)
+			if err != nil {
+				return nil, nil, err
+			}
+			ob.Gold += totalFee
+			ownerNewGold = ob.Gold
+			ost, err := readExpertJobState(current.State)
+			if err != nil {
+				return nil, nil, err
+			}
+			_, curEnd := defaultShopStats(w.expertJob, protocol.ExpertJobDisassembler, ost)
+			if curEnd <= enduranceCost {
+				newEndurance = 0
+			} else {
+				newEndurance = curEnd - enduranceCost
+			}
+			ost.ExpertJob = protocol.ExpertJobDisassembler
+			ost.ExpertJobShopEndurance = newEndurance
+			maxExp := w.expertJob.MaxExp(protocol.ExpertJobDisassembler)
+			if ost.ExpertJobExp+expGain > maxExp {
+				ost.ExpertJobExp = maxExp
+			} else {
+				ost.ExpertJobExp += expGain
+			}
+			out, err := inventory.SaveBag(current.State, ob)
+			if err != nil {
+				return nil, nil, err
+			}
+			out, err = writeExpertJobState(out, ost)
+			if err != nil {
+				return nil, nil, err
+			}
+			rec, _ := json.Marshal(map[string]any{"fee": totalFee, "endurance": newEndurance, "exp_gain": expGain})
+			return out, rec, nil
+		})
+		if oErr == nil && oApplied {
+			ownerRole.WireID = shop.OwnerSession.role.WireID
+			shop.OwnerSession.role = ownerRole
+			ownerPkts := []outboundPacket{
+				{"personal_shop_owner_update", 0, protocol.NotiPersonalShopUpdate, protocol.NotiPersonalShopOwnerUpdatePayload(ownerNewGold, newEndurance, totalFee)},
+			}
+			if shop.OwnerSession.characters != nil && ownerRole.WireID != 0 && ownerRole.WireID != 0xffff && ownerRole.Name != "" {
+				if prof, perr := shop.OwnerSession.characters.EntryBasicProbe(ownerRole, shop.OwnerSession.channelCtx); perr == nil {
+					ownerPkts = append(ownerPkts, outboundPacket{"personal_shop_owner_exp", 0, 2, prof})
+				}
+			}
+			hub.pushPackets(shop.OwnerSession, ownerPkts)
+		}
+	} else if !isSelf {
+		if shop.Endurance <= enduranceCost {
+			newEndurance = 0
+		} else {
+			newEndurance = shop.Endurance - enduranceCost
+		}
+	}
+
+	totalEarned, _ := hub.UpdatePersonalShopStats(shop.OwnerWireID, newEndurance, totalFee)
+
+	ack := protocol.PersonalDisassembleSuccess(removedSlotList, req.Space, req.OwnerWireID, rewards, newUserGold, newEndurance)
+	plan := []outboundPacket{{"personal_disassemble_ack", 1, protocol.CmdPersonalDisassemble, ack}}
+	if req.Space == 0 {
+		if invPkts, ierr := w.expertJobInventoryUpdatePackets(savedRole.State, finalMats, touchedSlots); ierr == nil {
+			plan = append(plan, invPkts...)
+		}
+	} else {
+		avRows := make([][protocol.CurrentItemRecordSize]byte, 0, len(req.Items))
+		for _, it := range req.Items {
+			avRows = append(avRows, protocol.EmptySlotItem(it.Slot))
+		}
+		sort.Slice(avRows, func(i, j int) bool {
+			return binary.LittleEndian.Uint16(avRows[i][:]) < binary.LittleEndian.Uint16(avRows[j][:])
+		})
+		if avUpd, aerr := protocol.US224InventorySpaceUpdate(1, avRows); aerr == nil {
+			plan = append(plan, outboundPacket{"personal_disassemble_avatars_updated", 0, 14, avUpd})
+		}
+		if invPkts, ierr := w.expertJobInventoryUpdatePackets(savedRole.State, finalMats, touchedSlots); ierr == nil {
+			plan = append(plan, invPkts...)
+		}
+	}
+	if isSelf && w.characters != nil && savedRole.WireID != 0 && savedRole.WireID != 0xffff && savedRole.Name != "" {
+		if profile, perr := w.characters.EntryBasicProbe(savedRole, w.channelCtx); perr == nil {
+			plan = append(plan, outboundPacket{"personal_disassemble_exp_updated", 0, 2, profile})
+		}
+	}
+	if isSelf {
+		if rankUp := w.expertJobRankUpAutoLearnNoti(ctx, prevExp); len(rankUp) > 0 {
+			plan = append(plan, outboundPacket{"expert_job_autolearn_updated", 0, protocol.NotiExpertJobInfo, rankUp})
+		}
+	}
+	if newEndurance == 0 {
+		if closed, ok := hub.ClosePersonalShop(shop.OwnerWireID); ok {
+			closePkt := outboundPacket{
+				Name:    "personal_shop_closed",
+				Kind:    0,
+				ID:      protocol.NotiPersonalShopClosed,
+				Payload: protocol.NotiPersonalShopClosedPayload(closed.OwnerWireID),
+			}
+			plan = append(plan, closePkt)
+			hub.BroadcastTownPacket(w, closed.ChannelCtx, closed.TownID, closed.AreaID, closePkt)
+			if !isSelf && shop.OwnerSession != nil {
+				hub.pushPackets(shop.OwnerSession, []outboundPacket{
+					{"personal_shop_depleted", 0, protocol.NotiPersonalShopUpdate, protocol.NotiPersonalShopOwnerClosedPayload(0x0a, totalEarned)},
+				})
+			} else if isSelf {
+				plan = append(plan, outboundPacket{"personal_shop_depleted", 0, protocol.NotiPersonalShopUpdate, protocol.NotiPersonalShopOwnerClosedPayload(0x0a, totalEarned)})
+			}
+		}
+	}
+	if triggers, terr := w.refreshInventoryQuestTriggers(ctx); terr == nil && triggers != nil {
+		plan = append(plan, outboundPacket{"personal_disassemble_quest_triggers", 0, 291, triggers})
+	}
+	plan = append(plan, w.checkTitleBookAfterDisjoint(uint16(len(req.Items)), rewards)...)
+	plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
+	return plan, 0, nil
+}
+
+// handlePersonalEnchant answers CMD 593 (0x251) for enchanting via an Enchanter booth.
+func (w *worldSession) handlePersonalEnchant(ctx context.Context, p, rawFrame []byte) ([]outboundPacket, uint16, error) {
+	if w == nil || w.expertJob == nil || w.loot == nil || w.loot.Store == nil || w.role.ID == 0 || w.activeDungeon != nil || w.selectingDungeon {
+		return nil, 22, fmt.Errorf("personal enchant requires town character")
+	}
+	req, err := protocol.DecodePersonalEnchant(p)
+	if err != nil {
+		return nil, 19, err
+	}
+	hub := w.worldHub()
+	shop, ok := hub.GetPersonalShop(req.OwnerWireID)
+	if !ok || shop.ShopType != protocol.PersonalShopTypeEnchanter || shop.Endurance == 0 {
+		return nil, 22, fmt.Errorf("enchanter shop %d unavailable", req.OwnerWireID)
+	}
+	isSelf := shop.OwnerCharID == w.role.ID
+	fee := shop.Fee
+	if isSelf {
+		fee = 0
+	}
+	seed := sha256.Sum256(rawFrame)
+	key := fmt.Sprintf("personal-enchant593/%d/%x", w.role.ID, seed)
+
+	var (
+		prevExp       uint32
+		succeeded     bool
+		cardTpl       uint32
+		expGain       uint32
+		ownerGold     uint32
+		newEndurance  uint32
+		touchedSpace0 = map[uint16]bool{}
+		touchedWorn   = map[uint16]bool{}
+	)
+	savedRole, applied, err := w.loot.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, "personal-enchant-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, err
+		}
+		if b.Gold < fee {
+			return nil, nil, expertJobRefusalErr{code: 10, reason: fmt.Sprintf("insufficient gold: need %d have %d", fee, b.Gold)}
+		}
+		cardIdx := -1
+		for i := range b.Items {
+			if b.Items[i].Slot == req.CardSlot && b.Items[i].Amount > 0 {
+				cardIdx = i
+				break
+			}
+		}
+		if cardIdx < 0 {
+			return nil, nil, expertJobRefusalErr{code: 17, reason: fmt.Sprintf("monster card missing at slot %d", req.CardSlot)}
+		}
+		cardTpl = b.Items[cardIdx].Template
+		var cardRarity byte
+		if rr, _, validCard := w.expertJob.FindRarityRecipeByCard(cardTpl); validCard {
+			cardRarity = rr.Rarity
+		} else if meta, ok := inventory.LookupMonsterCard(cardTpl); ok {
+			cardRarity = meta.Rarity
+		} else {
+			return nil, nil, expertJobRefusalErr{code: 23, reason: fmt.Sprintf("item %d is not a valid monster card", cardTpl)}
+		}
+		if len(shop.Rarities) > 0 && !slices.Contains(shop.Rarities, cardRarity) {
+			return nil, nil, expertJobRefusalErr{code: 21, reason: fmt.Sprintf("enchanter shop does not support card rarity %d", cardRarity)}
+		}
+		var targetList *[]inventory.BagEquipment
+		if req.TargetSpace == 0 {
+			b.Equipment = append([]inventory.BagEquipment(nil), b.Equipment...)
+			targetList = &b.Equipment
+		} else {
+			b.Worn = append([]inventory.BagEquipment(nil), b.Worn...)
+			targetList = &b.Worn
+		}
+		targetIdx := -1
+		for i := range *targetList {
+			if (*targetList)[i].Slot == req.TargetSlot {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 {
+			return nil, nil, expertJobRefusalErr{code: 17, reason: fmt.Sprintf("enchant target missing at space=%d slot=%d", req.TargetSpace, req.TargetSlot)}
+		}
+		rate, minExp, maxExp := w.expertJob.MonsterCardRateAndExp(protocol.ExpertJobEnchanter, int(shop.ShopLevel), cardRarity)
+		succeeded = deterministicRoll(seed[:], 0) < rate
+		if succeeded {
+			(*targetList)[targetIdx].EnchantCard = cardTpl
+			(*targetList)[targetIdx].EnchantUpgrade = b.Items[cardIdx].Upgrade
+			expGain = deterministicRange(seed[:], 0, minExp, maxExp)
+		}
+		if b.Items[cardIdx].Amount == 1 {
+			b.Items = slices.Delete(b.Items, cardIdx, cardIdx+1)
+		} else {
+			b.Items[cardIdx].Amount--
+		}
+		touchedSpace0[req.CardSlot] = true
+		if req.TargetSpace == 0 {
+			touchedSpace0[req.TargetSlot] = true
+		} else {
+			touchedWorn[req.TargetSlot] = true
+		}
+		if fee > 0 {
+			b.Gold -= fee
+			touchedSpace0[inventory.GoldSlot] = true
+		}
+		out, err := inventory.SaveBag(current.State, b)
+		if err != nil {
+			return nil, nil, err
+		}
+		if isSelf {
+			st, err := readExpertJobState(current.State)
+			if err != nil {
+				return nil, nil, err
+			}
+			prevExp = st.ExpertJobExp
+			ownerGold = b.Gold
+			_, curEnd := defaultShopStats(w.expertJob, protocol.ExpertJobEnchanter, st)
+			if curEnd <= 1 {
+				newEndurance = 0
+			} else {
+				newEndurance = curEnd - 1
+			}
+			prevRank := w.expertJob.RankForExp(protocol.ExpertJobEnchanter, st.ExpertJobExp)
+			maxExp := w.expertJob.MaxExp(protocol.ExpertJobEnchanter)
+			if st.ExpertJobExp+expGain > maxExp {
+				st.ExpertJobExp = maxExp
+			} else {
+				st.ExpertJobExp += expGain
+			}
+			newRank := w.expertJob.RankForExp(protocol.ExpertJobEnchanter, st.ExpertJobExp)
+			if newRank > prevRank {
+				oldTier, _ := w.expertJob.RepairTier(protocol.ExpertJobEnchanter, uint32(prevRank))
+				newTier, _ := w.expertJob.RepairTier(protocol.ExpertJobEnchanter, uint32(newRank))
+				if newTier.MaxEndurance > oldTier.MaxEndurance {
+					newEndurance += newTier.MaxEndurance - oldTier.MaxEndurance
+				}
+			}
+			st.ExpertJob = protocol.ExpertJobEnchanter
+			st.ExpertJobShopLevel = uint32(newRank)
+			st.ExpertJobShopEndurance = newEndurance
+			out, err = writeExpertJobState(out, st)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		rec, _ := json.Marshal(map[string]any{"card": cardTpl, "succeeded": succeeded, "fee": fee, "exp_gain": expGain})
+		return out, rec, nil
+	})
+	if err != nil {
+		return nil, expertJobRefusalCode(err), err
+	}
+	savedRole.WireID = w.role.WireID
+	w.role = savedRole
+	if !applied {
+		return nil, 0, nil
+	}
+
+	if !isSelf && shop.OwnerSession != nil && shop.OwnerSession.role.ID != 0 {
+		ownerKey := fmt.Sprintf("personal-enchant593-owner/%d/%x", shop.OwnerCharID, seed)
+		ownerRole, oApplied, oErr := w.loot.Store.CommitCharacterEvent(ctx, shop.OwnerSession.account, shop.OwnerSession.role.ID, shop.OwnerSession.role.ConfigVersion, ownerKey, "personal-enchant-owner-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+			ob, err := inventory.ReadBag(current.State)
+			if err != nil {
+				return nil, nil, err
+			}
+			ob.Gold += fee
+			ownerGold = ob.Gold
+			ost, err := readExpertJobState(current.State)
+			if err != nil {
+				return nil, nil, err
+			}
+			_, curEnd := defaultShopStats(w.expertJob, protocol.ExpertJobEnchanter, ost)
+			if curEnd <= 1 {
+				newEndurance = 0
+			} else {
+				newEndurance = curEnd - 1
+			}
+			maxExp := w.expertJob.MaxExp(protocol.ExpertJobEnchanter)
+			if ost.ExpertJobExp+expGain > maxExp {
+				ost.ExpertJobExp = maxExp
+			} else {
+				ost.ExpertJobExp += expGain
+			}
+			ost.ExpertJob = protocol.ExpertJobEnchanter
+			ost.ExpertJobShopEndurance = newEndurance
+			out, err := inventory.SaveBag(current.State, ob)
+			if err != nil {
+				return nil, nil, err
+			}
+			out, err = writeExpertJobState(out, ost)
+			if err != nil {
+				return nil, nil, err
+			}
+			rec, _ := json.Marshal(map[string]any{"fee": fee, "endurance": newEndurance, "exp_gain": expGain})
+			return out, rec, nil
+		})
+		if oErr == nil && oApplied {
+			ownerRole.WireID = shop.OwnerSession.role.WireID
+			shop.OwnerSession.role = ownerRole
+			ownerPkts := []outboundPacket{
+				{"personal_shop_owner_update", 0, protocol.NotiPersonalShopUpdate, protocol.NotiPersonalShopOwnerUpdatePayload(ownerGold, newEndurance, fee)},
+			}
+			if shop.OwnerSession.characters != nil && ownerRole.WireID != 0 && ownerRole.WireID != 0xffff && ownerRole.Name != "" {
+				if prof, perr := shop.OwnerSession.characters.EntryBasicProbe(ownerRole, shop.OwnerSession.channelCtx); perr == nil {
+					ownerPkts = append(ownerPkts, outboundPacket{"personal_shop_owner_exp", 0, 2, prof})
+				}
+			}
+			hub.pushPackets(shop.OwnerSession, ownerPkts)
+		}
+	} else if !isSelf {
+		if shop.Endurance <= 1 {
+			newEndurance = 0
+		} else {
+			newEndurance = shop.Endurance - 1
+		}
+	}
+
+	totalEarned, _ := hub.UpdatePersonalShopStats(shop.OwnerWireID, newEndurance, fee)
+	plan := []outboundPacket{
+		{"personal_enchant_ack", 1, protocol.CmdPersonalEnchant, protocol.PersonalEnchantSuccess(succeeded, cardTpl, req.TargetSpace, newEndurance, fee, ownerGold)},
+	}
+	if invPkts, ierr := w.expertJobInventoryUpdatePackets(savedRole.State, nil, touchedSpace0); ierr == nil {
+		plan = append(plan, invPkts...)
+	}
+	if len(touchedWorn) > 0 {
+		if b, berr := inventory.ReadBag(savedRole.State); berr == nil {
+			var wornRows [][protocol.CurrentItemRecordSize]byte
+			for _, wq := range b.Worn {
+				if touchedWorn[wq.Slot] {
+					wornRows = append(wornRows, inventory.EquipmentRow(wq))
+				}
+			}
+			if len(wornRows) > 0 {
+				if wu, werr := protocol.US224WornUpdateWithEmblems(wornRows, b.WornAvatarEmblemMap()); werr == nil {
+					plan = append(plan, outboundPacket{"personal_enchant_worn_updated", 0, 14, wu})
+				}
+				plan = append(plan, statusRecalcPacket("personal_enchant_status_recalculated"))
+				if succeeded && w.characters != nil && w.characters.Equipment != nil && savedRole.WireID != 0 && savedRole.WireID != 0xffff {
+					if fameBody, ferr := protocol.AdventurerFameUpdate(savedRole.WireID, w.characters.Equipment.AdventurerFame(savedRole.State)); ferr == nil {
+						plan = append(plan, outboundPacket{"personal_enchant_fame_updated", 0, protocol.AdventurerFameNotiID, fameBody})
+					}
+				}
+			}
+		}
+	}
+	if isSelf && w.characters != nil && savedRole.WireID != 0 && savedRole.WireID != 0xffff && savedRole.Name != "" {
+		if profile, perr := w.characters.EntryBasicProbe(savedRole, w.channelCtx); perr == nil {
+			plan = append(plan, outboundPacket{"personal_enchant_exp_updated", 0, 2, profile})
+		}
+		if rankUp := w.expertJobRankUpAutoLearnNoti(ctx, prevExp); len(rankUp) > 0 {
+			plan = append(plan, outboundPacket{"expert_job_autolearn_updated", 0, protocol.NotiExpertJobInfo, rankUp})
+		}
+	}
+	if newEndurance == 0 {
+		if closed, ok := hub.ClosePersonalShop(shop.OwnerWireID); ok {
+			closePkt := outboundPacket{
+				Name:    "personal_shop_closed",
+				Kind:    0,
+				ID:      protocol.NotiPersonalShopClosed,
+				Payload: protocol.NotiPersonalShopClosedPayload(closed.OwnerWireID),
+			}
+			plan = append(plan, closePkt)
+			hub.BroadcastTownPacket(w, closed.ChannelCtx, closed.TownID, closed.AreaID, closePkt)
+			if !isSelf && shop.OwnerSession != nil {
+				hub.pushPackets(shop.OwnerSession, []outboundPacket{
+					{"personal_shop_depleted", 0, protocol.NotiPersonalShopUpdate, protocol.NotiPersonalShopOwnerClosedPayload(0x0a, totalEarned)},
+				})
+			} else if isSelf {
+				plan = append(plan, outboundPacket{"personal_shop_depleted", 0, protocol.NotiPersonalShopUpdate, protocol.NotiPersonalShopOwnerClosedPayload(0x0a, totalEarned)})
+			}
+		}
+	}
+	return plan, 0, nil
 }

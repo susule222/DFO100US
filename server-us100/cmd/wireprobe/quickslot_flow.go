@@ -61,11 +61,7 @@ func (w *worldSession) moveStack(rules inventory.BagRules, key string,
 				if it.ItemLock != 0 {
 					hasLock = true
 				}
-				row := protocol.OrdinaryItem(it.Slot, it.Template, it.Amount)
-				if it.SortLocked {
-					row[protocol.ItemSortLockOffset] = 1
-				}
-				return row
+				return inventory.BagItemRow(it)
 			}
 		}
 		return protocol.EmptySlotItem(slot)

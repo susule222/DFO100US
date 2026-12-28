@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	"crypto/sha256"
 	"dfolan/internal/catalog"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/storage"
@@ -277,6 +278,82 @@ func addDisjointYield(yields map[uint32]uint32, c *EquipmentCatalog, lookup Disj
 // calculates the Cube Fragment / Soul yields destined for fixed slots 363..374.
 func DisjointBag(b Bag, c *EquipmentCatalog, req protocol.DisjointRequest) (Bag, []protocol.DisjointReward, map[uint32]uint32, error) {
 	return DisjointBagWithMeta(b, c, nil, req)
+}
+
+// ResolveDisjointMeta resolves equipment level, rarity, and impossible flags.
+func ResolveDisjointMeta(c *EquipmentCatalog, lookup DisjointMetaLookup, template uint32) DisjointEquipmentMeta {
+	return resolveDisjointMeta(c, lookup, template)
+}
+
+// PersonalDisassemblerYields computes Cube Fragment & Soul yields for a player
+// Disassembler shop of level 1..11, scaling Clear Cubes by +(shopLevel*5)% and
+// rolling deterministic bonus colored/gold cubes and souls on higher levels.
+func PersonalDisassemblerYields(c *EquipmentCatalog, lookup DisjointMetaLookup, space byte, items []protocol.DisjointItem, shopLevel uint32, seed []byte) (map[uint32]uint32, []protocol.DisjointReward, uint32) {
+	if shopLevel < 1 {
+		shopLevel = 1
+	}
+	if shopLevel > 11 {
+		shopLevel = 11
+	}
+	yields := map[uint32]uint32{}
+	var expGain uint32
+	for idx, it := range items {
+		addDisjointYield(yields, c, lookup, space, it)
+		if space == 1 {
+			expGain += 3
+			continue
+		}
+		meta := resolveDisjointMeta(c, lookup, it.Template)
+		// Grant 1..3 Disassembler EXP per item based on rarity.
+		switch {
+		case meta.Rarity >= 4:
+			expGain += 3
+		case meta.Rarity >= 2:
+			expGain += 2
+		default:
+			expGain += 1
+		}
+		if len(seed) == 0 {
+			continue
+		}
+		h := sha256.New()
+		h.Write(seed)
+		var b [4]byte
+		binary.LittleEndian.PutUint32(b[:], uint32(idx+1))
+		h.Write(b[:])
+		sum := h.Sum(nil)
+		roll := binary.LittleEndian.Uint32(sum[:4]) % 100
+		if meta.Rarity >= 2 && roll < shopLevel*3 {
+			yields[GoldCubeFragmentID] += 1
+		} else if meta.Rarity >= 1 && roll < shopLevel*4 {
+			cid := coloredCubeIDs[sum[4]%uint8(len(coloredCubeIDs))]
+			yields[cid] += 1
+		}
+		if shopLevel >= 5 && !meta.ExcludeSoul && meta.Rarity >= 2 {
+			sroll := binary.LittleEndian.Uint32(sum[8:12]) % 100
+			if sroll < (shopLevel - 3) {
+				yields[RareSoulID] += 1
+			}
+		}
+	}
+	if clearAmt := yields[ClearCubeFragmentID]; clearAmt > 0 {
+		yields[ClearCubeFragmentID] = (clearAmt*(100+shopLevel*5) + 99) / 100
+	}
+	rewards := make([]protocol.DisjointReward, 0, len(yields))
+	for _, matID := range disjointRewardOrder {
+		if delta := yields[matID]; delta > 0 {
+			fixedSlot, ok := AccountCubeSoulSlot(matID)
+			if !ok {
+				continue
+			}
+			rewards = append(rewards, protocol.DisjointReward{
+				Slot:     fixedSlot,
+				Template: matID,
+				Count:    delta,
+			})
+		}
+	}
+	return yields, rewards, expGain
 }
 
 // DisjointBagWithMeta removes all requested equipment or avatar slots atomically

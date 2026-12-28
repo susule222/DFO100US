@@ -99,3 +99,56 @@ func TestBossNamedChampionMultiplier(t *testing.T) {
 		t.Fatalf("boss gain=%d, want %d (normal=%d), err=%v", bossGain, namedGain, normalGain, e)
 	}
 }
+
+func TestAddExperienceLevelCapClampAndHonorProgression(t *testing.T) {
+	c, e := catalog.LoadProgression("../../configs/us100/progression.generated.json")
+	if e != nil {
+		t.Fatal(e)
+	}
+	r, e := LoadRules("../../configs/us100/rules.experience.json")
+	if e != nil {
+		t.Fatal(e)
+	}
+	capTotal := c.Thresholds[int(r.LevelCap)-1] // 5,775,350,899 for Lv.100
+	if capTotal != 5775350899 {
+		t.Fatalf("unexpected Lv.100 capTotal=%d", capTotal)
+	}
+	// Crossing cap from Lv.99 clamps Experience at capTotal and reports OverflowGain.
+	lv99Start := c.Thresholds[97]
+	adv, e := AddExperience(c, r, 99, lv99Start, (capTotal-lv99Start)+50000)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if adv.Level != 100 || adv.Experience != capTotal || adv.OverflowGain != 50000 {
+		t.Fatalf("cross-cap advance=%+v want level=100 exp=%d overflow=50000", adv, capTotal)
+	}
+	// Gaining at Lv.100 clamps Experience and routes full gain into OverflowGain.
+	adv2, e := AddExperience(c, r, 100, capTotal-1000, 3500)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if adv2.Level != 100 || adv2.Experience != capTotal || adv2.OverflowGain != 3500 {
+		t.Fatalf("at-cap advance=%+v want level=100 exp=%d overflow=3500", adv2, capTotal)
+	}
+	// Legacy save already above capTotal still clamps cleanly without error.
+	adv3, e := AddExperience(c, r, 100, capTotal+999, 250)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if adv3.Level != 100 || adv3.Experience != capTotal || adv3.OverflowGain != 250 {
+		t.Fatalf("legacy-above-cap advance=%+v want level=100 exp=%d overflow=250", adv3, capTotal)
+	}
+	// Honor progression: 0 -> 1, Lv.1->2 at 10M, Lv.2->3 at 20M, clamps at 305.
+	hlv, hexp := AddHonorExperience(0, 0, 10_000_000)
+	if hlv != 2 || hexp != 0 {
+		t.Fatalf("honor 0+10M = (%d,%d) want (2,0)", hlv, hexp)
+	}
+	hlv, hexp = AddHonorExperience(2, 5_000_000, 20_000_000)
+	if hlv != 3 || hexp != 5_000_000 {
+		t.Fatalf("honor 2(5M)+20M = (%d,%d) want (3,5000000)", hlv, hexp)
+	}
+	hlv, hexp = AddHonorExperience(304, 0, 999_000_000_000)
+	if hlv != HonorMaxLevel || hexp != uint64(HonorMaxLevel-1)*HonorExpStep {
+		t.Fatalf("honor clamp = (%d,%d) want (%d,%d)", hlv, hexp, HonorMaxLevel, uint64(HonorMaxLevel-1)*HonorExpStep)
+	}
+}

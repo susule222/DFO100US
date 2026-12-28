@@ -43,6 +43,7 @@ type WearService struct {
 	BagRules     BagRules
 	Rules        WearRules
 	DisjointMeta DisjointMetaLookup
+	ExpertJob    *catalog.ExpertJobCatalog
 }
 
 func (s *WearService) conquerorBonus(accountID int64) byte {

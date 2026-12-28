@@ -151,6 +151,9 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 			reward = nil
 		} else if len(kind) == 1 && kind[0].Text == "[expert job]" && len(d.RewardCells) == 1 && d.RewardCells[0].Type == 0 && d.RewardCells[0].Value >= 1 && d.RewardCells[0].Value <= 4 {
 			expertJobReward = byte(d.RewardCells[0].Value)
+			if state.ExpertJob != 0 && state.ExpertJob != expertJobReward {
+				return nil, nil, nil, fmt.Errorf("character already has expert job %d", state.ExpertJob)
+			}
 			reward = nil
 		} else if len(kind) == 1 && kind[0].Text == "[slot expansion]" && len(d.RewardCells) == 1 && d.RewardCells[0].Type == 0 {
 			slotExpansionReward = character.SlotExpansionBitForReward(d.RewardCells[0].Value)
@@ -268,13 +271,17 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 					}
 				}
 			}
-			if expertJobReward > 0 && expertJobReward != state.ExpertJob {
+			if expertJobReward > 0 && state.ExpertJob == 0 {
 				rawEJ, e := json.Marshal(expertJobReward)
 				if e != nil {
 					return nil, nil, nil, e
 				}
 				doc["expert_job"] = rawEJ
 				doc["expert_job_exp"] = json.RawMessage("0")
+				doc["expert_job_shop_level"] = json.RawMessage("1")
+				doc["expert_job_shop_endurance"] = json.RawMessage("300")
+				delete(doc, "expert_job_recipes")
+				delete(doc, "expert_job_rarity_recipes")
 				grantedExpertJob = expertJobReward
 			}
 			if slotExpansionReward != 0 && state.SlotExpansionMask&slotExpansionReward != slotExpansionReward {

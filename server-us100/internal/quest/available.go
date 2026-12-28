@@ -155,6 +155,9 @@ func (s *Service) Available(ctx context.Context, role storage.Character) ([]uint
 		if uint32(state.Level) < en.MinimumLevel || uint32(state.Level) > en.MaximumLevel {
 			continue
 		}
+		if en.ExpertJobReward != 0 && state.ExpertJob != 0 {
+			continue
+		}
 		if !characterEligible(en, job, state.Advancement, state.Awakening) {
 			continue
 		}

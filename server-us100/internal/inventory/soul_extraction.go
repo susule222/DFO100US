@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	"crypto/sha256"
 	"dfolan/internal/catalog"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/storage"
@@ -199,9 +200,22 @@ func (s *WearService) ExtractProfessionMaterial(ctx context.Context, loot catalo
 		if !ok || tool.Template != expectedTool.Template || eqIdx < 0 || expectedEqIdx < 0 || b.Equipment[eqIdx].Template != snapshot.Equipment[expectedEqIdx].Template {
 			return nil, nil, nil, ErrSoulExtractionMissing
 		}
-		spec, validTool := professionExtractorTools[tool.Template]
-		if !validTool || spec.Job != state.Job || ExpertJobRank(state.Exp) < spec.MinRank {
-			return nil, nil, nil, fmt.Errorf("invalid extractor or insufficient profession rank")
+		minRank := 0
+		if s.ExpertJob != nil {
+			tjob, toolSpec, ok := s.ExpertJob.FindExtractTool(tool.Template)
+			if !ok || tjob != state.Job {
+				return nil, nil, nil, fmt.Errorf("invalid extractor for profession %d", state.Job)
+			}
+			minRank = toolSpec.NeedRank
+		} else {
+			spec, validTool := professionExtractorTools[tool.Template]
+			if !validTool || spec.Job != state.Job {
+				return nil, nil, nil, fmt.Errorf("invalid extractor for profession %d", state.Job)
+			}
+			minRank = spec.MinRank
+		}
+		if ExpertJobRank(state.Exp) < minRank {
+			return nil, nil, nil, fmt.Errorf("insufficient profession rank for extractor %d", tool.Template)
 		}
 		eq := b.Equipment[eqIdx]
 		if eq.RentalUntil > 0 || eq.ItemLock == 1 || eq.ItemLock == 2 {
@@ -214,31 +228,66 @@ func (s *WearService) ExtractProfessionMaterial(ctx context.Context, loot catalo
 		if !known && s.Catalog != nil && s.Catalog.Has(eq.Template) {
 			meta, known = resolveDisjointMeta(s.Catalog, nil, eq.Template), true
 		}
-		tpl, qty, supported := resolveExtractionReward(state.Job, meta)
-		if !known || !supported {
+		if !known || meta.Impossible || meta.Level == 0 || meta.Level > 200 || meta.Rarity < 0 || meta.Rarity > 6 {
 			return nil, nil, nil, fmt.Errorf("no verified extraction result for job %d equipment %d", state.Job, eq.Template)
 		}
-		var deltas map[uint32]int64
-		if acctSlot, isAcct := AccountCubeSoulSlot(tpl); isAcct {
-			deltas = map[uint32]int64{tpl: int64(qty)}
-			newTotal := currentMats[tpl] + qty
-			rewards = []protocol.SoulExtractionReward{{Slot: acctSlot, Template: tpl, Total: newTotal}}
-		} else {
-			if item := loot.Items[tpl]; item.Kind != "stackable" || item.StackableType != "[material expert job]" {
-				return nil, nil, nil, fmt.Errorf("profession material %d missing from live catalog", tpl)
-			}
-			var slot uint16
-			b, slot, err = b.Add(loot, s.BagRules, tpl, qty)
-			if err != nil {
-				if err.Error() == "bag category is full" {
-					return nil, nil, nil, ErrSoulExtractionFull
+		var outItems []catalog.ExpertJobItemCount
+		var expGain uint32 = 1
+		if s.ExpertJob != nil {
+			seed := sha256.Sum256([]byte(key))
+			var ok bool
+			outItems, expGain, ok = s.ExpertJob.ResolveExtraction(state.Job, tool.Template, meta.Level, meta.Rarity, seed[:])
+			if !ok {
+				tpl, qty, supported := resolveExtractionReward(state.Job, meta)
+				if !supported {
+					return nil, nil, nil, fmt.Errorf("no verified extraction result for job %d equipment %d", state.Job, eq.Template)
 				}
-				return nil, nil, nil, err
+				outItems = []catalog.ExpertJobItemCount{{Template: tpl, Count: qty}}
+				expGain = 1
 			}
-			for _, i := range b.Items {
-				if i.Slot == slot {
-					rewards = []protocol.SoulExtractionReward{{Slot: slot, Template: tpl, Total: i.Amount}}
-					break
+		} else {
+			tpl, qty, supported := resolveExtractionReward(state.Job, meta)
+			if !supported {
+				return nil, nil, nil, fmt.Errorf("no verified extraction result for job %d equipment %d", state.Job, eq.Template)
+			}
+			outItems = []catalog.ExpertJobItemCount{{Template: tpl, Count: qty}}
+		}
+		if expGain == 0 {
+			expGain = 1
+		}
+		var deltas map[uint32]int64
+		rewards = make([]protocol.SoulExtractionReward, 0, len(outItems))
+		for _, it := range outItems {
+			if acctSlot, isAcct := AccountCubeSoulSlot(it.Template); isAcct {
+				if deltas == nil {
+					deltas = map[uint32]int64{}
+				}
+				deltas[it.Template] += int64(it.Count)
+				newTotal := currentMats[it.Template] + uint32(deltas[it.Template])
+				rewards = append(rewards, protocol.SoulExtractionReward{Slot: acctSlot, Template: it.Template, Total: newTotal})
+			} else {
+				item, ok := loot.Items[it.Template]
+				if !ok || item.Kind != "stackable" {
+					// Secondary bonus/big-win drops absent from catalog are skipped cleanly
+					// only after the primary reward (index 0) is guaranteed valid.
+					if len(rewards) == 0 {
+						return nil, nil, nil, fmt.Errorf("profession material %d missing from live catalog", it.Template)
+					}
+					continue
+				}
+				var slot uint16
+				b, slot, err = b.Add(loot, s.BagRules, it.Template, it.Count)
+				if err != nil {
+					if err.Error() == "bag category is full" {
+						return nil, nil, nil, ErrSoulExtractionFull
+					}
+					return nil, nil, nil, err
+				}
+				for _, i := range b.Items {
+					if i.Slot == slot {
+						rewards = append(rewards, protocol.SoulExtractionReward{Slot: slot, Template: it.Template, Total: i.Amount})
+						break
+					}
 				}
 			}
 		}
@@ -251,9 +300,14 @@ func (s *WearService) ExtractProfessionMaterial(ctx context.Context, loot catalo
 		if err = json.Unmarshal(out, &fields); err != nil {
 			return nil, nil, nil, err
 		}
-		// Local PVF extract-exp rows are 0,1 for all extractor tiers.
-		if state.Exp < expertJobLevelThresholds[len(expertJobLevelThresholds)-1] {
-			state.Exp++
+		maxExp := expertJobLevelThresholds[len(expertJobLevelThresholds)-1]
+		if s.ExpertJob != nil {
+			maxExp = s.ExpertJob.MaxExp(state.Job)
+		}
+		if state.Exp+expGain > maxExp {
+			state.Exp = maxExp
+		} else {
+			state.Exp += expGain
 		}
 		fields["expert_job"] = json.RawMessage(strconv.FormatUint(uint64(state.Job), 10))
 		fields["expert_job_exp"] = json.RawMessage(strconv.FormatUint(uint64(state.Exp), 10))

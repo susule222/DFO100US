@@ -697,6 +697,9 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		// Pause the Town AI background ticker while writing the area transition
 		// batch so NOTI 22/23/2 frames cannot interleave before NOTI 24.
 		w.setTownAIView(false, saved.Position.Town, saved.Position.Area)
+		if old.Position.Town != saved.Position.Town || old.Position.Area != saved.Position.Area {
+			w.closeOwnPersonalShopIfAny()
+		}
 		if w.hub != nil && (old.Position.Town != saved.Position.Town || old.Position.Area != saved.Position.Area) {
 			w.hub.BroadcastAreaLeave(w, w.role.WireID, w.channelCtx, old.Position.Town, old.Position.Area)
 		}
@@ -745,6 +748,11 @@ func (w *worldSession) handle(id uint16, p []byte, send func(byte, uint16, []byt
 		}
 		if w.hub != nil && (old.Position.Town != saved.Position.Town || old.Position.Area != saved.Position.Area) {
 			w.hub.BroadcastAreaEnter(w)
+		}
+		if shopPkt := w.townPersonalShopListPacket(); shopPkt != nil {
+			if e = send(shopPkt.Kind, shopPkt.ID, shopPkt.Payload); e != nil {
+				return e
+			}
 		}
 		w.delayTownAIArrival(4 * time.Second)
 		w.setTownAIView(w.activeDungeon == nil && !w.selectingDungeon, saved.Position.Town, saved.Position.Area)

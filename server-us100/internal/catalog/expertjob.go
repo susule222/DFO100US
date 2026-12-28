@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,6 +27,7 @@ type ExpertJobCatalog struct {
 	recipeByID       map[uint32]*ExpertJobRecipe
 	rarityRecipeByID map[uint32]*ExpertJobRarityRecipe
 	rarityByCard     map[uint32]rarityCardBinding
+	beadToCard       map[uint32]uint32
 	toolByID         map[uint32]toolBinding
 }
 
@@ -161,6 +164,7 @@ func (c *ExpertJobCatalog) buildIndex() {
 	c.recipeByID = map[uint32]*ExpertJobRecipe{}
 	c.rarityRecipeByID = map[uint32]*ExpertJobRarityRecipe{}
 	c.rarityByCard = map[uint32]rarityCardBinding{}
+	c.beadToCard = map[uint32]uint32{}
 	c.toolByID = map[uint32]toolBinding{}
 	for job, def := range c.Jobs {
 		if def == nil {
@@ -178,6 +182,9 @@ func (c *ExpertJobCatalog) buildIndex() {
 			c.rarityRecipeByID[rr.RecipeID] = rr
 			for cardID, beadID := range rr.CardToBead {
 				c.rarityByCard[cardID] = rarityCardBinding{recipe: rr, beadID: beadID}
+				if beadID != 0 {
+					c.beadToCard[beadID] = cardID
+				}
 			}
 		}
 		for _, tool := range def.ExtractTools {
@@ -325,6 +332,268 @@ func (c *ExpertJobCatalog) FindRarityRecipeByCard(cardID uint32) (*ExpertJobRari
 	return b.recipe, b.beadID, true
 }
 
+func (c *ExpertJobCatalog) FindCardByBead(beadID uint32) (uint32, bool) {
+	if c == nil || beadID == 0 {
+		return 0, false
+	}
+	cardID, ok := c.beadToCard[beadID]
+	return cardID, ok
+}
+
+// MonsterCardRateAndExp resolves the Enchanter card-to-bead success rate (0..100)
+// and EXP gain range for a profession rank and card rarity. In US100 PVF
+// enchanter.exj [monster card exp], Legendary (rarity 6) is stored at index 5
+// (90% at rank 10, 100% at rank 11) while index 6 is 0 across all ranks.
+func (c *ExpertJobCatalog) MonsterCardRateAndExp(job byte, rank int, rarity byte) (rate int, minExp, maxExp uint32) {
+	if def, ok := c.Job(job); ok {
+		for _, mce := range def.MonsterCardExp {
+			if mce.Rank != rank {
+				continue
+			}
+			idx := int(rarity)
+			if rarity == 6 && len(mce.Rates) > 5 && (len(mce.Rates) <= 6 || mce.Rates[6] == 0) {
+				idx = 5
+			}
+			if idx >= 0 && idx < len(mce.Rates) {
+				return mce.Rates[idx], mce.MinExp, mce.MaxExp
+			}
+		}
+	}
+	return 100, 3, 6
+}
+
+// ShopLevelForJob returns the effective personal shop level (1..11).
+// Enchanter shop level tracks profession rank; Disassembler shop level is persisted.
+func (c *ExpertJobCatalog) ShopLevelForJob(job byte, rank int, persisted uint32) uint32 {
+	if job == ExpertJobIDEnchanter {
+		if rank < 1 {
+			return 1
+		}
+		if rank > 11 {
+			return 11
+		}
+		return uint32(rank)
+	}
+	if persisted < 1 {
+		return 1
+	}
+	if persisted > 11 {
+		return 11
+	}
+	return persisted
+}
+
+func ejSeedRoll(seed []byte, salt uint32, mod uint32) uint32 {
+	if mod == 0 {
+		return 0
+	}
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], salt)
+	h := sha256.New()
+	h.Write(seed)
+	h.Write(buf[:])
+	sum := h.Sum(nil)
+	return binary.LittleEndian.Uint32(sum[:4]) % mod
+}
+
+func pickWeightedBonus(entries []ExpertJobBonusResult, seed []byte, salt uint32) (ExpertJobBonusResult, bool) {
+	if len(entries) == 0 {
+		return ExpertJobBonusResult{}, false
+	}
+	var totalWeight uint32
+	for _, e := range entries {
+		if e.Weight > 0 {
+			totalWeight += uint32(e.Weight)
+		}
+	}
+	if totalWeight == 0 {
+		idx := ejSeedRoll(seed, salt, uint32(len(entries)))
+		return entries[idx], true
+	}
+	roll := ejSeedRoll(seed, salt, totalWeight)
+	var acc uint32
+	for _, e := range entries {
+		if e.Weight <= 0 {
+			continue
+		}
+		acc += uint32(e.Weight)
+		if roll < acc {
+			return e, true
+		}
+	}
+	return entries[len(entries)-1], true
+}
+
+// ResolveExtraction computes PVF-driven extraction outputs and EXP gain for
+// Enchanter (1), Alchemist (2), and Animator (4), including tool tier bonuses,
+// Animator rarity 0..3 scaling (1/2/3/4), additional_results, and big_win_results.
+func (c *ExpertJobCatalog) ResolveExtraction(job byte, toolTpl uint32, equipLevel uint32, equipRarity int32, seed []byte) ([]ExpertJobItemCount, uint32, bool) {
+	def, ok := c.Job(job)
+	if !ok {
+		return nil, 0, false
+	}
+	tjob, tool, ok := c.FindExtractTool(toolTpl)
+	if !ok || tjob != job {
+		return nil, 0, false
+	}
+	if equipLevel == 0 || equipLevel > 200 || equipRarity < 0 || equipRarity > 6 {
+		return nil, 0, false
+	}
+	bandOrRarity := equipRarity
+	if job == ExpertJobIDAnimator && equipRarity <= 3 {
+		switch {
+		case equipLevel <= 30:
+			bandOrRarity = 0
+		case equipLevel <= 50:
+			bandOrRarity = 1
+		case equipLevel <= 70:
+			bandOrRarity = 2
+		default:
+			bandOrRarity = 3
+		}
+	}
+	var matched *ExpertJobExtractResult
+	var fallback *ExpertJobExtractResult
+	for i := range def.ExtractionResults {
+		r := &def.ExtractionResults[i]
+		if r.BandOrRarity != bandOrRarity {
+			continue
+		}
+		if r.ToolTemplate == toolTpl {
+			matched = r
+			break
+		}
+		if fallback == nil {
+			fallback = r
+		}
+	}
+	if matched == nil {
+		matched = fallback
+	}
+	if matched == nil || matched.ItemTemplate == 0 {
+		return nil, 0, false
+	}
+
+	var baseQty uint32
+	if job == ExpertJobIDAnimator && equipRarity <= 3 {
+		baseQty = uint32(equipRarity + 1) // Common=1, Uncommon=2, Rare=3, Unique=4
+		if tool.NeedRank >= 5 {
+			chance := uint32(matched.Rate * 10000)
+			if chance == 0 && matched.Bonus > 0 {
+				chance = uint32(matched.Bonus * 100)
+			}
+			if chance > 10000 {
+				chance = 10000
+			}
+			if chance > 0 && ejSeedRoll(seed, 101, 10000) < chance {
+				baseQty++
+			}
+		}
+	} else {
+		lo, hi := matched.Min, matched.Max
+		if hi < lo {
+			lo, hi = hi, lo
+		}
+		if lo < 1 {
+			lo = 1
+		}
+		if hi < lo {
+			hi = lo
+		}
+		if hi == lo {
+			baseQty = uint32(lo)
+		} else {
+			baseQty = uint32(lo) + ejSeedRoll(seed, 102, uint32(hi-lo+1))
+		}
+		if matched.Rate > 0 && matched.Bonus > 0 {
+			chance := uint32(matched.Rate * 10000)
+			if chance > 10000 {
+				chance = 10000
+			}
+			if ejSeedRoll(seed, 103, 10000) < chance {
+				maxBonus := uint32(matched.Bonus)
+				if maxBonus > 3 {
+					maxBonus = 3
+				}
+				baseQty += 1 + ejSeedRoll(seed, 104, maxBonus)
+			}
+		}
+	}
+
+	out := make([]ExpertJobItemCount, 0, 3)
+	outIdx := map[uint32]int{}
+	addOut := func(tpl, cnt uint32) {
+		if tpl == 0 || cnt == 0 {
+			return
+		}
+		if i, exists := outIdx[tpl]; exists {
+			out[i].Count += cnt
+			return
+		}
+		outIdx[tpl] = len(out)
+		out = append(out, ExpertJobItemCount{Template: tpl, Count: cnt})
+	}
+	addOut(matched.ItemTemplate, baseQty)
+
+	// Filter and roll additional_results.
+	var addCandidates []ExpertJobBonusResult
+	for _, e := range def.AdditionalResults {
+		if e.Rarity == equipRarity && int32(equipLevel) >= e.MinLevel && int32(equipLevel) <= e.MaxLevel && e.ItemTemplate != 0 {
+			addCandidates = append(addCandidates, e)
+		}
+	}
+	if chosen, ok := pickWeightedBonus(addCandidates, seed, 201); ok {
+		if chosen.Chance >= 1.0 {
+			qty := uint32(chosen.Chance)
+			if qty == 0 {
+				qty = 1
+			}
+			addOut(chosen.ItemTemplate, qty)
+		} else if chosen.Chance > 0 {
+			prob := uint32(chosen.Chance * 10000)
+			if prob > 10000 {
+				prob = 10000
+			}
+			if ejSeedRoll(seed, 202, 10000) < prob {
+				addOut(chosen.ItemTemplate, 1)
+			}
+		}
+	}
+
+	// Filter and roll big_win_results.
+	var bigCandidates []ExpertJobBonusResult
+	for _, e := range def.BigWinResults {
+		if e.Rarity == equipRarity && int32(equipLevel) >= e.MinLevel && int32(equipLevel) <= e.MaxLevel && e.ItemTemplate != 0 {
+			bigCandidates = append(bigCandidates, e)
+		}
+	}
+	if chosen, ok := pickWeightedBonus(bigCandidates, seed, 301); ok {
+		if chosen.Chance >= 1.0 {
+			if ejSeedRoll(seed, 302, 100) < 15 {
+				qty := uint32(chosen.Chance)
+				if qty == 0 {
+					qty = 1
+				}
+				addOut(chosen.ItemTemplate, qty)
+			}
+		} else if chosen.Chance > 0 {
+			prob := uint32(chosen.Chance * 10000)
+			if prob > 10000 {
+				prob = 10000
+			}
+			if ejSeedRoll(seed, 302, 10000) < prob {
+				addOut(chosen.ItemTemplate, 1)
+			}
+		}
+	}
+
+	expGain := tool.MaxExp
+	if expGain == 0 {
+		expGain = 1
+	}
+	return out, expGain, true
+}
+
 func (c *ExpertJobCatalog) IsRecipeTemplate(recipeID uint32) bool {
 	if _, ok := c.FindRecipe(recipeID); ok {
 		return true
@@ -365,13 +634,14 @@ func (c *ExpertJobCatalog) LootItemFor(tpl uint32) (LootItem, bool) {
 }
 
 // MergeLootOverlay returns a shallow copy of base whose Items map includes all
-// missing profession item metadata from c. Safe to call when c is nil.
+// missing profession item metadata from c and synthesized Enchanter beads from
+// rarity recipes. Safe to call when c is nil.
 func (c *ExpertJobCatalog) MergeLootOverlay(base LootCatalog) LootCatalog {
-	if c == nil || len(c.ItemMeta) == 0 {
+	if c == nil {
 		return base
 	}
 	merged := base
-	merged.Items = make(map[uint32]LootItem, len(base.Items)+len(c.ItemMeta))
+	merged.Items = make(map[uint32]LootItem, len(base.Items)+len(c.ItemMeta)+len(c.beadToCard))
 	for k, v := range base.Items {
 		merged.Items[k] = v
 	}
@@ -387,6 +657,28 @@ func (c *ExpertJobCatalog) MergeLootOverlay(base LootCatalog) LootCatalog {
 				Rarity:        m.Rarity,
 				StackableType: m.StackableType,
 				StackLimit:    m.StackLimit,
+			}
+		}
+	}
+	for _, def := range c.Jobs {
+		if def == nil {
+			continue
+		}
+		for _, rr := range def.RarityRecipes {
+			for _, beadID := range rr.CardToBead {
+				if beadID == 0 {
+					continue
+				}
+				if _, exists := merged.Items[beadID]; exists {
+					continue
+				}
+				merged.Items[beadID] = LootItem{
+					ID:            beadID,
+					Kind:          "stackable",
+					Rarity:        int32(rr.Rarity),
+					StackableType: "[waste]",
+					StackLimit:    1000,
+				}
 			}
 		}
 	}

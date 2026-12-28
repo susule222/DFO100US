@@ -41,6 +41,7 @@ type Entry struct {
 	NonTargetCharacters []CharacterFilter
 	PreAnswerQuest      uint32
 	PreAnswerChoice     int32
+	ExpertJobReward     byte
 	NPC                 uint32
 	Range               RangeObjective
 	Seek                SeekObjective
@@ -247,6 +248,9 @@ func BuildIndex(c catalog.QuestCatalog) *Index {
 			Prerequisites:      d.Prerequisites,
 			PrerequisiteGroups: prereqGroups,
 			LimitDungeons:      limitDungeons,
+		}
+		if kind := cells(d.Script.Cells, "[reward type]"); len(kind) == 1 && kind[0].Text == "[expert job]" && len(d.RewardCells) == 1 && d.RewardCells[0].Type == 0 && d.RewardCells[0].Value >= 1 && d.RewardCells[0].Value <= 4 {
+			e.ExpertJobReward = byte(d.RewardCells[0].Value)
 		}
 		e.Links.Repeatable = repeatable
 		if len(prereqGroups) > 1 {

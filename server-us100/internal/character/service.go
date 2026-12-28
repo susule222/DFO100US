@@ -43,6 +43,8 @@ type Rules struct {
 type State struct {
 	Level                  byte               `json:"level"`
 	Experience             uint64             `json:"experience,omitempty"`
+	HonorLevel             uint32             `json:"honor_level,omitempty"`
+	HonorExp               uint64             `json:"honor_exp,omitempty"`
 	SkillPoints            [2]uint16          `json:"skill_points,omitempty"`
 	TechniquePoints        [2]uint16          `json:"technique_points,omitempty"`
 	CurrencySlot2          uint32             `json:"currency_slot2,omitempty"`
@@ -62,21 +64,34 @@ type State struct {
 	Attributes             map[string]float32 `json:"attributes"`
 	InitialSkills          []int32            `json:"initial_skill_cells"`
 	// Only ranks bought above the natural level using an active Tactician contract.
-	TacticianRanks map[uint16]map[int]int `json:"tactician_paid_ranks"`
+	TacticianRanks   map[uint16]map[int]int `json:"tactician_paid_ranks"`
 	LearnedSkills    [2]map[uint16]byte     `json:"learned_skills,omitempty"`
 	SkillCommands    [2]map[uint16][]byte   `json:"custom_skill_commands,omitempty"`
 	SkillSlots       [2]map[uint16]uint16   `json:"skill_slots,omitempty"`
 	DarkKnightCombos [2]map[uint16][]uint16 `json:"dark_knight_combos,omitempty"`
-	SourcePath     string                 `json:"source_path"`
-	SourceSHA256   string                 `json:"source_sha256"`
+	SourcePath       string                 `json:"source_path"`
+	SourceSHA256     string                 `json:"source_sha256"`
 	// Create equipment cells are intentionally unresolved until the native
 	// grow-type/slot selection semantics are verified. Never substitute IDs.
-	EquipmentPending bool    `json:"equipment_pending"`
-	ExpBuffBonus     float64 `json:"exp_buff_bonus,omitempty"`
-	ExpBuffUntil     int64   `json:"exp_buff_until,omitempty"`
+	EquipmentPending bool               `json:"equipment_pending"`
+	ExpBuffBonus     float64            `json:"exp_buff_bonus,omitempty"`
+	ExpBuffUntil     int64              `json:"exp_buff_until,omitempty"`
 	ProficiencyExp   uint64             `json:"proficiency_exp,omitempty"`
 	PvPSkills        *PvPSkillTreeState `json:"pvp_skills,omitempty"`
 }
+
+// EffectiveHonorLevel returns a valid 1-based Honor/Training level in [1, 305]
+// so HUD Mode 3 never divides by HonorTable[1] == 0.
+func (s State) EffectiveHonorLevel() uint32 {
+	if s.HonorLevel < 1 {
+		return 1
+	}
+	if s.HonorLevel > 305 {
+		return 305
+	}
+	return s.HonorLevel
+}
+
 type Service struct {
 	Store     *storage.Store
 	Catalog   catalog.Characters

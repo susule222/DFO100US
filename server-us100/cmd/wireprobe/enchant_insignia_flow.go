@@ -86,6 +86,9 @@ func (w *worldSession) handleUseEnchantBead(p, rawFrame []byte) ([]outboundPacke
 			if !isRandomTitle {
 				var ok bool
 				cardID, ok = inventory.ResolveBeadEnchantCard(beadTpl, req.SelectedCardID, seed)
+				if (!ok || cardID == 0) && w.expertJob != nil {
+					cardID, ok = w.expertJob.FindCardByBead(beadTpl)
+				}
 				if !ok || cardID == 0 {
 					return nil, nil, emblemFlowRefusal{code: 0x11, reason: fmt.Sprintf("item %d at slot %d is not a valid enchant bead", beadTpl, req.BeadSlot)}
 				}
@@ -132,9 +135,9 @@ func (w *worldSession) handleUseEnchantBead(p, rawFrame []byte) ([]outboundPacke
 				targetItem.RandomTitleEnchantIndex = rteIdx
 				targetItem.RandomTitleEnchantSub = rteSub
 			} else {
-				// Apply enchant card and consume 1 bead.
+				// Apply enchant card (propagating Monster Card / Bead upgrade level) and consume 1 bead.
 				targetItem.EnchantCard = cardID
-				targetItem.EnchantUpgrade = 0
+				targetItem.EnchantUpgrade = bag.Items[beadIdx].Upgrade
 			}
 
 			bag.Items = append([]inventory.BagItem(nil), bag.Items...)
@@ -183,10 +186,7 @@ func (w *worldSession) handleUseEnchantBead(p, rawFrame []byte) ([]outboundPacke
 	beadRow := protocol.EmptySlotItem(req.BeadSlot)
 	for _, it := range bagAfter.Items {
 		if it.Slot == req.BeadSlot {
-			beadRow = protocol.OrdinaryItem(it.Slot, it.Template, it.Amount)
-			if it.SortLocked {
-				beadRow[protocol.ItemSortLockOffset] = 1
-			}
+			beadRow = inventory.BagItemRow(it)
 			break
 		}
 	}
@@ -226,6 +226,11 @@ func (w *worldSession) handleUseEnchantBead(p, rawFrame []byte) ([]outboundPacke
 			plan = append(plan, outboundPacket{"use_enchant_bead_inventory_updated", 0, 14, upd0})
 		}
 		plan = append(plan, statusRecalcPacket("use_enchant_bead_status_recalculated"))
+		if w.characters != nil && w.characters.Equipment != nil && saved.WireID != 0 && saved.WireID != 0xffff {
+			if fameBody, ferr := protocol.AdventurerFameUpdate(saved.WireID, w.characters.Equipment.AdventurerFame(saved.State)); ferr == nil {
+				plan = append(plan, outboundPacket{"use_enchant_bead_fame_updated", 0, protocol.AdventurerFameNotiID, fameBody})
+			}
+		}
 	case protocol.CreatureSpace:
 		for _, cr := range bagAfter.Creatures {
 			if cr.Slot == req.TargetSlot {
