@@ -346,6 +346,8 @@ func EncodePvPSkillToggleNoti(disabled byte) []byte {
 }
 
 // EncodePvPSkillProtoNoti encodes NOTI 1223 (0x142659180): u32 len || PB_ENUM_NOTIPACKET_SKILLINFO.
+// Note: skillInfoPB must be raw protobuf bytes WITHOUT a length prefix.
+// SkillInfoTrees already returns length-prefixed bytes and must not be passed here.
 func EncodePvPSkillProtoNoti(skillInfoPB []byte) []byte {
 	out := make([]byte, 4+len(skillInfoPB))
 	binary.LittleEndian.PutUint32(out[0:4], uint32(len(skillInfoPB)))

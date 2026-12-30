@@ -128,11 +128,10 @@ func (s *Service) EntryPvPSkills(role storage.Character) ([]byte, error) {
 		Skills:   rows,
 		Commands: view.SkillCommands[0],
 	}
-	pb, err := protocol.SkillInfoTrees(view.Level, trees)
-	if err != nil {
-		return nil, err
-	}
-	return protocol.EncodePvPSkillProtoNoti(pb), nil
+	// protocol.SkillInfoTrees already returns u32 len || PB_ENUM_NOTIPACKET_SKILLINFO
+	// (matching NOTI 19 in detail.go and NOTI 1223 at DFO.exe 0x142659236..0x142659267).
+	// Do NOT wrap again with protocol.EncodePvPSkillProtoNoti.
+	return protocol.SkillInfoTrees(view.Level, trees)
 }
 
 // CopyPvEToPvPSkills clones the character's active PvE skill tree into PvPSkills (CMD 1260).

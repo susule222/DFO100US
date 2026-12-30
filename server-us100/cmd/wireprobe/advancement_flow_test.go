@@ -229,6 +229,22 @@ func TestUS100ClassAdvancementAndResetWireFlow(t *testing.T) {
 		plan[2].Kind != 0 || plan[2].ID != 33 {
 		t.Fatalf("unexpected PvP CMD 483 plan: %+v", plan)
 	}
+	pvpPB, err := dnfpb.UnwrapLengthPrefixed(plan[1].Payload, 1)
+	if err != nil {
+		t.Fatalf("PvP CMD 483 NOTI 1223 UnwrapLengthPrefixed failed: %v", err)
+	}
+	pvpTrees := 0
+	if err := dnfpb.DecodeFields(pvpPB, func(f dnfpb.Field) error {
+		if f.Number == 2 && f.WireType == dnfpb.WireBytes {
+			pvpTrees++
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("PvP CMD 483 NOTI 1223 DecodeFields failed: %v", err)
+	}
+	if pvpTrees != 2 {
+		t.Fatalf("PvP CMD 483 NOTI 1223 got %d field 2 trees, want 2", pvpTrees)
+	}
 	var afterPvP character.State
 	if err := json.Unmarshal(w.role.State, &afterPvP); err != nil {
 		t.Fatal(err)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"dfolan/internal/catalog"
 	"dfolan/internal/character"
+	"dfolan/internal/game/dnfpb"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
 	"dfolan/internal/loot"
@@ -299,11 +300,51 @@ func TestArenaIsolatedPvPSkillTree(t *testing.T) {
 	_ = json.Unmarshal(ws.role.State, &before)
 	pveSPBefore := before.SkillPoints[0]
 
+	requireValidNoti1223 := func(label string, payload []byte) {
+		t.Helper()
+		pb, err := dnfpb.UnwrapLengthPrefixed(payload, 1)
+		if err != nil {
+			t.Fatalf("%s: UnwrapLengthPrefixed failed (len=%d): %v", label, len(payload), err)
+		}
+		var level uint64
+		var trees [][]byte
+		if err := dnfpb.DecodeFields(pb, func(f dnfpb.Field) error {
+			switch {
+			case f.Number == 1 && f.WireType == dnfpb.WireVarint:
+				level = f.Varint
+			case f.Number == 2 && f.WireType == dnfpb.WireBytes:
+				trees = append(trees, f.Bytes)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%s: DecodeFields failed: %v", label, err)
+		}
+		if level != 100 {
+			t.Fatalf("%s: level=%d want 100", label, level)
+		}
+		if len(trees) != 2 {
+			t.Fatalf("%s: got %d SkillTreePB entries, want 2", label, len(trees))
+		}
+		var skillCount int
+		if err := dnfpb.DecodeFields(trees[0], func(f dnfpb.Field) error {
+			if f.Number == 3 && f.WireType == dnfpb.WireBytes {
+				skillCount++
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%s: DecodeFields(tree[0]) failed: %v", label, err)
+		}
+		if skillCount == 0 {
+			t.Fatalf("%s: tree[0] has no field 3 skill entries", label)
+		}
+	}
+
 	// Copy PvE -> PvP (CMD 1260) emits NOTI 1223.
 	copyPlan, err := ws.handlePvPSimpleAckWithFrame(protocol.CmdArcadePvPDataCopy, []byte("copy-1"), nil)
 	if err != nil || len(copyPlan) != 1 || copyPlan[0].ID != protocol.NotiPvPSkillProto || len(copyPlan[0].Payload) < 4 {
 		t.Fatalf("CMD 1260 expected NOTI 1223, got %+v err=%v", copyPlan, err)
 	}
+	requireValidNoti1223("CMD 1260 copyPlan", copyPlan[0].Payload)
 
 	// Reset PvP skills (CMD 483 mode=3) emits NOTI 1223 and leaves PvE SP intact.
 	ss := &skillSession{}
@@ -318,6 +359,7 @@ func TestArenaIsolatedPvPSkillTree(t *testing.T) {
 	for _, pkt := range resetPlan {
 		if pkt.ID == protocol.NotiPvPSkillProto {
 			saw1223 = true
+			requireValidNoti1223("CMD 483 resetPlan", pkt.Payload)
 		}
 		if pkt.ID == 19 {
 			t.Fatalf("PvP reset must NOT emit PvE NOTI 19")
@@ -340,6 +382,7 @@ func TestArenaIsolatedPvPSkillTree(t *testing.T) {
 	if err != nil || len(entryBody) <= 4 || int(binary.LittleEndian.Uint32(entryBody[0:4])) != len(entryBody)-4 {
 		t.Fatalf("invalid EntryPvPSkills NOTI 1223 payload: len=%d err=%v", len(entryBody), err)
 	}
+	requireValidNoti1223("EntryPvPSkills", entryBody)
 	_ = bytes.Equal
 	_ = filepath.Join
 }

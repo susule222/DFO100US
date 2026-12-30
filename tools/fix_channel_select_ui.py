@@ -96,30 +96,59 @@ def _patch_control_tag(match: re.Match) -> str:
         suffix = ' />' if full.endswith('/>') else '>'
         return f'<{tag} {patched.strip()}{suffix}'
 
-    # 2. Replace out-of-bounds ChannelBase.img[24/25] check/hover overlays on all
-    #    channel slots with the valid 166x40 glow sprite in ChannelSlot2.img[25].
-    if tag == 'CNCheckBox' and 'channelbase.img' in attrs.lower():
+    # 2. Upgrade all channel slots from 42-frame ChannelSlot3.img (166x40, OOB for
+    #    ch90..ch94 special channels -> Red-X) to 65-frame ChannelSlot4.img (192x44),
+    #    and switch check/hover overlays to ChannelBase2.img[3/2] matching channelchange10.xui.
+    if tag == 'CNCheckBox' and re.search(r'(?:channelslot[234]|channelbase2?)\.img', attrs, flags=re.I):
         patched = attrs
         patched = re.sub(
-            r'CheckEffectImgPackName="STR:[^"]*ChannelBase\.img"',
-            'CheckEffectImgPackName="STR:Interface2/Channel/channelselect/ChannelSlot/ChannelSlot2.img"',
+            r'ImagePack="STR:[^"]*ChannelSlot[23]\.img"',
+            'ImagePack="STR:Interface2/channel/channelselect/channelSlot/ChannelSlot4.img"',
             patched,
             flags=re.I,
         )
         patched = re.sub(
-            r'OverEffectImgPackName="STR:[^"]*ChannelBase\.img"',
-            'OverEffectImgPackName="STR:Interface2/Channel/channelselect/ChannelSlot/ChannelSlot2.img"',
+            r'CheckEffectImgPackName="STR:[^"]*(?:ChannelBase|ChannelSlot2)\.img"',
+            'CheckEffectImgPackName="STR:Interface2/channel/channelselect/channelbase/ChannelBase2.img"',
             patched,
             flags=re.I,
         )
-        patched = re.sub(r'CheckEffectImgIndex="NUM:24"', 'CheckEffectImgIndex="NUM:25"', patched)
-        patched = re.sub(r'OverEffectImgIndex="NUM:25"', 'OverEffectImgIndex="NUM:25"', patched)
-        patched = re.sub(r'OverEffectImgAlpha="NUM:\d+"', 'OverEffectImgAlpha="NUM:140"', patched)
+        patched = re.sub(
+            r'OverEffectImgPackName="STR:[^"]*(?:ChannelBase|ChannelSlot2)\.img"',
+            'OverEffectImgPackName="STR:Interface2/channel/channelselect/channelbase/ChannelBase2.img"',
+            patched,
+            flags=re.I,
+        )
+        patched = re.sub(r'CheckEffectImgIndex="NUM:\d+"', 'CheckEffectImgIndex="NUM:3"', patched)
+        patched = re.sub(r'OverEffectImgIndex="NUM:\d+"', 'OverEffectImgIndex="NUM:2"', patched)
+        patched = re.sub(r'CheckEffectImgAlpha="NUM:\d+"', 'CheckEffectImgAlpha="NUM:255"', patched)
+        patched = re.sub(r'OverEffectImgAlpha="NUM:\d+"', 'OverEffectImgAlpha="NUM:255"', patched)
+        patched = re.sub(r'Size="VECTOR:172,\s*40"', 'Size="VECTOR:192, 44"', patched)
+        # Re-center the 3 column X positions (198px pitch for 192px slots, 6px gap, centered 106..694 in 800px)
+        patched = re.sub(
+            r'Pos="VECTOR:(\d+),\s*(-?\d+)"',
+            lambda pm: f'Pos="VECTOR:{ {146: 106, 316: 304, 486: 502}.get(int(pm.group(1)), int(pm.group(1))) }, {pm.group(2)}"',
+            patched,
+        )
         suffix = ' />' if full.endswith('/>') else '>'
         return f'<{tag} {patched.strip()}{suffix}'
 
+    # 2b. Adjust child CNUIControlText labels inside channel slots for 192x44 geometry:
+    #     - Status label ID="STR:3xxxx" (最优) shifted right from x=137 to x=158, y=16
+    #     - Channel name/level labels ID="STR:1xxxx"/"2xxxx" widened stringLenth 108 -> 116
+    if tag == 'CNUIControlText' and re.match(r'^3\d{4}$', cid):
+        patched = re.sub(r'Pos="VECTOR:137,\s*15"', 'Pos="VECTOR:158, 16"', attrs)
+        if patched != attrs:
+            suffix = ' />' if full.endswith('/>') else '>'
+            return f'<{tag} {patched.strip()}{suffix}'
+    if tag == 'CNUIControlText' and re.match(r'^[12]\d{4}$', cid):
+        patched = re.sub(r'stringLenth="NUM:108"', 'stringLenth="NUM:116"', attrs)
+        if patched != attrs:
+            suffix = ' />' if full.endswith('/>') else '>'
+            return f'<{tag} {patched.strip()}{suffix}'
+
     # 3. Replace Refresh button (ID 2002) whose UpImg=3 drew a 192x44 floating yellow box.
-    if tag == 'CNButton' and cid == '2002' and 'channelbase.img' in attrs.lower():
+    if tag == 'CNButton' and cid == '2002' and re.search(r'(?<!2)channelbase\.img', attrs, flags=re.I):
         return _REFRESH_BUTTON_XML
 
     return full
@@ -130,19 +159,26 @@ def patch_channel_xui_text(text: str) -> tuple[str, dict]:
     before_oob21 = text.count('imageIndex="NUM:21"')
     before_ck24 = text.count('CheckEffectImgIndex="NUM:24"')
     before_ov25 = text.count('OverEffectImgIndex="NUM:25"')
-    patched = re.sub(r'<(CNUIControlImage|CNCheckBox|CNButton)\s+([^>]+?)/?>', _patch_control_tag, text)
+    before_cs3 = len(re.findall(r'channelslot3\.img', text, flags=re.I))
+    patched = re.sub(r'<(CNUIControlImage|CNCheckBox|CNButton|CNUIControlText)\s+([^>]+?)/?>', _patch_control_tag, text)
     after_oob = len(re.findall(
-        r'(?:ChannelBase|channelbase)\.img[^>]*(?:imageIndex|CheckEffectImgIndex|OverEffectImgIndex)="NUM:(?:1[7-9]|[2-9]\d)"',
+        r'(?<![0-9])(?:ChannelBase|channelbase)\.img[^>]*(?:imageIndex|CheckEffectImgIndex|OverEffectImgIndex)="NUM:(?:1[7-9]|[2-9]\d)"',
         patched,
         flags=re.I,
     ))
-    after_cb_refs = len(re.findall(r'channelbase\.img', patched, flags=re.I))
+    # Match strictly ChannelBase.img (NOT ChannelBase2.img!)
+    after_cb_refs = len(re.findall(r'(?<![a-z0-9])channelbase\.img', patched, flags=re.I))
+    after_cs3_refs = len(re.findall(r'channelslot3\.img', patched, flags=re.I))
+    after_cs4_refs = len(re.findall(r'channelslot4\.img', patched, flags=re.I))
     stats = {
         'before_oob21': before_oob21,
         'before_ck24': before_ck24,
         'before_ov25': before_ov25,
+        'before_channelslot3_refs': before_cs3,
         'after_oob': after_oob,
         'after_channelbase_refs': after_cb_refs,
+        'after_channelslot3_refs': after_cs3_refs,
+        'after_channelslot4_refs': after_cs4_refs,
     }
     return patched, stats
 
@@ -154,6 +190,8 @@ def patch_channel_xui_bytes(raw: bytes) -> tuple[bytes, dict]:
         raise ValueError(f'residual out-of-bounds ChannelBase.img refs: {stats}')
     if stats['after_channelbase_refs'] != 0:
         raise ValueError(f'unexpected residual ChannelBase.img refs: {stats}')
+    if stats['after_channelslot3_refs'] != 0:
+        raise ValueError(f'unexpected residual ChannelSlot3.img refs: {stats}')
     # Verify XML well-formedness (stripping the PVF trailing NUL code unit).
     ET.fromstring(patched.rstrip('\x00').lstrip('\ufeff'))
     return patched.encode('utf-16-le'), stats
