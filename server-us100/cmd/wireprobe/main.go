@@ -4862,6 +4862,7 @@ func main() {
 					protocol.CmdPvPSeasonReward,
 					protocol.CmdCheckPvPPrivateChar,
 					protocol.CmdPvPMissionArcadeMode,
+					protocol.CmdPvPMissionUserData,
 					protocol.CmdSetPvPUserState,
 					protocol.CmdArcadePvPDataCopy,
 					protocol.CmdUsagePvPFatigue,

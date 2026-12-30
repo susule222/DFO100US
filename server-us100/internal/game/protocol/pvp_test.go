@@ -130,3 +130,48 @@ func TestDecodeAPCPvPPackets(t *testing.T) {
 		t.Fatalf("round decode mismatch: %+v err=%v", rnd, err)
 	}
 }
+
+func TestPvPMissionPacketCodecs(t *testing.T) {
+	entries := []PvPMissionEntry{
+		{MissionID: 100, CurCount: 1, MaxCount: 1},
+		{MissionID: 1, CurCount: 2, MaxCount: 5, Repeatable: true, ClearCount: 3},
+	}
+	raw := EncodePvPMissionListNoti(entries)
+	// 1 + 10 (non-repeatable) + 14 (repeatable) = 25 bytes
+	if len(raw) != 25 || raw[0] != 2 {
+		t.Fatalf("EncodePvPMissionListNoti unexpected len/count: len=%d raw=%x", len(raw), raw)
+	}
+	if binary.LittleEndian.Uint16(raw[1:3]) != 100 ||
+		binary.LittleEndian.Uint32(raw[3:7]) != 1 ||
+		binary.LittleEndian.Uint32(raw[7:11]) != 1 {
+		t.Fatalf("entry 0 mismatch: %x", raw[1:11])
+	}
+	if binary.LittleEndian.Uint16(raw[11:13]) != 1 ||
+		binary.LittleEndian.Uint32(raw[13:17]) != 2 ||
+		binary.LittleEndian.Uint32(raw[17:21]) != 5 ||
+		binary.LittleEndian.Uint32(raw[21:25]) != 3 {
+		t.Fatalf("entry 1 mismatch: %x", raw[11:25])
+	}
+
+	raw566 := EncodeUpdateNewDailyPvPMissionNoti(PvPMissionGradeDaily, entries[:1])
+	if len(raw566) != 12 || raw566[0] != PvPMissionGradeDaily || raw566[1] != 1 {
+		t.Fatalf("EncodeUpdateNewDailyPvPMissionNoti mismatch: %x", raw566)
+	}
+
+	req := make([]byte, 1+2*6)
+	req[0] = 2
+	binary.LittleEndian.PutUint16(req[1:3], PvPMissionStatAttackDamageSum)
+	binary.LittleEndian.PutUint32(req[3:7], 700)
+	binary.LittleEndian.PutUint16(req[7:9], PvPMissionStatGetHasteSum)
+	binary.LittleEndian.PutUint32(req[9:13], 15)
+	stats, err := DecodePvPMissionUserDataRequest(req)
+	if err != nil || len(stats) != 2 || stats[0].StatType != 0x20 || stats[0].Value != 700 || stats[1].StatType != 0x23 || stats[1].Value != 15 {
+		t.Fatalf("DecodePvPMissionUserDataRequest mismatch: stats=%+v err=%v", stats, err)
+	}
+	if _, err := DecodePvPMissionUserDataRequest([]byte{1, 0x20, 0x00}); err == nil {
+		t.Fatalf("expected truncated error for short CMD 1746 body")
+	}
+	if _, err := DecodePvPMissionUserDataRequest(nil); err == nil {
+		t.Fatalf("expected error for empty CMD 1746 body")
+	}
+}

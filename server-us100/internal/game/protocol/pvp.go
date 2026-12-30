@@ -49,6 +49,7 @@ const (
 	CmdPvPFatigueReward                uint16 = 1266 // ENUM_CMDPACKET_PVP_FATIGUE_REWARD
 	CmdChangePvPPrivateToNormal        uint16 = 1267 // ENUM_CMDPACKET_CHANGE_PVP_PRIVATE_TO_NOMAL
 	CmdArcadeModePvPRoundInfo          uint16 = 1279 // ENUM_CMDPACKET_ARCADEMODE_PVP_ROUND_INFO
+	CmdPvPMissionUserData              uint16 = 1746 // ENUM_CMDPACKET_PVP_MISSION_USER_DATA (0x1433e12dc, ackless)
 )
 
 // US100 v2.24.0.124 Arena / PvP / APC AI Duel NOTI packet IDs verified from
@@ -65,11 +66,14 @@ const (
 	NotiCompleteLoadPvP            uint16 = 281  // ENUM_NOTIPACKET_COMPLETE_LOAD_PVP
 	NotiConnectP2PPvP              uint16 = 282  // ENUM_NOTIPACKET_CONNECT_P2P_PVP
 	NotiEndPvPResult               uint16 = 317  // ENUM_NOTIPACKET_END_PVP_RESULT
+	NotiPvPMissionList             uint16 = 323  // ENUM_NOTIPACKET_PVP_MISSION_LIST (0x1433e0e60)
 	NotiMatchingComplete           uint16 = 446  // ENUM_NOTIPACKET_MATCHING_COMPLETE
 	NotiIntegrateMatchingUIDList   uint16 = 490  // ENUM_NOTIPACKET_INTEGRATE_MATCHING_PLAYER_UID_LIST
 	NotiIntegrateMatchingComplete  uint16 = 491  // ENUM_NOTIPACKET_INTEGRATE_MATCHING_COMPLETE
 	NotiIntegrateMatchingState     uint16 = 492  // ENUM_NOTIPACKET_INTEGRATE_MATCHING_STATE
 	NotiIntegrateMatchingUserCount uint16 = 495  // ENUM_NOTIPACKET_INTEGRATE_MATCHING_USER_COUNT
+	NotiUpdatePvPMission           uint16 = 565  // ENUM_NOTIPACKET_UPDATE_PVP_MISSION (0x1433e0fd0)
+	NotiUpdateNewDailyPvPMission   uint16 = 566  // ENUM_NOTIPACKET_UPDATE_NEW_DAILY_PVP_MISSION (0x1433e0be0)
 	NotiPvPColosseumContext        uint16 = 596  // ENUM_NOTIPACKET_PVP_COLOSSEUM_CONTEXT
 	NotiPvPColosseumReward         uint16 = 597  // ENUM_NOTIPACKET_PVP_COLOSSEUM_REWARD
 	NotiAPCMatchingData            uint16 = 1218 // ENUM_NOTIPACKET_APC_MATCHING_DATA
@@ -371,6 +375,41 @@ func EncodeIntegrateMatchPvPScoreAck(targetActor uint16, rec PvPRecord) []byte {
 // EncodePvPSkillToggleNoti encodes NOTI 1221 (0x142659150): 0 = separate PvP skills enabled.
 func EncodePvPSkillToggleNoti(disabled byte) []byte {
 	return []byte{disabled}
+}
+
+// EncodePvPSkillBinaryNoti encodes NOTI 1222 (0x142658fe0):
+// initializes PvPSkillMgr (allocating pvp_sm before NOTI 1223 runs), populates
+// both binary PvP skill trees, and sets PvP SP/TP counters (+0x20..+0x2c) and
+// active tree = 0 (+0x1c).
+// Wire format verified from DFO.exe (0x142658fe0..0x142659143):
+//
+//	for tree = 0..1: u8 count, then count * (u8 slot, u16 LE skill_id, u8 level)
+//	followed by: u16 LE sp0, u16 LE sp1, u16 LE tp0, u16 LE tp1
+func EncodePvPSkillBinaryNoti(trees [2]SkillTree) []byte {
+	var out []byte
+	for i := 0; i < 2; i++ {
+		entries := make([]LearnedSkill, 0, len(trees[i].Skills))
+		for _, s := range trees[i].Skills {
+			if s.ID == 0 || s.Slot > 254 {
+				continue
+			}
+			entries = append(entries, s)
+			if len(entries) == 255 {
+				break
+			}
+		}
+		out = append(out, byte(len(entries)))
+		for _, s := range entries {
+			out = append(out, byte(s.Slot))
+			out = binary.LittleEndian.AppendUint16(out, s.ID)
+			out = append(out, s.Level)
+		}
+	}
+	out = binary.LittleEndian.AppendUint16(out, trees[0].SP)
+	out = binary.LittleEndian.AppendUint16(out, trees[1].SP)
+	out = binary.LittleEndian.AppendUint16(out, trees[0].TP)
+	out = binary.LittleEndian.AppendUint16(out, trees[1].TP)
+	return out
 }
 
 // EncodePvPSkillProtoNoti encodes NOTI 1223 (0x142659180): u32 len || PB_ENUM_NOTIPACKET_SKILLINFO.
@@ -701,4 +740,87 @@ func EncodePvPDailyWinCountAck(dailyWins uint32) []byte {
 // EncodeChangePvPPrivateToNormalAck encodes ACK 1267 (0x143488aa0): u8 ok + u8 count = 2 bytes.
 func EncodeChangePvPPrivateToNormalAck(count byte) []byte {
 	return []byte{1, count}
+}
+
+// PvP mission grades and CMD 1746 stat types verified from DFO_unpacked.exe
+// (0x14591fa44..0x14591fd48, 0x145920cb8..0x145920f48, 0x1433e0e60, 0x1433e0fd0).
+const (
+	PvPMissionGradeRepeatable byte = 1
+	PvPMissionGradeDaily      byte = 2
+	PvPMissionGradeWeekly     byte = 6
+	PvPMissionGradeSeason     byte = 7
+
+	PvPMissionStatAttackDamageSum  uint16 = 0x20
+	PvPMissionStatGetHasteSum      uint16 = 0x23
+	PvPMissionStatKillByNoneAttack uint16 = 0x24
+)
+
+// PvPMissionEntry represents one entry in NOTI 323 / NOTI 565 / NOTI 566.
+// ClearCount is ONLY encoded when Repeatable is true ([missionDef + 0xc] == 1).
+type PvPMissionEntry struct {
+	MissionID  uint16
+	CurCount   uint32
+	MaxCount   uint32
+	Repeatable bool
+	ClearCount uint32
+}
+
+// EncodePvPMissionListNoti encodes NOTI 323 (0x1433e0e60) and NOTI 565 (0x1433e0fd0).
+func EncodePvPMissionListNoti(entries []PvPMissionEntry) []byte {
+	n := len(entries)
+	if n > 255 {
+		n = 255
+	}
+	out := make([]byte, 1, 1+n*14)
+	out[0] = byte(n)
+	for i := 0; i < n; i++ {
+		e := entries[i]
+		var buf [14]byte
+		binary.LittleEndian.PutUint16(buf[0:2], e.MissionID)
+		binary.LittleEndian.PutUint32(buf[2:6], e.CurCount)
+		binary.LittleEndian.PutUint32(buf[6:10], e.MaxCount)
+		if e.Repeatable {
+			binary.LittleEndian.PutUint32(buf[10:14], e.ClearCount)
+			out = append(out, buf[:14]...)
+		} else {
+			out = append(out, buf[:10]...)
+		}
+	}
+	return out
+}
+
+// EncodeUpdateNewDailyPvPMissionNoti encodes NOTI 566 (0x1433e0be0): u8 grade + NOTI 323 body.
+func EncodeUpdateNewDailyPvPMissionNoti(grade byte, entries []PvPMissionEntry) []byte {
+	list := EncodePvPMissionListNoti(entries)
+	out := make([]byte, 1+len(list))
+	out[0] = grade
+	copy(out[1:], list)
+	return out
+}
+
+// PvPMissionUserStat represents one (u16 statType, u32 value) pair from CMD 1746.
+type PvPMissionUserStat struct {
+	StatType uint16
+	Value    uint32
+}
+
+// DecodePvPMissionUserDataRequest decodes CMD 1746 (0x1433e12dc).
+func DecodePvPMissionUserDataRequest(body []byte) ([]PvPMissionUserStat, error) {
+	if len(body) < 1 {
+		return nil, errors.New("pvp mission user data truncated")
+	}
+	count := int(body[0])
+	if 1+count*6 > len(body) {
+		return nil, errors.New("pvp mission user data entries truncated")
+	}
+	out := make([]PvPMissionUserStat, count)
+	pos := 1
+	for i := 0; i < count; i++ {
+		out[i] = PvPMissionUserStat{
+			StatType: binary.LittleEndian.Uint16(body[pos : pos+2]),
+			Value:    binary.LittleEndian.Uint32(body[pos+2 : pos+6]),
+		}
+		pos += 6
+	}
+	return out, nil
 }

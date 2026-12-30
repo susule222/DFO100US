@@ -595,3 +595,77 @@ func TestPvPSkillsTacticianExpirySettlement(t *testing.T) {
 		t.Fatalf("PvP Tactician expiry settlement failed: %+v", after.PvPSkills)
 	}
 }
+
+func TestEntryPvPSkillsBinaryWireFormat(t *testing.T) {
+	ctx := context.Background()
+	svc, _, role := openPvPSkillTestEnv(t, 0, 5, 2, 91)
+
+	role, _, err := svc.ResetPvPSkills(ctx, role, "bin-reset", 0, nil)
+	if err != nil {
+		t.Fatalf("ResetPvPSkills failed: %v", err)
+	}
+	role, _, err = svc.LearnPvP(ctx, role, "bin-learn", protocol.SkillPurchase{
+		Tree:    0,
+		Entries: []protocol.SkillPurchaseEntry{{ID: 20, Delta: 1}, {ID: 8, Delta: 1}},
+	})
+	if err != nil {
+		t.Fatalf("LearnPvP failed: %v", err)
+	}
+	var st State
+	if err := json.Unmarshal(role.State, &st); err != nil {
+		t.Fatalf("unmarshal state: %v", err)
+	}
+	if st.PvPSkills == nil {
+		t.Fatalf("expected PvPSkills initialized")
+	}
+
+	raw, err := svc.EntryPvPSkillsBinary(role)
+	if err != nil {
+		t.Fatalf("EntryPvPSkillsBinary failed: %v", err)
+	}
+	if len(raw) < 10 {
+		t.Fatalf("NOTI 1222 payload too short: %d", len(raw))
+	}
+
+	pos := 0
+	var learnedCount [2]int
+	for tree := 0; tree < 2; tree++ {
+		if pos >= len(raw) {
+			t.Fatalf("truncated tree %d count", tree)
+		}
+		cnt := int(raw[pos])
+		pos++
+		if pos+cnt*4 > len(raw) {
+			t.Fatalf("truncated tree %d entries: pos=%d cnt=%d len=%d", tree, pos, cnt, len(raw))
+		}
+		for i := 0; i < cnt; i++ {
+			slot := raw[pos]
+			sid := uint16(raw[pos+1]) | uint16(raw[pos+2])<<8
+			lv := raw[pos+3]
+			pos += 4
+			if slot > 254 || sid == 0 {
+				t.Fatalf("invalid tree %d entry[%d]: slot=%d sid=%d lv=%d", tree, i, slot, sid, lv)
+			}
+			if lv > 0 {
+				learnedCount[tree]++
+			}
+		}
+	}
+	if pos+8 != len(raw) {
+		t.Fatalf("expected exact 8-byte SP/TP footer: pos=%d len=%d", pos, len(raw))
+	}
+	sp0 := uint16(raw[pos]) | uint16(raw[pos+1])<<8
+	sp1 := uint16(raw[pos+2]) | uint16(raw[pos+3])<<8
+	tp0 := uint16(raw[pos+4]) | uint16(raw[pos+5])<<8
+	tp1 := uint16(raw[pos+6]) | uint16(raw[pos+7])<<8
+	if sp0 != st.PvPSkills.SkillPoints[0] || sp1 != st.PvPSkills.SkillPoints[1] ||
+		tp0 != st.PvPSkills.TechniquePoints[0] || tp1 != st.PvPSkills.TechniquePoints[1] {
+		t.Fatalf("SP/TP footer mismatch: got (%d,%d,%d,%d) want (%d,%d,%d,%d)",
+			sp0, sp1, tp0, tp1,
+			st.PvPSkills.SkillPoints[0], st.PvPSkills.SkillPoints[1],
+			st.PvPSkills.TechniquePoints[0], st.PvPSkills.TechniquePoints[1])
+	}
+	if learnedCount[0] == 0 {
+		t.Fatalf("expected non-zero learned skills in tree 0")
+	}
+}

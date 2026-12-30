@@ -40,23 +40,313 @@ const (
 )
 
 type arenaRecordData struct {
-	RP                  uint32 `json:"rp"`
-	Wins                uint32 `json:"wins"`
-	Losses              uint32 `json:"losses"`
-	WinStreak           uint32 `json:"win_streak"`
-	PvPExp              uint32 `json:"pvp_exp"`
-	Grade               byte   `json:"grade"`
-	ArcadeBestRound     byte   `json:"arcade_best_round"`
-	ColosseumTickets    byte   `json:"colosseum_tickets,omitempty"`
-	ColosseumWins       byte   `json:"colosseum_wins,omitempty"`
-	ColosseumLosses     byte   `json:"colosseum_losses,omitempty"`
-	ColosseumActive     bool   `json:"colosseum_active,omitempty"`
-	ColosseumPoints     uint32 `json:"colosseum_points,omitempty"`
-	LastArcadeRoundKey  string `json:"last_arcade_round_key,omitempty"`
-	DailyWinDay         string `json:"daily_win_day,omitempty"`
-	DailyWins           uint32 `json:"daily_wins,omitempty"`
-	SeasonRewardClaimed bool   `json:"season_reward_claimed,omitempty"`
-	WeeklyPvPExp        uint32 `json:"weekly_pvp_exp,omitempty"`
+	RP                  uint32            `json:"rp"`
+	Wins                uint32            `json:"wins"`
+	Losses              uint32            `json:"losses"`
+	WinStreak           uint32            `json:"win_streak"`
+	PvPExp              uint32            `json:"pvp_exp"`
+	Grade               byte              `json:"grade"`
+	ArcadeBestRound     byte              `json:"arcade_best_round"`
+	ColosseumTickets    byte              `json:"colosseum_tickets,omitempty"`
+	ColosseumWins       byte              `json:"colosseum_wins,omitempty"`
+	ColosseumLosses     byte              `json:"colosseum_losses,omitempty"`
+	ColosseumActive     bool              `json:"colosseum_active,omitempty"`
+	ColosseumPoints     uint32            `json:"colosseum_points,omitempty"`
+	LastArcadeRoundKey  string            `json:"last_arcade_round_key,omitempty"`
+	DailyWinDay         string            `json:"daily_win_day,omitempty"`
+	DailyWins           uint32            `json:"daily_wins,omitempty"`
+	SeasonRewardClaimed bool              `json:"season_reward_claimed,omitempty"`
+	WeeklyPvPExp        uint32            `json:"weekly_pvp_exp,omitempty"`
+	MissionDay          string            `json:"mission_day,omitempty"`
+	MissionWeek         string            `json:"mission_week,omitempty"`
+	MissionProgress     map[uint16]uint32 `json:"mission_progress,omitempty"`
+	MissionRewarded     map[uint16]bool   `json:"mission_rewarded,omitempty"`
+}
+
+type arenaMissionDef struct {
+	ID           uint16
+	Grade        byte
+	Goal         uint32
+	RewardStamps uint32
+	RewardItem   uint32
+	RewardCount  uint32
+	Label        string
+}
+
+// Official US100 Arena Season 6 missions from etc/missionsystem.etc, list/mission.lst,
+// and pvp_mission/{daily,weekly,season}/new_*.msn.
+var arenaMissionCatalog = []arenaMissionDef{
+	// Daily (grade=2)
+	{ID: 100, Grade: protocol.PvPMissionGradeDaily, Goal: 1, RewardStamps: 170, Label: "Daily Victory"},
+	{ID: 101, Grade: protocol.PvPMissionGradeDaily, Goal: 5, RewardStamps: 150, Label: "1v1 Duel Wins"},
+	{ID: 102, Grade: protocol.PvPMissionGradeDaily, Goal: 2, RewardStamps: 150, Label: "Arena Match Wins"},
+	{ID: 103, Grade: protocol.PvPMissionGradeDaily, Goal: 700, RewardStamps: 100, Label: "Arena Damage"},
+	// Weekly (grade=6)
+	{ID: 200, Grade: protocol.PvPMissionGradeWeekly, Goal: 2400, RewardStamps: 700, Label: "Weekly Emblems"},
+	{ID: 201, Grade: protocol.PvPMissionGradeWeekly, Goal: 12, RewardStamps: 600, Label: "Weekly Daily Clears"},
+	{ID: 202, Grade: protocol.PvPMissionGradeWeekly, Goal: 20, RewardStamps: 600, Label: "Weekly Wins"},
+	{ID: 203, Grade: protocol.PvPMissionGradeWeekly, Goal: 30, RewardStamps: 500, Label: "Weekly Kills"},
+	// Season (grade=7)
+	{ID: 300, Grade: protocol.PvPMissionGradeSeason, Goal: 60, RewardItem: 10337970, RewardCount: 1, Label: "Season Matches"},
+	{ID: 301, Grade: protocol.PvPMissionGradeSeason, Goal: 90000, RewardItem: 10337970, RewardCount: 1, Label: "Season Damage"},
+	{ID: 302, Grade: protocol.PvPMissionGradeSeason, Goal: 900, RewardItem: 10337970, RewardCount: 1, Label: "Season Wins"},
+	{ID: 303, Grade: protocol.PvPMissionGradeSeason, Goal: 1800, RewardItem: 10337970, RewardCount: 1, Label: "Season Haste"},
+	{ID: 304, Grade: protocol.PvPMissionGradeSeason, Goal: 10, RewardItem: 10337970, RewardCount: 1, Label: "Season Relay Wins"},
+	{ID: 305, Grade: protocol.PvPMissionGradeSeason, Goal: 10, RewardItem: 10337971, RewardCount: 1, Label: "Season Non-Attack Kills"},
+	{ID: 306, Grade: protocol.PvPMissionGradeSeason, Goal: 6, RewardItem: 10337966, RewardCount: 1, Label: "Season Clear All"},
+}
+
+func arenaMissionByID(id uint16) (arenaMissionDef, bool) {
+	for _, m := range arenaMissionCatalog {
+		if m.ID == id {
+			return m, true
+		}
+	}
+	return arenaMissionDef{}, false
+}
+
+func arenaMissionWeekKey(now time.Time) string {
+	y, wk := now.ISOWeek()
+	return fmt.Sprintf("%04d-W%02d", y, wk)
+}
+
+func ensureArenaMissions(rec *arenaRecordData, now time.Time) bool {
+	if rec == nil {
+		return false
+	}
+	changed := false
+	if rec.MissionProgress == nil {
+		rec.MissionProgress = make(map[uint16]uint32)
+		changed = true
+	}
+	if rec.MissionRewarded == nil {
+		rec.MissionRewarded = make(map[uint16]bool)
+		changed = true
+	}
+	day := now.Format("2006-01-02")
+	week := arenaMissionWeekKey(now)
+	if rec.MissionDay != day {
+		rec.MissionDay = day
+		for _, m := range arenaMissionCatalog {
+			if m.Grade == protocol.PvPMissionGradeDaily {
+				delete(rec.MissionProgress, m.ID)
+				delete(rec.MissionRewarded, m.ID)
+			}
+		}
+		changed = true
+	}
+	if rec.MissionWeek != week {
+		rec.MissionWeek = week
+		for _, m := range arenaMissionCatalog {
+			if m.Grade == protocol.PvPMissionGradeWeekly {
+				delete(rec.MissionProgress, m.ID)
+				delete(rec.MissionRewarded, m.ID)
+			}
+		}
+		changed = true
+	}
+	return changed
+}
+
+func buildArenaMissionListEntries(rec arenaRecordData) []protocol.PvPMissionEntry {
+	out := make([]protocol.PvPMissionEntry, 0, len(arenaMissionCatalog))
+	for _, m := range arenaMissionCatalog {
+		cur := rec.MissionProgress[m.ID]
+		if cur > m.Goal {
+			cur = m.Goal
+		}
+		out = append(out, protocol.PvPMissionEntry{
+			MissionID: m.ID,
+			CurCount:  cur,
+			MaxCount:  m.Goal,
+		})
+	}
+	return out
+}
+
+func (w *worldSession) awardArenaMissionRewards(stamps uint32, items [][2]uint32, rawFrame []byte, reason string) *outboundPacket {
+	if (stamps == 0 && len(items) == 0) || w == nil || w.characters == nil || w.characters.Store == nil || w.role.ID == 0 || w.loot == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var eventKey string
+	if len(rawFrame) > 0 {
+		eventKey = fmt.Sprintf("arena-mission-reward:%d:%s:%x", w.role.ID, reason, sha256.Sum256(rawFrame))
+	} else {
+		eventKey = fmt.Sprintf("arena-mission-reward:%d:%s:%d", w.role.ID, reason, time.Now().UnixNano())
+	}
+	var updRows [][protocol.CurrentItemRecordSize]byte
+	saved, _, applied, err := w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-arena-mission-reward-v1", func(current storage.Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+		updRows = nil
+		bag, err := inventory.ReadBag(current.State)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		local := w.loot.Catalog
+		changedSlots := map[uint16]bool{}
+		addItem := func(tmpl, amt uint32) {
+			if tmpl == 0 || amt == 0 {
+				return
+			}
+			if updated, slot, aerr := bag.Add(local, w.loot.BagRules, tmpl, amt); aerr == nil {
+				bag = updated
+				changedSlots[slot] = true
+			}
+		}
+		if stamps > 0 {
+			addItem(arenaColosseumStampTemplate, stamps)
+		}
+		for _, it := range items {
+			addItem(it[0], it[1])
+		}
+		for _, r := range bag.Rows() {
+			if changedSlots[binary.LittleEndian.Uint16(r[0:2])] {
+				updRows = append(updRows, r)
+			}
+		}
+		nextState, err := inventory.SaveBag(current.State, bag)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		recJSON, _ := json.Marshal(map[string]any{"reason": reason, "stamps": stamps, "items": items})
+		return nextState, recJSON, nil, nil
+	})
+	if err != nil || !applied || len(updRows) == 0 {
+		return nil
+	}
+	saved.WireID = w.role.WireID
+	w.role = saved
+	upd, gerr := protocol.US224InventoryUpdate(updRows)
+	if gerr != nil {
+		return nil
+	}
+	return &outboundPacket{Name: "arena_mission_reward_inventory_sync", Kind: 0, ID: 14, Payload: upd}
+}
+
+func (w *worldSession) advanceArenaMissions(deltas map[uint16]uint32, baseStamps uint32, rawFrame []byte, now time.Time) []outboundPacket {
+	if w == nil || (len(deltas) == 0 && baseStamps == 0) {
+		return nil
+	}
+	rec := w.loadArenaRecord()
+	recChanged := ensureArenaMissions(&rec, now)
+
+	updatedIDs := make(map[uint16]bool)
+	var rewardStamps uint32
+	var rewardItems [][2]uint32
+	var completedLabels []string
+	var dailyClears uint32
+	var seasonClears uint32
+
+	applyDelta := func(id uint16, delta uint32) bool {
+		if delta == 0 {
+			return false
+		}
+		def, ok := arenaMissionByID(id)
+		if !ok {
+			return false
+		}
+		prev := rec.MissionProgress[id]
+		if prev >= def.Goal && rec.MissionRewarded[id] {
+			return false
+		}
+		next := prev
+		if uint64(prev)+uint64(delta) >= uint64(def.Goal) {
+			next = def.Goal
+		} else {
+			next = prev + delta
+		}
+		if next != prev {
+			rec.MissionProgress[id] = next
+			updatedIDs[id] = true
+			recChanged = true
+		}
+		if next >= def.Goal && !rec.MissionRewarded[id] {
+			rec.MissionRewarded[id] = true
+			recChanged = true
+			if def.RewardStamps > 0 {
+				rewardStamps += def.RewardStamps
+			}
+			if def.RewardItem > 0 && def.RewardCount > 0 {
+				rewardItems = append(rewardItems, [2]uint32{def.RewardItem, def.RewardCount})
+			}
+			completedLabels = append(completedLabels, def.Label)
+			if def.Grade == protocol.PvPMissionGradeDaily {
+				dailyClears++
+			} else if def.Grade == protocol.PvPMissionGradeSeason && def.ID != 306 {
+				seasonClears++
+			}
+			return true
+		}
+		return false
+	}
+
+	// Deterministic order using arenaMissionCatalog.
+	for _, m := range arenaMissionCatalog {
+		if d := deltas[m.ID]; d > 0 {
+			applyDelta(m.ID, d)
+		}
+	}
+	if dailyClears > 0 {
+		applyDelta(201, dailyClears)
+	}
+	if seasonClears > 0 {
+		applyDelta(306, seasonClears)
+	}
+	if totalStamps := baseStamps + rewardStamps; totalStamps > 0 {
+		if applyDelta(200, totalStamps) {
+			// Weekly 200 completed; its own reward stamps count on next cycle if needed.
+		}
+	}
+
+	if recChanged {
+		w.saveArenaRecord(rec)
+	}
+	if len(updatedIDs) == 0 && len(completedLabels) == 0 {
+		return nil
+	}
+
+	entries := make([]protocol.PvPMissionEntry, 0, len(updatedIDs))
+	for _, m := range arenaMissionCatalog {
+		if !updatedIDs[m.ID] {
+			continue
+		}
+		cur := rec.MissionProgress[m.ID]
+		if cur > m.Goal {
+			cur = m.Goal
+		}
+		entries = append(entries, protocol.PvPMissionEntry{
+			MissionID: m.ID,
+			CurCount:  cur,
+			MaxCount:  m.Goal,
+		})
+	}
+	var out []outboundPacket
+	if len(entries) > 0 {
+		out = append(out, outboundPacket{
+			Name:    "arena_pvp_mission_update",
+			Kind:    0,
+			ID:      protocol.NotiUpdatePvPMission,
+			Payload: protocol.EncodePvPMissionListNoti(entries),
+		})
+	}
+	if rewardStamps > 0 || len(rewardItems) > 0 {
+		reason := "clear"
+		if len(completedLabels) > 0 {
+			reason = fmt.Sprintf("m%d-%s", len(completedLabels), strings.ReplaceAll(strings.ToLower(completedLabels[0]), " ", "-"))
+		}
+		if invPkt := w.awardArenaMissionRewards(rewardStamps, rewardItems, rawFrame, reason); invPkt != nil {
+			out = append(out, *invPkt)
+		}
+		msg := fmt.Sprintf("Arena Mission Complete! [%s]", strings.Join(completedLabels, ", "))
+		if rewardStamps > 0 {
+			msg += fmt.Sprintf(" +%d Stamps", rewardStamps)
+		}
+		if n := w.arenaNotice(msg); n != nil {
+			out = append(out, *n)
+		}
+	}
+	return out
 }
 
 // arenaRoomHub manages cross-session Free PvP & Arena rooms so players can create,
@@ -249,6 +539,7 @@ type arenaActiveRoom struct {
 	CurrentAPCGrow   byte
 	CurrentAPCRP     uint32
 	MissionClaimed   bool
+	ReportedDamage   uint32
 }
 
 type arenaSessionState struct {
@@ -484,6 +775,9 @@ func (w *worldSession) townPvPRecordPacket() outboundPacket {
 
 func (w *worldSession) arenaEntryPackets() []outboundPacket {
 	rec := w.loadArenaRecord()
+	if ensureArenaMissions(&rec, time.Now()) {
+		w.saveArenaRecord(rec)
+	}
 	total, modes := arenaMatchingCounts()
 	swindlerEnabled := isSwindlerAPCPVFInstalled()
 	apcRP := arenaAPCTierRP(rec.RP)
@@ -492,9 +786,13 @@ func (w *worldSession) arenaEntryPackets() []outboundPacket {
 		{Name: "arena_record_entry", Kind: 0, ID: protocol.NotiPvPRecord, Payload: protocol.EncodePvPRecordNoti(rec.toWire())},
 		{Name: "arena_matching_counts_entry", Kind: 0, ID: protocol.NotiIntegrateMatchingUserCount, Payload: protocol.EncodeIntegrateMatchingUserCountNoti(total, modes)},
 		{Name: "arena_apc_matching_data_entry", Kind: 0, ID: protocol.NotiAPCMatchingData, Payload: protocol.EncodeAPCMatchingDataNoti(apcRP, swindlerEnabled)},
+		{Name: "arena_pvp_mission_list_entry", Kind: 0, ID: protocol.NotiPvPMissionList, Payload: protocol.EncodePvPMissionListNoti(buildArenaMissionListEntries(rec))},
 		{Name: "arena_pvp_skill_toggle", Kind: 0, ID: protocol.NotiPvPSkillToggle, Payload: protocol.EncodePvPSkillToggleNoti(0)},
 	}
 	if w != nil && w.characters != nil && w.role.ID != 0 {
+		if pvpBinBody, err := w.characters.EntryPvPSkillsBinary(w.role); err == nil && len(pvpBinBody) > 0 {
+			out = append(out, outboundPacket{Name: "arena_pvp_skills_binary_entry", Kind: 0, ID: protocol.NotiPvPSkillBinary, Payload: pvpBinBody})
+		}
 		if pvpSkillBody, err := w.characters.EntryPvPSkills(w.role); err == nil && len(pvpSkillBody) > 0 {
 			out = append(out, outboundPacket{Name: "arena_pvp_skills_entry", Kind: 0, ID: protocol.NotiPvPSkillProto, Payload: pvpSkillBody})
 		}
@@ -817,6 +1115,7 @@ func (w *worldSession) handleAPCPvPStart(p []byte) ([]outboundPacket, error) {
 		st.Room.State = 1
 		st.Room.StartedAt = time.Now()
 		st.Room.MissionClaimed = false
+		st.Room.ReportedDamage = 0
 		st.Room.CurrentAPCIndex = req.AICharIndex
 		st.Room.CurrentAPCJob = req.Job
 		st.Room.CurrentAPCGrow = req.GrowType
@@ -920,6 +1219,25 @@ func (w *worldSession) handleAPCPvPEndWithFrame(cmdID uint16, rawFrame, p []byte
 	if invPkt != nil {
 		out = append(out, *invPkt)
 	}
+	missionDeltas := map[uint16]uint32{300: 1}
+	if winSeat == 0 {
+		missionDeltas[100] = 1
+		missionDeltas[101] = 1
+		missionDeltas[102] = 1
+		missionDeltas[202] = 1
+		missionDeltas[203] = 1
+		missionDeltas[302] = 1
+		missionDeltas[304] = 1
+	}
+	if st.Room.ReportedDamage == 0 {
+		dmg := uint32(150)
+		if winSeat == 0 {
+			dmg = 350
+		}
+		missionDeltas[103] = dmg
+		missionDeltas[301] = dmg
+	}
+	out = append(out, w.advanceArenaMissions(missionDeltas, stampReward, rawFrame, time.Now())...)
 	if winSeat == 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -993,6 +1311,9 @@ func (w *worldSession) handleArcadeRoundInfoWithFrame(rawFrame, p []byte) ([]out
 		out = append(out, *invPkt)
 	}
 	if won {
+		out = append(out, w.advanceArenaMissions(map[uint16]uint32{
+			100: 1, 102: 1, 202: 1, 203: 1, 300: 1, 302: 1, 103: 200, 301: 200,
+		}, arenaArcadeRoundStamps, rawFrame, time.Now())...)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		out = append(out, w.onAdventurePvPWin(ctx, time.Now())...)
@@ -1135,6 +1456,7 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 		cmdID == protocol.CmdIntegrateMatchingDirectComplete ||
 		cmdID == protocol.CmdIntegrateMatchingModeChange ||
 		cmdID == protocol.CmdPvPMissionArcadeMode ||
+		cmdID == protocol.CmdPvPMissionUserData ||
 		cmdID == protocol.CmdArcadePvPDataCopy
 
 	if !w.arenaMatchAllowed() {
@@ -1327,6 +1649,7 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 		if r := w.arenaState().Room; r != nil {
 			r.State = 1
 			r.StartedAt = time.Now()
+			r.ReportedDamage = 0
 			mode = r.GameMode
 			mapIdx = protocol.SanitizePvPMapIndex(r.MapIndex)
 		}
@@ -1406,6 +1729,25 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 				if invPkt := w.awardArenaItems(goldReward, stampReward, rawFrame, "free-pvp-end"); invPkt != nil {
 					out = append(out, *invPkt)
 				}
+				missionDeltas := map[uint16]uint32{300: 1}
+				if winSeat == 0 {
+					missionDeltas[100] = 1
+					missionDeltas[101] = 1
+					missionDeltas[102] = 1
+					missionDeltas[202] = 1
+					missionDeltas[203] = 1
+					missionDeltas[302] = 1
+					missionDeltas[304] = 1
+				}
+				if r.ReportedDamage == 0 {
+					dmg := uint32(150)
+					if winSeat == 0 {
+						dmg = 350
+					}
+					missionDeltas[103] = dmg
+					missionDeltas[301] = dmg
+				}
+				out = append(out, w.advanceArenaMissions(missionDeltas, stampReward, rawFrame, time.Now())...)
 			}
 		}
 		return out, nil
@@ -1503,6 +1845,32 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 		defer cancel()
 		out = append(out, w.checkTitleBookServerConditions(ctx)...)
 		return out, nil
+
+	case protocol.CmdPvPMissionUserData:
+		stats, err := protocol.DecodePvPMissionUserDataRequest(p)
+		if err != nil || len(stats) == 0 {
+			return nil, nil
+		}
+		deltas := make(map[uint16]uint32)
+		r := w.arenaState().Room
+		for _, stat := range stats {
+			if stat.Value == 0 {
+				continue
+			}
+			switch stat.StatType {
+			case protocol.PvPMissionStatAttackDamageSum:
+				deltas[103] += stat.Value
+				deltas[301] += stat.Value
+				if r != nil {
+					r.ReportedDamage += stat.Value
+				}
+			case protocol.PvPMissionStatGetHasteSum:
+				deltas[303] += stat.Value
+			case protocol.PvPMissionStatKillByNoneAttack:
+				deltas[305] += stat.Value
+			}
+		}
+		return w.advanceArenaMissions(deltas, 0, rawFrame, time.Now()), nil
 
 	case protocol.CmdCheckPvPPrivateChar:
 		return []outboundPacket{{Name: "pvp_check_private_char_ack", Kind: 1, ID: cmdID, Payload: []byte{1, 0}}}, nil

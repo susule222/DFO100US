@@ -196,11 +196,11 @@ func TestArenaWireLayoutsAndResultCodes(t *testing.T) {
 		t.Fatalf("body[0]=2 loss must be Defeat (-12 RP), got %+v", rec)
 	}
 
-	// Verify Colosseum Stamps (10092947) were awarded (3 win + 1 draw + 1 loss = 5).
+	// Verify Colosseum Stamps (10092947) were awarded (3 win + 1 draw + 1 loss + 170 Daily Victory mission 100 = 175).
 	liveRole, _ := st.LiveCharacter(ws.account, ws.role.ID)
 	bag, _ := inventory.ReadBag(liveRole.State)
-	if got := bagTemplateTotal(bag, arenaColosseumStampTemplate); got != 5 {
-		t.Fatalf("expected 5 Colosseum Stamps awarded, got %d", got)
+	if got := bagTemplateTotal(bag, arenaColosseumStampTemplate); got != 175 {
+		t.Fatalf("expected 175 Colosseum Stamps awarded, got %d", got)
 	}
 
 	// 4. CMD 1279: EventType=0 ignored; EventType=1 uses body[12] WinFlag and deduplicates same round.

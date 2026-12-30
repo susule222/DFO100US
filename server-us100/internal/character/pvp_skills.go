@@ -312,12 +312,11 @@ func (s *Service) autoBindUnplacedPvPHotbar(job byte, view State, tree int, rows
 	s.placeNewShortcuts(job, rows, ids)
 }
 
-// EntryPvPSkills encodes NOTI 1223 (u32 len || PB_ENUM_NOTIPACKET_SKILLINFO)
-// from BOTH trees of the character's isolated PvP skill state.
-func (s *Service) EntryPvPSkills(role storage.Character) ([]byte, error) {
+// entryPvPSkillTrees resolves both isolated PvP skill trees for wire emission.
+func (s *Service) entryPvPSkillTrees(role storage.Character) (byte, [2]protocol.SkillTree, error) {
 	var state State
 	if e := json.Unmarshal(role.State, &state); e != nil {
-		return nil, e
+		return 0, [2]protocol.SkillTree{}, e
 	}
 	view := pvpViewState(state)
 	for tree := range view.SkillCommands {
@@ -332,7 +331,7 @@ func (s *Service) EntryPvPSkills(role storage.Character) ([]byte, error) {
 	for i := range trees {
 		rows, e := s.skillRowsWithDiscount(role, view, i, preDiscount)
 		if e != nil {
-			return nil, e
+			return 0, [2]protocol.SkillTree{}, e
 		}
 		s.autoBindUnplacedPvPHotbar(role.Profession, view, i, rows)
 		if s.Learning != nil {
@@ -355,7 +354,7 @@ func (s *Service) EntryPvPSkills(role storage.Character) ([]byte, error) {
 					slot++
 				}
 				if slot == 255 {
-					return nil, fmt.Errorf("unlearned base-profession palette exceeds current wire slots")
+					return 0, [2]protocol.SkillTree{}, fmt.Errorf("unlearned base-profession palette exceeds current wire slots")
 				}
 				occupied[slot] = true
 				rows = append(rows, protocol.LearnedSkill{ID: uint16(id), Slot: slot})
@@ -376,7 +375,29 @@ func (s *Service) EntryPvPSkills(role storage.Character) ([]byte, error) {
 			Commands: view.SkillCommands[i],
 		}
 	}
-	return protocol.SkillInfoTrees(view.Level, trees)
+	return view.Level, trees, nil
+}
+
+// EntryPvPSkillsBinary encodes NOTI 1222 (binary PvP skill trees + SP/TP),
+// which must be sent before NOTI 1223 so DFO.exe allocates PvPSkillMgr->pvp_sm
+// before PvPSkillMgr::Apply runs (otherwise Apply calls ClearMaps and zeroes
+// every skill level).
+func (s *Service) EntryPvPSkillsBinary(role storage.Character) ([]byte, error) {
+	_, trees, err := s.entryPvPSkillTrees(role)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.EncodePvPSkillBinaryNoti(trees), nil
+}
+
+// EntryPvPSkills encodes NOTI 1223 (u32 len || PB_ENUM_NOTIPACKET_SKILLINFO)
+// from BOTH trees of the character's isolated PvP skill state.
+func (s *Service) EntryPvPSkills(role storage.Character) ([]byte, error) {
+	level, trees, err := s.entryPvPSkillTrees(role)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.SkillInfoTrees(level, trees)
 }
 
 // CopyPvEToPvPSkills clones both PvE skill trees (including SP, TP, learned

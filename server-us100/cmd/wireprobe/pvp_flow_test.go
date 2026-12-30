@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func setupTestArenaSession(t *testing.T, chType uint32, startGold uint32) (*worldSession, *storage.Store) {
@@ -345,5 +346,178 @@ func TestArenaRandomMapAndTierRP(t *testing.T) {
 	}
 	if got := extractMap(freeOut); got != 0 {
 		t.Fatalf("Free PvP MapIndex=%d want 0", got)
+	}
+}
+
+func TestArenaEntryPacketsEmitNoti1222BeforeNoti1223(t *testing.T) {
+	ws, _ := setupFullArenaEnv(t, 8, 100, 0)
+
+	pkts := ws.arenaEntryPackets()
+	idx1221, idx1222, idx1223 := -1, -1, -1
+	var raw1222 []byte
+	for i, pkt := range pkts {
+		switch pkt.ID {
+		case protocol.NotiPvPSkillToggle:
+			idx1221 = i
+		case protocol.NotiPvPSkillBinary:
+			idx1222 = i
+			raw1222 = pkt.Payload
+		case protocol.NotiPvPSkillProto:
+			idx1223 = i
+		}
+	}
+	if idx1221 < 0 || idx1222 < 0 || idx1223 < 0 {
+		t.Fatalf("expected NOTI 1221, 1222, 1223 in arenaEntryPackets, got indices (%d, %d, %d)", idx1221, idx1222, idx1223)
+	}
+	if !(idx1221 < idx1222 && idx1222 < idx1223) {
+		t.Fatalf("expected packet order 1221 < 1222 < 1223, got (%d, %d, %d)", idx1221, idx1222, idx1223)
+	}
+	if len(raw1222) < 10 {
+		t.Fatalf("NOTI 1222 payload too short: %d", len(raw1222))
+	}
+	pos := 0
+	for tree := 0; tree < 2; tree++ {
+		if pos >= len(raw1222) {
+			t.Fatalf("NOTI 1222 truncated at tree %d count", tree)
+		}
+		cnt := int(raw1222[pos])
+		pos++
+		if pos+cnt*4 > len(raw1222) {
+			t.Fatalf("NOTI 1222 truncated at tree %d entries: pos=%d cnt=%d len=%d", tree, pos, cnt, len(raw1222))
+		}
+		pos += cnt * 4
+	}
+	if pos+8 != len(raw1222) {
+		t.Fatalf("NOTI 1222 expected exact 8-byte SP/TP footer: pos=%d len=%d", pos, len(raw1222))
+	}
+}
+
+func TestArenaMissionListProgressionRewardsAndReset(t *testing.T) {
+	if !observedGameRequest(protocol.CmdPvPMissionUserData) {
+		t.Fatalf("CmdPvPMissionUserData (%d) must be in observedGameRequest", protocol.CmdPvPMissionUserData)
+	}
+	t.Setenv("DFO_ARENA_SWINDLER_ENABLED", "1")
+	ws, _ := setupTestArenaSession(t, 8, 1000)
+
+	// 1. Entry pushes NOTI 323 with all 15 official missions (10 bytes each -> 1 + 150 = 151 bytes).
+	entry := ws.arenaEntryPackets()
+	var listPayload []byte
+	for _, pkt := range entry {
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPMissionList {
+			listPayload = pkt.Payload
+		}
+	}
+	if len(listPayload) != 1+15*10 || listPayload[0] != 15 {
+		t.Fatalf("NOTI 323 expected 15 missions (151 bytes), got count=%d len=%d", func() int {
+			if len(listPayload) == 0 {
+				return -1
+			}
+			return int(listPayload[0])
+		}(), len(listPayload))
+	}
+
+	// 2. Start Hidden APC match, report 700 damage via ackless CMD 1746, and win via CMD 1263.
+	if _, err := ws.handleMakePvPRoom([]byte{1, 0, 0, 0, 2, 0}); err != nil {
+		t.Fatalf("handleMakePvPRoom: %v", err)
+	}
+	startBuf := make([]byte, 13)
+	binary.LittleEndian.PutUint32(startBuf[0:4], 1296)
+	binary.LittleEndian.PutUint32(startBuf[9:13], 800)
+	if _, err := ws.handleAPCPvPStart(startBuf); err != nil {
+		t.Fatalf("handleAPCPvPStart: %v", err)
+	}
+
+	statBuf := make([]byte, 1+6)
+	statBuf[0] = 1
+	binary.LittleEndian.PutUint16(statBuf[1:3], protocol.PvPMissionStatAttackDamageSum)
+	binary.LittleEndian.PutUint32(statBuf[3:7], 700)
+	statOut, err := ws.handlePvPSimpleAckWithFrame(protocol.CmdPvPMissionUserData, statBuf, statBuf)
+	if err != nil {
+		t.Fatalf("CMD 1746 failed: %v", err)
+	}
+	var saw565OnStat, sawAckOnStat bool
+	for _, pkt := range statOut {
+		if pkt.Kind == 1 {
+			sawAckOnStat = true
+		}
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiUpdatePvPMission {
+			saw565OnStat = true
+		}
+	}
+	if sawAckOnStat || !saw565OnStat {
+		t.Fatalf("CMD 1746 must be ackless and emit NOTI 565: ack=%v noti565=%v", sawAckOnStat, saw565OnStat)
+	}
+
+	endBuf := []byte{protocol.APCPvPResultWin, 0, 80, 1, 0x20, 0x03, 0, 0}
+	endOut, err := ws.handleAPCPvPEndWithFrame(protocol.CmdAPCPvPDie, []byte("win-m1"), endBuf)
+	if err != nil {
+		t.Fatalf("handleAPCPvPEndWithFrame win1: %v", err)
+	}
+	var saw565OnEnd bool
+	for _, pkt := range endOut {
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiUpdatePvPMission {
+			saw565OnEnd = true
+		}
+	}
+	if !saw565OnEnd {
+		t.Fatalf("expected NOTI 565 on Hidden APC match end")
+	}
+
+	rec := ws.loadArenaRecord()
+	// Daily 100 (1/1) and 103 (700/700) completed and rewarded; Weekly 201 cascaded to 2/12; Weekly 200 = 3 (win stamps) + 100 + 170 = 273.
+	if rec.MissionProgress[100] != 1 || !rec.MissionRewarded[100] {
+		t.Fatalf("mission 100 expected 1/1 rewarded, got prog=%d rewarded=%v", rec.MissionProgress[100], rec.MissionRewarded[100])
+	}
+	if rec.MissionProgress[103] != 700 || !rec.MissionRewarded[103] {
+		t.Fatalf("mission 103 expected 700/700 rewarded, got prog=%d rewarded=%v", rec.MissionProgress[103], rec.MissionRewarded[103])
+	}
+	if rec.MissionProgress[201] != 2 {
+		t.Fatalf("weekly 201 (daily clears) expected 2, got %d", rec.MissionProgress[201])
+	}
+	if rec.MissionProgress[200] != 273 {
+		t.Fatalf("weekly 200 (emblems) expected 273, got %d", rec.MissionProgress[200])
+	}
+	if rec.MissionProgress[202] != 1 || rec.MissionProgress[203] != 1 {
+		t.Fatalf("weekly 202/203 expected 1/1, got %d/%d", rec.MissionProgress[202], rec.MissionProgress[203])
+	}
+	if rec.MissionProgress[300] != 1 || rec.MissionProgress[301] != 700 || rec.MissionProgress[302] != 1 {
+		t.Fatalf("season 300/301/302 mismatch: %d/%d/%d", rec.MissionProgress[300], rec.MissionProgress[301], rec.MissionProgress[302])
+	}
+
+	// 3. Second win must not double-reward already completed Daily 100 or push 201 again for 100.
+	_, _ = ws.handleAPCPvPStart(startBuf)
+	_, _ = ws.handleAPCPvPEndWithFrame(protocol.CmdAPCPvPDie, []byte("win-m2"), endBuf)
+	rec = ws.loadArenaRecord()
+	if rec.MissionProgress[201] != 3 {
+		t.Fatalf("second win should only complete Daily 102 (2/2), so weekly 201=3, got %d", rec.MissionProgress[201])
+	}
+	if rec.MissionProgress[102] != 2 || !rec.MissionRewarded[102] {
+		t.Fatalf("daily 102 expected 2/2 rewarded, got prog=%d rewarded=%v", rec.MissionProgress[102], rec.MissionRewarded[102])
+	}
+
+	// 4. Daily rollover resets 100..103 while keeping Weekly 200..203 and Season 300..306.
+	rec.MissionDay = "2020-01-01"
+	ws.saveArenaRecord(rec)
+	if !ensureArenaMissions(&rec, time.Now()) {
+		t.Fatalf("expected ensureArenaMissions to reset daily missions")
+	}
+	if rec.MissionProgress[100] != 0 || rec.MissionRewarded[100] || rec.MissionProgress[103] != 0 {
+		t.Fatalf("daily missions not reset: prog=%+v rewarded=%+v", rec.MissionProgress, rec.MissionRewarded)
+	}
+	if rec.MissionProgress[201] != 3 || rec.MissionProgress[300] != 2 {
+		t.Fatalf("weekly/season missions must survive daily reset: 201=%d 300=%d", rec.MissionProgress[201], rec.MissionProgress[300])
+	}
+
+	// 5. Weekly rollover resets 200..203 while keeping Season 300..306.
+	rec.MissionWeek = "2020-W01"
+	if !ensureArenaMissions(&rec, time.Now()) {
+		t.Fatalf("expected ensureArenaMissions to reset weekly missions")
+	}
+	if rec.MissionProgress[200] != 0 || rec.MissionProgress[201] != 0 {
+		t.Fatalf("weekly missions not reset: %+v", rec.MissionProgress)
+	}
+	// Second win did not send CMD 1746, so fallback damage (+350) brings Season 301 to 700 + 350 = 1050.
+	if rec.MissionProgress[300] != 2 || rec.MissionProgress[301] != 1050 {
+		t.Fatalf("season missions must survive weekly reset: 300=%d 301=%d", rec.MissionProgress[300], rec.MissionProgress[301])
 	}
 }
