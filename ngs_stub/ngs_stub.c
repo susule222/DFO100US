@@ -4664,7 +4664,10 @@ static void pvp_seed_crt_rand(void)
         if (seed == 0) {
             seed = 1;
         }
-        g_pvp_crt_srand(seed);
+        __try {
+            g_pvp_crt_srand(seed);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
     }
 }
 
@@ -4859,8 +4862,9 @@ static void install_pvp_random_match_hooks(void)
 
     if (is_rva_in_exe_image(exe, PVP_CRT_SRAND_RVA, sizeof(exp_srand)) &&
         memcmp(base + PVP_CRT_SRAND_RVA, exp_srand, sizeof(exp_srand)) == 0) {
+        // Store srand pointer only; do NOT call into DFO.exe CRT during DllMain
+        // because Themida has not resolved DFO.exe's IAT yet.
         g_pvp_crt_srand = (fn_pvp_crt_srand)(base + PVP_CRT_SRAND_RVA);
-        pvp_seed_crt_rand();
         srand_ok = 1;
     }
 
