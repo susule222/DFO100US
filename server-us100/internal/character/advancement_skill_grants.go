@@ -350,9 +350,13 @@ func (s *Service) isUneditableAutoSkill(role storage.Character, state State, dis
 // eligible for the character's current (advancement, awakening) tier (for
 // example, obsolete 2A-only Lv.95/100 realization skills after 3A), refunding
 // their paid SP/TP back to each skill tree and clearing their slot bindings.
+// If state.PvPSkills is initialized, both PvP skill trees are pruned in sync.
 func PruneIneligibleAwakeningSkills(learning *LearningCatalog, job byte, state *State) bool {
 	if state == nil || learning == nil {
 		return false
+	}
+	if state.PvPSkills != nil {
+		EnsurePvPSkills(state)
 	}
 	floor := map[uint16]byte{}
 	if base, err := initialSkills(*state); err == nil {
@@ -363,86 +367,111 @@ func PruneIneligibleAwakeningSkills(learning *LearningCatalog, job byte, state *
 	adv := int(state.Advancement)
 	awk := int(state.Awakening)
 	discountActive := awk >= 3 || state.SPDiscountUnlocked
-	changed := false
-	for tree := 0; tree < 2; tree++ {
-		learned := state.LearnedSkills[tree]
-		if len(learned) == 0 {
-			continue
-		}
-		var refundSP, refundTP uint32
-		var toRemove []uint16
-		for id, rank := range learned {
-			d, ok := learning.index[job][id]
-			if !ok || d.ForAdvancementAwakening(adv, awk) {
+	prunePair := func(
+		skillPoints, techPoints *[2]uint16,
+		learned *[2]map[uint16]byte,
+		slots *[2]map[uint16]uint16,
+		combos *[2]map[uint16][]uint16,
+		tactRanks *map[uint16]map[int]int,
+	) bool {
+		changed := false
+		for tree := 0; tree < 2; tree++ {
+			treeLearned := learned[tree]
+			if len(treeLearned) == 0 {
 				continue
 			}
-			isTP := d.IsTechnique()
-			var prices []int
-			if isTP {
-				prices = d.Ints("[special purchase cost]")
-			} else {
-				prices = d.Ints("[purchase cost]")
-			}
-			if len(prices) > 0 {
-				isSteal := !isTP && d.IsStealSkill(adv, awk)
-				stealPct, _, _ := d.stealParams()
-				hasDiscount := !isTP && !isSteal && discountActive && d.SPDiscountQuestID() > 0
-				start := int(floor[id])
-				for lv := start + 1; lv <= int(rank); lv++ {
-					idx := lv - 1
-					if idx >= len(prices) {
-						idx = len(prices) - 1
-					}
-					price := prices[idx]
-					if price <= 0 {
-						continue
-					}
-					if isSteal {
-						price = applyStealCost(price, stealPct)
-					} else if hasDiscount {
-						price -= d.SPDiscountForRank(lv)
-						if price < 0 {
-							price = 0
+			var refundSP, refundTP uint32
+			var toRemove []uint16
+			for id, rank := range treeLearned {
+				d, ok := learning.index[job][id]
+				if !ok || d.ForAdvancementAwakening(adv, awk) {
+					continue
+				}
+				isTP := d.IsTechnique()
+				var prices []int
+				if isTP {
+					prices = d.Ints("[special purchase cost]")
+				} else {
+					prices = d.Ints("[purchase cost]")
+				}
+				if len(prices) > 0 {
+					isSteal := !isTP && d.IsStealSkill(adv, awk)
+					stealPct, _, _ := d.stealParams()
+					hasDiscount := !isTP && !isSteal && discountActive && d.SPDiscountQuestID() > 0
+					start := int(floor[id])
+					for lv := start + 1; lv <= int(rank); lv++ {
+						idx := lv - 1
+						if idx >= len(prices) {
+							idx = len(prices) - 1
 						}
-					}
-					if price > 0 {
-						if isTP {
-							refundTP += uint32(price)
-						} else {
-							refundSP += uint32(price)
+						price := prices[idx]
+						if price <= 0 {
+							continue
+						}
+						if isSteal {
+							price = applyStealCost(price, stealPct)
+						} else if hasDiscount {
+							price -= d.SPDiscountForRank(lv)
+							if price < 0 {
+								price = 0
+							}
+						}
+						if price > 0 {
+							if isTP {
+								refundTP += uint32(price)
+							} else {
+								refundSP += uint32(price)
+							}
 						}
 					}
 				}
+				toRemove = append(toRemove, id)
 			}
-			toRemove = append(toRemove, id)
-		}
-		if len(toRemove) == 0 {
-			continue
-		}
-		changed = true
-		if refundSP > 0 {
-			nextSP := uint32(state.SkillPoints[tree]) + refundSP
-			if nextSP > 65535 {
-				nextSP = 65535
+			if len(toRemove) == 0 {
+				continue
 			}
-			state.SkillPoints[tree] = uint16(nextSP)
-		}
-		if refundTP > 0 {
-			nextTP := uint32(state.TechniquePoints[tree]) + refundTP
-			if nextTP > 65535 {
-				nextTP = 65535
+			changed = true
+			if refundSP > 0 {
+				nextSP := uint32(skillPoints[tree]) + refundSP
+				if nextSP > 65535 {
+					nextSP = 65535
+				}
+				skillPoints[tree] = uint16(nextSP)
 			}
-			state.TechniquePoints[tree] = uint16(nextTP)
-		}
-		for _, id := range toRemove {
-			delete(state.LearnedSkills[tree], id)
-			delete(state.SkillSlots[tree], id)
-			if tree == 0 {
-				delete(state.TacticianRanks, id)
-				if len(state.TacticianRanks) == 0 {
-					state.TacticianRanks = nil
+			if refundTP > 0 {
+				nextTP := uint32(techPoints[tree]) + refundTP
+				if nextTP > 65535 {
+					nextTP = 65535
+				}
+				techPoints[tree] = uint16(nextTP)
+			}
+			for _, id := range toRemove {
+				delete(learned[tree], id)
+				delete(slots[tree], id)
+				if tree == 0 && tactRanks != nil && *tactRanks != nil {
+					delete(*tactRanks, id)
+					if len(*tactRanks) == 0 {
+						*tactRanks = nil
+					}
 				}
 			}
+			if job == DarkKnightProfession && len(combos[tree]) > 0 {
+				known := map[uint16]byte{}
+				for id, lv := range floor {
+					known[id] = lv
+				}
+				for id, lv := range learned[tree] {
+					known[id] = lv
+				}
+				combos[tree] = pruneDarkKnightCombos(combos[tree], known)
+			}
+		}
+		return changed
+	}
+	changed := prunePair(&state.SkillPoints, &state.TechniquePoints, &state.LearnedSkills, &state.SkillSlots, &state.DarkKnightCombos, &state.TacticianRanks)
+	if state.PvPSkills != nil {
+		if prunePair(&state.PvPSkills.SkillPoints, &state.PvPSkills.TechniquePoints, &state.PvPSkills.LearnedSkills, &state.PvPSkills.SkillSlots, &state.PvPSkills.DarkKnightCombos, &state.PvPSkills.TacticianRanks) {
+			changed = true
 		}
 	}
 	return changed
@@ -452,10 +481,13 @@ func PruneIneligibleAwakeningSkills(learning *LearningCatalog, job byte, state *
 // previously paid SP for discounted skills across both skill trees, and removes
 // zero-cost discounted 2nd Awakening active skills from LearnedSkills while
 // preserving their hotbar Slot assignments. It also prunes any obsolete skills
-// ineligible at the character's current awakening stage.
+// ineligible at the character's current awakening stage (including PvPSkills).
 func ApplySPDiscountTransition(learning *LearningCatalog, job byte, state *State) bool {
 	if state == nil {
 		return false
+	}
+	if state.PvPSkills != nil {
+		EnsurePvPSkills(state)
 	}
 	if state.SPDiscountUnlocked {
 		return PruneIneligibleAwakeningSkills(learning, job, state)
@@ -475,57 +507,70 @@ func ApplySPDiscountTransition(learning *LearningCatalog, job byte, state *State
 		awk = 2
 	}
 	adv := int(state.Advancement)
-	for tree := 0; tree < 2; tree++ {
-		learned := state.LearnedSkills[tree]
-		if len(learned) == 0 {
-			continue
-		}
-		var refund uint32
-		var toRemove []uint16
-		for id, rank := range learned {
-			d, ok := learning.index[job][id]
-			if !ok || d.IsTechnique() || d.SPDiscountQuestID() == 0 || d.IsStealSkill(adv, awk) {
+	applyPair := func(
+		skillPoints *[2]uint16,
+		learned *[2]map[uint16]byte,
+		tactRanks *map[uint16]map[int]int,
+	) {
+		for tree := 0; tree < 2; tree++ {
+			treeLearned := learned[tree]
+			if len(treeLearned) == 0 {
 				continue
 			}
-			pc := d.Ints("[purchase cost]")
-			if len(pc) == 0 {
-				continue
-			}
-			start := int(floor[id])
-			for lv := start + 1; lv <= int(rank); lv++ {
-				idx := lv - 1
-				if idx >= len(pc) {
-					idx = len(pc) - 1
-				}
-				basePrice := pc[idx]
-				if basePrice <= 0 {
+			var refund uint32
+			var toRemove []uint16
+			for id, rank := range treeLearned {
+				d, ok := learning.index[job][id]
+				if !ok || d.IsTechnique() || d.SPDiscountQuestID() == 0 || d.IsStealSkill(adv, awk) {
 					continue
 				}
-				disc := d.SPDiscountForRank(lv)
-				if disc > basePrice {
-					disc = basePrice
+				pc := d.Ints("[purchase cost]")
+				if len(pc) == 0 {
+					continue
 				}
-				if disc > 0 {
-					refund += uint32(disc)
+				start := int(floor[id])
+				for lv := start + 1; lv <= int(rank); lv++ {
+					idx := lv - 1
+					if idx >= len(pc) {
+						idx = len(pc) - 1
+					}
+					basePrice := pc[idx]
+					if basePrice <= 0 {
+						continue
+					}
+					disc := d.SPDiscountForRank(lv)
+					if disc > basePrice {
+						disc = basePrice
+					}
+					if disc > 0 {
+						refund += uint32(disc)
+					}
+				}
+				if d.IsZeroCostDiscountedAwakeningSkill(adv, awk, true) {
+					toRemove = append(toRemove, id)
 				}
 			}
-			if d.IsZeroCostDiscountedAwakeningSkill(adv, awk, true) {
-				toRemove = append(toRemove, id)
+			if refund > 0 {
+				nextSP := uint32(skillPoints[tree]) + refund
+				if nextSP > 65535 {
+					nextSP = 65535
+				}
+				skillPoints[tree] = uint16(nextSP)
+			}
+			for _, id := range toRemove {
+				delete(learned[tree], id)
+				if tree == 0 && tactRanks != nil && *tactRanks != nil {
+					delete(*tactRanks, id)
+					if len(*tactRanks) == 0 {
+						*tactRanks = nil
+					}
+				}
 			}
 		}
-		if refund > 0 {
-			nextSP := uint32(state.SkillPoints[tree]) + refund
-			if nextSP > 65535 {
-				nextSP = 65535
-			}
-			state.SkillPoints[tree] = uint16(nextSP)
-		}
-		for _, id := range toRemove {
-			delete(state.LearnedSkills[tree], id)
-			if tree == 0 {
-				delete(state.TacticianRanks, id)
-			}
-		}
+	}
+	applyPair(&state.SkillPoints, &state.LearnedSkills, &state.TacticianRanks)
+	if state.PvPSkills != nil {
+		applyPair(&state.PvPSkills.SkillPoints, &state.PvPSkills.LearnedSkills, &state.PvPSkills.TacticianRanks)
 	}
 	PruneIneligibleAwakeningSkills(learning, job, state)
 	return true

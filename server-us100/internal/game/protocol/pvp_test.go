@@ -55,11 +55,14 @@ func TestEncodePvPRoomInfoNoti(t *testing.T) {
 	if body[4] != 0 || binary.LittleEndian.Uint32(body[5:9]) != 8 || string(body[9:17]) != "Arena AI" {
 		t.Fatalf("room name encoding mismatch")
 	}
-	if body[17] != 2 || body[18] != 0 || binary.LittleEndian.Uint16(body[19:21]) != 50000 || body[21] != PvPModeArcadeAI {
+	if body[17] != 2 || body[18] != 0 || binary.LittleEndian.Uint16(body[19:21]) != DefaultPvPMapIndex || body[21] != PvPModeArcadeAI {
 		t.Fatalf("room header mismatch")
 	}
 	if body[22] != 1 || binary.LittleEndian.Uint16(body[23:25]) != 42 {
 		t.Fatalf("seat 0 mismatch")
+	}
+	if SanitizePvPMapIndex(0) != 0 || SanitizePvPMapIndex(7) != 7 || SanitizePvPMapIndex(8) != 0 || SanitizePvPMapIndex(50000) != 0 {
+		t.Fatalf("SanitizePvPMapIndex bounds check failed")
 	}
 }
 

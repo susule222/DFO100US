@@ -47,13 +47,18 @@ func (s *ProgressionService) ApplyGain(current storage.Character, gain uint64) (
 			tpGain++
 		}
 	}
+	var nextSP [2]uint16
 	for i, sp := range state.SkillPoints {
 		next := uint32(sp) + result.SkillPointGain
 		if next > 65535 {
 			return fail(fmt.Errorf("skill point ledger overflow"))
 		}
-		state.SkillPoints[i] = uint16(next)
+		nextSP[i] = uint16(next)
 	}
+	// Credit PvP trees BEFORE mutating PvE SP/TP so legacy single-tree saves
+	// migrating Tree 1 from PvE do not receive the same gain twice.
+	state.AddPvPSkillPoints(result.SkillPointGain, tpGain)
+	state.SkillPoints = nextSP
 	if tpGain > 0 {
 		for i, tp := range state.TechniquePoints {
 			next := uint32(tp) + tpGain

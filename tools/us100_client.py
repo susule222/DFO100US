@@ -39,10 +39,39 @@ def _listening(host, port, timeout=0.6):
         return sock.connect_ex((host, int(port))) == 0
 
 
+def _maybe_stop_server_after_exit(force_stop: bool, launcher_managed: bool, grace_seconds: float = 1.0):
+    """Gracefully stop the local gateway after DFO.exe exits when managed by the launcher."""
+    if not (force_stop or launcher_managed):
+        return None
+    atelier_dir = str(ROOT / 'tools' / 'atelier')
+    if atelier_dir not in sys.path:
+        sys.path.insert(0, atelier_dir)
+    import core as _core
+    if not force_stop and not _core.auto_stop_server_on_exit():
+        print('auto-stop server on game exit is disabled; leaving local server running.', flush=True)
+        return None
+    if grace_seconds > 0:
+        time.sleep(grace_seconds)
+    if _core.client_up():
+        print('a new DFO.exe process is running; skipping automatic server shutdown.', flush=True)
+        return None
+    if _core.gateway() is None:
+        return None
+    try:
+        msg = _core.stop_server()
+        print('auto-stopped local server after game exit: %s' % msg, flush=True)
+        return msg
+    except Exception as exc:
+        print('warning: failed to auto-stop local server after game exit: %s' % exc, flush=True)
+        return None
+
+
 def main():
     mode = '3'
     override_host = ''
     override_port = ''
+    force_stop_on_exit = '--stop-server-on-exit' in sys.argv
+    launcher_managed = '--launcher-managed' in sys.argv
     if '--mode' in sys.argv:
         idx = sys.argv.index('--mode')
         if idx + 1 < len(sys.argv) and sys.argv[idx + 1] in ('3', '13'):
@@ -170,6 +199,8 @@ def main():
                           'pid': client.pid, 'code': status,
                           'seconds': round(time.monotonic() - started, 1)}), file=log)
     print('DFO.exe exited with %s. Log: %s' % (status, log_path))
+    if not override_host:
+        _maybe_stop_server_after_exit(force_stop_on_exit, launcher_managed)
     return 1 if code else 0
 
 

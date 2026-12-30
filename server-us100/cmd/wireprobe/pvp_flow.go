@@ -471,6 +471,7 @@ func (w *worldSession) arenaEntryPackets() []outboundPacket {
 		if pvpSkillBody, err := w.characters.EntryPvPSkills(w.role); err == nil && len(pvpSkillBody) > 0 {
 			out = append(out, outboundPacket{Name: "arena_pvp_skills_entry", Kind: 0, ID: protocol.NotiPvPSkillProto, Payload: pvpSkillBody})
 		}
+		out = appendPvPDarkKnightCombos(out, w.characters, w.role)
 	}
 	tip := fmt.Sprintf("Arena Season 6 ready! RP %d (%dW/%dL). Start RankPvP/Arcade/Practice for instant AI Duel.", rec.RP, rec.Wins, rec.Losses)
 	if !swindlerEnabled {
@@ -507,7 +508,7 @@ func buildPvPRoomInfoFromRoom(room *arenaActiveRoom, fallbackActor uint16) proto
 		Name:              room.Name,
 		MaxUsers:          room.MaxUsers,
 		State:             room.State,
-		MapIndex:          room.MapIndex,
+		MapIndex:          protocol.SanitizePvPMapIndex(room.MapIndex),
 		GameMode:          room.GameMode,
 		Seats:             seats,
 		ExtraFlag:         0,
@@ -650,10 +651,7 @@ func (w *worldSession) handleMakePvPRoomWithAck(ackID uint16, p []byte) ([]outbo
 		// Preserve Free PvP mode rather than silently converting malformed requests to Arcade AI.
 		req = protocol.MakePvPRoomRequest{Name: "Arena Room", MapIndex: protocol.DefaultPvPMapIndex, RoomType: 0}
 	}
-	mapIdx := req.MapIndex
-	if mapIdx == 0 {
-		mapIdx = protocol.DefaultPvPMapIndex
-	}
+	mapIdx := protocol.SanitizePvPMapIndex(req.MapIndex)
 	mode := protocol.PvPModeFree
 	maxUsers := byte(8)
 	switch req.RoomType {
@@ -1200,7 +1198,7 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 			seats := []protocol.PvPSeatUpdate{{SeatIdx: 0, State: 1, ActorID: w.role.WireID}}
 			return []outboundPacket{
 				{Name: "pvp_team_mode_seat_noti", Kind: 0, ID: protocol.NotiPvPSeatState, Payload: protocol.EncodePvPSeatStateNoti(r.RoomID, r.TeamMode, seats)},
-				{Name: "pvp_team_mode_state_noti", Kind: 0, ID: protocol.NotiPvPRoomState, Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, r.State, r.MaxUsers, r.MapIndex, r.GameMode, 0)},
+				{Name: "pvp_team_mode_state_noti", Kind: 0, ID: protocol.NotiPvPRoomState, Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, r.State, r.MaxUsers, protocol.SanitizePvPMapIndex(r.MapIndex), r.GameMode, 0)},
 			}, nil
 		}
 		return nil, nil
@@ -1208,24 +1206,26 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 	case protocol.CmdSetPvPMapIndex:
 		if r := w.arenaState().Room; r != nil {
 			if len(p) >= 2 {
-				r.MapIndex = binary.LittleEndian.Uint16(p[:2])
+				r.MapIndex = protocol.SanitizePvPMapIndex(binary.LittleEndian.Uint16(p[:2]))
 			}
 			return []outboundPacket{
-				{Name: "pvp_map_state_noti", Kind: 0, ID: protocol.NotiPvPRoomState, Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, r.State, r.MaxUsers, r.MapIndex, r.GameMode, 0)},
+				{Name: "pvp_map_state_noti", Kind: 0, ID: protocol.NotiPvPRoomState, Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, r.State, r.MaxUsers, protocol.SanitizePvPMapIndex(r.MapIndex), r.GameMode, 0)},
 			}, nil
 		}
 		return nil, nil
 
 	case protocol.CmdCompleteLoadPvP:
 		mode := protocol.PvPModeArcadeAI
+		mapIdx := protocol.DefaultPvPMapIndex
 		if r := w.arenaState().Room; r != nil {
 			r.State = 1
 			r.StartedAt = time.Now()
 			mode = r.GameMode
+			mapIdx = protocol.SanitizePvPMapIndex(r.MapIndex)
 		}
 		return []outboundPacket{
 			{Name: "pvp_complete_load_noti", Kind: 0, ID: protocol.NotiCompleteLoadPvP, Payload: protocol.EncodeCompleteLoadPvPNoti(w.role.WireID)},
-			{Name: "pvp_start_noti", Kind: 0, ID: protocol.NotiStartPvP, Payload: protocol.EncodeStartPvPNoti(0, mode)},
+			{Name: "pvp_start_noti", Kind: 0, ID: protocol.NotiStartPvP, Payload: protocol.EncodeStartPvPNoti(byte(mapIdx), mode)},
 		}, nil
 
 	case protocol.CmdConnectP2PPvP:
@@ -1389,7 +1389,10 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 				saved.WireID = w.role.WireID
 				w.role = saved
 				if body, berr := w.characters.EntryPvPSkills(saved); berr == nil && len(body) > 0 {
-					return []outboundPacket{{Name: "pvp_skills_copied_noti", Kind: 0, ID: protocol.NotiPvPSkillProto, Payload: body}}, nil
+					out := []outboundPacket{{Name: "pvp_skills_copied_noti", Kind: 0, ID: protocol.NotiPvPSkillProto, Payload: body}}
+					out = appendPvPDarkKnightCombos(out, w.characters, saved)
+					out = append(out, statusRecalcPacket("pvp_skills_copied_status_recalculated"))
+					return out, nil
 				}
 			}
 		}

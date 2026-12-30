@@ -618,13 +618,31 @@ func (s *Service) execLevel(atx *storage.AdminTx, role *storage.Character, op Ch
 		if op.SP == nil && op.SyncSP {
 			sp := cumulativeSP(s.Progression.Catalog, state.Level)
 			state.SkillPoints = [2]uint16{sp, sp}
+			if state.PvPSkills != nil {
+				character.EnsurePvPSkills(&state)
+				state.PvPSkills.SkillPoints = [2]uint16{sp, sp}
+			}
 		}
 		if op.TP == nil && op.SyncSP {
 			tp := character.BaseTPForLevel(state.Level)
 			state.TechniquePoints = [2]uint16{tp, tp}
-		} else if op.TP == nil && !op.SyncSP && targetLevel >= 50 && state.TechniquePoints == [2]uint16{0, 0} && !character.HasLearnedTPSkills(s.Characters.Learning, role.Profession, state) {
+			if state.PvPSkills != nil {
+				character.EnsurePvPSkills(&state)
+				state.PvPSkills.TechniquePoints = [2]uint16{tp, tp}
+			}
+		} else if op.TP == nil && !op.SyncSP && targetLevel >= 50 {
 			tp := character.BaseTPForLevel(state.Level)
-			state.TechniquePoints = [2]uint16{tp, tp}
+			if state.TechniquePoints == [2]uint16{0, 0} && !character.HasLearnedTPSkills(s.Characters.Learning, role.Profession, state) {
+				state.TechniquePoints = [2]uint16{tp, tp}
+			}
+			if state.PvPSkills != nil {
+				character.EnsurePvPSkills(&state)
+				pvpState := state
+				pvpState.LearnedSkills = state.PvPSkills.LearnedSkills
+				if state.PvPSkills.TechniquePoints == [2]uint16{0, 0} && !character.HasLearnedTPSkills(s.Characters.Learning, role.Profession, pvpState) {
+					state.PvPSkills.TechniquePoints = [2]uint16{tp, tp}
+				}
+			}
 		}
 		if _, err := syncSlotExpansionForLevel(atx, s.Quests, &state, targetLevel); err != nil {
 			return nil, nil, err
@@ -646,6 +664,10 @@ func (s *Service) execLevel(atx *storage.AdminTx, role *storage.Character, op Ch
 		}
 		v := uint16(*op.SP)
 		state.SkillPoints = [2]uint16{v, v}
+		if state.PvPSkills != nil {
+			character.EnsurePvPSkills(&state)
+			state.PvPSkills.SkillPoints = [2]uint16{v, v}
+		}
 	}
 	if op.TP != nil {
 		if *op.TP < 0 || *op.TP > 65535 {
@@ -653,6 +675,10 @@ func (s *Service) execLevel(atx *storage.AdminTx, role *storage.Character, op Ch
 		}
 		v := uint16(*op.TP)
 		state.TechniquePoints = [2]uint16{v, v}
+		if state.PvPSkills != nil {
+			character.EnsurePvPSkills(&state)
+			state.PvPSkills.TechniquePoints = [2]uint16{v, v}
+		}
 	}
 	newState, err := mergeCharacterState(role.State, state)
 	if err != nil {
@@ -711,6 +737,7 @@ func (s *Service) execAdvancement(atx *storage.AdminTx, role *storage.Character,
 		}
 		tp := character.BaseTPForLevel(state.Level)
 		state.TechniquePoints = [2]uint16{tp, tp}
+		character.ResetPvPSkillsToState(&state)
 	}
 	if op.Awakening != nil && *op.Awakening >= 3 {
 		if op.ResetSkills {
@@ -721,9 +748,19 @@ func (s *Service) execAdvancement(atx *storage.AdminTx, role *storage.Character,
 	} else if op.Awakening != nil && !op.ResetSkills {
 		character.PruneIneligibleAwakeningSkills(s.Characters.Learning, role.Profession, &state)
 	}
-	if !op.ResetSkills && state.Level >= 50 && state.TechniquePoints == [2]uint16{0, 0} && !character.HasLearnedTPSkills(s.Characters.Learning, role.Profession, state) {
+	if !op.ResetSkills && state.Level >= 50 {
 		tp := character.BaseTPForLevel(state.Level)
-		state.TechniquePoints = [2]uint16{tp, tp}
+		if state.TechniquePoints == [2]uint16{0, 0} && !character.HasLearnedTPSkills(s.Characters.Learning, role.Profession, state) {
+			state.TechniquePoints = [2]uint16{tp, tp}
+		}
+		if state.PvPSkills != nil {
+			character.EnsurePvPSkills(&state)
+			pvpState := state
+			pvpState.LearnedSkills = state.PvPSkills.LearnedSkills
+			if state.PvPSkills.TechniquePoints == [2]uint16{0, 0} && !character.HasLearnedTPSkills(s.Characters.Learning, role.Profession, pvpState) {
+				state.PvPSkills.TechniquePoints = [2]uint16{tp, tp}
+			}
+		}
 	}
 	if s.Quests != nil && state.Awakening > 0 {
 		job := s.Characters.Catalog.Professions[role.Profession].Job

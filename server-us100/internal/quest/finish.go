@@ -269,6 +269,11 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 					} else if rawTR, e := json.Marshal(nextSt.TacticianRanks); e == nil {
 						doc["tactician_paid_ranks"] = rawTR
 					}
+					if nextSt.PvPSkills != nil {
+						if rawPvP, e := json.Marshal(nextSt.PvPSkills); e == nil {
+							doc["pvp_skills"] = rawPvP
+						}
+					}
 				}
 			}
 			if expertJobReward > 0 && state.ExpertJob == 0 {
@@ -308,6 +313,18 @@ func (s *Service) Finish(ctx context.Context, role storage.Character, r protocol
 					return nil, nil, nil, e
 				}
 				doc["technique_points"] = rawTP
+				if state.PvPSkills != nil {
+					if rawPvP, ok := doc["pvp_skills"]; ok && len(rawPvP) > 0 {
+						var fresh character.PvPSkillTreeState
+						if json.Unmarshal(rawPvP, &fresh) == nil {
+							state.PvPSkills = &fresh
+						}
+					}
+					state.AddPvPSkillPoints(0, uint32(tpReward))
+					if updatedPvP, e := json.Marshal(state.PvPSkills); e == nil {
+						doc["pvp_skills"] = updatedPvP
+					}
+				}
 			}
 			saved.State, e = json.Marshal(doc)
 			if e != nil {

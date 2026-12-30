@@ -55,7 +55,7 @@ def is_inner_pvf(path: Path) -> bool:
 
 
 def load_config(config_path: Path | None = None) -> dict:
-    p = config_path or CONFIG_PATH
+    p = config_path if config_path is not None else (core.DATA / 'resource_sources.json')
     defaults = {
         'pvf_mode': 'auto',
         'pvf_path': '',
@@ -63,6 +63,7 @@ def load_config(config_path: Path | None = None) -> dict:
         'npk_dir': '',
         'extra_npk_dirs': [],
         'wallpaper': 'wisdom',
+        'auto_stop_server_on_exit': True,
     }
     if p.is_file():
         try:
@@ -71,11 +72,12 @@ def load_config(config_path: Path | None = None) -> dict:
                 defaults.update({k: saved[k] for k in defaults if k in saved})
         except (OSError, ValueError):
             pass
+    defaults['auto_stop_server_on_exit'] = bool(defaults['auto_stop_server_on_exit'])
     return defaults
 
 
 def save_config(cfg: dict, config_path: Path | None = None) -> dict:
-    p = config_path or CONFIG_PATH
+    p = config_path if config_path is not None else (core.DATA / 'resource_sources.json')
     clean = {
         'pvf_mode': 'manual' if cfg.get('pvf_mode') == 'manual' else 'auto',
         'pvf_path': str(cfg.get('pvf_path') or ''),
@@ -83,6 +85,7 @@ def save_config(cfg: dict, config_path: Path | None = None) -> dict:
         'npk_dir': str(cfg.get('npk_dir') or ''),
         'extra_npk_dirs': [str(x) for x in (cfg.get('extra_npk_dirs') or []) if x],
         'wallpaper': str(cfg.get('wallpaper') or 'wisdom'),
+        'auto_stop_server_on_exit': bool(cfg.get('auto_stop_server_on_exit', True)),
     }
     core.atomic(p, clean)
     return clean

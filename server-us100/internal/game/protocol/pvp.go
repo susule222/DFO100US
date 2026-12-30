@@ -76,7 +76,7 @@ const (
 	NotiPvPSkillToggle             uint16 = 1221 // 0x142659150: u8 disabled (0=separate PvP skills active)
 	NotiPvPSkillBinary             uint16 = 1222 // 0x142658fe0: binary PvP skill trees
 	NotiPvPSkillProto              uint16 = 1223 // 0x142659180: u32 len + PB_ENUM_NOTIPACKET_SKILLINFO
-	NotiPvPSkillCommands           uint16 = 1224 // 0x142658d40: PvP custom skill commands
+	NotiPvPSkillCommands           uint16 = 1224 // 0x142658d40: PvP Dark Knight combo info (same wire format as NOTI 433)
 )
 
 // Verified CMD 1263/1264 result codes from DFO_unpacked.exe (0x142676080):
@@ -94,8 +94,22 @@ const (
 	PvPModeArcadeAI  byte = 10
 )
 
-// DefaultPvPMapIndex is the primary US100 Arena stadium in etc/pvpmapbasicdata.etc.
-const DefaultPvPMapIndex uint16 = 50000
+// DefaultPvPMapIndex is the 0-based PvP map list index (0 = Random / first entry
+// in the client's 8-map vector at 0x142cc5f20 / 0x149480cc0). Sending a PVF map
+// ID like 50000 triggers an out-of-bounds vector abort at DFO.exe+0x2CC53F1 -> 0x3919AA0.
+const (
+	DefaultPvPMapIndex uint16 = 0
+	MaxPvPMapIndex     uint16 = 8
+)
+
+// SanitizePvPMapIndex clamps any out-of-range PvP map index to DefaultPvPMapIndex (0)
+// so NOTI 41 / NOTI 42 never exceed the client's PvP map list bounds.
+func SanitizePvPMapIndex(idx uint16) uint16 {
+	if idx >= MaxPvPMapIndex {
+		return DefaultPvPMapIndex
+	}
+	return idx
+}
 
 // MakePvPRoomRequest decodes CMD 50 (0x1426745e7 / 0x14267560e / 0x14152a810).
 type MakePvPRoomRequest struct {

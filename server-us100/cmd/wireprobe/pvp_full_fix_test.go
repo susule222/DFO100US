@@ -107,9 +107,43 @@ func TestArenaWireLayoutsAndResultCodes(t *testing.T) {
 	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPTeamMode, []byte{2}); len(p) != 2 || p[0].ID != protocol.NotiPvPSeatState || p[1].ID != protocol.NotiPvPRoomState {
 		t.Fatalf("CMD 54 expected NOTI 43 + NOTI 42, got %+v", p)
 	}
-	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPMapIndex, []byte{0x51, 0xc3}); len(p) != 1 || p[0].ID != protocol.NotiPvPRoomState {
-		t.Fatalf("CMD 59 expected NOTI 42, got %+v", p)
+	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPMapIndex, []byte{0x51, 0xc3}); len(p) != 1 || p[0].ID != protocol.NotiPvPRoomState || binary.LittleEndian.Uint16(p[0].Payload[4:6]) != 0 {
+		t.Fatalf("CMD 59 out-of-range 50001 must sanitize to 0 in NOTI 42, got %+v", p)
 	}
+	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPMapIndex, []byte{0x03, 0x00}); len(p) != 1 || p[0].ID != protocol.NotiPvPRoomState || binary.LittleEndian.Uint16(p[0].Payload[4:6]) != 3 {
+		t.Fatalf("CMD 59 valid index 3 must stay 3 in NOTI 42, got %+v", p)
+	}
+	if p, _ := ws.handleMakePvPRoom(freeReq); len(p) != 2 || p[1].ID != protocol.NotiPvPRoomInfo {
+		t.Fatalf("handleMakePvPRoom sanitize check failed: %+v", p)
+	} else {
+		// freeReq sends MapIndex=50000 (0xc350); NOTI 41 header must sanitize it to 0 (< 8).
+		body41 := p[1].Payload
+		nameLen := int(binary.LittleEndian.Uint32(body41[5:9]))
+		mapOff := 9 + nameLen + 2
+		if gotMap := binary.LittleEndian.Uint16(body41[mapOff : mapOff+2]); gotMap != 0 {
+			t.Fatalf("handleMakePvPRoom NOTI 41 MapIndex=%d, want 0", gotMap)
+		}
+	}
+	if mPlan, err := ws.handleRequestIntegratedMatching([]byte{1, 0, 0}); err != nil {
+		t.Fatalf("handleRequestIntegratedMatching(1,0) failed: %v", err)
+	} else {
+		var found41 bool
+		for _, pkt := range mPlan {
+			if pkt.ID == protocol.NotiPvPRoomInfo {
+				found41 = true
+				nameLen := int(binary.LittleEndian.Uint32(pkt.Payload[5:9]))
+				mapOff := 9 + nameLen + 2
+				if gotMap := binary.LittleEndian.Uint16(pkt.Payload[mapOff : mapOff+2]); gotMap >= protocol.MaxPvPMapIndex {
+					t.Fatalf("CMD 512 NOTI 41 MapIndex=%d >= %d", gotMap, protocol.MaxPvPMapIndex)
+				}
+			}
+		}
+		if !found41 {
+			t.Fatalf("CMD 512 expected NOTI 41, got %+v", mPlan)
+		}
+	}
+	// Reset map index to 0 before checking CmdCompleteLoadPvP payload[0].
+	_, _ = ws.handlePvPSimpleAck(protocol.CmdSetPvPMapIndex, []byte{0x00, 0x00})
 	loadPlan, _ := ws.handlePvPSimpleAck(protocol.CmdCompleteLoadPvP, nil)
 	if len(loadPlan) != 2 || loadPlan[0].ID != protocol.NotiCompleteLoadPvP || loadPlan[1].ID != protocol.NotiStartPvP || loadPlan[1].Payload[0] != 0 {
 		t.Fatalf("CMD 298 expected NOTI 281 + NOTI 45 [0, mode], got %+v", loadPlan)
@@ -178,8 +212,8 @@ func TestArenaWireLayoutsAndResultCodes(t *testing.T) {
 	}
 	rndLoss := make([]byte, 13)
 	rndLoss[0] = 1
-	rndLoss[5] = 5 // MaxRound
-	rndLoss[6] = 1 // RoundNum
+	rndLoss[5] = 5  // MaxRound
+	rndLoss[6] = 1  // RoundNum
 	rndLoss[12] = 0 // WinFlag=0 (LOSS)
 	_, _ = ws.handleArcadeRoundInfoWithFrame([]byte("r1-loss"), rndLoss)
 	if afterLoss := ws.loadArenaRecord(); afterLoss.Losses != 2 || afterLoss.Wins != 1 {
@@ -339,10 +373,10 @@ func TestArenaIsolatedPvPSkillTree(t *testing.T) {
 		}
 	}
 
-	// Copy PvE -> PvP (CMD 1260) emits NOTI 1223.
+	// Copy PvE -> PvP (CMD 1260) emits NOTI 1223 + NOTI 33 status recalc.
 	copyPlan, err := ws.handlePvPSimpleAckWithFrame(protocol.CmdArcadePvPDataCopy, []byte("copy-1"), nil)
-	if err != nil || len(copyPlan) != 1 || copyPlan[0].ID != protocol.NotiPvPSkillProto || len(copyPlan[0].Payload) < 4 {
-		t.Fatalf("CMD 1260 expected NOTI 1223, got %+v err=%v", copyPlan, err)
+	if err != nil || len(copyPlan) != 2 || copyPlan[0].ID != protocol.NotiPvPSkillProto || len(copyPlan[0].Payload) < 4 || copyPlan[1].ID != 33 {
+		t.Fatalf("CMD 1260 expected [NOTI 1223, NOTI 33], got %+v err=%v", copyPlan, err)
 	}
 	requireValidNoti1223("CMD 1260 copyPlan", copyPlan[0].Payload)
 
@@ -377,12 +411,60 @@ func TestArenaIsolatedPvPSkillTree(t *testing.T) {
 		t.Fatalf("expected isolated PvPSkills persisted")
 	}
 
-	// Also verify standalone temp copy of PvP skill proto payload is non-empty and length-prefixed.
+	// Full LearnPvP -> auto-bind hotbar (<14) -> MovePvPSkill -> NOTI 1223 verification.
+	ws.role, _, err = ws.characters.LearnPvP(context.Background(), ws.role, "wire-pvp-learn-20", protocol.SkillPurchase{
+		Tree:    0,
+		Entries: []protocol.SkillPurchaseEntry{{ID: 20, Delta: 1}},
+	})
+	if err != nil {
+		t.Fatalf("LearnPvP skill 20 failed: %v", err)
+	}
+	_ = json.Unmarshal(ws.role.State, &after)
+	slot20, ok := after.PvPSkills.SkillSlots[0][20]
+	if !ok || slot20 >= 14 {
+		t.Fatalf("expected skill 20 auto-bound onto PvP hotbar (<14), got ok=%v slot=%d", ok, slot20)
+	}
+	ws.role, _, err = ws.characters.MovePvPSkill(context.Background(), ws.role, "wire-pvp-move-20", protocol.SkillMove{
+		Tree: 0,
+		From: byte(slot20),
+		To:   6,
+	})
+	if err != nil {
+		t.Fatalf("MovePvPSkill failed: %v", err)
+	}
+	// Also verify standalone temp copy of PvP skill proto payload is non-empty, length-prefixed, and preserves slot 6.
 	entryBody, err := ws.characters.EntryPvPSkills(ws.role)
 	if err != nil || len(entryBody) <= 4 || int(binary.LittleEndian.Uint32(entryBody[0:4])) != len(entryBody)-4 {
 		t.Fatalf("invalid EntryPvPSkills NOTI 1223 payload: len=%d err=%v", len(entryBody), err)
 	}
 	requireValidNoti1223("EntryPvPSkills", entryBody)
+	pb, _ := dnfpb.UnwrapLengthPrefixed(entryBody, 1)
+	foundSlot6 := false
+	_ = dnfpb.DecodeFields(pb, func(f dnfpb.Field) error {
+		if f.Number == 2 && f.WireType == dnfpb.WireBytes && !foundSlot6 {
+			_ = dnfpb.DecodeFields(f.Bytes, func(tf dnfpb.Field) error {
+				if tf.Number == 3 && tf.WireType == dnfpb.WireBytes {
+					var sl, sid uint64
+					_ = dnfpb.DecodeFields(tf.Bytes, func(sf dnfpb.Field) error {
+						if sf.Number == 1 {
+							sl = sf.Varint
+						} else if sf.Number == 2 {
+							sid = sf.Varint
+						}
+						return nil
+					})
+					if sid == 20 && sl == 6 {
+						foundSlot6 = true
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	if !foundSlot6 {
+		t.Fatalf("expected skill 20 at hotbar slot 6 in EntryPvPSkills NOTI 1223")
+	}
 	_ = bytes.Equal
 	_ = filepath.Join
 }

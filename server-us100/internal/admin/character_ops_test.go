@@ -543,3 +543,67 @@ func TestGMCompleteEpicToLevelRespectsOrderConflictsAndSlots(t *testing.T) {
 		}
 	}
 }
+
+func TestGMAdvancementWithoutResetPreservesPvPSkills(t *testing.T) {
+	svc, store, account, role, _ := setupCharacterOpHarness(t)
+	ctx := context.Background()
+	learn, err := character.LoadLearningCatalog(filepath.Join("..", "..", "configs", "us100", "skills.generated.json"), svc.Characters.Catalog.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Characters.Learning = learn
+
+	// Raise level to 60 without syncing TP, then establish isolated PvP skill state with zero TP.
+	zeroTP := 0
+	if _, _, err := svc.ApplyOp(ctx, CharacterOp{
+		ID:          "op-pvp-keep-lvl60",
+		AccountID:   account,
+		CharacterID: role.ID,
+		Action:      "level",
+		Level:       60,
+		SyncSP:      true,
+		TP:          &zeroTP,
+	}); err != nil {
+		t.Fatalf("level 60 op failed: %v", err)
+	}
+	live, err := store.LiveCharacter(account, role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, _, err = svc.Characters.LearnPvP(ctx, live, "pvp-learn-before-gm-adv", protocol.SkillPurchase{
+		Tree:    0,
+		Entries: []protocol.SkillPurchaseEntry{{ID: 20, Delta: 1}},
+	})
+	if err != nil {
+		t.Fatalf("LearnPvP failed: %v", err)
+	}
+
+	// Advancement with ResetSkills=false must backfill zero TP without wiping PvPSkills.
+	awk := 1
+	if _, _, err := svc.ApplyOp(ctx, CharacterOp{
+		ID:          "op-pvp-keep-adv1",
+		AccountID:   account,
+		CharacterID: role.ID,
+		Action:      "advancement",
+		Advancement: 1,
+		Awakening:   &awk,
+		ResetSkills: false,
+	}); err != nil {
+		t.Fatalf("advancement op failed: %v", err)
+	}
+	after, err := store.LiveCharacter(account, role.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st character.State
+	if err := json.Unmarshal(after.State, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.PvPSkills == nil || st.PvPSkills.LearnedSkills[0][20] != 1 {
+		t.Fatalf("GM advancement(ResetSkills=false) wiped PvPSkills: %+v", st.PvPSkills)
+	}
+	wantTP := character.BaseTPForLevel(60)
+	if st.TechniquePoints != [2]uint16{wantTP, wantTP} || st.PvPSkills.TechniquePoints != [2]uint16{wantTP, wantTP} {
+		t.Fatalf("expected TP backfilled to %d for PvE and PvP, got pve=%v pvp=%v", wantTP, st.TechniquePoints, st.PvPSkills.TechniquePoints)
+	}
+}

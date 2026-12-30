@@ -1612,6 +1612,43 @@ def save_global_hp(policy, directory=None, client_dir=None):
     return json_path, ini_path
 
 
+def auto_stop_server_on_exit(directory=None) -> bool:
+    """Return whether the launcher should auto-stop the local gateway after DFO.exe exits."""
+    cfg_path = (DATA if directory is None else Path(directory)) / 'resource_sources.json'
+    if not cfg_path.is_file():
+        return True
+    try:
+        saved = read(cfg_path)
+        if isinstance(saved, dict) and 'auto_stop_server_on_exit' in saved:
+            return bool(saved['auto_stop_server_on_exit'])
+    except (OSError, ValueError):
+        pass
+    return True
+
+
+def set_auto_stop_server_on_exit(enabled: bool, directory=None) -> bool:
+    """Persist the auto-stop-server-on-game-exit preference in resource_sources.json."""
+    cfg_path = (DATA if directory is None else Path(directory)) / 'resource_sources.json'
+    data = {
+        'pvf_mode': 'auto',
+        'pvf_path': '',
+        'npk_mode': 'auto',
+        'npk_dir': '',
+        'extra_npk_dirs': [],
+        'wallpaper': 'wisdom',
+    }
+    if cfg_path.is_file():
+        try:
+            saved = read(cfg_path)
+            if isinstance(saved, dict):
+                data.update(saved)
+        except (OSError, ValueError):
+            pass
+    data['auto_stop_server_on_exit'] = bool(enabled)
+    atomic(cfg_path, data)
+    return data['auto_stop_server_on_exit']
+
+
 def client_up():
     return any(str(p.info['name']).lower()=='dfo.exe' for p in psutil.process_iter(['name']))
 
@@ -1779,7 +1816,7 @@ def login(server_only=False, account=None):
             if state.get('online_item_grants'):return f'网关已就绪（账号：{acct}）{net_tag}，支持在线和离线物品发放。'
             return f'网关已就绪（账号：{acct}）{net_tag}，自动处理离线发放。' if state.get('launcher_gm') else '旧网关不支持 GM，请先正常停止旧网关。'
         # This existing entry verifies a single client and records its PID.
-        proc=spawn(['tools/us100_client.py'])
+        proc=spawn(['tools/us100_client.py', '--launcher-managed'])
         for _ in range(60):
             if proc.poll() is not None: raise ValueError('客户端已退出，请查看 runtime/launcher.log')
             if client_up(): return f'客户端已启动（账号：{acct}），请在游戏窗口选择频道并进入游戏。'

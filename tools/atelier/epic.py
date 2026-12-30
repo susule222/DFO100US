@@ -10,7 +10,7 @@ import time
 from PIL import Image
 from PySide6.QtCore import QEvent, QObject, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPalette
-from PySide6.QtWidgets import (QApplication,QComboBox,QDialog,QFileDialog,QFormLayout,QFrame,
+from PySide6.QtWidgets import (QApplication,QCheckBox,QComboBox,QDialog,QFileDialog,QFormLayout,QFrame,
     QHBoxLayout,QLabel,QLineEdit,QListWidget,QListWidgetItem,QMessageBox,QPushButton,
     QScrollArea,QSizePolicy,QSpinBox,QTabWidget,QVBoxLayout,QWidget)
 
@@ -129,6 +129,7 @@ class ElidedLabel(QLabel):
 
 class WorkerSignals(QObject):
     done=Signal(bool,str)
+    auto_stopped=Signal(str)
 
 
 class ResourceSignals(QObject):
@@ -161,6 +162,9 @@ class EpicWindow(LauncherMainWindow):
     def __init__(self):
         super().__init__()
         self.signals=WorkerSignals(self);self.signals.done.connect(self.finished)
+        self.signals.auto_stopped.connect(self._on_auto_server_stopped)
+        self._game_was_running=bool(core.client_up())
+        self._auto_stopping_server=False
         self.res_signals=ResourceSignals(self)
         self.res_signals.progress.connect(self._on_pvf_progress)
         self.res_signals.synced.connect(self._on_pvf_synced)
@@ -174,6 +178,9 @@ class EpicWindow(LauncherMainWindow):
         self._refresh_account_ui()
         self.timer=QTimer(self);self.timer.setInterval(5000);self.timer.timeout.connect(self.refresh_status)
         self.timer.start();self.refresh_status()
+        self.game_watch_timer=QTimer(self);self.game_watch_timer.setInterval(1500)
+        self.game_watch_timer.timeout.connect(self._poll_game_exit)
+        self.game_watch_timer.start()
         self.resource_timer=QTimer(self);self.resource_timer.setInterval(3000)
         self.resource_timer.timeout.connect(self._poll_live_resources)
         self.resource_timer.start()
@@ -577,6 +584,70 @@ class EpicWindow(LauncherMainWindow):
         if getattr(self, '_display_clamped', False):
             self._on_screen_geometry_changed()
 
+    def _on_auto_stop_server_toggled(self, checked: bool):
+        self.res_cfg['auto_stop_server_on_exit'] = bool(checked)
+        lr.save_config(self.res_cfg)
+        self.statusBar().showMessage(
+            '已开启：退出游戏后将自动结束本地 100 级服务端。' if checked
+            else '已关闭：退出游戏后将保留本地 100 级服务端运行。'
+        )
+
+    def _poll_game_exit(self):
+        running = bool(core.client_up())
+        if running:
+            self._game_was_running = True
+            return
+        if not self._game_was_running:
+            return
+        self._game_was_running = False
+        if not (hasattr(self, 'auto_stop_srv_chk') and self.auto_stop_srv_chk.isChecked()):
+            return
+        if self.busy or self._auto_stopping_server:
+            return
+        if core.gateway() is None:
+            self.refresh_status()
+            self.statusBar().showMessage('检测到游戏已退出，本地 100 级服务端已自动结束。')
+            return
+        self._auto_stopping_server = True
+        self.statusBar().showMessage('检测到游戏已退出，正在自动结束本地 100 级服务端…')
+        def emit_auto(text: str):
+            try:
+                self.signals.auto_stopped.emit(text)
+            except RuntimeError:
+                pass
+
+        def worker():
+            try:
+                # Briefly defer to us100_client.py --launcher-managed if it is already stopping the server.
+                for _ in range(6):
+                    time.sleep(0.2)
+                    if core.client_up():
+                        emit_auto('检测到游戏已重新启动，已取消自动关服。')
+                        return
+                    if core.gateway() is None:
+                        emit_auto('检测到游戏已退出，本地 100 级服务端已自动结束。')
+                        return
+                if not core.auto_stop_server_on_exit():
+                    emit_auto('已关闭自动关服，本地 100 级服务端保持运行。')
+                    return
+                if core.client_up():
+                    emit_auto('检测到游戏已重新启动，已取消自动关服。')
+                    return
+                if core.gateway() is None:
+                    emit_auto('检测到游戏已退出，本地 100 级服务端已自动结束。')
+                    return
+                msg = core.stop_server()
+                emit_auto(f'游戏已退出，已自动关闭本地服务端：{msg}')
+            except Exception as exc:
+                emit_auto(f'游戏已退出，但自动关闭服务端失败：{exc}')
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_auto_server_stopped(self, msg: str):
+        self._auto_stopping_server = False
+        self.refresh_status()
+        self.refresh_roles()
+        self.statusBar().showMessage(msg)
+
     def _on_start_server_clicked(self):
         self.start_work('正在启动本地 100 级服务端网关…', lambda: core.login(True))
 
@@ -792,6 +863,8 @@ class EpicWindow(LauncherMainWindow):
         if self.busy:
             self.statusBar().showMessage('操作进行中，请在完成后关闭窗口。');event.ignore()
         else:
+            self.timer.stop()
+            self.game_watch_timer.stop()
             self.resource_timer.stop()
             super().closeEvent(event)
 
@@ -813,6 +886,13 @@ class EpicWindow(LauncherMainWindow):
         self.home_srv_detail=ElidedLabel('正在检测本地网关状态…')
         self.home_srv_detail.setStyleSheet('font-size:12px;color:#d6cbb7;border:none;background:transparent;')
         sl.addWidget(self.home_srv_detail,1)
+
+        self.auto_stop_srv_chk=QCheckBox('退游自动关服')
+        self.auto_stop_srv_chk.setChecked(bool(self.res_cfg.get('auto_stop_server_on_exit',True)))
+        self.auto_stop_srv_chk.setToolTip('退出游戏客户端（DFO.exe）后自动结束本地 100 级服务端；即使提前关闭登录器窗口也会在退出游戏后自动结束。')
+        self.auto_stop_srv_chk.setStyleSheet('color:#d6cbb7;font-size:12px;border:none;background:transparent;padding-right:4px;')
+        self.auto_stop_srv_chk.toggled.connect(self._on_auto_stop_server_toggled)
+        sl.addWidget(self.auto_stop_srv_chk)
 
         self.srv_start_btn=btn(' 启动服务端',self._on_start_server_clicked,True)
         self.srv_start_btn.setIcon(ui_icons.vector_icon('server_start',15,active=True,dark_fg=True))

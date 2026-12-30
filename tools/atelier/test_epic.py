@@ -468,5 +468,98 @@ class EpicChecks(unittest.TestCase):
         self.assertGreaterEqual(len(jobs),3)
         self.assertTrue(all(j['action']=='refresh_sync' for j in jobs))
 
+    def test_auto_stop_server_toggle_persistence_and_poll(self):
+        import time as _time
+        w=self.w
+        # Default enabled
+        self.assertTrue(w.auto_stop_srv_chk.isChecked())
+        self.assertTrue(core.auto_stop_server_on_exit(self.data))
+
+        # Toggle off -> persisted cleanly
+        w.auto_stop_srv_chk.setChecked(False)
+        self.assertFalse(core.auto_stop_server_on_exit(self.data))
+        self.assertFalse(core.read(self.data/'resource_sources.json')['auto_stop_server_on_exit'])
+
+        # With toggle off, game exit must NOT stop the server
+        with patch.object(core,'client_up',return_value=True):
+            w._poll_game_exit()
+        self.assertTrue(w._game_was_running)
+        with patch.object(core,'client_up',return_value=False), \
+             patch.object(core,'gateway',return_value={'pid':100,'address':'127.0.0.1:7001'}), \
+             patch.object(core,'stop_server') as stop_mock:
+            w._poll_game_exit()
+            self.app.processEvents()
+            stop_mock.assert_not_called()
+
+        # Server started alone without game ever running must NOT be stopped
+        w.auto_stop_srv_chk.setChecked(True)
+        self.assertTrue(core.auto_stop_server_on_exit(self.data))
+        w._game_was_running=False
+        with patch.object(core,'client_up',return_value=False), \
+             patch.object(core,'gateway',return_value={'pid':100,'address':'127.0.0.1:7001'}), \
+             patch.object(core,'stop_server') as stop_mock:
+            w._poll_game_exit()
+            self.app.processEvents()
+            stop_mock.assert_not_called()
+
+        # With toggle on, game transition True -> False stops gateway and updates UI to 未启动
+        stopped_flag={'done':False}
+        def fake_gateway():
+            return None if stopped_flag['done'] else {'pid':100,'address':'127.0.0.1:7001'}
+        def fake_stop():
+            stopped_flag['done']=True
+            return '已关闭本地 100 级服务端（已停止 1 个进程）。'
+        with patch.object(core,'client_up',return_value=True):
+            w._poll_game_exit()
+        with patch.object(core,'client_up',return_value=False), \
+             patch.object(core,'gateway',side_effect=fake_gateway), \
+             patch.object(core,'stop_server',side_effect=fake_stop) as stop_mock, \
+             patch.object(epic.time,'sleep',return_value=None):
+            w._poll_game_exit()
+            deadline=_time.monotonic()+2.0
+            while w._auto_stopping_server and _time.monotonic()<deadline:
+                self.app.processEvents()
+                _time.sleep(0.01)
+            self.app.processEvents()
+            stop_mock.assert_called_once()
+        self.assertIn('未启动',w.home_srv_badge.text())
+
+    def test_us100_client_maybe_stop_server_after_exit(self):
+        import us100_client
+        # 1. --launcher-managed with config enabled stops server
+        core.set_auto_stop_server_on_exit(True,self.data)
+        with patch.object(core,'client_up',return_value=False), \
+             patch.object(core,'gateway',return_value={'pid':99,'address':'127.0.0.1:7001'}), \
+             patch.object(core,'stop_server',return_value='stopped') as stop_mock:
+            res=us100_client._maybe_stop_server_after_exit(False,True,grace_seconds=0)
+            self.assertEqual(res,'stopped')
+            stop_mock.assert_called_once()
+
+        # 2. --launcher-managed with config disabled leaves server running
+        core.set_auto_stop_server_on_exit(False,self.data)
+        with patch.object(core,'client_up',return_value=False), \
+             patch.object(core,'gateway',return_value={'pid':99,'address':'127.0.0.1:7001'}), \
+             patch.object(core,'stop_server',return_value='stopped') as stop_mock:
+            res=us100_client._maybe_stop_server_after_exit(False,True,grace_seconds=0)
+            self.assertIsNone(res)
+            stop_mock.assert_not_called()
+
+        # 3. --stop-server-on-exit forces stop even if config is disabled
+        with patch.object(core,'client_up',return_value=False), \
+             patch.object(core,'gateway',return_value={'pid':99,'address':'127.0.0.1:7001'}), \
+             patch.object(core,'stop_server',return_value='forced') as stop_mock:
+            res=us100_client._maybe_stop_server_after_exit(True,False,grace_seconds=0)
+            self.assertEqual(res,'forced')
+            stop_mock.assert_called_once()
+
+        # 4. If a new DFO.exe started before grace elapsed, skip stopping
+        core.set_auto_stop_server_on_exit(True,self.data)
+        with patch.object(core,'client_up',return_value=True), \
+             patch.object(core,'gateway',return_value={'pid':99,'address':'127.0.0.1:7001'}), \
+             patch.object(core,'stop_server',return_value='stopped') as stop_mock:
+            res=us100_client._maybe_stop_server_after_exit(True,True,grace_seconds=0)
+            self.assertIsNone(res)
+            stop_mock.assert_not_called()
+
 
 if __name__=='__main__':unittest.main()

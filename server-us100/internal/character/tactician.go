@@ -14,7 +14,9 @@ func (s *Service) settleTactician(ctx context.Context, c storage.Character) (sto
 	if e := json.Unmarshal(c.State, &initial); e != nil {
 		return c, e
 	}
-	if len(initial.TacticianRanks) == 0 {
+	hasPvE := len(initial.TacticianRanks) > 0
+	hasPvP := initial.PvPSkills != nil && len(initial.PvPSkills.TacticianRanks) > 0
+	if !hasPvE && !hasPvP {
 		return c, nil
 	}
 	end, e := s.Store.TacticianEnd(c.AccountID)
@@ -24,51 +26,78 @@ func (s *Service) settleTactician(ctx context.Context, c storage.Character) (sto
 	if s.Learning == nil || s.Learning.Source.Checksum != c.ConfigVersion {
 		return c, fmt.Errorf("tactician settlement missing skill catalog")
 	}
-	ledger, _ := json.Marshal(initial.TacticianRanks)
+	marshalLedger := func(st State) []byte {
+		if st.PvPSkills == nil || len(st.PvPSkills.TacticianRanks) == 0 {
+			b, _ := json.Marshal(st.TacticianRanks)
+			return b
+		}
+		b, _ := json.Marshal(struct {
+			PvE map[uint16]map[int]int `json:"pve,omitempty"`
+			PvP map[uint16]map[int]int `json:"pvp,omitempty"`
+		}{PvE: st.TacticianRanks, PvP: st.PvPSkills.TacticianRanks})
+		return b
+	}
+	ledger := marshalLedger(initial)
 	key := fmt.Sprintf("tactician-expiry/%d/%x", end, sha256.Sum256(ledger))
 	role, _, e := s.Store.CommitCharacterEvent(ctx, c.AccountID, c.ID, c.ConfigVersion, key, "source-tactician-expiry-v1", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
 		var st State
 		if err := json.Unmarshal(cur.State, &st); err != nil {
 			return nil, nil, err
 		}
-		same, _ := json.Marshal(st.TacticianRanks)
+		same := marshalLedger(st)
 		if string(same) != string(ledger) {
 			return nil, nil, fmt.Errorf("skill state changed during settlement")
 		}
-		sp := int(st.SkillPoints[0])
-		tp := int(st.TechniquePoints[0])
-		for id, ranks := range st.TacticianRanks {
-			d, ok := s.Learning.index[c.Profession][id]
-			if !ok {
-				return nil, nil, fmt.Errorf("missing skill for settlement")
+		settleTree0 := func(spRef, tpRef *uint16, learned map[uint16]byte, slots map[uint16]uint16, tactRanks map[uint16]map[int]int) error {
+			if len(tactRanks) == 0 {
+				return nil
 			}
-			isTP := d.IsTechnique()
-			level := int(st.LearnedSkills[0][id])
-			for level > 0 && d.rankNeedFor(int(st.Advancement), int(st.Awakening), level) > int(st.Level) {
-				cost, ok := ranks[level]
+			sp := int(*spRef)
+			tp := int(*tpRef)
+			for id, ranks := range tactRanks {
+				d, ok := s.Learning.index[c.Profession][id]
 				if !ok {
-					return nil, nil, fmt.Errorf("missing paid skill rank")
+					return fmt.Errorf("missing skill for settlement")
 				}
-				if isTP {
-					tp += cost
+				isTP := d.IsTechnique()
+				level := int(learned[id])
+				for level > 0 && d.rankNeedFor(int(st.Advancement), int(st.Awakening), level) > int(st.Level) {
+					cost, ok := ranks[level]
+					if !ok {
+						return fmt.Errorf("missing paid skill rank")
+					}
+					if isTP {
+						tp += cost
+					} else {
+						sp += cost
+					}
+					level--
+				}
+				if level == 0 {
+					delete(learned, id)
+					delete(slots, id)
 				} else {
-					sp += cost
+					learned[id] = byte(level)
 				}
-				level--
 			}
-			if level == 0 {
-				delete(st.LearnedSkills[0], id)
-				delete(st.SkillSlots[0], id)
-			} else {
-				st.LearnedSkills[0][id] = byte(level)
+			if sp > 65535 || tp > 65535 {
+				return fmt.Errorf("skill refund overflow")
 			}
+			*spRef = uint16(sp)
+			*tpRef = uint16(tp)
+			return nil
 		}
-		if sp > 65535 || tp > 65535 {
-			return nil, nil, fmt.Errorf("skill refund overflow")
+		if err := settleTree0(&st.SkillPoints[0], &st.TechniquePoints[0], st.LearnedSkills[0], st.SkillSlots[0], st.TacticianRanks); err != nil {
+			return nil, nil, err
 		}
-		st.SkillPoints[0] = uint16(sp)
-		st.TechniquePoints[0] = uint16(tp)
 		st.TacticianRanks = nil
+		if st.PvPSkills != nil && len(st.PvPSkills.TacticianRanks) > 0 {
+			EnsurePvPSkills(&st)
+			if err := settleTree0(&st.PvPSkills.SkillPoints[0], &st.PvPSkills.TechniquePoints[0], st.PvPSkills.LearnedSkills[0], st.PvPSkills.SkillSlots[0], st.PvPSkills.TacticianRanks); err != nil {
+				return nil, nil, err
+			}
+			st.PvPSkills.TacticianRanks = nil
+		}
 		state, err := mergeSkillState(cur.State, st)
 		return state, json.RawMessage("{}"), err
 	})

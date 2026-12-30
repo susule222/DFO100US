@@ -175,7 +175,9 @@ func (s *Service) ChangeAdvancement(ctx context.Context, role storage.Character,
 		state.Advancement = targetAdv
 		state.LearnedSkills = [2]map[uint16]byte{}
 		state.SkillSlots = [2]map[uint16]uint16{}
+		state.DarkKnightCombos = [2]map[uint16][]uint16{}
 		state.TacticianRanks = nil
+		ResetPvPSkillsToState(&state)
 		p, e := mergeSkillState(current.State, state)
 		if e != nil {
 			return nil, nil, e

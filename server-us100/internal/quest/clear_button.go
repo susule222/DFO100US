@@ -66,6 +66,7 @@ func applyQuestStateUpgrades(raw json.RawMessage, job byte, learning *character.
 		changed = true
 	}
 	if addTP > 0 {
+		st.AddPvPSkillPoints(0, uint32(addTP))
 		st.TechniquePoints[0] += addTP
 		st.TechniquePoints[1] += addTP
 		grantedTP = addTP
@@ -125,6 +126,11 @@ func applyQuestStateUpgrades(raw json.RawMessage, job byte, learning *character.
 			delete(doc, "tactician_paid_ranks")
 		} else if b, err := json.Marshal(st.TacticianRanks); err == nil {
 			doc["tactician_paid_ranks"] = b
+		}
+	}
+	if (grantedTP > 0 || skillsChanged) && st.PvPSkills != nil {
+		if b, err := json.Marshal(st.PvPSkills); err == nil {
+			doc["pvp_skills"] = b
 		}
 	}
 	if grantedSlotMask != 0 {
