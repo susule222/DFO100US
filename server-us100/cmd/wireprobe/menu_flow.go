@@ -13,6 +13,7 @@ func clearSelectedWorld(w *worldSession) {
 		if w.hub != nil {
 			w.hub.Unregister(w)
 		}
+		globalArenaRooms().LeaveSession(w)
 		globalPartyP2P().RemoveSession(w)
 		if w.ai != nil {
 			w.ai.mu.Lock()

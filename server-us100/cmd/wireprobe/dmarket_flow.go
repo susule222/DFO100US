@@ -18,25 +18,40 @@ import (
 const (
 	dmarketPageSize      = 6 // DFO.exe 0x14739a030 = 6; fixed 6-slot UI array at rsi+0x528
 	dmarketMaxRegPerUser = 10
+	dmarketStateTable    = "dmarket_state"
+	dmarketStateKey      = "v1"
 )
 
 type dmarketListing struct {
-	Data            protocol.DMarketReturnData
-	MarketType      uint32 // 1 = Avatar Market, 2 = Fashion Hall Showcase
-	AISeeded        bool
-	Prof            uint32
-	GrowType        uint32
-	OutfitKind      uint32 // 1 = Custom/普通搭配, 2 = Official Set/套装
-	Rarity          uint32 // 1 = Normal, 2 = Rare, 4 = Mixed
-	ShowWindowID    uint32
-	TitleID         uint32
-	AltTitleIDs     []uint32
-	SellerAccountID int64
-	Escrowed        []inventory.BagEquipment
+	Data            protocol.DMarketReturnData `json:"data"`
+	MarketType      uint32                     `json:"market_type"` // 1 = Avatar Market, 2 = Fashion Hall Showcase
+	AISeeded        bool                       `json:"ai_seeded"`
+	Prof            uint32                     `json:"prof"`
+	GrowType        uint32                     `json:"grow_type"`
+	OutfitKind      uint32                     `json:"outfit_kind"` // 1 = Custom/普通搭配, 2 = Official Set/套装
+	Rarity          uint32                     `json:"rarity"`      // 1 = Normal, 2 = Rare, 4 = Mixed
+	ShowWindowID    uint32                     `json:"show_window_id"`
+	TitleID         uint32                     `json:"title_id"`
+	AltTitleIDs     []uint32                   `json:"alt_title_ids,omitempty"`
+	SellerAccountID int64                      `json:"seller_account_id,omitempty"`
+	Escrowed        []inventory.BagEquipment   `json:"escrowed,omitempty"`
+	purchasing      bool                       `json:"-"`
+}
+
+type dmarketPersistedState struct {
+	NextGoodsID  uint32             `json:"next_goods_id"`
+	Listings     []*dmarketListing  `json:"listings,omitempty"`
+	SalesHistory []*dmarketListing  `json:"sales_history,omitempty"`
+	Wishlist     map[int64][]uint32 `json:"wishlist,omitempty"`
+	Likes        map[int64][]uint32 `json:"likes,omitempty"`
 }
 
 type dmarketStore struct {
 	mu           sync.Mutex
+	persistMu    sync.Mutex
+	persistVer   uint64
+	savedVer     uint64
+	store        *storage.Store
 	nextGoodsID  uint32
 	listings     []*dmarketListing
 	salesHistory []*dmarketListing // Completed trades for 市价 (ListType == 3), newest first
@@ -66,6 +81,200 @@ func newDMarketStore(now time.Time) *dmarketStore {
 	}
 	s.seedAIAvatarMarket(now)
 	return s
+}
+
+func cloneDMarketListing(l *dmarketListing) *dmarketListing {
+	if l == nil {
+		return nil
+	}
+	cp := *l
+	cp.purchasing = false
+	if len(l.AltTitleIDs) > 0 {
+		cp.AltTitleIDs = append([]uint32(nil), l.AltTitleIDs...)
+	}
+	if len(l.Escrowed) > 0 {
+		cp.Escrowed = make([]inventory.BagEquipment, len(l.Escrowed))
+		for i, eq := range l.Escrowed {
+			eqCopy := eq
+			if eq.EmblemSockets != nil {
+				sock := *eq.EmblemSockets
+				eqCopy.EmblemSockets = &sock
+			}
+			cp.Escrowed[i] = eqCopy
+		}
+	}
+	if len(l.Data.Items) > 0 {
+		cp.Data.Items = make([]protocol.DMarketAvatarItem, len(l.Data.Items))
+		for i, it := range l.Data.Items {
+			itCopy := it
+			if it.Emblems != nil {
+				itCopy.Emblems = &protocol.DMarketEmblemInfo{
+					SocketColors: append([]uint32(nil), it.Emblems.SocketColors...),
+					EmblemIDs:    append([]uint32(nil), it.Emblems.EmblemIDs...),
+				}
+			}
+			cp.Data.Items[i] = itCopy
+		}
+	}
+	return &cp
+}
+
+func (s *dmarketStore) snapshotPersistedLocked() (uint64, *storage.Store, dmarketPersistedState) {
+	s.persistVer++
+	snap := dmarketPersistedState{
+		NextGoodsID: s.nextGoodsID,
+		Wishlist:    make(map[int64][]uint32, len(s.wishlist)),
+		Likes:       make(map[int64][]uint32, len(s.likes)),
+	}
+	for _, l := range s.listings {
+		if l != nil && !l.AISeeded {
+			snap.Listings = append(snap.Listings, cloneDMarketListing(l))
+		}
+	}
+	for _, l := range s.salesHistory {
+		if l != nil && !l.AISeeded {
+			snap.SalesHistory = append(snap.SalesHistory, cloneDMarketListing(l))
+		}
+	}
+	for cid, m := range s.wishlist {
+		var ids []uint32
+		for id, ok := range m {
+			if ok {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) > 0 {
+			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+			snap.Wishlist[cid] = ids
+		}
+	}
+	for cid, m := range s.likes {
+		var ids []uint32
+		for id, ok := range m {
+			if ok {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) > 0 {
+			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+			snap.Likes[cid] = ids
+		}
+	}
+	return s.persistVer, s.store, snap
+}
+
+func (s *dmarketStore) writePersisted(ver uint64, store *storage.Store, snap dmarketPersistedState) {
+	if store == nil || store.Database() == nil {
+		return
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	if ver <= s.savedVer {
+		return
+	}
+	if err := store.Database().Put(dmarketStateTable, dmarketStateKey, snap); err == nil {
+		s.savedVer = ver
+	}
+}
+
+func (s *dmarketStore) BindStore(store *storage.Store) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.store = store
+	if store == nil || store.Database() == nil {
+		s.mu.Unlock()
+		return
+	}
+	var persisted dmarketPersistedState
+	ok, err := store.Database().Get(dmarketStateTable, dmarketStateKey, &persisted)
+	if err != nil || !ok {
+		s.mu.Unlock()
+		return
+	}
+	kept := make([]*dmarketListing, 0, len(s.listings)+len(persisted.Listings))
+	for _, l := range s.listings {
+		if l != nil && l.AISeeded {
+			kept = append(kept, l)
+		}
+	}
+	s.listings = kept
+	s.byID = make(map[uint32]*dmarketListing, len(s.listings)+len(persisted.Listings))
+	maxID := s.nextGoodsID
+	for _, l := range s.listings {
+		if l.Data.GoodsID >= maxID {
+			maxID = l.Data.GoodsID + 1
+		}
+	}
+	if persisted.NextGoodsID > maxID {
+		maxID = persisted.NextGoodsID
+	}
+	playerByID := make(map[uint32]*dmarketListing, len(persisted.Listings))
+	for _, raw := range persisted.Listings {
+		if raw == nil || raw.Data.GoodsID == 0 {
+			continue
+		}
+		cp := cloneDMarketListing(raw)
+		cp.AISeeded = false
+		cp.purchasing = false
+		playerByID[cp.Data.GoodsID] = cp
+		if cp.Data.GoodsID >= maxID {
+			maxID = cp.Data.GoodsID + 1
+		}
+	}
+	for _, ai := range s.listings {
+		if _, conflict := playerByID[ai.Data.GoodsID]; conflict {
+			ai.Data.GoodsID = maxID
+			maxID++
+		}
+		s.byID[ai.Data.GoodsID] = ai
+	}
+	for _, raw := range persisted.Listings {
+		if raw == nil || raw.Data.GoodsID == 0 {
+			continue
+		}
+		cp := playerByID[raw.Data.GoodsID]
+		s.listings = append(s.listings, cp)
+		s.byID[cp.Data.GoodsID] = cp
+	}
+	if len(persisted.SalesHistory) > 0 {
+		aiSales := make([]*dmarketListing, 0, len(s.salesHistory))
+		for _, sh := range s.salesHistory {
+			if sh != nil && sh.AISeeded {
+				aiSales = append(aiSales, sh)
+			}
+		}
+		combined := make([]*dmarketListing, 0, len(persisted.SalesHistory)+len(aiSales))
+		for _, raw := range persisted.SalesHistory {
+			if raw != nil {
+				combined = append(combined, cloneDMarketListing(raw))
+			}
+		}
+		combined = append(combined, aiSales...)
+		if len(combined) > dmarketSalesHistoryCap {
+			combined = combined[:dmarketSalesHistoryCap]
+		}
+		s.salesHistory = combined
+	}
+	s.wishlist = make(map[int64]map[uint32]bool, len(persisted.Wishlist))
+	for cid, ids := range persisted.Wishlist {
+		m := make(map[uint32]bool, len(ids))
+		for _, id := range ids {
+			m[id] = true
+		}
+		s.wishlist[cid] = m
+	}
+	s.likes = make(map[int64]map[uint32]bool, len(persisted.Likes))
+	for cid, ids := range persisted.Likes {
+		m := make(map[uint32]bool, len(ids))
+		for _, id := range ids {
+			m[id] = true
+		}
+		s.likes[cid] = m
+	}
+	s.nextGoodsID = maxID
+	s.mu.Unlock()
 }
 
 func (s *dmarketStore) dpAvatarsLocked(limit int, byLikes bool) []protocol.DMarketDPAvatar {
@@ -640,7 +849,9 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 			s.wishlist[w.role.ID][req.GoodsID] = true
 		}
 		wish := s.wishlistIDsLocked(w.role.ID)
+		ver, st, snap := s.snapshotPersistedLocked()
 		s.mu.Unlock()
+		s.writePersisted(ver, st, snap)
 
 		return []outboundPacket{
 			{
@@ -665,6 +876,29 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 
 	// Register new listing in Avatar Market (1) or Fashion Hall (2)
 	if req.ProcType == protocol.DMarketProcRegister && (req.MarketType == protocol.DMarketMarketAvatar || req.MarketType == protocol.DMarketMarketHall) {
+		s.mu.Lock()
+		var userRegCnt uint32
+		for _, l := range s.listings {
+			if !l.AISeeded && l.Data.SellerCharacID == uint32(w.role.ID) {
+				userRegCnt++
+			}
+		}
+		s.mu.Unlock()
+		if userRegCnt >= dmarketMaxRegPerUser {
+			return []outboundPacket{
+				{
+					Name: "dmarket_goods_proc_reg_limit",
+					Kind: 1,
+					ID:   protocol.CmdDMarketGoodsProc,
+					Payload: protocol.EncodeDMarketGoodsProcResponse(false, protocol.DMarketGoodsProcResponse{
+						Result:     2,
+						ProcType:   req.ProcType,
+						MarketType: req.MarketType,
+					}),
+				},
+			}, nil
+		}
+
 		items, parsed := w.dmarketItemsFromRequestOrWorn(req)
 		if len(items) == 0 {
 			return []outboundPacket{
@@ -682,9 +916,10 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 		}
 
 		// Escrow Space 1 avatars when registering to Avatar Market with real bag slots.
+		// Fail closed if escrow does not take every requested slot so items are never duplicated.
 		var escrowed []inventory.BagEquipment
 		var removedSlots []uint16
-		if req.MarketType == protocol.DMarketMarketAvatar && len(parsed) > 0 && w.characters != nil && w.characters.Store != nil {
+		if req.MarketType == protocol.DMarketMarketAvatar && len(parsed) > 0 {
 			wantBySlot := make(map[uint16]uint32, len(parsed))
 			for _, pe := range parsed {
 				if pe.HasBag && pe.ItemID != 0 {
@@ -692,6 +927,20 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 				}
 			}
 			if len(wantBySlot) > 0 {
+				if w.characters == nil || w.characters.Store == nil {
+					return []outboundPacket{
+						{
+							Name: "dmarket_goods_proc_escrow_nostore",
+							Kind: 1,
+							ID:   protocol.CmdDMarketGoodsProc,
+							Payload: protocol.EncodeDMarketGoodsProcResponse(false, protocol.DMarketGoodsProcResponse{
+								Result:     1,
+								ProcType:   req.ProcType,
+								MarketType: req.MarketType,
+							}),
+						},
+					}, nil
+				}
 				evKey := fmt.Sprintf("dmarket-escrow:%d:%d", w.role.ID, time.Now().UnixNano())
 				saved, _, applied, eerr := w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, evKey, "us100-dmarket-escrow-v1", func(current storage.Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
 					bag, berr := inventory.ReadBag(current.State)
@@ -709,8 +958,8 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 						}
 						kept = append(kept, av)
 					}
-					if len(taken) == 0 {
-						return nil, nil, nil, fmt.Errorf("no matching space 1 avatars to escrow")
+					if len(taken) != len(wantBySlot) {
+						return nil, nil, nil, fmt.Errorf("escrow mismatch: matched %d/%d space 1 avatars", len(taken), len(wantBySlot))
 					}
 					bag.Avatars = kept
 					nextState, serr := inventory.SaveBag(current.State, bag)
@@ -722,18 +971,29 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 					recJSON, _ := json.Marshal(map[string]any{"escrowed": len(taken)})
 					return nextState, recJSON, nil, nil
 				})
-				if eerr == nil && applied {
-					saved.WireID = w.role.WireID
-					w.role = saved
-					// Enrich registered items with the actual escrowed EmblemSockets.
-					byTmpl := make(map[uint32]inventory.BagEquipment, len(escrowed))
-					for _, eq := range escrowed {
-						byTmpl[eq.Template] = eq
-					}
-					for i := range items {
-						if eq, ok := byTmpl[items[i].ItemID]; ok {
-							items[i].Emblems = bagEquipmentToDMarketEmblems(eq)
-						}
+				if eerr != nil || !applied || len(escrowed) != len(wantBySlot) {
+					return []outboundPacket{
+						{
+							Name: "dmarket_goods_proc_escrow_fail",
+							Kind: 1,
+							ID:   protocol.CmdDMarketGoodsProc,
+							Payload: protocol.EncodeDMarketGoodsProcResponse(false, protocol.DMarketGoodsProcResponse{
+								Result:     1,
+								ProcType:   req.ProcType,
+								MarketType: req.MarketType,
+							}),
+						},
+					}, nil
+				}
+				saved.WireID = w.role.WireID
+				w.role = saved
+				byTmpl := make(map[uint32]inventory.BagEquipment, len(escrowed))
+				for _, eq := range escrowed {
+					byTmpl[eq.Template] = eq
+				}
+				for i := range items {
+					if eq, ok := byTmpl[items[i].ItemID]; ok {
+						items[i].Emblems = bagEquipmentToDMarketEmblems(eq)
 					}
 				}
 			}
@@ -799,7 +1059,9 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 		h1, h2 := s.userRegHashesLocked(w.role.ID)
 		dp := s.dpAvatarsLocked(10, false)
 		top := s.dpAvatarsLocked(3, true)
+		ver, st, snap := s.snapshotPersistedLocked()
 		s.mu.Unlock()
+		s.writePersisted(ver, st, snap)
 
 		out := []outboundPacket{
 			{
@@ -844,8 +1106,12 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 		s.mu.Lock()
 		rec, exists := s.byID[req.GoodsID]
 		var escrowed []inventory.BagEquipment
+		var dp []protocol.DMarketDPAvatar
+		var top []protocol.DMarketDPAvatar
+		var marketType uint32
 		removed := false
-		if exists && !rec.AISeeded && rec.Data.SellerCharacID == uint32(w.role.ID) {
+		if exists && !rec.AISeeded && !rec.purchasing && rec.Data.SellerCharacID == uint32(w.role.ID) {
+			marketType = rec.MarketType
 			escrowed = append([]inventory.BagEquipment(nil), rec.Escrowed...)
 			delete(s.byID, req.GoodsID)
 			for i, l := range s.listings {
@@ -857,7 +1123,20 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 			removed = true
 		}
 		h1, h2 := s.userRegHashesLocked(w.role.ID)
+		var ver uint64
+		var st *storage.Store
+		var snap dmarketPersistedState
+		if removed {
+			if marketType == protocol.DMarketMarketHall {
+				dp = s.dpAvatarsLocked(10, false)
+				top = s.dpAvatarsLocked(3, true)
+			}
+			ver, st, snap = s.snapshotPersistedLocked()
+		}
 		s.mu.Unlock()
+		if removed {
+			s.writePersisted(ver, st, snap)
+		}
 
 		if !removed {
 			return []outboundPacket{
@@ -892,6 +1171,12 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 				ID:      protocol.NotiDMarketRegItemHash,
 				Payload: protocol.EncodeDMarketRegItemHashNoti(uint32(len(h1)), uint32(len(h2)), 0, 0, h1, h2),
 			},
+		}
+		if marketType == protocol.DMarketMarketHall {
+			out = append(out,
+				outboundPacket{Name: "dmarket_dp_avatars_sync", Kind: 0, ID: protocol.NotiDMarketDPAvatar, Payload: protocol.EncodeDMarketDPAvatarNoti(dp)},
+				outboundPacket{Name: "dmarket_weekly_rank_top_sync", Kind: 0, ID: protocol.NotiDMarketWeeklyRankTop, Payload: protocol.EncodeDMarketWeeklyRankTopNoti(top)},
+			)
 		}
 		if len(escrowed) > 0 && w.characters != nil && w.characters.Store != nil {
 			ids := make([]uint32, 0, len(escrowed))
@@ -956,19 +1241,55 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 	if req.ProcType == protocol.DMarketProcBuy {
 		s.mu.Lock()
 		rec, exists := s.byID[req.GoodsID]
-		var target protocol.DMarketReturnData
-		var snapshot dmarketListing
-		var isAI bool
-		var sellerAcct int64
-		if exists {
-			target = rec.Data
-			snapshot = *rec
-			isAI = rec.AISeeded
-			sellerAcct = rec.SellerAccountID
+		if !exists || rec == nil || rec.purchasing || rec.Data.State != 1 || rec.MarketType != protocol.DMarketMarketAvatar {
+			s.mu.Unlock()
+			return []outboundPacket{
+				{
+					Name: "dmarket_goods_proc_buy_fail",
+					Kind: 1,
+					ID:   protocol.CmdDMarketGoodsProc,
+					Payload: protocol.EncodeDMarketGoodsProcResponse(false, protocol.DMarketGoodsProcResponse{
+						Result:     1,
+						ProcType:   protocol.DMarketProcBuy,
+						GoodsID:    req.GoodsID,
+						MarketType: protocol.DMarketMarketAvatar,
+					}),
+				},
+			}, nil
 		}
+		if !rec.AISeeded && rec.Data.SellerCharacID == uint32(w.role.ID) {
+			s.mu.Unlock()
+			return []outboundPacket{
+				{
+					Name: "dmarket_goods_proc_buy_self_refused",
+					Kind: 1,
+					ID:   protocol.CmdDMarketGoodsProc,
+					Payload: protocol.EncodeDMarketGoodsProcResponse(false, protocol.DMarketGoodsProcResponse{
+						Result:     3,
+						ProcType:   protocol.DMarketProcBuy,
+						GoodsID:    req.GoodsID,
+						MarketType: protocol.DMarketMarketAvatar,
+					}),
+				},
+			}, nil
+		}
+		rec.purchasing = true
+		snapshot := *cloneDMarketListing(rec)
+		target := snapshot.Data
+		isAI := snapshot.AISeeded
+		sellerAcct := snapshot.SellerAccountID
 		s.mu.Unlock()
 
-		if !exists || len(target.Items) == 0 || w.characters == nil || w.characters.Store == nil {
+		releaseLock := func() {
+			s.mu.Lock()
+			if cur, ok := s.byID[req.GoodsID]; ok && cur == rec {
+				cur.purchasing = false
+			}
+			s.mu.Unlock()
+		}
+
+		if len(target.Items) == 0 || w.characters == nil || w.characters.Store == nil {
+			releaseLock()
 			return []outboundPacket{
 				{
 					Name: "dmarket_goods_proc_buy_fail",
@@ -993,6 +1314,7 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 			}
 		}
 		if len(avatarIDs) == 0 {
+			releaseLock()
 			return []outboundPacket{
 				{
 					Name: "dmarket_goods_proc_buy_empty",
@@ -1044,6 +1366,7 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 			return nextState, recJSON, nil, nil
 		})
 		if err != nil || !applied {
+			releaseLock()
 			return []outboundPacket{
 				{
 					Name: "dmarket_goods_proc_buy_refused",
@@ -1062,8 +1385,9 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 		saved.WireID = w.role.WireID
 		w.role = saved
 
-		// Record completed trade in 市价 (salesHistory).
+		// Record completed trade in 市价 (salesHistory) and persist atomically.
 		s.mu.Lock()
+		rec.purchasing = false
 		snapshot.Data.State = 2
 		snapshot.Data.SaleOrTradeTime = nowSec
 		snapshot.Data.LastUpdateTime = nowSec
@@ -1075,7 +1399,9 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 				break
 			}
 		}
+		ver, st, snap := s.snapshotPersistedLocked()
 		s.mu.Unlock()
+		s.writePersisted(ver, st, snap)
 
 		// Pay another player seller via mailbox (95% proceeds).
 		if !isAI && sellerAcct > 0 && target.SellerCharacID != uint32(w.role.ID) {
@@ -1133,7 +1459,7 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 		rec, exists := s.byID[req.GoodsID]
 		var expireTime, lastUpdate uint32
 		extended := false
-		if exists && !rec.AISeeded && rec.Data.SellerCharacID == uint32(w.role.ID) {
+		if exists && !rec.AISeeded && !rec.purchasing && rec.Data.SellerCharacID == uint32(w.role.ID) {
 			rec.Data.ExpireTime = nowSec + dmarketListingTTLSec
 			rec.Data.LastUpdateTime = nowSec
 			if req.Price > 0 {
@@ -1143,7 +1469,16 @@ func (w *worldSession) handleDMarketGoodsProc(ctx context.Context, p []byte) ([]
 			lastUpdate = rec.Data.LastUpdateTime
 			extended = true
 		}
+		var ver uint64
+		var st *storage.Store
+		var snap dmarketPersistedState
+		if extended {
+			ver, st, snap = s.snapshotPersistedLocked()
+		}
 		s.mu.Unlock()
+		if extended {
+			s.writePersisted(ver, st, snap)
+		}
 		if !extended {
 			return []outboundPacket{
 				{
@@ -1223,7 +1558,9 @@ func (w *worldSession) handleDMarketGiveLike(p []byte) ([]outboundPacket, error)
 	}
 	newLikes := rec.Data.LikeCount
 	top := s.dpAvatarsLocked(3, true)
+	ver, st, snap := s.snapshotPersistedLocked()
 	s.mu.Unlock()
+	s.writePersisted(ver, st, snap)
 
 	return []outboundPacket{
 		{Name: "dmarket_give_like", Kind: 1, ID: protocol.CmdDMarketGiveLike, Payload: protocol.EncodeDMarketGiveLikeResponse(true, req.GoodsID, newLikes)},

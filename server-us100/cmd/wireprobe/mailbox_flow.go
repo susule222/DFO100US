@@ -142,7 +142,33 @@ func (w *worldSession) grantPlayerMailAttachment(role storage.Character, m stora
 		for _, row := range b.Items {
 			occupied[row.Slot] = true
 		}
-		if it.ItemKind == "equipment" || (len(it.Equipment) > 0 && string(it.Equipment) != "null") {
+		if it.ItemKind == "avatar" || (it.ItemKind != "equipment" && inventory.IsAvatarTemplate(it.Template)) {
+			if len(it.Equipment) > 0 && string(it.Equipment) != "null" && it.Count == 1 {
+				nextBag, slots, aerr := b.AddAvatars([]uint32{it.Template})
+				if aerr != nil || len(slots) == 0 {
+					return nil, errMailBagFull
+				}
+				restored := auctionEquipmentRecord(it.Template, it.Durability, it.Upgrade, it.Equipment)
+				restored.Slot = slots[0]
+				for idx := range nextBag.Avatars {
+					if nextBag.Avatars[idx].Slot == slots[0] {
+						nextBag.Avatars[idx] = restored
+						break
+					}
+				}
+				b = nextBag
+			} else {
+				ids := make([]uint32, it.Count)
+				for k := range ids {
+					ids[k] = it.Template
+				}
+				nextBag, _, aerr := b.AddAvatars(ids)
+				if aerr != nil {
+					return nil, errMailBagFull
+				}
+				b = nextBag
+			}
+		} else if it.ItemKind == "equipment" || (len(it.Equipment) > 0 && string(it.Equipment) != "null") {
 			if it.Count != 1 {
 				return nil, storage.ErrAuctionItem
 			}

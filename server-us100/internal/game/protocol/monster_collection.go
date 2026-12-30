@@ -78,10 +78,24 @@ func IsMonsterCollectionCommand(id uint16) bool {
 		id == CmdMonsterCollectionGroupReward
 }
 
-// DecodeMonsterCollectionConversion decodes CMD 2021 (13 bytes).
+// validateTrailingZeroPad verifies that p has at least exact bytes, at most
+// exact+16 bytes (cipher-block padding), and that all trailing bytes are zero.
+func validateTrailingZeroPad(p []byte, exact int) error {
+	if len(p) < exact || len(p) > exact+16 {
+		return fmt.Errorf("payload length %d out of range [%d..%d]", len(p), exact, exact+16)
+	}
+	for _, b := range p[exact:] {
+		if b != 0 {
+			return fmt.Errorf("non-zero trailing padding byte at offset %d", exact)
+		}
+	}
+	return nil
+}
+
+// DecodeMonsterCollectionConversion decodes CMD 2021 (13 bytes + optional zero padding).
 func DecodeMonsterCollectionConversion(p []byte) (MonsterCollectionConversionReq, error) {
-	if len(p) != 13 {
-		return MonsterCollectionConversionReq{}, fmt.Errorf("monster collection conversion payload length %d != 13", len(p))
+	if err := validateTrailingZeroPad(p, 13); err != nil {
+		return MonsterCollectionConversionReq{}, fmt.Errorf("monster collection conversion: %w", err)
 	}
 	return MonsterCollectionConversionReq{
 		Mode:         p[0],
@@ -91,18 +105,18 @@ func DecodeMonsterCollectionConversion(p []byte) (MonsterCollectionConversionReq
 	}, nil
 }
 
-// DecodeMonsterCollectionUpgrade decodes CMD 2022 (4 bytes: collectionNo).
+// DecodeMonsterCollectionUpgrade decodes CMD 2022 (4 bytes: collectionNo + optional zero padding).
 func DecodeMonsterCollectionUpgrade(p []byte) (uint32, error) {
-	if len(p) != 4 {
-		return 0, fmt.Errorf("monster collection upgrade payload length %d != 4", len(p))
+	if err := validateTrailingZeroPad(p, 4); err != nil {
+		return 0, fmt.Errorf("monster collection upgrade: %w", err)
 	}
 	return binary.LittleEndian.Uint32(p[0:4]), nil
 }
 
-// DecodeMonsterCollectionGroupReward decodes CMD 2023 (8 bytes: groupNo, 1-based rewardIndex).
+// DecodeMonsterCollectionGroupReward decodes CMD 2023 (8 bytes: groupNo, 1-based rewardIndex + optional zero padding).
 func DecodeMonsterCollectionGroupReward(p []byte) (groupNo, rewardIndex uint32, err error) {
-	if len(p) != 8 {
-		return 0, 0, fmt.Errorf("monster collection group reward payload length %d != 8", len(p))
+	if err := validateTrailingZeroPad(p, 8); err != nil {
+		return 0, 0, fmt.Errorf("monster collection group reward: %w", err)
 	}
 	return binary.LittleEndian.Uint32(p[0:4]), binary.LittleEndian.Uint32(p[4:8]), nil
 }

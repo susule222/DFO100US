@@ -20,37 +20,213 @@ import (
 )
 
 const (
-	pvpRecordsTable                     = "pvp_records"
-	defaultArenaRP               uint32 = 800
-	minArenaRP                   uint32 = 500
-	maxArenaRP                   uint32 = 2500
-	arenaWinGold                 uint32 = 50000
-	arenaLossGold                uint32 = 15000
-	arenaWinStamps               uint32 = 3
-	arenaLossStamps              uint32 = 1
-	arenaArcadeRoundStamps       uint32 = 1
-	arenaArcadeClearStamps       uint32 = 5
-	arenaColosseumTicketGold     uint32 = 50000
-	arenaColosseumStampTemplate  uint32 = 10092947
-	arenaWinRPDelta                     = 25
-	arenaLossRPDelta                    = -12
-	arenaDrawRPDelta                    = 5
+	pvpRecordsTable                    = "pvp_records"
+	defaultArenaRP              uint32 = 800
+	minArenaRP                  uint32 = 500
+	maxArenaRP                  uint32 = 2500
+	arenaWinGold                uint32 = 50000
+	arenaLossGold               uint32 = 15000
+	arenaWinStamps              uint32 = 3
+	arenaLossStamps             uint32 = 1
+	arenaArcadeRoundStamps      uint32 = 1
+	arenaArcadeClearStamps      uint32 = 5
+	arenaColosseumTicketGold    uint32 = 50000
+	arenaColosseumStampTemplate uint32 = 10092947
+	arenaWinRPDelta                    = 25
+	arenaLossRPDelta                   = -12
+	arenaDrawRPDelta                   = 5
+	arenaSeasonRewardStamps     uint32 = 10
 )
 
 type arenaRecordData struct {
-	RP                 uint32 `json:"rp"`
-	Wins               uint32 `json:"wins"`
-	Losses             uint32 `json:"losses"`
-	WinStreak          uint32 `json:"win_streak"`
-	PvPExp             uint32 `json:"pvp_exp"`
-	Grade              byte   `json:"grade"`
-	ArcadeBestRound    byte   `json:"arcade_best_round"`
-	ColosseumTickets   byte   `json:"colosseum_tickets,omitempty"`
-	ColosseumWins      byte   `json:"colosseum_wins,omitempty"`
-	ColosseumLosses    byte   `json:"colosseum_losses,omitempty"`
-	ColosseumActive    bool   `json:"colosseum_active,omitempty"`
-	ColosseumPoints    uint32 `json:"colosseum_points,omitempty"`
-	LastArcadeRoundKey string `json:"last_arcade_round_key,omitempty"`
+	RP                  uint32 `json:"rp"`
+	Wins                uint32 `json:"wins"`
+	Losses              uint32 `json:"losses"`
+	WinStreak           uint32 `json:"win_streak"`
+	PvPExp              uint32 `json:"pvp_exp"`
+	Grade               byte   `json:"grade"`
+	ArcadeBestRound     byte   `json:"arcade_best_round"`
+	ColosseumTickets    byte   `json:"colosseum_tickets,omitempty"`
+	ColosseumWins       byte   `json:"colosseum_wins,omitempty"`
+	ColosseumLosses     byte   `json:"colosseum_losses,omitempty"`
+	ColosseumActive     bool   `json:"colosseum_active,omitempty"`
+	ColosseumPoints     uint32 `json:"colosseum_points,omitempty"`
+	LastArcadeRoundKey  string `json:"last_arcade_round_key,omitempty"`
+	DailyWinDay         string `json:"daily_win_day,omitempty"`
+	DailyWins           uint32 `json:"daily_wins,omitempty"`
+	SeasonRewardClaimed bool   `json:"season_reward_claimed,omitempty"`
+	WeeklyPvPExp        uint32 `json:"weekly_pvp_exp,omitempty"`
+}
+
+// arenaRoomHub manages cross-session Free PvP & Arena rooms so players can create,
+// browse, join, leave, and clean up rooms cleanly without leaking stale room state.
+type arenaRoomHub struct {
+	mu     sync.Mutex
+	nextID uint16
+	rooms  map[uint16]*arenaActiveRoom
+	member map[*worldSession]uint16
+}
+
+var (
+	globalArenaRoomsOnce sync.Once
+	globalArenaRoomsInst *arenaRoomHub
+)
+
+func globalArenaRooms() *arenaRoomHub {
+	globalArenaRoomsOnce.Do(func() {
+		globalArenaRoomsInst = &arenaRoomHub{
+			nextID: 1,
+			rooms:  make(map[uint16]*arenaActiveRoom),
+			member: make(map[*worldSession]uint16),
+		}
+	})
+	return globalArenaRoomsInst
+}
+
+func (h *arenaRoomHub) Create(owner *worldSession, room *arenaActiveRoom) *arenaActiveRoom {
+	if h == nil || room == nil {
+		return room
+	}
+	h.LeaveSession(owner)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	id := h.nextID
+	if id == 0 {
+		id = 1
+	}
+	h.nextID = id + 1
+	if h.nextID == 0 {
+		h.nextID = 1
+	}
+	for tries := 0; tries < 65000; tries++ {
+		if _, used := h.rooms[id]; !used {
+			break
+		}
+		id++
+		if id == 0 {
+			id = 1
+		}
+	}
+	room.RoomID = id
+	room.Members = []*worldSession{owner}
+	room.SeatActors[0] = owner.role.WireID
+	room.Seats[0] = 1
+	h.rooms[id] = room
+	h.member[owner] = id
+	return room
+}
+
+func (h *arenaRoomHub) Join(sess *worldSession, roomID uint16) (*arenaActiveRoom, []*worldSession, bool) {
+	if h == nil || sess == nil || roomID == 0 {
+		return nil, nil, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	room, ok := h.rooms[roomID]
+	if !ok || room == nil || room.State != 0 || room.GameMode != protocol.PvPModeFree {
+		return nil, nil, false
+	}
+	for _, m := range room.Members {
+		if m == sess {
+			return room, append([]*worldSession(nil), room.Members...), true
+		}
+	}
+	if len(room.Members) >= int(room.MaxUsers) {
+		return nil, nil, false
+	}
+	seatIdx := -1
+	for i := 0; i < int(room.MaxUsers) && i < 8; i++ {
+		if room.Seats[i] == 0 {
+			seatIdx = i
+			break
+		}
+	}
+	if seatIdx < 0 {
+		return nil, nil, false
+	}
+	room.Seats[seatIdx] = 1
+	room.SeatActors[seatIdx] = sess.role.WireID
+	room.Members = append(room.Members, sess)
+	h.member[sess] = roomID
+	return room, append([]*worldSession(nil), room.Members...), true
+}
+
+func (h *arenaRoomHub) LeaveSession(sess *worldSession) {
+	if h == nil || sess == nil {
+		return
+	}
+	h.mu.Lock()
+	rid, ok := h.member[sess]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	delete(h.member, sess)
+	room := h.rooms[rid]
+	var peers []*worldSession
+	var info *protocol.PvPRoomInfo
+	if room != nil {
+		for i := 0; i < 8; i++ {
+			if room.SeatActors[i] == sess.role.WireID && sess.role.WireID != 0 {
+				room.Seats[i] = 0
+				room.SeatActors[i] = 0
+				room.Ready[i] = 0
+			}
+		}
+		kept := room.Members[:0]
+		for _, m := range room.Members {
+			if m != sess {
+				kept = append(kept, m)
+			}
+		}
+		room.Members = kept
+		if len(room.Members) == 0 {
+			delete(h.rooms, rid)
+		} else {
+			peers = append([]*worldSession(nil), room.Members...)
+			built := buildPvPRoomInfoFromRoom(room, room.Members[0].role.WireID)
+			info = &built
+		}
+	}
+	h.mu.Unlock()
+	if info != nil && len(peers) > 0 {
+		pkt := outboundPacket{Name: "pvp_room_member_left", Kind: 0, ID: protocol.NotiPvPRoomInfo, Payload: protocol.EncodePvPRoomInfoNoti([]protocol.PvPRoomInfo{*info})}
+		for _, p := range peers {
+			globalWorldHub().pushPackets(p, []outboundPacket{pkt})
+		}
+	}
+}
+
+func (h *arenaRoomHub) PeersOf(sess *worldSession) []*worldSession {
+	if h == nil || sess == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rid, ok := h.member[sess]
+	if !ok {
+		return nil
+	}
+	room := h.rooms[rid]
+	if room == nil {
+		return nil
+	}
+	var out []*worldSession
+	for _, m := range room.Members {
+		if m != nil && m != sess {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (h *arenaRoomHub) Broadcast(sess *worldSession, pkts []outboundPacket) {
+	if len(pkts) == 0 {
+		return
+	}
+	for _, peer := range h.PeersOf(sess) {
+		globalWorldHub().pushPackets(peer, pkts)
+	}
 }
 
 type arenaActiveRoom struct {
@@ -62,7 +238,9 @@ type arenaActiveRoom struct {
 	State            byte
 	TeamMode         byte
 	Seats            [8]byte
+	SeatActors       [8]uint16
 	Ready            [8]byte
+	Members          []*worldSession
 	ArcadeDifficulty byte
 	StartedAt        time.Time
 	CurrentAPCIndex  uint32
@@ -304,11 +482,16 @@ func (w *worldSession) arenaEntryPackets() []outboundPacket {
 	return out
 }
 
-func (w *worldSession) buildPvPRoomInfo(room *arenaActiveRoom) protocol.PvPRoomInfo {
+func buildPvPRoomInfoFromRoom(room *arenaActiveRoom, fallbackActor uint16) protocol.PvPRoomInfo {
 	var seats [8]protocol.PvPSeat
-	seats[0] = protocol.PvPSeat{State: 1, ActorID: w.role.WireID}
+	seats[0] = protocol.PvPSeat{State: 1, ActorID: fallbackActor}
+	if room.SeatActors[0] != 0 {
+		seats[0].ActorID = room.SeatActors[0]
+	}
 	for i := 1; i < len(seats); i++ {
-		if room.Seats[i] == 2 || i >= int(room.MaxUsers) {
+		if room.SeatActors[i] != 0 {
+			seats[i] = protocol.PvPSeat{State: 1, ActorID: room.SeatActors[i]}
+		} else if room.Seats[i] == 2 || i >= int(room.MaxUsers) {
 			seats[i] = protocol.PvPSeat{State: 2, ActorID: 0}
 		} else {
 			seats[i] = protocol.PvPSeat{State: 0, ActorID: 0}
@@ -330,6 +513,10 @@ func (w *worldSession) buildPvPRoomInfo(room *arenaActiveRoom) protocol.PvPRoomI
 		ExtraFlag:         0,
 		ArcadeStageOrDiff: arcadeIdx,
 	}
+}
+
+func (w *worldSession) buildPvPRoomInfo(room *arenaActiveRoom) protocol.PvPRoomInfo {
+	return buildPvPRoomInfoFromRoom(room, w.role.WireID)
 }
 
 func (w *worldSession) awardArenaItems(gold, stamps uint32, rawFrame []byte, reason string) *outboundPacket {
@@ -492,8 +679,7 @@ func (w *worldSession) handleMakePvPRoomWithAck(ackID uint16, p []byte) ([]outbo
 	if mode == protocol.PvPModeArcadeAI && diff == 0 {
 		diff = 1
 	}
-	room := &arenaActiveRoom{
-		RoomID:           1,
+	room := globalArenaRooms().Create(w, &arenaActiveRoom{
 		Name:             name,
 		MapIndex:         mapIdx,
 		GameMode:         mode,
@@ -502,7 +688,7 @@ func (w *worldSession) handleMakePvPRoomWithAck(ackID uint16, p []byte) ([]outbo
 		TeamMode:         1,
 		ArcadeDifficulty: diff,
 		StartedAt:        time.Now(),
-	}
+	})
 	w.arenaState().Room = room
 	w.arenaState().Queued = false
 	info := w.buildPvPRoomInfo(room)
@@ -557,6 +743,7 @@ func (w *worldSession) handleAPCPvPEndWithFrame(cmdID uint16, rawFrame, p []byte
 	// Verified from DFO_unpacked.exe (0x142676223..0x14267623e):
 	//   body[0] == 1 -> Player Victory
 	//   body[0] == 2 -> Player Loss or Draw (distinguished by equal non-zero HP%)
+	today := time.Now().Format("2006-01-02")
 	switch {
 	case res.ResultCode == protocol.APCPvPResultWin:
 		winSeat = 0
@@ -566,6 +753,12 @@ func (w *worldSession) handleAPCPvPEndWithFrame(cmdID uint16, rawFrame, p []byte
 		stampReward = arenaWinStamps
 		rec.Wins++
 		rec.WinStreak++
+		rec.WeeklyPvPExp += expGain
+		if rec.DailyWinDay != today {
+			rec.DailyWinDay = today
+			rec.DailyWins = 0
+		}
+		rec.DailyWins++
 		if rec.ColosseumActive {
 			rec.ColosseumWins++
 			rec.ColosseumPoints += 100
@@ -715,17 +908,26 @@ func (w *worldSession) handleRequestIntegratedMatching(p []byte) ([]outboundPack
 	st.MatchTyp = req.MatchType
 	st.SubMode = req.SubMode
 
-	room := &arenaActiveRoom{
-		RoomID:           1,
-		Name:             "AI Ranked Duel",
+	mode := protocol.PvPModeArcadeAI
+	roomName := "AI Ranked Duel"
+	if req.MatchType == 1 && isSwindlerAPCPVFInstalled() {
+		mode = protocol.PvPModeHiddenAPC
+		roomName = "AI Ladder Duel"
+	} else if req.MatchType == 10 {
+		mode = protocol.PvPModeArcadeAI
+		roomName = "Arcade AI Ladder"
+	}
+
+	room := globalArenaRooms().Create(w, &arenaActiveRoom{
+		Name:             roomName,
 		MapIndex:         protocol.DefaultPvPMapIndex,
-		GameMode:         protocol.PvPModeArcadeAI,
+		GameMode:         mode,
 		MaxUsers:         2,
 		State:            0,
 		TeamMode:         1,
 		ArcadeDifficulty: 1,
 		StartedAt:        time.Now(),
-	}
+	})
 	st.Room = room
 	info := w.buildPvPRoomInfo(room)
 
@@ -853,18 +1055,117 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 	switch cmdID {
 	case protocol.CmdEnterPvPRoom:
 		st := w.arenaState()
-		if st.Room == nil {
-			st.Room = &arenaActiveRoom{RoomID: 1, Name: "AI Duel", MapIndex: protocol.DefaultPvPMapIndex, GameMode: protocol.PvPModeArcadeAI, MaxUsers: 2, TeamMode: 1, ArcadeDifficulty: 1, StartedAt: time.Now()}
+		var roomID uint16
+		if len(p) >= 2 {
+			roomID = binary.LittleEndian.Uint16(p[:2])
 		}
+		var room *arenaActiveRoom
+		var joinedPeers []*worldSession
+		if roomID > 0 {
+			if joined, peers, ok := globalArenaRooms().Join(w, roomID); ok {
+				room = joined
+				joinedPeers = peers
+			}
+		}
+		if room == nil {
+			room = globalArenaRooms().Create(w, &arenaActiveRoom{
+				Name:             "AI Duel",
+				MapIndex:         protocol.DefaultPvPMapIndex,
+				GameMode:         protocol.PvPModeArcadeAI,
+				MaxUsers:         2,
+				TeamMode:         1,
+				ArcadeDifficulty: 1,
+				StartedAt:        time.Now(),
+			})
+		}
+		st.Room = room
 		var seatPairs [8][2]byte
 		for i := 0; i < 8; i++ {
-			seatPairs[i] = [2]byte{st.Room.Ready[i], byte(i % 2)}
+			seatPairs[i] = [2]byte{room.Ready[i], byte(i % 2)}
 		}
-		info := w.buildPvPRoomInfo(st.Room)
+		info := w.buildPvPRoomInfo(room)
+		roomInfoPkt := outboundPacket{Name: "pvp_enter_room_info", Kind: 0, ID: protocol.NotiPvPRoomInfo, Payload: protocol.EncodePvPRoomInfoNoti([]protocol.PvPRoomInfo{info})}
+		for _, peer := range joinedPeers {
+			if peer != nil && peer != w {
+				globalWorldHub().pushPackets(peer, []outboundPacket{roomInfoPkt})
+			}
+		}
 		return []outboundPacket{
 			{Name: "pvp_enter_room_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeEnterPvPRoomAck(seatPairs)},
-			{Name: "pvp_enter_room_info", Kind: 0, ID: protocol.NotiPvPRoomInfo, Payload: protocol.EncodePvPRoomInfoNoti([]protocol.PvPRoomInfo{info})},
+			roomInfoPkt,
 		}, nil
+
+	case protocol.CmdRequestMatch:
+		var roomID uint32
+		if r := w.arenaState().Room; r != nil {
+			roomID = uint32(r.RoomID)
+		}
+		return []outboundPacket{
+			{Name: "pvp_request_match_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeRequestMatchAck(0, roomID)},
+		}, nil
+
+	case protocol.CmdFairPvPScore:
+		targetActor := w.role.WireID
+		if len(p) >= 2 {
+			if reqActor := binary.LittleEndian.Uint16(p[:2]); reqActor != 0 {
+				targetActor = reqActor
+			}
+		}
+		rec := w.loadArenaRecord().toWire()
+		if peer := w.worldHub().LookupByActor(targetActor); peer != nil && peer != w {
+			rec = peer.loadArenaRecord().toWire()
+		}
+		return []outboundPacket{
+			{Name: "fair_pvp_score_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeFairPvPScoreAck(targetActor, rec)},
+		}, nil
+
+	case protocol.CmdExpandEquipSlotFlagUpdate:
+		flag := byte(0)
+		if len(p) >= 1 {
+			flag = p[0]
+		}
+		return []outboundPacket{
+			{Name: "expand_equip_slot_flag_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeExpandEquipSlotFlagAck(flag)},
+		}, nil
+
+	case protocol.CmdPvPDailyWinCount:
+		rec := w.loadArenaRecord()
+		today := time.Now().Format("2006-01-02")
+		dailyWins := uint32(0)
+		if rec.DailyWinDay == today {
+			dailyWins = rec.DailyWins
+		}
+		return []outboundPacket{
+			{Name: "pvp_daily_win_count_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodePvPDailyWinCountAck(dailyWins)},
+		}, nil
+
+	case protocol.CmdChangePvPPrivateToNormal:
+		return []outboundPacket{
+			{Name: "pvp_private_to_normal_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeChangePvPPrivateToNormalAck(0)},
+		}, nil
+
+	case protocol.CmdMatchingDungeonExit:
+		st := w.arenaState()
+		st.Queued = false
+		globalArenaRooms().LeaveSession(w)
+		st.Room = nil
+		return []outboundPacket{
+			{Name: "pvp_matching_exit_ack", Kind: 1, ID: cmdID, Payload: []byte{1}},
+		}, nil
+
+	case protocol.CmdPvPSeasonReward:
+		rec := w.loadArenaRecord()
+		out := []outboundPacket{
+			{Name: "pvp_season_reward_ack", Kind: 1, ID: cmdID, Payload: []byte{1}},
+		}
+		if !rec.SeasonRewardClaimed {
+			rec.SeasonRewardClaimed = true
+			w.saveArenaRecord(rec)
+			if invPkt := w.awardArenaItems(0, arenaSeasonRewardStamps, rawFrame, "season-reward"); invPkt != nil {
+				out = append(out, *invPkt)
+			}
+		}
+		return out, nil
 
 	case protocol.CmdSetPvPSeatState:
 		if len(p) >= 2 && w.arenaState().Room != nil {
@@ -949,16 +1250,56 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 			r.State = 0
 			rec := w.loadArenaRecord()
 			winSeat := killerSeat
+			var rpDelta int
+			var expGain, goldReward, stampReward uint32
+			if r.GameMode != protocol.PvPModePractice {
+				today := time.Now().Format("2006-01-02")
+				if winSeat == 0 {
+					rpDelta = arenaWinRPDelta
+					expGain = 120
+					goldReward = arenaWinGold
+					stampReward = arenaWinStamps
+					rec.Wins++
+					rec.WinStreak++
+					rec.WeeklyPvPExp += expGain
+					if rec.DailyWinDay != today {
+						rec.DailyWinDay = today
+						rec.DailyWins = 0
+					}
+					rec.DailyWins++
+				} else {
+					rpDelta = arenaLossRPDelta
+					expGain = 40
+					goldReward = arenaLossGold
+					stampReward = arenaLossStamps
+					rec.Losses++
+					rec.WinStreak = 0
+				}
+				rec.RP = applyArenaRPDelta(rec.RP, rpDelta)
+				rec.PvPExp += expGain
+				rec.Grade = computePvPGradeFromExp(rec.PvPExp)
+				w.saveArenaRecord(rec)
+			}
 			out = append(out,
-				outboundPacket{Name: "pvp_end_noti", Kind: 0, ID: protocol.NotiEndPvP, Payload: protocol.EncodeEndPvPNoti(winSeat, 0, rec.Grade, rec.PvPExp, []protocol.PvPEndPlayerResult{{
-					ActorID: w.role.WireID,
-					Grade:   rec.Grade,
-					Wins:    rec.Wins,
-					Losses:  rec.Losses,
-					NewRP:   rec.RP,
+				outboundPacket{Name: "pvp_end_noti", Kind: 0, ID: protocol.NotiEndPvP, Payload: protocol.EncodeEndPvPNoti(winSeat, expGain, rec.Grade, rec.PvPExp, []protocol.PvPEndPlayerResult{{
+					ActorID:    w.role.WireID,
+					CharID:     uint32(w.role.ID),
+					Grade:      rec.Grade,
+					RPDelta:    uint32(rpDelta),
+					ExpGain:    expGain,
+					Wins:       rec.Wins,
+					Losses:     rec.Losses,
+					NewRP:      rec.RP,
+					GoldReward: goldReward,
 				}})},
+				outboundPacket{Name: "pvp_record_update", Kind: 0, ID: protocol.NotiPvPRecord, Payload: protocol.EncodePvPRecordNoti(rec.toWire())},
 				outboundPacket{Name: "pvp_end_result_noti", Kind: 0, ID: protocol.NotiEndPvPResult, Payload: nil},
 			)
+			if r.GameMode != protocol.PvPModePractice {
+				if invPkt := w.awardArenaItems(goldReward, stampReward, rawFrame, "free-pvp-end"); invPkt != nil {
+					out = append(out, *invPkt)
+				}
+			}
 		}
 		return out, nil
 

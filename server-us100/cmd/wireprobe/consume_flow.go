@@ -56,6 +56,78 @@ func (w *worldSession) useStackable(p, rawFrame []byte) ([]outboundPacket, error
 		}
 		return []outboundPacket{{"mc_disguise_use_ack", 1, 44, ack}}, nil
 	}
+	if w.monsterCollection != nil {
+		if _, ok := w.monsterCollection.PieceByStackable(r.Template); ok {
+			key := ""
+			if len(rawFrame) > 0 {
+				key = fmt.Sprintf("consume44-mc/%d/%x", w.role.ID, sha256.Sum256(rawFrame))
+			} else {
+				key = fmt.Sprintf("consume44-mc/%d/%d/%d/%d", w.role.ID, r.Slot, r.Template, r.Instance)
+			}
+			var remaining uint32
+			saved, applied, err := w.loot.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, "us100-mc-consume-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+				b, e := inventory.ReadBag(current.State)
+				if e != nil {
+					return nil, nil, e
+				}
+				idx := -1
+				for i := range b.Items {
+					if b.Items[i].Slot == r.Slot && b.Items[i].Template == r.Template && b.Items[i].Amount > 0 {
+						idx = i
+						break
+					}
+				}
+				if idx < 0 {
+					return nil, nil, fmt.Errorf("monster collection stackable %d not found at slot %d", r.Template, r.Slot)
+				}
+				if b.Items[idx].Amount <= 1 {
+					remaining = 0
+					b.Items = append(b.Items[:idx], b.Items[idx+1:]...)
+				} else {
+					b.Items[idx].Amount--
+					remaining = b.Items[idx].Amount
+				}
+				updated, e := inventory.SaveBag(current.State, b)
+				if e != nil {
+					return nil, nil, e
+				}
+				rc, e := json.Marshal(map[string]any{"slot": r.Slot, "template": r.Template, "remaining": remaining})
+				return updated, rc, e
+			})
+			if err != nil {
+				return nil, err
+			}
+			saved.WireID = w.role.WireID
+			w.role = saved
+			ack, e := protocol.UseStackableSuccess(r)
+			if e != nil {
+				return nil, e
+			}
+			row := protocol.EmptySlotItem(r.Slot)
+			if remaining > 0 {
+				if b, berr := inventory.ReadBag(saved.State); berr == nil {
+					for _, it := range b.Items {
+						if it.Slot == r.Slot {
+							row = inventory.BagItemRow(it)
+							break
+						}
+					}
+				}
+			}
+			update, e := protocol.US224InventoryUpdate([][protocol.CurrentItemRecordSize]byte{row})
+			if e != nil {
+				return nil, e
+			}
+			plan := []outboundPacket{
+				{"item_use_ack", 1, 44, ack},
+				{"item_use_inventory_updated", 0, 14, update},
+			}
+			if mcPkts, _ := w.grantMonsterCollectionStackable(ctx, r.Template, applied); len(mcPkts) > 0 {
+				plan = append(plan, mcPkts...)
+			}
+			return plan, nil
+		}
+	}
 	if w.expertJob != nil && w.expertJob.IsRecipeTemplate(r.Template) {
 		return w.tryLearnExpertJobRecipe(ctx, r, rawFrame)
 	}

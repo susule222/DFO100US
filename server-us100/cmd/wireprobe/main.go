@@ -1046,6 +1046,13 @@ func main() {
 	if monsterCollectionCatalog != nil {
 		log.Printf("monster collection catalog: loaded %d groups, %d collections, %d pieces", len(monsterCollectionCatalog.Groups), len(monsterCollectionCatalog.Collections), len(monsterCollectionCatalog.Pieces))
 	}
+	epicPieceCatalog := catalog.LoadEpicPieceCatalogBestEffort(*questCatalogFile)
+	if epicPieceCatalog != nil {
+		log.Printf("epic piece catalog: loaded %d pieces, %d recipes", len(epicPieceCatalog.Pieces), len(epicPieceCatalog.Recipes))
+		if lootService != nil {
+			lootService.EpicPieces = epicPieceCatalog
+		}
+	}
 	responses := map[uint16][]byte{}
 	if *questCatalogFile != "" {
 		if worldService == nil {
@@ -1468,7 +1475,7 @@ func main() {
 			channelEndpoints[strconv.FormatUint(uint64(ch.ID), 10)] = ln.Addr().String()
 			listeners = append(listeners, channelListener{listener: ln, serverID: cfg.ServerID, id: ch.ID, chType: ch.Type, name: ch.Name, banner: banner})
 		}
-		cl, e := channelrefresh.ServeWithEndpoints(cfg, endpoints, l.Addr().String(), event)
+		cl, e := channelrefresh.ServeWithEndpointsAndCounts(cfg, endpoints, l.Addr().String(), globalWorldHub().ChannelUserCount, event)
 		if e != nil {
 			log.Fatal(e)
 		}
@@ -1518,6 +1525,7 @@ func main() {
 	townAuctionAIEnabled := *townAuctionPilot && (*townAuctionAI || (*legacyLiveEnable && !explicitFlags["town-auction-ai"]))
 	var auctionAIMarket *townAuctionAIMarket
 	if characters != nil && characters.Store != nil {
+		globalDMarket().BindStore(characters.Store)
 		dmCtx, dmCancel := context.WithCancel(subCtx)
 		defer dmCancel()
 		startDMarketAIWorker(dmCtx, characters.Store, globalDMarket())
@@ -1590,7 +1598,7 @@ func main() {
 		var disjointState disjointSession
 		var extractionState soulExtractionSession
 		if worldService != nil {
-			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, expertJob: expertJobCatalog, monsterCollection: monsterCollectionCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, channelType: chType, gateSet: gateSet, eventsPath: eventsPath, aiPolicyPath: aiPolicyPath, lastSyncedAISig: events.LoadAIPolicyBestEffort(aiPolicyPath).Signature(), halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, hub: globalWorldHub(), localIP: parseIPv4OrLoopback(c.LocalAddr()), remoteIP: parseIPv4OrLoopback(c.RemoteAddr()), ai: &worldAIState{}}
+			worldState = &worldSession{service: worldService, account: developmentAccount, flags: townPolicy.Flags, dungeons: dungeonCatalog, dungeonPVF: dungeonPVF, tutorials: tutorialRoutes, tutorialDungeons: tutorialDungeons, professions: characters.Catalog, fatigue: fatigueService, characters: characters, vaults: vaultService, quests: questService, titleBook: titleBookCatalog, expertJob: expertJobCatalog, monsterCollection: monsterCollectionCatalog, epicPiece: epicPieceCatalog, progression: progressionService, loot: lootService, soloPartyBootstrap: *soloPartyBootstrap, channelCtx: channelCtx, channelType: chType, gateSet: gateSet, eventsPath: eventsPath, aiPolicyPath: aiPolicyPath, lastSyncedAISig: events.LoadAIPolicyBestEffort(aiPolicyPath).Signature(), halloween: halloween, spacetime: spacetime, lotus: lotus, wisdom: wisdom, townAuctionEnabled: *townAuctionPilot, townAuctionAI: auctionAIMarket, hub: globalWorldHub(), conn: c, localIP: parseIPv4OrLoopback(c.LocalAddr()), remoteIP: parseIPv4OrLoopback(c.RemoteAddr()), ai: &worldAIState{}}
 			worldState.legacyBatchPreview = legacyPreviewEventsPath != "" || (*legacyLiveEnable && *legacyBatchSchedulePath != "")
 			if *legacyLiveEnable && *legacyBatchSchedulePath != "" {
 				ov := legacyPreviewPolicy
@@ -4102,7 +4110,7 @@ func main() {
 				}
 				continue
 			}
-			if worldState != nil && bootstrapped && verified && frame.Type == 1 && worldState.role.ID == selectedCharacterID && (frame.ID == protocol.CmdDMarketGoodsList || frame.ID == protocol.CmdDMarketGoodsProc || frame.ID == protocol.CmdDMarketGiveLike || frame.ID == protocol.CmdDMarketCheckRegCnt || frame.ID == protocol.CmdDMarketFindData) {
+			if worldState != nil && bootstrapped && verified && frame.Type == 1 && worldState.role.ID == selectedCharacterID && worldState.isDMarketSession() && (frame.ID == protocol.CmdDMarketGoodsList || frame.ID == protocol.CmdDMarketGoodsProc || frame.ID == protocol.CmdDMarketGiveLike || frame.ID == protocol.CmdDMarketCheckRegCnt || frame.ID == protocol.CmdDMarketFindData) {
 				var plan []outboundPacket
 				var e error
 				switch frame.ID {
@@ -4144,6 +4152,15 @@ func main() {
 				cancel()
 				if e != nil {
 					event(map[string]any{"kind": "monster_collection_error", "character_id": worldState.role.ID, "id": frame.ID, "reason": e.Error()})
+					failBody := protocol.MonsterCollectionSimpleAck(false)
+					if frame.ID == protocol.CmdMonsterCollectionConversion {
+						failBody = protocol.MonsterCollectionConversionAck(false, 0)
+					}
+					if prepared, pe := preparePackets(keys, []outboundPacket{{"mc_fail_ack", 1, frame.ID, failBody}}); pe == nil {
+						_ = writeBatchLocked(prepared, func(p preparedPacket) {
+							event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID})
+						})
+					}
 					continue
 				}
 				prepared, e := preparePackets(keys, plan)
@@ -4155,6 +4172,39 @@ func main() {
 					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID})
 				}); e != nil {
 					event(map[string]any{"kind": "monster_collection_write_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				continue
+			}
+			if worldState != nil && bootstrapped && frame.ID == protocol.CmdEpicDictionaryCraft {
+				if !verified {
+					event(map[string]any{"kind": "epic_dict_craft_rejected", "id": frame.ID, "reason": "checksum failed"})
+					if prepared, pe := preparePackets(keys, []outboundPacket{{"epic_dict_craft_fail", 1, protocol.CmdEpicDictionaryCraft, protocol.EpicDictionaryCraftAck(false)}}); pe == nil {
+						_ = writeBatchLocked(prepared, nil)
+					}
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, e := worldState.handleEpicDictionaryCraft(ctx, plaintext, frame.Raw)
+				cancel()
+				if e != nil {
+					event(map[string]any{"kind": "epic_dict_craft_error", "character_id": worldState.role.ID, "id": frame.ID, "reason": e.Error()})
+					if prepared, pe := preparePackets(keys, []outboundPacket{{"epic_dict_craft_fail", 1, protocol.CmdEpicDictionaryCraft, protocol.EpicDictionaryCraftAck(false)}}); pe == nil {
+						_ = writeBatchLocked(prepared, func(p preparedPacket) {
+							event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID})
+						})
+					}
+					continue
+				}
+				prepared, e := preparePackets(keys, plan)
+				if e != nil {
+					event(map[string]any{"kind": "epic_dict_craft_encode_error", "id": frame.ID, "error": e.Error()})
+					return
+				}
+				if e = writeBatchLocked(prepared, func(p preparedPacket) {
+					event(map[string]any{"kind": p.Name, "character_id": worldState.role.ID, "id": p.ID})
+				}); e != nil {
+					event(map[string]any{"kind": "epic_dict_craft_write_error", "id": frame.ID, "error": e.Error()})
 					return
 				}
 				continue
@@ -4670,7 +4720,7 @@ func main() {
 				}
 				continue
 			}
-			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdChat || frame.ID == protocol.CmdSocialOp || frame.ID == protocol.CmdBlacklistAdd || frame.ID == protocol.CmdBlacklistRemove || frame.ID == protocol.CmdBlacklistList || frame.ID == protocol.CmdMailSend || frame.ID == protocol.CmdFriendAdd || frame.ID == protocol.CmdFriendRemove || frame.ID == protocol.CmdExplorerClubInfo || frame.ID == protocol.CmdClubFriendAdd ||
+			if worldState != nil && bootstrapped && frame.Type == 1 && (frame.ID == protocol.CmdChat || frame.ID == protocol.CmdSocialOp || frame.ID == protocol.CmdBlacklistAdd || frame.ID == protocol.CmdBlacklistRemove || frame.ID == protocol.CmdBlacklistList || frame.ID == protocol.CmdMailSend || frame.ID == protocol.CmdFriendAdd || frame.ID == protocol.CmdFriendRemove || (frame.ID == protocol.CmdExplorerClubInfo && (!worldState.isArenaSession() || (len(plaintext) >= 3 && plaintext[2] == 3))) || frame.ID == protocol.CmdClubFriendAdd ||
 				frame.ID == protocol.CmdClubFriendRequest || frame.ID == protocol.CmdClubFriendAccept || frame.ID == protocol.CmdClubFriendDelete || frame.ID == protocol.CmdClubFriendRequestRespond || frame.ID == protocol.CmdClubFriendUpdate || frame.ID == protocol.CmdClubFriendAction || frame.ID == protocol.CmdClubFriendWhisper || frame.ID == protocol.CmdClubFriendGroupSave || frame.ID == protocol.CmdClubFriendGroupSync) {
 				if worldState.role.ID == 0 {
 					continue
@@ -4800,11 +4850,14 @@ func main() {
 					protocol.CmdRequestMatch,
 					protocol.CmdCompleteLoadPvP,
 					protocol.CmdConnectP2PPvP,
+					protocol.CmdFairPvPScore,
+					protocol.CmdExpandEquipSlotFlagUpdate,
 					protocol.CmdMatchingDungeonExit,
 					protocol.CmdColosseumPurchaseTicket,
 					protocol.CmdColosseumUpdateReward,
 					protocol.CmdIntegrateMatchingDirectComplete,
 					protocol.CmdIntegrateMatchingModeChange,
+					protocol.CmdPvPDailyWinCount,
 					protocol.CmdPvPRoomForSimulation,
 					protocol.CmdPvPSeasonReward,
 					protocol.CmdCheckPvPPrivateChar,
@@ -4832,6 +4885,24 @@ func main() {
 					for _, pkt := range arenaOut {
 						if sendErr := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); sendErr != nil {
 							event(map[string]any{"kind": "arena_response_error", "id": frame.ID, "error": sendErr.Error()})
+							break
+						}
+					}
+					continue
+				}
+				if isRaidLobbyCommand(frame.ID) {
+					if !verified {
+						event(map[string]any{"kind": "raid_rejected", "id": frame.ID, "error": "checksum rejected"})
+						continue
+					}
+					raidOut, raidErr := worldState.handleRaidLobbyCommand(frame.ID, plaintext)
+					if raidErr != nil {
+						event(map[string]any{"kind": "raid_request_error", "id": frame.ID, "error": raidErr.Error()})
+						continue
+					}
+					for _, pkt := range raidOut {
+						if sendErr := sendPayload(pkt.Kind, pkt.ID, pkt.Payload); sendErr != nil {
+							event(map[string]any{"kind": "raid_response_error", "id": frame.ID, "error": sendErr.Error()})
 							break
 						}
 					}
@@ -5450,12 +5521,14 @@ func main() {
 							worldState.role = role
 						}
 						entryAccountMats = accountMats
-						if epicPieces := filterEpicPieceMaterials(accountMats); len(epicPieces) > 0 {
-							if matPayload, encErr := protocol.US224AccountMaterialsFromMap(true, epicPieces); encErr != nil {
-								event(map[string]any{"kind": "entry_account_materials_error", "error": encErr.Error(), "character_id": role.ID})
-							} else {
-								plan.AccountMaterials = matPayload
-							}
+						// Always send NOTI 1140 reset (mode=0) on character entry, even
+						// when empty, so client EpicPieceManager clears stale counts across
+						// character or account switches.
+						epicPieces := filterEpicPieceMaterials(accountMats)
+						if matPayload, encErr := protocol.US224AccountMaterialsFromMap(true, epicPieces); encErr != nil {
+							event(map[string]any{"kind": "entry_account_materials_error", "error": encErr.Error(), "character_id": role.ID})
+						} else {
+							plan.AccountMaterials = matPayload
 						}
 					}
 				}
@@ -5800,7 +5873,7 @@ func main() {
 						packets = append(packets, evInit...)
 					}
 				}
-				if worldState != nil {
+				if worldState != nil && !worldState.isArenaSession() && !worldState.isDMarketSession() {
 					if dnlInit := worldState.dnlInitPackets(); len(dnlInit) > 0 {
 						packets = append(packets, dnlInit...)
 					}

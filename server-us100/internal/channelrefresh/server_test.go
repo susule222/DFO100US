@@ -197,13 +197,23 @@ func TestDirectoryWithDistinctEndpoints(t *testing.T) {
 		t.Fatalf("expected multiple US100 channels, got %d", len(c.Channels))
 	}
 	endpoints := map[uint32]string{}
-	var normalCount, dmarketCount, pvpCount, freePvpCount int
+	var normalCount, dmarketCount, specialCount, raidCount, pvpCount, freePvpCount int
 	for i, ch := range c.Channels {
 		switch {
 		case ch.Type == 22:
 			normalCount++
 		case ch.Type == 70 && ch.Area == "[AvatarMarket]":
 			dmarketCount++
+		case ch.Type == 63 && ch.Area == "[oculus]",
+			ch.Type == 72 && ch.Area == "[MTRangeOfExile]",
+			ch.Type == 73 && ch.Area == "[black_purgatory]",
+			ch.Type == 80 && ch.Area == "[noblesse_code]":
+			specialCount++
+		case ch.Type == 50 && ch.Area == "[Prey_sainthorn]",
+			ch.Type == 67 && ch.Area == "[none]",
+			ch.Type == 76 && ch.Area == "[none]",
+			ch.Type == 82 && ch.Area == "[none]":
+			raidCount++
 		case ch.Type == 8 && ch.Area == "[none]":
 			pvpCount++
 		case ch.Type == 13 && ch.Area == "[none]":
@@ -213,8 +223,8 @@ func TestDirectoryWithDistinctEndpoints(t *testing.T) {
 		}
 		endpoints[ch.ID] = net.JoinHostPort("127.0.0.2", strconv.Itoa(2000+i))
 	}
-	if normalCount == 0 || dmarketCount == 0 || pvpCount == 0 || freePvpCount == 0 {
-		t.Fatalf("expected normal (Type 22), AvatarMarket (Type 70), Integrated PvP (Type 8), and Free PvP (Type 13) channels, got normal=%d dmarket=%d pvp=%d freepvp=%d", normalCount, dmarketCount, pvpCount, freePvpCount)
+	if normalCount == 0 || dmarketCount == 0 || specialCount == 0 || raidCount == 0 || pvpCount == 0 || freePvpCount == 0 {
+		t.Fatalf("expected normal, dmarket, special, raid, pvp, and freepvp channels, got normal=%d dmarket=%d special=%d raid=%d pvp=%d freepvp=%d", normalCount, dmarketCount, specialCount, raidCount, pvpCount, freePvpCount)
 	}
 	d, err := c.DirectoryWithEndpoints(endpoints, "127.0.0.2:19999")
 	if err != nil {
@@ -379,5 +389,62 @@ func TestArenaChannelSourceValuesLevelRange(t *testing.T) {
 	}
 	if found != len(wantByID) {
 		t.Fatalf("found %d arena channels, want %d", found, len(wantByID))
+	}
+}
+
+func TestSpecialAndRaidChannelsAndLiveCounts(t *testing.T) {
+	c, err := Load("../../configs/us100/channel.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSpecial := map[uint32]uint32{
+		90: 70, // Avatar Market
+		91: 63, // Oculus
+		92: 72, // Mountain of Exile
+		93: 73, // Black Purgatory
+		94: 80, // Noblesse Code
+		81: 50, // Prey Raid
+		82: 67, // Siroco Raid
+		83: 76, // Ozma Raid
+		84: 82, // Bakal Raid
+	}
+	seen := map[uint32]uint32{}
+	for _, ch := range c.Channels {
+		seen[ch.ID] = ch.Type
+	}
+	for id, wantType := range wantSpecial {
+		if got, ok := seen[id]; !ok || got != wantType {
+			t.Fatalf("channel %d expected type %d, got ok=%v type=%d", id, wantType, ok, got)
+		}
+	}
+	dir, err := c.DirectoryWithEndpointsAndCounts(nil, "127.0.0.1:7000", "127.0.0.1", func(chID uint32) uint32 {
+		if chID == 71 {
+			return 42
+		}
+		if chID == 90 {
+			return 999 // clamped to MaxUsers
+		}
+		return 0
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, ch := range c.Channels {
+		off := 28 + i*48
+		gotUsers := binary.LittleEndian.Uint32(dir[off+24 : off+28])
+		switch ch.ID {
+		case 71:
+			if gotUsers != 42 {
+				t.Fatalf("ch 71 live users=%d want 42", gotUsers)
+			}
+		case 90:
+			if gotUsers != c.MaxUsers {
+				t.Fatalf("ch 90 users=%d want clamped MaxUsers=%d", gotUsers, c.MaxUsers)
+			}
+		default:
+			if gotUsers != 0 {
+				t.Fatalf("ch %d users=%d want 0", ch.ID, gotUsers)
+			}
+		}
 	}
 }

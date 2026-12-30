@@ -149,6 +149,9 @@ func stackableSlotType(src catalog.LootCatalog, tpl uint32) string {
 	if meta, ok := inventory.LookupStackableMeta(tpl); ok && meta.Type != "" {
 		return meta.Type
 	}
+	if isMonsterCollectionDisguise(tpl) {
+		return "[waste]"
+	}
 	switch tpl {
 	case 10307438, 50052385, 10327281, 10327282, 10327283, 10327286, 50061837, 590006231, 590006232,
 		10325889, 10325891, 10333179, 10330669, 10330670, 10330671, 10330672,

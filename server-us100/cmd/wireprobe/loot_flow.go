@@ -64,6 +64,16 @@ func (w *worldSession) pickup(p []byte) ([]outboundPacket, error) {
 	// NOTI39 applies the displayed delta first; the absolute committed balance
 	// follows it, avoiding double-counting and repairing retried pickups.
 	plan = append(plan, outboundPacket{"pickup_inventory_updated", 0, 14, update})
+	if w.epicPiece != nil && w.epicPiece.IsEpicPiece(receipt.Award.Template) && w.loot.Store != nil && w.account != 0 {
+		if mats, merr := w.loot.Store.AccountMaterials(w.account); merr == nil {
+			if matBody, eerr := protocol.US224AccountMaterials(false, []protocol.AccountMaterialEntry{{
+				Template: receipt.Award.Template,
+				Amount:   mats[receipt.Award.Template],
+			}}); eerr == nil {
+				plan = append(plan, outboundPacket{"pickup_epic_pieces", 0, 1140, matBody})
+			}
+		}
+	}
 	saved.WireID = w.role.WireID
 	w.role = saved
 	if w.quests != nil {

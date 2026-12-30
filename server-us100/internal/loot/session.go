@@ -41,6 +41,7 @@ type Session struct {
 	Tables             Tables
 	Rules              Rules
 	Equipment          *inventory.EquipmentCatalog
+	EpicPieces         *catalog.EpicPieceCatalog
 	Run                string
 	Account, Character int64
 	Actor              uint16
@@ -460,6 +461,7 @@ func (s *Session) HellPillarBreak(d *dungeon.Session, template uint32) ([]protoc
 			}
 		}
 	}
+	awards = s.appendEpicPieceDrops(&rng, awards, 3)
 	rows, err := s.encodeAwardsLocked(d, awards)
 	if err != nil {
 		return nil, err
@@ -571,7 +573,37 @@ func (s *Session) applyHellWaveEnemyDrop(d *dungeon.Session, monster *protocol.D
 // identity spaces, so a stackable always wins and gear is only assumed for
 // identities it does not claim.
 func (s *Session) stackable(id uint32) bool {
-	return id == 0 || s.Catalog.Items[id].Kind == "stackable" || s.extraStackables[id].Kind == "stackable"
+	return id == 0 || s.Catalog.Items[id].Kind == "stackable" || s.extraStackables[id].Kind == "stackable" || (s.EpicPieces != nil && s.EpicPieces.IsEpicPiece(id))
+}
+
+func (s *Session) appendEpicPieceDrops(rng *RNG, awards []Award, extraCount int) []Award {
+	if s.EpicPieces == nil || len(s.EpicPieces.AllPieces) == 0 {
+		return awards
+	}
+	seen := make(map[uint32]bool, len(awards)+extraCount)
+	for _, a := range awards {
+		if s.EpicPieces.IsEpicPiece(a.Template) {
+			seen[a.Template] = true
+		}
+	}
+	for _, a := range awards {
+		if pid, ok := s.EpicPieces.PieceForEpic(a.Template); ok && !seen[pid] {
+			seen[pid] = true
+			awards = append(awards, Award{Template: pid, Amount: 5 + rng.Next(6)})
+		}
+	}
+	all := s.EpicPieces.AllPieces
+	added := 0
+	for attempts := 0; added < extraCount && attempts < extraCount*4; attempts++ {
+		pid := all[rng.Next(uint32(len(all)))]
+		if seen[pid] {
+			continue
+		}
+		seen[pid] = true
+		awards = append(awards, Award{Template: pid, Amount: 5 + rng.Next(6)})
+		added++
+	}
+	return awards
 }
 
 // applyHellPartyDrop bursts Hell Party epic/mythic drops when the last combat
@@ -658,6 +690,7 @@ func (s *Session) applyHellPartyDrop(d *dungeon.Session, monster *protocol.Dunge
 	if s.Catalog.Items[inventory.EpicSoulID].Kind == "stackable" && rng.Next(100) < 30 {
 		result.Awards = append(result.Awards, Award{Template: inventory.EpicSoulID, Amount: 1})
 	}
+	result.Awards = s.appendEpicPieceDrops(&rng, result.Awards, 5)
 	result.NextSeed = rng.Seed
 }
 
@@ -710,6 +743,7 @@ func (s *Session) GuidancePillarBurst(d *dungeon.Session) ([]protocol.SceneDrop,
 	if s.Catalog.Items[inventory.EpicSoulID].Kind == "stackable" && rng.Next(100) < 30 {
 		out.Awards = append(out.Awards, Award{Template: inventory.EpicSoulID, Amount: 1})
 	}
+	out.Awards = s.appendEpicPieceDrops(&rng, out.Awards, 5)
 	out.NextSeed = rng.Seed
 	s.applyWishBias(&out)
 	rows, err := s.encodeAwardsLocked(d, out.Awards)

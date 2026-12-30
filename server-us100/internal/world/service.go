@@ -59,12 +59,20 @@ func (s *Service) ValidateInAreaMove(level byte, p storage.WorldPosition) error 
 	return s.validatePosition(level, p, false)
 }
 
+func isSpecialChannelTown(town uint32) bool {
+	switch town {
+	case 10, 59, 60, 83, 85, 90, 92, 98, 136, 141, 146, 150, 152, 161:
+		return true
+	}
+	return false
+}
+
 func (s *Service) validatePosition(level byte, p storage.WorldPosition, enforceQuests bool, owner ...QuestAccess) error {
 	a, ok := s.Catalog.Areas[catalog.AreaKey(p.Town, p.Area)]
 	if !ok {
 		return errors.New("unknown area")
 	}
-	if uint32(level) < a.MinimumLevel && p.Town != 10 {
+	if uint32(level) < a.MinimumLevel && !isSpecialChannelTown(p.Town) {
 		return ErrLevel
 	}
 	checkQuests := false
@@ -126,7 +134,7 @@ func (s *Service) Transition(level byte, old storage.WorldPosition, r protocol.A
 	if !exists {
 		return old, errors.New("unknown destination area")
 	}
-	if uint32(level) < dest.MinimumLevel && r.Town != 10 {
+	if uint32(level) < dest.MinimumLevel && !isSpecialChannelTown(r.Town) {
 		return old, ErrLevel
 	}
 	src, ok := s.Catalog.Areas[catalog.AreaKey(old.Town, old.Area)]
@@ -245,7 +253,7 @@ func (s *Service) AuraTeleport(level byte, old storage.WorldPosition, town, area
 	if !exists {
 		return old, errors.New("unknown destination area")
 	}
-	if uint32(level) < dest.MinimumLevel && town != 10 {
+	if uint32(level) < dest.MinimumLevel && !isSpecialChannelTown(town) {
 		return old, ErrLevel
 	}
 	next := storage.WorldPosition{Town: town, Area: area, X: x, Y: y, LastSeria: cloneSeriaAnchor(old.LastSeria)}
@@ -411,7 +419,7 @@ func (s *Service) SeriaRoomEntry(level byte, cur, fallbackSpawn storage.WorldPos
 					Return: cloneWorldReturn(next.Return),
 				}
 			}
-		} else if next.Town != 10 && next.Town != 90 {
+		} else if !isSpecialChannelTown(next.Town) {
 			next.LastSeria = &storage.WorldSeriaAnchor{Town: next.Town, Area: next.Area}
 		}
 		if s.ValidatePosition(level, next, owner...) == nil {
@@ -456,7 +464,7 @@ func (s *Service) SeriaRoomEntry(level byte, cur, fallbackSpawn storage.WorldPos
 	// Step C.2: Prefer a dedicated Seria's Room inside the character's own town.
 	if own, ok := s.findTownSeriaRoom(cur.Town); ok {
 		if cand, ok := s.buildSeriaPosition(level, cur, own, fallbackSpawn, owner...); ok {
-			if !own.SeriaReturnWarp && own.Town != 10 && own.Town != 90 {
+			if !own.SeriaReturnWarp && !isSpecialChannelTown(own.Town) {
 				cand.LastSeria = &storage.WorldSeriaAnchor{Town: own.Town, Area: own.Area}
 			} else if own.SeriaReturnWarp && cand.Return != nil && isClientSeriaWarpTown(cand.Return.Town) {
 				cand.LastSeria = &storage.WorldSeriaAnchor{Town: own.Town, Area: own.Area, Return: cloneWorldReturn(cand.Return)}
@@ -498,7 +506,7 @@ func (s *Service) SeriaRoomEntry(level byte, cur, fallbackSpawn storage.WorldPos
 }
 
 func (s *Service) isExcludedPreTown(town uint32) bool {
-	if town == 10 || town == 90 || isDungeonAndLifeTown(town) {
+	if isSpecialChannelTown(town) || isDungeonAndLifeTown(town) {
 		return true
 	}
 	return s != nil && s.Catalog.ExcludedPreTowns != nil && s.Catalog.ExcludedPreTowns[town]
@@ -639,7 +647,7 @@ func (s *Service) updateLastSeriaOnArrival(level byte, old, next storage.WorldPo
 					Return: cloneWorldReturn(next.Return),
 				}
 			}
-		} else if dest.Town != 10 && dest.Town != 90 {
+		} else if !isSpecialChannelTown(dest.Town) {
 			next.LastSeria = &storage.WorldSeriaAnchor{Town: dest.Town, Area: dest.Area}
 		}
 		return next

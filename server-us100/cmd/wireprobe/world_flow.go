@@ -14,6 +14,7 @@ import (
 	"dfolan/internal/world"
 	"encoding/json"
 	"errors"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,7 @@ type worldSession struct {
 	titleBook                 *catalog.TitleBookCatalog
 	expertJob                 *catalog.ExpertJobCatalog
 	monsterCollection         *catalog.MonsterCollectionCatalog
+	epicPiece                 *catalog.EpicPieceCatalog
 	mcRand                    func(int) int
 	progression               *character.ProgressionService
 	loot                      *loot.Service
@@ -133,6 +135,7 @@ type worldSession struct {
 	pendingGuildPromote       string
 
 	hub            *worldHub
+	conn           net.Conn
 	pushPacket     func(kind byte, id uint16, payload []byte) error
 	localIP        [4]byte
 	remoteIP       [4]byte
@@ -243,8 +246,71 @@ func (w *worldSession) arenaSpawnPosition() storage.WorldPosition {
 	return storage.WorldPosition{Town: 10, Area: 1, X: 809, Y: 413}
 }
 
+func specialChannelTownID(chType uint32) (uint32, bool) {
+	switch chType {
+	case 70:
+		return 90, true // Avatar Market
+	case 50:
+		return 59, true // Prey Raid
+	case 63:
+		return 60, true // Oculus (Ashy Graveyard)
+	case 67:
+		return 83, true // Siroco Raid
+	case 72:
+		return 92, true // Mountain of Exile (Chantri)
+	case 73:
+		return 85, true // Black Purgatory
+	case 76, 78:
+		return 98, true // Ozma Raid / Guide
+	case 80:
+		return 141, true // Noblesse Code
+	case 81:
+		return 146, true // Ispins Legion
+	case 82, 83:
+		return 152, true // Bakal Raid / Pre-Bakal
+	}
+	if isPvPChannelType(chType) {
+		return 10, true // Arena Lobby
+	}
+	return 0, false
+}
+
+func isEphemeralTownID(town uint32) bool {
+	switch town {
+	case 10, 59, 60, 83, 85, 90, 92, 98, 136, 141, 146, 150, 152, 161:
+		return true
+	}
+	return false
+}
+
+func (w *worldSession) specialTownSpawnPosition(townID uint32) storage.WorldPosition {
+	if w != nil && w.service != nil {
+		for _, area := range []uint32{1, 0} {
+			if a, ok := w.service.Catalog.Areas[catalog.AreaKey(townID, area)]; ok {
+				for _, r := range a.Walkable {
+					if r[2] > 0 && r[3] > 0 {
+						cx := r[0] + r[2]/2
+						cy := r[1] + r[3]/2
+						if cx >= 0 && cy >= 0 && cx <= 65535 && cy <= 65535 {
+							return storage.WorldPosition{Town: townID, Area: area, X: uint16(cx), Y: uint16(cy)}
+						}
+					}
+				}
+				return storage.WorldPosition{Town: townID, Area: area, X: 600, Y: 320}
+			}
+		}
+	}
+	return storage.WorldPosition{Town: townID, Area: 1, X: 600, Y: 320}
+}
+
 func (w *worldSession) isEphemeralTownPosition(town uint32) bool {
-	return w != nil && (w.channelType == 70 || town == 90 || isPvPChannelType(w.channelType) || town == 10 || town == 136 || town == 150)
+	if w == nil {
+		return false
+	}
+	if _, ok := specialChannelTownID(w.channelType); ok {
+		return true
+	}
+	return isEphemeralTownID(town)
 }
 
 func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition) error {
@@ -274,9 +340,12 @@ func (w *worldSession) enter(role storage.Character, spawn storage.WorldPosition
 		// Override to Arena Lobby (Town 10) in memory only so normal-channel
 		// persisted coordinates are never clobbered.
 		saved.Position = w.arenaSpawnPosition()
-	} else if saved.Position.Town == 90 || saved.Position.Town == 10 || saved.Position.Town == 136 || saved.Position.Town == 150 {
-		// Recover automatically if a character ever had ephemeral towns (Avatar Market 90,
-		// Arena Lobby 10, Homestead 136, Exchange Area 150) persisted.
+	} else if specialTown, ok := specialChannelTownID(w.channelType); ok {
+		// Override to special/raid channel town in memory only so normal-channel
+		// persisted coordinates are never clobbered.
+		saved.Position = w.specialTownSpawnPosition(specialTown)
+	} else if isEphemeralTownID(saved.Position.Town) {
+		// Recover automatically if a character ever had an ephemeral special/raid/arena/homestead town persisted.
 		if healed, saveErr := w.service.Store.SaveWorld(ctx, w.account, role.ID, saved, spawn); saveErr == nil {
 			saved = healed
 		} else {

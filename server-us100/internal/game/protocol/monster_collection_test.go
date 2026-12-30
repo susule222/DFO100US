@@ -45,6 +45,53 @@ func TestMonsterCollectionCommandDecoders(t *testing.T) {
 	if _, _, err := DecodeMonsterCollectionGroupReward(raw2023[:4]); err == nil {
 		t.Fatal("expected short CMD 2023 error")
 	}
+
+	// 16-byte cipher-block zero-padded payloads (US224 live wire format)
+	pad2021 := append(append([]byte(nil), raw2021...), 0, 0, 0)
+	if req, err := DecodeMonsterCollectionConversion(pad2021); err != nil || req.Count != 5 {
+		t.Fatalf("padded CMD 2021 failed: req=%+v err=%v", req, err)
+	}
+	pad2022 := make([]byte, 16)
+	copy(pad2022, raw2022)
+	if collNo, err := DecodeMonsterCollectionUpgrade(pad2022); err != nil || collNo != 166 {
+		t.Fatalf("padded CMD 2022 failed: collNo=%d err=%v", collNo, err)
+	}
+	pad2023 := make([]byte, 16)
+	copy(pad2023, raw2023)
+	if gno, ridx, err := DecodeMonsterCollectionGroupReward(pad2023); err != nil || gno != 13 || ridx != 2 {
+		t.Fatalf("padded CMD 2023 failed: gno=%d ridx=%d err=%v", gno, ridx, err)
+	}
+	badPad := make([]byte, 16)
+	copy(badPad, raw2022)
+	badPad[15] = 0x7f
+	if _, err := DecodeMonsterCollectionUpgrade(badPad); err == nil {
+		t.Fatal("expected non-zero tail pad rejection on CMD 2022")
+	}
+
+	// CMD 780 (Epic Dictionary Craft: u32 epicID + optional zero pad)
+	raw780 := make([]byte, 4)
+	binary.LittleEndian.PutUint32(raw780, 450004)
+	if er, err := DecodeEpicDictionaryCraft(raw780); err != nil || er.EpicID != 450004 {
+		t.Fatalf("DecodeEpicDictionaryCraft exact failed: %+v err=%v", er, err)
+	}
+	pad780 := make([]byte, 16)
+	copy(pad780, raw780)
+	if er, err := DecodeEpicDictionaryCraft(pad780); err != nil || er.EpicID != 450004 {
+		t.Fatalf("DecodeEpicDictionaryCraft padded failed: %+v err=%v", er, err)
+	}
+	if _, err := DecodeEpicDictionaryCraft(make([]byte, 16)); err == nil {
+		t.Fatal("expected zero epicID rejection on CMD 780")
+	}
+	badPad780 := append(append([]byte(nil), raw780...), 1)
+	if _, err := DecodeEpicDictionaryCraft(badPad780); err == nil {
+		t.Fatal("expected non-zero pad rejection on CMD 780")
+	}
+	if ack := EpicDictionaryCraftAck(true); len(ack) != 1 || ack[0] != 1 {
+		t.Fatalf("EpicDictionaryCraftAck(true) = %x", ack)
+	}
+	if ack := EpicDictionaryCraftAck(false); len(ack) != 1 || ack[0] != 0 {
+		t.Fatalf("EpicDictionaryCraftAck(false) = %x", ack)
+	}
 }
 
 func TestMonsterCollectionNotiEncoders(t *testing.T) {

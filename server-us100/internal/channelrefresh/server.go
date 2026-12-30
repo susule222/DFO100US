@@ -150,6 +150,10 @@ func (c Config) DirectoryWithEndpoints(endpoints map[uint32]string, fallback str
 }
 
 func (c Config) DirectoryWithEndpointsForHost(endpoints map[uint32]string, fallback, advertiseHost string) ([]byte, error) {
+	return c.DirectoryWithEndpointsAndCounts(endpoints, fallback, advertiseHost, nil)
+}
+
+func (c Config) DirectoryWithEndpointsAndCounts(endpoints map[uint32]string, fallback, advertiseHost string, countFn func(uint32) uint32) ([]byte, error) {
 	if advertiseHost == "" {
 		advertiseHost = c.Advertise
 	}
@@ -177,11 +181,18 @@ func (c Config) DirectoryWithEndpointsForHost(endpoints map[uint32]string, fallb
 		} else if fallback == "" {
 			return nil, fmt.Errorf("missing endpoint for channel %d", ch.ID)
 		}
+		users := uint32(1)
+		if countFn != nil {
+			users = countFn(ch.ID)
+			if users > c.MaxUsers {
+				users = c.MaxUsers
+			}
+		}
 		// Current1451fa5e0 extracts decimal digits from this field to obtain
 		// the channel ID; the friendly label lives in the script's channel row.
 		b = appendFixed(b, fmt.Sprintf("#%d", ch.ID), 20)
 		b = binary.LittleEndian.AppendUint32(b, c.MaxUsers)
-		b = binary.LittleEndian.AppendUint32(b, 1)
+		b = binary.LittleEndian.AppendUint32(b, users)
 		b = appendFixed(b, h, 16)
 		b = binary.LittleEndian.AppendUint32(b, port)
 	}
@@ -222,7 +233,11 @@ func Serve(c Config, gameAddress string, event func(map[string]any)) (net.Listen
 }
 
 func ServeWithEndpoints(c Config, endpoints map[uint32]string, fallback string, event func(map[string]any)) (net.Listener, error) {
-	defaultDir, e := c.DirectoryWithEndpoints(endpoints, fallback)
+	return ServeWithEndpointsAndCounts(c, endpoints, fallback, nil, event)
+}
+
+func ServeWithEndpointsAndCounts(c Config, endpoints map[uint32]string, fallback string, countFn func(uint32) uint32, event func(map[string]any)) (net.Listener, error) {
+	defaultDir, e := c.DirectoryWithEndpointsAndCounts(endpoints, fallback, c.Advertise, countFn)
 	if e != nil {
 		return nil, e
 	}
@@ -242,16 +257,17 @@ func ServeWithEndpoints(c Config, endpoints map[uint32]string, fallback string, 
 				defer conn.Close()
 				start := time.Now()
 				dir := defaultDir
-				// When game endpoints are bound to 0.0.0.0 and no explicit Advertise IP
-				// is pinned, advertise the interface IP this client actually connected to
-				// (e.g. 127.0.0.1 for local play, 192.168.x.x for LAN peers).
-				if c.Advertise == "" {
+				adv := c.Advertise
+				if adv == "" {
 					if ta, ok := conn.LocalAddr().(*net.TCPAddr); ok {
 						if v4 := ta.IP.To4(); v4 != nil && !v4.IsUnspecified() {
-							if custom, err := c.DirectoryWithEndpointsForHost(endpoints, fallback, v4.String()); err == nil {
-								dir = custom
-							}
+							adv = v4.String()
 						}
+					}
+				}
+				if countFn != nil || (c.Advertise == "" && adv != "") {
+					if custom, err := c.DirectoryWithEndpointsAndCounts(endpoints, fallback, adv, countFn); err == nil {
+						dir = custom
 					}
 				}
 				e := handle(conn, script, dir)

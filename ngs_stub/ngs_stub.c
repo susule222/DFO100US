@@ -4609,6 +4609,87 @@ static void patch_pvp_allow_all_jobs(void)
     }
 }
 
+// Guard NULL pointer dereference inside CommunityWindowVer2 Combobox_Group
+// lookup (0x14227C6FA -> 0x1400FB6F0 -> 0x1400FB763) when opening
+// UI/Community/friends_requestlist_request.xui before group strings are initialized.
+static void patch_community_group_null_guard(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    static const DWORD site_rva = 0x227C6FA;
+    static const BYTE site_expected[19] = {
+        0x48, 0x8B, 0xD5,                         // mov rdx, rbp
+        0x48, 0x8B, 0xCE,                         // mov rcx, rsi
+        0xE8, 0xEB, 0xEF, 0xE7, 0xFD,             // call 0x1400FB6F0
+        0xC7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00 // mov dword ptr [rsp+0x20], 1
+    };
+    if (!is_rva_in_exe_image(exe, site_rva, sizeof(site_expected)) ||
+        !is_rva_in_exe_image(exe, 0xFB6F0, 4) ||
+        !is_rva_in_exe_image(exe, 0x227C70D, 4)) {
+        return;
+    }
+    BYTE *site = (BYTE *)exe + site_rva;
+    if (memcmp(site, site_expected, sizeof(site_expected)) != 0) {
+        if (g_log != NULL) {
+            EnterCriticalSection(&g_cs);
+            fprintf(g_log, "community-group-null-guard: pattern mismatch at 0x%lX\n", (unsigned long)site_rva);
+            fflush(g_log);
+            LeaveCriticalSection(&g_cs);
+        }
+        return;
+    }
+    BYTE *stub = (BYTE *)VirtualAlloc(NULL, 128, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (stub == NULL) {
+        return;
+    }
+    memset(stub, 0, 128);
+    // Static empty UTF-16LE string at stub + 96 (4 zero bytes).
+    BYTE *empty_wstr = stub + 96;
+    int k = 0;
+    stub[k++] = 0x48; stub[k++] = 0x85; stub[k++] = 0xED; // test rbp, rbp
+    stub[k++] = 0x75; stub[k++] = 0x07;                   // jne +7
+    stub[k++] = 0x48; stub[k++] = 0x8D; stub[k++] = 0x2D; // lea rbp, [rip + rel32]
+    LONG rel = (LONG)(empty_wstr - (stub + k + 4));
+    memcpy(stub + k, &rel, 4); k += 4;
+    stub[k++] = 0x48; stub[k++] = 0x8B; stub[k++] = 0xD5; // mov rdx, rbp
+    stub[k++] = 0x48; stub[k++] = 0x8B; stub[k++] = 0xCE; // mov rcx, rsi
+    stub[k++] = 0x48; stub[k++] = 0xB8;                   // mov rax, std::wstring ctor
+    void *ctor = (void *)((BYTE *)exe + 0xFB6F0);
+    memcpy(stub + k, &ctor, 8); k += 8;
+    stub[k++] = 0xFF; stub[k++] = 0xD0;                   // call rax
+    // mov dword ptr [rsp+0x20], 1
+    static const BYTE set_flag[8] = { 0xC7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00 };
+    memcpy(stub + k, set_flag, sizeof(set_flag)); k += (int)sizeof(set_flag);
+    stub[k++] = 0xFF; stub[k++] = 0x25;                   // jmp qword ptr [rip + 0]
+    memset(stub + k, 0, 4); k += 4;
+    void *ret_addr = (void *)((BYTE *)exe + 0x227C70D);
+    memcpy(stub + k, &ret_addr, 8); k += 8;
+
+    DWORD old = 0;
+    if (VirtualProtect(stub, 128, PAGE_EXECUTE_READ, &old) &&
+        VirtualProtect(site, sizeof(site_expected), PAGE_EXECUTE_READWRITE, &old)) {
+        site[0] = 0x49; site[1] = 0xBB; // mov r11, stub
+        memcpy(site + 2, &stub, 8);
+        site[10] = 0x41; site[11] = 0xFF; site[12] = 0xE3; // jmp r11
+        for (size_t i = 13; i < sizeof(site_expected); i++) {
+            site[i] = 0x90;
+        }
+        VirtualProtect(site, sizeof(site_expected), old, &old);
+        FlushInstructionCache(GetCurrentProcess(), stub, 128);
+        FlushInstructionCache(GetCurrentProcess(), site, sizeof(site_expected));
+        if (g_log != NULL) {
+            EnterCriticalSection(&g_cs);
+            fprintf(g_log, "community-group-null-guard: patched 0x227C6FA -> %p\n", (void *)stub);
+            fflush(g_log);
+            LeaveCriticalSection(&g_cs);
+        }
+    } else {
+        VirtualFree(stub, 0, MEM_RELEASE);
+    }
+}
+
 static void patch_game_startup_checks(int fast_channel_select, int skip_server_select, int ime_fix)
 {
     // US100 NGS 初始化成功判定：0x4EC40B7 的 je 0x4EC40E1 -> jmp，
@@ -4624,6 +4705,7 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_equip_sell_price_fallback();
     patch_weapon_auto_unequip_guard();
     patch_partset_null_guard();
+    patch_community_group_null_guard();
     patch_crash_diagnostics();
     patch_channel_utf8_mb2wc();
     patch_global_hp_hooks();

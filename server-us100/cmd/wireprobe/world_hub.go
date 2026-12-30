@@ -294,14 +294,36 @@ func (h *worldHub) allocPartyIDLocked() uint16 {
 
 // Register adds w to the hub with a guaranteed unique active WireID in 1..19999.
 // If w was already registered, its previous slot is replaced cleanly.
+// Any stale session belonging to the same account or character on another channel
+// socket is evicted and closed to prevent dual-live race conditions on channel switch.
 func (h *worldHub) Register(w *worldSession) uint16 {
 	if h == nil || w == nil || w.role.ID == 0 {
 		return 0
 	}
+	var stale []*worldSession
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	for other, oldID := range h.bySession {
+		if other == nil || other == w {
+			continue
+		}
+		if (w.account > 0 && other.account == w.account) || other.role.ID == w.role.ID {
+			delete(h.bySession, other)
+			if h.byActor[oldID] == other {
+				delete(h.byActor, oldID)
+			}
+			delete(h.pendingInvites, oldID)
+			stale = append(stale, other)
+		}
+	}
 	if old, ok := h.bySession[w]; ok {
 		if old == w.role.WireID && h.byActor[old] == w {
+			h.mu.Unlock()
+			for _, other := range stale {
+				globalArenaRooms().LeaveSession(other)
+				if other.conn != nil {
+					_ = other.conn.Close()
+				}
+			}
 			return old
 		}
 		delete(h.byActor, old)
@@ -312,7 +334,30 @@ func (h *worldHub) Register(w *worldSession) uint16 {
 	w.hub = h
 	h.byActor[assigned] = w
 	h.bySession[w] = assigned
+	h.mu.Unlock()
+	for _, other := range stale {
+		globalArenaRooms().LeaveSession(other)
+		if other.conn != nil {
+			_ = other.conn.Close()
+		}
+	}
 	return assigned
+}
+
+// ChannelUserCount returns the live number of online characters connected to channelID.
+func (h *worldHub) ChannelUserCount(channelID uint32) uint32 {
+	if h == nil || channelID == 0 {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var n uint32
+	for s := range h.bySession {
+		if s != nil && s.role.ID > 0 && uint32(s.channelCtx[1]) == channelID {
+			n++
+		}
+	}
+	return n
 }
 
 func (h *worldHub) LookupByActor(actor uint16) *worldSession {
@@ -696,6 +741,10 @@ func (h *worldHub) BroadcastTownPacket(exclude *worldSession, ch [2]byte, townID
 func (h *worldHub) Unregister(w *worldSession) {
 	if h == nil || w == nil {
 		return
+	}
+	globalArenaRooms().LeaveSession(w)
+	if w.role.ID > 0 {
+		globalRaidLobby().leave(w.role.ID)
 	}
 	var (
 		actorID    uint16

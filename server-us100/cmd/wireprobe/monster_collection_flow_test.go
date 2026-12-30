@@ -190,12 +190,12 @@ func TestMonsterCollectionRefineAndDecomposeFlow(t *testing.T) {
 		t.Fatalf("wrong order: first=%d second=%d", pkts[0].ID, pkts[1].ID)
 	}
 	last := pkts[len(pkts)-1]
-	if last.ID != protocol.CmdMonsterCollectionConversion || len(last.Payload) != 2 || last.Payload[0] != 1 || last.Payload[1] != protocol.MonsterConvResultRefineSingle {
+	if last.ID != protocol.CmdMonsterCollectionConversion || len(last.Payload) != 2 || last.Payload[0] != 1 || last.Payload[1] != protocol.MonsterConvResultBonus {
 		t.Fatalf("unexpected conv ACK: id=%d payload=%x", last.ID, last.Payload)
 	}
-	// Verify NOTI 2211 reason=1, piece=#2, delta=1, trailing u32=0 (len = 4+15+4 = 23).
+	// Verify NOTI 2211 reason=1, piece=#2, delta=1, trailing u32=1 (bonus box count, len = 4+15+4 = 23).
 	p2211 := pkts[0].Payload
-	if len(p2211) != 23 || binary.LittleEndian.Uint32(p2211[8:12]) != 2 || binary.LittleEndian.Uint32(p2211[12:16]) != 1 || p2211[16] != protocol.MonsterPieceReasonRefine {
+	if len(p2211) != 23 || binary.LittleEndian.Uint32(p2211[8:12]) != 2 || binary.LittleEndian.Uint32(p2211[12:16]) != 1 || p2211[16] != protocol.MonsterPieceReasonRefine || binary.LittleEndian.Uint32(p2211[19:23]) != 1 {
 		t.Fatalf("unexpected NOTI 2211 payload: %x", p2211)
 	}
 
@@ -442,5 +442,122 @@ func TestMonsterCollectionRequestScopeDisguiseAndMPPeerKill(t *testing.T) {
 	}
 	if peerTotal != 2 {
 		t.Fatalf("expected peer to earn 2 boss pieces, got %d (%v)", peerTotal, peerRec.Pieces)
+	}
+}
+
+func TestMonsterCollectionPaddedFramesBonusAndConsume44(t *testing.T) {
+	w, cat, store := setupMCTestSession(t)
+	ctx := context.Background()
+
+	// 1. Disguise stackable type resolves to PVF [disguise] (or [waste] fallback).
+	if got := stackableSlotType(w.loot.Catalog, 10332015); got != "[disguise]" && got != "[waste]" {
+		t.Fatalf("stackableSlotType(10332015) = %q, want [disguise] or [waste]", got)
+	}
+
+	// 2. Padded 16-byte CMD 2022 upgrades a 10/10 monster.
+	coll, ok := cat.CollectionByNo(2)
+	if !ok {
+		t.Fatal("missing collection 2")
+	}
+	req0, ok := coll.GradeReq(0)
+	if !ok {
+		t.Fatal("missing grade 0 req for collection 2")
+	}
+	_, err := store.MutateMonsterCollection(ctx, w.account, func(r *storage.MonsterCollectionRecord) error {
+		r.Pieces[req0.PieceNo] = req0.RequiredCount + 100
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad2022 := make([]byte, 16)
+	binary.LittleEndian.PutUint32(pad2022[0:4], 2)
+	pkts, err := w.handleMonsterCollectionCommand(ctx, protocol.CmdMonsterCollectionUpgrade, pad2022)
+	if err != nil {
+		t.Fatalf("padded CMD 2022 failed: %v", err)
+	}
+	if len(pkts) != 2 || pkts[1].ID != protocol.CmdMonsterCollectionUpgrade || pkts[1].Payload[0] != 1 {
+		t.Fatalf("unexpected padded CMD 2022 pkts: %+v", pkts)
+	}
+
+	// 3. Padded 16-byte CMD 2021 multi-refine reports bonusCount > 0 and convResult == 4 when bonus triggers.
+	piece1, ok := cat.PieceByNo(req0.PieceNo)
+	if !ok || piece1.RefineCost == 0 || len(piece1.RefineRewardItems) == 0 {
+		t.Fatalf("unexpected piece1: %+v", piece1)
+	}
+	w.mcRand = func(int) int { return 0 } // always trigger 20% bonus
+	pad2021 := make([]byte, 16)
+	copy(pad2021, makeConvPayload(protocol.MonsterCollectionModeRefine, 2, piece1.No, 3))
+	refPkts, err := w.handleMonsterCollectionCommand(ctx, protocol.CmdMonsterCollectionConversion, pad2021)
+	if err != nil {
+		t.Fatalf("padded CMD 2021 multi-refine failed: %v", err)
+	}
+	if refPkts[0].ID != protocol.NotiMonsterCollectionPieceUpdate {
+		t.Fatalf("expected NOTI 2211 first, got %+v", refPkts[0])
+	}
+	body2211 := refPkts[0].Payload
+	if gotBonus := binary.LittleEndian.Uint32(body2211[len(body2211)-4:]); gotBonus != 3 {
+		t.Fatalf("NOTI 2211 bonusCount=%d want 3", gotBonus)
+	}
+	last := refPkts[len(refPkts)-1]
+	if last.ID != protocol.CmdMonsterCollectionConversion || len(last.Payload) != 2 || last.Payload[0] != 1 || last.Payload[1] != protocol.MonsterConvResultBonus {
+		t.Fatalf("expected ACK 2021 with bonus result 4, got %+v", last)
+	}
+
+	// 4. CMD 44 consuming a Monster Collection linked stackable (10329653) removes 1 and emits NOTI 2208.
+	bag, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bag.Items = append(bag.Items, inventory.BagItem{Slot: 66, Template: 10329653, Amount: 2})
+	w.role.State, err = inventory.SaveBag(w.role.State, bag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Persist updated bag to DB so CommitCharacterEvent sees slot 66.
+	w.role, _, err = store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, "seed-mc-44", "test-v1", func(c storage.Character) (json.RawMessage, json.RawMessage, error) {
+		return w.role.State, json.RawMessage(`{"ok":true}`), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	useReq := make([]byte, 16)
+	binary.LittleEndian.PutUint16(useReq[0:2], 66)
+	useReq[2] = 0
+	binary.LittleEndian.PutUint32(useReq[7:11], 10329653)
+	usePkts, err := w.useStackable(useReq, []byte("mc-use-44-frame-1"))
+	if err != nil {
+		t.Fatalf("CMD 44 MC stackable use failed: %v", err)
+	}
+	has2208 := false
+	for _, p := range usePkts {
+		if p.ID == protocol.NotiMonsterCollectionUpdate {
+			has2208 = true
+		}
+	}
+	if !has2208 {
+		t.Fatalf("expected NOTI 2208 after CMD 44 MC stackable use, got %+v", usePkts)
+	}
+	afterBag, err := inventory.ReadBag(w.role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundSlot66 := false
+	for _, it := range afterBag.Items {
+		if it.Slot == 66 && it.Template == 10329653 && it.Amount == 1 {
+			foundSlot66 = true
+		}
+	}
+	if !foundSlot66 {
+		t.Fatalf("expected remaining amount 1 for 10329653 at slot 66, got %+v", afterBag.Items)
+	}
+	foundBonus3 := false
+	for _, it := range afterBag.Items {
+		if it.Template == 10330664 && it.Amount == 3 {
+			foundBonus3 = true
+		}
+	}
+	if !foundBonus3 {
+		t.Fatalf("expected 3 bonus refine boxes 10330664 in bag, got %+v", afterBag.Items)
 	}
 }

@@ -8,23 +8,25 @@ import (
 // US100 v2.24.0.124 Arena / PvP / APC AI Duel CMD packet IDs verified from
 // DFO_unpacked.exe enum table (0x140038900..0x140042480).
 const (
-	CmdMakePvPRoom               uint16 = 50   // ENUM_CMDPACKET_MAKE_PVP_ROOM
-	CmdEnterPvPRoom              uint16 = 51   // ENUM_CMDPACKET_ENTER_PVP_ROOM
-	CmdSetPvPSeatState           uint16 = 52   // ENUM_CMDPACKET_SET_PVP_SEAT_STATE
-	CmdSetPvPReadyState          uint16 = 53   // ENUM_CMDPACKET_SET_PVP_READY_STATE
-	CmdSetPvPTeamMode            uint16 = 54   // ENUM_CMDPACKET_SET_PVP_TEAM_MODE
-	CmdDiePvPCharacter           uint16 = 55   // ENUM_CMDPACKET_DIE_PVP_CHARACTER
-	CmdPvPTimeOut                uint16 = 56   // ENUM_CMDPACKET_PVP_TIME_OUT
-	CmdEndPvPResult              uint16 = 57   // ENUM_CMDPACKET_END_PVP_RESULT
-	CmdResPvPRank                uint16 = 58   // ENUM_CMDPACKET_RES_PVP_RANK
-	CmdSetPvPMapIndex            uint16 = 59   // ENUM_CMDPACKET_SET_PVP_MAP_INDEX
-	CmdPvPHeartBeat              uint16 = 110  // ENUM_CMDPACKET_PVP_HEART_BEAT
-	CmdPvPRequestFight           uint16 = 112  // ENUM_CMDPACKET_PVP_REQUEST_FIGHT
-	CmdPvPChannelInfo            uint16 = 195  // ENUM_CMDPACKET_PVP_CHANNEL_INFO
-	CmdRequestMatch              uint16 = 196  // ENUM_CMDPACKET_REQUEST_MATCH
+	CmdMakePvPRoom                     uint16 = 50   // ENUM_CMDPACKET_MAKE_PVP_ROOM
+	CmdEnterPvPRoom                    uint16 = 51   // ENUM_CMDPACKET_ENTER_PVP_ROOM
+	CmdSetPvPSeatState                 uint16 = 52   // ENUM_CMDPACKET_SET_PVP_SEAT_STATE
+	CmdSetPvPReadyState                uint16 = 53   // ENUM_CMDPACKET_SET_PVP_READY_STATE
+	CmdSetPvPTeamMode                  uint16 = 54   // ENUM_CMDPACKET_SET_PVP_TEAM_MODE
+	CmdDiePvPCharacter                 uint16 = 55   // ENUM_CMDPACKET_DIE_PVP_CHARACTER
+	CmdPvPTimeOut                      uint16 = 56   // ENUM_CMDPACKET_PVP_TIME_OUT
+	CmdEndPvPResult                    uint16 = 57   // ENUM_CMDPACKET_END_PVP_RESULT
+	CmdResPvPRank                      uint16 = 58   // ENUM_CMDPACKET_RES_PVP_RANK
+	CmdSetPvPMapIndex                  uint16 = 59   // ENUM_CMDPACKET_SET_PVP_MAP_INDEX
+	CmdPvPHeartBeat                    uint16 = 110  // ENUM_CMDPACKET_PVP_HEART_BEAT
+	CmdPvPRequestFight                 uint16 = 112  // ENUM_CMDPACKET_PVP_REQUEST_FIGHT
+	CmdPvPChannelInfo                  uint16 = 195  // ENUM_CMDPACKET_PVP_CHANNEL_INFO
+	CmdRequestMatch                    uint16 = 196  // ENUM_CMDPACKET_REQUEST_MATCH
 	CmdCompleteLoadPvP                 uint16 = 298  // ENUM_CMDPACKET_COMPLETE_LOAD_PVP
 	CmdConnectP2PPvP                   uint16 = 299  // ENUM_CMDPACKET_CONNECT_P2P_PVP
 	CmdIntegrateMatchPvPScore          uint16 = 374  // ENUM_CMDPACKET_INTEGRATE_MATCH_PVP_SCORE (0x1432d6e42 / ACK 0x144e52810)
+	CmdFairPvPScore                    uint16 = 375  // ENUM_CMDPACKET_FAIR_PVP_SCORE (ACK 0x144e52170)
+	CmdExpandEquipSlotFlagUpdate       uint16 = 390  // ENUM_CMDPACKET_EXPAND_EQUIPSLOT_FLAG_UPDATE (ACK 0x14348bde0)
 	CmdRequestIntegratedMatching       uint16 = 512  // ENUM_CMDPACKET_REQUEST_INTEGRATED_MATCHING
 	CmdCancelIntegratedMatching        uint16 = 513  // ENUM_CMDPACKET_CANCEL_INTEGRATED_MATCHING
 	CmdMatchingDungeonExit             uint16 = 514  // ENUM_CMDPACKET_MATCHING_DUNGEON_EXIT
@@ -33,19 +35,20 @@ const (
 	CmdIntegrateMatchingDirectComplete uint16 = 562  // ENUM_CMDPACKET_INTEGRATE_MATCHING_DIRECT_COMPLETE
 	CmdIntegrateMatchingModeChange     uint16 = 563  // ENUM_CMDPACKET_INTEGRATED_MATCHING_MODE_CHANGE
 	CmdIntegrateMatchingUserCnt        uint16 = 564  // ENUM_CMDPACKET_INTEGRATE_MATCHING_USER_COUNT
+	CmdPvPDailyWinCount                uint16 = 616  // ENUM_CMDPACKET_PVP_DAILY_WIN_COUNT (ACK 0x14348dfd0)
 	CmdPvPRoomForSimulation            uint16 = 635  // ENUM_CMDPACKET_PVP_ROOM_FOR_SIMULATION
 	CmdPvPSeasonReward                 uint16 = 667  // ENUM_CMDPACKET_PVP_SEASON_REWARD
 	CmdCheckPvPPrivateChar             uint16 = 864  // ENUM_CMDPACKET_CHECK_PVP_PRIVATE_CHARACTER
 	CmdPvPMissionArcadeMode            uint16 = 873  // ENUM_CMDPACKET_PVP_MISSION_ARCADE_MODE
 	CmdSetPvPUserState                 uint16 = 875  // ENUM_CMDPACKET_SET_PVP_USER_STATE
-	CmdArcadePvPDataCopy         uint16 = 1260 // ENUM_CMDPACKET_ARCADE_PVP_DATA_COPY
-	CmdAPCPvPStart               uint16 = 1262 // ENUM_CMDPACKET_APC_PVP_START
-	CmdAPCPvPDie                 uint16 = 1263 // ENUM_CMDPACKET_APC_PVP_DIE
-	CmdAPCPvPTimeOut             uint16 = 1264 // ENUM_CMDPACKET_APC_PVP_TIME_OUT
-	CmdUsagePvPFatigue           uint16 = 1265 // ENUM_CMDPACKET_USAGE_PVP_FATIGUE
-	CmdPvPFatigueReward          uint16 = 1266 // ENUM_CMDPACKET_PVP_FATIGUE_REWARD
-	CmdChangePvPPrivateToNormal  uint16 = 1267 // ENUM_CMDPACKET_CHANGE_PVP_PRIVATE_TO_NOMAL
-	CmdArcadeModePvPRoundInfo    uint16 = 1279 // ENUM_CMDPACKET_ARCADEMODE_PVP_ROUND_INFO
+	CmdArcadePvPDataCopy               uint16 = 1260 // ENUM_CMDPACKET_ARCADE_PVP_DATA_COPY
+	CmdAPCPvPStart                     uint16 = 1262 // ENUM_CMDPACKET_APC_PVP_START
+	CmdAPCPvPDie                       uint16 = 1263 // ENUM_CMDPACKET_APC_PVP_DIE
+	CmdAPCPvPTimeOut                   uint16 = 1264 // ENUM_CMDPACKET_APC_PVP_TIME_OUT
+	CmdUsagePvPFatigue                 uint16 = 1265 // ENUM_CMDPACKET_USAGE_PVP_FATIGUE
+	CmdPvPFatigueReward                uint16 = 1266 // ENUM_CMDPACKET_PVP_FATIGUE_REWARD
+	CmdChangePvPPrivateToNormal        uint16 = 1267 // ENUM_CMDPACKET_CHANGE_PVP_PRIVATE_TO_NOMAL
+	CmdArcadeModePvPRoundInfo          uint16 = 1279 // ENUM_CMDPACKET_ARCADEMODE_PVP_ROUND_INFO
 )
 
 // US100 v2.24.0.124 Arena / PvP / APC AI Duel NOTI packet IDs verified from
@@ -223,14 +226,16 @@ func EncodePvPRoomStateNoti(roomID uint16, state, maxUsers byte, mapIndex uint16
 }
 
 // EncodeStartPvPNoti encodes NOTI 45 (0x14350f330..0x14350f583):
-//   b[0] = chosen map slot index ([roomInfo+0x90])
-//   b[1] = gameMode (room->vtable[0x20])
+//
+//	b[0] = chosen map slot index ([roomInfo+0x90])
+//	b[1] = gameMode (room->vtable[0x20])
 func EncodeStartPvPNoti(chosenMapSlot, gameMode byte) []byte {
 	return []byte{chosenMapSlot, gameMode}
 }
 
 // EncodeEnterPvPRoomAck encodes ACK 51 (0x1434a8a5e..0x1434a8aa8):
-//   u8 1 + 8 * {u8 ready, u8 team} = 17 bytes.
+//
+//	u8 1 + 8 * {u8 ready, u8 team} = 17 bytes.
 func EncodeEnterPvPRoomAck(seats [8][2]byte) []byte {
 	var b [17]byte
 	b[0] = 1
@@ -248,7 +253,8 @@ type PvPSeatUpdate struct {
 }
 
 // EncodePvPSeatStateNoti encodes NOTI 43 (0x143507090):
-//   u16 roomID + u8 teamMode + u8 count + count * {u8 seatIdx, u8 state, u16 actorID}.
+//
+//	u16 roomID + u8 teamMode + u8 count + count * {u8 seatIdx, u8 state, u16 actorID}.
 func EncodePvPSeatStateNoti(roomID uint16, teamMode byte, seats []PvPSeatUpdate) []byte {
 	out := make([]byte, 4, 4+len(seats)*4)
 	binary.LittleEndian.PutUint16(out[0:2], roomID)
@@ -316,7 +322,8 @@ func DecodeIntegrateMatchPvPScoreRequest(body []byte) (uint16, error) {
 }
 
 // EncodeIntegrateMatchPvPScoreAck encodes ACK 374 (0x144e52810..0x144e52a3e):
-//   u8 1 + 68 bytes = 69 bytes total.
+//
+//	u8 1 + 68 bytes = 69 bytes total.
 func EncodeIntegrateMatchPvPScoreAck(targetActor uint16, rec PvPRecord) []byte {
 	var b [69]byte
 	b[0] = 1
@@ -365,7 +372,9 @@ type PvPEndPlayerResult struct {
 }
 
 // EncodeEndPvPNoti encodes NOTI 47 normal branch (0x1434f3760..0x1434f3fd6):
-//   11B header + N*31B player rows + 15B mandatory trailer (extraCount=0).
+//
+//	11B header + N*31B player rows + 15B mandatory trailer (extraCount=0).
+//
 // Header byte 5 and row byte 6 carry PvP Grade (0..22), written into [userInfo+0x314].
 func EncodeEndPvPNoti(winSeat byte, winScore uint32, localGrade byte, localPvPExp uint32, players []PvPEndPlayerResult) []byte {
 	out := make([]byte, 11, 11+len(players)*31+15)
@@ -425,12 +434,13 @@ func PvPGradeFromExp(pvpExp uint32) byte {
 }
 
 // EncodePvPRecordNoti encodes NOTI 48 (0x1435061d0..0x143506611):
-//   b[0:4]   u32 Wins
-//   b[4:8]   u32 Losses
-//   b[8:12]  u32 PvPExp    -> actor->vtable[0x1b68] (SetPvPExp, 0x143d524d0)
-//   b[12]    u8  Grade     -> [userInfo+0x314] (0..22)
-//   b[13:17] u32 RP        -> [userInfo+0x324] (town) / vtable[0x1b88] (arena)
-//   b[17:21] u32 WinStreak -> [userInfo+0x32c]
+//
+//	b[0:4]   u32 Wins
+//	b[4:8]   u32 Losses
+//	b[8:12]  u32 PvPExp    -> actor->vtable[0x1b68] (SetPvPExp, 0x143d524d0)
+//	b[12]    u8  Grade     -> [userInfo+0x314] (0..22)
+//	b[13:17] u32 RP        -> [userInfo+0x324] (town) / vtable[0x1b88] (arena)
+//	b[17:21] u32 WinStreak -> [userInfo+0x32c]
 func EncodePvPRecordNoti(rec PvPRecord) []byte {
 	var b [21]byte
 	binary.LittleEndian.PutUint32(b[0:4], rec.Wins)
@@ -615,4 +625,50 @@ func DecodeArcadeRoundInfoRequest(body []byte) (ArcadeRoundInfoRequest, error) {
 		req.WinFlag = body[12]
 	}
 	return req, nil
+}
+
+// EncodeRequestMatchAck encodes ACK 196 (0x1434bd720): u8 ok + u8 status + u32 roomID = 6 bytes.
+func EncodeRequestMatchAck(status byte, roomID uint32) []byte {
+	var b [6]byte
+	b[0] = 1
+	b[1] = status
+	binary.LittleEndian.PutUint32(b[2:6], roomID)
+	return b[:]
+}
+
+// EncodeFairPvPScoreAck encodes ACK 375 (0x144e52170): 26 bytes.
+func EncodeFairPvPScoreAck(actorID uint16, rec PvPRecord) []byte {
+	var b [26]byte
+	b[0] = 1
+	binary.LittleEndian.PutUint16(b[1:3], actorID)
+	b[3] = 0
+	b[4] = 1
+	b[5] = 0
+	b[6] = 0
+	binary.LittleEndian.PutUint32(b[7:11], rec.Wins)
+	binary.LittleEndian.PutUint32(b[11:15], rec.Losses)
+	b[15] = rec.Grade
+	b[16] = 0
+	b[17] = 0
+	binary.LittleEndian.PutUint32(b[18:22], rec.RP)
+	binary.LittleEndian.PutUint32(b[22:26], rec.PvPExp)
+	return b[:]
+}
+
+// EncodeExpandEquipSlotFlagAck encodes ACK 390 (0x14348bde0): u8 ok + u8 flag = 2 bytes.
+func EncodeExpandEquipSlotFlagAck(flag byte) []byte {
+	return []byte{1, flag}
+}
+
+// EncodePvPDailyWinCountAck encodes ACK 616 (0x14348dfd0): u8 ok + u32 dailyWins = 5 bytes.
+func EncodePvPDailyWinCountAck(dailyWins uint32) []byte {
+	var b [5]byte
+	b[0] = 1
+	binary.LittleEndian.PutUint32(b[1:5], dailyWins)
+	return b[:]
+}
+
+// EncodeChangePvPPrivateToNormalAck encodes ACK 1267 (0x143488aa0): u8 ok + u8 count = 2 bytes.
+func EncodeChangePvPPrivateToNormalAck(count byte) []byte {
+	return []byte{1, count}
 }

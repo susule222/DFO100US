@@ -128,6 +128,7 @@ func (w *worldSession) handleMonsterCollectionConversion(ctx context.Context, st
 		reason      byte
 		convResult  byte
 		bonusBoxID  uint32
+		bonusBoxes  uint32
 		updatedRec  storage.MonsterCollectionRecord
 		valid       bool
 	)
@@ -152,9 +153,15 @@ func (w *worldSession) handleMonsterCollectionConversion(ctx context.Context, st
 			convResult = protocol.MonsterConvResultMulti
 		}
 		if len(piece.RefineRewardItems) > 0 && piece.RefineRewardItems[0] > 0 {
-			// 20% chance on refine to grant the bonus refine reward box (10330664..10330667).
-			if w.mcRandIntn(100) < 20 {
-				bonusBoxID = piece.RefineRewardItems[0]
+			bonusBoxID = piece.RefineRewardItems[0]
+			// 20% chance per refine count to grant the bonus refine reward box (10330664..10330667).
+			for i := uint32(0); i < req.Count; i++ {
+				if w.mcRandIntn(100) < 20 {
+					bonusBoxes++
+				}
+			}
+			if bonusBoxes > 0 {
+				convResult = protocol.MonsterConvResultBonus
 			}
 		}
 		updatedRec, err = store.MutateMonsterCollection(ctx, w.account, func(r *storage.MonsterCollectionRecord) error {
@@ -230,12 +237,12 @@ func (w *worldSession) handleMonsterCollectionConversion(ctx context.Context, st
 	}}
 	snap := storage.CollectionPieceSnapshot(updatedRec, cat, req.CollectionNo)
 	out := []outboundPacket{
-		{"mc_piece_data_updated", 0, protocol.NotiMonsterCollectionPieceUpdate, protocol.MonsterCollectionPieceUpdate(deltas, 0)},
+		{"mc_piece_data_updated", 0, protocol.NotiMonsterCollectionPieceUpdate, protocol.MonsterCollectionPieceUpdate(deltas, bonusBoxes)},
 		{"mc_collection_updated", 0, protocol.NotiMonsterCollectionUpdate, protocol.MonsterCollectionUpdate(snap)},
 	}
-	if bonusBoxID > 0 {
+	if bonusBoxID > 0 && bonusBoxes > 0 {
 		evKey := fmt.Sprintf("mc_refine_bonus:%d:%d:%d", w.account, time.Now().UnixNano(), mcNextEventID())
-		if bonusPkts, berr := w.grantActivityReward(ctx, evKey, "us100-mc-refine-bonus-v1", 0, bonusBoxID, 1, 0, "", 0); berr == nil {
+		if bonusPkts, berr := w.grantActivityReward(ctx, evKey, "us100-mc-refine-bonus-v1", 0, bonusBoxID, bonusBoxes, 0, "", 0); berr == nil {
 			out = append(out, bonusPkts...)
 		}
 	}
@@ -491,7 +498,7 @@ func (w *worldSession) onMonsterCollectionKill(ctx context.Context, entity uint1
 				}
 			}
 			if chosen == nil {
-				chosen = w.pickMCCollection(cat, r, tags)
+				chosen = w.pickMCCollection(cat, r, tags, maxGrade)
 			}
 			if chosen == nil {
 				return nil
@@ -548,10 +555,22 @@ func (w *worldSession) onMonsterCollectionKill(ctx context.Context, entity uint1
 	return out
 }
 
-func (w *worldSession) pickMCCollection(cat *catalog.MonsterCollectionCatalog, rec *storage.MonsterCollectionRecord, tags []string) *catalog.MonsterCollectionEntry {
+func (w *worldSession) pickMCCollection(cat *catalog.MonsterCollectionCatalog, rec *storage.MonsterCollectionRecord, tags []string, maxGrade uint32) *catalog.MonsterCollectionEntry {
 	var unmaxed []*catalog.MonsterCollectionEntry
 	var fallback []*catalog.MonsterCollectionEntry
 	seen := map[uint32]bool{}
+	activeGroups := map[uint32]bool{}
+	hasCollProgress := func(e *catalog.MonsterCollectionEntry) bool {
+		if rec.Grades[e.No] > 0 {
+			return true
+		}
+		for g := uint32(1); g <= 5; g++ {
+			if p, ok := cat.PieceByCollectionGrade(e.No, g); ok && rec.Pieces[p.No] > 0 {
+				return true
+			}
+		}
+		return false
+	}
 	for _, tag := range tags {
 		for _, e := range cat.CollectionsByTag(tag) {
 			if seen[e.No] {
@@ -559,16 +578,33 @@ func (w *worldSession) pickMCCollection(cat *catalog.MonsterCollectionCatalog, r
 			}
 			seen[e.No] = true
 			fallback = append(fallback, e)
-			if rec.Grades[e.No] < e.MaxGrade() {
+			if hasCollProgress(e) {
+				activeGroups[e.GroupNo] = true
+			}
+			capGrade := e.MaxGrade()
+			if maxGrade > 0 && maxGrade < capGrade {
+				capGrade = maxGrade
+			}
+			if rec.Grades[e.No] < capGrade {
 				unmaxed = append(unmaxed, e)
 			}
 		}
 	}
-	if len(unmaxed) > 0 {
-		return unmaxed[w.mcRandIntn(len(unmaxed))]
+	candidates := unmaxed
+	if len(candidates) == 0 {
+		candidates = fallback
 	}
-	if len(fallback) > 0 {
-		return fallback[w.mcRandIntn(len(fallback))]
+	if len(candidates) > 0 {
+		var inProgress []*catalog.MonsterCollectionEntry
+		for _, e := range candidates {
+			if hasCollProgress(e) || activeGroups[e.GroupNo] {
+				inProgress = append(inProgress, e)
+			}
+		}
+		if len(inProgress) > 0 && w.mcRandIntn(100) < 65 {
+			return inProgress[w.mcRandIntn(len(inProgress))]
+		}
+		return candidates[w.mcRandIntn(len(candidates))]
 	}
 	// Final fallback across all collections.
 	all := cat.OrderedCollectionNos()

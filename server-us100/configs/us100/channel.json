@@ -12,7 +12,12 @@
     "[Alfhlyra]": "阿法利亚",
     "[north_myre]": "诺斯玛尔",
     "[elven_guard]": "艾尔文防线",
-    "[AvatarMarket]": "装扮市场"
+    "[AvatarMarket]": "装扮市场",
+    "[oculus]": "洞察之眼",
+    "[MTRangeOfExile]": "流放者山脉",
+    "[black_purgatory]": "黑鸦之境",
+    "[noblesse_code]": "贵族机要",
+    "[Prey_sainthorn]": "普雷攻坚"
   },
   "Dungeons": {
     "[elven_guard]": [
@@ -147,6 +152,62 @@
       "Type": 13,
       "Area": "[none]",
       "SourceValues": [0, 0, 29, 4, 1, 1, 110, 0, 0, 0, 0]
+    },
+    {
+      "ID": 91,
+      "Name": "洞察之眼 1",
+      "Type": 63,
+      "Area": "[oculus]",
+      "SourceValues": [0, 0, 0, 0, 0, 1, 110, 0, 0, 0, 0]
+    },
+    {
+      "ID": 92,
+      "Name": "流放者山脉 1",
+      "Type": 72,
+      "Area": "[MTRangeOfExile]",
+      "SourceValues": [0, 0, 0, 0, 0, 1, 110, 0, 0, 0, 0]
+    },
+    {
+      "ID": 93,
+      "Name": "黑鸦之境 1",
+      "Type": 73,
+      "Area": "[black_purgatory]",
+      "SourceValues": [0, 0, 0, 0, 0, 1, 110, 0, 0, 0, 0]
+    },
+    {
+      "ID": 94,
+      "Name": "贵族机要 1",
+      "Type": 80,
+      "Area": "[noblesse_code]",
+      "SourceValues": [0, 0, 0, 0, 0, 1, 110, 0, 0, 0, 0]
+    },
+    {
+      "ID": 81,
+      "Name": "普雷攻坚 1",
+      "Type": 50,
+      "Area": "[Prey_sainthorn]",
+      "SourceValues": [0, 0, 0, 0, 0, 1, 110, 0, 0, 0, 0]
+    },
+    {
+      "ID": 82,
+      "Name": "希洛克攻坚 1",
+      "Type": 67,
+      "Area": "[none]",
+      "SourceValues": [0, 0, 0, 0, 0, 1, 110, 0, 0, 0, 0]
+    },
+    {
+      "ID": 83,
+      "Name": "奥兹玛攻坚 1",
+      "Type": 76,
+      "Area": "[none]",
+      "SourceValues": [0, 0, 0, 0, 0, 1, 110, 0, 0, 0, 0]
+    },
+    {
+      "ID": 84,
+      "Name": "巴卡尔攻坚 1",
+      "Type": 82,
+      "Area": "[none]",
+      "SourceValues": [0, 0, 0, 0, 0, 1, 110, 0, 0, 0, 0]
     }
   ],
   "CompatibilityNote": "US100 v2.24.0.124 regional channel list: Type 22 passes vtable+0x30 (0x143a563a0), vtable+0x20 (0x143005480) -> Tab 0 Regional Channels, and native auto-entry eligibility. Type 8 (CHANNEL_INTEGRATED_PVP) and Type 13 (CHANNEL_INTEGRATED_FREEPVP) populate Tab 3 Arena Season 6. UTF-8 Simplified Chinese names (each <= 18 UTF-8 bytes) are decoded in DFO.exe via ngs_stub's strict CJK UTF-8 IAT hook on MultiByteToWideChar at RVA 0x64A08A8."

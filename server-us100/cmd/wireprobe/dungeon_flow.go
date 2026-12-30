@@ -1250,6 +1250,7 @@ func (w *worldSession) ensureDropSession() error {
 	// breadth is a feature, not a bug, so the pool is not narrowed
 	// to what this character can wear.
 	w.drops = loot.NewSession(w.loot.Catalog, w.loot.Tables, w.loot.Rules, w.loot.Equipment, w.activeDungeon.RunID, w.account, w.role.ID, w.role.WireID)
+	w.drops.EpicPieces = w.loot.EpicPieces
 	w.drops.WishEpics = epicWishDropTemplates(w.role.State)
 	rule, ruleErr := loot.LoadAbyss(w.loot.AbyssPath, w.loot.Equipment)
 	if ruleErr == nil && (rule == nil || w.loot.Catalog.Items[rule.Template].Kind != "stackable") {

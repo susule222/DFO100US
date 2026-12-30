@@ -24,6 +24,7 @@ type Service struct {
 	Equipment      *inventory.EquipmentCatalog
 	Boosters       *catalog.BoosterCatalog
 	CardPolicy     *CardRules
+	EpicPieces     *catalog.EpicPieceCatalog
 }
 type PickupReceipt struct {
 	Run         string
@@ -143,6 +144,18 @@ func (s *Service) Pickup(ctx context.Context, role storage.Character, session *S
 				return nil, nil, nil, fmt.Errorf("unsupported account material %d", drop.Award.Template)
 			}
 			result = PickupReceipt{drop.Run, drop.Map, drop.Object, drop.Award, slot, s.Catalog.Source.Checksum}
+			receipt, e := json.Marshal(result)
+			if e != nil {
+				return nil, nil, nil, e
+			}
+			return current.State, receipt, map[uint32]int64{drop.Award.Template: int64(drop.Award.Amount)}, nil
+		})
+	} else if s.EpicPieces != nil && s.EpicPieces.IsEpicPiece(drop.Award.Template) {
+		saved, _, applied, e = s.Store.CommitCharacterEventWithMaterialDeltas(ctx, role.AccountID, role.ID, s.Catalog.Source.Checksum, key, s.Rules.Model, func(current storage.Character, _ map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
+			if drop.Award.Amount == 0 {
+				return nil, nil, nil, fmt.Errorf("invalid zero pickup quantity")
+			}
+			result = PickupReceipt{drop.Run, drop.Map, drop.Object, drop.Award, 0, s.Catalog.Source.Checksum}
 			receipt, e := json.Marshal(result)
 			if e != nil {
 				return nil, nil, nil, e

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"math/rand"
 	"sort"
 	"strconv"
@@ -472,17 +474,42 @@ func (w *dmarketAIWorker) Tick(ctx context.Context, now time.Time, forcePlayerBu
 		charID  int64
 		gold    uint32
 	}
+	type pendingExpiredReturn struct {
+		account  int64
+		charID   int64
+		goodsID  uint32
+		escrowed []inventory.BagEquipment
+	}
 	var payouts []pendingPayout
+	var expiredReturns []pendingExpiredReturn
+	dirty := false
 
 	w.market.mu.Lock()
-	// 1) Expire stale AI listings and track active official ShowWindow counts.
+	// 1) Expire stale AI listings, return expired player listings, and track active official ShowWindow counts.
 	activeByShow := make(map[uint32]int, 800)
 	kept := make([]*dmarketListing, 0, len(w.market.listings))
 	var aiMarketCands []*dmarketListing
 	var hallCands []*dmarketListing
 	for _, l := range w.market.listings {
+		if l.purchasing {
+			kept = append(kept, l)
+			continue
+		}
 		if l.AISeeded && l.MarketType == protocol.DMarketMarketAvatar && l.Data.ExpireTime > 0 && l.Data.ExpireTime <= nowSec {
 			delete(w.market.byID, l.Data.GoodsID)
+			continue
+		}
+		if !l.AISeeded && l.MarketType == protocol.DMarketMarketAvatar && l.Data.ExpireTime > 0 && l.Data.ExpireTime <= nowSec {
+			if l.SellerAccountID > 0 && len(l.Escrowed) > 0 {
+				expiredReturns = append(expiredReturns, pendingExpiredReturn{
+					account:  l.SellerAccountID,
+					charID:   int64(l.Data.SellerCharacID),
+					goodsID:  l.Data.GoodsID,
+					escrowed: append([]inventory.BagEquipment(nil), l.Escrowed...),
+				})
+			}
+			delete(w.market.byID, l.Data.GoodsID)
+			dirty = true
 			continue
 		}
 		// 2) AI buyout of reasonably priced player listings.
@@ -511,6 +538,7 @@ func (w *dmarketAIWorker) Tick(ctx context.Context, now time.Time, forcePlayerBu
 					w.market.appendSaleHistoryLocked(&sale)
 					delete(w.market.byID, l.Data.GoodsID)
 					playerSold++
+					dirty = true
 					continue
 				}
 			}
@@ -578,12 +606,43 @@ func (w *dmarketAIWorker) Tick(ctx context.Context, now time.Time, forcePlayerBu
 		pick := hallCands[w.rng.Intn(len(hallCands))]
 		pick.Data.LikeCount++
 	}
+	var ver uint64
+	var st *storage.Store
+	var snap dmarketPersistedState
+	if dirty {
+		ver, st, snap = w.market.snapshotPersistedLocked()
+	}
 	w.market.mu.Unlock()
+	if dirty {
+		w.market.writePersisted(ver, st, snap)
+	}
 
 	if w.store != nil {
 		for _, p := range payouts {
 			if derr := w.store.DeliverDMarketGoldMail(ctx, p.account, p.charID, p.gold); derr == nil {
 				globalWorldHub().NotifyNewMail(p.charID, 1)
+			}
+		}
+		for _, ret := range expiredReturns {
+			delivered := 0
+			for _, eq := range ret.escrowed {
+				rawEq, merr := json.Marshal(eq)
+				if merr != nil {
+					continue
+				}
+				mailItem := &storage.PlayerMailItem{
+					Template:  eq.Template,
+					Count:     1,
+					ItemKind:  "avatar",
+					Equipment: rawEq,
+				}
+				title := fmt.Sprintf("Avatar Market Expired #%d", ret.goodsID)
+				if _, derr := w.store.DeliverSystemMail(ctx, ret.account, ret.charID, "AvatarMarket", title, "Expired listing returned.", 0, mailItem, now); derr == nil {
+					delivered++
+				}
+			}
+			if delivered > 0 {
+				globalWorldHub().NotifyNewMail(ret.charID, delivered)
 			}
 		}
 	}
