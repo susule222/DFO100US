@@ -94,6 +94,13 @@ const (
 	PvPModeArcadeAI  byte = 10
 )
 
+// PvP room states verified from NOTI 42 handler (0x143506cf0) and NOTI 41 (0x143506a52).
+const (
+	PvPRoomStateClosed  byte = 0 // NOTI 42 deletes room (RemoveRoom, 0x143506f1d)
+	PvPRoomStateWaiting byte = 1 // NOTI 41/42 waiting/idle; triggers PvPStage->ChangeState(1) after CMD 57 (0x14350700c)
+	PvPRoomStatePlaying byte = 2 // NOTI 41/42 match in progress
+)
+
 // DefaultPvPMapIndex is the 0-based PvP map list index (0 = Random / first entry
 // in the client's 8-map vector at 0x142cc5f20 / 0x149480cc0). Sending a PVF map
 // ID like 50000 triggers an out-of-bounds vector abort at DFO.exe+0x2CC53F1 -> 0x3919AA0.
@@ -182,8 +189,8 @@ type PvPRoomInfo struct {
 	RoomID            uint16
 	UseDefaultName    bool
 	Name              string // max 64 bytes when UseDefaultName is false
-	MaxUsers          byte
-	State             byte // 0=waiting, 1=playing
+	State             byte   // 0/1=waiting (encoded as PvPRoomStateWaiting), 2=playing
+	HostSeat          byte   // 0-based leader seat index ([room+0x90], 0x143506aea)
 	MapIndex          uint16
 	GameMode          byte // 9=Hidden APC 1v1, 10=Arcade AI Ladder, 1=Practice, 0=Free
 	Seats             [8]PvPSeat
@@ -192,6 +199,7 @@ type PvPRoomInfo struct {
 }
 
 // EncodePvPRoomInfoNoti encodes NOTI 41 matching 0x143506a00..0x143506ca5.
+// Bytes after name: u8 roomState ([roomInfo+0x58]), u8 hostSeat ([room+0x90]).
 func EncodePvPRoomInfoNoti(rooms []PvPRoomInfo) []byte {
 	out := make([]byte, 2, 2+len(rooms)*64)
 	binary.LittleEndian.PutUint16(out[0:2], uint16(len(rooms)))
@@ -211,7 +219,11 @@ func EncodePvPRoomInfoNoti(rooms []PvPRoomInfo) []byte {
 			out = append(out, tmp[0:4]...)
 			out = append(out, name...)
 		}
-		out = append(out, r.MaxUsers, r.State)
+		state := r.State
+		if state == PvPRoomStateClosed {
+			state = PvPRoomStateWaiting
+		}
+		out = append(out, state, r.HostSeat)
 		binary.LittleEndian.PutUint16(tmp[0:2], r.MapIndex)
 		out = append(out, tmp[0], tmp[1])
 		out = append(out, r.GameMode)
@@ -228,11 +240,13 @@ func EncodePvPRoomInfoNoti(rooms []PvPRoomInfo) []byte {
 }
 
 // EncodePvPRoomStateNoti encodes NOTI 42 (0x143506cf0).
-func EncodePvPRoomStateNoti(roomID uint16, state, maxUsers byte, mapIndex uint16, gameMode byte, extra uint32) []byte {
+// state: PvPRoomStateClosed (0=delete), PvPRoomStateWaiting (1=waiting/exit-result), PvPRoomStatePlaying (2=playing).
+// hostSeat: 0-based room leader seat index ([room+0x90]).
+func EncodePvPRoomStateNoti(roomID uint16, state, hostSeat byte, mapIndex uint16, gameMode byte, extra uint32) []byte {
 	var b [11]byte
 	binary.LittleEndian.PutUint16(b[0:2], roomID)
 	b[2] = state
-	b[3] = maxUsers
+	b[3] = hostSeat
 	binary.LittleEndian.PutUint16(b[4:6], mapIndex)
 	b[6] = gameMode
 	binary.LittleEndian.PutUint32(b[7:11], extra)
@@ -268,11 +282,11 @@ type PvPSeatUpdate struct {
 
 // EncodePvPSeatStateNoti encodes NOTI 43 (0x143507090):
 //
-//	u16 roomID + u8 teamMode + u8 count + count * {u8 seatIdx, u8 state, u16 actorID}.
-func EncodePvPSeatStateNoti(roomID uint16, teamMode byte, seats []PvPSeatUpdate) []byte {
+//	u16 roomID + u8 gameMode (room->vtable[0x20], 0x1435075bf) + u8 count + count * {u8 seatIdx, u8 state, u16 actorID}.
+func EncodePvPSeatStateNoti(roomID uint16, gameMode byte, seats []PvPSeatUpdate) []byte {
 	out := make([]byte, 4, 4+len(seats)*4)
 	binary.LittleEndian.PutUint16(out[0:2], roomID)
-	out[2] = teamMode
+	out[2] = gameMode
 	out[3] = byte(len(seats))
 	for _, s := range seats {
 		var row [4]byte

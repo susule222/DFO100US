@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -251,12 +252,14 @@ type arenaActiveRoom struct {
 }
 
 type arenaSessionState struct {
-	Record   arenaRecordData
-	Loaded   bool
-	Queued   bool
-	MatchTyp byte
-	SubMode  uint16
-	Room     *arenaActiveRoom
+	Record       arenaRecordData
+	Loaded       bool
+	Queued       bool
+	MatchTyp     byte
+	SubMode      uint16
+	HasLastMap   bool
+	LastMapIndex uint16
+	Room         *arenaActiveRoom
 }
 
 func (w *worldSession) arenaState() *arenaSessionState {
@@ -430,16 +433,40 @@ func arenaMatchingCounts() (uint32, []protocol.PvPModeCount) {
 }
 
 func arenaAPCTierRP(playerRP uint32) uint32 {
-	switch {
-	case playerRP >= 900:
-		return 900
-	case playerRP >= 800:
-		return 800
-	case playerRP >= 700:
-		return 700
-	default:
+	rp := playerRP
+	if rp < 600 {
 		return 600
 	}
+	if rp > maxArenaRP {
+		rp = maxArenaRP
+	}
+	// DFO.exe (0x142675304..0x142675325) uses strict `>` (`jg`) against 900, 800, 700.
+	// Bump exact boundary values by 1 so tier 700/800/900 are reachable while keeping true RP > 900.
+	if rp == 700 || rp == 800 || rp == 900 {
+		return rp + 1
+	}
+	return rp
+}
+
+func pickRandomPvPMapIndex(st *arenaSessionState) uint16 {
+	n := int(protocol.MaxPvPMapIndex)
+	if n <= 1 {
+		return protocol.DefaultPvPMapIndex
+	}
+	if st != nil && st.HasLastMap && int(st.LastMapIndex) < n {
+		pick := uint16(rand.Intn(n - 1))
+		if pick >= st.LastMapIndex {
+			pick++
+		}
+		st.LastMapIndex = pick
+		return pick
+	}
+	pick := uint16(rand.Intn(n))
+	if st != nil {
+		st.HasLastMap = true
+		st.LastMapIndex = pick
+	}
+	return pick
 }
 
 func (w *worldSession) arenaNotice(text string) *outboundPacket {
@@ -483,6 +510,20 @@ func (w *worldSession) arenaEntryPackets() []outboundPacket {
 	return out
 }
 
+func arcadeExtraOfRoom(room *arenaActiveRoom) uint32 {
+	if room != nil && room.GameMode == protocol.PvPModeArcadeAI && room.ArcadeDifficulty > 0 {
+		return uint32(room.ArcadeDifficulty - 1)
+	}
+	return 0
+}
+
+func wireRoomState(room *arenaActiveRoom) byte {
+	if room != nil && room.State != 0 {
+		return protocol.PvPRoomStatePlaying
+	}
+	return protocol.PvPRoomStateWaiting
+}
+
 func buildPvPRoomInfoFromRoom(room *arenaActiveRoom, fallbackActor uint16) protocol.PvPRoomInfo {
 	var seats [8]protocol.PvPSeat
 	seats[0] = protocol.PvPSeat{State: 1, ActorID: fallbackActor}
@@ -498,22 +539,86 @@ func buildPvPRoomInfoFromRoom(room *arenaActiveRoom, fallbackActor uint16) proto
 			seats[i] = protocol.PvPSeat{State: 0, ActorID: 0}
 		}
 	}
-	var arcadeIdx uint32
-	if room.GameMode == protocol.PvPModeArcadeAI && room.ArcadeDifficulty > 0 {
-		arcadeIdx = uint32(room.ArcadeDifficulty - 1)
-	}
 	return protocol.PvPRoomInfo{
 		RoomID:            room.RoomID,
 		UseDefaultName:    false,
 		Name:              room.Name,
-		MaxUsers:          room.MaxUsers,
-		State:             room.State,
+		State:             wireRoomState(room),
+		HostSeat:          0,
 		MapIndex:          protocol.SanitizePvPMapIndex(room.MapIndex),
 		GameMode:          room.GameMode,
 		Seats:             seats,
 		ExtraFlag:         0,
-		ArcadeStageOrDiff: arcadeIdx,
+		ArcadeStageOrDiff: arcadeExtraOfRoom(room),
 	}
+}
+
+func (w *worldSession) arenaReturnToTownPackets() []outboundPacket {
+	var out []outboundPacket
+	if w.role.WireID != 0 {
+		if state, err := protocol.UserState(w.role.WireID, protocol.UserStateTown); err == nil {
+			out = append(out, outboundPacket{Name: "arena_return_town_state", Kind: 0, ID: 3, Payload: state})
+		}
+		if ua, err := w.userAreaPayload(); err == nil {
+			out = append(out, outboundPacket{Name: "arena_return_town_user_area", Kind: 0, ID: 23, Payload: ua})
+		}
+		out = append(out, w.realPeerUserInfoPackets()...)
+		if area, err := w.areaPayload(); err == nil {
+			out = append(out, outboundPacket{Name: "arena_return_town_area_users", Kind: 0, ID: 24, Payload: area})
+		}
+	}
+	rec := w.loadArenaRecord()
+	out = append(out,
+		outboundPacket{Name: "arena_return_matching_state_idle", Kind: 0, ID: protocol.NotiIntegrateMatchingState, Payload: protocol.EncodeIntegrateMatchingStateNoti(0)},
+		outboundPacket{Name: "arena_return_pvp_record", Kind: 0, ID: protocol.NotiPvPRecord, Payload: protocol.EncodePvPRecordNoti(rec.toWire())},
+	)
+	return out
+}
+
+func (w *worldSession) leaveArenaRoomPackets(seatHint byte, includeReturnToTown bool) []outboundPacket {
+	var out []outboundPacket
+	st := w.arenaState()
+	if r := st.Room; r != nil {
+		leaveSeat := byte(0)
+		if seatHint < 8 && (r.SeatActors[seatHint] == w.role.WireID || w.role.WireID == 0) {
+			leaveSeat = seatHint
+		} else {
+			for i := byte(0); i < 8; i++ {
+				if r.SeatActors[i] == w.role.WireID && w.role.WireID != 0 {
+					leaveSeat = i
+					break
+				}
+			}
+		}
+		roomID := r.RoomID
+		gameMode := r.GameMode
+		mapIdx := protocol.SanitizePvPMapIndex(r.MapIndex)
+		extra := arcadeExtraOfRoom(r)
+		roomEmpty := len(r.Members) <= 1
+
+		globalArenaRooms().LeaveSession(w)
+		st.Room = nil
+		st.Queued = false
+
+		out = append(out, outboundPacket{
+			Name:    "pvp_leave_seat_noti",
+			Kind:    0,
+			ID:      protocol.NotiPvPSeatState,
+			Payload: protocol.EncodePvPSeatStateNoti(roomID, gameMode, []protocol.PvPSeatUpdate{{SeatIdx: leaveSeat, State: 0, ActorID: 0}}),
+		})
+		if roomEmpty {
+			out = append(out, outboundPacket{
+				Name:    "pvp_room_closed_noti",
+				Kind:    0,
+				ID:      protocol.NotiPvPRoomState,
+				Payload: protocol.EncodePvPRoomStateNoti(roomID, protocol.PvPRoomStateClosed, 0, mapIdx, gameMode, extra),
+			})
+		}
+	}
+	if includeReturnToTown {
+		out = append(out, w.arenaReturnToTownPackets()...)
+	}
+	return out
 }
 
 func (w *worldSession) buildPvPRoomInfo(room *arenaActiveRoom) protocol.PvPRoomInfo {
@@ -668,6 +773,9 @@ func (w *worldSession) handleMakePvPRoomWithAck(ackID uint16, p []byte) ([]outbo
 	case 3:
 		mode = protocol.PvPModeArcadeAI
 		maxUsers = 2
+	}
+	if (mode == protocol.PvPModeHiddenAPC || mode == protocol.PvPModeArcadeAI) && req.MapIndex == 0 {
+		mapIdx = pickRandomPvPMapIndex(w.arenaState())
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -844,6 +952,12 @@ func (w *worldSession) handleArcadeRoundInfoWithFrame(rawFrame, p []byte) ([]out
 	if req.EventType == 0 {
 		return []outboundPacket{{Name: "arcade_round_info_ack", Kind: 1, ID: protocol.CmdArcadeModePvPRoundInfo, Payload: []byte{1}}}, nil
 	}
+	// DFO.exe (0x1426751d0 / 0x142675260) always sends CMD 1279 (MaxRound=0)
+	// right before CMD 1263/1264 in Hidden APC 1v1 (GameMode=9). Do not mutate
+	// record or grant rewards here so Hidden APC matches are settled once by CMD 1263/1264.
+	if st.Room.GameMode == protocol.PvPModeHiddenAPC || req.MaxRound == 0 {
+		return []outboundPacket{{Name: "arcade_round_info_ack", Kind: 1, ID: protocol.CmdArcadeModePvPRoundInfo, Payload: []byte{1}}}, nil
+	}
 	roundKey := fmt.Sprintf("%d:%d", st.Room.StartedAt.UnixNano(), req.RoundNum)
 	rec := w.loadArenaRecord()
 	if rec.LastArcadeRoundKey == roundKey {
@@ -906,36 +1020,15 @@ func (w *worldSession) handleRequestIntegratedMatching(p []byte) ([]outboundPack
 	st.MatchTyp = req.MatchType
 	st.SubMode = req.SubMode
 
-	mode := protocol.PvPModeArcadeAI
-	roomName := "AI Ranked Duel"
-	if req.MatchType == 1 && isSwindlerAPCPVFInstalled() {
-		mode = protocol.PvPModeHiddenAPC
-		roomName = "AI Ladder Duel"
-	} else if req.MatchType == 10 {
-		mode = protocol.PvPModeArcadeAI
-		roomName = "Arcade AI Ladder"
-	}
-
-	room := globalArenaRooms().Create(w, &arenaActiveRoom{
-		Name:             roomName,
-		MapIndex:         protocol.DefaultPvPMapIndex,
-		GameMode:         mode,
-		MaxUsers:         2,
-		State:            0,
-		TeamMode:         1,
-		ArcadeDifficulty: 1,
-		StartedAt:        time.Now(),
-	})
-	st.Room = room
-	info := w.buildPvPRoomInfo(room)
-
+	// Do NOT emit unsolicited NOTI 41 / NOTI 446 here: DFO.exe only populates
+	// CNPVPArcadeSystem opponent state when the client itself initiates CMD 50
+	// (Hidden APC RoomType=2 via TriggerHiddenAPC 0x1426752f0, or Arcade RoomType=3).
+	// Emitting NOTI 41 from CMD 512 traps DFO.exe permanently on the dimmed State 4 screen.
 	out := []outboundPacket{
 		{Name: "integrated_matching_ack", Kind: 1, ID: protocol.CmdRequestIntegratedMatching, Payload: protocol.EncodeRequestIntegratedMatchingAck(req.MatchType, req.SubMode)},
 		{Name: "integrated_matching_state", Kind: 0, ID: protocol.NotiIntegrateMatchingState, Payload: protocol.EncodeIntegrateMatchingStateNoti(1)},
-		{Name: "integrated_matching_complete", Kind: 0, ID: protocol.NotiMatchingComplete, Payload: protocol.EncodeMatchingCompleteNoti(req.MatchType, byte(req.SubMode))},
-		{Name: "pvp_ai_match_room", Kind: 0, ID: protocol.NotiPvPRoomInfo, Payload: protocol.EncodePvPRoomInfoNoti([]protocol.PvPRoomInfo{info})},
 	}
-	if n := w.arenaNotice("AI Duelist found! Entering Arena..."); n != nil {
+	if n := w.arenaNotice("Matching queued. For instant solo duel, use RankPvP (1v1) or Arcade mode."); n != nil {
 		out = append(out, *n)
 	}
 	return out, nil
@@ -948,6 +1041,7 @@ func (w *worldSession) handleCancelIntegratedMatching(_ []byte) ([]outboundPacke
 	w.arenaState().Queued = false
 	return []outboundPacket{
 		{Name: "cancel_integrated_matching_ack", Kind: 1, ID: protocol.CmdCancelIntegratedMatching, Payload: []byte{1}},
+		{Name: "integrated_matching_state_cancel", Kind: 0, ID: protocol.NotiIntegrateMatchingState, Payload: protocol.EncodeIntegrateMatchingStateNoti(0)},
 	}, nil
 }
 
@@ -1144,12 +1238,16 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 
 	case protocol.CmdMatchingDungeonExit:
 		st := w.arenaState()
-		st.Queued = false
-		globalArenaRooms().LeaveSession(w)
-		st.Room = nil
-		return []outboundPacket{
+		out := []outboundPacket{
 			{Name: "pvp_matching_exit_ack", Kind: 1, ID: cmdID, Payload: []byte{1}},
-		}, nil
+		}
+		if st.Room != nil {
+			out = append(out, w.leaveArenaRoomPackets(0xff, true)...)
+		} else {
+			st.Queued = false
+			out = append(out, outboundPacket{Name: "pvp_matching_exit_state_idle", Kind: 0, ID: protocol.NotiIntegrateMatchingState, Payload: protocol.EncodeIntegrateMatchingStateNoti(0)})
+		}
+		return out, nil
 
 	case protocol.CmdPvPSeasonReward:
 		rec := w.loadArenaRecord()
@@ -1168,11 +1266,20 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 	case protocol.CmdSetPvPSeatState:
 		if len(p) >= 2 && w.arenaState().Room != nil {
 			seatIdx, openState := p[0], p[1]
+			if openState == 0xFE {
+				return w.leaveArenaRoomPackets(seatIdx, true), nil
+			}
 			if seatIdx < 8 {
-				w.arenaState().Room.Seats[seatIdx] = openState
-				return []outboundPacket{
-					{Name: "pvp_seat_ready_noti", Kind: 0, ID: protocol.NotiPvPReadyState, Payload: protocol.EncodePvPReadyStateNoti(seatIdx, openState)},
-				}, nil
+				r := w.arenaState().Room
+				r.Seats[seatIdx] = openState
+				seatNoti := outboundPacket{
+					Name:    "pvp_seat_state_noti",
+					Kind:    0,
+					ID:      protocol.NotiPvPSeatState,
+					Payload: protocol.EncodePvPSeatStateNoti(r.RoomID, r.GameMode, []protocol.PvPSeatUpdate{{SeatIdx: seatIdx, State: openState, ActorID: r.SeatActors[seatIdx]}}),
+				}
+				globalArenaRooms().Broadcast(w, []outboundPacket{seatNoti})
+				return []outboundPacket{seatNoti}, nil
 			}
 		}
 		return nil, nil
@@ -1197,8 +1304,8 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 			}
 			seats := []protocol.PvPSeatUpdate{{SeatIdx: 0, State: 1, ActorID: w.role.WireID}}
 			return []outboundPacket{
-				{Name: "pvp_team_mode_seat_noti", Kind: 0, ID: protocol.NotiPvPSeatState, Payload: protocol.EncodePvPSeatStateNoti(r.RoomID, r.TeamMode, seats)},
-				{Name: "pvp_team_mode_state_noti", Kind: 0, ID: protocol.NotiPvPRoomState, Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, r.State, r.MaxUsers, protocol.SanitizePvPMapIndex(r.MapIndex), r.GameMode, 0)},
+				{Name: "pvp_team_mode_seat_noti", Kind: 0, ID: protocol.NotiPvPSeatState, Payload: protocol.EncodePvPSeatStateNoti(r.RoomID, r.GameMode, seats)},
+				{Name: "pvp_team_mode_state_noti", Kind: 0, ID: protocol.NotiPvPRoomState, Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, wireRoomState(r), 0, protocol.SanitizePvPMapIndex(r.MapIndex), r.GameMode, arcadeExtraOfRoom(r))},
 			}, nil
 		}
 		return nil, nil
@@ -1209,7 +1316,7 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 				r.MapIndex = protocol.SanitizePvPMapIndex(binary.LittleEndian.Uint16(p[:2]))
 			}
 			return []outboundPacket{
-				{Name: "pvp_map_state_noti", Kind: 0, ID: protocol.NotiPvPRoomState, Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, r.State, r.MaxUsers, protocol.SanitizePvPMapIndex(r.MapIndex), r.GameMode, 0)},
+				{Name: "pvp_map_state_noti", Kind: 0, ID: protocol.NotiPvPRoomState, Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, wireRoomState(r), 0, protocol.SanitizePvPMapIndex(r.MapIndex), r.GameMode, arcadeExtraOfRoom(r))},
 			}, nil
 		}
 		return nil, nil
@@ -1304,10 +1411,31 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 		return out, nil
 
 	case protocol.CmdEndPvPResult:
-		return []outboundPacket{
+		out := []outboundPacket{
 			{Name: "pvp_end_result_ack", Kind: 1, ID: cmdID, Payload: []byte{1}},
-			{Name: "pvp_end_result_noti", Kind: 0, ID: protocol.NotiEndPvPResult, Payload: nil},
-		}, nil
+		}
+		if r := w.arenaState().Room; r != nil {
+			r.State = 0
+			mapIdx := protocol.SanitizePvPMapIndex(r.MapIndex)
+			extra := arcadeExtraOfRoom(r)
+			waitingNoti := outboundPacket{
+				Name:    "pvp_end_result_room_waiting",
+				Kind:    0,
+				ID:      protocol.NotiPvPRoomState,
+				Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, protocol.PvPRoomStateWaiting, 0, mapIdx, r.GameMode, extra),
+			}
+			out = append(out, waitingNoti)
+			if r.GameMode == protocol.PvPModeHiddenAPC || r.GameMode == protocol.PvPModeArcadeAI || w.channelType == 8 {
+				out = append(out, w.leaveArenaRoomPackets(0xff, true)...)
+			} else {
+				globalArenaRooms().Broadcast(w, []outboundPacket{waitingNoti})
+				rec := w.loadArenaRecord()
+				out = append(out, outboundPacket{Name: "pvp_end_result_record", Kind: 0, ID: protocol.NotiPvPRecord, Payload: protocol.EncodePvPRecordNoti(rec.toWire())})
+			}
+		} else {
+			out = append(out, w.arenaReturnToTownPackets()...)
+		}
+		return out, nil
 
 	case protocol.CmdColosseumPurchaseTicket:
 		goldPkt, ok := w.chargeArenaGold(arenaColosseumTicketGold, rawFrame, "colosseum-ticket")

@@ -98,20 +98,20 @@ func TestArenaWireLayoutsAndResultCodes(t *testing.T) {
 	if len(enterPlan) < 1 || enterPlan[0].ID != protocol.CmdEnterPvPRoom || len(enterPlan[0].Payload) != 17 {
 		t.Fatalf("ACK 51 must be 17B, got %+v", enterPlan)
 	}
-	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPSeatState, []byte{1, 2}); len(p) != 1 || p[0].ID != protocol.NotiPvPReadyState {
-		t.Fatalf("CMD 52 expected NOTI 44, got %+v", p)
+	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPSeatState, []byte{1, 2}); len(p) != 1 || p[0].ID != protocol.NotiPvPSeatState || len(p[0].Payload) != 8 || p[0].Payload[2] != ws.arenaState().Room.GameMode {
+		t.Fatalf("CMD 52 non-0xFE expected NOTI 43 with gameMode, got %+v", p)
 	}
 	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPReadyState, []byte{1}); len(p) != 2 || p[1].ID != protocol.NotiPvPReadyState {
 		t.Fatalf("CMD 53 expected ACK + NOTI 44, got %+v", p)
 	}
-	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPTeamMode, []byte{2}); len(p) != 2 || p[0].ID != protocol.NotiPvPSeatState || p[1].ID != protocol.NotiPvPRoomState {
-		t.Fatalf("CMD 54 expected NOTI 43 + NOTI 42, got %+v", p)
+	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPTeamMode, []byte{2}); len(p) != 2 || p[0].ID != protocol.NotiPvPSeatState || p[0].Payload[2] != ws.arenaState().Room.GameMode || p[1].ID != protocol.NotiPvPRoomState || p[1].Payload[2] != protocol.PvPRoomStateWaiting || p[1].Payload[3] != 0 {
+		t.Fatalf("CMD 54 expected NOTI 43(gameMode) + NOTI 42(state=1,hostSeat=0), got %+v", p)
 	}
-	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPMapIndex, []byte{0x51, 0xc3}); len(p) != 1 || p[0].ID != protocol.NotiPvPRoomState || binary.LittleEndian.Uint16(p[0].Payload[4:6]) != 0 {
-		t.Fatalf("CMD 59 out-of-range 50001 must sanitize to 0 in NOTI 42, got %+v", p)
+	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPMapIndex, []byte{0x51, 0xc3}); len(p) != 1 || p[0].ID != protocol.NotiPvPRoomState || p[0].Payload[2] != protocol.PvPRoomStateWaiting || p[0].Payload[3] != 0 || binary.LittleEndian.Uint16(p[0].Payload[4:6]) != 0 {
+		t.Fatalf("CMD 59 out-of-range 50001 must sanitize to 0 in NOTI 42(state=1,hostSeat=0), got %+v", p)
 	}
-	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPMapIndex, []byte{0x03, 0x00}); len(p) != 1 || p[0].ID != protocol.NotiPvPRoomState || binary.LittleEndian.Uint16(p[0].Payload[4:6]) != 3 {
-		t.Fatalf("CMD 59 valid index 3 must stay 3 in NOTI 42, got %+v", p)
+	if p, _ := ws.handlePvPSimpleAck(protocol.CmdSetPvPMapIndex, []byte{0x03, 0x00}); len(p) != 1 || p[0].ID != protocol.NotiPvPRoomState || p[0].Payload[2] != protocol.PvPRoomStateWaiting || p[0].Payload[3] != 0 || binary.LittleEndian.Uint16(p[0].Payload[4:6]) != 3 {
+		t.Fatalf("CMD 59 valid index 3 must stay 3 in NOTI 42(state=1,hostSeat=0), got %+v", p)
 	}
 	if p, _ := ws.handleMakePvPRoom(freeReq); len(p) != 2 || p[1].ID != protocol.NotiPvPRoomInfo {
 		t.Fatalf("handleMakePvPRoom sanitize check failed: %+v", p)
@@ -127,19 +127,20 @@ func TestArenaWireLayoutsAndResultCodes(t *testing.T) {
 	if mPlan, err := ws.handleRequestIntegratedMatching([]byte{1, 0, 0}); err != nil {
 		t.Fatalf("handleRequestIntegratedMatching(1,0) failed: %v", err)
 	} else {
-		var found41 bool
+		var foundAck512, foundNoti492 bool
 		for _, pkt := range mPlan {
+			if pkt.ID == protocol.CmdRequestIntegratedMatching && pkt.Kind == 1 {
+				foundAck512 = true
+			}
+			if pkt.ID == protocol.NotiIntegrateMatchingState && pkt.Kind == 0 && len(pkt.Payload) == 1 && pkt.Payload[0] == 1 {
+				foundNoti492 = true
+			}
 			if pkt.ID == protocol.NotiPvPRoomInfo {
-				found41 = true
-				nameLen := int(binary.LittleEndian.Uint32(pkt.Payload[5:9]))
-				mapOff := 9 + nameLen + 2
-				if gotMap := binary.LittleEndian.Uint16(pkt.Payload[mapOff : mapOff+2]); gotMap >= protocol.MaxPvPMapIndex {
-					t.Fatalf("CMD 512 NOTI 41 MapIndex=%d >= %d", gotMap, protocol.MaxPvPMapIndex)
-				}
+				t.Fatalf("CMD 512 must not emit unsolicited NOTI 41: %+v", mPlan)
 			}
 		}
-		if !found41 {
-			t.Fatalf("CMD 512 expected NOTI 41, got %+v", mPlan)
+		if !foundAck512 || !foundNoti492 {
+			t.Fatalf("CMD 512 expected ACK 512 + NOTI 492(1), got %+v", mPlan)
 		}
 	}
 	// Reset map index to 0 before checking CmdCompleteLoadPvP payload[0].
@@ -252,6 +253,143 @@ func TestArenaWireLayoutsAndResultCodes(t *testing.T) {
 	rPlan, _ := ws.handlePvPSimpleAckWithFrame(protocol.CmdColosseumUpdateReward, []byte("colo-rew"), nil)
 	if len(rPlan) != 3 || rPlan[1].ID != protocol.NotiPvPColosseumContext || rPlan[2].ID != protocol.NotiPvPColosseumReward {
 		t.Fatalf("CMD 519 expected ACK + NOTI 596 + NOTI 597, got %+v", rPlan)
+	}
+}
+
+func TestArenaSettlementExitAndHiddenAPCDedup(t *testing.T) {
+	t.Setenv("DFO_ARENA_SWINDLER_ENABLED", "1")
+
+	// a. Hidden APC 1v1 full settlement & exit on Channel 71 (channelType=8).
+	ws, _ := setupFullArenaEnv(t, 8, 100, 10000)
+	if _, err := ws.handleMakePvPRoom([]byte{1, 0, 0, 0, 2, 0}); err != nil {
+		t.Fatalf("CMD 50 HiddenAPC failed: %v", err)
+	}
+	startBuf := make([]byte, 13)
+	binary.LittleEndian.PutUint32(startBuf[0:4], 6297)
+	binary.LittleEndian.PutUint32(startBuf[9:13], 1000)
+	if _, err := ws.handleAPCPvPStart(startBuf); err != nil {
+		t.Fatalf("CMD 1262 failed: %v", err)
+	}
+	// DFO.exe sends CMD 1279 (EventType=1, MaxRound=0, RoundNum=1, WinFlag=0) right before CMD 1263.
+	preRound := make([]byte, 13)
+	preRound[0] = 1
+	binary.LittleEndian.PutUint32(preRound[1:5], 6297)
+	preRound[5] = 0 // MaxRound=0
+	preRound[6] = 1 // RoundNum=1
+	preRound[12] = 0
+	if _, err := ws.handleArcadeRoundInfoWithFrame([]byte("hidden-1279"), preRound); err != nil {
+		t.Fatalf("CMD 1279 HiddenAPC failed: %v", err)
+	}
+	if rec := ws.loadArenaRecord(); rec.Wins != 0 || rec.Losses != 0 {
+		t.Fatalf("CMD 1279 in Hidden APC 1v1 must not mutate record, got %+v", rec)
+	}
+	if _, err := ws.handleAPCPvPEndWithFrame(protocol.CmdAPCPvPDie, []byte("hidden-1263-loss"), []byte{protocol.APCPvPResultLossOrDraw, 62, 0, 0, 0x20, 0x03, 0, 0}); err != nil {
+		t.Fatalf("CMD 1263 failed: %v", err)
+	}
+	if rec := ws.loadArenaRecord(); rec.Wins != 0 || rec.Losses != 1 {
+		t.Fatalf("expected Losses=1 (no double-count), got %+v", rec)
+	}
+	end57, err := ws.handlePvPSimpleAck(protocol.CmdEndPvPResult, nil)
+	if err != nil {
+		t.Fatalf("CMD 57 failed: %v", err)
+	}
+	var idxAck57, idxWait42, idxSeat43, idxClose42, idxState3, idxArea23, idxUsers24, idxIdle492, idxRec48 = -1, -1, -1, -1, -1, -1, -1, -1, -1
+	for i, pkt := range end57 {
+		switch {
+		case pkt.Kind == 1 && pkt.ID == protocol.CmdEndPvPResult:
+			idxAck57 = i
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomState && len(pkt.Payload) == 11 && pkt.Payload[2] == protocol.PvPRoomStateWaiting && pkt.Payload[3] == 0:
+			idxWait42 = i
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPSeatState && len(pkt.Payload) == 8 && pkt.Payload[2] == protocol.PvPModeHiddenAPC && pkt.Payload[4] == 0 && pkt.Payload[5] == 0 && binary.LittleEndian.Uint16(pkt.Payload[6:8]) == 0:
+			idxSeat43 = i
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomState && len(pkt.Payload) == 11 && pkt.Payload[2] == protocol.PvPRoomStateClosed:
+			idxClose42 = i
+		case pkt.Kind == 0 && pkt.ID == 3:
+			idxState3 = i
+		case pkt.Kind == 0 && pkt.ID == 23:
+			idxArea23 = i
+		case pkt.Kind == 0 && pkt.ID == 24:
+			idxUsers24 = i
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiIntegrateMatchingState && len(pkt.Payload) == 1 && pkt.Payload[0] == 0:
+			idxIdle492 = i
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRecord:
+			idxRec48 = i
+		}
+	}
+	if idxAck57 < 0 || idxWait42 < 0 || idxSeat43 < 0 || idxClose42 < 0 || idxState3 < 0 || idxArea23 < 0 || idxUsers24 < 0 || idxIdle492 < 0 || idxRec48 < 0 {
+		t.Fatalf("CMD 57 HiddenAPC missing expected packets: ack57=%d wait42=%d seat43=%d close42=%d state3=%d area23=%d users24=%d idle492=%d rec48=%d",
+			idxAck57, idxWait42, idxSeat43, idxClose42, idxState3, idxArea23, idxUsers24, idxIdle492, idxRec48)
+	}
+	if !(idxWait42 < idxSeat43 && idxSeat43 < idxClose42 && idxClose42 < idxUsers24) {
+		t.Fatalf("CMD 57 HiddenAPC packet ordering wrong: wait42=%d seat43=%d close42=%d users24=%d", idxWait42, idxSeat43, idxClose42, idxUsers24)
+	}
+	if ws.arenaState().Room != nil {
+		t.Fatalf("expected Room cleared after HiddenAPC CMD 57")
+	}
+
+	// b. Arcade AI Ladder settlement & CMD 52 (0xFE) exit.
+	wsArc, _ := setupFullArenaEnv(t, 8, 100, 10000)
+	if _, err := wsArc.handleMakePvPRoom([]byte{1, 0, 0, 0, 3, 1}); err != nil {
+		t.Fatalf("CMD 50 Arcade failed: %v", err)
+	}
+	wsArc.arenaState().Room.StartedAt = time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	arcRound := make([]byte, 13)
+	arcRound[0] = 1
+	arcRound[5] = 5 // MaxRound=5
+	arcRound[6] = 1 // RoundNum=1
+	arcRound[12] = 1
+	if _, err := wsArc.handleArcadeRoundInfoWithFrame([]byte("arcade-r1-win"), arcRound); err != nil {
+		t.Fatalf("CMD 1279 Arcade failed: %v", err)
+	}
+	if rec := wsArc.loadArenaRecord(); rec.Wins != 1 {
+		t.Fatalf("expected Arcade MaxRound=5 CMD 1279 to record win, got %+v", rec)
+	}
+	exit52, err := wsArc.handlePvPSimpleAck(protocol.CmdSetPvPSeatState, []byte{0, 0xFE})
+	if err != nil {
+		t.Fatalf("CMD 52 0xFE failed: %v", err)
+	}
+	var gotSeat43, gotClose42, gotS3, gotA23, gotU24, got492, got48 bool
+	for _, pkt := range exit52 {
+		switch {
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPSeatState && pkt.Payload[2] == protocol.PvPModeArcadeAI && pkt.Payload[4] == 0 && pkt.Payload[5] == 0:
+			gotSeat43 = true
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomState && pkt.Payload[2] == protocol.PvPRoomStateClosed:
+			gotClose42 = true
+		case pkt.Kind == 0 && pkt.ID == 3:
+			gotS3 = true
+		case pkt.Kind == 0 && pkt.ID == 23:
+			gotA23 = true
+		case pkt.Kind == 0 && pkt.ID == 24:
+			gotU24 = true
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiIntegrateMatchingState && pkt.Payload[0] == 0:
+			got492 = true
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRecord:
+			got48 = true
+		}
+	}
+	if !gotSeat43 || !gotClose42 || !gotS3 || !gotA23 || !gotU24 || !got492 || !got48 || wsArc.arenaState().Room != nil {
+		t.Fatalf("CMD 52 0xFE exit incomplete: seat43=%v close42=%v s3=%v a23=%v u24=%v 492=%v 48=%v roomNil=%v",
+			gotSeat43, gotClose42, gotS3, gotA23, gotU24, got492, got48, wsArc.arenaState().Room == nil)
+	}
+
+	// c. Free PvP on Channel 72 (channelType=13) CMD 57 returns to Waiting Room, then CMD 52 (0xFE) exits.
+	wsFree, _ := setupFullArenaEnv(t, 13, 100, 10000)
+	if _, err := wsFree.handleMakePvPRoom([]byte{1, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatalf("CMD 50 Free failed: %v", err)
+	}
+	wsFree.arenaState().Room.State = 1
+	free57, err := wsFree.handlePvPSimpleAck(protocol.CmdEndPvPResult, nil)
+	if err != nil {
+		t.Fatalf("Free CMD 57 failed: %v", err)
+	}
+	if len(free57) != 3 || free57[0].ID != protocol.CmdEndPvPResult || free57[1].ID != protocol.NotiPvPRoomState || free57[1].Payload[2] != protocol.PvPRoomStateWaiting || free57[1].Payload[3] != 0 || free57[2].ID != protocol.NotiPvPRecord {
+		t.Fatalf("Free CMD 57 expected ACK57 + NOTI42(1,0) + NOTI48, got %+v", free57)
+	}
+	if wsFree.arenaState().Room == nil || wsFree.arenaState().Room.State != 0 {
+		t.Fatalf("Free CMD 57 must keep player in waiting room, got %+v", wsFree.arenaState().Room)
+	}
+	if _, err := wsFree.handlePvPSimpleAck(protocol.CmdSetPvPSeatState, []byte{0, 0xFE}); err != nil || wsFree.arenaState().Room != nil {
+		t.Fatalf("Free CMD 52 0xFE must clear room, room=%+v err=%v", wsFree.arenaState().Room, err)
 	}
 }
 

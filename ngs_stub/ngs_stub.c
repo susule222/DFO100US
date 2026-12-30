@@ -4588,6 +4588,8 @@ static void *pf_trampoline(BYTE *p, int nbytes);
 static int pf_patch_jmp(BYTE *p, void *hook, int nbytes);
 static void install_ai_party_hooks(void);
 
+static void install_pvp_random_match_hooks(void);
+
 // Allow every profession/subclass (including 5th subclasses such as Ghostblade
 // job=0 grow=5 and Enchantress job=11 grow=5) to enter Season 6 Ranked PvP
 // (Type 8, 决斗场第6季 1) and Free PvP (Type 13, 自由决斗场 1) and queue matching.
@@ -4599,11 +4601,301 @@ static void patch_pvp_allow_all_jobs(void)
     static const BYTE ranked_expected[8] = { 0x48, 0x89, 0x6C, 0x24, 0x20, 0x57, 0x41, 0x56 };
     static const BYTE free_expected[8]   = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C };
     static const BYTE ret_true[8]        = { 0xB0, 0x01, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90 };
+    // CanHiddenAPCMatch (0x142673F50) disables Hidden APC matching when RP >= 990 (0x3DE).
+    // NOP the jge +7 at 0x142673FCF while keeping the NOTI 1218 enabled > 0 guard at 0x142673F54 intact.
+    static const BYTE apc_rp_expected[8] = { 0x81, 0xFA, 0xDE, 0x03, 0x00, 0x00, 0x7D, 0x07 };
+    static const BYTE apc_rp_patched[8]  = { 0x81, 0xFA, 0xDE, 0x03, 0x00, 0x00, 0x90, 0x90 };
     patch_game_bytes(0x16CF8C0, ranked_expected, ret_true, (int)sizeof(ret_true));
     patch_game_bytes(0x16CF9D0, free_expected,   ret_true, (int)sizeof(ret_true));
+    patch_game_bytes(0x2673FC9, apc_rp_expected, apc_rp_patched, (int)sizeof(apc_rp_patched));
     if (g_log != NULL) {
         EnterCriticalSection(&g_cs);
-        fprintf(g_log, "pvp-allow-jobs: applied ranked(0x16CF8C0) and free(0x16CF9D0)\n");
+        fprintf(g_log, "pvp-allow-jobs: applied ranked(0x16CF8C0), free(0x16CF9D0), and hidden-apc-rp-cap(0x2673FC9)\n");
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+    install_pvp_random_match_hooks();
+}
+
+// Arena random matching hooks (fix unseeded CRT rand() and fixed per-match pool order).
+// Verified in DFO.exe:
+//   RVA 0x6076028: MSVC CRT srand(unsigned int seed)
+//   RVA 0x26737E0: CNPVPArcadeSystem SwindlerLoader (shuffles Name List & Apc Pool)
+//   RVA 0x26740E0: CNPVPArcadeSystem ArcadeShuffleFn (shuffles Arcade AI Ladder)
+//   RVA 0x26752F0: CNPVPArcadeSystem TriggerHiddenAPC (pops lower_bound tier APC + Name List back)
+#define PVP_CRT_SRAND_RVA          0x6076028
+#define PVP_SWINDLER_LOAD_RVA      0x26737E0
+#define PVP_ARCADE_SHUFFLE_RVA     0x26740E0
+#define PVP_TRIGGER_HIDDEN_APC_RVA 0x26752F0
+
+typedef void (__fastcall *fn_pvp_crt_srand)(unsigned int seed);
+typedef ULONGLONG (__fastcall *fn_pvp_self_only)(void *self);
+typedef void (__fastcall *fn_pvp_trigger_hidden_apc)(void *self);
+
+static fn_pvp_crt_srand g_pvp_crt_srand = NULL;
+static fn_pvp_self_only g_orig_pvp_swindler_load = NULL;
+static fn_pvp_self_only g_orig_pvp_arcade_shuffle = NULL;
+static fn_pvp_trigger_hidden_apc g_orig_pvp_trigger_hidden_apc = NULL;
+static volatile LONG64 g_pvp_rng_seq = 0;
+static INT32 g_pvp_recent_apcs[8] = {0};
+static int g_pvp_recent_pos = 0;
+
+static ULONGLONG pvp_rand_next_u64(void)
+{
+    LARGE_INTEGER qpc;
+    qpc.QuadPart = 0;
+    QueryPerformanceCounter(&qpc);
+    ULONGLONG z = (ULONGLONG)qpc.QuadPart
+                ^ (GetTickCount64() << 17)
+                ^ ((ULONGLONG)GetCurrentProcessId() << 32)
+                ^ ((ULONGLONG)GetCurrentThreadId() << 48)
+                ^ ((ULONGLONG)InterlockedIncrement64(&g_pvp_rng_seq) * 0x9E3779B97F4A7C15ULL);
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static void pvp_seed_crt_rand(void)
+{
+    if (g_pvp_crt_srand != NULL) {
+        ULONGLONG r = pvp_rand_next_u64();
+        unsigned int seed = (unsigned int)(r ^ (r >> 32));
+        if (seed == 0) {
+            seed = 1;
+        }
+        g_pvp_crt_srand(seed);
+    }
+}
+
+static const INT32 k_pvp_apc_easy[20] = {
+    1296, 1297, 1298, 1299, 6296, 6297, 6298, 6299,
+    11296, 11297, 11298, 11299, 21296, 21297, 21298, 21299,
+    26296, 26297, 26298, 26299
+};
+
+static const INT32 k_pvp_apc_normal[51] = {
+    1201, 1202, 1203, 1204, 56200, 56201, 56202, 56203,
+    11201, 11202, 11203, 11204, 26201, 26202, 26203, 26204,
+    21201, 21202, 21203, 21204, 71200, 71203, 71206, 71209,
+    65121, 65122, 15121, 15122, 15123, 15124, 41201, 41202,
+    41210, 41213, 41216, 6200, 6201, 6202, 6203,
+    36200, 36201, 36202, 36203, 61200, 61203, 61206, 61209,
+    31200, 31201, 31202, 31203
+};
+
+static const INT32 k_pvp_apc_expert[51] = {
+    1205, 1206, 1207, 1208, 56204, 56205, 56206, 56207,
+    11205, 11206, 11207, 11208, 26205, 26206, 26207, 26208,
+    21205, 21206, 21207, 21208, 71201, 71204, 71207, 71210,
+    65123, 65124, 15125, 15126, 15127, 15128, 41203, 41204,
+    41211, 41214, 41217, 6204, 6205, 6206, 6207,
+    36204, 36205, 36206, 36207, 61201, 61204, 61207, 61210,
+    31204, 31205, 31206, 31207
+};
+
+static const INT32 k_pvp_apc_master[51] = {
+    1209, 1210, 1211, 1212, 56208, 56209, 56210, 56211,
+    11209, 11210, 11211, 11212, 26209, 26210, 26211, 26212,
+    21209, 21210, 21211, 21212, 71202, 71205, 71208, 71211,
+    65125, 65126, 15129, 15130, 15131, 15132, 41205, 41206,
+    41212, 41215, 41218, 6208, 6209, 6210, 6211,
+    36208, 36209, 36210, 36211, 61202, 61205, 61208, 61211,
+    31208, 31209, 31210, 31211
+};
+
+static INT32 pvp_pick_random_apc_id(INT32 apc_rp)
+{
+    const INT32 *pool_a = NULL;
+    size_t count_a = 0;
+    const INT32 *pool_b = NULL;
+    size_t count_b = 0;
+    if (apc_rp <= 800) {
+        pool_a = k_pvp_apc_easy;
+        count_a = sizeof(k_pvp_apc_easy) / sizeof(k_pvp_apc_easy[0]);
+        pool_b = k_pvp_apc_normal;
+        count_b = sizeof(k_pvp_apc_normal) / sizeof(k_pvp_apc_normal[0]);
+    } else if (apc_rp <= 1050) {
+        pool_a = k_pvp_apc_normal;
+        count_a = sizeof(k_pvp_apc_normal) / sizeof(k_pvp_apc_normal[0]);
+        pool_b = k_pvp_apc_expert;
+        count_b = sizeof(k_pvp_apc_expert) / sizeof(k_pvp_apc_expert[0]);
+    } else {
+        pool_a = k_pvp_apc_expert;
+        count_a = sizeof(k_pvp_apc_expert) / sizeof(k_pvp_apc_expert[0]);
+        pool_b = k_pvp_apc_master;
+        count_b = sizeof(k_pvp_apc_master) / sizeof(k_pvp_apc_master[0]);
+    }
+
+    size_t total = count_a + count_b;
+    INT32 chosen = pool_a[0];
+    for (int attempt = 0; attempt < 12; attempt++) {
+        size_t idx = (size_t)(pvp_rand_next_u64() % total);
+        chosen = (idx < count_a) ? pool_a[idx] : pool_b[idx - count_a];
+        int seen = 0;
+        for (int i = 0; i < 8; i++) {
+            if (g_pvp_recent_apcs[i] == chosen) {
+                seen = 1;
+                break;
+            }
+        }
+        if (!seen) {
+            break;
+        }
+    }
+    g_pvp_recent_apcs[g_pvp_recent_pos & 7] = chosen;
+    g_pvp_recent_pos++;
+    return chosen;
+}
+
+static void pvp_swap_msvc_wstring(BYTE *a, BYTE *b)
+{
+    if (a == b) {
+        return;
+    }
+    ULONGLONG cap_a = *(ULONGLONG *)(a + 0x20);
+    ULONGLONG cap_b = *(ULONGLONG *)(b + 0x20);
+    if (cap_a >= 8 || cap_b >= 8) {
+        void *pa = *(void **)a;
+        void *pb = *(void **)b;
+        *(void **)a = pb;
+        *(void **)b = pa;
+        if (pb != NULL) {
+            *(void **)pb = (void *)a;
+        }
+        if (pa != NULL) {
+            *(void **)pa = (void *)b;
+        }
+    }
+    BYTE tmp[32];
+    memcpy(tmp, a + 0x08, sizeof(tmp));
+    memcpy(a + 0x08, b + 0x08, sizeof(tmp));
+    memcpy(b + 0x08, tmp, sizeof(tmp));
+}
+
+static ULONGLONG __fastcall hook_pvp_swindler_load(void *self)
+{
+    pvp_seed_crt_rand();
+    return g_orig_pvp_swindler_load(self);
+}
+
+static ULONGLONG __fastcall hook_pvp_arcade_shuffle(void *self)
+{
+    pvp_seed_crt_rand();
+    return g_orig_pvp_arcade_shuffle(self);
+}
+
+static void __fastcall hook_pvp_trigger_hidden_apc(void *self)
+{
+    pvp_seed_crt_rand();
+    if (self != NULL) {
+        BYTE *name_begin = *(BYTE **)((BYTE *)self + 0x150);
+        BYTE *name_end   = *(BYTE **)((BYTE *)self + 0x158);
+        SIZE_T name_count = 0;
+        if (name_begin != NULL && name_end > name_begin) {
+            SIZE_T bytes = (SIZE_T)(name_end - name_begin);
+            if ((bytes % 0x28) == 0) {
+                name_count = bytes / 0x28;
+                if (name_count >= 2) {
+                    SIZE_T pick = (SIZE_T)(pvp_rand_next_u64() % name_count);
+                    pvp_swap_msvc_wstring(name_begin + pick * 0x28, name_begin + (name_count - 1) * 0x28);
+                }
+            }
+        }
+        INT32 prev_apc = *(INT32 *)((BYTE *)self + 0x10);
+        *(INT32 *)((BYTE *)self + 0x10) = 0;
+        g_orig_pvp_trigger_hidden_apc(self);
+        INT32 orig_apc = *(INT32 *)((BYTE *)self + 0x10);
+        if (orig_apc > 0) {
+            INT32 apc_rp = *(INT32 *)((BYTE *)self + 0x08);
+            INT32 chosen_apc = pvp_pick_random_apc_id(apc_rp);
+            *(INT32 *)((BYTE *)self + 0x10) = chosen_apc;
+            if (g_log != NULL) {
+                EnterCriticalSection(&g_cs);
+                fprintf(g_log, "pvp-random-match: hidden-apc rp=%d orig=%d chosen=%d name_pool=%Iu\n",
+                        (int)apc_rp, (int)orig_apc, (int)chosen_apc, name_count);
+                fflush(g_log);
+                LeaveCriticalSection(&g_cs);
+            }
+        } else {
+            *(INT32 *)((BYTE *)self + 0x10) = prev_apc;
+        }
+    } else {
+        g_orig_pvp_trigger_hidden_apc(self);
+    }
+}
+
+static void install_pvp_random_match_hooks(void)
+{
+    static int installed = 0;
+    if (installed) {
+        return;
+    }
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    BYTE *base = (BYTE *)exe;
+    static const BYTE exp_srand[8] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xD9
+    };
+    static const BYTE exp_swindler_load[16] = {
+        0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55,
+        0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xC8
+    };
+    static const BYTE exp_arcade_shuffle[16] = {
+        0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55,
+        0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xA1
+    };
+    static const BYTE exp_trigger_hidden[15] = {
+        0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57,
+        0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0xF1
+    };
+
+    int srand_ok = 0;
+    int load_ok = 0;
+    int arcade_ok = 0;
+    int trigger_ok = 0;
+
+    if (is_rva_in_exe_image(exe, PVP_CRT_SRAND_RVA, sizeof(exp_srand)) &&
+        memcmp(base + PVP_CRT_SRAND_RVA, exp_srand, sizeof(exp_srand)) == 0) {
+        g_pvp_crt_srand = (fn_pvp_crt_srand)(base + PVP_CRT_SRAND_RVA);
+        pvp_seed_crt_rand();
+        srand_ok = 1;
+    }
+
+    if (is_rva_in_exe_image(exe, PVP_SWINDLER_LOAD_RVA, sizeof(exp_swindler_load)) &&
+        memcmp(base + PVP_SWINDLER_LOAD_RVA, exp_swindler_load, sizeof(exp_swindler_load)) == 0) {
+        g_orig_pvp_swindler_load = (fn_pvp_self_only)pf_trampoline(base + PVP_SWINDLER_LOAD_RVA, (int)sizeof(exp_swindler_load));
+        if (g_orig_pvp_swindler_load != NULL &&
+            pf_patch_jmp(base + PVP_SWINDLER_LOAD_RVA, (void *)hook_pvp_swindler_load, (int)sizeof(exp_swindler_load))) {
+            load_ok = 1;
+        }
+    }
+
+    if (is_rva_in_exe_image(exe, PVP_ARCADE_SHUFFLE_RVA, sizeof(exp_arcade_shuffle)) &&
+        memcmp(base + PVP_ARCADE_SHUFFLE_RVA, exp_arcade_shuffle, sizeof(exp_arcade_shuffle)) == 0) {
+        g_orig_pvp_arcade_shuffle = (fn_pvp_self_only)pf_trampoline(base + PVP_ARCADE_SHUFFLE_RVA, (int)sizeof(exp_arcade_shuffle));
+        if (g_orig_pvp_arcade_shuffle != NULL &&
+            pf_patch_jmp(base + PVP_ARCADE_SHUFFLE_RVA, (void *)hook_pvp_arcade_shuffle, (int)sizeof(exp_arcade_shuffle))) {
+            arcade_ok = 1;
+        }
+    }
+
+    if (is_rva_in_exe_image(exe, PVP_TRIGGER_HIDDEN_APC_RVA, sizeof(exp_trigger_hidden)) &&
+        memcmp(base + PVP_TRIGGER_HIDDEN_APC_RVA, exp_trigger_hidden, sizeof(exp_trigger_hidden)) == 0) {
+        g_orig_pvp_trigger_hidden_apc = (fn_pvp_trigger_hidden_apc)pf_trampoline(base + PVP_TRIGGER_HIDDEN_APC_RVA, (int)sizeof(exp_trigger_hidden));
+        if (g_orig_pvp_trigger_hidden_apc != NULL &&
+            pf_patch_jmp(base + PVP_TRIGGER_HIDDEN_APC_RVA, (void *)hook_pvp_trigger_hidden_apc, (int)sizeof(exp_trigger_hidden))) {
+            trigger_ok = 1;
+        }
+    }
+
+    installed = 1;
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "pvp-random-match: installed srand=%d swindler_load=%d arcade_shuffle=%d trigger_hidden=%d\n",
+                srand_ok, load_ok, arcade_ok, trigger_ok);
         fflush(g_log);
         LeaveCriticalSection(&g_cs);
     }
@@ -6355,6 +6647,15 @@ static uap_combat_profile_t uap_get_combat_profile(int job, int growtype)
     }
 }
 
+static volatile LONG g_pvp_diag_cmd_calls = 0;
+static volatile LONG g_pvp_diag_cmd_match_logs = 0;
+static volatile LONG g_pvp_diag_use_logs = 0;
+static volatile LONG g_pvp_diag_tick_logs = 0;
+static volatile LONG g_pvp_diag_town_logs = 0;
+static DWORD g_pvp_diag_last_tick = 0;
+static DWORD g_pvp_diag_town_tick = 0;
+static int g_pvp_diag_last_scene = -1;
+
 static int __fastcall hook_uap_sm_check_cmd(void *sm, int skill_id, void *out_keys, unsigned char a4, unsigned char a5)
 {
     if (g_uap_in_dungeon && sm != NULL) {
@@ -6541,7 +6842,15 @@ static int __fastcall hook_uap_sm_check_cmd(void *sm, int skill_id, void *out_ke
             return dir;
         }
     }
-    return g_uap_orig_sm_check_cmd(sm, skill_id, out_keys, a4, a5);
+    int ret = g_uap_orig_sm_check_cmd(sm, skill_id, out_keys, a4, a5);
+    if (g_uap_exe != NULL && uap_get_scene_type() == 4) {
+        InterlockedIncrement(&g_pvp_diag_cmd_calls);
+        if (ret >= 0 && InterlockedIncrement(&g_pvp_diag_cmd_match_logs) <= 24) {
+            uap_log("pvp-diag: CheckSkillCommand MATCH sm=%p sid=%d a4=%u a5=%u -> ret=%d\n",
+                    sm, skill_id, (unsigned)a4, (unsigned)a5, ret);
+        }
+    }
+    return ret;
 }
 
 static unsigned char __fastcall hook_uap_use_skill(void *ch, int skill_id, unsigned char a3, unsigned char a4, unsigned char a5, int a6, unsigned char a7, unsigned char a8, unsigned char a9)
@@ -6610,7 +6919,19 @@ static unsigned char __fastcall hook_uap_use_skill(void *ch, int skill_id, unsig
             return ok;
         }
     }
-    return g_uap_orig_use_skill(ch, skill_id, a3, a4, a5, a6, a7, a8, a9);
+    unsigned char ok = g_uap_orig_use_skill(ch, skill_id, a3, a4, a5, a6, a7, a8, a9);
+    if (g_uap_exe != NULL && ch != NULL && uap_get_scene_type() == 4) {
+        __try {
+            void *lp = ((uap_get_local_plr_fn)(g_uap_exe + UAP_FN_GET_LOCAL_PLR_RVA))();
+            if (ch == lp && InterlockedIncrement(&g_pvp_diag_use_logs) <= 32) {
+                uap_log("pvp-diag: UseSkill sid=%d a3=%u a4=%u a5=%u a6=%d a7=%u a8=%u a9=%u -> ok=%u\n",
+                        skill_id, (unsigned)a3, (unsigned)a4, (unsigned)a5, a6,
+                        (unsigned)a7, (unsigned)a8, (unsigned)a9, (unsigned)ok);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return ok;
 }
 
 static void uap_pre_sync_dungeon_party(void *stage, void *cur_map)
@@ -8755,6 +9076,164 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
     }
 }
 
+static int pvp_diag_map0_level(void *pmgr, int sid)
+{
+    if (pmgr == NULL) {
+        return -1;
+    }
+    const BYTE *head = *(const BYTE *const *)((const BYTE *)pmgr + 0x50);
+    if (head == NULL) {
+        return -1;
+    }
+    const BYTE *node = *(const BYTE *const *)(head + 0x08);
+    for (int steps = 0; steps < 64 && node != NULL && node != head && node[0x19] == 0; steps++) {
+        int key = *(const int *)(node + 0x20);
+        if (sid == key) {
+            return *(const int *)(node + 0x30);
+        }
+        node = (sid < key) ? *(const BYTE *const *)(node + 0x00)
+                           : *(const BYTE *const *)(node + 0x10);
+    }
+    return -1;
+}
+
+static void pvp_diag_tick(void *ch)
+{
+    __try {
+        if (ch == NULL || g_uap_exe == NULL) {
+            return;
+        }
+        int scene = uap_get_scene_type();
+        void *gw = ((uap_get_game_mgr_fn)(g_uap_exe + UAP_FN_GET_GAME_MGR_RVA))();
+        int ch_type = gw ? *(int *)((BYTE *)gw + 0x1078) : -1;
+        int is_arena_town = (scene == 1 && ch_type == 8);
+        if (scene != 4 && !is_arena_town) {
+            if (g_pvp_diag_last_scene == 4) {
+                g_pvp_diag_last_scene = scene;
+                InterlockedExchange(&g_pvp_diag_tick_logs, 0);
+                InterlockedExchange(&g_pvp_diag_cmd_match_logs, 0);
+                InterlockedExchange(&g_pvp_diag_use_logs, 0);
+                InterlockedExchange(&g_pvp_diag_cmd_calls, 0);
+            }
+            return;
+        }
+        void *lp = ((uap_get_local_plr_fn)(g_uap_exe + UAP_FN_GET_LOCAL_PLR_RVA))();
+        if (ch != lp) {
+            return;
+        }
+        DWORD now = GetTickCount();
+        if (is_arena_town) {
+            if (g_pvp_diag_town_tick != 0 && (now - g_pvp_diag_town_tick) < 3000u) {
+                return;
+            }
+            if (InterlockedIncrement(&g_pvp_diag_town_logs) > 3) {
+                return;
+            }
+            g_pvp_diag_town_tick = now;
+        } else {
+            if (g_pvp_diag_last_scene == 4 && (now - g_pvp_diag_last_tick) < 2000u) {
+                return;
+            }
+            if (InterlockedIncrement(&g_pvp_diag_tick_logs) > 6) {
+                return;
+            }
+            g_pvp_diag_last_scene = 4;
+            g_pvp_diag_last_tick = now;
+        }
+
+        void *pvp_stage = (scene == 4 && gw != NULL) ? *(void **)((BYTE *)gw + 0x110) : NULL;
+        int pvp_st = (scene == 4 && pvp_stage != NULL) ? *(int *)((BYTE *)pvp_stage + 0xB0) : -1;
+        int active_tree = *(int *)((BYTE *)ch + 0x13700);
+        int n1221 = *(int *)(g_uap_exe + 0x9476598);
+        void *pmgr = ((void *(__fastcall *)(void))(g_uap_exe + 0x265A120))();
+        void *pmgr_pvp_sm = pmgr ? *(void **)((BYTE *)pmgr + 0x08) : NULL;
+        void *pmgr_sav_sm = pmgr ? *(void **)((BYTE *)pmgr + 0x10) : NULL;
+        __int64 map0_sz = pmgr ? *(__int64 *)((BYTE *)pmgr + 0x58) : -1;
+        __int64 map1_sz = pmgr ? *(__int64 *)((BYTE *)pmgr + 0x70) : -1;
+        int g1 = (int)((unsigned char (__fastcall *)(void *))(g_uap_exe + 0x3CBC510))(ch);
+        void *g2_obj = ((void *(__fastcall *)(void))(g_uap_exe + 0x27F74F0))();
+        int g2 = g2_obj ? (int)((unsigned char (__fastcall *)(void *))(g_uap_exe + 0x27F7880))(g2_obj) : -1;
+        void *g4_obj = ((void *(__fastcall *)(void))(g_uap_exe + 0x0AB3B70))();
+        int g4 = g4_obj ? (int)((unsigned char (__fastcall *)(void *))(g_uap_exe + 0x0AB47D0))(g4_obj) : -1;
+
+        int f13f63 = (int)((BYTE *)ch)[0x13F63];
+        void **vt = *(void ***)ch;
+        void *sm = ((uap_vtbl_get_ptr_fn)vt[0x2068 / sizeof(void *)])(ch);
+        unsigned int sm_lock = sm ? *(unsigned int *)((BYTE *)sm + 0x20) : 0xFFFFFFFFu;
+
+        int vec_len = 0;
+        int nonempty = 0;
+        int sample_sids[6] = { 0, 0, 0, 0, 0, 0 };
+        int sample_slots[6] = { -1, -1, -1, -1, -1, -1 };
+        int sample_cnt = 0;
+        if (sm != NULL) {
+            const short *vec_begin = *(const short **)((BYTE *)sm + 0xB0);
+            const short *vec_end = *(const short **)((BYTE *)sm + 0xB8);
+            if (vec_begin != NULL && vec_end >= vec_begin) {
+                __int64 raw_len = vec_end - vec_begin;
+                if (raw_len > 4096) raw_len = 4096;
+                vec_len = (int)raw_len;
+                for (int i = 0; i < vec_len; i++) {
+                    short slot = vec_begin[i];
+                    if (slot >= 0) {
+                        nonempty++;
+                        if (slot <= 13 && sample_cnt < 6) {
+                            sample_sids[sample_cnt] = i;
+                            sample_slots[sample_cnt] = (int)slot;
+                            sample_cnt++;
+                        }
+                    }
+                }
+            }
+        }
+        if (sample_cnt == 0) {
+            static const int fallback_sids[5] = { 20, 58, 282, 287, 292 };
+            for (int i = 0; i < 5; i++) {
+                sample_sids[i] = fallback_sids[i];
+                sample_slots[i] = -1;
+            }
+            sample_cnt = 5;
+        }
+
+        uap_log("pvp-diag: scene=%d chType=%d tree=%d n1221=%d gates=(%d,%d,%d) pmgr=(%p psm=%p ssm=%p m0=%lld m1=%lld) stage=%p(st=%d) ch=%p(13f63=%d) sm=%p(lock=0x%X slots=%d)\n",
+                scene, ch_type, active_tree, n1221, g1, g2, g4,
+                pmgr, pmgr_pvp_sm, pmgr_sav_sm, (long long)map0_sz, (long long)map1_sz,
+                pvp_stage, pvp_st, ch, f13f63, sm, sm_lock, nonempty);
+
+        uap_vtbl_get_skill_fn fn_get_sk = (uap_vtbl_get_skill_fn)vt[0x1DB0 / sizeof(void *)];
+        uap_skill_get_lv_fn fn_get_lv = (uap_skill_get_lv_fn)(g_uap_exe + UAP_FN_SKILL_GET_LV_RVA);
+
+        for (int i = 0; i < sample_cnt; i++) {
+            int sid = sample_sids[i];
+            int slot = sample_slots[i];
+            void *sk = fn_get_sk(ch, sid, 1);
+            int t0_lv = -1, t1_lv = -1, ac_lv = -1;
+            if (sid >= 0 && sid < 512) {
+                void *sk_t0 = *(void **)((BYTE *)ch + 0xB700 + sid * 0x20 + 0x18);
+                void *sk_t1 = *(void **)((BYTE *)ch + 0xF700 + sid * 0x20 + 0x18);
+                void *sk_ac = *(void **)((BYTE *)ch + 0x7700 + sid * 0x20 + 0x18);
+                t0_lv = sk_t0 ? uap_decrypt_read((const BYTE *)sk_t0 + 0x1B70) : -1;
+                t1_lv = sk_t1 ? uap_decrypt_read((const BYTE *)sk_t1 + 0x1B70) : -1;
+                ac_lv = sk_ac ? uap_decrypt_read((const BYTE *)sk_ac + 0x1B70) : -1;
+            }
+            int m0_lv = pvp_diag_map0_level(pmgr, sid);
+            if (sk == NULL) {
+                uap_log("pvp-diag:  sid=%d slot=%d sk=NULL arrLv=(t0=%d,t1=%d,ac=%d) map0Lv=%d\n",
+                        sid, slot, t0_lv, t1_lv, ac_lv, m0_lv);
+            } else {
+                int lv0 = fn_get_lv(sk, 0);
+                int lv1 = fn_get_lv(sk, 1);
+                int raw0 = uap_decrypt_read((const BYTE *)sk + 0x1B70);
+                int raw1 = uap_decrypt_read((const BYTE *)sk + 0x1B78);
+                uap_log("pvp-diag:  sid=%d slot=%d sk=%p getLv=(%d,%d) raw=(%d,%d) arrLv=(t0=%d,t1=%d,ac=%d) map0Lv=%d\n",
+                        sid, slot, sk, lv0, lv1, raw0, raw1, t0_lv, t1_lv, ac_lv, m0_lv);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        uap_log("pvp-diag: SEH exception code=0x%08lX\n", (unsigned long)GetExceptionCode());
+    }
+}
+
 static void __fastcall hook_uap_charac_proc(void *ch)
 {
     if (g_uap_in_dungeon && ch != NULL) {
@@ -8775,6 +9254,7 @@ static void __fastcall hook_uap_charac_proc(void *ch)
             }
         }
     }
+    pvp_diag_tick(ch);
     g_uap_orig_charac_proc(ch);
 }
 

@@ -254,21 +254,42 @@ func TestArenaRoomHubHiddenAPCMatchingNewAcksAndRaidLobby(t *testing.T) {
 	ws2.role.WireID = 22
 	ws2.role.ID = 220
 
-	// 1. Ranked 1v1 matching with Swindler installed creates HiddenAPC (mode 9).
+	// 1. Ranked 1v1 CMD 512 acknowledges queue (ACK 512 + NOTI 492(1)) without unsolicited NOTI 41.
 	matchOut, err := ws1.handleRequestIntegratedMatching([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
-	if err != nil || len(matchOut) < 4 {
+	if err != nil || len(matchOut) < 2 {
 		t.Fatalf("handleRequestIntegratedMatching failed: %v %+v", err, matchOut)
 	}
-	if ws1.arenaState().Room == nil || ws1.arenaState().Room.GameMode != protocol.PvPModeHiddenAPC {
-		t.Fatalf("expected ranked 1v1 with Swindler to use PvPModeHiddenAPC(9), got %+v", ws1.arenaState().Room)
+	var sawNoti492Start, sawUnsolicited41 bool
+	for _, pkt := range matchOut {
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiIntegrateMatchingState && len(pkt.Payload) == 1 && pkt.Payload[0] == 1 {
+			sawNoti492Start = true
+		}
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomInfo {
+			sawUnsolicited41 = true
+		}
+	}
+	if !sawNoti492Start || sawUnsolicited41 || !ws1.arenaState().Queued {
+		t.Fatalf("CMD 512 expected queued=true, NOTI 492(1), no NOTI 41: queued=%v noti492=%v noti41=%v", ws1.arenaState().Queued, sawNoti492Start, sawUnsolicited41)
+	}
+	cancelOut, err := ws1.handleCancelIntegratedMatching(nil)
+	if err != nil || len(cancelOut) != 2 || cancelOut[0].ID != protocol.CmdCancelIntegratedMatching || cancelOut[1].ID != protocol.NotiIntegrateMatchingState || cancelOut[1].Payload[0] != 0 || ws1.arenaState().Queued {
+		t.Fatalf("CMD 513 expected ACK 513 + NOTI 492(0) and queued=false, got %+v queued=%v err=%v", cancelOut, ws1.arenaState().Queued, err)
 	}
 
-	// 2. Arcade matching (matchType 10) uses PvPModeArcadeAI (mode 10).
-	if _, err := ws1.handleRequestIntegratedMatching([]byte{10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}); err != nil {
-		t.Fatalf("arcade matching failed: %v", err)
+	// 1b. Client-initiated CMD 50 (RoomType=2, MapIndex=0) with Swindler installed creates HiddenAPC (mode 9) with a randomized valid MapIndex (< MaxPvPMapIndex).
+	if _, err := ws1.handleMakePvPRoom([]byte{1, 0, 0, 0, 2, 0}); err != nil {
+		t.Fatalf("CMD 50 HiddenAPC failed: %v", err)
 	}
-	if ws1.arenaState().Room.GameMode != protocol.PvPModeArcadeAI {
-		t.Fatalf("expected matchType=10 to use PvPModeArcadeAI(10), got %+v", ws1.arenaState().Room)
+	if ws1.arenaState().Room == nil || ws1.arenaState().Room.GameMode != protocol.PvPModeHiddenAPC || ws1.arenaState().Room.MapIndex >= protocol.MaxPvPMapIndex {
+		t.Fatalf("expected CMD 50 RoomType=2 to use PvPModeHiddenAPC(9) map<%d, got %+v", protocol.MaxPvPMapIndex, ws1.arenaState().Room)
+	}
+
+	// 2. Client-initiated CMD 50 (RoomType=3, MapIndex=0) uses PvPModeArcadeAI (mode 10) with a randomized valid MapIndex (< MaxPvPMapIndex).
+	if _, err := ws1.handleMakePvPRoom([]byte{1, 0, 0, 0, 3, 1}); err != nil {
+		t.Fatalf("CMD 50 Arcade failed: %v", err)
+	}
+	if ws1.arenaState().Room == nil || ws1.arenaState().Room.GameMode != protocol.PvPModeArcadeAI || ws1.arenaState().Room.MapIndex >= protocol.MaxPvPMapIndex {
+		t.Fatalf("expected CMD 50 RoomType=3 to use PvPModeArcadeAI(10) map<%d, got %+v", protocol.MaxPvPMapIndex, ws1.arenaState().Room)
 	}
 
 	// 3. Cross-session Free PvP room create + join + exit cleanup.
@@ -287,9 +308,22 @@ func TestArenaRoomHubHiddenAPCMatchingNewAcksAndRaidLobby(t *testing.T) {
 	if ws2.arenaState().Room == nil || ws2.arenaState().Room.RoomID != rid {
 		t.Fatalf("ws2 expected to join room %d, got %+v", rid, ws2.arenaState().Room)
 	}
-	// Exit clears queued + room.
-	if exitOut, _ := ws2.handlePvPSimpleAck(protocol.CmdMatchingDungeonExit, nil); len(exitOut) != 1 || exitOut[0].Payload[0] != 1 {
+	// Exit clears queued + room and emits ACK 514 + NOTI 43 + return-to-town batch (NOTI 3/23/24/492/48).
+	exitOut, _ := ws2.handlePvPSimpleAck(protocol.CmdMatchingDungeonExit, nil)
+	if len(exitOut) < 2 || exitOut[0].ID != protocol.CmdMatchingDungeonExit || exitOut[0].Payload[0] != 1 {
 		t.Fatalf("CMD 514 exit failed: %+v", exitOut)
+	}
+	var gotExitSeat43, gotExitIdle492 bool
+	for _, pkt := range exitOut {
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPSeatState && len(pkt.Payload) == 8 && pkt.Payload[2] == protocol.PvPModeFree && pkt.Payload[4] == 1 && pkt.Payload[5] == 0 {
+			gotExitSeat43 = true
+		}
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiIntegrateMatchingState && len(pkt.Payload) == 1 && pkt.Payload[0] == 0 {
+			gotExitIdle492 = true
+		}
+	}
+	if !gotExitSeat43 || !gotExitIdle492 {
+		t.Fatalf("CMD 514 exit missing NOTI 43(seat1 cleared,mode=0) or NOTI 492(0): seat43=%v idle492=%v out=%+v", gotExitSeat43, gotExitIdle492, exitOut)
 	}
 	if ws2.arenaState().Room != nil {
 		t.Fatalf("expected ws2.arena.Room cleared after CMD 514")

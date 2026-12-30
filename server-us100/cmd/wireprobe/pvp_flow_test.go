@@ -124,22 +124,57 @@ func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
 	t.Setenv("DFO_ARENA_SWINDLER_ENABLED", "1")
 	ws, st := setupTestArenaSession(t, 8, 1000)
 
-	// 1. Integrated matching fulfills immediately with an AI Duel room (mode 10).
+	// 1. Integrated matching (CMD 512) acknowledges queue with ACK 512 + NOTI 492(1)
+	// and MUST NOT emit unsolicited NOTI 41 (which softlocks DFO.exe in State 4).
 	matchOut, err := ws.handleRequestIntegratedMatching([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
 	if err != nil {
 		t.Fatalf("handleRequestIntegratedMatching: %v", err)
 	}
-	var sawAck512, sawNoti41 bool
+	var sawAck512, sawNoti492, sawNoti41 bool
 	for _, pkt := range matchOut {
 		if pkt.Kind == 1 && pkt.ID == protocol.CmdRequestIntegratedMatching && pkt.Payload[0] == 1 {
 			sawAck512 = true
+		}
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiIntegrateMatchingState && len(pkt.Payload) == 1 && pkt.Payload[0] == 1 {
+			sawNoti492 = true
 		}
 		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomInfo {
 			sawNoti41 = true
 		}
 	}
-	if !sawAck512 || !sawNoti41 {
-		t.Fatalf("expected ACK 512 and NOTI 41 room info: ack=%v noti41=%v", sawAck512, sawNoti41)
+	if !sawAck512 || !sawNoti492 || sawNoti41 {
+		t.Fatalf("CMD 512 expected ACK 512 + NOTI 492(1) without NOTI 41: ack=%v noti492=%v noti41=%v", sawAck512, sawNoti492, sawNoti41)
+	}
+
+	// 1b. Native TriggerHiddenAPC CMD 50 (RoomType=2, MapIndex=0) creates HiddenAPC room (mode 9) with a randomized valid MapIndex (< MaxPvPMapIndex).
+	hiddenReq := []byte{1, 0, 0, 0, 2, 0}
+	makeOut, err := ws.handleMakePvPRoom(hiddenReq)
+	if err != nil {
+		t.Fatalf("handleMakePvPRoom(HiddenAPC): %v", err)
+	}
+	var sawAck50, sawRoomNoti41 bool
+	for _, pkt := range makeOut {
+		if pkt.Kind == 1 && pkt.ID == protocol.CmdMakePvPRoom && pkt.Payload[0] == 1 {
+			sawAck50 = true
+		}
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomInfo && len(pkt.Payload) >= 13 {
+			// Header: u16 count + u16 roomID + u8 useDefault + [u32 nameLen + name] + u8 maxUsers + u8 state + u16 mapIdx + u8 mode
+			pos := 5
+			if pkt.Payload[4] == 0 {
+				nameLen := int(binary.LittleEndian.Uint32(pkt.Payload[5:9]))
+				pos = 9 + nameLen
+			}
+			if pos+5 <= len(pkt.Payload) {
+				gotMap := binary.LittleEndian.Uint16(pkt.Payload[pos+2 : pos+4])
+				gotMode := pkt.Payload[pos+4]
+				if gotMap < protocol.MaxPvPMapIndex && gotMode == protocol.PvPModeHiddenAPC {
+					sawRoomNoti41 = true
+				}
+			}
+		}
+	}
+	if !sawAck50 || !sawRoomNoti41 {
+		t.Fatalf("CMD 50 HiddenAPC expected ACK 50 + NOTI 41(map<%d,mode=9): ack=%v noti41=%v", protocol.MaxPvPMapIndex, sawAck50, sawRoomNoti41)
 	}
 
 	// 2. Start & Win Hidden APC AI Duel.
@@ -184,6 +219,25 @@ func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
 	if bag.Gold != 1000+arenaWinGold {
 		t.Fatalf("gold mismatch: got %d want %d", bag.Gold, 1000+arenaWinGold)
 	}
+
+	// 3. CMD 57 completes settlement and returns Hidden APC 1v1 player to Arena Town 10.
+	settleOut, err := ws.handlePvPSimpleAck(protocol.CmdEndPvPResult, nil)
+	if err != nil {
+		t.Fatalf("handlePvPSimpleAck(CmdEndPvPResult): %v", err)
+	}
+	var sawWait42, sawClose42 bool
+	for _, pkt := range settleOut {
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomState && len(pkt.Payload) == 11 {
+			if pkt.Payload[2] == protocol.PvPRoomStateWaiting && pkt.Payload[3] == 0 {
+				sawWait42 = true
+			} else if pkt.Payload[2] == protocol.PvPRoomStateClosed {
+				sawClose42 = true
+			}
+		}
+	}
+	if !sawWait42 || !sawClose42 || ws.arenaState().Room != nil {
+		t.Fatalf("CMD 57 expected waiting+closed NOTI 42 and room cleared: wait42=%v close42=%v roomNil=%v", sawWait42, sawClose42, ws.arenaState().Room == nil)
+	}
 }
 
 func TestTownPvPRecordPacketAndGradeCurve(t *testing.T) {
@@ -225,5 +279,71 @@ func TestTownPvPRecordPacketAndGradeCurve(t *testing.T) {
 	}
 	if g := computePvPGradeFromExp(6345000); g != 22 {
 		t.Fatalf("grade(6345000)=%d want 22", g)
+	}
+}
+
+func TestArenaRandomMapAndTierRP(t *testing.T) {
+	t.Setenv("DFO_ARENA_SWINDLER_ENABLED", "1")
+	cases := [][2]uint32{
+		{600, 600},
+		{700, 701},
+		{800, 801},
+		{900, 901},
+		{1200, 1200},
+	}
+	for _, tc := range cases {
+		if got := arenaAPCTierRP(tc[0]); got != tc[1] {
+			t.Fatalf("arenaAPCTierRP(%d)=%d want %d", tc[0], got, tc[1])
+		}
+	}
+
+	ws, _ := setupTestArenaSession(t, 8, 1000)
+	extractMap := func(pkts []outboundPacket) uint16 {
+		for _, pkt := range pkts {
+			if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomInfo && len(pkt.Payload) >= 13 {
+				pos := 5
+				if pkt.Payload[4] == 0 {
+					nameLen := int(binary.LittleEndian.Uint32(pkt.Payload[5:9]))
+					pos = 9 + nameLen
+				}
+				if pos+5 <= len(pkt.Payload) {
+					return binary.LittleEndian.Uint16(pkt.Payload[pos+2 : pos+4])
+				}
+			}
+		}
+		t.Fatalf("NOTI 41 missing from %+v", pkts)
+		return 0
+	}
+
+	hiddenReq := []byte{1, 0, 0, 0, 2, 0}
+	seen := map[uint16]bool{}
+	var prev uint16
+	for i := 0; i < 16; i++ {
+		out, err := ws.handleMakePvPRoom(hiddenReq)
+		if err != nil {
+			t.Fatalf("iter %d handleMakePvPRoom(HiddenAPC): %v", i, err)
+		}
+		m := extractMap(out)
+		if m >= protocol.MaxPvPMapIndex {
+			t.Fatalf("iter %d map=%d >= MaxPvPMapIndex(%d)", i, m, protocol.MaxPvPMapIndex)
+		}
+		if i > 0 && m == prev {
+			t.Fatalf("iter %d repeated immediately preceding map %d", i, m)
+		}
+		seen[m] = true
+		prev = m
+	}
+	if len(seen) < 2 {
+		t.Fatalf("expected at least 2 distinct maps across 16 matches, got %v", seen)
+	}
+
+	// Free PvP (RoomType=0, MapIndex=0) must preserve MapIndex=0.
+	freeReq := []byte{1, 0, 0, 0, 0, 0}
+	freeOut, err := ws.handleMakePvPRoom(freeReq)
+	if err != nil {
+		t.Fatalf("handleMakePvPRoom(Free): %v", err)
+	}
+	if got := extractMap(freeOut); got != 0 {
+		t.Fatalf("Free PvP MapIndex=%d want 0", got)
 	}
 }
