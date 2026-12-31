@@ -63,6 +63,57 @@ WALLPAPERS = [
 
 WALLPAPER_MAP = {item[0]: item for item in WALLPAPERS}
 
+# Curated animated aurora, beam, and particle palettes harmonized with each Lv.100 artwork
+WALLPAPER_THEMES = {
+    'wisdom': {
+        'aurora_a': (255, 206, 92),
+        'aurora_b': (146, 86, 255),
+        'particle': (255, 232, 152),
+        'beam': (255, 222, 130),
+    },
+    'next_journey': {
+        'aurora_a': (255, 198, 102),
+        'aurora_b': (72, 186, 235),
+        'particle': (255, 236, 178),
+        'beam': (130, 212, 255),
+    },
+    'stormlane': {
+        'aurora_a': (108, 192, 255),
+        'aurora_b': (176, 104, 255),
+        'particle': (196, 234, 255),
+        'beam': (148, 210, 255),
+    },
+    'basilica': {
+        'aurora_a': (255, 224, 138),
+        'aurora_b': (238, 148, 86),
+        'particle': (255, 244, 196),
+        'beam': (255, 232, 160),
+    },
+    'revelation': {
+        'aurora_a': (235, 104, 148),
+        'aurora_b': (132, 82, 225),
+        'particle': (255, 212, 224),
+        'beam': (220, 138, 255),
+    },
+    'purgatory': {
+        'aurora_a': (248, 112, 74),
+        'aurora_b': (158, 56, 188),
+        'particle': (255, 198, 138),
+        'beam': (255, 136, 92),
+    },
+    'bakal': {
+        'aurora_a': (255, 148, 62),
+        'aurora_b': (226, 62, 78),
+        'particle': (255, 220, 142),
+        'beam': (255, 168, 84),
+    },
+}
+
+
+def wallpaper_theme(key: str = 'wisdom') -> dict:
+    """Return harmonized RGB color tuples for the given wallpaper key."""
+    return WALLPAPER_THEMES.get(key, WALLPAPER_THEMES['wisdom'])
+
 # High-res Lv.100 class/awakening hero cut-ins (transparent RGBA)
 HERO_ILLUSTS = [
     ('sprite_interface2_charactercreatever2.NPK', 'sprite/interface2/charactercreatever2/(tn)classillust.img', 6),
@@ -126,10 +177,11 @@ def load_hero_illust(packs: Path, extra_packs: tuple[Path, ...] = ()) -> Image.I
     return None
 
 
-def make_scenic_backdrop(im: Image.Image, width: int, height: int) -> Image.Image:
-    """Compose a rich, atmospheric dark-gold Lv.100 window backdrop with optimal UI contrast."""
-    w = max(320, int(width))
-    h = max(240, int(height))
+def make_scenic_backdrop(im: Image.Image, width: int, height: int, overscan: int = 0) -> Image.Image:
+    """Compose a rich, atmospheric dark-gold Lv.100 window backdrop with optional pan overscan."""
+    pad = max(0, int(overscan))
+    w = max(320, int(width)) + pad * 2
+    h = max(240, int(height)) + pad * 2
     iw, ih = im.size
     scale = max(w / iw, h / ih)
     nw, nh = max(w, int(round(iw * scale))), max(h, int(round(ih * scale)))
@@ -137,8 +189,8 @@ def make_scenic_backdrop(im: Image.Image, width: int, height: int) -> Image.Imag
     x0 = (nw - w) // 2
     y0 = max(0, (nh - h) // 3)
     cropped = resized.crop((x0, y0, x0 + w, y0 + h)).convert('RGBA')
-    # Subtle cinematic richness and soft background depth so foreground glass cards pop cleanly
-    cropped = ImageEnhance.Color(cropped).enhance(1.12)
-    cropped = ImageEnhance.Brightness(cropped).enhance(0.54)
-    cropped = cropped.filter(ImageFilter.GaussianBlur(radius=1.2))
+    # Luminous richness and soft depth so animated aurora & foreground glass cards shine harmoniously
+    cropped = ImageEnhance.Color(cropped).enhance(1.16)
+    cropped = ImageEnhance.Brightness(cropped).enhance(0.60)
+    cropped = cropped.filter(ImageFilter.GaussianBlur(radius=1.1))
     return cropped

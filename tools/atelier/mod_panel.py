@@ -46,8 +46,9 @@ class ModWorkshopPanel(QFrame):
         hdr.addStretch()
         self.merge_badge = QLabel('原版 Script.pvf')
         self.merge_badge.setStyleSheet(
-            'color:#92d6c8;font-size:11px;padding:3px 9px;background:rgba(16,14,26,0.85);'
-            'border:1px solid rgba(146,214,200,0.4);border-radius:6px;'
+            'color:#92f0dc;font-size:11px;font-weight:bold;padding:3px 10px;'
+            'background:rgba(16,28,32,0.72);'
+            'border:1px solid rgba(114,228,204,0.48);border-radius:8px;'
         )
         hdr.addWidget(self.merge_badge)
         lay.addLayout(hdr)

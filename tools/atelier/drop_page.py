@@ -260,14 +260,16 @@ class DifficultyCard(QFrame):
         if self._selected:
             self.setStyleSheet(
                 f"DifficultyCard{{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                f"stop:0 rgba(235,190,74,0.22),stop:1 rgba(26,18,38,0.92));"
-                f"border:2px solid {self._accent};border-radius:11px;}}"
+                f"stop:0 rgba(245,198,80,0.28),stop:0.55 rgba(62,36,84,0.72),stop:1 rgba(20,16,34,0.86));"
+                f"border:2px solid {self._accent};border-radius:12px;}}"
             )
         else:
             self.setStyleSheet(
-                "DifficultyCard{background:rgba(16,13,26,0.82);"
-                "border:1px solid rgba(212,175,55,0.26);border-radius:11px;}"
-                f"DifficultyCard:hover{{background:rgba(28,22,44,0.90);border-color:{self._accent};}}"
+                "DifficultyCard{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+                "stop:0 rgba(28,22,48,0.70),stop:1 rgba(14,12,26,0.78));"
+                "border:1px solid rgba(226,186,86,0.30);border-radius:12px;}"
+                f"DifficultyCard:hover{{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+                f"stop:0 rgba(48,34,76,0.82),stop:1 rgba(22,18,38,0.86));border-color:{self._accent};}}"
             )
 
     def refresh(self, cfg: dict):
@@ -530,8 +532,14 @@ class EquipmentPickerDialog(QDialog):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setStyleSheet('QScrollArea{border:1px solid rgba(212,175,55,0.28);border-radius:8px;background:rgba(10,8,18,0.8);}')
+        scroll.viewport().setObjectName('DropPickerViewport')
+        scroll.setStyleSheet(
+            'QScrollArea{border:1px solid rgba(226,186,86,0.30);border-radius:9px;background:rgba(14,12,26,0.58);}'
+            'QWidget#DropPickerViewport{background:transparent;}'
+        )
         self.grid_host = QWidget()
+        self.grid_host.setObjectName('DropPickerBody')
+        self.grid_host.setStyleSheet('QWidget#DropPickerBody{background:transparent;}')
         self.grid = QGridLayout(self.grid_host)
         self.grid.setContentsMargins(10, 10, 10, 10)
         self.grid.setSpacing(8)

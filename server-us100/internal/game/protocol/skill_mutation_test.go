@@ -150,4 +150,14 @@ func TestUS100AutoAllocateSkillPurchase(t *testing.T) {
 	if _, err := DecodeSkillPurchase(makePkt(2)); err == nil {
 		t.Fatal("expected mode 2 to be rejected")
 	}
+	for _, mode := range []byte{0, 1, 3} {
+		ack, err := SkillPurchaseSuccessWithMode(0, 10, 5, []LearnedSkill{{ID: 46, Level: 2, Slot: 14}}, mode)
+		if err != nil {
+			t.Fatalf("SkillPurchaseSuccessWithMode(%d): %v", mode, err)
+		}
+		// Header(1+1+2+2+1=7) + 1*entry(5) + tail(3) = 15 bytes; tail[0] echoes mode.
+		if len(ack) != 15 || ack[12] != mode || ack[13] != 0 || ack[14] != 0 {
+			t.Fatalf("SkillPurchaseSuccessWithMode(%d) = %x, want tail [%02x 00 00]", mode, ack, mode)
+		}
+	}
 }

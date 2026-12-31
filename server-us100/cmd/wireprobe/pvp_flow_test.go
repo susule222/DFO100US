@@ -226,9 +226,14 @@ func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handlePvPSimpleAck(CmdEndPvPResult): %v", err)
 	}
-	var sawWait42, sawClose42 bool
+	var sawAck57, sawSeat43, sawWait42, sawClose42 bool
 	for _, pkt := range settleOut {
-		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomState && len(pkt.Payload) == 11 {
+		switch {
+		case pkt.Kind == 1 && pkt.ID == protocol.CmdEndPvPResult:
+			sawAck57 = true
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPSeatState && len(pkt.Payload) == 8 && pkt.Payload[4] == 0 && pkt.Payload[5] == 0 && binary.LittleEndian.Uint16(pkt.Payload[6:8]) == 0:
+			sawSeat43 = true
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomState && len(pkt.Payload) == 11:
 			if pkt.Payload[2] == protocol.PvPRoomStateWaiting && pkt.Payload[3] == 0 {
 				sawWait42 = true
 			} else if pkt.Payload[2] == protocol.PvPRoomStateClosed {
@@ -236,8 +241,9 @@ func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
 			}
 		}
 	}
-	if !sawWait42 || !sawClose42 || ws.arenaState().Room != nil {
-		t.Fatalf("CMD 57 expected waiting+closed NOTI 42 and room cleared: wait42=%v close42=%v roomNil=%v", sawWait42, sawClose42, ws.arenaState().Room == nil)
+	if !sawAck57 || !sawSeat43 || sawWait42 || !sawClose42 || ws.arenaState().Room != nil {
+		t.Fatalf("CMD 57 expected ACK57 + NOTI43(clear) + closed NOTI42 (no waiting NOTI42) and room cleared: ack57=%v seat43=%v wait42=%v close42=%v roomNil=%v",
+			sawAck57, sawSeat43, sawWait42, sawClose42, ws.arenaState().Room == nil)
 	}
 }
 

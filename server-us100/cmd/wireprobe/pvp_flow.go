@@ -1072,7 +1072,9 @@ func (w *worldSession) handleMakePvPRoomWithAck(ackID uint16, p []byte) ([]outbo
 		mode = protocol.PvPModeArcadeAI
 		maxUsers = 2
 	}
-	if (mode == protocol.PvPModeHiddenAPC || mode == protocol.PvPModeArcadeAI) && req.MapIndex == 0 {
+	if mode == protocol.PvPModePractice && req.MapIndex == 0 {
+		mapIdx = protocol.PracticeDefaultPvPMapIndex
+	} else if (mode == protocol.PvPModeHiddenAPC || mode == protocol.PvPModeArcadeAI) && req.MapIndex == 0 {
 		mapIdx = pickRandomPvPMapIndex(w.arenaState())
 	}
 	name := strings.TrimSpace(req.Name)
@@ -1448,6 +1450,33 @@ func (w *worldSession) handlePvPSimpleAck(cmdID uint16, p []byte) ([]outboundPac
 }
 
 func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []byte) ([]outboundPacket, error) {
+	if cmdID == protocol.CmdPvPSkillTutorialComplete {
+		return nil, nil
+	}
+	if cmdID == protocol.CmdArcadePvPDataCopy {
+		// DFO.exe sends CMD 1260 from both Arena and normal towns (0x14265adc7)
+		// with no ACK 1260 handler. Outside Arena, emit only NOTI 1222 so
+		// PvPSkillMgr is updated without overwriting pve_sm via NOTI 1223.
+		if w != nil && w.characters != nil && w.role.ID != 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			key := fmt.Sprintf("pvp-copy:%d:%x", w.role.ID, sha256.Sum256(rawFrame))
+			if saved, _, err := w.characters.CopyPvEToPvPSkills(ctx, w.role, key); err == nil {
+				saved.WireID = w.role.WireID
+				w.role = saved
+				if w.isArenaSession() {
+					if out, serr := appendPvPSkillSyncPackets(nil, w, w.characters, saved, "pvp_skills_copied_noti"); serr == nil && len(out) > 0 {
+						out = append(out, statusRecalcPacket("pvp_skills_copied_status_recalculated"))
+						return out, nil
+					}
+				} else if binBody, berr := w.characters.EntryPvPSkillsBinary(saved); berr == nil && len(binBody) > 0 {
+					return []outboundPacket{{Name: "pvp_skills_copied_binary_noti", Kind: 0, ID: protocol.NotiPvPSkillBinary, Payload: binBody}}, nil
+				}
+			}
+		}
+		return nil, nil
+	}
+
 	ackless := cmdID == protocol.CmdSetPvPSeatState ||
 		cmdID == protocol.CmdSetPvPTeamMode ||
 		cmdID == protocol.CmdSetPvPMapIndex ||
@@ -1456,8 +1485,7 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 		cmdID == protocol.CmdIntegrateMatchingDirectComplete ||
 		cmdID == protocol.CmdIntegrateMatchingModeChange ||
 		cmdID == protocol.CmdPvPMissionArcadeMode ||
-		cmdID == protocol.CmdPvPMissionUserData ||
-		cmdID == protocol.CmdArcadePvPDataCopy
+		cmdID == protocol.CmdPvPMissionUserData
 
 	if !w.arenaMatchAllowed() {
 		if ackless {
@@ -1758,18 +1786,21 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 		}
 		if r := w.arenaState().Room; r != nil {
 			r.State = 0
-			mapIdx := protocol.SanitizePvPMapIndex(r.MapIndex)
-			extra := arcadeExtraOfRoom(r)
-			waitingNoti := outboundPacket{
-				Name:    "pvp_end_result_room_waiting",
-				Kind:    0,
-				ID:      protocol.NotiPvPRoomState,
-				Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, protocol.PvPRoomStateWaiting, 0, mapIdx, r.GameMode, extra),
-			}
-			out = append(out, waitingNoti)
 			if r.GameMode == protocol.PvPModeHiddenAPC || r.GameMode == protocol.PvPModeArcadeAI || w.channelType == 8 {
+				// Do not emit NOTI 42 (PvPRoomStateWaiting=1) before leaving:
+				// DFO.exe Noti42 calls PvPStage::SetState(1,0) -> GetPvPRoomUI()->Show(true),
+				// and neither SetMyRoom(NULL) nor PvPStage::OnLeave hides that window.
 				out = append(out, w.leaveArenaRoomPackets(0xff, true)...)
 			} else {
+				mapIdx := protocol.SanitizePvPMapIndex(r.MapIndex)
+				extra := arcadeExtraOfRoom(r)
+				waitingNoti := outboundPacket{
+					Name:    "pvp_end_result_room_waiting",
+					Kind:    0,
+					ID:      protocol.NotiPvPRoomState,
+					Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, protocol.PvPRoomStateWaiting, 0, mapIdx, r.GameMode, extra),
+				}
+				out = append(out, waitingNoti)
 				globalArenaRooms().Broadcast(w, []outboundPacket{waitingNoti})
 				rec := w.loadArenaRecord()
 				out = append(out, outboundPacket{Name: "pvp_end_result_record", Kind: 0, ID: protocol.NotiPvPRecord, Payload: protocol.EncodePvPRecordNoti(rec.toWire())})
@@ -1874,25 +1905,6 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 
 	case protocol.CmdCheckPvPPrivateChar:
 		return []outboundPacket{{Name: "pvp_check_private_char_ack", Kind: 1, ID: cmdID, Payload: []byte{1, 0}}}, nil
-
-	case protocol.CmdArcadePvPDataCopy:
-		// DFO.exe has no ACK 1260 handler; sync copied PvE -> PvP skills via NOTI 1223.
-		if w.characters != nil && w.role.ID != 0 {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			key := fmt.Sprintf("pvp-copy:%d:%x", w.role.ID, sha256.Sum256(rawFrame))
-			if saved, _, err := w.characters.CopyPvEToPvPSkills(ctx, w.role, key); err == nil {
-				saved.WireID = w.role.WireID
-				w.role = saved
-				if body, berr := w.characters.EntryPvPSkills(saved); berr == nil && len(body) > 0 {
-					out := []outboundPacket{{Name: "pvp_skills_copied_noti", Kind: 0, ID: protocol.NotiPvPSkillProto, Payload: body}}
-					out = appendPvPDarkKnightCombos(out, w.characters, saved)
-					out = append(out, statusRecalcPacket("pvp_skills_copied_status_recalculated"))
-					return out, nil
-				}
-			}
-		}
-		return nil, nil
 
 	case protocol.CmdPvPRoomForSimulation:
 		return w.handleMakePvPRoomWithAck(cmdID, p)

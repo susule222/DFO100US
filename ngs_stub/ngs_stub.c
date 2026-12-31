@@ -4617,6 +4617,55 @@ static void patch_pvp_allow_all_jobs(void)
     install_pvp_random_match_hooks();
 }
 
+// Keep the user's UI Size setting (option 0x57) active in Arena channels instead
+// of forcing 100% (1067x600), and keep the Graphics Options UI Size slider (0x8F)
+// enabled and writable in PvP channels.
+// Verified in DFO_unpacked.exe (US v2.24.0.124):
+//   RVA 0x378D83C: CConfig::GetU16(0x57) -> IsPvPChType() jne +0x11 -> NOP
+//   RVA 0x245C666: Options UI open       -> IsPvPChType() jne +0xBA -> NOP
+//   RVA 0x2467061: Options UI display    -> IsPvPChType() jne +0x13F -> NOP
+//   RVA 0x245EB7A: Options UI save 0x57  -> IsPvPChType() jne +0xBA -> NOP
+//                  (preserves `lea edi, [r14 - 1]` = 41 8D 7E FF for refcount!)
+static void patch_pvp_ui_scale(void)
+{
+    static const BYTE get_u16_exp[9] = {
+        0xE8, 0x6F, 0x7E, 0x2C, 0x00, 0x84, 0xC0, 0x75, 0x11
+    };
+    static const BYTE get_u16_pat[9] = {
+        0xE8, 0x6F, 0x7E, 0x2C, 0x00, 0x84, 0xC0, 0x90, 0x90
+    };
+    static const BYTE opt_open_exp[13] = {
+        0xE8, 0x45, 0x90, 0x5F, 0x01, 0x84, 0xC0, 0x0F, 0x85, 0xBA, 0x00, 0x00, 0x00
+    };
+    static const BYTE opt_open_pat[13] = {
+        0xE8, 0x45, 0x90, 0x5F, 0x01, 0x84, 0xC0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+    static const BYTE opt_disp_exp[13] = {
+        0xE8, 0x4A, 0xE6, 0x5E, 0x01, 0x84, 0xC0, 0x0F, 0x85, 0x3F, 0x01, 0x00, 0x00
+    };
+    static const BYTE opt_disp_pat[13] = {
+        0xE8, 0x4A, 0xE6, 0x5E, 0x01, 0x84, 0xC0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+    static const BYTE opt_save_exp[17] = {
+        0xE8, 0x31, 0x6B, 0x5F, 0x01, 0x41, 0x8D, 0x7E, 0xFF, 0x84, 0xC0, 0x0F, 0x85, 0xBA, 0x00, 0x00, 0x00
+    };
+    static const BYTE opt_save_pat[17] = {
+        0xE8, 0x31, 0x6B, 0x5F, 0x01, 0x41, 0x8D, 0x7E, 0xFF, 0x84, 0xC0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+
+    patch_game_bytes(0x378D83C, get_u16_exp,  get_u16_pat,  (int)sizeof(get_u16_pat));
+    patch_game_bytes(0x245C666, opt_open_exp, opt_open_pat, (int)sizeof(opt_open_pat));
+    patch_game_bytes(0x2467061, opt_disp_exp, opt_disp_pat, (int)sizeof(opt_disp_pat));
+    patch_game_bytes(0x245EB7A, opt_save_exp, opt_save_pat, (int)sizeof(opt_save_pat));
+
+    if (g_log != NULL) {
+        EnterCriticalSection(&g_cs);
+        fprintf(g_log, "pvp-ui-scale: patched GetConfigU16(0x57) and options UI slider checks\n");
+        fflush(g_log);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
 // Arena random matching hooks (fix unseeded CRT rand() and fixed per-match pool order).
 // Verified in DFO.exe:
 //   RVA 0x6076028: MSVC CRT srand(unsigned int seed)
@@ -5008,6 +5057,7 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
     patch_dynamic_apc_spawn();
     patch_hell_party_pillar_fixes();
     patch_pvp_allow_all_jobs();
+    patch_pvp_ui_scale();
     install_ai_party_hooks();
 
     if (ime_fix) {

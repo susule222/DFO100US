@@ -561,5 +561,50 @@ class EpicChecks(unittest.TestCase):
             self.assertIsNone(res)
             stop_mock.assert_not_called()
 
+    def test_animated_background_toggle_and_all_themes_render(self):
+        import theme_art
+        w=self.w
+        w.resize(1180,760)
+        w.show()
+        self.app.processEvents()
+        # Default enabled
+        self.assertTrue(w.anim_bg_chk.isChecked())
+        self.assertTrue(w.root_widget._animated)
+        # Toggle off -> persisted to resource_sources.json and synced to root_widget
+        w.anim_bg_chk.setChecked(False)
+        self.assertFalse(w.root_widget._animated)
+        self.assertFalse(core.read(self.data/'resource_sources.json')['animated_bg'])
+        # Toggle back on
+        w.anim_bg_chk.setChecked(True)
+        self.assertTrue(w.root_widget._animated)
+        self.assertTrue(core.read(self.data/'resource_sources.json')['animated_bg'])
+        # Advance animation across all 7 wallpaper themes and verify valid non-empty renders
+        for key,*_ in theme_art.WALLPAPERS:
+            pal=theme_art.wallpaper_theme(key)
+            self.assertIn('aurora_a',pal)
+            w.root_widget.set_theme_key(key)
+            w.hero_banner.set_theme_key(key)
+            w.root_widget.advance_animation(0.25)
+            pm=w.grab()
+            self.assertFalse(pm.isNull(),f'grab() failed for theme {key}')
+            self.assertGreater(pm.width(),500)
+            self.assertGreater(pm.height(),400)
+        # Verify HeroBannerFrame scrim stays dark and right side never blacks out across phases
+        w.switch_page(0)
+        w.root_widget.set_theme_key('wisdom')
+        w.hero_banner.set_theme_key('wisdom')
+        from PySide6.QtGui import QColor, QImage
+        for t in (0.0, 0.3, 1.8, 3.2):
+            w.hero_banner.set_phase(t)
+            img=QImage(w.hero_banner.size(), QImage.Format_ARGB32_Premultiplied)
+            img.fill(QColor(0,0,0,0))
+            w.hero_banner.render(img)
+            left=img.pixelColor(60, 150)
+            right=img.pixelColor(max(100, img.width()-160), 150)
+            self.assertLess(max(left.red(), left.green(), left.blue()), 95,
+                            f'HeroBanner left scrim washed out at t={t}: {left.getRgb()}')
+            self.assertGreater(max(right.red(), right.green(), right.blue()), 15,
+                               f'HeroBanner right side blacked out at t={t}: {right.getRgb()}')
+
 
 if __name__=='__main__':unittest.main()

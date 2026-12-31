@@ -1,19 +1,23 @@
 """PySide6 visual layout adapted from the supplied 100US launcher."""
 import math
+import os
+import random
 import struct
 import zlib
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from PySide6.QtCore import QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QDir, QPointF, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QImage,
     QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
+    QPolygonF,
     QRadialGradient,
 )
 from PySide6.QtWidgets import (
@@ -56,6 +60,9 @@ from source_library import display_cat
 import theme_art
 import ui_icons
 
+_ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+QDir.addSearchPath("atelier", _ASSETS_DIR)
+
 
 @dataclass
 class GameItem:
@@ -77,14 +84,82 @@ def pix(im):
     return QPixmap.fromImage(image.copy())
 
 
+def _four_point_star(cx: float, cy: float, r_out: float, r_in: float, rot: float = 0.0) -> QPolygonF:
+    pts = []
+    for i in range(8):
+        r = r_out if i % 2 == 0 else r_in
+        ang = rot + i * (math.pi / 4.0)
+        pts.append(QPointF(cx + r * math.cos(ang), cy + r * math.sin(ang)))
+    return QPolygonF(pts)
+
+
 class ScenicRootWidget(QWidget):
-    """Full-window Lv.100 scenic background with dark-gold vignette and subtle celestial filigree."""
+    """Full-window Lv.100 animated scenic backdrop with Ken Burns pan, aurora, astrolabe, beams, and mythic particles."""
+
+    _OVERSCAN = 48
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("RootWidget")
         self._raw_bg = None
+        self._theme_key = "wisdom"
         self._cached_size = None
         self._cached_pm = None
+        self._phase = 0.0
+        self._animated = True
+        self._hero_frame = None
+
+        rng = random.Random(100224)
+        self._particles = []
+        # Layer 0: soft far bokeh orbs (14)
+        for _ in range(14):
+            self._particles.append((
+                rng.random(), rng.random(),
+                0.004 + rng.random() * 0.006,
+                0.012 + rng.random() * 0.020,
+                0.35 + rng.random() * 0.45,
+                8.0 + rng.random() * 14.0,
+                0,
+                rng.random() * math.tau,
+            ))
+        # Layer 1: rising golden dust embers (18)
+        for _ in range(18):
+            self._particles.append((
+                rng.random(), rng.random(),
+                0.014 + rng.random() * 0.022,
+                0.010 + rng.random() * 0.018,
+                0.70 + rng.random() * 0.90,
+                1.8 + rng.random() * 2.6,
+                1,
+                rng.random() * math.tau,
+            ))
+        # Layer 2: twinkling 4-point mythic stars (10)
+        for _ in range(10):
+            self._particles.append((
+                rng.random(), rng.random(),
+                0.007 + rng.random() * 0.012,
+                0.006 + rng.random() * 0.012,
+                0.55 + rng.random() * 0.75,
+                5.2 + rng.random() * 5.0,
+                2,
+                rng.random() * math.tau,
+            ))
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(33)
+        self._anim_timer.timeout.connect(self._on_tick)
+
+    def bind_hero_banner(self, hero):
+        self._hero_frame = hero
+        if hero is not None:
+            hero.set_theme_key(self._theme_key)
+            hero.set_phase(self._phase)
+
+    def set_theme_key(self, key: str):
+        self._theme_key = key or "wisdom"
+        if self._hero_frame is not None:
+            self._hero_frame.set_theme_key(self._theme_key)
+        self.update()
 
     def set_background_image(self, pil_image):
         self._raw_bg = pil_image
@@ -92,56 +167,229 @@ class ScenicRootWidget(QWidget):
         self._cached_pm = None
         self.update()
 
+    def set_animated(self, enabled: bool):
+        self._animated = bool(enabled)
+        self._sync_timer_state()
+        self.update()
+
+    def stop_animation(self):
+        self._anim_timer.stop()
+
+    def _can_animate(self) -> bool:
+        if not self._animated:
+            return False
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            return False
+        if not self.isVisible():
+            return False
+        win = self.window()
+        if win is not None and win.isMinimized():
+            return False
+        return True
+
+    def _sync_timer_state(self):
+        if self._can_animate():
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        else:
+            if self._anim_timer.isActive():
+                self._anim_timer.stop()
+
+    def _on_tick(self):
+        if not self._can_animate():
+            self._anim_timer.stop()
+            return
+        self.advance_animation(0.033)
+
+    def advance_animation(self, dt: float = 0.033):
+        self._phase += max(0.0, float(dt))
+        if self._hero_frame is not None:
+            self._hero_frame.set_phase(self._phase)
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_timer_state()
+
+    def hideEvent(self, event):
+        self._anim_timer.stop()
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (event.Type.WindowStateChange, event.Type.ActivationChange):
+            self._sync_timer_state()
+
     def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        # Base cosmic obsidian gradient
-        base = QLinearGradient(0, 0, w, h)
-        base.setColorAt(0.0, QColor(9, 8, 16))
-        base.setColorAt(0.55, QColor(15, 12, 26))
-        base.setColorAt(1.0, QColor(10, 8, 15))
-        p.fillRect(self.rect(), base)
+        if w <= 0 or h <= 0:
+            return
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            t = self._phase
+            pal = theme_art.wallpaper_theme(self._theme_key)
+            ar1, ag1, ab1 = pal["aurora_a"]
+            ar2, ag2, ab2 = pal["aurora_b"]
+            pr, pg, pb = pal["particle"]
+            br, bg_c, bb = pal["beam"]
 
-        if self._raw_bg is not None and w > 0 and h > 0:
-            if self._cached_size != (w, h) or self._cached_pm is None:
-                self._cached_pm = pix(theme_art.make_scenic_backdrop(self._raw_bg, w, h))
-                self._cached_size = (w, h)
-            p.drawPixmap(0, 0, self._cached_pm)
+            # 1. Base cosmic obsidian gradient
+            base = QLinearGradient(0, 0, w, h)
+            base.setColorAt(0.0, QColor(8, 7, 16))
+            base.setColorAt(0.5, QColor(15, 11, 28))
+            base.setColorAt(1.0, QColor(9, 7, 17))
+            p.fillRect(self.rect(), base)
 
-            # Cinematic dark-gold vignette overlay for luxurious readability
-            vig = QLinearGradient(0, 0, 0, h)
-            vig.setColorAt(0.0, QColor(10, 9, 18, 125))
-            vig.setColorAt(0.35, QColor(12, 10, 22, 95))
-            vig.setColorAt(1.0, QColor(8, 7, 15, 190))
-            p.fillRect(self.rect(), vig)
+            # 2. Ken Burns slow cinematic panning scenic backdrop (zero per-frame PIL resample)
+            if self._raw_bg is not None:
+                pad = self._OVERSCAN
+                if self._cached_size != (w, h) or self._cached_pm is None:
+                    self._cached_pm = pix(theme_art.make_scenic_backdrop(self._raw_bg, w, h, overscan=pad))
+                    self._cached_size = (w, h)
+                pan_x = pad + math.sin(t * 0.13) * (pad * 0.65)
+                pan_y = pad + math.cos(t * 0.09) * (pad * 0.55)
+                p.drawPixmap(QPointF(0, 0), self._cached_pm, QRectF(pan_x, pan_y, w, h))
 
-        # Warm golden top-right ambient aura bloom
-        glow = QRadialGradient(QPointF(w * 0.78, h * 0.14), max(w, h) * 0.48)
-        glow.setColorAt(0.0, QColor(255, 206, 92, 34))
-        glow.setColorAt(0.45, QColor(186, 125, 36, 14))
-        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(self.rect(), glow)
+                # Luminous dark-gold vignette overlay
+                vig = QLinearGradient(0, 0, 0, h)
+                vig.setColorAt(0.0, QColor(9, 8, 18, 112))
+                vig.setColorAt(0.38, QColor(12, 10, 24, 78))
+                vig.setColorAt(1.0, QColor(7, 6, 15, 176))
+                p.fillRect(self.rect(), vig)
 
-        # Subtle gold top hairline shimmer
-        line_grad = QLinearGradient(0, 0, w, 0)
-        line_grad.setColorAt(0.0, QColor(212, 175, 55, 20))
-        line_grad.setColorAt(0.5, QColor(255, 224, 130, 140))
-        line_grad.setColorAt(1.0, QColor(212, 175, 55, 20))
-        p.setPen(QPen(QBrush(line_grad), 1.5))
-        p.drawLine(0, 1, w, 1)
+            # 3. Dual orbital aurora blooms synced to wallpaper palette
+            ax1 = w * (0.76 + 0.09 * math.sin(t * 0.21))
+            ay1 = h * (0.18 + 0.08 * math.cos(t * 0.17))
+            r1 = max(w, h) * (0.48 + 0.04 * math.sin(t * 0.33))
+            glow1 = QRadialGradient(QPointF(ax1, ay1), r1)
+            glow1.setColorAt(0.0, QColor(ar1, ag1, ab1, 56))
+            glow1.setColorAt(0.45, QColor(ar1, ag1, ab1, 20))
+            glow1.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.fillRect(self.rect(), glow1)
+
+            ax2 = w * (0.24 + 0.10 * math.cos(t * 0.18))
+            ay2 = h * (0.78 + 0.07 * math.sin(t * 0.15))
+            r2 = max(w, h) * (0.46 + 0.05 * math.cos(t * 0.27))
+            glow2 = QRadialGradient(QPointF(ax2, ay2), r2)
+            glow2.setColorAt(0.0, QColor(ar2, ag2, ab2, 46))
+            glow2.setColorAt(0.45, QColor(ar2, ag2, ab2, 16))
+            glow2.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.fillRect(self.rect(), glow2)
+
+            # 4. Soft diagonal cathedral light beams
+            p.save()
+            for idx_b, (base_pos, width_b, speed_b, alpha_b) in enumerate(((0.18, 170.0, 0.08, 18), (0.62, 230.0, 0.055, 13))):
+                cx_b = w * ((base_pos + math.sin(t * speed_b + idx_b * 1.9) * 0.08))
+                beam_grad = QLinearGradient(cx_b - width_b, 0, cx_b + width_b * 0.4, h)
+                beam_grad.setColorAt(0.0, QColor(br, bg_c, bb, 0))
+                beam_grad.setColorAt(0.35, QColor(br, bg_c, bb, max(0, min(255, int(alpha_b)))))
+                beam_grad.setColorAt(0.65, QColor(br, bg_c, bb, max(0, min(255, int(alpha_b * 0.55)))))
+                beam_grad.setColorAt(1.0, QColor(br, bg_c, bb, 0))
+                beam_poly = QPolygonF([
+                    QPointF(cx_b - width_b * 0.65, -20),
+                    QPointF(cx_b + width_b * 0.28, -20),
+                    QPointF(cx_b - width_b * 0.95, h + 20),
+                    QPointF(cx_b - width_b * 1.85, h + 20),
+                ])
+                p.setPen(Qt.NoPen)
+                p.setBrush(beam_grad)
+                p.drawPolygon(beam_poly)
+            p.restore()
+
+            # 5. Subtle rotating Wisdom's Guide astrolabe crest (upper-right background)
+            p.save()
+            acx, acy = w * 0.84, h * 0.24
+            base_r = min(w, h) * 0.31
+            p.translate(acx, acy)
+            p.rotate(t * 2.4)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(ar1, ag1, ab1, 22), 1.0))
+            p.drawEllipse(QPointF(0, 0), base_r, base_r)
+            p.setPen(QPen(QColor(pr, pg, pb, 16), 1.0, Qt.DashLine))
+            p.drawEllipse(QPointF(0, 0), base_r * 0.84, base_r * 0.84)
+            p.setPen(QPen(QColor(ar2, ag2, ab2, 20), 0.9))
+            p.drawEllipse(QPointF(0, 0), base_r * 0.62, base_r * 0.62)
+            p.setPen(QPen(QColor(ar1, ag1, ab1, 26), 1.1))
+            for k in range(24):
+                ang = k * (math.tau / 24.0)
+                r_in = base_r * (0.90 if k % 3 == 0 else 0.95)
+                p.drawLine(
+                    QPointF(math.cos(ang) * r_in, math.sin(ang) * r_in),
+                    QPointF(math.cos(ang) * base_r, math.sin(ang) * base_r),
+                )
+            p.restore()
+
+            # 6. Three-layer animated mythic particles & twinkling 4-point starlight
+            p.save()
+            p.setPen(Qt.NoPen)
+            for x0, y0, spd, damp, dfreq, sz, layer, ph in self._particles:
+                yy = (y0 - t * spd) % 1.08 - 0.04
+                xx = (x0 + math.sin(t * dfreq + ph) * damp) % 1.0
+                px_pos = xx * w
+                py_pos = yy * h
+                twinkle = max(0.0, min(1.0, 0.52 + 0.48 * math.sin(t * (1.2 + layer * 0.85) + ph)))
+                if layer == 0:
+                    alpha = max(0, min(255, int(20 * twinkle)))
+                    orb = QRadialGradient(QPointF(px_pos, py_pos), sz)
+                    orb.setColorAt(0.0, QColor(ar1 if ph < 3.1 else ar2, ag1 if ph < 3.1 else ag2, ab1 if ph < 3.1 else ab2, alpha))
+                    orb.setColorAt(1.0, QColor(0, 0, 0, 0))
+                    p.setBrush(orb)
+                    p.drawEllipse(QPointF(px_pos, py_pos), sz, sz)
+                elif layer == 1:
+                    alpha = max(0, min(255, int(125 * twinkle)))
+                    p.setBrush(QColor(pr, pg, pb, alpha))
+                    p.drawEllipse(QPointF(px_pos, py_pos), sz, sz)
+                else:
+                    alpha = max(0, min(255, int(155 * twinkle)))
+                    sr = sz * (0.72 + 0.35 * twinkle)
+                    sg = QRadialGradient(QPointF(px_pos, py_pos), sr * 1.4)
+                    sg.setColorAt(0.0, QColor(pr, pg, pb, max(0, min(255, int(alpha * 0.45)))))
+                    sg.setColorAt(1.0, QColor(0, 0, 0, 0))
+                    p.setBrush(sg)
+                    p.drawEllipse(QPointF(px_pos, py_pos), sr * 1.4, sr * 1.4)
+                    p.setBrush(QColor(255, 250, 224, alpha))
+                    p.drawPolygon(_four_point_star(px_pos, py_pos, sr, sr * 0.24, rot=t * 0.35 + ph))
+            p.restore()
+
+            # 7. Flowing shimmer gold top hairline
+            shimmer_pos = max(0.06, min(0.94, math.sin(t * 0.42) * 0.44 + 0.5))
+            left_stop = max(0.02, shimmer_pos - 0.22)
+            right_stop = min(0.98, shimmer_pos + 0.22)
+            line_grad = QLinearGradient(0, 0, w, 0)
+            line_grad.setColorAt(0.0, QColor(212, 175, 55, 28))
+            line_grad.setColorAt(left_stop, QColor(ar1, ag1, ab1, 60))
+            line_grad.setColorAt(shimmer_pos, QColor(255, 245, 198, 220))
+            line_grad.setColorAt(right_stop, QColor(ar1, ag1, ab1, 60))
+            line_grad.setColorAt(1.0, QColor(212, 175, 55, 28))
+            p.setPen(QPen(QBrush(line_grad), 1.8))
+            p.drawLine(0, 1, w, 1)
+        finally:
+            p.end()
 
 
 class HeroBannerFrame(QFrame):
-    """Luxury AAA Lv.100 Hero Showcase card with scenic backdrop and Neo Awakening illustration."""
+    """Luxury AAA Lv.100 Hero Showcase card with animated halo, rotating star ring, filigree corners, and Neo illustration."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("HeroBanner")
         self._bg_raw = None
         self._hero_raw = None
+        self._theme_key = "wisdom"
+        self._phase = 0.0
         self._cached_key = None
         self._cached_bg = None
         self._cached_hero = None
+
+    def set_theme_key(self, key: str):
+        self._theme_key = key or "wisdom"
+        self.update()
+
+    def set_phase(self, phase: float):
+        self._phase = float(phase)
+        if self.isVisible():
+            self.update()
 
     def set_art(self, bg_im, hero_im):
         self._bg_raw = bg_im
@@ -151,76 +399,137 @@ class HeroBannerFrame(QFrame):
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
         r = self.rect().adjusted(1, 1, -1, -1)
         w, h = r.width(), r.height()
         if w <= 2 or h <= 2:
             return
-        from PySide6.QtGui import QPainterPath
-        clip = QPainterPath()
-        clip.addRoundedRect(r.x(), r.y(), w, h, 14, 14)
-        p.setClipPath(clip)
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            t = self._phase
+            pal = theme_art.wallpaper_theme(self._theme_key)
+            ar1, ag1, ab1 = pal["aurora_a"]
+            ar2, ag2, ab2 = pal["aurora_b"]
+            pr, pg, pb = pal["particle"]
 
-        # Paint crisp Lv.100 scenic art inside banner
-        if self._bg_raw is not None:
-            if self._cached_key != (w, h):
-                iw, ih = self._bg_raw.size
-                sc = max(w / iw, h / ih)
-                nw, nh = max(w, int(round(iw * sc))), max(h, int(round(ih * sc)))
-                scaled = self._bg_raw.resize((nw, nh), theme_art.Image.Resampling.LANCZOS)
-                x0 = (nw - w) // 2
-                y0 = max(0, int((nh - h) * 0.22))
-                self._cached_bg = pix(scaled.crop((x0, y0, x0 + w, y0 + h)))
-                if self._hero_raw is not None:
-                    hh = max(140, int(h * 1.16))
-                    hw = max(140, int(self._hero_raw.width * (hh / self._hero_raw.height)))
-                    self._cached_hero = pix(self._hero_raw.resize((hw, hh), theme_art.Image.Resampling.LANCZOS))
-                else:
-                    self._cached_hero = None
-                self._cached_key = (w, h)
-            p.drawPixmap(r.topLeft(), self._cached_bg)
+            clip = QPainterPath()
+            clip.addRoundedRect(r.x(), r.y(), w, h, 15, 15)
+            p.setClipPath(clip)
 
-        # Left-to-right royal obsidian-gold scrim so controls on left are razor-sharp
-        scrim = QLinearGradient(r.left(), r.top(), r.right(), r.top())
-        scrim.setColorAt(0.0, QColor(12, 10, 20, 232))
-        scrim.setColorAt(0.52, QColor(16, 13, 28, 198))
-        scrim.setColorAt(0.78, QColor(18, 14, 30, 118))
-        scrim.setColorAt(1.0, QColor(12, 10, 20, 155))
-        p.fillRect(r, scrim)
+            # Paint crisp Lv.100 scenic art inside banner
+            if self._bg_raw is not None:
+                if self._cached_key != (w, h):
+                    iw, ih = self._bg_raw.size
+                    sc = max(w / iw, h / ih)
+                    nw, nh = max(w, int(round(iw * sc))), max(h, int(round(ih * sc)))
+                    scaled = self._bg_raw.resize((nw, nh), theme_art.Image.Resampling.LANCZOS)
+                    x0 = (nw - w) // 2
+                    y0 = max(0, int((nh - h) * 0.22))
+                    self._cached_bg = pix(scaled.crop((x0, y0, x0 + w, y0 + h)))
+                    if self._hero_raw is not None:
+                        hh = max(140, int(h * 1.18))
+                        hw = max(140, int(self._hero_raw.width * (hh / self._hero_raw.height)))
+                        self._cached_hero = pix(self._hero_raw.resize((hw, hh), theme_art.Image.Resampling.LANCZOS))
+                    else:
+                        self._cached_hero = None
+                    self._cached_key = (w, h)
+                p.drawPixmap(r.topLeft(), self._cached_bg)
 
-        # Golden rim light halo behind the character illustration on the right
-        halo = QRadialGradient(QPointF(r.right() - w * 0.16, r.center().y()), h * 0.72)
-        halo.setColorAt(0.0, QColor(255, 215, 105, 88))
-        halo.setColorAt(0.55, QColor(210, 145, 42, 30))
-        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(r, halo)
+            # Left-to-right royal obsidian-gold scrim so controls on left are razor-sharp
+            scrim = QLinearGradient(r.left(), r.top(), r.right(), r.top())
+            scrim.setColorAt(0.0, QColor(10, 8, 19, 232))
+            scrim.setColorAt(0.50, QColor(15, 12, 28, 196))
+            scrim.setColorAt(0.76, QColor(18, 14, 30, 108))
+            scrim.setColorAt(1.0, QColor(10, 8, 19, 146))
+            p.fillRect(r, scrim)
 
-        # Draw Lv.100 high-res character illustration on the right
-        if self._cached_hero is not None:
-            hx = r.right() - self._cached_hero.width() + 26
-            hy = r.top() - 8
-            p.drawPixmap(hx, hy, self._cached_hero)
+            # Animated breathing rim light halo + rotating magic ring behind the character illustration
+            hcx = r.right() - w * 0.165
+            hcy = r.center().y() + 6
+            pulse = max(0.0, min(1.0, 0.88 + 0.12 * math.sin(t * 1.3)))
+            halo = QRadialGradient(QPointF(hcx, hcy), h * 0.72 * pulse)
+            halo.setColorAt(0.0, QColor(ar1, ag1, ab1, max(0, min(255, int(92 * pulse)))))
+            halo.setColorAt(0.42, QColor(ar2, ag2, ab2, max(0, min(255, int(36 * pulse)))))
+            halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.fillRect(r, halo)
 
-        # Subtle bottom gradient fade and royal gold frame accents
-        bot = QLinearGradient(0, r.bottom() - 48, 0, r.bottom())
-        bot.setColorAt(0.0, QColor(12, 10, 20, 0))
-        bot.setColorAt(1.0, QColor(12, 10, 20, 165))
-        p.fillRect(QRect(r.left(), r.bottom() - 48, w, 48), bot)
+            p.save()
+            p.translate(hcx, hcy)
+            p.rotate(t * 9.0)
+            p.setBrush(Qt.NoBrush)
+            ring_r = h * 0.42
+            p.setPen(QPen(QColor(ar1, ag1, ab1, 68), 1.3, Qt.DashLine))
+            p.drawEllipse(QPointF(0, 0), ring_r, ring_r)
+            p.rotate(-t * 15.0)
+            p.setPen(QPen(QColor(pr, pg, pb, 48), 1.0))
+            p.drawEllipse(QPointF(0, 0), ring_r * 0.78, ring_r * 0.78)
+            p.restore()
 
-        p.setClipping(False)
-        frame_grad = QLinearGradient(r.left(), r.top(), r.right(), r.bottom())
-        frame_grad.setColorAt(0.0, QColor(255, 224, 130, 195))
-        frame_grad.setColorAt(0.5, QColor(212, 175, 55, 115))
-        frame_grad.setColorAt(1.0, QColor(255, 210, 95, 180))
-        p.setPen(QPen(QBrush(frame_grad), 1.6))
-        p.drawRoundedRect(r, 14, 14)
+            # Subtle floating sheen sweeping gently across the banner
+            sheen_x = r.left() + ((t * 0.085) % 1.6 - 0.3) * w
+            sheen = QLinearGradient(sheen_x - 140, r.top(), sheen_x + 140, r.bottom())
+            sheen.setColorAt(0.0, QColor(255, 240, 190, 0))
+            sheen.setColorAt(0.5, QColor(255, 238, 185, 22))
+            sheen.setColorAt(1.0, QColor(255, 240, 190, 0))
+            p.fillRect(r, sheen)
+
+            # Draw Lv.100 high-res character illustration on the right
+            if self._cached_hero is not None:
+                float_dy = math.sin(t * 1.1) * 3.0
+                hx = r.right() - self._cached_hero.width() + 26
+                hy = r.top() - 8 + float_dy
+                p.drawPixmap(QPointF(hx, hy), self._cached_hero)
+
+            # Sparkles orbiting character edge
+            p.setPen(Qt.NoPen)
+            for i in range(6):
+                ang = t * 0.55 + i * (math.tau / 6.0)
+                sx = hcx + math.cos(ang) * (h * 0.38)
+                sy = hcy + math.sin(ang * 1.2) * (h * 0.32)
+                tw = max(0.0, min(1.0, 0.5 + 0.5 * math.sin(t * 2.2 + i * 1.4)))
+                alpha = max(0, min(255, int(190 * tw)))
+                p.setBrush(QColor(255, 248, 214, alpha))
+                p.drawPolygon(_four_point_star(sx, sy, 4.5 + 3.0 * tw, 1.3, rot=ang))
+
+            # Subtle bottom gradient fade
+            bot = QLinearGradient(0, r.bottom() - 52, 0, r.bottom())
+            bot.setColorAt(0.0, QColor(10, 8, 18, 0))
+            bot.setColorAt(1.0, QColor(10, 8, 18, 178))
+            p.fillRect(QRect(r.left(), r.bottom() - 52, w, 52), bot)
+
+            p.setClipping(False)
+            p.setBrush(Qt.NoBrush)
+            frame_grad = QLinearGradient(r.left(), r.top(), r.right(), r.bottom())
+            frame_grad.setColorAt(0.0, QColor(255, 232, 148, 220))
+            frame_grad.setColorAt(0.45, QColor(ar1, ag1, ab1, 130))
+            frame_grad.setColorAt(0.75, QColor(ar2, ag2, ab2, 140))
+            frame_grad.setColorAt(1.0, QColor(255, 222, 128, 210))
+            p.setPen(QPen(QBrush(frame_grad), 1.8))
+            p.drawRoundedRect(r, 15, 15)
+
+            # Ornate gold L-shaped corner filigree brackets + diamond studs
+            p.setPen(QPen(QColor(255, 236, 165, 220), 2.0, Qt.SolidLine, Qt.RoundCap))
+            blen = 18
+            for cx_c, cy_c, sx, sy in (
+                (r.left() + 6, r.top() + 6, 1, 1),
+                (r.right() - 6, r.top() + 6, -1, 1),
+                (r.left() + 6, r.bottom() - 6, 1, -1),
+                (r.right() - 6, r.bottom() - 6, -1, -1),
+            ):
+                p.drawLine(cx_c, cy_c + sy * 4, cx_c, cy_c + sy * blen)
+                p.drawLine(cx_c + sx * 4, cy_c, cx_c + sx * blen, cy_c)
+                p.setBrush(QColor(255, 238, 175, 235))
+                p.setPen(Qt.NoPen)
+                p.drawPolygon(_four_point_star(cx_c, cy_c, 3.6, 1.5))
+                p.setPen(QPen(QColor(255, 236, 165, 220), 2.0, Qt.SolidLine, Qt.RoundCap))
+        finally:
+            p.end()
 
 
 STYLESHEET = """
 QMainWindow {
-    background-color: #090810;
+    background-color: #080710;
     color: #f6f0e4;
     font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
 }
@@ -229,34 +538,38 @@ QWidget#RootWidget {
     color: #f6f0e4;
 }
 QFrame#PanelCard {
-    background-color: rgba(15, 13, 24, 0.78);
-    border: 1px solid rgba(228, 188, 86, 0.36);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(26, 20, 44, 0.72), stop:0.55 rgba(16, 13, 28, 0.74), stop:1 rgba(11, 9, 20, 0.80));
+    border: 1px solid rgba(235, 195, 92, 0.36);
     border-radius: 13px;
 }
 QFrame#PanelCard:hover {
-    border: 1px solid rgba(255, 215, 100, 0.56);
+    border: 1px solid rgba(255, 220, 112, 0.58);
 }
 QFrame#HeroBanner {
-    background-color: rgba(16, 13, 26, 0.84);
+    background-color: rgba(16, 13, 26, 0.80);
     border: none;
-    border-radius: 14px;
+    border-radius: 15px;
 }
 QFrame#FeatureTile {
-    background-color: rgba(16, 14, 27, 0.76);
-    border: 1px solid rgba(220, 178, 76, 0.34);
-    border-radius: 12px;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 rgba(30, 22, 50, 0.74), stop:1 rgba(13, 11, 24, 0.82));
+    border: 1px solid rgba(232, 188, 84, 0.36);
+    border-radius: 13px;
 }
 QFrame#FeatureTile:hover {
-    background-color: rgba(30, 24, 46, 0.88);
-    border: 1px solid rgba(255, 216, 102, 0.78);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 rgba(52, 36, 74, 0.84), stop:1 rgba(24, 18, 38, 0.90));
+    border: 1px solid rgba(255, 222, 118, 0.84);
 }
 QFrame#Sidebar {
-    background-color: rgba(10, 9, 17, 0.86);
-    border-right: 1px solid rgba(228, 188, 86, 0.36);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 rgba(12, 10, 22, 0.84), stop:1 rgba(8, 7, 15, 0.88));
+    border-right: 1px solid rgba(238, 196, 92, 0.38);
 }
 QPushButton#NavBtn {
     background-color: transparent;
-    color: #bfb5a2;
+    color: #c6bba6;
     border: 1px solid transparent;
     border-radius: 10px;
     padding: 10px 14px;
@@ -265,47 +578,48 @@ QPushButton#NavBtn {
     font-weight: bold;
 }
 QPushButton#NavBtn:hover {
-    background-color: rgba(235, 195, 92, 0.12);
-    border: 1px solid rgba(235, 195, 92, 0.30);
-    color: #ffe28a;
-}
-QPushButton#NavBtn[active="true"] {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-        stop:0 rgba(255, 215, 0, 0.92), stop:0.022 rgba(255, 215, 0, 0.92),
-        stop:0.024 rgba(235, 188, 72, 0.28), stop:0.65 rgba(155, 42, 42, 0.22),
-        stop:1 rgba(28, 20, 38, 0.28));
-    border: 1px solid rgba(245, 204, 96, 0.85);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 rgba(242, 200, 96, 0.16), stop:1 rgba(120, 72, 180, 0.08));
+    border: 1px solid rgba(242, 202, 100, 0.36);
     color: #ffe89e;
 }
+QPushButton#NavBtn[active="true"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 rgba(255, 222, 86, 0.96), stop:0.025 rgba(255, 222, 86, 0.96),
+        stop:0.028 rgba(242, 194, 72, 0.34), stop:0.62 rgba(168, 52, 72, 0.24),
+        stop:1 rgba(38, 22, 58, 0.32));
+    border: 1px solid rgba(255, 214, 106, 0.88);
+    color: #fff1b8;
+}
 QPushButton#GoldBtn {
-    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 #ffe587, stop:0.42 #f0bc3c, stop:1 #b67d16);
-    color: #181105;
-    border: 1px solid #fff0b3;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #ffec9c, stop:0.38 #f4c13e, stop:1 #b97d14);
+    color: #181004;
+    border: 1px solid #fff3bd;
     border-radius: 9px;
     padding: 9px 18px;
     font-size: 13px;
     font-weight: bold;
 }
 QPushButton#GoldBtn:hover {
-    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 #fff0ad, stop:0.45 #ffd24d, stop:1 #cf921c);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #fff4c2, stop:0.42 #ffd75c, stop:1 #d4961c);
     border: 1px solid #ffffff;
 }
 QPushButton#GoldBtn:pressed {
-    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 #c8911d, stop:1 #9b6b0e);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #c8911d, stop:1 #96640b);
 }
 QPushButton#GoldBtn:disabled {
-    background-color: rgba(58, 48, 30, 0.55);
+    background: rgba(58, 48, 30, 0.50);
     color: #8c7f66;
-    border: 1px solid rgba(180, 150, 82, 0.25);
+    border: 1px solid rgba(180, 150, 82, 0.22);
 }
 QPushButton#HeroLaunchBtn {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 #fff0a8, stop:0.32 #ffd24c, stop:0.68 #e39e1f, stop:1 #b57410);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 #fff5bc, stop:0.30 #ffd859, stop:0.68 #e69d1e, stop:1 #b4700c);
     color: #191003;
-    border: 1px solid #fff7cf;
+    border: 1px solid #fff9d8;
     border-radius: 10px;
     padding: 12px 28px;
     font-size: 15px;
@@ -313,92 +627,129 @@ QPushButton#HeroLaunchBtn {
     letter-spacing: 1px;
 }
 QPushButton#HeroLaunchBtn:hover {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 #fff8cc, stop:0.4 #ffe169, stop:1 #d99518);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 #fffbe0, stop:0.38 #ffe578, stop:1 #dd9718);
     border: 1px solid #ffffff;
 }
 QPushButton#DarkBtn {
-    background-color: rgba(25, 21, 38, 0.84);
-    color: #f3ecde;
-    border: 1px solid rgba(224, 184, 82, 0.42);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(36, 29, 54, 0.78), stop:1 rgba(18, 15, 30, 0.84));
+    color: #f4eddf;
+    border: 1px solid rgba(230, 190, 88, 0.44);
     border-radius: 8px;
     padding: 7px 14px;
     font-size: 12px;
     font-weight: bold;
 }
 QPushButton#DarkBtn:hover {
-    background-color: rgba(45, 36, 62, 0.92);
-    border-color: #ffd700;
-    color: #ffe28a;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(62, 48, 86, 0.88), stop:1 rgba(32, 24, 48, 0.92));
+    border-color: #ffe066;
+    color: #fff0ad;
 }
 QPushButton#DarkBtn:disabled {
-    background-color: rgba(24, 20, 34, 0.45);
+    background: rgba(24, 20, 34, 0.40);
     color: #6d6575;
-    border: 1px solid rgba(160, 145, 170, 0.20);
+    border: 1px solid rgba(160, 145, 170, 0.18);
 }
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
-    background-color: rgba(14, 12, 23, 0.86);
-    color: #f5efe3;
-    border: 1px solid rgba(220, 180, 82, 0.36);
+    background-color: rgba(12, 10, 22, 0.78);
+    color: #f6f0e4;
+    border: 1px solid rgba(226, 186, 86, 0.36);
     border-radius: 7px;
     padding: 6px 10px;
     font-size: 12px;
 }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border: 1px solid #ffd700;
-    background-color: rgba(20, 17, 32, 0.95);
+    border: 1px solid #ffdc5e;
+    background-color: rgba(22, 18, 36, 0.92);
 }
 QComboBox::drop-down {
     border: none;
     width: 22px;
 }
+QCheckBox {
+    spacing: 6px;
+}
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1px solid rgba(230, 190, 88, 0.55);
+    background: rgba(12, 10, 22, 0.80);
+}
+QCheckBox::indicator:hover {
+    border-color: #ffe066;
+}
+QCheckBox::indicator:checked {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #ffe580, stop:1 #d4941a);
+    border-color: #fff3bd;
+    image: url(atelier:check_dark.png);
+}
+QSlider::groove:horizontal {
+    height: 6px;
+    background: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(220, 180, 82, 0.25);
+    border-radius: 3px;
+}
+QSlider::sub-page:horizontal {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #b97d14, stop:1 #ffe066);
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background: #ffe89e;
+    border: 2px solid #b97d14;
+    width: 14px;
+    margin: -5px 0;
+    border-radius: 8px;
+}
 QLabel#TitleLabel {
     font-size: 21px;
     font-weight: bold;
-    color: #ffe07d;
+    color: #ffe588;
 }
 QLabel#SubLabel {
     font-size: 12px;
-    color: #bdb39e;
+    color: #c5baa4;
 }
 QLabel#EyebrowLabel {
     font-size: 11px;
     font-weight: bold;
-    color: #e6be63;
+    color: #f0cb6e;
     letter-spacing: 2px;
     background: transparent;
     border: none;
 }
 QScrollBar:vertical {
-    background: rgba(12, 10, 20, 0.55);
+    background: rgba(12, 10, 20, 0.42);
     width: 8px;
     margin: 2px;
     border-radius: 4px;
 }
 QScrollBar::handle:vertical {
-    background: rgba(212, 175, 55, 0.45);
+    background: rgba(232, 192, 82, 0.48);
     min-height: 28px;
     border-radius: 4px;
 }
 QScrollBar::handle:vertical:hover {
-    background: rgba(255, 215, 0, 0.78);
+    background: rgba(255, 220, 96, 0.85);
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
 }
 QScrollBar:horizontal {
-    background: rgba(12, 10, 20, 0.55);
+    background: rgba(12, 10, 20, 0.42);
     height: 8px;
     margin: 2px;
     border-radius: 4px;
 }
 QScrollBar::handle:horizontal {
-    background: rgba(212, 175, 55, 0.45);
+    background: rgba(232, 192, 82, 0.48);
     min-width: 28px;
     border-radius: 4px;
 }
 QScrollBar::handle:horizontal:hover {
-    background: rgba(255, 215, 0, 0.78);
+    background: rgba(255, 220, 96, 0.85);
 }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
     width: 0px;
@@ -413,15 +764,23 @@ class ItemCardWidget(QFrame):
         self.on_add_clicked = on_add_clicked
         color = RARITY_COLORS.get(item.rarity, "#d4af37")
 
+        qc = QColor(color)
         self.setStyleSheet(
             f"""
             QFrame {{
-                background-color: #181522;
-                border: 1px solid {color};
-                border-radius: 10px;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 rgba({qc.red()}, {qc.green()}, {qc.blue()}, 0.16),
+                    stop:0.35 rgba(22, 18, 36, 0.76),
+                    stop:1 rgba(13, 11, 24, 0.84));
+                border: 1px solid rgba({qc.red()}, {qc.green()}, {qc.blue()}, 0.72);
+                border-radius: 11px;
             }}
             QFrame:hover {{
-                background-color: #221d30;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 rgba({qc.red()}, {qc.green()}, {qc.blue()}, 0.28),
+                    stop:0.45 rgba(32, 26, 52, 0.86),
+                    stop:1 rgba(18, 15, 32, 0.90));
+                border: 1px solid {color};
             }}
             """
         )
@@ -556,8 +915,8 @@ class LauncherMainWindow(QMainWindow):
         emblem_box = QFrame()
         emblem_box.setStyleSheet(
             "QFrame{background:qlineargradient(x1:0,y1:0,x2:1,y2:1,"
-            "stop:0 rgba(235,188,72,0.22), stop:1 rgba(120,28,36,0.16));"
-            "border:1px solid rgba(240,198,92,0.45);border-radius:11px;}"
+            "stop:0 rgba(248,200,78,0.28), stop:0.55 rgba(152,38,62,0.18), stop:1 rgba(76,42,130,0.22));"
+            "border:1px solid rgba(255,214,106,0.58);border-radius:12px;}"
         )
         em_row = QHBoxLayout(emblem_box)
         em_row.setContentsMargins(11, 10, 11, 10)
@@ -619,10 +978,16 @@ class LauncherMainWindow(QMainWindow):
         bg_ico.setPixmap(ui_icons.render_pixmap('wallpaper', 15, active=True))
         bg_ico.setStyleSheet("border:none;background:transparent;")
         bg_lbl = QLabel("100级场景背景")
-        bg_lbl.setStyleSheet("color:#e6c267;font-size:11px;font-weight:bold;border:none;background:transparent;")
+        bg_lbl.setStyleSheet("color:#ffe28a;font-size:11px;font-weight:bold;border:none;background:transparent;")
         bg_hdr.addWidget(bg_ico)
         bg_hdr.addWidget(bg_lbl)
         bg_hdr.addStretch()
+        self.anim_bg_chk = QCheckBox("动态")
+        self.anim_bg_chk.setChecked(True)
+        self.anim_bg_chk.setCursor(Qt.PointingHandCursor)
+        self.anim_bg_chk.setToolTip("开启/关闭实时动态背景（漫游原画、极光光束与星尘粒子）")
+        self.anim_bg_chk.setStyleSheet("color:#e6d3a2;font-size:10px;font-weight:bold;border:none;background:transparent;")
+        bg_hdr.addWidget(self.anim_bg_chk)
         self.wallpaper_combo = QComboBox()
         for key, label, *_ in theme_art.WALLPAPERS:
             self.wallpaper_combo.addItem(label, key)
@@ -853,6 +1218,7 @@ class LauncherMainWindow(QMainWindow):
         h_lay.addLayout(btn_row)
 
         layout.addWidget(self.hero_banner)
+        self.root_widget.bind_hero_banner(self.hero_banner)
         self.decorate_home(layout)
         layout.addStretch()
         return page
@@ -1009,8 +1375,14 @@ class LauncherMainWindow(QMainWindow):
         left_box = QVBoxLayout()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        scroll.viewport().setObjectName("ItemGridViewport")
+        scroll.setStyleSheet(
+            "QScrollArea { border: none; background: transparent; }"
+            "QWidget#ItemGridViewport { background: transparent; }"
+        )
         self.grid_container = QWidget()
+        self.grid_container.setObjectName("ItemGridBody")
+        self.grid_container.setStyleSheet("QWidget#ItemGridBody { background: transparent; }")
         self.grid_layout = QGridLayout(self.grid_container)
         self.grid_layout.setSpacing(10)
         scroll.setWidget(self.grid_container)
@@ -1069,7 +1441,9 @@ class LauncherMainWindow(QMainWindow):
         self.configure_recipient(r_lay)
 
         self.queue_list = QListWidget()
-        self.queue_list.setStyleSheet("background-color: #121019; border: 1px solid rgba(212,175,55,0.25); border-radius: 6px;")
+        self.queue_list.setStyleSheet(
+            "background-color: rgba(12, 10, 22, 0.72); border: 1px solid rgba(226, 186, 86, 0.30); border-radius: 8px;"
+        )
         r_lay.addWidget(self.queue_list, 1)
 
         send_btn = QPushButton("✔ 确认添加至角色/背包")
@@ -1292,7 +1666,9 @@ class LauncherMainWindow(QMainWindow):
         self.config_preview = QTextEdit()
         self.config_preview.setReadOnly(True)
         self.config_preview.setMaximumHeight(170)
-        self.config_preview.setStyleSheet("background-color: #121019; border: 1px solid rgba(212,175,55,0.3); border-radius: 8px;")
+        self.config_preview.setStyleSheet(
+            "background-color: rgba(12, 10, 22, 0.72); border: 1px solid rgba(226, 186, 86, 0.34); border-radius: 8px;"
+        )
         layout.addWidget(self.config_preview)
 
         self.restore_preset()

@@ -376,17 +376,11 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 		}
 	}
 	if w.characters != nil && (nextState.Level != prevState.Level || nextState.Advancement != prevState.Advancement || nextState.Awakening != prevState.Awakening || nextState.SkillPoints != prevState.SkillPoints || nextState.TechniquePoints != prevState.TechniquePoints) {
-		if skillPayload, err := w.characters.EntrySkills(role); err == nil {
-			if err = send(0, 19, skillPayload); err != nil {
+		for _, pkt := range w.appendSyncedSkillPackets(nil, role, "gm_skills_update_sent", "gm_pvp_skills_update_sent") {
+			if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
 				return err
 			}
-			event(map[string]any{"kind": "gm_skills_update_sent", "character_id": id, "advancement": nextState.Advancement, "awakening": nextState.Awakening})
-			if pkt, ok := darkKnightComboPacket(w.characters, role); ok {
-				if err = send(pkt.Kind, pkt.ID, pkt.Payload); err != nil {
-					return err
-				}
-				event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID})
-			}
+			event(map[string]any{"kind": pkt.Name, "character_id": id, "id": pkt.ID, "advancement": nextState.Advancement, "awakening": nextState.Awakening})
 		}
 		if (nextState.Advancement != prevState.Advancement || nextState.Awakening != prevState.Awakening) && w.activeDungeon == nil && !w.selectingDungeon && role.WireID != 0 && role.WireID != 0xffff && role.Name != "" {
 			if appearanceBody, aerr := w.characters.EntryBasicProbe(role, w.channelCtx); aerr == nil {

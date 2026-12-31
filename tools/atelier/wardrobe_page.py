@@ -6,6 +6,7 @@ import zlib
 
 from PIL import Image, ImageDraw
 from PySide6.QtCore import QEvent, QSize, Qt, QSignalBlocker, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -214,12 +215,26 @@ class CostumeCardWidget(QFrame):
             slot_zh = '成套礼包'
         has_vis = bool(row['visual'] and row['visual'] not in ('', '[[],[]]', '[[],[],[]]'))
 
-        border = '#ffd700' if worn else color
-        bg = '#272033' if worn else '#181522'
-        self.setStyleSheet(
-            f'CostumeCardWidget{{background:{bg};border:{"2px" if worn else "1px"} solid {border};border-radius:9px;}}'
-            f'CostumeCardWidget:hover{{background:#241e33;border-color:#ffd700;}}'
-        )
+        qc = QColor(color)
+        if worn:
+            style = (
+                f'CostumeCardWidget{{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,'
+                f'stop:0 rgba(255,215,0,0.22),stop:0.45 rgba(38,28,58,0.80),stop:1 rgba(16,13,28,0.86));'
+                f'border:2px solid #ffd700;border-radius:10px;}}'
+                f'CostumeCardWidget:hover{{border-color:#fff2b2;}}'
+            )
+        else:
+            style = (
+                f'CostumeCardWidget{{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,'
+                f'stop:0 rgba({qc.red()},{qc.green()},{qc.blue()},0.15),'
+                f'stop:0.4 rgba(22,18,36,0.74),stop:1 rgba(12,10,24,0.82));'
+                f'border:1px solid rgba({qc.red()},{qc.green()},{qc.blue()},0.68);border-radius:10px;}}'
+                f'CostumeCardWidget:hover{{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,'
+                f'stop:0 rgba({qc.red()},{qc.green()},{qc.blue()},0.26),'
+                f'stop:0.45 rgba(34,26,54,0.84),stop:1 rgba(18,15,32,0.88));'
+                f'border-color:#ffd700;}}'
+            )
+        self.setStyleSheet(style)
         self.setToolTip(
             f"名称: {row['name']}\n别名: {row['alias'] or '-'}\nID: {row['id']}\n"
             f"部位: {slot_zh} | 稀有度: {rar or '未标注'}\n"

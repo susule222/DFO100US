@@ -35,31 +35,39 @@ from wardrobe_page import FittingRoom
 
 PRESET=core.DATA/'global_abyss_config.json'
 EXTRA_STYLE="""
-QLabel, QCheckBox {color:#eee6d7}
+QLabel, QCheckBox {color:#f0e8d8}
 QListWidget,QTextEdit,QComboBox QAbstractItemView {
-    color:#f5efe3;background:rgba(16,13,26,0.94);
-    border:1px solid rgba(212,175,55,0.34);
-    selection-background-color:rgba(212,175,55,0.38);
+    color:#f6f0e4;background:rgba(14,12,26,0.78);
+    border:1px solid rgba(230,190,86,0.34);
+    border-radius:8px;
+    selection-background-color:rgba(235,192,76,0.36);
 }
 QTabWidget::pane {
-    border:1px solid rgba(220,180,82,0.36);border-radius:10px;
-    background:rgba(14,12,23,0.72);
+    border:1px solid rgba(235,195,92,0.38);border-radius:12px;
+    background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(22,18,38,0.62),stop:1 rgba(12,10,22,0.72));
 }
 QTabBar::tab {
-    background:rgba(24,20,36,0.82);color:#c2b6a0;
-    border:1px solid rgba(212,175,55,0.22);
-    border-top-left-radius:8px;border-top-right-radius:8px;
-    padding:8px 20px;margin-right:3px;font-weight:bold;
+    background:rgba(22,18,36,0.72);color:#c7bba4;
+    border:1px solid rgba(220,180,82,0.22);
+    border-top-left-radius:9px;border-top-right-radius:9px;
+    padding:8px 20px;margin-right:4px;font-weight:bold;
+}
+QTabBar::tab:hover {
+    background:rgba(44,34,68,0.82);color:#ffe89c;
+    border-color:rgba(245,204,96,0.52);
 }
 QTabBar::tab:selected {
-    background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(235,188,72,0.32),stop:1 rgba(40,28,46,0.92));
-    border-color:rgba(245,204,96,0.75);color:#ffe48a;
+    background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+        stop:0 rgba(248,200,80,0.38),stop:0.55 rgba(120,44,86,0.28),stop:1 rgba(34,24,52,0.88));
+    border-color:rgba(255,216,108,0.88);color:#fff0b2;
 }
 QStatusBar {
-    background:rgba(10,9,17,0.94);color:#e4cd9f;
-    border-top:1px solid rgba(212,175,55,0.32);font-size:12px;
+    background:qlineargradient(x1:0,y1:0,x2:1,y2:0,
+        stop:0 rgba(10,8,18,0.92),stop:0.5 rgba(18,14,32,0.90),stop:1 rgba(10,8,18,0.92));
+    color:#ebd4a2;
+    border-top:1px solid rgba(232,190,86,0.36);font-size:12px;
 }
-QToolTip {color:#f4eee2;background:#151220;border:1px solid #d4af37;padding:5px;border-radius:6px}
+QToolTip {color:#f6f0e4;background:rgba(18,14,30,0.96);border:1px solid #ffd54f;padding:6px;border-radius:7px}
 """
 
 
@@ -195,6 +203,12 @@ class EpicWindow(LauncherMainWindow):
             with QSignalBlocker(self.wallpaper_combo):
                 self.wallpaper_combo.setCurrentIndex(idx)
         self.wallpaper_combo.currentIndexChanged.connect(self._on_wallpaper_changed)
+        anim_on=bool(self.res_cfg.get('animated_bg',True))
+        if hasattr(self,'anim_bg_chk'):
+            with QSignalBlocker(self.anim_bg_chk):
+                self.anim_bg_chk.setChecked(anim_on)
+            self.anim_bg_chk.toggled.connect(self._on_animated_bg_toggled)
+        self.root_widget.set_animated(anim_on)
         self._apply_lv100_artwork()
         _enable_dark_titlebar(self)
         self._refresh_resource_ui()
@@ -342,13 +356,22 @@ class EpicWindow(LauncherMainWindow):
         self._apply_lv100_artwork()
         self.statusBar().showMessage(f'已切换 100 级场景背景：{self.wallpaper_combo.currentText()}')
 
+    def _on_animated_bg_toggled(self, checked: bool):
+        self.res_cfg['animated_bg']=bool(checked)
+        lr.save_config(self.res_cfg)
+        if hasattr(self,'root_widget'):
+            self.root_widget.set_animated(bool(checked))
+        self.statusBar().showMessage('已开启动态星穹背景。' if checked else '已切换为静态高清背景。')
+
     def _apply_lv100_artwork(self):
         key=self.wallpaper_combo.currentData() or self.res_cfg.get('wallpaper','wisdom')
         wp=theme_art.load_wallpaper(self.npk_dir, key, tuple(self.extra_npk_dirs))
         hero=theme_art.load_hero_illust(self.npk_dir, tuple(self.extra_npk_dirs))
         if hasattr(self,'root_widget'):
+            self.root_widget.set_theme_key(key)
             self.root_widget.set_background_image(wp)
         if hasattr(self,'hero_banner'):
+            self.hero_banner.set_theme_key(key)
             self.hero_banner.set_art(wp, hero)
 
     def resource_badge_text(self):
@@ -866,6 +889,8 @@ class EpicWindow(LauncherMainWindow):
             self.timer.stop()
             self.game_watch_timer.stop()
             self.resource_timer.stop()
+            if hasattr(self,'root_widget') and hasattr(self.root_widget,'stop_animation'):
+                self.root_widget.stop_animation()
             super().closeEvent(event)
 
     def _on_launch_clicked(self):

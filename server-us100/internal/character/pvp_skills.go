@@ -481,6 +481,14 @@ func (s *Service) LearnPvP(ctx context.Context, role storage.Character, key stri
 				}
 				return nil, nil, fmt.Errorf("cannot manually modify automatic skill rank")
 			}
+			if v.Refund == 0 && d.IsTechnique() {
+				if len(r.Entries) > 1 {
+					seen[v.ID] = true
+					skippedAuto++
+					continue
+				}
+				return nil, nil, fmt.Errorf("technique (TP) skills cannot be learned in PvP")
+			}
 			seen[v.ID] = true
 			cur := int(known[v.ID])
 			target := cur + int(v.Delta)
@@ -639,7 +647,7 @@ func (s *Service) LearningResponsePvP(role storage.Character, r protocol.SkillPu
 		row, ok := byID[v.ID]
 		if !ok {
 			if v.Refund == 0 && s.Learning != nil {
-				if d, exists := s.Learning.index[role.Profession][v.ID]; exists && s.isUneditableAutoSkill(role, view, discountActive, v.ID, d) {
+				if d, exists := s.Learning.index[role.Profession][v.ID]; exists && (s.isUneditableAutoSkill(role, view, discountActive, v.ID, d) || d.IsTechnique()) {
 					continue
 				}
 			}
@@ -650,7 +658,7 @@ func (s *Service) LearningResponsePvP(role storage.Character, r protocol.SkillPu
 		}
 		out = append(out, row)
 	}
-	return protocol.SkillPurchaseSuccess(tree, view.SkillPoints[tree], view.TechniquePoints[tree], out)
+	return protocol.SkillPurchaseSuccessWithMode(tree, view.SkillPoints[tree], view.TechniquePoints[tree], out, r.Mode)
 }
 
 // ResetPvPSkills clears learned skills strictly inside state.PvPSkills[tree]
@@ -764,6 +772,19 @@ func (s *Service) MovePvPSkill(ctx context.Context, role storage.Character, key 
 // SavePvPSkillCommands saves custom command keys strictly inside state.PvPSkills,
 // mirroring PvE SaveSkillCommands validation.
 func (s *Service) SavePvPSkillCommands(ctx context.Context, role storage.Character, key string, r protocol.SkillCommands) (storage.Character, bool, error) {
+	return s.savePvPSkillCommands(ctx, role, key, false, 0, r)
+}
+
+// SavePvPSkillCommandsTree saves custom command keys into an explicit PvP skill
+// tree (used by Arena sessions to target Tree 0 even when PvE Style II is active).
+func (s *Service) SavePvPSkillCommandsTree(ctx context.Context, role storage.Character, key string, tree byte, r protocol.SkillCommands) (storage.Character, bool, error) {
+	if tree > 1 {
+		return role, false, fmt.Errorf("invalid pvp skill command tree %d", tree)
+	}
+	return s.savePvPSkillCommands(ctx, role, key, true, tree, r)
+}
+
+func (s *Service) savePvPSkillCommands(ctx context.Context, role storage.Character, key string, explicitTree bool, reqTree byte, r protocol.SkillCommands) (storage.Character, bool, error) {
 	if s.Learning == nil || s.Learning.Source.Checksum != role.ConfigVersion {
 		return role, false, fmt.Errorf("pvp skill command source mismatch")
 	}
@@ -774,6 +795,9 @@ func (s *Service) SavePvPSkillCommands(ctx context.Context, role storage.Charact
 			return nil, nil, e
 		}
 		tree := int(activeSkillTree(state))
+		if explicitTree {
+			tree = int(reqTree)
+		}
 		pvp := EnsurePvPSkills(&state)
 		view := pvpViewState(state)
 		discountActive := preDiscount || state.Awakening >= 3 || state.SPDiscountUnlocked

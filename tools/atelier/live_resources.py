@@ -64,6 +64,7 @@ def load_config(config_path: Path | None = None) -> dict:
         'extra_npk_dirs': [],
         'wallpaper': 'wisdom',
         'auto_stop_server_on_exit': True,
+        'animated_bg': True,
     }
     if p.is_file():
         try:
@@ -73,6 +74,7 @@ def load_config(config_path: Path | None = None) -> dict:
         except (OSError, ValueError):
             pass
     defaults['auto_stop_server_on_exit'] = bool(defaults['auto_stop_server_on_exit'])
+    defaults['animated_bg'] = bool(defaults['animated_bg'])
     return defaults
 
 
@@ -86,6 +88,7 @@ def save_config(cfg: dict, config_path: Path | None = None) -> dict:
         'extra_npk_dirs': [str(x) for x in (cfg.get('extra_npk_dirs') or []) if x],
         'wallpaper': str(cfg.get('wallpaper') or 'wisdom'),
         'auto_stop_server_on_exit': bool(cfg.get('auto_stop_server_on_exit', True)),
+        'animated_bg': bool(cfg.get('animated_bg', True)),
     }
     core.atomic(p, clean)
     return clean

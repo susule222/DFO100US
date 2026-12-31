@@ -95,20 +95,21 @@ EXTRA_ACTIVITY_CARDS = (
 
 TABLE_STYLE = """
 QTableWidget {
-    background-color: #121019;
+    background-color: rgba(14, 12, 26, 0.64);
     color: #f4efe6;
-    gridline-color: rgba(212, 175, 55, 0.16);
-    border: 1px solid rgba(212, 175, 55, 0.28);
-    border-radius: 8px;
-    selection-background-color: rgba(212, 175, 55, 0.28);
+    gridline-color: rgba(228, 188, 86, 0.16);
+    border: 1px solid rgba(228, 188, 86, 0.30);
+    border-radius: 10px;
+    selection-background-color: rgba(235, 192, 76, 0.30);
     selection-color: #ffffff;
 }
 QHeaderView::section {
-    background-color: #1c1826;
-    color: #ffd700;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(40, 32, 62, 0.88), stop:1 rgba(22, 18, 36, 0.90));
+    color: #ffe285;
     border: none;
-    border-bottom: 1px solid rgba(212, 175, 55, 0.35);
-    padding: 6px 8px;
+    border-bottom: 1px solid rgba(235, 192, 86, 0.42);
+    padding: 7px 8px;
     font-weight: bold;
     font-size: 12px;
 }

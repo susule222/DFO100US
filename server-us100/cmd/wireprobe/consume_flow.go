@@ -1056,10 +1056,7 @@ func (w *worldSession) useLevelUpTicket(p, rawFrame []byte) ([]outboundPacket, e
 		{"levelup_ticket_inventory_updated", 0, 14, update},
 		{"levelup_ticket_experience", 0, 37, expNoti},
 	}
-	if skillsBody, serr := w.characters.EntrySkills(saved); serr == nil {
-		plan = append(plan, outboundPacket{"levelup_ticket_skills_updated", 0, 19, skillsBody})
-		plan = appendDarkKnightCombos(plan, w.characters, saved)
-	}
+	plan = w.appendSyncedSkillPackets(plan, saved, "levelup_ticket_skills_updated", "levelup_ticket_pvp_skills_updated")
 	if w.quests != nil {
 		if availBody, qerr := w.availableQuestPayload(ctx); qerr == nil {
 			plan = append(plan, outboundPacket{"levelup_ticket_available_quests", 0, 21, availBody})
@@ -1299,10 +1296,7 @@ func (w *worldSession) useIncreaseStatusItem(p, rawFrame []byte) ([]outboundPack
 		{"increase_status_experience", 0, 37, expNoti},
 	}
 	if w.level > prevLevel || rec.NewLevel > rec.OldLevel {
-		if skillsBody, serr := w.characters.EntrySkills(saved); serr == nil {
-			plan = append(plan, outboundPacket{"increase_status_skills_updated", 0, 19, skillsBody})
-			plan = appendDarkKnightCombos(plan, w.characters, saved)
-		}
+		plan = w.appendSyncedSkillPackets(plan, saved, "increase_status_skills_updated", "increase_status_pvp_skills_updated")
 		if w.quests != nil {
 			if availBody, qerr := w.availableQuestPayload(ctx); qerr == nil {
 				plan = append(plan, outboundPacket{"increase_status_available_quests", 0, 21, availBody})

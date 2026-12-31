@@ -2526,12 +2526,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			plan = append(plan, outboundPacket{Name: "adventure_capsule_experience", Kind: 0, ID: 37, Payload: expNoti})
 		}
 		if w.level > prevLevel {
-			if w.characters != nil {
-				if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
-					plan = append(plan, outboundPacket{Name: "adventure_capsule_skills_updated", Kind: 0, ID: 19, Payload: skillsBody})
-					plan = appendDarkKnightCombos(plan, w.characters, w.role)
-				}
-			}
+			plan = w.appendSyncedSkillPackets(plan, w.role, "adventure_capsule_skills_updated", "adventure_capsule_pvp_skills_updated")
 			if availBody, qerr := w.availableQuestPayload(ctx); qerr == nil {
 				plan = append(plan, outboundPacket{Name: "adventure_capsule_available_quests", Kind: 0, ID: 21, Payload: availBody})
 			}

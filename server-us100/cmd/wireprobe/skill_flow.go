@@ -36,6 +36,57 @@ func appendDarkKnightCombos(plan []outboundPacket, cs *character.Service, role s
 	return plan
 }
 
+// canEmitPvPSkillBinary reports whether it is safe to send NOTI 1222.
+// DFO.exe NOTI 1222 (0x142658fe0) calls InitPvPSkillMgr (0x142659d00), which
+// deletes pvp_sm without updating player->skillMgr; in Town 10 Area 4,
+// SwitchToPvP (0x14265b330) has bound player->skillMgr == pvp_sm, so
+// re-sending NOTI 1222 in Area 4 would leave a dangling pointer.
+func (w *worldSession) canEmitPvPSkillBinary() bool {
+	return w == nil || w.state.Position.Town != 10 || w.state.Position.Area != 4
+}
+
+func appendPvPSkillSyncPackets(plan []outboundPacket, w *worldSession, cs *character.Service, role storage.Character, protoName string) ([]outboundPacket, error) {
+	if cs == nil || role.ID == 0 {
+		return plan, nil
+	}
+	if w.canEmitPvPSkillBinary() {
+		binBody, err := cs.EntryPvPSkillsBinary(role)
+		if err != nil {
+			return plan, err
+		}
+		if len(binBody) > 0 {
+			plan = append(plan, outboundPacket{"pvp_skill_binary_restored", 0, protocol.NotiPvPSkillBinary, binBody})
+		}
+	}
+	restore, err := cs.EntryPvPSkills(role)
+	if err != nil {
+		return plan, err
+	}
+	if len(restore) > 0 {
+		plan = append(plan, outboundPacket{protoName, 0, protocol.NotiPvPSkillProto, restore})
+	}
+	return appendPvPDarkKnightCombos(plan, cs, role), nil
+}
+
+// appendSyncedSkillPackets emits PvP skill packets (NOTI 1222 when safe + NOTI 1223
+// + DK combos) while in an Arena session, or PvE NOTI 19 + DK combos otherwise.
+func (w *worldSession) appendSyncedSkillPackets(plan []outboundPacket, role storage.Character, pveName, pvpName string) []outboundPacket {
+	if w == nil || w.characters == nil || role.ID == 0 {
+		return plan
+	}
+	if w.isArenaSession() {
+		if next, err := appendPvPSkillSyncPackets(plan, w, w.characters, role, pvpName); err == nil {
+			return next
+		}
+		return plan
+	}
+	if skillsBody, err := w.characters.EntrySkills(role); err == nil {
+		plan = append(plan, outboundPacket{pveName, 0, 19, skillsBody})
+		plan = appendDarkKnightCombos(plan, w.characters, role)
+	}
+	return plan
+}
+
 // appendPvPDarkKnightCombos emits both NOTI 433 (active CSkillManager) and
 // NOTI 1224 (PvPSkillMgr) for Dark Knight roles so combos stay synchronized
 // across Arena lobby (Town 10 Area 1) and match/room contexts.
@@ -85,7 +136,7 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 		if e == nil {
 			if w.isArenaSession() {
 				isPvPMutation = true
-				saved, applied, e = cs.SavePvPSkillCommands(ctx, w.role, key, r)
+				saved, applied, e = cs.SavePvPSkillCommandsTree(ctx, w.role, key, 0, r)
 			} else {
 				saved, applied, e = cs.SaveSkillCommands(ctx, w.role, key, r)
 			}
@@ -97,6 +148,10 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 		if e == nil {
 			if w.isArenaSession() || r.Mode != 0 {
 				isPvPMutation = true
+				if r.Selected {
+					r.Tree = 0
+					r.Selected = false
+				}
 				saved, applied, e = cs.MovePvPSkill(ctx, w.role, key, r)
 			} else {
 				saved, applied, e = cs.MoveSkill(ctx, w.role, key, r)
@@ -121,6 +176,10 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 		if e == nil {
 			if r.Mode == 3 || w.isArenaSession() {
 				isPvPMutation = true
+				if r.Selected {
+					r.Tree = 0
+					r.Selected = false
+				}
 				saved, applied, e = cs.LearnPvP(ctx, w.role, key, r)
 				if e == nil {
 					body, e = cs.LearningResponsePvP(saved, r)
@@ -139,10 +198,19 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 			return nil, err
 		}
 		if w.isArenaSession() || r.Mode != 0 {
+			if r.Selected {
+				r.Tree = 0
+				r.Selected = false
+			}
 			saved, _, err = cs.SavePvPDarkKnightCombos(ctx, w.role, key, r)
-		} else {
-			saved, _, err = cs.SaveDarkKnightCombos(ctx, w.role, key, r)
+			if err != nil {
+				return nil, err
+			}
+			w.role = saved
+			// DFO.exe has no ACK handler for CMD 500; sync PvP combo tables via NOTI 433 + NOTI 1224.
+			return appendPvPDarkKnightCombos(nil, cs, saved), nil
 		}
+		saved, _, err = cs.SaveDarkKnightCombos(ctx, w.role, key, r)
 		if err != nil {
 			return nil, err
 		}
@@ -155,6 +223,10 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 			return nil, err
 		}
 		if w.isArenaSession() || r.Mode != 0 {
+			if r.Selected {
+				r.Tree = 0
+				r.Selected = false
+			}
 			saved, _, err = cs.ClearPvPDarkKnightCombos(ctx, w.role, key, r)
 			if err != nil {
 				return nil, err
@@ -170,6 +242,10 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 		w.role = saved
 		return []outboundPacket{{"dark_knight_combo_clear_ack", 1, protocol.CmdDarkKnightComboClear, protocol.DarkKnightComboClearAck()}}, nil
 	case protocol.CmdSkillTreeSwitch:
+		if w.isArenaSession() {
+			// Match DFO.exe SwitchSkillTree (0x143d3f101..0x143d3f133): Arena uses Tree 0 only.
+			return []outboundPacket{{"skill_tree_switch_refused", 1, protocol.CmdSkillTreeSwitch, protocol.SkillTreeSwitchRefusal(protocol.SkillTreeSwitchErrNotAllowed)}}, nil
+		}
 		curTree, err := protocol.DecodeSkillTreeSwitch(p)
 		if err != nil {
 			return []outboundPacket{{"skill_tree_switch_refused", 1, protocol.CmdSkillTreeSwitch, protocol.SkillTreeSwitchRefusal(protocol.SkillTreeSwitchErrGeneric)}}, nil
@@ -219,12 +295,11 @@ func (s *skillSession) handle(cs *character.Service, w *worldSession, id uint16,
 	// Keep the in-play skill table synchronized with the acknowledged editor.
 	if !ackOnly && (id == 331 || id == 29 || !applied || refreshPalette) {
 		if isPvPMutation {
-			restore, err := cs.EntryPvPSkills(saved)
+			var err error
+			plan, err = appendPvPSkillSyncPackets(plan, w, cs, saved, "pvp_skill_state_restored")
 			if err != nil {
 				return nil, err
 			}
-			plan = append(plan, outboundPacket{"pvp_skill_state_restored", 0, protocol.NotiPvPSkillProto, restore})
-			plan = appendPvPDarkKnightCombos(plan, cs, saved)
 		} else {
 			restore, e := cs.EntrySkills(saved)
 			if e != nil {
@@ -274,14 +349,21 @@ func (s *skillSession) handleAdvancement(ctx context.Context, cs *character.Serv
 			plan = append(plan, outboundPacket{"advancement_userinfo_updated", 0, 2, basic})
 		}
 	}
-	skillsBody, e := cs.EntrySkills(saved)
-	if e != nil {
-		return nil, e
+	if w.isArenaSession() {
+		plan, e = appendPvPSkillSyncPackets(plan, w, cs, saved, "advancement_pvp_skills_updated")
+		if e != nil {
+			return nil, e
+		}
+	} else {
+		skillsBody, err := cs.EntrySkills(saved)
+		if err != nil {
+			return nil, err
+		}
+		plan = append(plan,
+			outboundPacket{"advancement_skills_updated", 0, 19, skillsBody},
+		)
+		plan = appendDarkKnightCombos(plan, cs, saved)
 	}
-	plan = append(plan,
-		outboundPacket{"advancement_skills_updated", 0, 19, skillsBody},
-	)
-	plan = appendDarkKnightCombos(plan, cs, saved)
 	plan = append(plan,
 		outboundPacket{"advancement_committed_response", 1, id, ackBody},
 	)

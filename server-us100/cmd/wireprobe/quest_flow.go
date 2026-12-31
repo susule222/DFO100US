@@ -148,10 +148,7 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	plan = append(plan, outboundPacket{"quest_experience", 0, 37, experience}, outboundPacket{"quest_triggers_updated", 0, 291, triggers}, outboundPacket{"completed_quests_updated", 0, 342, completed})
 	if w.characters != nil {
 		if result.Receipt.Awakening > 0 || result.Receipt.SPDiscountUnlocked || result.Receipt.TP > 0 || experience[0] > previousLevel {
-			if skillsBody, serr := w.characters.EntrySkills(result.Role); serr == nil {
-				plan = append(plan, outboundPacket{"quest_awakening_skills_updated", 0, 19, skillsBody})
-				plan = appendDarkKnightCombos(plan, w.characters, result.Role)
-			}
+			plan = w.appendSyncedSkillPackets(plan, result.Role, "quest_awakening_skills_updated", "quest_awakening_pvp_skills_updated")
 		}
 		if result.Receipt.Awakening > 0 || result.Receipt.ExpertJob > 0 {
 			if w.activeDungeon == nil && !w.selectingDungeon && result.Role.WireID != 0 && result.Role.WireID != 0xffff && result.Role.Name != "" {
@@ -527,10 +524,7 @@ func (w *worldSession) clearQuestsByButton(cmd uint16, targetQuestID uint16, inc
 		outboundPacket{"completed_quests_updated", 0, 342, completed},
 	)
 	if w.characters != nil && (res.Awakening > 0 || res.SPDiscountUnlocked || res.TP > 0 || res.SlotExpansionMask != 0) {
-		if skillsBody, serr := w.characters.EntrySkills(w.role); serr == nil {
-			plan = append(plan, outboundPacket{"quest_awakening_skills_updated", 0, 19, skillsBody})
-			plan = appendDarkKnightCombos(plan, w.characters, w.role)
-		}
+		plan = w.appendSyncedSkillPackets(plan, w.role, "quest_awakening_skills_updated", "quest_awakening_pvp_skills_updated")
 		if res.Awakening > 0 {
 			if w.activeDungeon == nil && !w.selectingDungeon && w.role.WireID != 0 && w.role.WireID != 0xffff && w.role.Name != "" {
 				w.pendingAppearanceSync = false

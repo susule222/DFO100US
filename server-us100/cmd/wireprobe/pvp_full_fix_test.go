@@ -5,6 +5,7 @@ import (
 	"context"
 	"dfolan/internal/catalog"
 	"dfolan/internal/character"
+	"dfolan/internal/db100"
 	"dfolan/internal/game/dnfpb"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
@@ -316,12 +317,15 @@ func TestArenaSettlementExitAndHiddenAPCDedup(t *testing.T) {
 			idxRec48 = i
 		}
 	}
-	if idxAck57 < 0 || idxWait42 < 0 || idxSeat43 < 0 || idxClose42 < 0 || idxState3 < 0 || idxArea23 < 0 || idxUsers24 < 0 || idxIdle492 < 0 || idxRec48 < 0 {
-		t.Fatalf("CMD 57 HiddenAPC missing expected packets: ack57=%d wait42=%d seat43=%d close42=%d state3=%d area23=%d users24=%d idle492=%d rec48=%d",
-			idxAck57, idxWait42, idxSeat43, idxClose42, idxState3, idxArea23, idxUsers24, idxIdle492, idxRec48)
+	if idxWait42 != -1 {
+		t.Fatalf("CMD 57 HiddenAPC must not emit waiting NOTI 42 (PvPRoomStateWaiting), got index %d", idxWait42)
 	}
-	if !(idxWait42 < idxSeat43 && idxSeat43 < idxClose42 && idxClose42 < idxUsers24) {
-		t.Fatalf("CMD 57 HiddenAPC packet ordering wrong: wait42=%d seat43=%d close42=%d users24=%d", idxWait42, idxSeat43, idxClose42, idxUsers24)
+	if idxAck57 < 0 || idxSeat43 < 0 || idxClose42 < 0 || idxState3 < 0 || idxArea23 < 0 || idxUsers24 < 0 || idxIdle492 < 0 || idxRec48 < 0 {
+		t.Fatalf("CMD 57 HiddenAPC missing expected packets: ack57=%d seat43=%d close42=%d state3=%d area23=%d users24=%d idle492=%d rec48=%d",
+			idxAck57, idxSeat43, idxClose42, idxState3, idxArea23, idxUsers24, idxIdle492, idxRec48)
+	}
+	if !(idxAck57 < idxSeat43 && idxSeat43 < idxClose42 && idxClose42 < idxUsers24) {
+		t.Fatalf("CMD 57 HiddenAPC packet ordering wrong: ack57=%d seat43=%d close42=%d users24=%d", idxAck57, idxSeat43, idxClose42, idxUsers24)
 	}
 	if ws.arenaState().Room != nil {
 		t.Fatalf("expected Room cleared after HiddenAPC CMD 57")
@@ -511,12 +515,13 @@ func TestArenaIsolatedPvPSkillTree(t *testing.T) {
 		}
 	}
 
-	// Copy PvE -> PvP (CMD 1260) emits NOTI 1223 + NOTI 33 status recalc.
+	// Copy PvE -> PvP (CMD 1260) in Arena Area 1 emits NOTI 1222 + NOTI 1223 + NOTI 33 status recalc.
 	copyPlan, err := ws.handlePvPSimpleAckWithFrame(protocol.CmdArcadePvPDataCopy, []byte("copy-1"), nil)
-	if err != nil || len(copyPlan) != 2 || copyPlan[0].ID != protocol.NotiPvPSkillProto || len(copyPlan[0].Payload) < 4 || copyPlan[1].ID != 33 {
-		t.Fatalf("CMD 1260 expected [NOTI 1223, NOTI 33], got %+v err=%v", copyPlan, err)
+	if err != nil || len(copyPlan) != 3 || copyPlan[0].ID != protocol.NotiPvPSkillBinary || len(copyPlan[0].Payload) == 0 ||
+		copyPlan[1].ID != protocol.NotiPvPSkillProto || len(copyPlan[1].Payload) < 4 || copyPlan[2].ID != 33 {
+		t.Fatalf("CMD 1260 expected [NOTI 1222, NOTI 1223, NOTI 33], got %+v err=%v", copyPlan, err)
 	}
-	requireValidNoti1223("CMD 1260 copyPlan", copyPlan[0].Payload)
+	requireValidNoti1223("CMD 1260 copyPlan", copyPlan[1].Payload)
 
 	// Reset PvP skills (CMD 483 mode=3) emits NOTI 1223 and leaves PvE SP intact.
 	ss := &skillSession{}
@@ -603,6 +608,204 @@ func TestArenaIsolatedPvPSkillTree(t *testing.T) {
 	if !foundSlot6 {
 		t.Fatalf("expected skill 20 at hotbar slot 6 in EntryPvPSkills NOTI 1223")
 	}
+
+	// Area 4 dangling-pointer guard: mutations inside Town 10 Area 4 must omit NOTI 1222.
+	ws.state.Position = storage.WorldPosition{Town: 10, Area: 4, X: 500, Y: 300}
+	area4Reset, err := ss.handle(ws.characters, ws, protocol.CmdSkillInit, resetReq, []byte("pvp-reset-area4"))
+	if err != nil {
+		t.Fatalf("Area 4 PvP reset failed: %v", err)
+	}
+	var saw1222Area4, saw1223Area4 bool
+	for _, pkt := range area4Reset {
+		if pkt.ID == protocol.NotiPvPSkillBinary {
+			saw1222Area4 = true
+		}
+		if pkt.ID == protocol.NotiPvPSkillProto {
+			saw1223Area4 = true
+		}
+	}
+	if saw1222Area4 || !saw1223Area4 {
+		t.Fatalf("Area 4 must omit NOTI 1222 and keep NOTI 1223: 1222=%v 1223=%v", saw1222Area4, saw1223Area4)
+	}
+	area4Copy, err := ws.handlePvPSimpleAckWithFrame(protocol.CmdArcadePvPDataCopy, []byte("copy-area4"), nil)
+	if err != nil || len(area4Copy) != 2 || area4Copy[0].ID != protocol.NotiPvPSkillProto || area4Copy[1].ID != 33 {
+		t.Fatalf("Area 4 CMD 1260 expected [NOTI 1223, NOTI 33] (no NOTI 1222), got %+v err=%v", area4Copy, err)
+	}
+
+	// Arena CMD 260 (CmdSkillTreeSwitch) must be refused with SkillTreeSwitchErrNotAllowed.
+	swOut, err := ss.handle(ws.characters, ws, protocol.CmdSkillTreeSwitch, make([]byte, 16), []byte("arena-sw"))
+	if err != nil || len(swOut) != 1 || swOut[0].Kind != 1 || swOut[0].ID != protocol.CmdSkillTreeSwitch ||
+		!bytes.Equal(swOut[0].Payload, protocol.SkillTreeSwitchRefusal(protocol.SkillTreeSwitchErrNotAllowed)) {
+		t.Fatalf("Arena CMD 260 expected refusal %x, got %+v err=%v",
+			protocol.SkillTreeSwitchRefusal(protocol.SkillTreeSwitchErrNotAllowed), swOut, err)
+	}
+
+	// appendSyncedSkillPackets emits NOTI 1222 + NOTI 1223 (never NOTI 19) in Arena Area 1, and NOTI 19 in PvE.
+	ws.state.Position = storage.WorldPosition{Town: 10, Area: 1, X: 500, Y: 300}
+	arenaSync := ws.appendSyncedSkillPackets(nil, ws.role, "pve_sync", "pvp_sync")
+	if len(arenaSync) < 2 || arenaSync[0].ID != protocol.NotiPvPSkillBinary || arenaSync[1].ID != protocol.NotiPvPSkillProto {
+		t.Fatalf("Arena appendSyncedSkillPackets expected [1222, 1223], got %+v", arenaSync)
+	}
+	wsTown, _ := setupFullArenaEnv(t, 1, 100, 10000)
+	wsTown.state.Position = storage.WorldPosition{Town: 1, Area: 0, X: 100, Y: 100}
+	townSync := wsTown.appendSyncedSkillPackets(nil, wsTown.role, "pve_sync", "pvp_sync")
+	if len(townSync) != 1 || townSync[0].ID != 19 {
+		t.Fatalf("Town appendSyncedSkillPackets expected [NOTI 19], got %+v", townSync)
+	}
+
+	// Normal town CMD 1260 copies PvE -> PvP and emits ONLY NOTI 1222 (never NOTI 1223 or NOTI 19).
+	townCopy, err := wsTown.handlePvPSimpleAckWithFrame(protocol.CmdArcadePvPDataCopy, []byte("town-copy-1"), nil)
+	if err != nil || len(townCopy) != 1 || townCopy[0].ID != protocol.NotiPvPSkillBinary || len(townCopy[0].Payload) == 0 {
+		t.Fatalf("Normal town CMD 1260 expected [NOTI 1222] only, got %+v err=%v", townCopy, err)
+	}
+
+	// CMD 1261 tutorial complete is accepted acklessly in both normal towns and Arena.
+	if out1261, err1261 := wsTown.handlePvPSimpleAckWithFrame(protocol.CmdPvPSkillTutorialComplete, []byte("tut-1"), nil); err1261 != nil || len(out1261) != 0 {
+		t.Fatalf("CMD 1261 expected ackless nil, got %+v err=%v", out1261, err1261)
+	}
 	_ = bytes.Equal
 	_ = filepath.Join
+}
+
+func TestArenaDarkKnightComboSaveEmitsSyncPackets(t *testing.T) {
+	ctx := context.Background()
+	c, err := catalog.LoadCharacters("../../configs/us100/characters.generated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := character.LoadLearningCatalog("../../configs/us100/skills.generated.json", c.Source.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "dk_arena.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	prof := c.Professions[character.DarkKnightProfession]
+	rawState, err := json.Marshal(character.State{
+		Level:           100,
+		SkillPoints:     [2]uint16{15000, 15000},
+		TechniquePoints: [2]uint16{51, 51},
+		InitialSkills:   prof.InitialSkills,
+		SourcePath:      prof.Path,
+		SourceSHA256:    prof.RawSHA256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put("characters", "51", map[string]any{
+			"id": 51, "account_id": 42, "wire_id": 12,
+			"profession": character.DarkKnightProfession, "config_version": c.Source.Checksum,
+			"state": json.RawMessage(rawState),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.LiveCharacter(42, 51)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := &character.Service{Store: store, Catalog: c, Learning: l, V224: true}
+	w := &worldSession{role: role, characters: cs, channelType: 8}
+	w.state.Position = storage.WorldPosition{Town: 10, Area: 1, X: 809, Y: 413}
+	var ss skillSession
+	saveBody := []byte{0xff, 1, 118, 0, 2, 5, 0, 8, 0, 2, 0, 0, 0, 0, 0, 0}
+	out, err := ss.handle(cs, w, protocol.CmdDarkKnightComboSave, saveBody, append([]byte{1}, saveBody...))
+	if err != nil {
+		t.Fatalf("Arena CMD 500 handle failed: %v", err)
+	}
+	if len(out) != 2 || out[0].Kind != 0 || out[0].ID != protocol.NotiDarkKnightComboInfo ||
+		out[1].Kind != 0 || out[1].ID != protocol.NotiPvPSkillCommands {
+		t.Fatalf("Arena CMD 500 expected [NOTI 433, NOTI 1224] (no ACK 500), got %+v", out)
+	}
+}
+
+func TestArenaPracticeRoomLifecycle(t *testing.T) {
+	ws, _ := setupFullArenaEnv(t, 8, 100, 100000)
+
+	// Exact CMD 50 payload captured from live client clicking Practice ("决斗练习") in Arena lobby.
+	practiceReq := []byte{0x00, 0x06, 0x00, 0x00, 0x00, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x00, 0x00, 0x00, 0x01, 0x00}
+	makeOut, err := ws.handleMakePvPRoom(practiceReq)
+	if err != nil {
+		t.Fatalf("handleMakePvPRoom(practice): %v", err)
+	}
+	if len(makeOut) != 2 {
+		t.Fatalf("expected [ACK 50, NOTI 41], got %d packets: %+v", len(makeOut), makeOut)
+	}
+	if makeOut[0].Kind != 1 || makeOut[0].ID != protocol.CmdMakePvPRoom || len(makeOut[0].Payload) != 1 || makeOut[0].Payload[0] != 1 {
+		t.Fatalf("expected ACK 50 {1}, got kind=%d id=%d payload=%x", makeOut[0].Kind, makeOut[0].ID, makeOut[0].Payload)
+	}
+	if makeOut[1].Kind != 0 || makeOut[1].ID != protocol.NotiPvPRoomInfo {
+		t.Fatalf("expected NOTI 41, got kind=%d id=%d", makeOut[1].Kind, makeOut[1].ID)
+	}
+
+	b := makeOut[1].Payload
+	if len(b) < 9 || binary.LittleEndian.Uint16(b[0:2]) != 1 {
+		t.Fatalf("NOTI 41 invalid header: %x", b)
+	}
+	if b[4] != 0 {
+		t.Fatalf("NOTI 41 expected UseDefaultName=0, got %d", b[4])
+	}
+	nameLen := int(binary.LittleEndian.Uint32(b[5:9]))
+	off := 9 + nameLen
+	if off+4+24 > len(b) {
+		t.Fatalf("NOTI 41 truncated: len=%d off=%d", len(b), off)
+	}
+	state := b[off]
+	hostSeat := b[off+1]
+	mapIdx := binary.LittleEndian.Uint16(b[off+2 : off+4])
+	gameMode := b[off+4]
+	if state != protocol.PvPRoomStateWaiting || hostSeat != 0 || mapIdx != protocol.PracticeDefaultPvPMapIndex || gameMode != protocol.PvPModePractice {
+		t.Fatalf("NOTI 41 mismatch: state=%d hostSeat=%d map=%d mode=%d (want state=1 hostSeat=0 map=3 mode=6)", state, hostSeat, mapIdx, gameMode)
+	}
+
+	seatOff := off + 5
+	s0State := b[seatOff]
+	s0Actor := binary.LittleEndian.Uint16(b[seatOff+1 : seatOff+3])
+	if s0State != 1 || s0Actor != ws.role.WireID {
+		t.Fatalf("seat 0 mismatch: state=%d actor=%d want state=1 actor=%d", s0State, s0Actor, ws.role.WireID)
+	}
+	s1State := b[seatOff+3]
+	s1Actor := binary.LittleEndian.Uint16(b[seatOff+4 : seatOff+6])
+	if s1State != 0 || s1Actor != 0 {
+		t.Fatalf("seat 1 mismatch: state=%d actor=%d want state=0 actor=0", s1State, s1Actor)
+	}
+	for i := 2; i < 8; i++ {
+		st := b[seatOff+i*3]
+		act := binary.LittleEndian.Uint16(b[seatOff+i*3+1 : seatOff+i*3+3])
+		if st != 2 || act != 0 {
+			t.Fatalf("seat %d mismatch: state=%d actor=%d want state=2 actor=0", i, st, act)
+		}
+	}
+
+	// Simulate exiting Practice room / Practice battle via CMD 52 (mySeat=0, openState=0xFE).
+	exitOut, err := ws.handlePvPSimpleAck(protocol.CmdSetPvPSeatState, []byte{0, 0xFE})
+	if err != nil {
+		t.Fatalf("handlePvPSimpleAck(CMD 52 0xFE): %v", err)
+	}
+	if ws.arenaState().Room != nil {
+		t.Fatalf("expected arena room cleared after practice exit, got %+v", ws.arenaState().Room)
+	}
+	var sawSeatClear43, sawRoomClose42, sawTownState3 bool
+	for _, pkt := range exitOut {
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPSeatState && len(pkt.Payload) == 8 &&
+			pkt.Payload[2] == protocol.PvPModePractice && pkt.Payload[4] == 0 && pkt.Payload[5] == 0 &&
+			binary.LittleEndian.Uint16(pkt.Payload[6:8]) == 0 {
+			sawSeatClear43 = true
+		}
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomState && len(pkt.Payload) >= 7 &&
+			pkt.Payload[2] == protocol.PvPRoomStateClosed && pkt.Payload[6] == protocol.PvPModePractice {
+			sawRoomClose42 = true
+		}
+		if pkt.Kind == 0 && pkt.ID == 3 && len(pkt.Payload) == 4 &&
+			pkt.Payload[0] == 1 && binary.LittleEndian.Uint16(pkt.Payload[1:3]) == ws.role.WireID &&
+			pkt.Payload[3] == protocol.UserStateTown {
+			sawTownState3 = true
+		}
+	}
+	if !sawSeatClear43 || !sawRoomClose42 || !sawTownState3 {
+		t.Fatalf("practice exit missing expected packets: noti43=%v noti42=%v noti3=%v out=%+v", sawSeatClear43, sawRoomClose42, sawTownState3, exitOut)
+	}
 }

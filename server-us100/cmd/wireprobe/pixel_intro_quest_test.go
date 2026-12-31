@@ -19,7 +19,7 @@ import (
 
 func TestAppendPixelIntroQuestDone(t *testing.T) {
 	const srcHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	w := &worldSession{
 		legacyBatchPreview: true,
 		account:            1,
@@ -37,8 +37,8 @@ func TestAppendPixelIntroQuestDone(t *testing.T) {
 				source: srcHash,
 				window: events.SummerAttendancePolicy{
 					Enabled:  true,
-					StartsAt: "2026-12-01T00:00:00Z",
-					EndsAt:   "2026-12-31T00:00:00Z",
+					StartsAt: now.Add(-24 * time.Hour).Format(time.RFC3339),
+					EndsAt:   now.Add(24 * time.Hour).Format(time.RFC3339),
 				},
 			},
 		},
@@ -67,7 +67,7 @@ func TestAppendPixelIntroQuestDone(t *testing.T) {
 	}
 
 	// Out-of-window does not append 12447.
-	outside := time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)
+	outside := now.Add(48 * time.Hour)
 	if res := w.appendPixelIntroQuestDone([]uint32{101}, outside); !slices.Equal(res, []uint32{101}) {
 		t.Fatalf("out-of-window unexpectedly added quest: %v", res)
 	}

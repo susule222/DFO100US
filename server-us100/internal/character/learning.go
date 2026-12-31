@@ -501,5 +501,5 @@ func (s *Service) LearningResponse(role storage.Character, req protocol.SkillPur
 		}
 		changed = append(changed, row)
 	}
-	return protocol.SkillPurchaseSuccess(tree, state.SkillPoints[tree], state.TechniquePoints[tree], changed)
+	return protocol.SkillPurchaseSuccessWithMode(tree, state.SkillPoints[tree], state.TechniquePoints[tree], changed, req.Mode)
 }

@@ -42,6 +42,7 @@ const (
 	CmdPvPMissionArcadeMode            uint16 = 873  // ENUM_CMDPACKET_PVP_MISSION_ARCADE_MODE
 	CmdSetPvPUserState                 uint16 = 875  // ENUM_CMDPACKET_SET_PVP_USER_STATE
 	CmdArcadePvPDataCopy               uint16 = 1260 // ENUM_CMDPACKET_ARCADE_PVP_DATA_COPY
+	CmdPvPSkillTutorialComplete        uint16 = 1261 // 0x4ed (DFO.exe 0x14265b272, ackless)
 	CmdAPCPvPStart                     uint16 = 1262 // ENUM_CMDPACKET_APC_PVP_START
 	CmdAPCPvPDie                       uint16 = 1263 // ENUM_CMDPACKET_APC_PVP_DIE
 	CmdAPCPvPTimeOut                   uint16 = 1264 // ENUM_CMDPACKET_APC_PVP_TIME_OUT
@@ -91,9 +92,12 @@ const (
 )
 
 // PvP game modes recognized by NOTI 41 / CNPVPArcadeSystem (0x143506c90).
+// PvPModePractice is 6 (NOT 1, which is Team Match), verified at CPvPRoomWindow::Show
+// (0x1437d4bf6, 0x1437d4e16, 0x1437d4e7c), PvPMap (0x142cc101d), CNRoom (0x143feb1c4),
+// and PvPStage exit (0x144e541d7).
 const (
 	PvPModeFree      byte = 0
-	PvPModePractice  byte = 1
+	PvPModePractice  byte = 6
 	PvPModeHiddenAPC byte = 9
 	PvPModeArcadeAI  byte = 10
 )
@@ -109,8 +113,9 @@ const (
 // in the client's 8-map vector at 0x142cc5f20 / 0x149480cc0). Sending a PVF map
 // ID like 50000 triggers an out-of-bounds vector abort at DFO.exe+0x2CC53F1 -> 0x3919AA0.
 const (
-	DefaultPvPMapIndex uint16 = 0
-	MaxPvPMapIndex     uint16 = 8
+	DefaultPvPMapIndex         uint16 = 0
+	PracticeDefaultPvPMapIndex uint16 = 3 // 0x1437d4e28 / 0x142cc1032 default map for GameMode==6
+	MaxPvPMapIndex             uint16 = 8
 )
 
 // SanitizePvPMapIndex clamps any out-of-range PvP map index to DefaultPvPMapIndex (0)

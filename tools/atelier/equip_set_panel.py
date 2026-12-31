@@ -175,11 +175,13 @@ class EquipSetPanel(QWidget):
         self.set_list = QListWidget()
         self.set_list.setIconSize(QSize(30, 30))
         self.set_list.setStyleSheet(
-            'QListWidget{background:rgba(12,10,20,0.88);border:1px solid rgba(212,175,55,0.28);'
-            'border-radius:8px;padding:4px;font-size:12px;}'
-            'QListWidget::item{padding:6px 8px;border-radius:6px;margin-bottom:2px;color:#efe7d8;}'
-            'QListWidget::item:selected{background:rgba(212,175,55,0.28);color:#fff2b2;'
-            'border:1px solid rgba(245,204,96,0.68);}'
+            'QListWidget{background:rgba(14,12,26,0.68);border:1px solid rgba(226,186,86,0.28);'
+            'border-radius:9px;padding:4px;font-size:12px;}'
+            'QListWidget::item{padding:6px 8px;border-radius:7px;margin-bottom:2px;color:#f3ece0;}'
+            'QListWidget::item:hover{background:rgba(232,192,82,0.14);color:#fff2b8;}'
+            'QListWidget::item:selected{background:qlineargradient(x1:0,y1:0,x2:1,y2:0,'
+            'stop:0 rgba(242,198,82,0.34),stop:1 rgba(132,74,190,0.24));color:#fff5c4;'
+            'border:1px solid rgba(255,214,106,0.72);}'
         )
         self.set_list.currentRowChanged.connect(self._on_set_selected)
         llay.addWidget(self.set_list, 1)
@@ -284,7 +286,7 @@ class EquipSetPanel(QWidget):
         pscroll.setFrameShape(QFrame.NoFrame)
         pscroll.viewport().setObjectName('SetPieceViewport')
         pscroll.setStyleSheet(
-            'QScrollArea{background:rgba(12,10,20,0.68);border:1px solid rgba(212,175,55,0.22);border-radius:8px;}'
+            'QScrollArea{background:rgba(14,12,26,0.52);border:1px solid rgba(226,186,86,0.24);border-radius:9px;}'
             'QWidget#SetPieceViewport{background:transparent;}'
         )
         self.pieces_container = QWidget()

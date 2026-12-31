@@ -669,3 +669,92 @@ func TestEntryPvPSkillsBinaryWireFormat(t *testing.T) {
 		t.Fatalf("expected non-zero learned skills in tree 0")
 	}
 }
+
+func TestPvPSkillsRejectTPPurchaseEchoModeAndExplicitCommandTree(t *testing.T) {
+	ctx := context.Background()
+	svc, store, role := openPvPSkillTestEnv(t, 0, 2, 1, 70)
+
+	// 1. Learning a TP technique skill (161: basicattackupex.skl) in PvP must be rejected.
+	if _, _, err := svc.LearnPvP(ctx, role, "pvp-tp-reject", protocol.SkillPurchase{
+		Tree:    0,
+		Entries: []protocol.SkillPurchaseEntry{{ID: 161, Delta: 1}},
+	}); err == nil {
+		t.Fatalf("expected LearnPvP to reject TP technique skill 161")
+	}
+
+	// 1b. Batch PvP learn containing a normal skill (8) + TP skill (161) skips 161 and builds ACK 29 cleanly.
+	{
+		batchReq := protocol.SkillPurchase{
+			Tree: 0,
+			Mode: 3,
+			Entries: []protocol.SkillPurchaseEntry{
+				{ID: 8, Delta: 1},
+				{ID: 161, Delta: 1},
+			},
+		}
+		batchSaved, _, err := svc.LearnPvP(ctx, role, "pvp-batch-skip-tp", batchReq)
+		if err != nil {
+			t.Fatalf("batch LearnPvP skipping TP skill failed: %v", err)
+		}
+		batchAck, err := svc.LearningResponsePvP(batchSaved, batchReq)
+		if err != nil || len(batchAck) < 10 || batchAck[len(batchAck)-3] != 3 {
+			t.Fatalf("LearningResponsePvP after skipped TP skill failed: ack=%x err=%v", batchAck, err)
+		}
+	}
+
+	// 2. Refunding an existing TP skill cloned from PvE must remain allowed.
+	var doc map[string]json.RawMessage
+	_ = json.Unmarshal(role.State, &doc)
+	doc["learned_skills"] = json.RawMessage(`[{"161":1},{}]`)
+	withTP, _ := json.Marshal(doc)
+	if err := store.Database().Mutate(func(tx *db100.Tx) error {
+		return tx.Put("characters", "48", map[string]any{
+			"id": 48, "account_id": 1, "name": "PvPSkillTest", "profession": role.Profession,
+			"wire_id": 1, "config_version": role.ConfigVersion, "state": json.RawMessage(withTP),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	role.State = withTP
+	role, _, err := svc.LearnPvP(ctx, role, "pvp-tp-refund", protocol.SkillPurchase{
+		Tree:    0,
+		Entries: []protocol.SkillPurchaseEntry{{ID: 161, Refund: 1, Delta: 1}},
+	})
+	if err != nil {
+		t.Fatalf("expected LearnPvP refund of cloned TP skill 161 to succeed, got %v", err)
+	}
+
+	// 3. LearningResponsePvP echoes r.Mode (3 = PvP auto-allocate) in ACK 29 tail[0].
+	req := protocol.SkillPurchase{
+		Tree:    0,
+		Mode:    3,
+		Entries: []protocol.SkillPurchaseEntry{{ID: 20, Delta: 1}},
+	}
+	role, _, err = svc.LearnPvP(ctx, role, "pvp-mode-echo", req)
+	if err != nil {
+		t.Fatalf("LearnPvP mode=3 failed: %v", err)
+	}
+	ack, err := svc.LearningResponsePvP(role, req)
+	if err != nil {
+		t.Fatalf("LearningResponsePvP failed: %v", err)
+	}
+	if len(ack) < 3 || ack[len(ack)-3] != 3 || ack[len(ack)-2] != 0 || ack[len(ack)-1] != 0 {
+		t.Fatalf("expected ACK 29 tail [03 00 00], got %x", ack)
+	}
+
+	// 4. SavePvPSkillCommandsTree(..., 0, ...) writes to PvP Tree 0 even when PvE ActiveSkillTree == 1.
+	role, newTree, _, err := svc.SwitchSkillTree(ctx, role, "pvp-cmd-sw1", 0)
+	if err != nil || newTree != 1 {
+		t.Fatalf("SwitchSkillTree: tree=%d err=%v", newTree, err)
+	}
+	role, _, err = svc.SavePvPSkillCommandsTree(ctx, role, "pvp-cmd-explicit-t0", 0, protocol.SkillCommands{20: {0, 4}})
+	if err != nil {
+		t.Fatalf("SavePvPSkillCommandsTree(0) failed: %v", err)
+	}
+	var after State
+	_ = json.Unmarshal(role.State, &after)
+	if len(after.PvPSkills.SkillCommands[0][20]) != 2 || len(after.PvPSkills.SkillCommands[1][20]) != 0 {
+		t.Fatalf("expected custom command saved to PvP Tree 0 only, got t0=%v t1=%v",
+			after.PvPSkills.SkillCommands[0], after.PvPSkills.SkillCommands[1])
+	}
+}

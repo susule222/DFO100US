@@ -61,6 +61,9 @@ func TestEncodePvPRoomInfoNoti(t *testing.T) {
 	if body[22] != 1 || binary.LittleEndian.Uint16(body[23:25]) != 42 {
 		t.Fatalf("seat 0 mismatch")
 	}
+	if PvPModePractice != 6 || PracticeDefaultPvPMapIndex != 3 {
+		t.Fatalf("practice constants mismatch: mode=%d defaultMap=%d", PvPModePractice, PracticeDefaultPvPMapIndex)
+	}
 	if SanitizePvPMapIndex(0) != 0 || SanitizePvPMapIndex(7) != 7 || SanitizePvPMapIndex(8) != 0 || SanitizePvPMapIndex(50000) != 0 {
 		t.Fatalf("SanitizePvPMapIndex bounds check failed")
 	}

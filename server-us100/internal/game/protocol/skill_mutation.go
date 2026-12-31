@@ -87,6 +87,14 @@ func DecodeSkillPurchase(p []byte) (SkillPurchase, error) {
 	return r, digestRequestTail(p, end+4, 8)
 }
 func SkillPurchaseSuccess(tree byte, sp, tp uint16, entries []LearnedSkill) ([]byte, error) {
+	return SkillPurchaseSuccessWithMode(tree, sp, tp, entries, 0)
+}
+
+// SkillPurchaseSuccessWithMode encodes ACK 29 (DFO.exe 0x14349e5a0..0x14349edd9).
+// The first tail byte echoes the request mode (0=manual, 1=PvE auto-allocate,
+// 3=PvP auto-allocate) so ACK 29 refreshes the UI for mode 1/3 and triggers
+// PvPSkillMgr::0x14265b090 for mode 3.
+func SkillPurchaseSuccessWithMode(tree byte, sp, tp uint16, entries []LearnedSkill, mode byte) ([]byte, error) {
 	if tree > 1 || len(entries) > 255 {
 		return nil, fmt.Errorf("invalid skill purchase response")
 	}
@@ -107,5 +115,5 @@ func SkillPurchaseSuccess(tree byte, sp, tp uint16, entries []LearnedSkill) ([]b
 	// Keep the current response tail; the reference90 short response lacks
 	// these fields. In the local v224 image the named BUY_SKILL handler is
 	// RVA 0x349e5a0, registered on the CMD map (not NOTI 29 / START_MAP).
-	return append(p, 0, 0, 0), nil
+	return append(p, mode, 0, 0), nil
 }

@@ -111,10 +111,12 @@ def _chip_button(text: str, action) -> QPushButton:
     b = QPushButton(text)
     b.setCursor(Qt.PointingHandCursor)
     b.setStyleSheet(
-        'QPushButton{background:rgba(28,24,42,0.86);color:#e6d9be;'
-        'border:1px solid rgba(212,175,55,0.28);border-radius:6px;'
-        'padding:4px 8px;font-size:11px;font-weight:bold;}'
-        'QPushButton:hover{background:rgba(66,50,30,0.92);border-color:#ffd700;color:#ffe89c;}'
+        'QPushButton{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,'
+        'stop:0 rgba(40,32,60,0.78),stop:1 rgba(20,17,34,0.84));color:#ede0c4;'
+        'border:1px solid rgba(228,188,86,0.34);border-radius:7px;'
+        'padding:4px 9px;font-size:11px;font-weight:bold;}'
+        'QPushButton:hover{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,'
+        'stop:0 rgba(88,64,34,0.90),stop:1 rgba(48,34,20,0.92));border-color:#ffdc5e;color:#fff0ad;}'
     )
     b.clicked.connect(lambda checked=False: action())
     return b
