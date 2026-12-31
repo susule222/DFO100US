@@ -67,14 +67,69 @@ var titleChangeResults = []weightedTemplate{
 	{Template: ceraPlatinumTitleBoxTemplate, Weight: 500, Special: true},
 }
 
+const (
+	ev615MythicTransformTicketTemplate uint32 = 50061233
+)
+
+func buildMythicTransformOutputs() map[uint32][]weightedTemplate {
+	// Exact PVF [transformation mythology info] groups from stackable/50061001/50061233.stk.
+	// Each group maps its [transformation input] Mythic equipment IDs to its [transformation output] pool (weight 100 each).
+	accessorySpecialOutputs := []uint32{
+		100312842, 100312843, 100312844, 100312845, 100312846, 100312847, 100312848, 100312849,
+		100390336, 100390337, 100390338, 100390339, 100390340, 100390341, 100390342, 100390343,
+	}
+	armorGroups := [][]uint32{
+		{100050897, 100050898, 100050899, 100050912, 100050900, 100050901, 100050902, 100050913, 100050903, 100050904, 100050905, 100050914, 100050906, 100050907, 100050908, 100050915, 100050909, 100050910, 100050911},
+		{100060770, 100060771, 100060772, 100060785, 100060773, 100060774, 100060775, 100060786, 100060776, 100060777, 100060778, 100060787, 100060779, 100060780, 100060781, 100060788, 100060782, 100060783, 100060784},
+		{100070711, 100070712, 100070713, 100070726, 100070714, 100070715, 100070716, 100070727, 100070717, 100070718, 100070719, 100070728, 100070720, 100070721, 100070722, 100070729, 100070723, 100070724, 100070725},
+		{100080734, 100080735, 100080736, 100080749, 100080737, 100080738, 100080739, 100080750, 100080740, 100080741, 100080742, 100080751, 100080743, 100080744, 100080745, 100080752, 100080746, 100080747, 100080748},
+		{100090536, 100090537, 100090538, 100090551, 100090539, 100090540, 100090541, 100090552, 100090542, 100090543, 100090544, 100090553, 100090545, 100090546, 100090547, 100090554, 100090548, 100090549, 100090550},
+	}
+	toWeighted := func(ids ...[]uint32) []weightedTemplate {
+		var out []weightedTemplate
+		for _, grp := range ids {
+			for _, id := range grp {
+				out = append(out, weightedTemplate{Template: id, Weight: 100})
+			}
+		}
+		return out
+	}
+	table := make(map[uint32][]weightedTemplate, 111)
+	for _, grp := range armorGroups {
+		pool := toWeighted(grp, accessorySpecialOutputs)
+		for _, id := range grp {
+			table[id] = pool
+		}
+	}
+	group6Armor := []uint32{
+		100050897, 100050898, 100050899, 100050912,
+		100060773, 100060774, 100060775, 100060786,
+		100070717, 100070718, 100070719, 100070728,
+		100080743, 100080744, 100080745, 100080752,
+		100090548, 100090549, 100090550,
+	}
+	group6Pool := toWeighted(group6Armor, accessorySpecialOutputs)
+	for _, id := range accessorySpecialOutputs {
+		table[id] = group6Pool
+	}
+	return table
+}
+
 // Exact PVF [transformation input]/[transformation output] tables:
 //   - 590005879 (creature_change.stk): Space 7 creatures 500990705..500990710 -> other 5 (w=1000 each)
 //   - 590005906 (00_aura_change_ticket.stk): Space 1 auras 501590377/378 -> 377(49500)/378(49500)/379(500);
 //     501590380/381 -> 380(49500)/381(49500)/382(500).
+//   - 50061233 (Event 615 Mythic Transformation Ticket): Space 0 Mythic equipment ([except input item]).
 var transformationItemTables = map[uint32]struct {
-	Space   byte
-	Outputs map[uint32][]weightedTemplate
+	Space       byte
+	ExceptInput bool
+	Outputs     map[uint32][]weightedTemplate
 }{
+	ev615MythicTransformTicketTemplate: {
+		Space:       0,
+		ExceptInput: true,
+		Outputs:     buildMythicTransformOutputs(),
+	},
 	ceraCreatureChangeTicketTemplate: {
 		Space: protocol.CreatureSpace,
 		Outputs: map[uint32][]weightedTemplate{
@@ -315,7 +370,7 @@ func (w *worldSession) handleTransformationItemWithSeed(p, rawFrame []byte, forc
 	if err != nil {
 		return nil, 0x13, err
 	}
-	if req.TargetSpace != 1 && req.TargetSpace != protocol.CreatureSpace {
+	if req.TargetSpace != 0 && req.TargetSpace != 1 && req.TargetSpace != protocol.CreatureSpace {
 		return nil, 0x13, fmt.Errorf("unsupported transformation target space %d", req.TargetSpace)
 	}
 	store := w.emblemStore()
@@ -364,10 +419,14 @@ func (w *worldSession) handleTransformationItemWithSeed(p, rawFrame []byte, forc
 			}
 
 			var targetList *[]inventory.BagEquipment
-			if req.TargetSpace == 1 {
+			switch req.TargetSpace {
+			case 0:
+				bag.Equipment = append([]inventory.BagEquipment(nil), bag.Equipment...)
+				targetList = &bag.Equipment
+			case 1:
 				bag.Avatars = append([]inventory.BagEquipment(nil), bag.Avatars...)
 				targetList = &bag.Avatars
-			} else {
+			default:
 				bag.Creatures = append([]inventory.BagEquipment(nil), bag.Creatures...)
 				targetList = &bag.Creatures
 			}
@@ -391,6 +450,18 @@ func (w *worldSession) handleTransformationItemWithSeed(p, rawFrame []byte, forc
 			outputs, allowed := spec.Outputs[target.Template]
 			if !allowed || len(outputs) == 0 {
 				return nil, nil, emblemFlowRefusal{code: 0x13, reason: fmt.Sprintf("item %d cannot be transformed by ticket %d", target.Template, ticketTpl)}
+			}
+			if spec.ExceptInput {
+				filtered := make([]weightedTemplate, 0, len(outputs))
+				for _, opt := range outputs {
+					if opt.Template != target.Template {
+						filtered = append(filtered, opt)
+					}
+				}
+				if len(filtered) == 0 {
+					return nil, nil, emblemFlowRefusal{code: 0x13, reason: fmt.Sprintf("no alternate output for item %d", target.Template)}
+				}
+				outputs = filtered
 			}
 
 			before := target.Template
@@ -442,19 +513,29 @@ func (w *worldSession) handleTransformationItemWithSeed(p, rawFrame []byte, forc
 	if err != nil {
 		return nil, 0x13, err
 	}
-	upd0, err := protocol.US224InventoryUpdate([][protocol.CurrentItemRecordSize]byte{space0RowFromBag(bagAfter, req.TicketSlot)})
+	space0Rows := [][protocol.CurrentItemRecordSize]byte{space0RowFromBag(bagAfter, req.TicketSlot)}
+	if req.TargetSpace == 0 && req.TargetSlot != req.TicketSlot {
+		space0Rows = append(space0Rows, space0RowFromBag(bagAfter, req.TargetSlot))
+		sort.Slice(space0Rows, func(i, j int) bool {
+			return binary.LittleEndian.Uint16(space0Rows[i][:]) < binary.LittleEndian.Uint16(space0Rows[j][:])
+		})
+	}
+	upd0, err := protocol.US224InventoryUpdate(space0Rows)
 	if err != nil {
 		return nil, 0x13, err
 	}
 	var plan []outboundPacket
 	plan = append(plan, outboundPacket{"transform_item_ticket_updated", 0, 14, upd0})
-	if req.TargetSpace == 1 {
+	switch req.TargetSpace {
+	case 0:
+		// Target equipment updated in Space 0 NOTI 14 above.
+	case 1:
 		avInv, aerr := protocol.US224AvatarRestoreWithEmblems(bagAfter.AvatarCapacity(), bagAfter.AvatarRows(), bagAfter.AvatarEmblemMap())
 		if aerr != nil {
 			return nil, 0x13, aerr
 		}
 		plan = append(plan, outboundPacket{"transform_item_avatar_restored", 0, 13, avInv})
-	} else {
+	default:
 		if ciPayload, cerr := inventory.CreatureInfoPayload(saved.State); cerr == nil && len(ciPayload) > 0 {
 			plan = append(plan, outboundPacket{"transform_item_creature_info", 0, protocol.NotiCreatureInfo, ciPayload})
 		}

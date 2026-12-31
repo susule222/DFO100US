@@ -161,6 +161,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		protocol.NotiEv519PresentMintai: 72,
 		protocol.NotiEv599AttendanceWar: 14,
 		protocol.NotiEv615JarShop:       28,
+		protocol.NotiEv616EpicDropBuff:  32,
 		protocol.NotiEv620WeeklyTime:    8,
 		protocol.NotiEv878Birthday17th:  164,
 		protocol.NotiAradPassMain:       protocol.AradPassStatusBytes,
@@ -683,6 +684,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		t.Fatalf("expected final NOTI 14 in 615 paid draw to reflect granted jar reward, got %x", lastNoti14)
 	}
 	// Do 3 draws on Jar 2 (cost 3*3=9) and 1 draw on Jar 3 (cost 5) -> 5 total paid draws, 0 coins remaining.
+	// Draw #5 auto-claims milestone 0 (5 draws -> 50061230) since live 2022 shop.xui removed milestone controls.
 	for j := 0; j < 3; j++ {
 		if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 2), later); err != nil {
 			t.Fatalf("615 paid jar 2 #%d failed: %v", j+1, err)
@@ -690,17 +692,26 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 			assertHasNoti14("615 jar 2", pkts)
 		}
 	}
-	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 3), later); err != nil {
-		t.Fatalf("615 paid jar 3 failed: %v", err)
-	} else {
-		assertHasNoti14("615 jar 3", pkts)
-	}
-	// Claim Event 615 milestone 0 (5 draws -> 50061230)
-	pkts615MS, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 2), later)
+	pkts615Draw5, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 1, 3), later)
 	if err != nil {
-		t.Fatalf("615 milestone claim failed: %v", err)
+		t.Fatalf("615 paid jar 3 failed: %v", err)
 	}
-	assertHasNoti14("615 milestone claim", pkts615MS)
+	assertHasNoti14("615 jar 3", pkts615Draw5)
+	var draw5MSOK bool
+	for _, p := range pkts615Draw5 {
+		if p.Kind == 0 && p.ID == protocol.NotiEv615JarShop && len(p.Payload) == 28 {
+			if binary.LittleEndian.Uint32(p.Payload[20:24]) == 5 &&
+				binary.LittleEndian.Uint32(p.Payload[24:28]) == 1 &&
+				binary.LittleEndian.Uint32(p.Payload[8:12]) != 0 &&
+				binary.LittleEndian.Uint32(p.Payload[12:16]) != 0 {
+				draw5MSOK = true
+			}
+		}
+	}
+	if !draw5MSOK {
+		t.Fatalf("expected draw #5 to auto-claim milestone 0 and report totalDraws=5/mask=1, got %+v", pkts615Draw5)
+	}
+	// Verify milestone 0 item (50061230) is in bag and subsequent [615, 2] claim is idempotent (cnt=0).
 	if bagAfter615, berr := inventory.ReadBag(w.role.State); berr != nil {
 		t.Fatal(berr)
 	} else {
@@ -708,14 +719,20 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		if leftCoin != 0 {
 			t.Fatalf("expected all 18 Event 615 coins consumed across 5 paid draws, still has %d", leftCoin)
 		}
+		if bagTemplateTotal(bagAfter615, 50061230) < 1 {
+			t.Fatalf("expected milestone 0 reward 50061230 auto-granted on 5th paid draw")
+		}
+	}
+	pkts615MS, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(615, 2), later)
+	if err != nil {
+		t.Fatalf("615 milestone claim failed: %v", err)
 	}
 	var msAckOK, msNotiOK bool
 	for _, p := range pkts615MS {
-		if p.Kind == 1 && p.ID == protocol.CmdEventAction && len(p.Payload) >= 17 && p.Payload[0] == 1 {
+		if p.Kind == 1 && p.ID == protocol.CmdEventAction && len(p.Payload) >= 13 && p.Payload[0] == 1 {
 			sub := binary.LittleEndian.Uint32(p.Payload[5:9])
 			cnt := binary.LittleEndian.Uint32(p.Payload[9:13])
-			idx0 := binary.LittleEndian.Uint32(p.Payload[13:17])
-			if sub == 2 && cnt == 1 && idx0 == 0 {
+			if sub == 2 && cnt == 0 {
 				msAckOK = true
 			}
 		}
@@ -729,7 +746,49 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		}
 	}
 	if !msAckOK || !msNotiOK {
-		t.Fatalf("615 milestone claim unexpected packets: ack=%v noti=%v pkts=%+v", msAckOK, msNotiOK, pkts615MS)
+		t.Fatalf("615 idempotent milestone claim unexpected packets: ack=%v noti=%v pkts=%+v", msAckOK, msNotiOK, pkts615MS)
+	}
+
+	// 6b. Event 616 companion Epic Drop Buff: elixir activation, CMD 681 select/set, Wisdom clear consume + bonus.
+	if bt, ok := ev616ElixirBuffType(50061243); !ok || bt != 4 {
+		t.Fatalf("ev616ElixirBuffType(50061243) = %d, %v", bt, ok)
+	}
+	elixirPkts := w.applyEv616Elixir(50061243, true, later)
+	if len(elixirPkts) != 1 || elixirPkts[0].ID != protocol.NotiEv616EpicDropBuff || binary.LittleEndian.Uint16(elixirPkts[0].Payload[8:10]) != 1 {
+		t.Fatalf("unexpected applyEv616Elixir(50061243) packets: %+v", elixirPkts)
+	}
+	pkts616Sel, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(616, 1, 4), later.Add(time.Second))
+	if err != nil {
+		t.Fatalf("616 select buff failed: %v", err)
+	}
+	pkts616Set, err := w.handleEventCommand(ctx, protocol.CmdEventQuery, makeEventCMD(616, 2, 31), later.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("616 select part set failed: %v", err)
+	}
+	if len(pkts616Sel) < 2 || pkts616Sel[1].ID != protocol.NotiEv616EpicDropBuff || pkts616Sel[1].Payload[24] != 4 {
+		t.Fatalf("unexpected 616 select packets: %+v", pkts616Sel)
+	}
+	if len(pkts616Set) < 2 || pkts616Set[1].ID != protocol.NotiEv616EpicDropBuff || binary.LittleEndian.Uint32(pkts616Set[1].Payload[28:32]) != 31 {
+		t.Fatalf("unexpected 616 set packets: %+v", pkts616Set)
+	}
+	st616 := w.loadEventUIState(later.Add(3 * time.Second))
+	clr616 := w.advanceExtendedEventClear(&st616, dungeonClearSummary{DungeonID: catalog.WisdomDungeonID})
+	if st616.Ext.Ev616Counts[4] != 0 || st616.Ext.Ev616ActiveBuff != 0 {
+		t.Fatalf("expected Event 616 buff 4 consumed on Wisdom clear, got counts=%v active=%d", st616.Ext.Ev616Counts, st616.Ext.Ev616ActiveBuff)
+	}
+	var got616Noti bool
+	for _, p := range clr616 {
+		if p.Kind == 0 && p.ID == protocol.NotiEv616EpicDropBuff && p.Payload[24] == 0 {
+			got616Noti = true
+		}
+	}
+	if !got616Noti {
+		t.Fatalf("expected NOTI 2152 after Event 616 buff consumption")
+	}
+	if bagAfter616, berr := inventory.ReadBag(w.role.State); berr != nil {
+		t.Fatal(berr)
+	} else if bagTemplateTotal(bagAfter616, 50061225) < 18 {
+		t.Fatalf("expected bonus 18x 50061225 from buff 4 Wisdom clear, got %d", bagTemplateTotal(bagAfter616, 50061225))
 	}
 
 	// 7. Event 514 lottery draws across day+0..day+2 accumulate >= 6 points and unlock cumulative reward.

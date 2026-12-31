@@ -330,11 +330,14 @@ func (s *Service) EntryBasicProbeWithDisguise(role storage.Character, channelCon
 	var guildName string
 	var guildRight uint16
 	var pvpGrade byte
+	var pvpRP, pvpPlayCount uint32
 	expertJob := state.ExpertJob
 	expertJobExp := state.ExpertJobExp
 	if s != nil {
 		fame = s.Equipment.BagAdventurerFameAtLevel(bag, int32(state.Level))
 		if s.Store != nil && role.AccountID > 0 {
+			pvpRP = protocol.DefaultPvPRP
+			pvpPlayCount = protocol.PvPWarmUpGames
 			if active, perr := s.Store.ActivePremiumKinds(role.AccountID, time.Now()); perr == nil {
 				switch {
 				case active[storage.NeoPremiumPlusKind]:
@@ -351,10 +354,17 @@ func (s *Service) EntryBasicProbeWithDisguise(role storage.Character, channelCon
 			}
 			if role.ID > 0 {
 				var savedPvP struct {
+					RP     uint32 `json:"rp"`
+					Wins   uint32 `json:"wins"`
+					Losses uint32 `json:"losses"`
 					PvPExp uint32 `json:"pvp_exp"`
 				}
 				if ok, perr := s.Store.Database().Get("pvp_records", fmt.Sprintf("%d/%d", role.AccountID, role.ID), &savedPvP); perr == nil && ok {
+					if savedPvP.RP > 0 {
+						pvpRP = savedPvP.RP
+					}
 					pvpGrade = protocol.PvPGradeFromExp(savedPvP.PvPExp)
+					pvpPlayCount = protocol.PvPRankedPlayCount(savedPvP.Wins, savedPvP.Losses)
 				}
 			}
 		}
@@ -391,6 +401,8 @@ func (s *Service) EntryBasicProbeWithDisguise(role storage.Character, channelCon
 		GuildMark:            guildMark,
 		GuildRight:           guildRight,
 		PvPGrade:             pvpGrade,
+		PvPRP:                pvpRP,
+		PvPPlayCount:         pvpPlayCount,
 		Character: protocol.CharacterRow{
 			Name:        role.Name,
 			Profession:  role.Profession,

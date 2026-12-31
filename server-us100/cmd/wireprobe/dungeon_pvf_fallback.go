@@ -89,7 +89,7 @@ func defaultHellTicketCatalog() *hellTicketCatalog {
 		},
 		watcherFreePasses: map[uint32][]uint32{},
 		detectionStones:   []uint32{detectionStoneItemID},
-		guidanceStones:    []uint32{guidanceStoneItemID},
+		guidanceStones:    []uint32{50061225, guidanceStoneItemID},
 		worldmapItemCond:  map[uint32]uint32{},
 		worldmapInfernoPasses: map[uint32][]uint32{
 			39: {490010749, 490701702},

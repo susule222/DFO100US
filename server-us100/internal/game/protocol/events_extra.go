@@ -38,6 +38,7 @@ const (
 	NotiEv511MusicStatus   uint16 = 2132
 	NotiEv511MusicSchedule uint16 = 2133
 	NotiEv615JarShop       uint16 = 2151
+	NotiEv616EpicDropBuff  uint16 = 2152 // 0x868 (0x1404dc485)
 	NotiEv620WeeklyTime    uint16 = 2162 // 0x872
 	NotiEv514Valentine     uint16 = 2168
 	NotiEv599AttendanceWar uint16 = 2169
@@ -230,6 +231,24 @@ func Ev615JarShopStatus(jarDrawnMask [4]uint32, dailyFreeUsed bool, totalDraws, 
 	}
 	binary.LittleEndian.PutUint32(p[20:24], totalDraws)
 	binary.LittleEndian.PutUint32(p[24:28], milestoneMask)
+	return p
+}
+
+// Ev616EpicDropBuffStatus encodes NOTI 2152 (32 bytes, 0x868, 0x1404dc485).
+// Layout copied into Event616 +0xe4..+0x103:
+//
+//	[0:12]  [6]uint16 counts (remaining activation counts indexed by buffType 1..5)
+//	[12:24]           12 zero bytes
+//	[24]    uint8     activeBuff (0=none, 1..5=selected buff)
+//	[25:28]           3 zero pad bytes
+//	[28:32] uint32    partSet (selected epic part set index for buffType 5)
+func Ev616EpicDropBuffStatus(counts [6]uint16, activeBuff uint8, partSet uint32) []byte {
+	p := make([]byte, 32)
+	for i := 0; i < 6; i++ {
+		binary.LittleEndian.PutUint16(p[i*2:i*2+2], counts[i])
+	}
+	p[24] = activeBuff
+	binary.LittleEndian.PutUint32(p[28:32], partSet)
 	return p
 }
 

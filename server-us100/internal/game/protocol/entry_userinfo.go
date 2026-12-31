@@ -35,6 +35,8 @@ type EntryBasicProbe struct {
 	GuildMark            uint32 // 0x143803e00 -> 0x143f28050
 	GuildRight           uint16 // 0x143803e00 -> [userInfo+0x33c]
 	PvPGrade             byte   // 0x1438081cf..0x14380847e -> [userInfo+0x314] (0..22)
+	PvPRP                uint32 // 0x143808516 -> [userInfo+0x324]
+	PvPPlayCount         uint32 // 0x143808550 -> [userInfo+0x32c] (compared against [warm up games]=10)
 	Character            CharacterRow
 }
 
@@ -166,12 +168,12 @@ func UserInfoBasicProbe(s EntryBasicProbe) ([]byte, error) {
 	}
 
 	// Exact US100 (2.24) tail consumed by 0x14380849e..0x143809e00 (117 bytes).
-	p = add32(p, 0)           // 0x14380849e -> [tmp+0x268]
-	p = append(p, 0, 0, 0, 0) // 0x1438084bc, 0x1438084db, 0x1438084fa, 0x14380850c
-	p = add32(add32(p, 0), 0) // 0x143808516, 0x143808550
-	p = append(p, 0)          // 0x143808594
-	p = add32(p, s.GuildID)   // 0x1438085d4 -> [userInfo+0x334]
-	p = append(p, 0)          // 0x143808618 -> [tmp+0x344]
+	p = add32(p, 0)                              // 0x14380849e -> [tmp+0x268]
+	p = append(p, 0, 0, 0, 0)                    // 0x1438084bc, 0x1438084db, 0x1438084fa, 0x14380850c
+	p = add32(add32(p, s.PvPRP), s.PvPPlayCount) // 0x143808516 -> [userInfo+0x324] RP, 0x143808550 -> [userInfo+0x32c] PlayCount
+	p = append(p, 0)                             // 0x143808594
+	p = add32(p, s.GuildID)                      // 0x1438085d4 -> [userInfo+0x334]
+	p = append(p, 0)                             // 0x143808618 -> [tmp+0x344]
 	creatureName := s.CreatureName
 	if len(creatureName) >= 31 {
 		creatureName = creatureName[:30]

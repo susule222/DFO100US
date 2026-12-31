@@ -170,11 +170,13 @@ func TestArenaWireLayoutsAndResultCodes(t *testing.T) {
 	var sawTrailer bool
 	for _, pkt := range winPlan {
 		if pkt.ID == protocol.NotiEndPvP {
-			sawTrailer = len(pkt.Payload) == 11+31+15 && pkt.Payload[5] == rec.Grade && pkt.Payload[11+6] == rec.Grade
+			sawTrailer = len(pkt.Payload) == 11+31+15 && pkt.Payload[5] == rec.Grade && pkt.Payload[11+6] == rec.Grade &&
+				binary.LittleEndian.Uint32(pkt.Payload[11+2:11+6]) == 1 &&
+				binary.LittleEndian.Uint32(pkt.Payload[11+23:11+27]) == 0
 		}
 	}
 	if !sawTrailer {
-		t.Fatalf("NOTI 47 missing 15B trailer or grade preservation")
+		t.Fatalf("NOTI 47 missing 15B trailer, grade preservation, or win kills=1/deaths=0")
 	}
 	// Repeat without restart refused.
 	if p, _ := ws.handleAPCPvPEndWithFrame(protocol.CmdAPCPvPDie, []byte("win-1"), []byte{protocol.APCPvPResultWin, 0, 80, 0, 0x20, 0x03, 0, 0}); len(p) != 1 || p[0].Payload[0] != 0 {
@@ -183,18 +185,40 @@ func TestArenaWireLayoutsAndResultCodes(t *testing.T) {
 
 	// Draw (body[0]=2, equal non-zero HP%)
 	_, _ = ws.handleAPCPvPStart(startBuf)
-	_, _ = ws.handleAPCPvPEndWithFrame(protocol.CmdAPCPvPTimeOut, []byte("draw-1"), []byte{protocol.APCPvPResultLossOrDraw, 50, 50, 0, 0x20, 0x03, 0, 0})
+	drawPlan, _ := ws.handleAPCPvPEndWithFrame(protocol.CmdAPCPvPTimeOut, []byte("draw-1"), []byte{protocol.APCPvPResultLossOrDraw, 50, 50, 0, 0x20, 0x03, 0, 0})
 	rec = ws.loadArenaRecord()
 	if rec.Wins != 1 || rec.Losses != 0 || rec.RP != 830 {
 		t.Fatalf("body[0]=2 equal HP must be Draw (+5 RP), got %+v", rec)
 	}
+	var sawDrawKills bool
+	for _, pkt := range drawPlan {
+		if pkt.ID == protocol.NotiEndPvP {
+			sawDrawKills = len(pkt.Payload) == 11+31+15 &&
+				binary.LittleEndian.Uint32(pkt.Payload[11+2:11+6]) == 0 &&
+				binary.LittleEndian.Uint32(pkt.Payload[11+23:11+27]) == 0
+		}
+	}
+	if !sawDrawKills {
+		t.Fatalf("NOTI 47 draw expected kills=0/deaths=0")
+	}
 
 	// Loss (body[0]=2, lower HP%)
 	_, _ = ws.handleAPCPvPStart(startBuf)
-	_, _ = ws.handleAPCPvPEndWithFrame(protocol.CmdAPCPvPDie, []byte("loss-1"), []byte{protocol.APCPvPResultLossOrDraw, 60, 0, 0, 0x20, 0x03, 0, 0})
+	lossPlan, _ := ws.handleAPCPvPEndWithFrame(protocol.CmdAPCPvPDie, []byte("loss-1"), []byte{protocol.APCPvPResultLossOrDraw, 60, 0, 0, 0x20, 0x03, 0, 0})
 	rec = ws.loadArenaRecord()
 	if rec.Losses != 1 || rec.WinStreak != 0 || rec.RP != 818 {
 		t.Fatalf("body[0]=2 loss must be Defeat (-12 RP), got %+v", rec)
+	}
+	var sawLossKills bool
+	for _, pkt := range lossPlan {
+		if pkt.ID == protocol.NotiEndPvP {
+			sawLossKills = len(pkt.Payload) == 11+31+15 &&
+				binary.LittleEndian.Uint32(pkt.Payload[11+2:11+6]) == 0 &&
+				binary.LittleEndian.Uint32(pkt.Payload[11+23:11+27]) == 1
+		}
+	}
+	if !sawLossKills {
+		t.Fatalf("NOTI 47 loss expected kills=0/deaths=1")
 	}
 
 	// Verify Colosseum Stamps (10092947) were awarded (3 win + 1 draw + 1 loss + 170 Daily Victory mission 100 = 175).
@@ -301,7 +325,7 @@ func TestArenaSettlementExitAndHiddenAPCDedup(t *testing.T) {
 			idxAck57 = i
 		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomState && len(pkt.Payload) == 11 && pkt.Payload[2] == protocol.PvPRoomStateWaiting && pkt.Payload[3] == 0:
 			idxWait42 = i
-		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPSeatState && len(pkt.Payload) == 8 && pkt.Payload[2] == protocol.PvPModeHiddenAPC && pkt.Payload[4] == 0 && pkt.Payload[5] == 0 && binary.LittleEndian.Uint16(pkt.Payload[6:8]) == 0:
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPSeatState && len(pkt.Payload) == 8 && pkt.Payload[2] == protocol.PvPModeHiddenAPC && pkt.Payload[4] == 0 && pkt.Payload[5] == 0 && binary.LittleEndian.Uint16(pkt.Payload[6:8]) == protocol.PvPEmptySeatActorID:
 			idxSeat43 = i
 		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomState && len(pkt.Payload) == 11 && pkt.Payload[2] == protocol.PvPRoomStateClosed:
 			idxClose42 = i
@@ -769,14 +793,14 @@ func TestArenaPracticeRoomLifecycle(t *testing.T) {
 	}
 	s1State := b[seatOff+3]
 	s1Actor := binary.LittleEndian.Uint16(b[seatOff+4 : seatOff+6])
-	if s1State != 0 || s1Actor != 0 {
-		t.Fatalf("seat 1 mismatch: state=%d actor=%d want state=0 actor=0", s1State, s1Actor)
+	if s1State != 0 || s1Actor != protocol.PvPEmptySeatActorID {
+		t.Fatalf("seat 1 mismatch: state=%d actor=%#x want state=0 actor=%#x", s1State, s1Actor, protocol.PvPEmptySeatActorID)
 	}
 	for i := 2; i < 8; i++ {
 		st := b[seatOff+i*3]
 		act := binary.LittleEndian.Uint16(b[seatOff+i*3+1 : seatOff+i*3+3])
-		if st != 2 || act != 0 {
-			t.Fatalf("seat %d mismatch: state=%d actor=%d want state=2 actor=0", i, st, act)
+		if st != 2 || act != protocol.PvPEmptySeatActorID {
+			t.Fatalf("seat %d mismatch: state=%d actor=%#x want state=2 actor=%#x", i, st, act, protocol.PvPEmptySeatActorID)
 		}
 	}
 
@@ -792,7 +816,7 @@ func TestArenaPracticeRoomLifecycle(t *testing.T) {
 	for _, pkt := range exitOut {
 		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPSeatState && len(pkt.Payload) == 8 &&
 			pkt.Payload[2] == protocol.PvPModePractice && pkt.Payload[4] == 0 && pkt.Payload[5] == 0 &&
-			binary.LittleEndian.Uint16(pkt.Payload[6:8]) == 0 {
+			binary.LittleEndian.Uint16(pkt.Payload[6:8]) == protocol.PvPEmptySeatActorID {
 			sawSeatClear43 = true
 		}
 		if pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomState && len(pkt.Payload) >= 7 &&

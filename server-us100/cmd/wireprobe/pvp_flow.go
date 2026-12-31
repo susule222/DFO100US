@@ -22,7 +22,7 @@ import (
 
 const (
 	pvpRecordsTable                    = "pvp_records"
-	defaultArenaRP              uint32 = 800
+	defaultArenaRP              uint32 = protocol.DefaultPvPRP
 	minArenaRP                  uint32 = 500
 	maxArenaRP                  uint32 = 2500
 	arenaWinGold                uint32 = 50000
@@ -36,6 +36,10 @@ const (
 	arenaWinRPDelta                    = 25
 	arenaLossRPDelta                   = -12
 	arenaDrawRPDelta                   = 5
+	arenaWinPvPExp              uint32 = 2500
+	arenaDrawPvPExp             uint32 = 1000
+	arenaLossPvPExp             uint32 = 600
+	arenaArcadeRoundPvPExp      uint32 = 800
 	arenaSeasonRewardStamps     uint32 = 10
 )
 
@@ -602,6 +606,7 @@ func (r arenaRecordData) toWire() protocol.PvPRecord {
 		Grade:     r.Grade,
 		PvPExp:    r.PvPExp,
 		WinStreak: r.WinStreak,
+		PlayCount: protocol.PvPRankedPlayCount(r.Wins, r.Losses),
 	}
 }
 
@@ -832,9 +837,9 @@ func buildPvPRoomInfoFromRoom(room *arenaActiveRoom, fallbackActor uint16) proto
 		if room.SeatActors[i] != 0 {
 			seats[i] = protocol.PvPSeat{State: 1, ActorID: room.SeatActors[i]}
 		} else if room.Seats[i] == 2 || i >= int(room.MaxUsers) {
-			seats[i] = protocol.PvPSeat{State: 2, ActorID: 0}
+			seats[i] = protocol.PvPSeat{State: 2, ActorID: protocol.PvPEmptySeatActorID}
 		} else {
-			seats[i] = protocol.PvPSeat{State: 0, ActorID: 0}
+			seats[i] = protocol.PvPSeat{State: 0, ActorID: protocol.PvPEmptySeatActorID}
 		}
 	}
 	return protocol.PvPRoomInfo{
@@ -902,7 +907,7 @@ func (w *worldSession) leaveArenaRoomPackets(seatHint byte, includeReturnToTown 
 			Name:    "pvp_leave_seat_noti",
 			Kind:    0,
 			ID:      protocol.NotiPvPSeatState,
-			Payload: protocol.EncodePvPSeatStateNoti(roomID, gameMode, []protocol.PvPSeatUpdate{{SeatIdx: leaveSeat, State: 0, ActorID: 0}}),
+			Payload: protocol.EncodePvPSeatStateNoti(roomID, gameMode, []protocol.PvPSeatUpdate{{SeatIdx: leaveSeat, State: 0, ActorID: protocol.PvPEmptySeatActorID}}),
 		})
 		if roomEmpty {
 			out = append(out, outboundPacket{
@@ -1155,7 +1160,7 @@ func (w *worldSession) handleAPCPvPEndWithFrame(cmdID uint16, rawFrame, p []byte
 	case res.ResultCode == protocol.APCPvPResultWin:
 		winSeat = 0
 		rpDelta = arenaWinRPDelta
-		expGain = 120
+		expGain = arenaWinPvPExp
 		goldReward = arenaWinGold
 		stampReward = arenaWinStamps
 		rec.Wins++
@@ -1174,14 +1179,14 @@ func (w *worldSession) handleAPCPvPEndWithFrame(cmdID uint16, rawFrame, p []byte
 	case res.ResultCode == protocol.APCPvPResultLossOrDraw && res.PlayerHPPercent == res.APCHPPercent && res.PlayerHPPercent > 0:
 		winSeat = 2
 		rpDelta = arenaDrawRPDelta
-		expGain = 60
+		expGain = arenaDrawPvPExp
 		goldReward = arenaLossGold
 		stampReward = arenaLossStamps
 		outcome = "Draw"
 	default:
 		winSeat = 1
 		rpDelta = arenaLossRPDelta
-		expGain = 40
+		expGain = arenaLossPvPExp
 		goldReward = arenaLossGold
 		stampReward = arenaLossStamps
 		rec.Losses++
@@ -1198,6 +1203,13 @@ func (w *worldSession) handleAPCPvPEndWithFrame(cmdID uint16, rawFrame, p []byte
 	w.saveArenaRecord(rec)
 
 	invPkt := w.awardArenaItems(goldReward, stampReward, rawFrame, strings.ToLower(outcome))
+	var kills, deaths uint32
+	switch winSeat {
+	case 0:
+		kills = 1
+	case 1:
+		deaths = 1
+	}
 	endNoti := protocol.EncodeEndPvPNoti(winSeat, expGain, rec.Grade, rec.PvPExp, []protocol.PvPEndPlayerResult{{
 		ActorID:    w.role.WireID,
 		CharID:     uint32(w.role.ID),
@@ -1208,6 +1220,8 @@ func (w *worldSession) handleAPCPvPEndWithFrame(cmdID uint16, rawFrame, p []byte
 		ExpGain:    expGain,
 		Wins:       rec.Wins,
 		Losses:     rec.Losses,
+		Kills:      kills,
+		Deaths:     deaths,
 		GoldReward: goldReward,
 	}})
 	swindlerEnabled := isSwindlerAPCPVFInstalled()
@@ -1293,7 +1307,7 @@ func (w *worldSession) handleArcadeRoundInfoWithFrame(rawFrame, p []byte) ([]out
 		rec.Wins++
 		rec.WinStreak++
 		rec.RP = applyArenaRPDelta(rec.RP, 5)
-		rec.PvPExp += 35
+		rec.PvPExp += arenaArcadeRoundPvPExp
 		if req.RoundNum > rec.ArcadeBestRound {
 			rec.ArcadeBestRound = req.RoundNum
 		}
@@ -1431,13 +1445,16 @@ func (w *worldSession) handleIntegrateMatchPvPScore(p []byte) ([]outboundPacket,
 		rec = peer.loadArenaRecord().toWire()
 	} else if ai, ok := w.lookupTownAI(targetActor); ok && ai != nil {
 		aiExp := uint32(ai.Level) * 2500
+		aiWins := uint32(8 + int(ai.Level)/4)
+		aiLosses := uint32(3 + int(ai.Level)%5)
 		rec = protocol.PvPRecord{
-			Wins:      uint32(8 + int(ai.Level)/4),
-			Losses:    uint32(3 + int(ai.Level)%5),
+			Wins:      aiWins,
+			Losses:    aiLosses,
 			RP:        uint32(1100 + int(ai.Level)*5),
 			PvPExp:    aiExp,
 			Grade:     protocol.PvPGradeFromExp(aiExp),
 			WinStreak: uint32(ai.ActorID % 5),
+			PlayCount: protocol.PvPRankedPlayCount(aiWins, aiLosses),
 		}
 	}
 	return []outboundPacket{
@@ -1622,11 +1639,15 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 			if seatIdx < 8 {
 				r := w.arenaState().Room
 				r.Seats[seatIdx] = openState
+				actorID := r.SeatActors[seatIdx]
+				if actorID == 0 {
+					actorID = protocol.PvPEmptySeatActorID
+				}
 				seatNoti := outboundPacket{
 					Name:    "pvp_seat_state_noti",
 					Kind:    0,
 					ID:      protocol.NotiPvPSeatState,
-					Payload: protocol.EncodePvPSeatStateNoti(r.RoomID, r.GameMode, []protocol.PvPSeatUpdate{{SeatIdx: seatIdx, State: openState, ActorID: r.SeatActors[seatIdx]}}),
+					Payload: protocol.EncodePvPSeatStateNoti(r.RoomID, r.GameMode, []protocol.PvPSeatUpdate{{SeatIdx: seatIdx, State: openState, ActorID: actorID}}),
 				}
 				globalArenaRooms().Broadcast(w, []outboundPacket{seatNoti})
 				return []outboundPacket{seatNoti}, nil
@@ -1714,7 +1735,7 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 				today := time.Now().Format("2006-01-02")
 				if winSeat == 0 {
 					rpDelta = arenaWinRPDelta
-					expGain = 120
+					expGain = arenaWinPvPExp
 					goldReward = arenaWinGold
 					stampReward = arenaWinStamps
 					rec.Wins++
@@ -1727,7 +1748,7 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 					rec.DailyWins++
 				} else {
 					rpDelta = arenaLossRPDelta
-					expGain = 40
+					expGain = arenaLossPvPExp
 					goldReward = arenaLossGold
 					stampReward = arenaLossStamps
 					rec.Losses++
@@ -1738,6 +1759,13 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 				rec.Grade = computePvPGradeFromExp(rec.PvPExp)
 				w.saveArenaRecord(rec)
 			}
+			var kills, deaths uint32
+			switch winSeat {
+			case 0:
+				kills = 1
+			case 1:
+				deaths = 1
+			}
 			out = append(out,
 				outboundPacket{Name: "pvp_end_noti", Kind: 0, ID: protocol.NotiEndPvP, Payload: protocol.EncodeEndPvPNoti(winSeat, expGain, rec.Grade, rec.PvPExp, []protocol.PvPEndPlayerResult{{
 					ActorID:    w.role.WireID,
@@ -1747,6 +1775,8 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 					ExpGain:    expGain,
 					Wins:       rec.Wins,
 					Losses:     rec.Losses,
+					Kills:      kills,
+					Deaths:     deaths,
 					NewRP:      rec.RP,
 					GoldReward: goldReward,
 				}})},

@@ -329,12 +329,12 @@ func TestArenaRoomHubHiddenAPCMatchingNewAcksAndRaidLobby(t *testing.T) {
 		t.Fatalf("expected ws2.arena.Room cleared after CMD 514")
 	}
 
-	// 4. Verified wire-length ACKs: 196 (6B), 375 (26B), 390 (2B), 616 (5B), 667 (1B+reward), 1267 (2B).
+	// 4. Verified wire-length ACKs: 196 (6B), 375 (71B extended), 390 (2B), 616 (5B), 667 (1B+reward), 1267 (2B).
 	if p, _ := ws1.handlePvPSimpleAck(protocol.CmdRequestMatch, nil); len(p) != 1 || len(p[0].Payload) != 6 {
 		t.Fatalf("ACK 196 expected 6B, got %+v", p)
 	}
-	if p, _ := ws1.handlePvPSimpleAck(protocol.CmdFairPvPScore, nil); len(p) != 1 || len(p[0].Payload) != 26 {
-		t.Fatalf("ACK 375 expected 26B, got %+v", p)
+	if p, _ := ws1.handlePvPSimpleAck(protocol.CmdFairPvPScore, nil); len(p) != 1 || len(p[0].Payload) != 71 || p[0].Payload[4] != 1 {
+		t.Fatalf("ACK 375 expected 71B extended, got %+v", p)
 	}
 	if p, _ := ws1.handlePvPSimpleAck(protocol.CmdExpandEquipSlotFlagUpdate, []byte{2}); len(p) != 1 || len(p[0].Payload) != 2 || p[0].Payload[1] != 2 {
 		t.Fatalf("ACK 390 expected [1,2], got %+v", p)

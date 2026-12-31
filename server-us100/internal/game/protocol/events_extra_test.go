@@ -116,6 +116,20 @@ func TestExtendedEventNotiLayouts(t *testing.T) {
 		t.Fatalf("unexpected NOTI 2151 bytes: %x", p615)
 	}
 
+	p616 := Ev616EpicDropBuffStatus([6]uint16{0, 2, 1, 3, 4, 5}, 4, 31)
+	if len(p616) != 32 ||
+		binary.LittleEndian.Uint16(p616[0:2]) != 0 ||
+		binary.LittleEndian.Uint16(p616[2:4]) != 2 ||
+		binary.LittleEndian.Uint16(p616[4:6]) != 1 ||
+		binary.LittleEndian.Uint16(p616[6:8]) != 3 ||
+		binary.LittleEndian.Uint16(p616[8:10]) != 4 ||
+		binary.LittleEndian.Uint16(p616[10:12]) != 5 ||
+		p616[24] != 4 ||
+		p616[25] != 0 || p616[26] != 0 || p616[27] != 0 ||
+		binary.LittleEndian.Uint32(p616[28:32]) != 31 {
+		t.Fatalf("unexpected NOTI 2152 bytes: %x", p616)
+	}
+
 	var prog878 [20]uint32
 	var claimed878 [20]bool
 	prog878[16] = 5

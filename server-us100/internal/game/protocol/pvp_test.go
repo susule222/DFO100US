@@ -64,6 +64,9 @@ func TestEncodePvPRoomInfoNoti(t *testing.T) {
 	if PvPModePractice != 6 || PracticeDefaultPvPMapIndex != 3 {
 		t.Fatalf("practice constants mismatch: mode=%d defaultMap=%d", PvPModePractice, PracticeDefaultPvPMapIndex)
 	}
+	if PvPEmptySeatActorID != 0xffff {
+		t.Fatalf("PvPEmptySeatActorID=%#x want 0xffff", PvPEmptySeatActorID)
+	}
 	if SanitizePvPMapIndex(0) != 0 || SanitizePvPMapIndex(7) != 7 || SanitizePvPMapIndex(8) != 0 || SanitizePvPMapIndex(50000) != 0 {
 		t.Fatalf("SanitizePvPMapIndex bounds check failed")
 	}
@@ -71,9 +74,34 @@ func TestEncodePvPRoomInfoNoti(t *testing.T) {
 	if len(rs) != 11 || binary.LittleEndian.Uint16(rs[0:2]) != 7 || rs[2] != PvPRoomStateWaiting || rs[3] != 0 || binary.LittleEndian.Uint16(rs[4:6]) != 3 || rs[6] != PvPModeHiddenAPC {
 		t.Fatalf("EncodePvPRoomStateNoti mismatch: %x", rs)
 	}
-	ss := EncodePvPSeatStateNoti(7, PvPModeHiddenAPC, []PvPSeatUpdate{{SeatIdx: 0, State: 0, ActorID: 0}})
-	if len(ss) != 8 || binary.LittleEndian.Uint16(ss[0:2]) != 7 || ss[2] != PvPModeHiddenAPC || ss[3] != 1 || ss[4] != 0 || ss[5] != 0 || binary.LittleEndian.Uint16(ss[6:8]) != 0 {
+	ss := EncodePvPSeatStateNoti(7, PvPModeHiddenAPC, []PvPSeatUpdate{{SeatIdx: 0, State: 0, ActorID: PvPEmptySeatActorID}})
+	if len(ss) != 8 || binary.LittleEndian.Uint16(ss[0:2]) != 7 || ss[2] != PvPModeHiddenAPC || ss[3] != 1 || ss[4] != 0 || ss[5] != 0 || binary.LittleEndian.Uint16(ss[6:8]) != PvPEmptySeatActorID {
 		t.Fatalf("EncodePvPSeatStateNoti mismatch: %x", ss)
+	}
+	endBody := EncodeEndPvPNoti(0, 120, 2, 5000, []PvPEndPlayerResult{{
+		ActorID: 42,
+		Grade:   2,
+		ExpGain: 120,
+		Wins:    99,
+		Losses:  50,
+		Kills:   1,
+		Deaths:  0,
+		NewRP:   850,
+	}})
+	if len(endBody) != 11+31+15 {
+		t.Fatalf("EncodeEndPvPNoti len=%d want 57", len(endBody))
+	}
+	if got := binary.LittleEndian.Uint32(endBody[11+2 : 11+6]); got != 1 {
+		t.Fatalf("NOTI 47 row[2:6] kills=%d want 1 (must not carry ExpGain)", got)
+	}
+	if got := binary.LittleEndian.Uint32(endBody[11+19 : 11+23]); got != 1 {
+		t.Fatalf("NOTI 47 row[19:23] kills=%d want 1 (must not carry lifetime Wins)", got)
+	}
+	if got := binary.LittleEndian.Uint32(endBody[11+23 : 11+27]); got != 0 {
+		t.Fatalf("NOTI 47 row[23:27] deaths=%d want 0 (must not carry lifetime Losses)", got)
+	}
+	if got := binary.LittleEndian.Uint32(endBody[11+27 : 11+31]); got != 850 {
+		t.Fatalf("NOTI 47 row[27:31] newRP=%d want 850", got)
 	}
 }
 
@@ -82,8 +110,21 @@ func TestPvPRecordAndAPCMatchingEncoders(t *testing.T) {
 	if len(rec) != 21 {
 		t.Fatalf("record len=%d want 21", len(rec))
 	}
-	if binary.LittleEndian.Uint32(rec[8:12]) != 120 || rec[12] != 2 || binary.LittleEndian.Uint32(rec[13:17]) != 850 || binary.LittleEndian.Uint32(rec[17:21]) != 2 {
-		t.Fatalf("record field mismatch: %x", rec)
+	if binary.LittleEndian.Uint32(rec[8:12]) != 120 || rec[12] != 2 || binary.LittleEndian.Uint32(rec[13:17]) != 850 || binary.LittleEndian.Uint32(rec[17:21]) != PvPWarmUpGames {
+		t.Fatalf("record field mismatch (fallback playCount): %x", rec)
+	}
+	recExplicit := EncodePvPRecordNoti(PvPRecord{Wins: 8, Losses: 5, RP: 1025, Grade: 3, PvPExp: 30000, WinStreak: 0, PlayCount: 13})
+	if binary.LittleEndian.Uint32(recExplicit[17:21]) != 13 {
+		t.Fatalf("record explicit playCount mismatch: %d want 13", binary.LittleEndian.Uint32(recExplicit[17:21]))
+	}
+	fair := EncodeFairPvPScoreAck(7, PvPRecord{Wins: 3, Losses: 1, RP: 850, Grade: 2, PvPExp: 120, WinStreak: 2})
+	if len(fair) != 71 || fair[0] != 1 || binary.LittleEndian.Uint16(fair[1:3]) != 7 || fair[4] != 1 ||
+		binary.LittleEndian.Uint32(fair[7:11]) != 3 || binary.LittleEndian.Uint32(fair[11:15]) != 1 ||
+		fair[15] != 2 || binary.LittleEndian.Uint32(fair[18:22]) != 850 ||
+		binary.LittleEndian.Uint32(fair[22:26]) != 120 || binary.LittleEndian.Uint32(fair[26:30]) != PvPWarmUpGames ||
+		binary.LittleEndian.Uint32(fair[30:34]) != 2 || fair[62] != 0 ||
+		binary.LittleEndian.Uint32(fair[63:67]) != 850 || binary.LittleEndian.Uint32(fair[67:71]) != PvPWarmUpGames {
+		t.Fatalf("EncodeFairPvPScoreAck mismatch (len=%d): %x", len(fair), fair)
 	}
 	apc := EncodeAPCMatchingDataNoti(800, true)
 	if len(apc) != 5 || binary.LittleEndian.Uint32(apc[0:4]) != 800 || apc[4] != 1 {
@@ -176,5 +217,33 @@ func TestPvPMissionPacketCodecs(t *testing.T) {
 	}
 	if _, err := DecodePvPMissionUserDataRequest(nil); err == nil {
 		t.Fatalf("expected error for empty CMD 1746 body")
+	}
+}
+
+func TestUserInfoBasicProbeEncodesPvPRPAndPlayCount(t *testing.T) {
+	p, err := UserInfoBasicProbe(EntryBasicProbe{
+		ActorServerID: 42,
+		PvPGrade:      3,
+		PvPRP:         1125,
+		PvPPlayCount:  14,
+		GuildID:       99,
+		Character:     CharacterRow{Name: "A", Level: 100},
+	})
+	if err != nil {
+		t.Fatalf("UserInfoBasicProbe: %v", err)
+	}
+	// tailStart follows 138 fixed bytes + name(1) + job/grow/lvl/pvpGrade/0(5) + eqCount(1).
+	tailStart := 138 + 1 + 5 + 1
+	if got := p[138+1+3]; got != 3 {
+		t.Fatalf("PvPGrade=%d want 3", got)
+	}
+	if got := binary.LittleEndian.Uint32(p[tailStart+8 : tailStart+12]); got != 1125 {
+		t.Fatalf("PvPRP=%d want 1125", got)
+	}
+	if got := binary.LittleEndian.Uint32(p[tailStart+12 : tailStart+16]); got != 14 {
+		t.Fatalf("PvPPlayCount=%d want 14", got)
+	}
+	if got := binary.LittleEndian.Uint32(p[tailStart+17 : tailStart+21]); got != 99 {
+		t.Fatalf("GuildID=%d want 99", got)
 	}
 }

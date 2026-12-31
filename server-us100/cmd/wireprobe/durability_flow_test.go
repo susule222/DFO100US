@@ -247,3 +247,78 @@ func TestRepairEquipmentFlow(t *testing.T) {
 		t.Fatalf("bag slot 9 durability = %d, want 60", bagEq.Durability)
 	}
 }
+
+func TestEvent615FreeRepairCoupons(t *testing.T) {
+	cat := loadNPCShopCatalog()
+	bag := inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Gold:    1000,
+		Items: []inventory.BagItem{
+			{Slot: 70, Template: 50061240, Amount: 1}, // [free repair equipment]
+			{Slot: 71, Template: 50061269, Amount: 1}, // [repair coupon]
+		},
+		Worn: []inventory.BagEquipment{
+			{Slot: 12, Template: 101010938, Durability: 10}, // max 45
+			{Slot: 14, Template: 100080927, Durability: 5},  // max 40
+		},
+		Equipment: []inventory.BagEquipment{
+			{Slot: 9, Template: 100080927, Durability: 1}, // max 40
+		},
+	}
+	store, w := openDurabilityTestSession(t, bag)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+
+	// 1. Free repair via CMD 23 (UseFreeTicket=1) consumes 50061240, keeps gold=1000, reports freeTicketRem=1.
+	plan, code, err := w.handleRepairEquipment(context.Background(), nil, nil, makeRepairCMD(0, protocol.RepairAllSlot, 1, 1, 0), now)
+	if err != nil || code != 0 {
+		t.Fatalf("free ticket repair failed: code=%d err=%v", code, err)
+	}
+	wantAck := protocol.RepairEquipmentSuccess(1000, 0, protocol.RepairAllSlot, 1)
+	if !bytes.Equal(plan[0].Payload, wantAck) {
+		t.Fatalf("free ticket ACK = %x, want %x", plan[0].Payload, wantAck)
+	}
+	if len(plan) < 2 || plan[1].ID != 14 {
+		t.Fatalf("expected NOTI 14 coupon update after free ticket repair, got %+v", plan)
+	}
+	persisted := reloadTestBag(t, store, w.account, w.role.ID)
+	if persisted.Gold != 1000 || len(persisted.Items) != 1 || persisted.Items[0].Template != 50061269 {
+		t.Fatalf("unexpected bag after free ticket repair: gold=%d items=%+v", persisted.Gold, persisted.Items)
+	}
+	if wpn, ok := findWornSlot(persisted, 12); !ok || wpn.Durability != w.resolveEquipmentMaxDurability(cat, 101010938) {
+		t.Fatalf("worn weapon not repaired by free ticket: %+v", wpn)
+	}
+	// 2. Direct CMD 507 consumption of 50061269 repairs damaged gear and emits space 3 NOTI 14.
+	persisted.Worn[0].Durability = 12
+	updatedState, _ := inventory.SaveBag(w.role.State, persisted)
+	w.role, _, err = store.CommitCharacterEvent(context.Background(), w.account, w.role.ID, w.role.ConfigVersion, "seed-dmg", "test", func(storage.Character) (json.RawMessage, json.RawMessage, error) {
+		return updatedState, json.RawMessage(`{}`), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd507 := make([]byte, 16)
+	binary.LittleEndian.PutUint16(cmd507[0:2], 71)
+	cmd507[2] = 0
+	binary.LittleEndian.PutUint32(cmd507[3:7], 0)
+	binary.LittleEndian.PutUint32(cmd507[7:11], 0)
+	plan507, err := w.useStackableActionAt(cmd507, []byte("use-50061269"), now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("useStackableAction(50061269) failed: %v", err)
+	}
+	var gotWorn14 bool
+	for _, p := range plan507 {
+		if p.Name == "repair_coupon_worn_updated" && p.ID == 14 {
+			gotWorn14 = true
+		}
+	}
+	if !gotWorn14 {
+		t.Fatalf("expected repair_coupon_worn_updated NOTI 14, got %+v", plan507)
+	}
+	after := reloadTestBag(t, store, w.account, w.role.ID)
+	if len(after.Items) != 0 {
+		t.Fatalf("expected 50061269 consumed, got %+v", after.Items)
+	}
+	if wpn, ok := findWornSlot(after, 12); !ok || wpn.Durability != w.resolveEquipmentMaxDurability(cat, 101010938) {
+		t.Fatalf("worn weapon not repaired by CMD 507 50061269: %+v", wpn)
+	}
+}

@@ -396,3 +396,52 @@ func TestCeraActivityAvatarExpandAndTranscendentStone(t *testing.T) {
 		}
 	}
 }
+
+func TestEvent615MythicTransformationTicket(t *testing.T) {
+	store, svc, role := setupBoosterTestStore(t, nil)
+	const srcMythic uint32 = 100050897
+	role = seedEventShopBag(t, store, role, inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Items: []inventory.BagItem{
+			{Slot: 70, Template: ev615MythicTransformTicketTemplate, Amount: 1},
+		},
+		Equipment: []inventory.BagEquipment{
+			{Slot: 9, Template: srcMythic, Upgrade: 10, AmplifyType: 3, AmplifyValue: 88, Durability: 35},
+		},
+	})
+	w := &worldSession{
+		account:    role.AccountID,
+		role:       role,
+		loot:       svc,
+		characters: &character.Service{Store: store},
+	}
+	req := make([]byte, 10)
+	req[0] = 0 // Space 0 Bag Equipment
+	binary.LittleEndian.PutUint16(req[1:3], 9)
+	binary.LittleEndian.PutUint32(req[3:7], srcMythic)
+	binary.LittleEndian.PutUint16(req[7:9], 70)
+	req[9] = 0xff
+
+	plan, code, err := w.handleTransformationItemWithSeed(req, []byte("mythic-tf-1"), 0, true)
+	if err != nil || code != 0 || len(plan) != 2 {
+		t.Fatalf("mythic transform failed: code=%#x err=%v plan=%d", code, err, len(plan))
+	}
+	bag, _ := inventory.ReadBag(w.role.State)
+	if len(bag.Items) != 0 {
+		t.Fatalf("expected 50061233 ticket consumed, got %+v", bag.Items)
+	}
+	if len(bag.Equipment) != 1 {
+		t.Fatalf("expected 1 equipment, got %+v", bag.Equipment)
+	}
+	eq := bag.Equipment[0]
+	if eq.Template == srcMythic {
+		t.Fatalf("expected output mythic != input %d ([except input item])", srcMythic)
+	}
+	if eq.Upgrade != 10 || eq.AmplifyType != 3 || eq.AmplifyValue != 88 || eq.Durability != 35 {
+		t.Fatalf("expected attributes preserved on mythic transform, got %+v", eq)
+	}
+	if plan[1].Kind != 1 || plan[1].ID != protocol.CmdTransformationItem ||
+		!bytes.Equal(plan[1].Payload, protocol.TransformationItemSuccess(0, 9, 0)) {
+		t.Fatalf("unexpected ACK 874 for mythic transform: %+v", plan[1])
+	}
+}

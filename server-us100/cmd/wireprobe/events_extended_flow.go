@@ -64,6 +64,11 @@ type extendedEventState struct {
 	Ev615FreeUsed      bool      `json:"ev615_free_used,omitempty"`
 	Ev615MilestoneMask uint32    `json:"ev615_milestone_mask,omitempty"`
 
+	// Event 616: Epic Drop Buff (companion to Event 615 Elixirs 50061241..50061245)
+	Ev616Counts     [6]uint16 `json:"ev616_counts,omitempty"`
+	Ev616ActiveBuff uint8     `json:"ev616_active_buff,omitempty"`
+	Ev616PartSet    uint32    `json:"ev616_part_set,omitempty"`
+
 	// Event 878: 17th Birthday Special Mission
 	Ev878Progress [20]uint32 `json:"ev878_progress,omitempty"`
 	Ev878Claimed  [20]bool   `json:"ev878_claimed,omitempty"`
@@ -1010,6 +1015,68 @@ func ev615StatusPacket(ext extendedEventState) outboundPacket {
 	}
 }
 
+func ev616StatusPacket(ext extendedEventState) outboundPacket {
+	return outboundPacket{
+		"event_616_epic_drop_buff_status", 0, protocol.NotiEv616EpicDropBuff,
+		protocol.Ev616EpicDropBuffStatus(ext.Ev616Counts, ext.Ev616ActiveBuff, ext.Ev616PartSet),
+	}
+}
+
+// ev616ElixirBuffType maps Event 615/616 Danjin Epic Drop Buff Elixirs
+// ([action type] [epic drop buff event action] <buffType> 1) to their buff slot (1..5).
+func ev616ElixirBuffType(tpl uint32) (uint8, bool) {
+	switch tpl {
+	case 50061242: // only armor
+		return 1, true
+	case 50061244: // only accessory/special
+		return 2, true
+	case 50061241: // my weapon
+		return 3, true
+	case 50061243: // one more epic
+		return 4, true
+	case 50061245: // specific part set
+		return 5, true
+	default:
+		return 0, false
+	}
+}
+
+func (w *worldSession) applyEv616Elixir(tpl uint32, applied bool, now time.Time) []outboundPacket {
+	buffType, ok := ev616ElixirBuffType(tpl)
+	if !ok || w == nil || w.role.ID == 0 || w.characters == nil {
+		return nil
+	}
+	st := w.loadEventUIState(now)
+	if applied {
+		if st.Ext.Ev616Counts[buffType] < 999 {
+			st.Ext.Ev616Counts[buffType]++
+		}
+		_ = w.saveEventUIState(st)
+	}
+	return []outboundPacket{ev616StatusPacket(st.Ext)}
+}
+
+func ev615ClaimReachedMilestones(
+	st *persistedEventUIState,
+	grantItem func(key, model string, item eventRewardItem) ([]outboundPacket, error),
+) ([]outboundPacket, []uint32, error) {
+	var out []outboundPacket
+	var claimedIndices []uint32
+	for i, reqCnt := range ev615MilestoneCounts {
+		bit := uint32(1) << uint(i)
+		if st.Ext.Ev615TotalDraws >= reqCnt && (st.Ext.Ev615MilestoneMask&bit) == 0 {
+			msPkts, err := grantItem(fmt.Sprintf("ev615_ms:%d", i), "us100-ev615-ms-v1", eventRewardItem{ev615MilestoneRewards[i], 1})
+			if err != nil {
+				return out, claimedIndices, err
+			}
+			out = append(out, msPkts...)
+			st.Ext.Ev615MilestoneMask |= bit
+			claimedIndices = append(claimedIndices, uint32(i))
+		}
+	}
+	return out, claimedIndices, nil
+}
+
 func ev502StatusPacket(ext extendedEventState) outboundPacket {
 	return outboundPacket{
 		"event_502_newbie_party_status", 0, protocol.NotiEv502NewbieParty,
@@ -1078,6 +1145,19 @@ func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedE
 	if w != nil {
 		w.lastSyncedPassSig = passSyncSignature(st.Ext)
 	}
+	// Backfill any unclaimed reached Event 615 draw-count milestones on login/sync,
+	// because the live 2022 shop.xui omits the 2021 milestone claim controls.
+	if w != nil && w.characters != nil && w.loot != nil && w.role.ID != 0 {
+		nowDay := w.activityDay(now)
+		ctx := context.Background()
+		msPkts, msIdx, msErr := ev615ClaimReachedMilestones(&st, func(key, model string, item eventRewardItem) ([]outboundPacket, error) {
+			return w.grantActivityReward(ctx, key, model, 0, item.Template, item.Count, 0, nowDay, 0)
+		})
+		if msErr == nil && len(msIdx) > 0 {
+			_ = w.saveEventUIState(st)
+			out = append(out, msPkts...)
+		}
+	}
 	out = append(out,
 		ev320StatusPacket(st.Ext),
 		ev514StatusPacket(st.Ext, noRewards),
@@ -1085,6 +1165,7 @@ func (w *worldSession) extendedEventInitPackets(pol events.Policy, st persistedE
 		outboundPacket{"event_519_present_mintai_status", 0, protocol.NotiEv519PresentMintai, protocol.Ev519PresentMintaiStatus(st.Ext.Ev519Progress, st.Ext.Ev519Made)},
 		ev599StatusPacket(st.Ext, now),
 		ev615StatusPacket(st.Ext),
+		ev616StatusPacket(st.Ext),
 		ev620StatusPacket(st.Ext),
 		ev502StatusPacket(st.Ext),
 		outboundPacket{"event_413_friend_info", 0, protocol.NotiEv413FriendInfo, protocol.Ev413FriendInfo(0, 0, -1, -1)},
@@ -1287,6 +1368,28 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState, clea
 		}
 	}
 	out = append(out, ev502StatusPacket(st.Ext))
+	// 616 Epic Drop Buff: consume 1 charge on Wisdom's Guide (100000151) or Rift Observer (100002511) clear.
+	if (clear.DungeonID == catalog.WisdomDungeonID || clear.DungeonID == 100002511) &&
+		st.Ext.Ev616ActiveBuff >= 1 && st.Ext.Ev616ActiveBuff <= 5 &&
+		st.Ext.Ev616Counts[st.Ext.Ev616ActiveBuff] > 0 {
+		consumedBuff := st.Ext.Ev616ActiveBuff
+		st.Ext.Ev616Counts[consumedBuff]--
+		if st.Ext.Ev616Counts[consumedBuff] == 0 {
+			st.Ext.Ev616ActiveBuff = 0
+		}
+		if consumedBuff == 4 && w != nil && w.characters != nil && w.loot != nil && w.role.ID != 0 {
+			now := time.Now()
+			day := w.activityDay(now)
+			runKey := fmt.Sprintf("ev616_bonus_epic:%d:%d", clear.DungeonID, now.UnixNano())
+			if w.activeDungeon != nil && w.activeDungeon.RunID != "" {
+				runKey = fmt.Sprintf("ev616_bonus_epic:%s", w.activeDungeon.RunID)
+			}
+			if pkts, err := w.grantActivityReward(context.Background(), runKey, "us100-ev616-bonus-v1", 0, 50061225, 18, 0, day, 0); err == nil {
+				out = append(out, pkts...)
+			}
+		}
+		out = append(out, ev616StatusPacket(st.Ext))
+	}
 	return out
 }
 
@@ -1869,6 +1972,14 @@ func (w *worldSession) handleExtendedEventCommand(
 				st.Ext.Ev615JarDrawnMask[jarIdx] |= uint32(1) << uint(pickedIdx)
 			}
 			st.Ext.Ev615JarDrawnMask[0] = 0
+			// Auto-claim any newly reached draw-count milestones (5/15/30/45/60), since
+			// the live 2022 shop.xui removed the 2021 milestone progress/claim controls.
+			if !useFree {
+				msPkts, _, msErr := ev615ClaimReachedMilestones(st, grantItem)
+				if msErr == nil && len(msPkts) > 0 {
+					out = append(out, msPkts...)
+				}
+			}
 			_ = w.saveEventUIState(*st)
 			out = append(out,
 				outboundPacket{"event_615_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{1, jarIdx, picked.Template, picked.Count})},
@@ -1877,19 +1988,11 @@ func (w *worldSession) handleExtendedEventCommand(
 			return out, true, nil
 
 		case 2: // Claim draw-count milestone rewards [615, 2] -> [2, count, idx0, ...]
-			var claimedIndices []uint32
-			for i, reqCnt := range ev615MilestoneCounts {
-				bit := uint32(1) << uint(i)
-				if st.Ext.Ev615TotalDraws >= reqCnt && (st.Ext.Ev615MilestoneMask&bit) == 0 {
-					msPkts, err := grantItem(fmt.Sprintf("ev615_ms:%d", i), "us100-ev615-ms-v1", eventRewardItem{ev615MilestoneRewards[i], 1})
-					if err != nil {
-						return nil, true, err
-					}
-					out = append(out, msPkts...)
-					st.Ext.Ev615MilestoneMask |= bit
-					claimedIndices = append(claimedIndices, uint32(i))
-				}
+			msPkts, claimedIndices, err := ev615ClaimReachedMilestones(st, grantItem)
+			if err != nil {
+				return nil, true, err
 			}
+			out = append(out, msPkts...)
 			if len(claimedIndices) > 0 {
 				_ = w.saveEventUIState(*st)
 			}
@@ -1912,6 +2015,40 @@ func (w *worldSession) handleExtendedEventCommand(
 			return []outboundPacket{
 				{"event_615_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
 				ev615StatusPacket(st.Ext),
+			}, true, nil
+		}
+
+	case uint32(protocol.EventIDEpicDropBuff): // 616
+		sub := arg(0)
+		switch sub {
+		case 1: // Select active buff [616, 1, buffType] (0=none, 1..5=buff slot)
+			buffType := arg(1)
+			if buffType > 5 || (buffType > 0 && st.Ext.Ev616Counts[buffType] == 0) {
+				return []outboundPacket{
+					{"event_616_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
+					ev616StatusPacket(st.Ext),
+				}, true, nil
+			}
+			st.Ext.Ev616ActiveBuff = uint8(buffType)
+			_ = w.saveEventUIState(*st)
+			return []outboundPacket{
+				{"event_616_select_buff_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{1, buffType})},
+				ev616StatusPacket(st.Ext),
+			}, true, nil
+
+		case 2: // Select target epic part set [616, 2, setID]
+			setID := arg(1)
+			st.Ext.Ev616PartSet = setID
+			_ = w.saveEventUIState(*st)
+			return []outboundPacket{
+				{"event_616_select_set_ack", 1, cmdID, protocol.EventActionSuccess(req.EventID, [10]uint32{2, setID})},
+				ev616StatusPacket(st.Ext),
+			}, true, nil
+
+		default:
+			return []outboundPacket{
+				{"event_616_refused", 1, cmdID, protocol.EventCommandRefused(cmdID, 2, req.EventID)},
+				ev616StatusPacket(st.Ext),
 			}, true, nil
 		}
 

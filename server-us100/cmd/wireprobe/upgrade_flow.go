@@ -1345,9 +1345,15 @@ func handlePurifyItem(
 			return nil, nil, ce
 		}
 		eq := b.Equipment[eqIdx]
-		minLv, rarity := equipmentMeta(wear, eq.Template)
-		ampType = byte(1 + rng(4))
-		ampVal = tickets.ComputeAmplifyValue(minLv, rarity, eq.Upgrade)
+		if req.MaterialTemplate == 50061293 {
+			// 50061293: Otherverse Energy Extinguisher [Event] clears Dimensional stat.
+			ampType = 0
+			ampVal = 0
+		} else {
+			minLv, rarity := equipmentMeta(wear, eq.Template)
+			ampType = byte(1 + rng(4))
+			ampVal = tickets.ComputeAmplifyValue(minLv, rarity, eq.Upgrade)
+		}
 		eq.AmplifyType = ampType
 		eq.AmplifyValue = ampVal
 		b.Equipment = append([]inventory.BagEquipment(nil), b.Equipment...)
@@ -1432,11 +1438,15 @@ func handleInvestAmplifyOption(
 		} else {
 			ampType = byte(1 + rng(4))
 		}
-		newUpgrade = 0
+		eq := b.Equipment[eqIdx]
 		if req.Mode == 2 {
 			newUpgrade = rollGrimoireLevel(tickets, matTpl, rng)
+		} else if matTpl == 50061291 || (req.Mode == 1 && eq.Upgrade > 0) {
+			// Conversion Spell preserves existing amplification level.
+			newUpgrade = eq.Upgrade
+		} else {
+			newUpgrade = 0
 		}
-		eq := b.Equipment[eqIdx]
 		minLv, rarity := equipmentMeta(wear, eq.Template)
 		ampVal = tickets.ComputeAmplifyValue(minLv, rarity, newUpgrade)
 		eq.AmplifyType = ampType

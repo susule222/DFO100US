@@ -254,6 +254,9 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 	var expandedAvatarSlots uint16
 	var didExpandAvatar bool
 	var charSlotStep int
+	var repairedAll bool
+	var repairedWornRows [][protocol.CurrentItemRecordSize]byte
+	var repairedBagEquipRows [][protocol.CurrentItemRecordSize]byte
 	if curCap, capErr := w.characters.AccountMaxCharacters(w.account); capErr == nil {
 		if bNow, bErr := inventory.ReadBag(w.role.State); bErr == nil {
 			for _, it := range bNow.Items {
@@ -365,6 +368,35 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 				}
 			}
 		}
+		if isFreeRepairCouponTemplate(usedTemplate) {
+			repairedAll = false
+			cat := loadNPCShopCatalog()
+			bagWornCopy := append([]inventory.BagEquipment(nil), b.Worn...)
+			for i := range bagWornCopy {
+				s := bagWornCopy[i].Slot
+				if s <= 26 && (wornRepairSkipMask&(1<<s)) != 0 {
+					continue
+				}
+				maxDur := w.resolveEquipmentMaxDurability(cat, bagWornCopy[i].Template)
+				if maxDur > 0 && bagWornCopy[i].Durability < maxDur {
+					bagWornCopy[i].Durability = maxDur
+					repairedAll = true
+				}
+			}
+			b.Worn = bagWornCopy
+			bagEqCopy := append([]inventory.BagEquipment(nil), b.Equipment...)
+			for i := range bagEqCopy {
+				if bagEqCopy[i].Slot < 3 {
+					continue
+				}
+				maxDur := w.resolveEquipmentMaxDurability(cat, bagEqCopy[i].Template)
+				if maxDur > 0 && bagEqCopy[i].Durability < maxDur {
+					bagEqCopy[i].Durability = maxDur
+					repairedAll = true
+				}
+			}
+			b.Equipment = bagEqCopy
+		}
 		if b.Items[idx].Amount > 1 {
 			b.Items[idx].Amount--
 			remaining = b.Items[idx].Amount
@@ -410,7 +442,30 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 			}
 		}
 	}
-	update, e := protocol.US224InventoryUpdate([][protocol.CurrentItemRecordSize]byte{row})
+	if repairedAll {
+		for _, eq := range b.Worn {
+			if eq.Slot <= 26 && (wornRepairSkipMask&(1<<eq.Slot)) != 0 {
+				continue
+			}
+			repairedWornRows = append(repairedWornRows, inventory.EquipmentRow(eq))
+		}
+		sort.Slice(repairedWornRows, func(i, j int) bool {
+			return binary.LittleEndian.Uint16(repairedWornRows[i][:]) < binary.LittleEndian.Uint16(repairedWornRows[j][:])
+		})
+		for _, eq := range b.Equipment {
+			if eq.Slot >= 3 {
+				repairedBagEquipRows = append(repairedBagEquipRows, inventory.EquipmentRow(eq))
+			}
+		}
+	}
+	space0Rows := [][protocol.CurrentItemRecordSize]byte{row}
+	if len(repairedBagEquipRows) > 0 {
+		space0Rows = append(space0Rows, repairedBagEquipRows...)
+		sort.Slice(space0Rows, func(i, j int) bool {
+			return binary.LittleEndian.Uint16(space0Rows[i][:]) < binary.LittleEndian.Uint16(space0Rows[j][:])
+		})
+	}
+	update, e := protocol.US224InventoryUpdate(space0Rows)
 	if e != nil {
 		return nil, e
 	}
@@ -425,6 +480,11 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 		outboundPacket{"item_action_ack", 1, protocol.CmdUseStackableAction, protocol.UseStackableActionSuccess(r)},
 		outboundPacket{"item_action_inventory_updated", 0, 14, update},
 	)
+	if len(repairedWornRows) > 0 {
+		if wUpd, wErr := protocol.US224InventorySpaceUpdate(3, repairedWornRows); wErr == nil {
+			plan = append(plan, outboundPacket{"repair_coupon_worn_updated", 0, 14, wUpd})
+		}
+	}
 	if applied && usedTemplate == 10332975 {
 		plan = append(plan, w.adventureSyncOverviewAndAchievements(ctx, now)...)
 	}
@@ -477,6 +537,9 @@ func (w *worldSession) useStackableActionAt(p, rawFrame []byte, now time.Time) (
 	}
 	if fpPkts := fatigueRestorePackets(ctx, w.loot.Boosters, w.fatigue, w.account, w.role.ID, usedTemplate, applied, now); len(fpPkts) > 0 {
 		plan = append(plan, fpPkts...)
+	}
+	if ev616Pkts := w.applyEv616Elixir(usedTemplate, applied, now); len(ev616Pkts) > 0 {
+		plan = append(plan, ev616Pkts...)
 	}
 	if dnlPkts := w.applyDNLStackableAction(usedTemplate, applied); len(dnlPkts) > 0 {
 		plan = append(plan, dnlPkts...)

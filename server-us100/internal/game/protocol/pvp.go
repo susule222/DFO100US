@@ -109,6 +109,11 @@ const (
 	PvPRoomStatePlaying byte = 2 // NOTI 41/42 match in progress
 )
 
+// PvPEmptySeatActorID is the sentinel ActorID for empty/closed PvP room seats.
+// Verified in CNPVPRoomInfo::ctor (0x143fea3e9), CNPVPRoom::SetSeat (0x143fec214: cmp r8d, 0xffff),
+// and CNPVPRoom::GetPlayerCount (0x143feb040).
+const PvPEmptySeatActorID uint16 = 0xffff
+
 // DefaultPvPMapIndex is the 0-based PvP map list index (0 = Random / first entry
 // in the client's 8-map vector at 0x142cc5f20 / 0x149480cc0). Sending a PVF map
 // ID like 50000 triggers an out-of-bounds vector abort at DFO.exe+0x2CC53F1 -> 0x3919AA0.
@@ -442,6 +447,8 @@ type PvPEndPlayerResult struct {
 	ExpGain    uint32
 	Wins       uint32
 	Losses     uint32
+	Kills      uint32
+	Deaths     uint32
 	GoldReward uint32
 }
 
@@ -450,6 +457,9 @@ type PvPEndPlayerResult struct {
 //	11B header + N*31B player rows + 15B mandatory trailer (extraCount=0).
 //
 // Header byte 5 and row byte 6 carry PvP Grade (0..22), written into [userInfo+0x314].
+// row[2:6] is read at 0x1434f39cf -> 0x144b7af10 (normal/1v1/HiddenAPC/Arcade) and drawn
+// in the Kills column (0x144b817e6 -> DrawNumber 0x144fbeb10, max 1 digit = 9).
+// row[19:23] and row[23:27] carry match Kills/Deaths for GameMode 4/5 (0x1434f3a4d -> 0x144b7ae20).
 func EncodeEndPvPNoti(winSeat byte, winScore uint32, localGrade byte, localPvPExp uint32, players []PvPEndPlayerResult) []byte {
 	out := make([]byte, 11, 11+len(players)*31+15)
 	out[0] = winSeat
@@ -460,11 +470,11 @@ func EncodeEndPvPNoti(winSeat byte, winScore uint32, localGrade byte, localPvPEx
 	for _, p := range players {
 		var row [31]byte
 		binary.LittleEndian.PutUint16(row[0:2], p.ActorID)
-		binary.LittleEndian.PutUint32(row[2:6], p.ExpGain)
+		binary.LittleEndian.PutUint32(row[2:6], p.Kills)
 		row[6] = p.Grade
 		// row[7:19] read & unused in normal branch (0x1434f39e9..0x1434f39fb)
-		binary.LittleEndian.PutUint32(row[19:23], p.Wins)
-		binary.LittleEndian.PutUint32(row[23:27], p.Losses)
+		binary.LittleEndian.PutUint32(row[19:23], p.Kills)
+		binary.LittleEndian.PutUint32(row[23:27], p.Deaths)
 		binary.LittleEndian.PutUint32(row[27:31], p.NewRP)
 		out = append(out, row[:]...)
 	}
@@ -485,6 +495,23 @@ type PvPRecord struct {
 	Grade     byte
 	PvPExp    uint32
 	WinStreak uint32
+	PlayCount uint32
+}
+
+const (
+	DefaultPvPRP   uint32 = 800
+	PvPWarmUpGames uint32 = 10 // etc/MatchingMode.etc [warm up games]
+)
+
+// PvPRankedPlayCount returns the season ranked play count sent to [userInfo+0x32c].
+// Ensures at least PvPWarmUpGames (10) so Season 8 RP rank badges/names/glows and
+// relay matching are unlocked immediately and never revert to "入门" (unranked).
+func PvPRankedPlayCount(wins, losses uint32) uint32 {
+	total := wins + losses
+	if total < PvPWarmUpGames {
+		return PvPWarmUpGames
+	}
+	return total
 }
 
 // PvPGradeFromExp maps cumulative PvP EXP to its 0-based grade (0..22) per
@@ -514,15 +541,19 @@ func PvPGradeFromExp(pvpExp uint32) byte {
 //	b[8:12]  u32 PvPExp    -> actor->vtable[0x1b68] (SetPvPExp, 0x143d524d0)
 //	b[12]    u8  Grade     -> [userInfo+0x314] (0..22)
 //	b[13:17] u32 RP        -> [userInfo+0x324] (town) / vtable[0x1b88] (arena)
-//	b[17:21] u32 WinStreak -> [userInfo+0x32c]
+//	b[17:21] u32 PlayCount -> [userInfo+0x32c] (compared against [warm up games]=10)
 func EncodePvPRecordNoti(rec PvPRecord) []byte {
 	var b [21]byte
+	playCount := rec.PlayCount
+	if playCount == 0 {
+		playCount = PvPRankedPlayCount(rec.Wins, rec.Losses)
+	}
 	binary.LittleEndian.PutUint32(b[0:4], rec.Wins)
 	binary.LittleEndian.PutUint32(b[4:8], rec.Losses)
 	binary.LittleEndian.PutUint32(b[8:12], rec.PvPExp)
 	b[12] = rec.Grade
 	binary.LittleEndian.PutUint32(b[13:17], rec.RP)
-	binary.LittleEndian.PutUint32(b[17:21], rec.WinStreak)
+	binary.LittleEndian.PutUint32(b[17:21], playCount)
 	return b[:]
 }
 
@@ -710,9 +741,13 @@ func EncodeRequestMatchAck(status byte, roomID uint32) []byte {
 	return b[:]
 }
 
-// EncodeFairPvPScoreAck encodes ACK 375 (0x144e52170): 26 bytes.
+// EncodeFairPvPScoreAck encodes ACK 375 (0x144e52170..0x144e52590): 71 bytes with b[4]=1 (hasExtended).
 func EncodeFairPvPScoreAck(actorID uint16, rec PvPRecord) []byte {
-	var b [26]byte
+	var b [71]byte
+	playCount := rec.PlayCount
+	if playCount == 0 {
+		playCount = PvPRankedPlayCount(rec.Wins, rec.Losses)
+	}
 	b[0] = 1
 	binary.LittleEndian.PutUint16(b[1:3], actorID)
 	b[3] = 0
@@ -726,6 +761,12 @@ func EncodeFairPvPScoreAck(actorID uint16, rec PvPRecord) []byte {
 	b[17] = 0
 	binary.LittleEndian.PutUint32(b[18:22], rec.RP)
 	binary.LittleEndian.PutUint32(b[22:26], rec.PvPExp)
+	binary.LittleEndian.PutUint32(b[26:30], playCount)
+	binary.LittleEndian.PutUint32(b[30:34], rec.WinStreak)
+	// b[34:62]: 7 zero u32 extended counters
+	b[62] = 0 // job-record count
+	binary.LittleEndian.PutUint32(b[63:67], rec.RP)
+	binary.LittleEndian.PutUint32(b[67:71], playCount)
 	return b[:]
 }
 

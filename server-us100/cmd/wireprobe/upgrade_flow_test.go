@@ -514,3 +514,82 @@ func TestRemodelItemEquipmentModification(t *testing.T) {
 		t.Fatalf("expected EmptySlotItem(10) in NOTI 14 after remodel break")
 	}
 }
+
+func TestEvent615ExtinguisherAndConversionSpell(t *testing.T) {
+	tickets, err := catalog.LoadTickets("../../configs/us100/tickets.generated.json")
+	if err != nil {
+		t.Fatalf("load tickets catalog: %v", err)
+	}
+	ctx := context.Background()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(t.TempDir(), "ev615-amp.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	acctID, err := store.DevelopmentAccount(ctx, "ev615-amp-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initBag := inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Items: []inventory.BagItem{
+			{Slot: 70, Template: 50061291, Amount: 1}, // Conversion Spell [Event]
+			{Slot: 71, Template: 50061293, Amount: 1}, // Otherverse Energy Extinguisher [Event]
+		},
+		Equipment: []inventory.BagEquipment{
+			{Slot: 9, Template: 100331477, Upgrade: 10, AmplifyType: 3, AmplifyValue: 80, Durability: 45},
+		},
+	}
+	stateJSON, err := inventory.SaveBag([]byte(`{"level":100}`), initBag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "AmpEv615",
+		ConfigVersion: tickets.Source.Checksum,
+		State:         stateJSON,
+	}, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Conversion Spell 50061291 (CMD 205 mode=1) changes Dimensional Stat (3 -> 2) while preserving +10!
+	p205 := []byte{1, 9, 0}
+	p205 = binary.LittleEndian.AppendUint32(p205, 100331477)
+	p205 = append(p205, 70, 0)
+	p205 = binary.LittleEndian.AppendUint32(p205, 50061291)
+	p205 = append(p205, 2) // Vitality/Spirit/Int
+	for len(p205)%8 != 0 {
+		p205 = append(p205, 0)
+	}
+	role, _, err = handleInvestAmplifyOption(ctx, store, nil, tickets, acctID, role, []byte("conv-1"), p205, func(int) int { return 0 })
+	if err != nil {
+		t.Fatalf("conversion spell failed: %v", err)
+	}
+	b, _ := inventory.ReadBag(role.State)
+	if b.Equipment[0].Upgrade != 10 || b.Equipment[0].AmplifyType != 2 || b.Equipment[0].AmplifyValue == 0 {
+		t.Fatalf("expected +10 preserved with AmplifyType=2 after 50061291, got %+v", b.Equipment[0])
+	}
+
+	// 2. Extinguisher 50061293 (CMD 204) clears AmplifyType & AmplifyValue to 0!
+	req204 := make([]byte, 12)
+	binary.LittleEndian.PutUint16(req204[0:], 9)
+	binary.LittleEndian.PutUint32(req204[2:], 100331477)
+	binary.LittleEndian.PutUint16(req204[6:], 71)
+	binary.LittleEndian.PutUint32(req204[8:], 50061293)
+	role, _, err = handlePurifyItem(ctx, store, nil, tickets, acctID, role, []byte("ext-1"), req204, func(int) int { return 2 })
+	if err != nil {
+		t.Fatalf("extinguisher 50061293 failed: %v", err)
+	}
+	b, _ = inventory.ReadBag(role.State)
+	if b.Equipment[0].AmplifyType != 0 || b.Equipment[0].AmplifyValue != 0 {
+		t.Fatalf("expected AmplifyType=0 and AmplifyValue=0 after 50061293, got %+v", b.Equipment[0])
+	}
+
+	// 3. Fallback guidance stones must prioritize 50061225 ahead of 10312874.
+	cat := defaultHellTicketCatalog()
+	if len(cat.guidanceStones) < 2 || cat.guidanceStones[0] != 50061225 || cat.guidanceStones[1] != guidanceStoneItemID {
+		t.Fatalf("unexpected fallback guidanceStones: %v", cat.guidanceStones)
+	}
+}

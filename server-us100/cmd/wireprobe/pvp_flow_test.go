@@ -165,11 +165,17 @@ func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
 				nameLen := int(binary.LittleEndian.Uint32(pkt.Payload[5:9]))
 				pos = 9 + nameLen
 			}
-			if pos+5 <= len(pkt.Payload) {
+			if pos+5+24 <= len(pkt.Payload) {
 				gotMap := binary.LittleEndian.Uint16(pkt.Payload[pos+2 : pos+4])
 				gotMode := pkt.Payload[pos+4]
 				if gotMap < protocol.MaxPvPMapIndex && gotMode == protocol.PvPModeHiddenAPC {
 					sawRoomNoti41 = true
+				}
+				seatOff := pos + 5
+				for i := 1; i < 8; i++ {
+					if act := binary.LittleEndian.Uint16(pkt.Payload[seatOff+i*3+1 : seatOff+i*3+3]); act != protocol.PvPEmptySeatActorID {
+						t.Fatalf("NOTI 41 seat %d actorID=%#x want %#x", i, act, protocol.PvPEmptySeatActorID)
+					}
 				}
 			}
 		}
@@ -194,18 +200,22 @@ func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
 	for _, pkt := range endOut {
 		switch pkt.ID {
 		case protocol.NotiEndPvP:
-			sawEnd = len(pkt.Payload) == 11+31+15
+			sawEnd = len(pkt.Payload) == 11+31+15 &&
+				binary.LittleEndian.Uint32(pkt.Payload[11+2:11+6]) == 1 &&
+				binary.LittleEndian.Uint32(pkt.Payload[11+19:11+23]) == 1 &&
+				binary.LittleEndian.Uint32(pkt.Payload[11+23:11+27]) == 0
 		case protocol.NotiPvPRecord:
 			sawRec = binary.LittleEndian.Uint32(pkt.Payload[0:4]) == 1 &&
-				binary.LittleEndian.Uint32(pkt.Payload[8:12]) == 120 &&
+				binary.LittleEndian.Uint32(pkt.Payload[8:12]) == arenaWinPvPExp &&
 				pkt.Payload[12] == 0 &&
-				binary.LittleEndian.Uint32(pkt.Payload[13:17]) == 825
+				binary.LittleEndian.Uint32(pkt.Payload[13:17]) == 825 &&
+				binary.LittleEndian.Uint32(pkt.Payload[17:21]) == protocol.PvPWarmUpGames
 		case protocol.NotiEndPvPResult:
 			sawResult = true
 		}
 	}
 	if !sawEnd || !sawRec || !sawResult {
-		t.Fatalf("expected end=%v rec(1W/120Exp/G0/825RP)=%v result=%v", sawEnd, sawRec, sawResult)
+		t.Fatalf("expected end=%v rec(1W/%dExp/G0/825RP/PC%d)=%v result=%v", sawEnd, arenaWinPvPExp, protocol.PvPWarmUpGames, sawRec, sawResult)
 	}
 
 	// Confirm reward gold persisted in character bag.
@@ -231,7 +241,7 @@ func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
 		switch {
 		case pkt.Kind == 1 && pkt.ID == protocol.CmdEndPvPResult:
 			sawAck57 = true
-		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPSeatState && len(pkt.Payload) == 8 && pkt.Payload[4] == 0 && pkt.Payload[5] == 0 && binary.LittleEndian.Uint16(pkt.Payload[6:8]) == 0:
+		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPSeatState && len(pkt.Payload) == 8 && pkt.Payload[4] == 0 && pkt.Payload[5] == 0 && binary.LittleEndian.Uint16(pkt.Payload[6:8]) == protocol.PvPEmptySeatActorID:
 			sawSeat43 = true
 		case pkt.Kind == 0 && pkt.ID == protocol.NotiPvPRoomState && len(pkt.Payload) == 11:
 			if pkt.Payload[2] == protocol.PvPRoomStateWaiting && pkt.Payload[3] == 0 {
@@ -244,6 +254,49 @@ func TestArenaAIDuelLifecycleAndRewards(t *testing.T) {
 	if !sawAck57 || !sawSeat43 || sawWait42 || !sawClose42 || ws.arenaState().Room != nil {
 		t.Fatalf("CMD 57 expected ACK57 + NOTI43(clear) + closed NOTI42 (no waiting NOTI42) and room cleared: ack57=%v seat43=%v wait42=%v close42=%v roomNil=%v",
 			sawAck57, sawSeat43, sawWait42, sawClose42, ws.arenaState().Room == nil)
+	}
+
+	// 4. Second win promotes PvPExp to 5000 (Grade 1); subsequent loss resets WinStreak
+	//    while keeping PlayCount >= PvPWarmUpGames (10) so the player never reverts to unranked.
+	if _, err := ws.handleMakePvPRoom([]byte{1, 0, 0, 0, 2, 0}); err != nil {
+		t.Fatalf("second CMD 50 failed: %v", err)
+	}
+	if _, err := ws.handleAPCPvPStart(startBuf); err != nil {
+		t.Fatalf("second handleAPCPvPStart: %v", err)
+	}
+	win2Out, err := ws.handleAPCPvPEndWithFrame(protocol.CmdAPCPvPDie, []byte("apc-win-2"), endBuf)
+	if err != nil {
+		t.Fatalf("second handleAPCPvPEnd: %v", err)
+	}
+	var promoted bool
+	for _, pkt := range win2Out {
+		if pkt.ID == protocol.NotiPvPRecord {
+			promoted = binary.LittleEndian.Uint32(pkt.Payload[8:12]) == 5000 &&
+				pkt.Payload[12] == 1 &&
+				binary.LittleEndian.Uint32(pkt.Payload[17:21]) == protocol.PvPWarmUpGames
+		}
+	}
+	if !promoted {
+		t.Fatalf("expected second win to promote PvPExp=5000, Grade=1, PlayCount=%d", protocol.PvPWarmUpGames)
+	}
+	if _, err := ws.handleAPCPvPStart(startBuf); err != nil {
+		t.Fatalf("third handleAPCPvPStart: %v", err)
+	}
+	lossBuf := []byte{protocol.APCPvPResultLossOrDraw, 0, 0, 1, 0x20, 0x03, 0, 0}
+	lossOut, err := ws.handleAPCPvPEndWithFrame(protocol.CmdAPCPvPDie, []byte("apc-loss-1"), lossBuf)
+	if err != nil {
+		t.Fatalf("third handleAPCPvPEnd (loss): %v", err)
+	}
+	var keptRanked bool
+	for _, pkt := range lossOut {
+		if pkt.ID == protocol.NotiPvPRecord {
+			keptRanked = binary.LittleEndian.Uint32(pkt.Payload[17:21]) == protocol.PvPWarmUpGames &&
+				pkt.Payload[12] == 1
+		}
+	}
+	if !keptRanked || ws.loadArenaRecord().WinStreak != 0 {
+		t.Fatalf("expected loss to reset WinStreak=0 while keeping PlayCount=%d and Grade=1 (keptRanked=%v rec=%+v)",
+			protocol.PvPWarmUpGames, keptRanked, ws.loadArenaRecord())
 	}
 }
 
@@ -278,14 +331,47 @@ func TestTownPvPRecordPacketAndGradeCurve(t *testing.T) {
 	if got := binary.LittleEndian.Uint32(pkt.Payload[13:17]); got != 950 {
 		t.Fatalf("rp=%d want 950", got)
 	}
-	if got := binary.LittleEndian.Uint32(pkt.Payload[17:21]); got != 3 {
-		t.Fatalf("winStreak=%d want 3", got)
+	if got := binary.LittleEndian.Uint32(pkt.Payload[17:21]); got != protocol.PvPWarmUpGames {
+		t.Fatalf("playCount=%d want %d", got, protocol.PvPWarmUpGames)
+	}
+	ws.saveArenaRecord(arenaRecordData{RP: 1050, Wins: 8, Losses: 5, PvPExp: 30000})
+	ws.arena.Loaded = false
+	if got := binary.LittleEndian.Uint32(ws.townPvPRecordPacket().Payload[17:21]); got != 13 {
+		t.Fatalf("playCount(8W/5L)=%d want 13", got)
 	}
 	if g := computePvPGradeFromExp(0); g != 0 {
 		t.Fatalf("grade(0)=%d want 0", g)
 	}
 	if g := computePvPGradeFromExp(6345000); g != 22 {
 		t.Fatalf("grade(6345000)=%d want 22", g)
+	}
+}
+
+func TestEntryBasicProbeSyncsPersistedPvPRank(t *testing.T) {
+	ws, _ := setupTestArenaSession(t, 8, 1000)
+	ws.saveArenaRecord(arenaRecordData{
+		RP:        1080,
+		Wins:      4,
+		Losses:    2,
+		WinStreak: 0,
+		PvPExp:    15000,
+	})
+	raw, err := ws.characters.EntryBasicProbe(ws.role, [2]byte{1, 8})
+	if err != nil {
+		t.Fatalf("EntryBasicProbe: %v", err)
+	}
+	nameLen := len(ws.role.Name)
+	eqStart := 138 + nameLen + 5
+	eqCount := int(raw[eqStart])
+	tailStart := eqStart + 1 + eqCount*31
+	if got := raw[138+nameLen+3]; got != 2 {
+		t.Fatalf("NOTI 2 PvPGrade=%d want 2", got)
+	}
+	if got := binary.LittleEndian.Uint32(raw[tailStart+8 : tailStart+12]); got != 1080 {
+		t.Fatalf("NOTI 2 PvPRP=%d want 1080", got)
+	}
+	if got := binary.LittleEndian.Uint32(raw[tailStart+12 : tailStart+16]); got != protocol.PvPWarmUpGames {
+		t.Fatalf("NOTI 2 PvPPlayCount=%d want %d", got, protocol.PvPWarmUpGames)
 	}
 }
 

@@ -18,6 +18,12 @@ var durabilityEventSeq atomic.Uint64
 // skips slots with zero max durability (title=13, accessories=19..23, earring=25, creature=26).
 const wornRepairSkipMask uint32 = 0x06f82000
 
+// isFreeRepairCouponTemplate identifies Event 615/standard free equipment repair coupons.
+// 50061240: [free repair equipment], 50061269: [repair coupon] (Delilah's Free Repair Coupon).
+func isFreeRepairCouponTemplate(tpl uint32) bool {
+	return tpl == 50061240 || tpl == 50061269
+}
+
 func (w *worldSession) resolveEquipmentMaxDurability(cat *npcShopCatalog, tpl uint32) uint16 {
 	if tpl == 0 {
 		return 0
@@ -153,10 +159,14 @@ func (w *worldSession) handleRepairEquipment(ctx context.Context, wear *inventor
 	eventKey := fmt.Sprintf("npc_repair/%d/%d/%d/%x", w.role.ID, now.UnixNano(), seq, sha256.Sum256(rawFrame))
 
 	var (
-		refuseCode uint16
-		afterGold  uint32
-		totalCost  uint64
-		repaired   int
+		refuseCode         uint16
+		afterGold          uint32
+		totalCost          uint64
+		repaired           int
+		usedCoupon         bool
+		consumedCouponSlot uint16
+		freeTicketRem      uint16
+		afterBag           inventory.Bag
 	)
 	saved, applied, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-npc-repair-v1", func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
 		bag, berr := inventory.ReadBag(current.State)
@@ -164,9 +174,40 @@ func (w *worldSession) handleRepairEquipment(ctx context.Context, wear *inventor
 			refuseCode = 4
 			return nil, nil, berr
 		}
-		if req.UseFreeTicket != 0 || (req.UseRepairPass != 0 && !vipFreeRepair) {
+		if req.UseRepairPass != 0 && !vipFreeRepair {
 			refuseCode = 4
 			return nil, nil, fmt.Errorf("free repair ticket/pass not active")
+		}
+		if req.UseFreeTicket != 0 {
+			couponIdx := -1
+			for i := range bag.Items {
+				if isFreeRepairCouponTemplate(bag.Items[i].Template) && bag.Items[i].Amount > 0 {
+					couponIdx = i
+					break
+				}
+			}
+			if couponIdx < 0 {
+				refuseCode = 4
+				return nil, nil, fmt.Errorf("free repair ticket/pass not active")
+			}
+			consumedCouponSlot = bag.Items[couponIdx].Slot
+			bag.Items = append([]inventory.BagItem(nil), bag.Items...)
+			if bag.Items[couponIdx].Amount > 1 {
+				bag.Items[couponIdx].Amount--
+			} else {
+				bag.Items = append(bag.Items[:couponIdx], bag.Items[couponIdx+1:]...)
+			}
+			var rem uint64
+			for _, it := range bag.Items {
+				if isFreeRepairCouponTemplate(it.Template) {
+					rem += uint64(it.Amount)
+				}
+			}
+			if rem > 0xffff {
+				rem = 0xffff
+			}
+			freeTicketRem = uint16(rem)
+			usedCoupon = true
 		}
 
 		totalCost = 0
@@ -230,7 +271,7 @@ func (w *worldSession) handleRepairEquipment(ctx context.Context, wear *inventor
 			}
 		}
 
-		if vipFreeRepair {
+		if vipFreeRepair || usedCoupon {
 			totalCost = 0
 		}
 		if uint64(bag.Gold) < totalCost {
@@ -239,6 +280,7 @@ func (w *worldSession) handleRepairEquipment(ctx context.Context, wear *inventor
 		}
 		bag.Gold -= uint32(totalCost)
 		afterGold = bag.Gold
+		afterBag = bag
 
 		updated, serr := inventory.SaveBag(current.State, bag)
 		if serr != nil {
@@ -267,7 +309,13 @@ func (w *worldSession) handleRepairEquipment(ctx context.Context, wear *inventor
 	saved.WireID = w.role.WireID
 	w.role = saved
 
-	return []outboundPacket{
-		{Name: "repair_equipment_ack", Kind: 1, ID: protocol.CmdRepairEquipment, Payload: protocol.RepairEquipmentSuccess(afterGold, req.Space, req.Slot, 0)},
-	}, 0, nil
+	plan := []outboundPacket{
+		{Name: "repair_equipment_ack", Kind: 1, ID: protocol.CmdRepairEquipment, Payload: protocol.RepairEquipmentSuccess(afterGold, req.Space, req.Slot, freeTicketRem)},
+	}
+	if usedCoupon {
+		if upd, uerr := protocol.US224InventoryUpdate([][protocol.CurrentItemRecordSize]byte{space0RowFromBag(afterBag, consumedCouponSlot)}); uerr == nil {
+			plan = append(plan, outboundPacket{Name: "repair_coupon_inventory_updated", Kind: 0, ID: 14, Payload: upd})
+		}
+	}
+	return plan, 0, nil
 }
