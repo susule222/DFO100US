@@ -163,7 +163,8 @@ func (w *worldSession) prepareSummerReward(role storage.Character, template uint
 		return nil, nil, err
 	}
 	slot := "[etc]"
-	if template == events.SummerDailyBox {
+	switch template {
+	case events.SummerDailyBox, 10323961, 10323962:
 		slot = "[booster]"
 	}
 	cat := catalog.LootCatalog{
@@ -194,7 +195,7 @@ func (w *worldSession) handleSummerAttendance(ctx context.Context, cmd uint16, r
 	switch {
 	case req.Args[0] == 1 && len(req.Args) == 1: // daily, 0x1406e1df1..0x1406e1e08
 		claim = (*events.SummerAttendanceState).ClaimDaily
-	case req.Args[0] == 2 && len(req.Args) == 2 && req.Args[1] < 4: // zero-based milestone, 0x1406e1f03..0x1406e1f29
+	case req.Args[0] == 2 && ((len(req.Args) == 2) || (len(req.Args) == 3 && req.Args[2] == 0)) && req.Args[1] < 4: // zero-based milestone (12B raw or 16B block-padded), 0x1406e1f03..0x1406e1f29
 		claim = func(s *events.SummerAttendanceState) uint32 { return s.ClaimMilestone(req.Args[1]) }
 	default:
 		return []outboundPacket{refused}, nil

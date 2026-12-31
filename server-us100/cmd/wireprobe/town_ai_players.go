@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"dfolan/internal/catalog"
+	"dfolan/internal/character"
 	"dfolan/internal/events"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/inventory"
@@ -339,6 +340,7 @@ type townAIManager struct {
 	titles           []uint32
 	eqCat            *inventory.EquipmentCatalog
 	profCat          catalog.Characters
+	learning         *character.LearningCatalog
 	channelCtx       [2]byte
 	nextArrivalMs    int64
 	playerDirX       int32
@@ -372,6 +374,19 @@ func (m *townAIManager) SetChannelContext(ctx [2]byte) {
 	if m != nil {
 		m.channelCtx = ctx
 	}
+}
+
+func (m *townAIManager) SetLearningCatalog(cat *character.LearningCatalog) {
+	if m != nil && cat != nil {
+		m.learning = cat
+	}
+}
+
+func (m *townAIManager) aiSkillTrees(ai *townAIPlayer) [2][]protocol.EntrySkill {
+	if m == nil || m.learning == nil || ai == nil {
+		return [2][]protocol.EntrySkill{}
+	}
+	return m.learning.BuildAISkillTrees(ai.Profession, ai.Advancement, ai.Awakening, ai.Level)
 }
 
 func (m *townAIManager) getNavGrid(town, area uint32, walkable [][4]int32) *townNavGrid {
@@ -572,7 +587,28 @@ func (m *townAIManager) spawnRandomAIWithLevelRange(town, area uint32, x, y uint
 		actorID++
 	}
 	prof := aiPlayableProfessions[m.rng.Intn(len(aiPlayableProfessions))]
-	level := byte(minLv + m.rng.Intn(maxLv-minLv+1))
+	var level byte
+	if maxLv == 100 && minLv < 100 {
+		roll := m.rng.Intn(100)
+		switch {
+		case roll < 55:
+			level = 100
+		case roll < 75:
+			lo := 95
+			if minLv > lo {
+				lo = minLv
+			}
+			level = byte(lo + m.rng.Intn(100-lo)) // 95..99
+		default:
+			hi := 94
+			if hi < minLv {
+				hi = minLv
+			}
+			level = byte(minLv + m.rng.Intn(hi-minLv+1))
+		}
+	} else {
+		level = byte(minLv + m.rng.Intn(maxLv-minLv+1))
+	}
 	adv, awaken := m.pickAdvancement(prof, level)
 	name := randomAIPlayerName(m.rng, m.usedNames)
 
@@ -1301,10 +1337,16 @@ func (m *townAIManager) aiInspectData(ai *townAIPlayer) (protocol.EntryAdditionB
 			BasePercent:    100,
 		}
 	}
+	honorLv := uint32(1)
+	if lv >= 100 {
+		honorLv = 5 + uint32(ai.ActorID%25)
+	} else if lv >= 90 {
+		honorLv = 1 + uint32(ai.ActorID%5)
+	}
 	block := protocol.EntryAdditionBlock{
 		Level:             uint32(lv),
 		Experience:        uint64(lv) * 10000,
-		HonorLevel:        1,
+		HonorLevel:        honorLv,
 		HasHonor:          true,
 		Value19:           ai.Fame,
 		SlotExpansionMask: slotMask,
@@ -1319,7 +1361,7 @@ func (m *townAIManager) AdditionPacket(ai *townAIPlayer, channelCtx [2]byte) (ou
 		return outboundPacket{}, fmt.Errorf("invalid town ai inspect target")
 	}
 	block, blob := m.aiInspectData(ai)
-	payload, err := protocol.UserInfoAdditionWithWornAndRunesUS224(ai.ActorID, block, blob, [2][]protocol.EntrySkill{}, ai.Worn, ai.EquippedRunes)
+	payload, err := protocol.UserInfoAdditionWithWornAndRunesUS224(ai.ActorID, block, blob, m.aiSkillTrees(ai), ai.Worn, ai.EquippedRunes)
 	if err != nil {
 		return outboundPacket{}, fmt.Errorf("town ai addition %d (%s): %w", ai.ActorID, ai.Name, err)
 	}
@@ -1339,7 +1381,7 @@ func (m *townAIManager) InspectMode3Packet(ai *townAIPlayer, channelCtx [2]byte)
 	}
 	block, blob := m.aiInspectData(ai)
 	clubName := protocol.SanitizeWireASCII(ai.Name+"Club", 31)
-	payload, err := protocol.UserInfoInspectMode3WithRunesUS224(ai.ActorID, block, blob, [2][]protocol.EntrySkill{}, ai.Worn, ai.EquippedRunes, clubName)
+	payload, err := protocol.UserInfoInspectMode3WithRunesUS224(ai.ActorID, block, blob, m.aiSkillTrees(ai), ai.Worn, ai.EquippedRunes, clubName)
 	if err != nil {
 		return outboundPacket{}, fmt.Errorf("town ai inspect mode 3 %d (%s): %w", ai.ActorID, ai.Name, err)
 	}

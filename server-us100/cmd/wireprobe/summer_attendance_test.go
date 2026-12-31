@@ -492,3 +492,171 @@ func TestSummerAttendanceContinuousSessionWithoutGMPolls(t *testing.T) {
 		t.Fatalf("expected zero packets once 1800s cap reached, got %d", ticksSent)
 	}
 }
+
+func TestSummerAttendancePaddedMilestoneAndRewardChain(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "summer-chain.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.DevelopmentAccount(ctx, "summer-chain")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seasonStart := time.Date(2026, 12, 1, 8, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	end := time.Date(2027, 6, 30, 8, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	pol := events.Neutral()
+	pol.SummerAttendance = events.SummerAttendancePolicy{
+		Enabled:  true,
+		StartsAt: seasonStart.Format(time.RFC3339),
+		EndsAt:   end.Format(time.RFC3339),
+	}
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	seedState, _ := inventory.SaveBag(json.RawMessage(`{}`), inventory.Bag{Version: "ordinary-bag-v1"})
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID: account, Name: "SummerChain", ConfigVersion: checksum, State: seedState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boosters := &catalog.BoosterCatalog{
+		Boxes: map[uint32]catalog.BoosterBox{
+			10323961: {Mode: "sel", SelectNum: 1, Categories: map[uint32][]catalog.BoosterAward{0: {{Template: 10323963, Quantity: 1, StackableType: "[etc]"}, {Template: 10323964, Quantity: 1, StackableType: "[booster]"}}}},
+			10323962: {Mode: "sel", SelectNum: 1, Categories: map[uint32][]catalog.BoosterAward{0: {{Template: 10323965, Quantity: 1, StackableType: "[booster]"}, {Template: 10323966, Quantity: 1, StackableType: "[booster]"}}}},
+			10323963: {Mode: "bst", Groups: [][]catalog.BoosterAward{{{Template: 10323711, Quantity: 200, Weight: 1000}}}},
+			10323964: {Mode: "bst", Groups: [][]catalog.BoosterAward{{{Template: 10323884, Quantity: 400, Weight: 1000}}}},
+			10323965: {Mode: "bst", Groups: [][]catalog.BoosterAward{{{Template: 10323711, Quantity: 300, Weight: 1000}}}},
+			10323966: {Mode: "bst", Groups: [][]catalog.BoosterAward{{{Template: 10323884, Quantity: 600, Weight: 1000}}}},
+		},
+	}
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	lootSvc := &loot.Service{
+		Store:    store,
+		Boosters: boosters,
+		Catalog:  lootCat,
+		BagRules: inventory.BagRules{
+			Source: checksum, MissingStackLimit: 1000,
+			Slots:       map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+			SlotAliases: map[string]string{"[booster]": "[throw]", "[booster selection]": "[throw]", "[etc]": "[throw]"},
+		},
+	}
+	w := &worldSession{
+		account: account, role: role, eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot:       lootSvc,
+	}
+
+	// Pre-seed 16 cumulative days so all 4 milestones are claimable.
+	_, _, _, err = store.UpdateSummerAttendance(ctx, account, role.ID, checksum,
+		events.SummerSeasonKey(seasonStart), events.SummerAttendanceDay(seasonStart, seasonStart), "",
+		func(s *events.SummerAttendanceState, _ bool) (uint32, bool) {
+			s.TotalDays = 16
+			return 0, false
+		}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-zero trailing word in 16B milestone request must be refused.
+	if pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(612, 2, 0, 1), seasonStart); err != nil || pkts[0].Payload[0] != 0 {
+		t.Fatalf("expected non-zero padded milestone to be refused, got %+v err=%v", pkts, err)
+	}
+
+	// 2. All 4 block-cipher-padded 16B milestone claims succeed.
+	for idx := uint32(0); idx < 4; idx++ {
+		pkts, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEventCMD(612, 2, idx, 0), seasonStart)
+		if err != nil || len(pkts) < 3 || pkts[0].Payload[0] != 1 {
+			t.Fatalf("padded milestone %d failed: %+v err=%v", idx, pkts, err)
+		}
+	}
+
+	// Helper to locate a bag slot for template.
+	findSlot := func(cur storage.Character, tpl uint32) uint16 {
+		b, e := inventory.ReadBag(cur.State)
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, it := range b.Items {
+			if it.Template == tpl && it.Amount > 0 {
+				return it.Slot
+			}
+		}
+		return 0
+	}
+	countTpl := func(cur storage.Character, tpl uint32) uint32 {
+		b, e := inventory.ReadBag(cur.State)
+		if e != nil {
+			t.Fatal(e)
+		}
+		var n uint32
+		for _, it := range b.Items {
+			if it.Template == tpl {
+				n += it.Amount
+			}
+		}
+		return n
+	}
+	makeSel := func(slot uint16, choice uint32) []byte {
+		buf := make([]byte, 14)
+		binary.LittleEndian.PutUint16(buf[0:2], slot)
+		binary.LittleEndian.PutUint32(buf[2:6], 1)
+		binary.LittleEndian.PutUint32(buf[8:12], choice)
+		return buf
+	}
+	makeOpen := func(slot uint16) []byte {
+		buf := make([]byte, 8)
+		binary.LittleEndian.PutUint16(buf[0:2], slot)
+		binary.LittleEndian.PutUint32(buf[2:6], 1)
+		return buf
+	}
+
+	// 3. Open 10323961 -> choose 10323963 -> yields 200x 50061225 ([活动]时间引导石).
+	//    Open 10323961 -> choose 10323964 -> yields 400x 50052385 (音乐音符).
+	//    Open 10323962 -> choose 10323965 -> yields 300x 50061225.
+	//    Open 10323962 -> choose 10323966 -> yields 600x 50052385.
+	cur := w.role
+	for i, tc := range []struct {
+		box, sub, award, qty uint32
+	}{
+		{10323961, 10323963, 50061225, 200},
+		{10323961, 10323964, 50052385, 400},
+		{10323962, 10323965, 50061225, 300},
+		{10323962, 10323966, 50052385, 600},
+	} {
+		s := findSlot(cur, tc.box)
+		if s == 0 {
+			t.Fatalf("step %d: box %d not found in bag", i, tc.box)
+		}
+		var err error
+		cur, _, _, _, _, _, err = openBoosterBox(ctx, store, nil, lootSvc, account, cur, []byte{byte(i), 1}, makeSel(s, tc.sub), nil)
+		if err != nil {
+			t.Fatalf("step %d: open selection box %d->%d failed: %v", i, tc.box, tc.sub, err)
+		}
+		subSlot := findSlot(cur, tc.sub)
+		if subSlot == 0 || subSlot < 65 || subSlot > 120 {
+			t.Fatalf("step %d: sub-box %d expected in consumable tab [65..120], got slot %d", i, tc.sub, subSlot)
+		}
+		cur, _, _, _, _, _, err = openBoosterBox(ctx, store, nil, lootSvc, account, cur, []byte{byte(i), 2}, makeOpen(subSlot), nil)
+		if err != nil {
+			t.Fatalf("step %d: open sub-box %d failed: %v", i, tc.sub, err)
+		}
+	}
+	if got := countTpl(cur, 50061225); got != 500 {
+		t.Fatalf("expected 500x 50061225, got %d", got)
+	}
+	if got := countTpl(cur, 50052385); got != 1000 {
+		t.Fatalf("expected 1000x 50052385, got %d", got)
+	}
+}

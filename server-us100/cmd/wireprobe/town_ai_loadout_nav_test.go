@@ -854,3 +854,190 @@ func TestTownAIFullEnhancementsRealStatsFameAndLevelSync(t *testing.T) {
 		t.Fatal("expected rebuilt Lv.100 AI loadout to include Earring (slot 25)")
 	}
 }
+
+func TestTownAILv100FameTiersAndMagicSealUnsealed(t *testing.T) {
+	conf := filepath.Join("..", "..", "configs", "us100")
+	lootCat, err := catalog.LoadLoot(filepath.Join(conf, "loot.generated.json"))
+	if err != nil {
+		t.Fatalf("load loot: %v", err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog(filepath.Join(conf, "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatalf("load equipment: %v", err)
+	}
+	charsCat, err := catalog.LoadCharacters(filepath.Join(conf, "characters.generated.json"))
+	if err != nil {
+		t.Fatalf("load characters: %v", err)
+	}
+	msCat := loadMagicSealCatalog()
+	mgr := newTownAIManager(eqCat, charsCat, 20261231)
+
+	mythicSet := make(map[uint32]bool)
+	for _, pool := range aiMythicCoatsByArmor {
+		for _, id := range pool {
+			mythicSet[id] = true
+		}
+	}
+	for _, id := range aiMythicWrists {
+		mythicSet[id] = true
+	}
+	for _, id := range aiMythicEarrings {
+		mythicSet[id] = true
+	}
+
+	const nLv100 = 200
+	over10k := 0
+	over12k5 := 0
+	var minFame, maxFame uint32
+	for i := 0; i < nLv100; i++ {
+		ai := mgr.spawnRandomAIWithLevelRange(1, 0, 100, 100, 100, 100)
+		if i == 0 || ai.Fame < minFame {
+			minFame = ai.Fame
+		}
+		if ai.Fame > maxFame {
+			maxFame = ai.Fame
+		}
+		if ai.Fame >= 10000 {
+			over10k++
+		}
+		if ai.Fame >= 12500 {
+			over12k5++
+		}
+		mythics := 0
+		for _, w := range ai.Worn {
+			if mythicSet[w.Template] {
+				mythics++
+			}
+			if _, isMS := msCat.lookupItem(w.Template); isMS && (w.MagicSeal == nil || len(w.MagicSeal.Options) == 0) {
+				t.Fatalf("Lv.100 AI %s worn slot %d tmpl %d missing unsealed MagicSeal", ai.Name, w.Slot, w.Template)
+			}
+		}
+		if mythics > 1 {
+			t.Fatalf("Lv.100 AI %s equipped %d mythics (want <= 1)", ai.Name, mythics)
+		}
+	}
+	t.Logf("Lv.100 AI fame (%d samples): min=%d max=%d >=10000: %d/%d >=12500: %d/%d", nLv100, minFame, maxFame, over10k, nLv100, over12k5, nLv100)
+	if over10k*100 < nLv100*95 {
+		t.Fatalf("expected >=95%% Lv.100 AIs >=10000 fame, got %d/%d (min=%d max=%d)", over10k, nLv100, minFame, maxFame)
+	}
+	if over12k5*100 < nLv100*50 {
+		t.Fatalf("expected >=50%% Lv.100 AIs >=12500 fame, got %d/%d (min=%d max=%d)", over12k5, nLv100, minFame, maxFame)
+	}
+	if maxFame < 14500 {
+		t.Fatalf("expected top Lv.100 AI fame >=14500, got %d", maxFame)
+	}
+
+	// Verify Lv.40..90 AIs unseal every Magic Seal item (zero '?' icons).
+	sealedChecked := 0
+	for i := 0; i < 100; i++ {
+		ai := mgr.spawnRandomAIWithLevelRange(1, 0, 100, 100, 40, 90)
+		for _, w := range ai.Worn {
+			if _, isMS := msCat.lookupItem(w.Template); isMS {
+				sealedChecked++
+				if w.MagicSeal == nil || len(w.MagicSeal.Options) == 0 {
+					t.Fatalf("Lv.%d AI %s worn slot %d tmpl %d missing unsealed MagicSeal", ai.Level, ai.Name, w.Slot, w.Template)
+				}
+			}
+		}
+	}
+	t.Logf("MagicSeal auto-unsealed verified on %d worn items across 100 Lv.40..90 AIs", sealedChecked)
+}
+
+func TestTownAISkillTreesAndLinglongEmblems(t *testing.T) {
+	conf := filepath.Join("..", "..", "configs", "us100")
+	lootCat, err := catalog.LoadLoot(filepath.Join(conf, "loot.generated.json"))
+	if err != nil {
+		t.Fatalf("load loot: %v", err)
+	}
+	eqCat, err := inventory.LoadEquipmentCatalog(filepath.Join(conf, "equipment.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatalf("load equipment: %v", err)
+	}
+	charsCat, err := catalog.LoadCharacters(filepath.Join(conf, "characters.generated.json"))
+	if err != nil {
+		t.Fatalf("load characters: %v", err)
+	}
+	learning, err := character.LoadLearningCatalog(filepath.Join(conf, "skills.generated.json"), lootCat.Source.Checksum)
+	if err != nil {
+		t.Fatalf("load skills: %v", err)
+	}
+
+	mgr := newTownAIManager(eqCat, charsCat, 20261231)
+	mgr.SetLearningCatalog(learning)
+
+	cases := []struct {
+		label         string
+		prof, adv     byte
+		wantMastery   uint16
+		forbidMastery []uint16
+	}{
+		{"ElemBomber", 8, 1, 36, nil},
+		{"WeaponMaster", 0, 1, 94, nil},
+		{"SwordMaster", 11, 1, 22, nil},
+		{"Seraph", 14, 1, 18, []uint16{84, 85}},
+		{"DarkKnight", 9, 0, 0, nil},
+	}
+	for _, tc := range cases {
+		trees := learning.BuildAISkillTrees(tc.prof, tc.adv, 3, 100)
+		if len(trees[0]) == 0 || len(trees[1]) == 0 {
+			t.Fatalf("%s returned empty skill tree: %d / %d", tc.label, len(trees[0]), len(trees[1]))
+		}
+		have := make(map[uint16]byte, len(trees[0]))
+		for _, sk := range trees[0] {
+			have[sk.ID] = sk.Level
+		}
+		if tc.wantMastery != 0 && have[tc.wantMastery] == 0 {
+			t.Fatalf("%s missing own armor mastery skill %d (tree len=%d)", tc.label, tc.wantMastery, len(trees[0]))
+		}
+		for _, fid := range tc.forbidMastery {
+			if have[fid] != 0 {
+				t.Fatalf("%s unexpectedly included foreign armor mastery %d", tc.label, fid)
+			}
+		}
+		basicEq, worn, runes, fame := buildCompleteAILoadout(tc.prof, tc.adv, 100, nil)
+		if realFame := computeAIAdventurerFame(eqCat, worn, runes, 100); realFame > 0 {
+			fame = realFame
+		}
+		ai := &townAIPlayer{
+			ActorID:       20200 + uint16(tc.prof),
+			Name:          tc.label,
+			Profession:    tc.prof,
+			Advancement:   tc.adv,
+			Awakening:     3,
+			Level:         100,
+			Fame:          fame,
+			Equipment:     basicEq,
+			Worn:          worn,
+			EquippedRunes: runes,
+		}
+		m1, err := mgr.AdditionPacket(ai, [2]byte{1, 10})
+		if err != nil {
+			t.Fatalf("%s AdditionPacket: %v", tc.label, err)
+		}
+		m3, err := mgr.InspectMode3Packet(ai, [2]byte{1, 10})
+		if err != nil {
+			t.Fatalf("%s InspectMode3Packet: %v", tc.label, err)
+		}
+		if len(m1.Payload) < 200 || len(m3.Payload) < 200 {
+			t.Fatalf("%s serialized inspect packets unexpectedly short: m1=%d m3=%d", tc.label, len(m1.Payload), len(m3.Payload))
+		}
+		// Verify Linglong emblem present on Lv.100 avatars and Fame >= 10000.
+		sawLinglong := false
+		for _, w := range worn {
+			if w.Avatar {
+				for _, soc := range w.EmblemSockets {
+					if soc.Emblem >= 490706338 && soc.Emblem <= 490706369 {
+						sawLinglong = true
+					}
+				}
+			}
+		}
+		if !sawLinglong {
+			t.Fatalf("%s Lv.100 loadout did not equip any Linglong emblem", tc.label)
+		}
+		if fame < 10000 {
+			t.Fatalf("%s Lv.100 fame=%d want >=10000", tc.label, fame)
+		}
+		t.Logf("%s: skills=%d mastery=%d(lv=%d) fame=%d m1=%dB m3=%dB", tc.label, len(trees[0]), tc.wantMastery, have[tc.wantMastery], fame, len(m1.Payload), len(m3.Payload))
+	}
+}

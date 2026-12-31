@@ -2,9 +2,12 @@ package character
 
 import (
 	"dfolan/internal/catalog/pvf"
+	"dfolan/internal/game/protocol"
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 )
 
 // LearningCatalog retains current PVF fields and provenance. No foreign-job
@@ -326,4 +329,95 @@ func (d LearningDefinition) CostWithAwakening(level, advancement, awakening, tar
 func (d LearningDefinition) Cost(level, advancement, target int, known map[uint16]byte) (int, error) {
 	price, _, err := d.CostWithAwakening(level, advancement, 0, target, known)
 	return price, err
+}
+
+// BuildAISkillTrees builds authentic, subclass-filtered [active]+[passive] skill
+// trees for a Town/Party AI character (including Armor Mastery, Weapon Mastery,
+// Critical Hit, and 1A/2A/3A passives) so the client computes full real stats.
+func (c *LearningCatalog) BuildAISkillTrees(prof, adv, awk, level byte) [2][]protocol.EntrySkill {
+	var trees [2][]protocol.EntrySkill
+	if c == nil || level == 0 {
+		return trees
+	}
+	jobSkills := c.index[prof]
+	if len(jobSkills) == 0 {
+		return trees
+	}
+	ownGrants := advancementGrants.set[prof][adv]
+	foreignGrant := make(map[uint16]bool)
+	if byAdv := advancementGrants.byJobAdv[prof]; byAdv != nil {
+		for otherAdv, entries := range byAdv {
+			if otherAdv == adv {
+				continue
+			}
+			for _, g := range entries {
+				if ownGrants[g.ID] == "" {
+					foreignGrant[g.ID] = true
+				}
+			}
+		}
+	}
+
+	skills := make([]protocol.EntrySkill, 0, 64)
+	for id, d := range jobSkills {
+		if id == 504 || id == 505 {
+			continue
+		}
+		if d.IsTechnique() {
+			continue
+		}
+		if !d.ForAdvancementAwakening(int(adv), int(awk)) {
+			continue
+		}
+		if d.IsStealSkill(int(adv), int(awk)) {
+			continue
+		}
+		if foreignGrant[id] {
+			continue
+		}
+		if adv >= 1 && strings.Contains(strings.ToLower(d.Path), "armormastery") {
+			caps := d.Ints("[growtype maximum level]")
+			isOwnMastery := ownGrants[id] != "" || (len(caps) > int(adv) && caps[0] == 0 && caps[int(adv)] > 0)
+			if !isOwnMastery {
+				continue
+			}
+		}
+		need1 := d.rankNeed(1)
+		if int(level) < need1 {
+			continue
+		}
+		limit := 1
+		if maxLv := d.Ints("[maximum level]"); len(maxLv) == 1 && maxLv[0] > 0 {
+			limit = maxLv[0]
+		}
+		if gc := d.growCap(int(adv), int(awk)); gc > 0 && gc < limit {
+			limit = gc
+		}
+		rank := 1
+		if ar := d.autoGrantRank(int(level), int(adv), int(awk)); ar > 0 && len(d.Ints("[interval level]")) == 1 {
+			rank = int(ar)
+		} else {
+			step := 1
+			if s := d.Ints("[required level range]"); len(s) == 1 && s[0] > 0 {
+				step = s[0]
+			}
+			rank = 1 + (int(level)-need1)/step
+		}
+		if rank < 1 {
+			rank = 1
+		}
+		if rank > limit {
+			rank = limit
+		}
+		if rank > 255 {
+			rank = 255
+		}
+		skills = append(skills, protocol.EntrySkill{ID: id, Level: byte(rank)})
+	}
+	sort.Slice(skills, func(i, j int) bool {
+		return skills[i].ID < skills[j].ID
+	})
+	trees[0] = skills
+	trees[1] = skills
+	return trees
 }

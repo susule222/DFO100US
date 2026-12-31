@@ -7175,12 +7175,14 @@ static void uap_sync_dungeon_party(void *stage, void *cur_map, int is_new_run)
                             }
                         }
                     }
+                    int restored_passives = 0;
                     for (int k = 0; k < s->passive_count; k++) {
                         void *sk = fn_get_sk(ch, s->passive_skills[k], 1);
                         if (sk != NULL && fn_get_lv(sk, 1) <= 0) {
                             int lv0 = fn_get_lv(sk, 0);
                             if (lv0 > 0) {
                                 fn_set(sk, 1, lv0);
+                                restored_passives++;
                             }
                         }
                     }
@@ -7201,6 +7203,43 @@ static void uap_sync_dungeon_party(void *stage, void *cur_map, int is_new_run)
                         if (sk != NULL && fn_get_lv(sk, 1) <= 0) {
                             int lv0 = fn_get_lv(sk, 0);
                             fn_set(sk, 1, (lv0 > 0) ? lv0 : 1);
+                        }
+                    }
+                    if (restored_passives > 0) {
+                        // Re-run RebuildStats once restored tab-1 passives are populated so
+                        // Armor/Weapon Mastery, Crit, and subclass passives apply to live dungeon stats.
+                        ((uap_vtbl_rebuild_fn)vt[0x1BB0 / sizeof(void *)])(ch, 1);
+                        for (int k = 0; k < s->off_count; k++) {
+                            void *sk = fn_get_sk(ch, s->off_skills[k], 1);
+                            if (sk != NULL && fn_get_lv(sk, 1) <= 0) {
+                                int lv0 = fn_get_lv(sk, 0);
+                                fn_set(sk, 1, (lv0 > 0) ? lv0 : 1);
+                            }
+                        }
+                        for (int k = 0; k < s->passive_count; k++) {
+                            void *sk = fn_get_sk(ch, s->passive_skills[k], 1);
+                            if (sk != NULL && fn_get_lv(sk, 1) <= 0) {
+                                int lv0 = fn_get_lv(sk, 0);
+                                if (lv0 > 0) fn_set(sk, 1, lv0);
+                            }
+                        }
+                        for (int b = 0; b < s->buff_count; b++) {
+                            void *sk = fn_get_sk(ch, s->buffs[b].skill_id, 1);
+                            if (sk != NULL) {
+                                if (fn_get_lv(sk, 1) <= 0) {
+                                    int lv0 = fn_get_lv(sk, 0);
+                                    fn_set(sk, 1, (lv0 > 0) ? lv0 : 1);
+                                }
+                                fn_set_1b88(sk, 1);
+                            }
+                        }
+                        for (int e = 0; e < 3; e++) {
+                            if (extras[e] <= 0) continue;
+                            void *sk = fn_get_sk(ch, extras[e], 1);
+                            if (sk != NULL && fn_get_lv(sk, 1) <= 0) {
+                                int lv0 = fn_get_lv(sk, 0);
+                                fn_set(sk, 1, (lv0 > 0) ? lv0 : 1);
+                            }
                         }
                     }
                 }

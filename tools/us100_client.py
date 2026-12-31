@@ -157,6 +157,13 @@ def main():
             print(applied_msg, flush=True)
     except Exception as exc:
         print('warning: staged Seria event NPCs fix skipped: %s' % exc, flush=True)
+    try:
+        import fix_event612_summer_pvf as _fe612
+        applied_msg = _fe612.apply_staged_if_pending()
+        if applied_msg:
+            print(applied_msg, flush=True)
+    except Exception as exc:
+        print('warning: staged Event 612 Summer Attendance fix skipped: %s' % exc, flush=True)
     exe = preflight.client_exe()
     child_env = os.environ.copy()
     try:

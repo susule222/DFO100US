@@ -153,7 +153,7 @@ func stackableSlotType(src catalog.LootCatalog, tpl uint32) string {
 		return "[waste]"
 	}
 	switch tpl {
-	case 10307438, 50052385, 10327281, 10327282, 10327283, 10327286, 50061837, 590006231, 590006232,
+	case 10307438, 50052385, 50061225, 10327281, 10327282, 10327283, 10327286, 50061837, 590006231, 590006232,
 		10325889, 10325891, 10333179, 10330669, 10330670, 10330671, 10330672,
 		catalog.SpacetimeTicketBound, catalog.SpacetimeTicketAccount:
 		return "[material]"
@@ -635,6 +635,30 @@ func openBoosterBox(
 			}
 			for _, tpl := range order {
 				awards = append(awards, boosterAward{Template: tpl, Quantity: totals[tpl]})
+			}
+		}
+	}
+
+	// Event 612 (Summer Attendance) cumulative reward sub-boxes yield live
+	// spendable items instead of dead 2021 Blade/Himan tokens with no NPC shop.
+	// Sub-boxes 10323963..10323966 awarded by 10323961/10323962 are tagged as
+	// [booster] so they land in the consumable tab instead of [etc].
+	if !isChoice {
+		switch box {
+		case 10323963:
+			awards = []boosterAward{{Template: 50061225, Quantity: 200 * uint32(openCount), StackableType: "[material]"}}
+		case 10323965:
+			awards = []boosterAward{{Template: 50061225, Quantity: 300 * uint32(openCount), StackableType: "[material]"}}
+		case 10323964:
+			awards = []boosterAward{{Template: 50052385, Quantity: 400 * uint32(openCount), StackableType: "[material]"}}
+		case 10323966:
+			awards = []boosterAward{{Template: 50052385, Quantity: 600 * uint32(openCount), StackableType: "[material]"}}
+		}
+	}
+	if box == 10323961 || box == 10323962 {
+		for i := range awards {
+			if awards[i].Template >= 10323963 && awards[i].Template <= 10323966 {
+				awards[i].StackableType = "[booster]"
 			}
 		}
 	}

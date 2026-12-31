@@ -370,7 +370,7 @@ func (w *worldSession) syncAIPartyLevelPackets() []outboundPacket {
 			continue
 		}
 		diff := int(ai.Level) - int(w.level)
-		if diff < -8 || diff > 8 {
+		if diff < -8 || diff > 8 || (w.level == 100 && ai.Level < 100) {
 			ai.Level = w.level
 			mgr.rebuildAILoadoutForLevel(ai)
 			if payload, err := mgr.BasicPacket(ai, w.channelCtx); err == nil {
@@ -597,6 +597,13 @@ func (w *worldSession) handlePeerRequest(p []byte) ([]outboundPacket, error) {
 		if w.isArenaSession() {
 			st.mu.Unlock()
 			return out, nil
+		}
+		if w.level > 0 {
+			diff := int(ai.Level) - int(w.level)
+			if diff < -8 || diff > 8 || (w.level == 100 && ai.Level < 100) {
+				ai.Level = w.level
+				mgr.rebuildAILoadoutForLevel(ai)
+			}
 		}
 		addPkt, aerr := mgr.AdditionPacket(ai, w.channelCtx)
 		basicPayload, berr := mgr.BasicPacket(ai, w.channelCtx)

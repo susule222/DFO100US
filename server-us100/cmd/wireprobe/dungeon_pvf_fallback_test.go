@@ -860,6 +860,97 @@ func TestDungeon51HamelinQ3344MultiBossMazeEntryAndClear(t *testing.T) {
 	}
 }
 
+func TestMetroCenterQuest3973TimePlazaEntryAndClear(t *testing.T) {
+	pvfPath := discoverInnerPVF(filepath.Join("..", "..", "configs", "us100", "dungeons.generated.json"))
+	if pvfPath == "" {
+		t.Skip("local inner PVF archive not present; skipping Metro Center live PVF test")
+	}
+	w, _ := setupScenarioTestWorld(t, 93, nil, 0)
+	resolver := newPVFDungeonResolver(pvfPath)
+	if resolver == nil {
+		t.Fatalf("expected non-nil resolver for %s", pvfPath)
+	}
+
+	// Verify all 5 Metro Center dungeons' final quest mazes (before [Beast dungeon]) resolve cleanly.
+	cases := []struct {
+		dungeon uint32
+		quest   uint16
+	}{
+		{310, 3973},
+		{311, 7960},
+		{312, 4885},
+		{313, 7947},
+		{314, 7949},
+	}
+	for _, tc := range cases {
+		overlay, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, tc.dungeon, map[uint16]bool{tc.quest: true})
+		if err != nil {
+			t.Fatalf("ResolveForSelection(D%d, Q%d) failed: %v", tc.dungeon, tc.quest, err)
+		}
+		def := overlay.Dungeons[tc.dungeon]
+		chosen, err := dungeon.EntryMaze(def, func(q uint16) bool { return q == tc.quest })
+		if err != nil {
+			t.Fatalf("EntryMaze(D%d, Q%d) failed: %v", tc.dungeon, tc.quest, err)
+		}
+		if len(chosen.Pending) != 0 {
+			t.Fatalf("D%d Q%d maze %d still has pending: %v", tc.dungeon, tc.quest, chosen.Index, chosen.Pending)
+		}
+		if _, err := dungeon.Select(*overlay, protocol.DungeonSelection{ID: tc.dungeon}, 93, map[uint16]bool{tc.quest: true}); err != nil {
+			t.Fatalf("dungeon.Select(D%d, Q%d) failed: %v", tc.dungeon, tc.quest, err)
+		}
+	}
+
+	// Full run check for Dungeon 310 Q3973 (离别时刻): 76780 -> 76781 -> dummy boss 75100 death.
+	overlay310, err := resolver.ResolveForSelection(w.dungeons.Source, w.dungeons.Gates, 310, map[uint16]bool{3973: true})
+	if err != nil {
+		t.Fatalf("ResolveForSelection(D310, Q3973) failed: %v", err)
+	}
+	sess, err := dungeon.Select(*overlay310, protocol.DungeonSelection{ID: 310}, 93, map[uint16]bool{3973: true})
+	if err != nil {
+		t.Fatalf("dungeon.Select(D310, Q3973) failed: %v", err)
+	}
+	if sess.Maze.Index != 5 || sess.Room.Map != 76780 || sess.Maze.Boss != ([2]byte{1, 0}) {
+		t.Fatalf("unexpected D310 Q3973 session: maze=%d startMap=%d boss=%v", sess.Maze.Index, sess.Room.Map, sess.Maze.Boss)
+	}
+	sess.MarkLoaded()
+	if !sess.RoomCleared() {
+		t.Fatalf("expected start room 76780 auto-cleared (friendly Team 0 NPC only)")
+	}
+	sess, err = sess.Move(*overlay310, [2]byte{1, 0})
+	if err != nil {
+		t.Fatalf("Move(1,0) to 76781 failed: %v", err)
+	}
+	if sess.Room.Map != 76781 {
+		t.Fatalf("expected boss map 76781, got %d", sess.Room.Map)
+	}
+	sess.MarkLoaded()
+	var dummyBoss uint16
+	for _, m := range sess.Monsters {
+		if m.Template == 75100 {
+			dummyBoss = m.Entity
+			break
+		}
+	}
+	if dummyBoss == 0 {
+		t.Fatalf("dummy boss 75100 missing in map 76781 monsters: %+v", sess.Monsters)
+	}
+	if _, err := sess.ConfirmDeath(uint32(dummyBoss), 65535, 10); err != nil {
+		t.Fatalf("ConfirmDeath dummy boss 75100 failed: %v", err)
+	}
+	if !sess.Completed() {
+		t.Fatalf("expected D310 Q3973 completed after dummy boss 75100 death")
+	}
+	var saw76781 bool
+	for _, mid := range sess.ClearedMaps() {
+		if mid == 76781 {
+			saw76781 = true
+		}
+	}
+	if !saw76781 {
+		t.Fatalf("expected 76781 in ClearedMaps: %v", sess.ClearedMaps())
+	}
+}
+
 func TestMoveDungeonRoomLayeredFlashbackReturnEmitsLayerMode2Revisit(t *testing.T) {
 	w, _ := setupScenarioTestWorld(t, 60, nil, 0)
 	dcat := catalog.DungeonCatalog{

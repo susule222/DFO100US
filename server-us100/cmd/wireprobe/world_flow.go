@@ -403,6 +403,9 @@ func (w *worldSession) ensureTownAILocked() *townAIManager {
 	st := w.aiState()
 	if st.townAI != nil {
 		st.townAI.SetChannelContext(w.channelCtx)
+		if w != nil && w.characters != nil && w.characters.Learning != nil {
+			st.townAI.SetLearningCatalog(w.characters.Learning)
+		}
 		return st.townAI
 	}
 	var eqCat *inventory.EquipmentCatalog
@@ -411,6 +414,9 @@ func (w *worldSession) ensureTownAILocked() *townAIManager {
 	}
 	st.townAI = newTownAIManager(eqCat, w.professions, time.Now().UnixNano())
 	st.townAI.SetChannelContext(w.channelCtx)
+	if w != nil && w.characters != nil && w.characters.Learning != nil {
+		st.townAI.SetLearningCatalog(w.characters.Learning)
+	}
 	return st.townAI
 }
 

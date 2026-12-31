@@ -313,7 +313,7 @@ func buildActiveEventsPayload(pol events.Policy, now time.Time, checkedLegacy ..
 		// calendar title and link ("summer attendance window" from
 		// ui/event/informationbuttoninfo.evn) so clicking the calendar bar opens
 		// the localized Summer Attendance UI instead of an empty EventDesignWindow.
-		entry := makeEntry(protocol.EventIDSummerAttendance, 3, "Summer Attendance", "Daily Playtime",
+		entry := makeEntry(protocol.EventIDSummerAttendance, 3, "", "Daily Playtime",
 			"Summer Attendance", "Play for 30 minutes to claim a daily gift.",
 			"Eligible dungeon clears add 1 minute.", "Up to 4 days per week; milestones at 4/8/12/16 days.")
 		entry.StartTime, entry.EndTime = int32(start.Unix()), int32(end.Unix())

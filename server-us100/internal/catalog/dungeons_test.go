@@ -324,3 +324,48 @@ func TestParseDungeonPoongjinTrainingRoom(t *testing.T) {
 		t.Fatal("expected error for non-integer [basis level]")
 	}
 }
+
+func TestParseDungeonStopsMazeInfoBeforeBeastDungeon(t *testing.T) {
+	rec := makeDungeonScriptRecord(
+		"[minimum required level]", 87,
+		"[basis level]", 87,
+		"[maze info]",
+		"[quest connection]", 0, 3973, -1,
+		"[size]", 2, 1,
+		"[map specification]",
+		"map", 0, 0, 76780,
+		"boss", 1, 0, 76781,
+		"[/map specification]",
+		"[start map]", 0, 0, "[/start map]",
+		"[boss map]", 1, 0, "[/boss map]",
+		"[escape hell]", 1,
+		"[Beast dungeon]",
+		"[size]", 5, 3,
+		"[map specification]",
+		"map", 0, 0, 59453,
+		"Beast", 3, 0, 59456,
+		"[/map specification]",
+		"[start map]", 0, 0, "[/start map]",
+		"[boss map]", -1, -1, "[/boss map]",
+	)
+	def, err := ParseDungeon(310, rec)
+	if err != nil {
+		t.Fatalf("ParseDungeon(310) unexpected error: %v", err)
+	}
+	if len(def.Mazes) != 1 {
+		t.Fatalf("expected 1 maze, got %d", len(def.Mazes))
+	}
+	m := def.Mazes[0]
+	if len(m.Pending) != 0 {
+		t.Fatalf("expected no pending issues, got %v", m.Pending)
+	}
+	if m.Quest != 3973 || m.Size != ([2]byte{2, 1}) || m.Start != ([2]byte{0, 0}) || m.Boss != ([2]byte{1, 0}) {
+		t.Fatalf("unexpected maze metadata: %+v", m)
+	}
+	if len(m.Rooms) != 2 || m.Rooms[0].Map != 76780 || m.Rooms[1].Map != 76781 || !m.Rooms[1].Boss {
+		t.Fatalf("unexpected rooms: %+v", m.Rooms)
+	}
+	if !def.MazeEscapesHell(0) {
+		t.Fatalf("expected MazeEscapesHell(0) == true")
+	}
+}

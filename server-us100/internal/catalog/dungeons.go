@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 )
 
 const PoongjinTrainingRoomID uint32 = 5000
@@ -191,6 +192,17 @@ func (d DungeonDefinition) DefaultHellPartyCost() uint32 {
 	return uint32(cost)
 }
 
+func isMazeBlockBoundary(tok pvf.Token) bool {
+	if tok.Type != 3 {
+		return false
+	}
+	switch strings.ToLower(tok.Text) {
+	case "[maze info]", "[/maze info]", "[beast dungeon]":
+		return true
+	}
+	return false
+}
+
 func (d DungeonDefinition) mazeCells(mazeIndex byte) []pvf.Token {
 	cells := d.Script.Cells
 	var idx int
@@ -200,7 +212,7 @@ func (d DungeonDefinition) mazeCells(mazeIndex byte) []pvf.Token {
 		}
 		start := i + 1
 		i++
-		for i < len(cells) && !(cells[i].Type == 3 && cells[i].Text == "[maze info]") {
+		for i < len(cells) && !isMazeBlockBoundary(cells[i]) {
 			i++
 		}
 		if idx == int(mazeIndex) {
@@ -432,7 +444,7 @@ func ParseDungeon(id uint32, s ScriptRecord) (DungeonDefinition, error) {
 		}
 		start := i + 1
 		i++
-		for i < len(s.Cells) && !(s.Cells[i].Type == 3 && s.Cells[i].Text == "[maze info]") {
+		for i < len(s.Cells) && !isMazeBlockBoundary(s.Cells[i]) {
 			i++
 		}
 		c := s.Cells[start:i]
