@@ -1046,6 +1046,18 @@ func applyArenaRPDelta(cur uint32, delta int) uint32 {
 	return uint32(next)
 }
 
+func isBlankOrGarbledRoomName(name string) bool {
+	if name == "" {
+		return true
+	}
+	for _, r := range name {
+		if r != '?' {
+			return false
+		}
+	}
+	return true
+}
+
 func (w *worldSession) handleMakePvPRoom(p []byte) ([]outboundPacket, error) {
 	return w.handleMakePvPRoomWithAck(protocol.CmdMakePvPRoom, p)
 }
@@ -1083,8 +1095,12 @@ func (w *worldSession) handleMakePvPRoomWithAck(ackID uint16, p []byte) ([]outbo
 		mapIdx = pickRandomPvPMapIndex(w.arenaState())
 	}
 	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		name = "Arena Room"
+	if isBlankOrGarbledRoomName(name) {
+		if mode == protocol.PvPModePractice {
+			name = "Practice"
+		} else {
+			name = "Arena Room"
+		}
 	}
 	diff := req.ArcadeDifficulty
 	if mode == protocol.PvPModeArcadeAI && diff == 0 {
@@ -1684,7 +1700,18 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 	case protocol.CmdSetPvPMapIndex:
 		if r := w.arenaState().Room; r != nil {
 			if len(p) >= 2 {
-				r.MapIndex = protocol.SanitizePvPMapIndex(binary.LittleEndian.Uint16(p[:2]))
+				rawIdx := binary.LittleEndian.Uint16(p[:2])
+				sanitized := protocol.SanitizePvPMapIndex(rawIdx)
+				if r.GameMode == protocol.PvPModePractice && sanitized == 0 && rawIdx >= protocol.MaxPvPMapIndex {
+					sanitized = protocol.PracticeDefaultPvPMapIndex
+				}
+				r.MapIndex = sanitized
+			}
+			if r.GameMode == protocol.PvPModePractice {
+				// Practice Start transitions PvPStage to State 10 purely client-side,
+				// leaving r.State == 0. Emitting NOTI 42 (state=1) here triggers an
+				// unsolicited CMD 53 (ready=0) and/or kicks the player back to State 1.
+				return nil, nil
 			}
 			return []outboundPacket{
 				{Name: "pvp_map_state_noti", Kind: 0, ID: protocol.NotiPvPRoomState, Payload: protocol.EncodePvPRoomStateNoti(r.RoomID, wireRoomState(r), 0, protocol.SanitizePvPMapIndex(r.MapIndex), r.GameMode, arcadeExtraOfRoom(r))},
@@ -1914,6 +1941,9 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 		}
 		deltas := make(map[uint16]uint32)
 		r := w.arenaState().Room
+		if r != nil && r.GameMode == protocol.PvPModePractice {
+			return nil, nil
+		}
 		for _, stat := range stats {
 			if stat.Value == 0 {
 				continue
@@ -1935,6 +1965,23 @@ func (w *worldSession) handlePvPSimpleAckWithFrame(cmdID uint16, rawFrame, p []b
 
 	case protocol.CmdCheckPvPPrivateChar:
 		return []outboundPacket{{Name: "pvp_check_private_char_ack", Kind: 1, ID: cmdID, Payload: []byte{1, 0}}}, nil
+
+	case protocol.CmdPvPRequestFight:
+		out := []outboundPacket{
+			{Name: "pvp_request_fight_ack", Kind: 1, ID: cmdID, Payload: []byte{1}},
+		}
+		if r := w.arenaState().Room; r != nil && r.GameMode != protocol.PvPModePractice {
+			r.State = 1
+			r.StartedAt = time.Now()
+			r.ReportedDamage = 0
+			out = append(out, outboundPacket{
+				Name:    "pvp_request_fight_start_noti",
+				Kind:    0,
+				ID:      protocol.NotiStartPvP,
+				Payload: protocol.EncodeStartPvPNoti(byte(protocol.SanitizePvPMapIndex(r.MapIndex)), r.GameMode),
+			})
+		}
+		return out, nil
 
 	case protocol.CmdPvPRoomForSimulation:
 		return w.handleMakePvPRoomWithAck(cmdID, p)

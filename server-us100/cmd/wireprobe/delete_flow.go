@@ -346,7 +346,11 @@ func deleteInventoryItemsDetailed(
 	if req.Space == 0 {
 		prevBag, _ := inventory.ReadBag(role.State)
 		touched := append(touched2A, space2ADeltaTemplates(prevBag, bag)...)
-		if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, touched...); djErr == nil {
+		var acctSpace2A map[uint32]uint32
+		if store != nil && account != 0 {
+			acctSpace2A, _ = store.AccountSpace2A(account)
+		}
+		if djUpd, djErr := danjiSpaceUpdatePayloadForWithAccount(bag, acctSpace2A, touched...); djErr == nil {
 			plan = append(plan, outboundPacket{"delete_space2a_updated", 0, 14, djUpd})
 		}
 	}

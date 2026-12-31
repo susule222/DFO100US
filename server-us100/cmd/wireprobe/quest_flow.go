@@ -116,7 +116,7 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 		}
 		changed2A := space2ADeltaTemplates(prevBag, bag)
 		if len(touched2A) > 0 || len(changed2A) > 0 {
-			if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, append(changed2A, touched2A...)...); djErr == nil {
+			if djUpd, djErr := w.space2AUpdatePayload(bag, append(changed2A, touched2A...)...); djErr == nil {
 				plan = append(plan, outboundPacket{"quest_space2a_updated", 0, 14, djUpd})
 			}
 		}

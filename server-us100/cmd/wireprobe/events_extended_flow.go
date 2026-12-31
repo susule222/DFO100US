@@ -1009,9 +1009,15 @@ func ev599StatusPacket(ext extendedEventState, now time.Time) outboundPacket {
 func ev615StatusPacket(ext extendedEventState) outboundPacket {
 	mask := ext.Ev615JarDrawnMask
 	mask[0] = 0 // Jar 0 (阿琳) is unlimited and must never mark items sold out.
+	// Crash guard for 2022/0929_aradwanderingwithdanjin/shop.xui:
+	// The 2022 XUI removed countReward_0..4 so m_countRewards ([rbx+0x540]) is empty (len 0).
+	// In JarShopUI::Refresh (0x1405F21E3 -> 0x1404DD680), any claimed bit set in NOTI 2151
+	// milestoneMask with totalDraws >= threshold makes 0x1404DD680 return >= 1, indexing
+	// m_countRewards[0] at 0x1405F2215 and aborting at 0x1405F2379 -> 0x143919AA0 (0xC0000005).
+	// Server-side ext.Ev615MilestoneMask remains persisted for idempotent auto-delivery.
 	return outboundPacket{
 		"event_615_jar_shop_status", 0, protocol.NotiEv615JarShop,
-		protocol.Ev615JarShopStatus(mask, ext.Ev615FreeUsed, ext.Ev615TotalDraws, ext.Ev615MilestoneMask),
+		protocol.Ev615JarShopStatus(mask, ext.Ev615FreeUsed, ext.Ev615TotalDraws, 0),
 	}
 }
 
@@ -1816,7 +1822,7 @@ func (w *worldSession) handleExtendedEventCommand(
 				if count == 0 {
 					count = remaining
 					if b, err := inventory.ReadBag(w.role.State); err == nil {
-						owned := bagTemplateTotal(b, ev519MaterialItem)
+						owned := w.space2ATemplateTotal(b, ev519MaterialItem)
 						if owned > 0 && owned < count {
 							count = owned
 						}

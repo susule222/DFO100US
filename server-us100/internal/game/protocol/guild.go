@@ -308,6 +308,16 @@ func EncodeCallGuildInviteNoti(guildID uint32, guildName, callerName, promoteMsg
 	return p
 }
 
+// EncodeReplyGuildInviteToCallerNoti encodes NOTI 148 (0x143525a90): u8 accepted + str targetName (<=0x31).
+func EncodeReplyGuildInviteToCallerNoti(accepted byte, targetName string) []byte {
+	return appendGuildString([]byte{accepted}, targetName, 0x31)
+}
+
+// EncodeGuildMasterDelegateNoti encodes NOTI 149 (0x143520f40): str newMasterName (<=0x31).
+func EncodeGuildMasterDelegateNoti(newMasterName string) []byte {
+	return appendGuildString(nil, newMasterName, 0x31)
+}
+
 // EncodeGuildMemberMemoNoti encodes NOTI 197 (0x143521260).
 func EncodeGuildMemberMemoNoti(charName, memo string) []byte {
 	return appendGuildString(appendGuildString(nil, charName, 0x3f), memo, 0x3f)
@@ -464,37 +474,131 @@ func EncodeSearchGuildListAck(totalCount uint32, page byte, rows []GuildSearchRo
 	return p
 }
 
+// EncodeRequestGuildEnterAck encodes ACK 75 (0x14348eb30):
+// u8 1 + u16 channelOrServerID + u32 guildID + str guildName (<=0x1e).
+func EncodeRequestGuildEnterAck(channelID uint16, guildID uint32, guildName string) []byte {
+	p := add16([]byte{1}, channelID)
+	p = add32(p, guildID)
+	return appendGuildString(p, guildName, 0x1e)
+}
+
+// EncodeSetSubGuildMasterAck encodes ACK 126 (0x1434c2f80):
+// u8 1 + u8 flag1 + u8 grade + str charName (<=0x1ff) + u8 gradeIdx.
+func EncodeSetSubGuildMasterAck(flag1, grade byte, charName string, gradeIdx byte) []byte {
+	p := []byte{1, flag1, grade}
+	p = appendGuildString(p, charName, 0x1ff)
+	return append(p, gradeIdx)
+}
+
+// GuildMileageHistoryRowWire packs into the 0x30-byte record consumed by ACK 739 (0x1434bfdc0 / 0x1429f0920).
+type GuildMileageHistoryRowWire struct {
+	Timestamp    uint32
+	CharName     string
+	Action       byte // 5=earn/donate, 7=buy, default 0x0b
+	ContentID    uint32
+	MileageDelta uint32
+}
+
+// EncodeGuildMileageHistoryAck encodes ACK 739 (0x1434bfdc0): u8 1 + u32 count + count * 0x30.
+func EncodeGuildMileageHistoryAck(rows []GuildMileageHistoryRowWire) []byte {
+	p := add32([]byte{1}, uint32(len(rows)))
+	for _, r := range rows {
+		var rec [0x30]byte
+		binary.LittleEndian.PutUint32(rec[0x00:0x04], r.Timestamp)
+		cn := strings.ReplaceAll(r.CharName, "\x00", "")
+		if len(cn) > 29 {
+			cn = cn[:29]
+		}
+		copy(rec[0x04:0x22], cn)
+		act := r.Action
+		if act == 0 {
+			act = 0x0b
+		}
+		rec[0x22] = act
+		binary.LittleEndian.PutUint32(rec[0x24:0x28], r.ContentID)
+		binary.LittleEndian.PutUint32(rec[0x28:0x2c], r.MileageDelta)
+		p = append(p, rec[:]...)
+	}
+	return p
+}
+
+// AccountGuildCharRowWire describes one character-guild binding in ACK 1446 (0x1412e012a).
+type AccountGuildCharRowWire struct {
+	GuildID  uint32
+	CharName string
+}
+
+// EncodeAccountGuildListAck encodes ACK 1446 (0x1412dfb30):
+// u8 1 + u8 guildCount + guildCount*{u32 id, u8 lv, u32 mark, u16 members, u32 joinMode, str name, str master, str promote}
+// + u8 charCount + charCount*{u32 guildID, str charName}.
+// Unlike ACK 1445, ACK 1446 does NOT include a trailing u32 score per guild row.
+func EncodeAccountGuildListAck(guilds []GuildSearchRowWire, chars []AccountGuildCharRowWire) []byte {
+	if len(guilds) > 255 {
+		guilds = guilds[:255]
+	}
+	if len(chars) > 255 {
+		chars = chars[:255]
+	}
+	p := []byte{1, byte(len(guilds))}
+	for _, r := range guilds {
+		p = add32(p, r.GuildID)
+		p = append(p, r.Level)
+		p = add32(p, r.Mark)
+		p = add16(p, r.MemberCount)
+		p = add32(p, r.JoinMode)
+		p = appendGuildString(p, r.Name, 0xff)
+		p = appendGuildString(p, r.MasterName, 0xff)
+		p = appendGuildString(p, r.PromoteMsg, 0xff)
+	}
+	p = append(p, byte(len(chars)))
+	for _, c := range chars {
+		p = add32(p, c.GuildID)
+		p = appendGuildString(p, c.CharName, 0xff)
+	}
+	return p
+}
+
 // GuildSearchDetailWire describes one guild returned by ACK 737 (0x1434c0150).
 type GuildSearchDetailWire struct {
-	GuildID     uint32
-	Name        string
-	Level       uint16
-	MasterName  string
-	MemberCount uint32
-	PromoteMsg  string
-	JoinMode    byte
-	Mark        uint32
-	Score       uint32
-	Exp         uint32
-	Fund        uint32
-	CreateUnix  uint32
+	GuildID        uint32
+	Name           string
+	MemberCount    uint16
+	PromoteMsg     string
+	WeeklyVisitors uint32
+	Tags           []byte
+	MasterName     string
+	Level          byte
+	Mark           uint32
+	CreateUnix     uint64
+	MaxMembers     uint32
+	ExtraRank      uint32
 }
 
 // EncodeGuildSearchForJoinAck encodes ACK 737 (0x1434c0150).
+// Binary-verified order from DFO_unpacked.exe (0x1434c0150):
+// u8 ok(1), u32 id, str name, u16 memberCount, str promoteMsg,
+// u32 weeklyVisitors, u8 tagCount + tagCount*u8, str masterName,
+// u8 level, u32 mark, u32 createUnixLo, u32 createUnixHi,
+// u32 maxMembers, u32 extraRank.
 func EncodeGuildSearchForJoinAck(g GuildSearchDetailWire) []byte {
 	p := add32([]byte{1}, g.GuildID)
 	p = appendGuildString(p, g.Name, 0xff)
-	p = add16(p, g.Level)
-	p = appendGuildString(p, g.MasterName, 0xff)
-	p = add32(p, g.MemberCount)
-	p = append(p, 0) // gradeCount
+	p = add16(p, g.MemberCount)
 	p = appendGuildString(p, g.PromoteMsg, 0xff)
-	p = append(p, g.JoinMode)
+	p = add32(p, g.WeeklyVisitors)
+	tags := g.Tags
+	if len(tags) > 255 {
+		tags = tags[:255]
+	}
+	p = append(p, byte(len(tags)))
+	p = append(p, tags...)
+	p = appendGuildString(p, g.MasterName, 0xff)
+	p = append(p, g.Level)
 	p = add32(p, g.Mark)
-	p = add32(p, g.Score)
-	p = add32(p, g.Exp)
-	p = add32(p, g.Fund)
-	return add32(p, g.CreateUnix)
+	p = add32(p, uint32(g.CreateUnix))
+	p = add32(p, uint32(g.CreateUnix>>32))
+	p = add32(p, g.MaxMembers)
+	return add32(p, g.ExtraRank)
 }
 
 // GuildRecommendRowWire describes one entry in ACK 754 (0x1434c0660).
@@ -617,9 +721,9 @@ func EncodeTodayAttendanceDetailAck(names []string) []byte {
 	return p
 }
 
-// EncodeBuyGuildContentsAck encodes ACK 753 (0x14349c9f0).
-func EncodeBuyGuildContentsAck(contentID byte, remainingMileage uint32) []byte {
-	return add32([]byte{1, contentID}, remainingMileage)
+// EncodeBuyGuildContentsAck encodes ACK 753 (0x14349c9f0): u8 1 + u8 flag + u32 contentID.
+func EncodeBuyGuildContentsAck(flag byte, contentID uint32) []byte {
+	return add32([]byte{1, flag}, contentID)
 }
 
 // GuildRankingEntryWire matches the 0x44-byte record consumed by ACK 1499 (0x14348f520 / 0x143f2b2e0).
@@ -732,20 +836,28 @@ type GuildCargoHistoryRowWire struct {
 	CharName  string
 }
 
-// EncodeGuildCargoHistoryAck encodes ACK 262 (0x1434aea50).
+// EncodeGuildCargoHistoryAck encodes ACK 262 (0x1434aea50 / UI renderer 0x144a3bbe0).
+// Binary-verified 0x39-byte record layout:
+//
+//	+0x00 u32 Timestamp
+//	+0x04 u8  Action (1=push, 2=pop, 3=move, 4=upgrade)
+//	+0x05 char[30] CharName (NUL-terminated, max 29 bytes)
+//	+0x23 u32 ItemID
+//	+0x27 u32 Amount
+//	+0x2b [14]byte sub-struct (zeroed)
 func EncodeGuildCargoHistoryAck(rows []GuildCargoHistoryRowWire) []byte {
 	p := add32([]byte{1}, uint32(len(rows)))
 	for _, r := range rows {
 		var rec [0x39]byte
-		rec[0] = r.Action
-		binary.LittleEndian.PutUint32(rec[1:5], r.ItemID)
-		binary.LittleEndian.PutUint32(rec[5:9], r.Amount)
-		binary.LittleEndian.PutUint32(rec[9:13], r.Timestamp)
+		binary.LittleEndian.PutUint32(rec[0x00:0x04], r.Timestamp)
+		rec[0x04] = r.Action
 		cn := strings.ReplaceAll(r.CharName, "\x00", "")
-		if len(cn) > 31 {
-			cn = cn[:31]
+		if len(cn) > 29 {
+			cn = cn[:29]
 		}
-		copy(rec[13:45], cn)
+		copy(rec[0x05:0x23], cn)
+		binary.LittleEndian.PutUint32(rec[0x23:0x27], r.ItemID)
+		binary.LittleEndian.PutUint32(rec[0x27:0x2b], r.Amount)
 		p = append(p, rec[:]...)
 	}
 	return p

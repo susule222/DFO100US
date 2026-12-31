@@ -90,4 +90,64 @@ func TestGuildStorageLifecycleAndPersistence(t *testing.T) {
 	if _, _, deleted, err := st2.LeaveGuild(ctx, 1, 10); err != nil || deleted {
 		t.Fatalf("LeaveGuild AI: deleted=%v err=%v", deleted, err)
 	}
+	// AI seed guild cannot be deleted
+	if err := st2.DeleteGuild(ctx, 1); !errors.Is(err, ErrGuildProtected) {
+		t.Fatalf("DeleteGuild AI expected ErrGuildProtected, got %v", err)
+	}
+
+	// Legacy English AI guild migration preserves real player members & mutable fund
+	legacy, _, _ := st2.GetGuild(ctx, 1)
+	legacy.Name = "AradVanguard"
+	legacy.PromoteMsg = "Active PvE guild | Lv.25 | Auto-join open"
+	legacy.Fund = 9999999
+	legacy.CreateUnix = 0
+	legacy.Members = append(legacy.Members, GuildMember{CharID: 77, AccountID: 7, Name: "RealPlayer", Level: 100, Grade: 3})
+	if err := st2.SaveGuild(ctx, legacy); err != nil {
+		t.Fatalf("SaveGuild legacy: %v", err)
+	}
+	if err := st2.EnsureDefaultAIGuilds(ctx); err != nil {
+		t.Fatalf("EnsureDefaultAIGuilds migrate: %v", err)
+	}
+	migrated, ok, _ := st2.GetGuild(ctx, 1)
+	if !ok || migrated.Name != "阿拉德先锋" || migrated.MasterName() != "先锋雷克斯" || migrated.Fund != 9999999 || migrated.CreateUnix == 0 {
+		t.Fatalf("legacy AI guild migration mismatch: %+v", migrated)
+	}
+	if _, m := migrated.FindMember(77); m == nil || m.Name != "RealPlayer" {
+		t.Fatalf("real player member lost during migration: %+v", migrated.Members)
+	}
+
+	// Equipment JSON preserved in cargo push/pop, Account guild details deduplicated, board posts persisted
+	g2, err := st2.CreateGuild(ctx, GuildMember{CharID: 20, AccountID: 9, Name: "Smith", Level: 100}, "ForgeGuild", "")
+	if err != nil {
+		t.Fatalf("CreateGuild ForgeGuild: %v", err)
+	}
+	eqRaw := []byte(`{"slot":10,"template":100100,"upgrade":12,"durability":35}`)
+	g2, eqSlot, err := st2.GuildCargoPushItem(ctx, g2.ID, "Smith", 100100, 1, 0, eqRaw)
+	if err != nil || eqSlot != 0 {
+		t.Fatalf("GuildCargoPushItem equip: slot=%d err=%v", eqSlot, err)
+	}
+	// Same template equipment must NOT stack into slot 0
+	g2, eqSlot2, err := st2.GuildCargoPushItem(ctx, g2.ID, "Smith", 100100, 1, 0, eqRaw)
+	if err != nil || eqSlot2 == eqSlot {
+		t.Fatalf("GuildCargoPushItem equip must not stack: slot1=%d slot2=%d err=%v", eqSlot, eqSlot2, err)
+	}
+	_, poppedEq, err := st2.GuildCargoPop(ctx, g2.ID, "Smith", eqSlot, 1)
+	if err != nil || string(poppedEq.EquipJSON) != string(eqRaw) {
+		t.Fatalf("GuildCargoPop equip mismatch: got=%s err=%v", string(poppedEq.EquipJSON), err)
+	}
+	gs, cs := st2.ListAccountGuildDetails(ctx, 9)
+	if len(gs) != 1 || len(cs) != 1 || cs[0].GuildID != g2.ID {
+		t.Fatalf("ListAccountGuildDetails mismatch: gs=%d cs=%+v", len(gs), cs)
+	}
+	g2, post, err := st2.AddGuildBoardPost(ctx, g2.ID, "Smith", "Notice", "Hello")
+	if err != nil || post.ID != 1 || len(g2.BoardPosts) != 1 {
+		t.Fatalf("AddGuildBoardPost failed: post=%+v err=%v", post, err)
+	}
+	if _, delOK, err := st2.DeleteGuildBoardPost(ctx, g2.ID, post.ID, "Other", false); err == nil || delOK {
+		t.Fatalf("DeleteGuildBoardPost non-author non-officer must fail")
+	}
+	g2, delOK, err := st2.DeleteGuildBoardPost(ctx, g2.ID, post.ID, "Smith", false)
+	if err != nil || !delOK || len(g2.BoardPosts) != 0 {
+		t.Fatalf("DeleteGuildBoardPost author failed: delOK=%v err=%v", delOK, err)
+	}
 }

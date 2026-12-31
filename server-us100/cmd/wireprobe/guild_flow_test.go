@@ -130,9 +130,38 @@ func TestGuildFlowEndToEnd(t *testing.T) {
 	}
 
 	// 3. Create Guild flow: CMD 156 -> CMD 731 -> CMD 733
-	pkts, _ = ws.handleGuildCommand(protocol.CmdCheckGuildNameDouble, guildTestString("AradVanguard"))
+	pkts, _ = ws.handleGuildCommand(protocol.CmdCheckGuildNameDouble, guildTestString("阿拉德先锋"))
 	if p, _ := findPkt(pkts, 1, protocol.CmdCheckGuildNameDouble); p.Payload[0] != 0 {
 		t.Fatalf("expected duplicate name rejected")
+	}
+	// Verify ACK 737 field order (binary-verified from DFO_unpacked.exe 0x1434c0150)
+	pkts, _ = ws.handleGuildCommand(protocol.CmdReqGuildSearchForJoin, guildTestString("阿拉德先锋"))
+	if p, ok := findPkt(pkts, 1, protocol.CmdReqGuildSearchForJoin); !ok || p.Payload[0] != 1 {
+		t.Fatalf("ACK 737 failed: ok=%v", ok)
+	} else {
+		rest := p.Payload[5:] // skip ok + u32 id
+		gName, rest, err := protocol.ReadGuildString(rest)
+		if err != nil || gName != "阿拉德先锋" {
+			t.Fatalf("ACK 737 name=%q err=%v", gName, err)
+		}
+		memCnt := binary.LittleEndian.Uint16(rest[:2])
+		promo, rest, err := protocol.ReadGuildString(rest[2:])
+		if err != nil || memCnt != 4 || promo != "活跃PVE公会 | Lv.25 | 自动加入" {
+			t.Fatalf("ACK 737 memCnt=%d promo=%q err=%v", memCnt, promo, err)
+		}
+		weekly := binary.LittleEndian.Uint32(rest[:4])
+		tagLen := int(rest[4])
+		master, rest, err := protocol.ReadGuildString(rest[5+tagLen:])
+		if err != nil || weekly < 4 || master != "先锋雷克斯" {
+			t.Fatalf("ACK 737 weekly=%d master=%q err=%v", weekly, master, err)
+		}
+		lv := rest[0]
+		createLo := binary.LittleEndian.Uint32(rest[5:9])
+		createHi := binary.LittleEndian.Uint32(rest[9:13])
+		maxMem := binary.LittleEndian.Uint32(rest[13:17])
+		if lv != 25 || createLo == 0 || createHi != 0 || maxMem != 100 {
+			t.Fatalf("ACK 737 tail mismatch: lv=%d createLo=%d createHi=%d maxMem=%d", lv, createLo, createHi, maxMem)
+		}
 	}
 	pkts, _ = ws.handleGuildCommand(protocol.CmdCheckGuildNameDouble, guildTestString("星辰公会"))
 	if p, _ := findPkt(pkts, 1, protocol.CmdCheckGuildNameDouble); p.Payload[0] != 1 {
@@ -235,7 +264,7 @@ func TestGuildFlowEndToEnd(t *testing.T) {
 	buyReq := make([]byte, 4)
 	binary.LittleEndian.PutUint32(buyReq, 13)
 	pkts, _ = ws.handleGuildCommand(protocol.CmdBuyGuildContents, buyReq)
-	if p, ok := findPkt(pkts, 1, protocol.CmdBuyGuildContents); !ok || p.Payload[0] != 1 || p.Payload[1] != 13 {
+	if p, ok := findPkt(pkts, 1, protocol.CmdBuyGuildContents); !ok || p.Payload[0] != 1 || p.Payload[1] != 1 || binary.LittleEndian.Uint32(p.Payload[2:6]) != 13 {
 		t.Fatalf("ACK 753 failed: %+v", p)
 	}
 	donReq := make([]byte, 4)
@@ -244,12 +273,46 @@ func TestGuildFlowEndToEnd(t *testing.T) {
 	if p, _ := findPkt(pkts, 1, protocol.CmdDonateGuildFund); p.Payload[0] != 1 {
 		t.Fatalf("ACK 346 failed")
 	}
+	// Level up MUST fail when EXP is insufficient
+	pkts, _ = ws.handleGuildCommand(protocol.CmdCallGuildLevelUp, nil)
+	if p, _ := findPkt(pkts, 1, protocol.CmdCallGuildLevelUp); p.Payload[0] != 0 {
+		t.Fatalf("expected ACK 73 rejected without enough EXP, got %x", p.Payload)
+	}
+	// Grant enough EXP & verify level up succeeds
+	if gg, _, ok, _ := ws.guildStore().GetGuildByChar(ctx, ws.role.ID); ok {
+		gg.Exp = gg.ExpMax()
+		_ = ws.guildStore().SaveGuild(ctx, gg)
+	}
 	pkts, _ = ws.handleGuildCommand(protocol.CmdCallGuildLevelUp, nil)
 	if p, _ := findPkt(pkts, 1, protocol.CmdCallGuildLevelUp); p.Payload[0] != 1 {
-		t.Fatalf("ACK 73 failed")
+		t.Fatalf("ACK 73 failed with enough EXP: %x", p.Payload)
 	}
 	if rew := ws.onGuildDungeonClear(ctx); len(rew) != 2 {
 		t.Fatalf("expected 2 guild dungeon reward packets, got %d", len(rew))
+	}
+	// Verify mileage history ACK 739 has recorded entries (buy + donate)
+	pkts, _ = ws.handleGuildCommand(protocol.CmdReqGuildMileageHistory, nil)
+	if p, ok := findPkt(pkts, 1, protocol.CmdReqGuildMileageHistory); !ok || p.Payload[0] != 1 || binary.LittleEndian.Uint32(p.Payload[1:5]) < 2 {
+		t.Fatalf("ACK 739 mileage history missing entries: %x", p.Payload)
+	}
+	// Verify buff dedupe/extend (buy Type=1 contentID=3 twice -> single entry)
+	buyBuff := make([]byte, 4)
+	binary.LittleEndian.PutUint32(buyBuff, 3)
+	_, _ = ws.handleGuildCommand(protocol.CmdBuyGuildContents, buyBuff)
+	_, _ = ws.handleGuildCommand(protocol.CmdBuyGuildContents, buyBuff)
+	if gg, _, ok, _ := ws.guildStore().GetGuildByChar(ctx, ws.role.ID); ok {
+		type1 := 0
+		for _, c := range gg.ActiveContents {
+			if c.Type == 1 {
+				type1++
+			}
+		}
+		if type1 != 1 {
+			t.Fatalf("expected guild EXP buff deduplicated to 1 entry, got %d", type1)
+		}
+	}
+	if pct := ws.guildStore().ActiveGuildExpBonusPct(ctx, ws.role.ID, time.Now()); pct != 10 {
+		t.Fatalf("expected active guild EXP buff pct=10, got %d", pct)
 	}
 
 	// 8. Guild Cargo push / move / upgrade / history / pop
@@ -299,15 +362,167 @@ func TestGuildFlowEndToEnd(t *testing.T) {
 		t.Fatalf("missing NOTI 151 on self leave")
 	}
 	joinReq := make([]byte, 4)
-	binary.LittleEndian.PutUint32(joinReq, 1) // AradVanguard AI guild
+	binary.LittleEndian.PutUint32(joinReq, 1) // 阿拉德先锋 AI guild
 	pkts, _ = ws.handleGuildCommand(protocol.CmdRequestJoinGuild, joinReq)
 	if _, ok := findPkt(pkts, 0, protocol.NotiGuildEnter); !ok {
 		t.Fatalf("expected immediate join to AI guild")
 	}
 	if _, _, ok, _ := ws.guildStore().GetGuildByChar(ctx, ws.role.ID); !ok {
-		t.Fatalf("expected character persisted in AradVanguard")
+		t.Fatalf("expected character persisted in 阿拉德先锋")
+	}
+	// Verify ACK 1446 uses dual-list format (guild count=1, char count=1)
+	pkts, _ = ws.handleGuildCommand(protocol.CmdRequestAccountGuildList, nil)
+	if p, ok := findPkt(pkts, 1, protocol.CmdRequestAccountGuildList); !ok || p.Payload[0] != 1 || p.Payload[1] != 1 {
+		t.Fatalf("ACK 1446 unexpected payload: %x", p.Payload)
+	}
+	// Verify Grade 4 newbie permissions are enforced against destructive actions
+	if p, _ := ws.handleGuildCommand(protocol.CmdBreakGuild, nil); p[0].Payload[0] != 0 {
+		t.Fatalf("newbie must not disband AI guild")
+	}
+	if p, _ := ws.handleGuildCommand(protocol.CmdChangeGuildName, guildTestString("Hijacked")); p[0].Payload[0] != 0 {
+		t.Fatalf("newbie must not rename guild")
+	}
+	if p, _ := ws.handleGuildCommand(protocol.CmdGuildMasterDelegate, guildTestString(ws.role.Name)); p[0].Payload[0] != 0 {
+		t.Fatalf("newbie must not delegate master")
+	}
+	kickMaster := append([]byte{2}, guildTestString("VanguardRex")...)
+	if p, _ := ws.handleGuildCommand(protocol.CmdGuildMemberSecede, kickMaster); p[0].Payload[0] != 0 {
+		t.Fatalf("newbie must not kick master")
 	}
 	_ = time.Now()
+}
+
+func TestGuildCargoEquipmentPreservationAndRollback(t *testing.T) {
+	ws, cleanup := newGuildTestSession(t, 500000)
+	defer cleanup()
+	ctx := context.Background()
+	_ = ws.guildEntryPackets()
+	// Give player a reinforced/amplified equipment item in slot 12
+	_, err := ws.mutateGuildBag(ctx, "test:seed-equip", func(bag *inventory.Bag) error {
+		bag.Equipment = append(bag.Equipment, inventory.BagEquipment{
+			Slot:            12,
+			Template:        100100,
+			Durability:      35,
+			Upgrade:         12,
+			SeparateUpgrade: 8,
+			AmplifyType:     2,
+			AmplifyValue:    77,
+			EnchantCard:     5555,
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed equip: %v", err)
+	}
+	_, _ = ws.handleGuildCommand(protocol.CmdCheckGuildNameDouble, guildTestString("EquipGuild"))
+	_, _ = ws.handleGuildCommand(protocol.CmdRequestGuildCreatePermit, append([]byte{1}, guildTestString("test")...))
+
+	// Push equipment from slot 12 (space 0) -> cargo slot 0
+	pushReq := make([]byte, 13)
+	pushReq[0] = 0
+	binary.LittleEndian.PutUint16(pushReq[1:3], 12)
+	binary.LittleEndian.PutUint32(pushReq[3:7], 100100)
+	binary.LittleEndian.PutUint32(pushReq[7:11], 1)
+	binary.LittleEndian.PutUint16(pushReq[11:13], 0)
+	pkts, _ := ws.handleGuildCommand(protocol.CmdGuildCargoPushItem, pushReq)
+	if p, ok := findPkt(pkts, 1, protocol.CmdGuildCargoPushItem); !ok || p.Payload[0] != 1 {
+		t.Fatalf("cargo push equip failed: %+v", pkts)
+	}
+	// Pop back into bag & verify all attributes preserved!
+	popReq := make([]byte, 11)
+	binary.LittleEndian.PutUint16(popReq[0:2], 0)
+	binary.LittleEndian.PutUint32(popReq[2:6], 100100)
+	binary.LittleEndian.PutUint32(popReq[6:10], 1)
+	popReq[10] = 0
+	pkts, _ = ws.handleGuildCommand(protocol.CmdGuildCargoPopItem, popReq)
+	if p, ok := findPkt(pkts, 1, protocol.CmdGuildCargoPopItem); !ok || p.Payload[0] != 1 {
+		t.Fatalf("cargo pop equip failed: %+v", pkts)
+	}
+	bag, _ := inventory.ReadBag(ws.role.State)
+	if len(bag.Equipment) != 1 || bag.Equipment[0].Upgrade != 12 || bag.Equipment[0].SeparateUpgrade != 8 || bag.Equipment[0].AmplifyValue != 77 || bag.Equipment[0].EnchantCard != 5555 {
+		t.Fatalf("equipment stats lost after cargo roundtrip: %+v", bag.Equipment)
+	}
+
+	// Fill cargo capacity to 8 slots, then attempt pushing one more -> must fail AND keep equipment in player bag!
+	g, _, _, _ := ws.guildStore().GetGuildByChar(ctx, ws.role.ID)
+	for sl := uint16(0); uint32(sl) < g.CargoCapacity; sl++ {
+		_, _, err := ws.guildStore().GuildCargoPush(ctx, g.ID, "HeroTester", 9000+uint32(sl), 1, sl)
+		if err != nil {
+			t.Fatalf("fill slot %d: %v", sl, err)
+		}
+	}
+	eqSlot := bag.Equipment[0].Slot
+	binary.LittleEndian.PutUint16(pushReq[1:3], eqSlot)
+	pkts, _ = ws.handleGuildCommand(protocol.CmdGuildCargoPushItem, pushReq)
+	if p, ok := findPkt(pkts, 1, protocol.CmdGuildCargoPushItem); !ok || p.Payload[0] != 0 {
+		t.Fatalf("expected cargo push full error, got %+v", pkts)
+	}
+	bag2, _ := inventory.ReadBag(ws.role.State)
+	if len(bag2.Equipment) != 1 || bag2.Equipment[0].Upgrade != 12 {
+		t.Fatalf("item was lost on full cargo push! bag.Equipment=%+v", bag2.Equipment)
+	}
+}
+
+func TestGuildInviteReplyNotifiesCaller(t *testing.T) {
+	wsCaller, cleanup1 := newGuildTestSession(t, 500000)
+	defer cleanup1()
+	ctx := context.Background()
+	st := wsCaller.guildStore()
+	hub := newWorldHub()
+	wsCaller.hub = hub
+	hub.Register(wsCaller)
+
+	acc2, err := st.RegisterAccount(ctx, "invitee", "secret123")
+	if err != nil {
+		t.Fatalf("RegisterAccount invitee: %v", err)
+	}
+	stateRaw, _ := json.Marshal(character.State{Level: 90})
+	stateRaw, _ = inventory.SaveBag(stateRaw, inventory.Bag{Version: "ordinary-bag-v1"})
+	role2, err := st.CreateCharacter(ctx, storage.Character{
+		AccountID:     acc2,
+		Name:          "InviteeOne",
+		Profession:    0,
+		ConfigVersion: wsCaller.role.ConfigVersion,
+		State:         stateRaw,
+	}, 10)
+	if err != nil {
+		t.Fatalf("CreateCharacter invitee: %v", err)
+	}
+	var pushed []outboundPacket
+	wsTarget := &worldSession{
+		account:    acc2,
+		role:       role2,
+		level:      90,
+		characters: wsCaller.characters,
+		loot:       wsCaller.loot,
+		hub:        hub,
+		channelCtx: [2]byte{1, 1},
+		pushPacket: func(kind byte, id uint16, payload []byte) error {
+			pushed = append(pushed, outboundPacket{Kind: kind, ID: id, Payload: append([]byte(nil), payload...)})
+			return nil
+		},
+	}
+	_ = wsTarget
+	// Create guild for caller
+	_, _ = wsCaller.handleGuildCommand(protocol.CmdCheckGuildNameDouble, guildTestString("CallerGuild"))
+	_, _ = wsCaller.handleGuildCommand(protocol.CmdRequestGuildCreatePermit, append([]byte{1}, guildTestString("hi")...))
+	g, _, _, _ := st.GetGuildByChar(ctx, wsCaller.role.ID)
+	hub.SetPendingGuildInvite(role2.ID, pendingGuildInvite{
+		GuildID:      g.ID,
+		CallerCharID: wsCaller.role.ID,
+		CallerName:   wsCaller.role.Name,
+	})
+	var callerPushed []outboundPacket
+	wsCaller.pushPacket = func(kind byte, id uint16, payload []byte) error {
+		callerPushed = append(callerPushed, outboundPacket{Kind: kind, ID: id, Payload: append([]byte(nil), payload...)})
+		return nil
+	}
+	// Decline invite -> caller should receive NOTI 148 with accepted=0
+	_, _ = wsTarget.handleGuildCommand(protocol.CmdReplyGuildInvite, []byte{0})
+	if p, ok := findPkt(callerPushed, 0, protocol.NotiReplyGuildInviteToCaller); !ok || p.Payload[0] != 0 {
+		t.Fatalf("expected caller NOTI 148 decline, got %+v", callerPushed)
+	}
+	_ = pushed
 }
 
 func TestGuildCommandsAlwaysRetainBody(t *testing.T) {

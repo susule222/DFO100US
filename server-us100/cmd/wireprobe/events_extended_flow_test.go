@@ -701,7 +701,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 	for _, p := range pkts615Draw5 {
 		if p.Kind == 0 && p.ID == protocol.NotiEv615JarShop && len(p.Payload) == 28 {
 			if binary.LittleEndian.Uint32(p.Payload[20:24]) == 5 &&
-				binary.LittleEndian.Uint32(p.Payload[24:28]) == 1 &&
+				binary.LittleEndian.Uint32(p.Payload[24:28]) == 0 &&
 				binary.LittleEndian.Uint32(p.Payload[8:12]) != 0 &&
 				binary.LittleEndian.Uint32(p.Payload[12:16]) != 0 {
 				draw5MSOK = true
@@ -709,9 +709,12 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		}
 	}
 	if !draw5MSOK {
-		t.Fatalf("expected draw #5 to auto-claim milestone 0 and report totalDraws=5/mask=1, got %+v", pkts615Draw5)
+		t.Fatalf("expected draw #5 to report totalDraws=5 and wire milestoneMask=0 (2022 shop.xui crash guard), got %+v", pkts615Draw5)
 	}
-	// Verify milestone 0 item (50061230) is in bag and subsequent [615, 2] claim is idempotent (cnt=0).
+	// Verify milestone 0 item (50061230) is in bag, server-side Ev615MilestoneMask==1, and subsequent [615, 2] claim is idempotent (cnt=0).
+	if stAfter5 := w.loadEventUIState(later); stAfter5.Ext.Ev615MilestoneMask != 1 {
+		t.Fatalf("expected persisted Ev615MilestoneMask=1 after 5th paid draw, got %d", stAfter5.Ext.Ev615MilestoneMask)
+	}
 	if bagAfter615, berr := inventory.ReadBag(w.role.State); berr != nil {
 		t.Fatal(berr)
 	} else {
@@ -738,7 +741,7 @@ func TestExtendedEventsBroadcastInitProgressionAndCommands(t *testing.T) {
 		}
 		if p.Kind == 0 && p.ID == protocol.NotiEv615JarShop && len(p.Payload) == 28 {
 			if binary.LittleEndian.Uint32(p.Payload[20:24]) == 5 &&
-				binary.LittleEndian.Uint32(p.Payload[24:28]) == 1 &&
+				binary.LittleEndian.Uint32(p.Payload[24:28]) == 0 &&
 				binary.LittleEndian.Uint32(p.Payload[8:12]) != 0 &&
 				binary.LittleEndian.Uint32(p.Payload[12:16]) != 0 {
 				msNotiOK = true
@@ -2679,5 +2682,245 @@ func TestNPCShopBuyWithEvent502Space2ACurrencies(t *testing.T) {
 	acctLim := w.loadNPCShopLimits("account")
 	if acctLim.currentCount(50009180, "weekly", w.activityDay(now), w.eventPolicy().WeeklyCycleKey(now)) != 1 {
 		t.Fatalf("expected weekly limit count 1 for 50009180, got %+v", acctLim.Weekly)
+	}
+}
+
+func TestEvent615JarShopUsesMigratedAccountSpace2ACoins(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := storage.Open(ctx, storage.Config{DBPath: filepath.Join(dir, "ev615_s2a.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.MigrateCharacterEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctID, err := store.DevelopmentAccount(ctx, "ev615-s2a-tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checksum = "53ed298dbd69f43e28cbe4b3fa09a4c77d02eaf31d579e27e9477663c924fe69"
+	initBag := inventory.Bag{
+		Version: "ordinary-bag-v1",
+		Space2A: map[uint32]uint32{
+			ev615CoinItem: 20, // slot 9: Danjin Coin
+			50009126:      5,  // slot 13: Event 502 Warm Greetings
+		},
+	}
+	initState, err := inventory.SaveBag(json.RawMessage(`{"level":100,"gold":50000}`), initBag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID: acctID, Name: "Ev615JarTester", ConfigVersion: checksum, State: initState,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.WireID = uint16(role.ID)
+
+	// Run exact login migration from main.go:5740.
+	migrated, _, merr := store.MigrateCharacterSpace2A(ctx, acctID, role.ID, extractLegacySpace2A)
+	if merr != nil {
+		t.Fatalf("MigrateCharacterSpace2A failed: %v", merr)
+	}
+	migrated.WireID = role.WireID
+	role = migrated
+
+	bagAfterMig, err := inventory.ReadBag(role.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bagAfterMig.Space2A[ev615CoinItem] != 0 || bagAfterMig.Space2A[50009126] != 0 {
+		t.Fatalf("expected migrated per-character Space2A to be cleared, got %+v", bagAfterMig.Space2A)
+	}
+	acct2A, err := store.AccountSpace2A(acctID)
+	if err != nil || acct2A[ev615CoinItem] != 20 || acct2A[50009126] != 5 {
+		t.Fatalf("expected AccountSpace2A {50061226:20, 50009126:5}, got %+v err=%v", acct2A, err)
+	}
+
+	pol := events.DefaultActive()
+	evPath := filepath.Join(dir, "events.json")
+	rawPol, _ := json.Marshal(pol)
+	if err := os.WriteFile(evPath, rawPol, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	lootCat := catalog.LootCatalog{Items: map[uint32]catalog.LootItem{}}
+	lootCat.Source.Checksum = checksum
+	w := &worldSession{
+		account:    acctID,
+		role:       role,
+		eventsPath: evPath,
+		characters: &character.Service{Store: store},
+		loot: &loot.Service{
+			Store:   store,
+			Catalog: lootCat,
+			BagRules: inventory.BagRules{
+				Source: checksum, MissingStackLimit: 1000,
+				Slots:       map[string][2]uint16{"[throw]": {65, 120}, "[material]": {121, 176}},
+				SlotAliases: map[string]string{"[booster]": "[throw]", "[etc]": "[throw]", "[expert town potion]": "[throw]"},
+			},
+		},
+	}
+
+	coinSlot, ok := inventory.AradAdventureSpace2ASlot(ev615CoinItem)
+	if !ok {
+		t.Fatalf("missing Space 0x2a slot for ev615CoinItem %d", ev615CoinItem)
+	}
+	ev502Slot, ok := inventory.AradAdventureSpace2ASlot(50009126)
+	if !ok {
+		t.Fatalf("missing Space 0x2a slot for 50009126")
+	}
+	makeEv615Open := func(jarIdx uint32) []byte {
+		p := make([]byte, 16)
+		binary.LittleEndian.PutUint32(p[0:4], uint32(protocol.EventIDJarShop))
+		binary.LittleEndian.PutUint32(p[4:8], 1)
+		binary.LittleEndian.PutUint32(p[8:12], jarIdx)
+		return p
+	}
+	findPkt := func(pkts []outboundPacket, name string) (outboundPacket, bool) {
+		for _, p := range pkts {
+			if p.Name == name {
+				return p, true
+			}
+		}
+		return outboundPacket{}, false
+	}
+	checkEv615Ack := func(label string, pkts []outboundPacket, wantJar uint32) {
+		t.Helper()
+		ack, ok := findPkt(pkts, "event_615_ack")
+		if !ok {
+			t.Fatalf("%s: expected event_615_ack, got %+v", label, pkts)
+		}
+		if len(ack.Payload) < 1+4+16 || ack.Payload[0] != 1 {
+			t.Fatalf("%s: bad event_615_ack payload %x", label, ack.Payload)
+		}
+		if gotSub := binary.LittleEndian.Uint32(ack.Payload[5:9]); gotSub != 1 {
+			t.Fatalf("%s: ack params[0]=%d want 1", label, gotSub)
+		}
+		if gotJar := binary.LittleEndian.Uint32(ack.Payload[9:13]); gotJar != wantJar {
+			t.Fatalf("%s: ack params[1]=%d want %d", label, gotJar, wantJar)
+		}
+		if gotTpl := binary.LittleEndian.Uint32(ack.Payload[13:17]); gotTpl == 0 {
+			t.Fatalf("%s: ack params[2] template is 0", label)
+		}
+		if gotCnt := binary.LittleEndian.Uint32(ack.Payload[17:21]); gotCnt == 0 {
+			t.Fatalf("%s: ack params[3] count is 0", label)
+		}
+	}
+
+	now := time.Date(2026, 12, 31, 14, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+
+	// 1. Free first draw on Jar 0 spends 0 coins.
+	pktsFree, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEv615Open(0), now)
+	if err != nil {
+		t.Fatalf("free jar 0 err: %v", err)
+	}
+	checkEv615Ack("free jar 0", pktsFree, 0)
+	if acct2A, _ = store.AccountSpace2A(acctID); acct2A[ev615CoinItem] != 20 {
+		t.Fatalf("free draw changed coins: got %d want 20", acct2A[ev615CoinItem])
+	}
+
+	// 2. Paid draw on Jar 0 costs 5 coins -> AccountSpace2A drops 20 -> 15 and NOTI 14 matches.
+	pktsPaid0, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEv615Open(0), now)
+	if err != nil {
+		t.Fatalf("paid jar 0 err: %v", err)
+	}
+	checkEv615Ack("paid jar 0", pktsPaid0, 0)
+	if acct2A, _ = store.AccountSpace2A(acctID); acct2A[ev615CoinItem] != 15 {
+		t.Fatalf("paid jar 0 coins = %d, want 15", acct2A[ev615CoinItem])
+	}
+	if s2aPkt, ok := findPkt(pktsPaid0, "event_space2a_material_consumed"); !ok {
+		t.Fatalf("paid jar 0 missing event_space2a_material_consumed, got %+v", pktsPaid0)
+	} else if row := compatDecodeSpace2ARows(t, s2aPkt.Payload)[coinSlot]; row != [2]uint32{ev615CoinItem, 15} {
+		t.Fatalf("paid jar 0 space2a slot %d = %+v, want {%d 15}", coinSlot, row, ev615CoinItem)
+	}
+
+	// 3. Paid draw on Jar 1 costs 4 coins -> AccountSpace2A drops 15 -> 11.
+	pktsPaid1, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEv615Open(1), now)
+	if err != nil {
+		t.Fatalf("paid jar 1 err: %v", err)
+	}
+	checkEv615Ack("paid jar 1", pktsPaid1, 1)
+	if acct2A, _ = store.AccountSpace2A(acctID); acct2A[ev615CoinItem] != 11 {
+		t.Fatalf("paid jar 1 coins = %d, want 11", acct2A[ev615CoinItem])
+	}
+
+	// 4. Granting 6 more coins merges with AccountSpace2A (11 + 6 = 17) in activity_reward_space2a.
+	pktsGrant, err := w.grantActivityReward(ctx, "test_ev615_grant_6", "us100-test-v1", 0, ev615CoinItem, 6, 0, w.activityDay(now), 0)
+	if err != nil {
+		t.Fatalf("grant 6 coins err: %v", err)
+	}
+	if s2aPkt, ok := findPkt(pktsGrant, "activity_reward_space2a"); !ok {
+		t.Fatalf("grant 6 coins missing activity_reward_space2a, got %+v", pktsGrant)
+	} else if row := compatDecodeSpace2ARows(t, s2aPkt.Payload)[coinSlot]; row != [2]uint32{ev615CoinItem, 17} {
+		t.Fatalf("grant 6 coins space2a slot %d = %+v, want {%d 17}", coinSlot, row, ev615CoinItem)
+	}
+
+	// 5. Simulate relogin migration of the newly granted 6 coins into AccountSpace2A (total 17),
+	// then spend down to 3 coins: Jar 0 (cost 5) returns event_615_no_coin without burning idempotency key.
+	migrated2, acct2A, err := store.MigrateCharacterSpace2A(ctx, acctID, w.role.ID, extractLegacySpace2A)
+	if err != nil {
+		t.Fatalf("relogin MigrateCharacterSpace2A failed: %v", err)
+	}
+	if acct2A[ev615CoinItem] != 17 {
+		t.Fatalf("after relogin migration coins = %d, want 17", acct2A[ev615CoinItem])
+	}
+	migrated2.WireID = w.role.WireID
+	w.role = migrated2
+	if _, err := store.UpdateAccountSpace2A(acctID, map[uint32]int64{ev615CoinItem: -14}); err != nil {
+		t.Fatal(err)
+	}
+	pktsNoCoin, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEv615Open(0), now)
+	if err != nil {
+		t.Fatalf("no-coin jar 0 err: %v", err)
+	}
+	if _, ok := findPkt(pktsNoCoin, "event_615_no_coin"); !ok {
+		t.Fatalf("expected event_615_no_coin with 3 coins, got %+v", pktsNoCoin)
+	}
+	if acct2A, _ = store.AccountSpace2A(acctID); acct2A[ev615CoinItem] != 3 {
+		t.Fatalf("no-coin draw mutated coins: got %d want 3", acct2A[ev615CoinItem])
+	}
+
+	// Grant 2 more coins (total 5) and retry Jar 0 -> succeeds and clears slot 9 to 0.
+	if _, err := store.UpdateAccountSpace2A(acctID, map[uint32]int64{ev615CoinItem: 2}); err != nil {
+		t.Fatal(err)
+	}
+	pktsRetry, err := w.handleEventCommand(ctx, protocol.CmdEventAction, makeEv615Open(0), now)
+	if err != nil {
+		t.Fatalf("retry jar 0 err: %v", err)
+	}
+	checkEv615Ack("retry jar 0", pktsRetry, 0)
+	if acct2A, _ = store.AccountSpace2A(acctID); acct2A[ev615CoinItem] != 0 {
+		t.Fatalf("retry jar 0 coins = %d, want 0", acct2A[ev615CoinItem])
+	}
+	if s2aPkt, ok := findPkt(pktsRetry, "event_space2a_material_consumed"); !ok {
+		t.Fatalf("retry jar 0 missing event_space2a_material_consumed, got %+v", pktsRetry)
+	} else if row := compatDecodeSpace2ARows(t, s2aPkt.Payload)[coinSlot]; row != [2]uint32{0xffffffff, 0} {
+		t.Fatalf("retry jar 0 expected cleared slot %d, got %+v", coinSlot, row)
+	}
+
+	// 6. NPC shop buy with migrated AccountSpace2A Event 502 currency (5 -> buy 1x 50009156 @ cost 3 -> 2).
+	buyPkt := make([]byte, 17)
+	binary.LittleEndian.PutUint32(buyPkt[0:4], 50009156)
+	binary.LittleEndian.PutUint32(buyPkt[4:8], 1)
+	binary.LittleEndian.PutUint32(buyPkt[8:12], 100000610)
+	binary.LittleEndian.PutUint32(buyPkt[12:16], 100001526)
+	pktsShop, code, err := w.handleNPCShopBuy(ctx, nil, []byte("buy-50009156-migrated"), buyPkt, now)
+	if err != nil || code != 0 {
+		t.Fatalf("migrated npc shop buy failed: code=%d err=%v", code, err)
+	}
+	if acct2A, _ = store.AccountSpace2A(acctID); acct2A[50009126] != 2 {
+		t.Fatalf("migrated AccountSpace2A[50009126] = %d, want 2", acct2A[50009126])
+	}
+	if s2aPkt, ok := findPkt(pktsShop, "npc_shop_space2a_sync"); !ok {
+		t.Fatalf("migrated npc shop buy missing npc_shop_space2a_sync, got %+v", pktsShop)
+	} else if row := compatDecodeSpace2ARows(t, s2aPkt.Payload)[ev502Slot]; row != [2]uint32{50009126, 2} {
+		t.Fatalf("migrated npc shop buy space2a slot %d = %+v, want {50009126 2}", ev502Slot, row)
 	}
 }

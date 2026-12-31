@@ -3243,7 +3243,11 @@ func main() {
 				}
 				for _, l := range lines {
 					if isAccountEventSpace2AItem(l.Template) {
-						if djInv, djErr := danjiSpaceUpdatePayloadFor(bag, l.Template); djErr == nil {
+						var acctSpace2A map[uint32]uint32
+						if characters != nil && characters.Store != nil && developmentAccount != 0 {
+							acctSpace2A, _ = characters.Store.AccountSpace2A(developmentAccount)
+						}
+						if djInv, djErr := danjiSpaceUpdatePayloadForWithAccount(bag, acctSpace2A, l.Template); djErr == nil {
 							if sendPayload(0, 14, djInv) != nil {
 								return
 							}

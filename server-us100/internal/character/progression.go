@@ -51,6 +51,11 @@ func (s *ProgressionService) expMultiplier(ctx context.Context, role storage.Cha
 			mult *= 1.0 + bonus
 		}
 	}
+	if s.Store != nil && role.ID > 0 {
+		if guildPct := s.Store.ActiveGuildExpBonusPct(ctx, role.ID, now); guildPct > 0 {
+			mult *= 1.0 + float64(guildPct)/100.0
+		}
+	}
 	return mult
 }
 

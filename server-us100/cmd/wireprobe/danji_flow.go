@@ -294,9 +294,16 @@ func danjiSpaceUpdatePayload(b inventory.Bag) ([]byte, error) {
 }
 
 // danjiSpaceUpdatePayloadFor builds NOTI 14 for inventory space 0x2a (42), clearing
-// slot 0..1 whenever 0 and clearing any touched Adventure ruby/ticket slots (2..7)
+// slot 0..1 whenever 0 and clearing any touched Adventure ruby/ticket slots (2..13)
 // whose count dropped to 0.
 func danjiSpaceUpdatePayloadFor(b inventory.Bag, touched ...uint32) ([]byte, error) {
+	return danjiSpaceUpdatePayloadForWithAccount(b, nil, touched...)
+}
+
+// danjiSpaceUpdatePayloadForWithAccount builds NOTI 14 for inventory space 0x2a (42),
+// merging account-shared Space 0x2a balances for slots 2..13 while clearing slot 0..1
+// whenever 0 and clearing any touched slots (2..13) whose merged count dropped to 0.
+func danjiSpaceUpdatePayloadForWithAccount(b inventory.Bag, acctSpace2A map[uint32]uint32, touched ...uint32) ([]byte, error) {
 	row0 := protocol.EmptySlotItem(0)
 	if n := danjiPotTotal(b); n > 0 {
 		row0 = protocol.OrdinaryItem(0, danjiPotTemplate, n)
@@ -317,13 +324,48 @@ func danjiSpaceUpdatePayloadFor(b inventory.Bag, touched ...uint32) ([]byte, err
 	rows := [][protocol.CurrentItemRecordSize]byte{row0, row1}
 	for i, tpl := range aradAdventureSpace2AItems {
 		slot := uint16(2 + i)
-		if n := bagTemplateTotal(b, tpl); n > 0 {
+		total := uint64(bagTemplateTotal(b, tpl))
+		if acctSpace2A != nil {
+			total += uint64(acctSpace2A[tpl])
+		}
+		if total > 0xffffffff {
+			total = 0xffffffff
+		}
+		if n := uint32(total); n > 0 {
 			rows = append(rows, protocol.OrdinaryItem(slot, tpl, n))
 		} else if touchedSet[tpl] {
 			rows = append(rows, protocol.EmptySlotItem(slot))
 		}
 	}
 	return protocol.US224DanjiInventory(rows)
+}
+
+func (w *worldSession) accountSpace2A() map[uint32]uint32 {
+	if w == nil || w.characters == nil || w.characters.Store == nil || w.account == 0 {
+		return nil
+	}
+	acct, err := w.characters.Store.AccountSpace2A(w.account)
+	if err != nil {
+		return nil
+	}
+	return acct
+}
+
+func (w *worldSession) space2AUpdatePayload(b inventory.Bag, touched ...uint32) ([]byte, error) {
+	return danjiSpaceUpdatePayloadForWithAccount(b, w.accountSpace2A(), touched...)
+}
+
+func (w *worldSession) space2ATemplateTotal(b inventory.Bag, tpl uint32) uint32 {
+	total := uint64(bagTemplateTotal(b, tpl))
+	if inventory.IsAradAdventureSpace2ATemplate(tpl) {
+		if acct := w.accountSpace2A(); acct != nil {
+			total += uint64(acct[tpl])
+		}
+	}
+	if total > 0xffffffff {
+		return 0xffffffff
+	}
+	return uint32(total)
 }
 
 func aradAdventureSpace2AUpdatePayloadWithAccount(b inventory.Bag, acctSpace2A map[uint32]uint32) ([]byte, error) {
@@ -431,13 +473,13 @@ func advanceDanjiStack(prev, add uint32) (uint32, []protocol.DanjiReward) {
 }
 
 type danjiOpenReceipt struct {
-	Tier        byte                   `json:"tier"`
-	Count       int32                  `json:"count"`
-	Cost        uint32                 `json:"cost"`
-	Rewards     []protocol.DanjiReward `json:"rewards"`
-	Milestones  []protocol.DanjiReward `json:"milestones,omitempty"`
-	StackAfter  uint32                 `json:"stack_after"`
-	EmptySlots  []uint16               `json:"empty_slots,omitempty"`
+	Tier       byte                   `json:"tier"`
+	Count      int32                  `json:"count"`
+	Cost       uint32                 `json:"cost"`
+	Rewards    []protocol.DanjiReward `json:"rewards"`
+	Milestones []protocol.DanjiReward `json:"milestones,omitempty"`
+	StackAfter uint32                 `json:"stack_after"`
+	EmptySlots []uint16               `json:"empty_slots,omitempty"`
 }
 
 // errDanjiBagFull and errDanjiInsufficientPots map cleanly to ACK 2052 refusal codes.
@@ -644,7 +686,11 @@ func openDanjiPotWithFatigue(
 	if err != nil {
 		return saved, nil, 0x101, err
 	}
-	danjiSpaceUpdate, err := danjiSpaceUpdatePayload(bag)
+	var acctSpace2A map[uint32]uint32
+	if store != nil && account != 0 {
+		acctSpace2A, _ = store.AccountSpace2A(account)
+	}
+	danjiSpaceUpdate, err := danjiSpaceUpdatePayloadForWithAccount(bag, acctSpace2A)
 	if err != nil {
 		return saved, nil, 0x101, err
 	}

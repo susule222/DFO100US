@@ -2050,7 +2050,7 @@ func (w *worldSession) handleEventCommand(ctx context.Context, cmdID uint16, pla
 			}
 			out = append(out, matPkts...)
 			if bagAfterCoin, berr := inventory.ReadBag(w.role.State); berr == nil {
-				if djUpd, djErr := danjiSpaceUpdatePayload(bagAfterCoin); djErr == nil {
+				if djUpd, djErr := w.space2AUpdatePayload(bagAfterCoin); djErr == nil {
 					out = append(out, outboundPacket{"ev4189_space2a_updated", 0, 14, djUpd})
 				}
 			}
@@ -2182,15 +2182,31 @@ func (w *worldSession) consumeBagMaterial(ctx context.Context, key, model string
 	if need == 0 {
 		return nil, true, nil
 	}
+	useAcctSpace2A := inventory.IsAradAdventureSpace2ATemplate(template) && w.characters != nil && w.characters.Store != nil && w.account != 0
+	var acctSpace2A map[uint32]uint32
+	if useAcctSpace2A {
+		acctSpace2A, _ = w.characters.Store.AccountSpace2A(w.account)
+	}
 	var consumed bool
 	var ordinaryChanged bool
+	var bagMutated bool
+	var acctTake uint32
 	var emptied []uint16
-	saved, _, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+	saved, applied, err := w.characters.Store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, key, model, func(current storage.Character) (json.RawMessage, json.RawMessage, error) {
+		consumed = false
+		ordinaryChanged = false
+		bagMutated = false
+		acctTake = 0
+		emptied = nil
 		b, err := inventory.ReadBag(current.State)
 		if err != nil {
 			return nil, nil, err
 		}
-		total := uint64(0)
+		var acctHave uint64
+		if useAcctSpace2A && acctSpace2A != nil {
+			acctHave = uint64(acctSpace2A[template])
+		}
+		total := acctHave
 		if b.Space2A != nil {
 			total += uint64(b.Space2A[template])
 		}
@@ -2222,12 +2238,14 @@ func (w *worldSession) consumeBagMaterial(ctx context.Context, key, model string
 				delete(nextMap, template)
 			}
 			b.Space2A = nextMap
+			bagMutated = true
 		}
 		if rem > 0 {
 			kept := b.Items[:0]
 			for _, it := range b.Items {
 				if it.Template == template && rem > 0 {
 					ordinaryChanged = true
+					bagMutated = true
 					if it.Amount > rem {
 						it.Amount -= rem
 						rem = 0
@@ -2242,9 +2260,19 @@ func (w *worldSession) consumeBagMaterial(ctx context.Context, key, model string
 			}
 			b.Items = kept
 		}
-		updated, err := inventory.SaveBag(current.State, b)
-		if err != nil {
-			return nil, nil, err
+		if rem > 0 && useAcctSpace2A {
+			acctTake = rem
+			rem = 0
+		}
+		if rem > 0 {
+			return nil, nil, errInsufficientEventMaterial
+		}
+		updated := current.State
+		if bagMutated {
+			updated, err = inventory.SaveBag(current.State, b)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 		consumed = true
 		receipt, err := json.Marshal(map[string]any{"ok": true, "template": template, "spent": need})
@@ -2256,8 +2284,15 @@ func (w *worldSession) consumeBagMaterial(ctx context.Context, key, model string
 		}
 		return nil, false, err
 	}
-	if !consumed {
+	if !applied || !consumed {
 		return nil, false, nil
+	}
+	if acctTake > 0 {
+		updatedAcct, uerr := w.characters.Store.UpdateAccountSpace2A(w.account, map[uint32]int64{template: -int64(acctTake)})
+		if uerr != nil {
+			return nil, false, uerr
+		}
+		acctSpace2A = updatedAcct
 	}
 	saved.WireID = w.role.WireID
 	w.role = saved
@@ -2267,7 +2302,13 @@ func (w *worldSession) consumeBagMaterial(ctx context.Context, key, model string
 	}
 	var out []outboundPacket
 	if isAccountEventSpace2AItem(template) {
-		djUpd, djErr := danjiSpaceUpdatePayloadFor(b, template)
+		var djUpd []byte
+		var djErr error
+		if useAcctSpace2A {
+			djUpd, djErr = danjiSpaceUpdatePayloadForWithAccount(b, acctSpace2A, template)
+		} else {
+			djUpd, djErr = w.space2AUpdatePayload(b, template)
+		}
 		if djErr != nil {
 			return nil, true, djErr
 		}

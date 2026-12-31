@@ -360,15 +360,15 @@ def run(apply: bool) -> dict:
             layers.append({'path': STACKABLE_STR_ENTRY, 'source': str(p), 'mod_id': 'event615-fix', 'priority': 2})
         if slot21_changed:
             p = tmp / 'slot21.xui'
-            p.write_text(slot21_new, encoding='utf-8')
+            p.write_text(slot21_new, encoding='utf-8', newline='')
             layers.append({'path': ITEMLISTSLOT_2021_ENTRY, 'source': str(p), 'mod_id': 'event615-fix', 'priority': 3})
         if slot22_changed:
             p = tmp / 'slot22.xui'
-            p.write_text(slot22_new, encoding='utf-8')
+            p.write_text(slot22_new, encoding='utf-8', newline='')
             layers.append({'path': ITEMLISTSLOT_2022_ENTRY, 'source': str(p), 'mod_id': 'event615-fix', 'priority': 4})
         if shop22_changed:
             p = tmp / 'shop22.xui'
-            p.write_text(shop22_new, encoding='utf-8')
+            p.write_text(shop22_new, encoding='utf-8', newline='')
             layers.append({'path': SHOP_2022_ENTRY, 'source': str(p), 'mod_id': 'event615-fix', 'priority': 5})
 
         plan_file = tmp / 'plan.json'

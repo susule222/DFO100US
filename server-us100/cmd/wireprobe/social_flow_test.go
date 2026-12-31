@@ -379,8 +379,17 @@ func TestCommunityPersistenceBlacklistChatAndGuildInvite(t *testing.T) {
 	if joinedG, _, ok, _ := store.GetGuildByChar(ctx, w2.role.ID); !ok || joinedG.ID != g.ID {
 		t.Fatalf("expected w2 joined guild %d, ok=%v", g.ID, ok)
 	}
-	if len(w1Pushed) == 0 || w1Pushed[0].ID != protocol.NotiGuildEnter {
-		t.Fatalf("expected NOTI 58 broadcast to w1, got %+v", w1Pushed)
+	var sawInviteReply, sawGuildEnter bool
+	for _, pkt := range w1Pushed {
+		if pkt.ID == protocol.NotiReplyGuildInviteToCaller && len(pkt.Payload) > 0 && pkt.Payload[0] == 1 {
+			sawInviteReply = true
+		}
+		if pkt.ID == protocol.NotiGuildEnter {
+			sawGuildEnter = true
+		}
+	}
+	if !sawInviteReply || !sawGuildEnter {
+		t.Fatalf("expected NOTI 148 (accept) and NOTI 58 broadcast to w1, got %+v", w1Pushed)
 	}
 
 	// 9. Disconnect notifies online friends (NOTI 273 online=0) and guild peers (NOTI 64 online=0)

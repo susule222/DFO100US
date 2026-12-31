@@ -833,3 +833,68 @@ func TestArenaPracticeRoomLifecycle(t *testing.T) {
 		t.Fatalf("practice exit missing expected packets: noti43=%v noti42=%v noti3=%v out=%+v", sawSeatClear43, sawRoomClose42, sawTownState3, exitOut)
 	}
 }
+
+func TestPracticeModeFixes(t *testing.T) {
+	ws, _ := setupFullArenaEnv(t, 8, 100, 100000)
+
+	// 1. CMD 50 with RoomType=1 and garbled "??????" name sanitizes to "Practice".
+	req := append([]byte{0}, make([]byte, 4)...)
+	binary.LittleEndian.PutUint32(req[1:5], 6)
+	req = append(req, []byte("??????")...)
+	req = append(req, 0, 0, 0, 1, 0) // MapIndex=0, Flag1=0, RoomType=1 (Practice), Diff=0
+	out, err := ws.handleMakePvPRoom(req)
+	if err != nil || len(out) != 2 || out[1].ID != protocol.NotiPvPRoomInfo {
+		t.Fatalf("Practice CMD 50 failed: out=%+v err=%v", out, err)
+	}
+	b := out[1].Payload
+	nameLen := int(binary.LittleEndian.Uint32(b[5:9]))
+	gotName := string(b[9 : 9+nameLen])
+	if gotName != "Practice" {
+		t.Fatalf("Practice room name=%q, want %q", gotName, "Practice")
+	}
+	if ws.arenaState().Room.GameMode != protocol.PvPModePractice || ws.arenaState().Room.MapIndex != protocol.PracticeDefaultPvPMapIndex {
+		t.Fatalf("Practice room state mismatch: %+v", ws.arenaState().Room)
+	}
+
+	// 2. CMD 59 in Practice updates r.MapIndex silently (no NOTI 42 state=1 disruption).
+	mapOut, err := ws.handlePvPSimpleAck(protocol.CmdSetPvPMapIndex, []byte{0x04, 0x00})
+	if err != nil || len(mapOut) != 0 {
+		t.Fatalf("Practice CMD 59 must not emit NOTI 42, got out=%+v err=%v", mapOut, err)
+	}
+	if ws.arenaState().Room.MapIndex != 4 {
+		t.Fatalf("Practice CMD 59 MapIndex=%d, want 4", ws.arenaState().Room.MapIndex)
+	}
+	// Out-of-range CMD 59 in Practice keeps PracticeDefaultPvPMapIndex (3).
+	mapOOR, err := ws.handlePvPSimpleAck(protocol.CmdSetPvPMapIndex, []byte{0x20, 0x00})
+	if err != nil || len(mapOOR) != 0 || ws.arenaState().Room.MapIndex != protocol.PracticeDefaultPvPMapIndex {
+		t.Fatalf("Practice CMD 59 OOR mismatch: map=%d out=%+v err=%v", ws.arenaState().Room.MapIndex, mapOOR, err)
+	}
+
+	// 3. CMD 1746 (CmdPvPMissionUserData) in Practice must not advance missions.
+	statBody := make([]byte, 1+2+4)
+	statBody[0] = 1
+	binary.LittleEndian.PutUint16(statBody[1:3], protocol.PvPMissionStatAttackDamageSum)
+	binary.LittleEndian.PutUint32(statBody[3:7], 9999)
+	beforeRec := ws.loadArenaRecord()
+	mOut, err := ws.handlePvPSimpleAck(protocol.CmdPvPMissionUserData, statBody)
+	if err != nil || len(mOut) != 0 {
+		t.Fatalf("Practice CMD 1746 must be ignored, got out=%+v err=%v", mOut, err)
+	}
+	afterRec := ws.loadArenaRecord()
+	if afterRec.MissionProgress[103] != beforeRec.MissionProgress[103] || ws.arenaState().Room.ReportedDamage != 0 {
+		t.Fatalf("Practice CMD 1746 mutated mission progress: before=%v after=%v dmg=%d",
+			beforeRec.MissionProgress, afterRec.MissionProgress, ws.arenaState().Room.ReportedDamage)
+	}
+
+	// 4. CMD 112 (CmdPvPRequestFight) emits ACK 112 (and NOTI 45 for non-Practice active room).
+	pFight, err := ws.handlePvPSimpleAck(protocol.CmdPvPRequestFight, nil)
+	if err != nil || len(pFight) != 1 || pFight[0].ID != protocol.CmdPvPRequestFight {
+		t.Fatalf("Practice CMD 112 expected only ACK 112, got %+v err=%v", pFight, err)
+	}
+	freeReq := []byte{1, 0x02, 0x00, 0, 0, 0}
+	_, _ = ws.handleMakePvPRoom(freeReq)
+	fFight, err := ws.handlePvPSimpleAck(protocol.CmdPvPRequestFight, nil)
+	if err != nil || len(fFight) != 2 || fFight[0].ID != protocol.CmdPvPRequestFight || fFight[1].ID != protocol.NotiStartPvP {
+		t.Fatalf("Free PvP CMD 112 expected ACK 112 + NOTI 45, got %+v err=%v", fFight, err)
+	}
+}

@@ -1255,7 +1255,11 @@ func finalizeBoosterPackets(
 		}
 	}
 	if len(touched2A) > 0 {
-		if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, touched2A...); djErr == nil {
+		var acctSpace2A map[uint32]uint32
+		if store != nil && account != 0 {
+			acctSpace2A, _ = store.AccountSpace2A(account)
+		}
+		if djUpd, djErr := danjiSpaceUpdatePayloadForWithAccount(bag, acctSpace2A, touched2A...); djErr == nil {
 			plan = append(plan, outboundPacket{"booster_space2a_updated", 0, 14, djUpd})
 		}
 	}

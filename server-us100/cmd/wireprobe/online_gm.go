@@ -189,7 +189,7 @@ func (w *worldSession) syncGrantedBag(account, id int64, send func(byte, uint16,
 		}
 	}
 	if changed2A := space2ADeltaTemplates(prevBag, bag); len(changed2A) > 0 {
-		if djUpd, djErr := danjiSpaceUpdatePayloadFor(bag, changed2A...); djErr == nil {
+		if djUpd, djErr := w.space2AUpdatePayload(bag, changed2A...); djErr == nil {
 			if err = send(0, 14, djUpd); err != nil {
 				return err
 			}

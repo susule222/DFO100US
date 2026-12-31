@@ -124,8 +124,90 @@ func TestGuildCodecsAndUserInfoFields(t *testing.T) {
 	if p := EncodeSearchGuildListAck(1, 0, []GuildSearchRowWire{{GuildID: 1, Level: 10, Name: "G", MasterName: "M"}}); p[0] != 1 || p[6] != 1 {
 		t.Fatalf("ACK 1445 mismatch")
 	}
-	if p := EncodeGuildSearchForJoinAck(GuildSearchDetailWire{GuildID: 1, Name: "G", Level: 10, MasterName: "M"}); p[0] != 1 {
+	if p := EncodeGuildSearchForJoinAck(GuildSearchDetailWire{
+		GuildID:        1,
+		Name:           "阿拉德先锋",
+		MemberCount:    4,
+		PromoteMsg:     "活跃PVE公会",
+		WeeklyVisitors: 3,
+		Tags:           []byte{1, 2},
+		MasterName:     "先锋雷克斯",
+		Level:          25,
+		Mark:           0x00010002,
+		CreateUnix:     1700000000,
+		MaxMembers:     100,
+	}); p[0] != 1 {
 		t.Fatalf("ACK 737 mismatch")
+	} else {
+		rest := p[1:]
+		if binary.LittleEndian.Uint32(rest[:4]) != 1 {
+			t.Fatalf("ACK 737 guildID mismatch")
+		}
+		name, rest, err := ReadGuildString(rest[4:])
+		if err != nil || name != "阿拉德先锋" {
+			t.Fatalf("ACK 737 name=%q err=%v", name, err)
+		}
+		if binary.LittleEndian.Uint16(rest[:2]) != 4 {
+			t.Fatalf("ACK 737 memberCount mismatch")
+		}
+		promo, rest, err := ReadGuildString(rest[2:])
+		if err != nil || promo != "活跃PVE公会" {
+			t.Fatalf("ACK 737 promoteMsg=%q err=%v", promo, err)
+		}
+		if binary.LittleEndian.Uint32(rest[:4]) != 3 {
+			t.Fatalf("ACK 737 weeklyVisitors mismatch")
+		}
+		if rest[4] != 2 || rest[5] != 1 || rest[6] != 2 {
+			t.Fatalf("ACK 737 tags mismatch: %x", rest[4:7])
+		}
+		master, rest, err := ReadGuildString(rest[7:])
+		if err != nil || master != "先锋雷克斯" {
+			t.Fatalf("ACK 737 masterName=%q err=%v", master, err)
+		}
+		if rest[0] != 25 || binary.LittleEndian.Uint32(rest[1:5]) != 0x00010002 {
+			t.Fatalf("ACK 737 level/mark mismatch: %x", rest[:5])
+		}
+		createLo := binary.LittleEndian.Uint32(rest[5:9])
+		createHi := binary.LittleEndian.Uint32(rest[9:13])
+		maxMem := binary.LittleEndian.Uint32(rest[13:17])
+		if createLo != 1700000000 || createHi != 0 || maxMem != 100 || len(rest) != 21 {
+			t.Fatalf("ACK 737 tail mismatch: lo=%d hi=%d max=%d len=%d", createLo, createHi, maxMem, len(rest))
+		}
+	}
+	if p := EncodeAccountGuildListAck(nil, nil); len(p) != 3 || p[0] != 1 || p[1] != 0 || p[2] != 0 {
+		t.Fatalf("ACK 1446 empty=%x want=010000", p)
+	}
+	if p := EncodeAccountGuildListAck(
+		[]GuildSearchRowWire{{GuildID: 1, Level: 25, Mark: 0x102, MemberCount: 4, JoinMode: 0, Name: "G", MasterName: "M", PromoteMsg: "P"}},
+		[]AccountGuildCharRowWire{{GuildID: 1, CharName: "Hero"}},
+	); p[0] != 1 || p[1] != 1 {
+		t.Fatalf("ACK 1446 non-empty header mismatch: %x", p)
+	} else {
+		// Guild entry: 4+1+4+2+4 + (4+1) + (4+1) + (4+1) = 30 bytes (NO trailing score u32!)
+		charCntOff := 2 + 30
+		if p[charCntOff] != 1 || binary.LittleEndian.Uint32(p[charCntOff+1:charCntOff+5]) != 1 {
+			t.Fatalf("ACK 1446 char list offset mismatch: %x", p[charCntOff:])
+		}
+	}
+	if p := EncodeRequestGuildEnterAck(1, 7, "Star"); p[0] != 1 || binary.LittleEndian.Uint16(p[1:3]) != 1 || binary.LittleEndian.Uint32(p[3:7]) != 7 {
+		t.Fatalf("ACK 75 mismatch: %x", p)
+	}
+	if p := EncodeSetSubGuildMasterAck(1, 1, "Ally", 1); p[0] != 1 || p[1] != 1 || p[2] != 1 || p[len(p)-1] != 1 {
+		t.Fatalf("ACK 126 mismatch: %x", p)
+	}
+	if p := EncodeGuildMileageHistoryAck([]GuildMileageHistoryRowWire{{Timestamp: 123, CharName: "Hero", Action: 5, ContentID: 13, MileageDelta: 1000}}); len(p) != 5+0x30 {
+		t.Fatalf("ACK 739 len=%d want=%d", len(p), 5+0x30)
+	} else {
+		rec := p[5:]
+		if binary.LittleEndian.Uint32(rec[0x00:0x04]) != 123 || rec[0x22] != 5 || binary.LittleEndian.Uint32(rec[0x24:0x28]) != 13 || binary.LittleEndian.Uint32(rec[0x28:0x2c]) != 1000 {
+			t.Fatalf("ACK 739 record mismatch: %x", rec)
+		}
+	}
+	if p := EncodeReplyGuildInviteToCallerNoti(1, "Bob"); p[0] != 1 || binary.LittleEndian.Uint32(p[1:5]) != 3 {
+		t.Fatalf("NOTI 148 mismatch: %x", p)
+	}
+	if p := EncodeGuildMasterDelegateNoti("Alice"); binary.LittleEndian.Uint32(p[:4]) != 5 {
+		t.Fatalf("NOTI 149 mismatch: %x", p)
 	}
 	if p := EncodeRecommendGuildAck([]GuildRecommendRowWire{{GuildID: 1, Name: "G", PromoteMsg: "P"}}); p[0] != 1 || p[1] != 1 {
 		t.Fatalf("ACK 754 mismatch")
@@ -157,7 +239,7 @@ func TestGuildCodecsAndUserInfoFields(t *testing.T) {
 	if p := EncodeTodayAttendanceDetailAck([]string{"Hero"}); p[0] != 1 || binary.LittleEndian.Uint16(p[1:3]) != 1 {
 		t.Fatalf("ACK 738 mismatch")
 	}
-	if p := EncodeBuyGuildContentsAck(13, 4700); len(p) != 6 || p[1] != 13 || binary.LittleEndian.Uint32(p[2:6]) != 4700 {
+	if p := EncodeBuyGuildContentsAck(1, 13); len(p) != 6 || p[0] != 1 || p[1] != 1 || binary.LittleEndian.Uint32(p[2:6]) != 13 {
 		t.Fatalf("ACK 753 mismatch: %x", p)
 	}
 
@@ -189,8 +271,13 @@ func TestGuildCodecsAndUserInfoFields(t *testing.T) {
 	if p := EncodeGuildCargoMoveAck(0, 1); len(p) != 5 {
 		t.Fatalf("ACK 249 len=%d", len(p))
 	}
-	if p := EncodeGuildCargoHistoryAck([]GuildCargoHistoryRowWire{{Action: 1, ItemID: 3037, Amount: 5, CharName: "Hero"}}); len(p) != 5+0x39 {
+	if p := EncodeGuildCargoHistoryAck([]GuildCargoHistoryRowWire{{Timestamp: 777, Action: 1, ItemID: 3037, Amount: 5, CharName: "Hero"}}); len(p) != 5+0x39 {
 		t.Fatalf("ACK 262 len=%d want=%d", len(p), 5+0x39)
+	} else {
+		rec := p[5:]
+		if binary.LittleEndian.Uint32(rec[0x00:0x04]) != 777 || rec[0x04] != 1 || string(rec[0x05:0x09]) != "Hero" || binary.LittleEndian.Uint32(rec[0x23:0x27]) != 3037 || binary.LittleEndian.Uint32(rec[0x27:0x2b]) != 5 {
+			t.Fatalf("ACK 262 record offsets mismatch: %x", rec)
+		}
 	}
 	if p := EncodeGuildModeChangeAck([7]byte{1, 0, 0, 0, 0, 0, 0}); len(p) != 8 {
 		t.Fatalf("ACK 1232 len=%d", len(p))

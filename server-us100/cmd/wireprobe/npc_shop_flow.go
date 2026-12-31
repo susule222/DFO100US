@@ -277,13 +277,16 @@ func (w *worldSession) handleNPCShopLimits(plaintext []byte, now time.Time) ([]o
 	}, npcID, nil
 }
 
-func countMaterialAvailable(bag inventory.Bag, acctMats map[uint32]uint32, template uint32) uint32 {
+func countMaterialAvailable(bag inventory.Bag, acctMats, acctSpace2A map[uint32]uint32, template uint32) uint32 {
 	total := uint64(countMaterialInBag(bag, template))
 	if inventory.IsAccountCubeOrSoul(template) && acctMats != nil {
 		total += uint64(acctMats[template])
 	}
 	if isAccountEventSpace2AItem(template) && bag.Space2A != nil {
 		total += uint64(bag.Space2A[template])
+	}
+	if inventory.IsAradAdventureSpace2ATemplate(template) && acctSpace2A != nil {
+		total += uint64(acctSpace2A[template])
 	}
 	if total > 0xffffffff {
 		return 0xffffffff
@@ -296,9 +299,11 @@ func deductMaterialAvailable(
 	acctMats map[uint32]uint32,
 	matDeltas map[uint32]int64,
 	touchedAcct map[uint16]uint32,
+	acctSpace2A map[uint32]uint32,
+	space2ADeltas map[uint32]int64,
 	template, need uint32,
 ) (inventory.Bag, uint32, []uint16, bool) {
-	have := countMaterialAvailable(bag, acctMats, template)
+	have := countMaterialAvailable(bag, acctMats, acctSpace2A, template)
 	if have < need {
 		return bag, 0, nil, false
 	}
@@ -349,6 +354,23 @@ func deductMaterialAvailable(
 			space2ARem = s2aHave
 		}
 	}
+	var acctSpace2ARem uint32
+	if inventory.IsAradAdventureSpace2ATemplate(template) && acctSpace2A != nil {
+		if s2aAcctHave := acctSpace2A[template]; s2aAcctHave > 0 && remNeed > 0 {
+			take := remNeed
+			if take > s2aAcctHave {
+				take = s2aAcctHave
+			}
+			acctSpace2ARem = s2aAcctHave - take
+			acctSpace2A[template] = acctSpace2ARem
+			if space2ADeltas != nil {
+				space2ADeltas[template] -= int64(take)
+			}
+			remNeed -= take
+		} else {
+			acctSpace2ARem = s2aAcctHave
+		}
+	}
 	var bagRem uint32
 	var emptied []uint16
 	var ok bool
@@ -356,7 +378,7 @@ func deductMaterialAvailable(
 	if !ok {
 		return bag, 0, nil, false
 	}
-	totalRem := uint64(acctRem) + uint64(space2ARem) + uint64(bagRem)
+	totalRem := uint64(acctRem) + uint64(space2ARem) + uint64(acctSpace2ARem) + uint64(bagRem)
 	if totalRem > 0xffffffff {
 		totalRem = 0xffffffff
 	}
@@ -556,6 +578,7 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 	eventKey := fmt.Sprintf("npc_buy/%d/%x", w.role.ID, sha256.Sum256(rawFrame))
 	dnlCat := w.dnlCatalog()
 	baseDNL := w.loadDNLState()
+	baseAcctSpace2A := w.accountSpace2A()
 	var (
 		refuseCode      uint16
 		boughtSpace     byte
@@ -567,6 +590,7 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 		boughtRow       [protocol.CurrentItemRecordSize]byte
 		spaceRows       [][protocol.CurrentItemRecordSize]byte
 		touchedAcct     map[uint16]uint32
+		space2ADeltas   map[uint32]int64
 		nextDNL         persistedDNLState
 		dnlSealChanged  bool
 		dnlBagTouched   map[uint32]bool
@@ -575,6 +599,16 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 	saved, _, applied, err := w.characters.Store.CommitCharacterEventWithMaterialDeltas(ctx, w.account, w.role.ID, w.role.ConfigVersion, eventKey, "us100-npc-shop-buy-v1", func(current storage.Character, acctMats map[uint32]uint32) (json.RawMessage, json.RawMessage, map[uint32]int64, error) {
 		matDeltas := map[uint32]int64{}
 		touchedAcct = map[uint16]uint32{}
+		space2ADeltas = map[uint32]int64{}
+		var workAcctSpace2A map[uint32]uint32
+		if len(baseAcctSpace2A) > 0 {
+			workAcctSpace2A = make(map[uint32]uint32, len(baseAcctSpace2A))
+			for k, v := range baseAcctSpace2A {
+				if k != 0 && v > 0 {
+					workAcctSpace2A[k] = v
+				}
+			}
+		}
 		boughtRow = [protocol.CurrentItemRecordSize]byte{}
 		nextDNL = baseDNL
 		if len(baseDNL.BagItems) > 0 {
@@ -618,7 +652,7 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 				var rem uint32
 				var emp []uint16
 				var ok bool
-				bag, rem, emp, ok = deductMaterialAvailable(bag, acctMats, matDeltas, touchedAcct, matID, need)
+				bag, rem, emp, ok = deductMaterialAvailable(bag, acctMats, matDeltas, touchedAcct, workAcctSpace2A, space2ADeltas, matID, need)
 				if !ok {
 					return false
 				}
@@ -657,7 +691,7 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 					if need64 > 0xffffffff {
 						continue
 					}
-					avail := countMaterialAvailable(bag, acctMats, vm.ID)
+					avail := countMaterialAvailable(bag, acctMats, workAcctSpace2A, vm.ID)
 					if vm.ID == protocol.DNLSealTemplate || (dnlCat != nil && dnlCat.IsSeal(vm.ID)) {
 						if nextDNL.SealPoints > avail {
 							avail = nextDNL.SealPoints
@@ -871,6 +905,11 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 	if !applied {
 		return nil, 9, fmt.Errorf("duplicate npc shop buy event")
 	}
+	if len(space2ADeltas) > 0 {
+		if _, uerr := w.characters.Store.UpdateAccountSpace2A(w.account, space2ADeltas); uerr != nil {
+			return nil, 9, uerr
+		}
+	}
 
 	saved.WireID = w.role.WireID
 	w.role = saved
@@ -926,7 +965,7 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 	}
 	if len(touched2A) > 0 {
 		if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
-			if djUpd, djErr := danjiSpaceUpdatePayloadFor(afterBag, touched2A...); djErr == nil {
+			if djUpd, djErr := w.space2AUpdatePayload(afterBag, touched2A...); djErr == nil {
 				out = append(out, outboundPacket{Name: "npc_shop_space2a_sync", Kind: 0, ID: 14, Payload: djUpd})
 			}
 		}
@@ -1718,7 +1757,7 @@ func (w *worldSession) handleNPCShopSell(ctx context.Context, wear *inventory.We
 	}
 	if len(soldSpace2A) > 0 {
 		if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
-			if djUpd, djErr := danjiSpaceUpdatePayloadFor(afterBag, soldSpace2A...); djErr == nil {
+			if djUpd, djErr := w.space2AUpdatePayload(afterBag, soldSpace2A...); djErr == nil {
 				out = append(out, outboundPacket{Name: "npc_shop_sell_space2a_sync", Kind: 0, ID: 14, Payload: djUpd})
 			}
 		}
@@ -2053,7 +2092,7 @@ func (w *worldSession) handleNPCShopBuyback(ctx context.Context, rawFrame, plain
 		}
 		if isAccountEventSpace2AItem(entry.Template) {
 			if afterBag, berr := inventory.ReadBag(saved.State); berr == nil {
-				if djUpd, djErr := danjiSpaceUpdatePayloadFor(afterBag, entry.Template); djErr == nil {
+				if djUpd, djErr := w.space2AUpdatePayload(afterBag, entry.Template); djErr == nil {
 					out = append(out, outboundPacket{Name: "npc_shop_buyback_space2a_sync", Kind: 0, ID: 14, Payload: djUpd})
 				}
 			}

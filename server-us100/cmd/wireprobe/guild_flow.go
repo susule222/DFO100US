@@ -243,6 +243,14 @@ func (w *worldSession) guildCargoRows(g storage.Guild) [][protocol.CurrentItemRe
 		if it.Template == 0 {
 			continue
 		}
+		if len(it.EquipJSON) > 0 && string(it.EquipJSON) != "null" {
+			var eq inventory.BagEquipment
+			if err := json.Unmarshal(it.EquipJSON, &eq); err == nil && eq.Template != 0 {
+				eq.Slot = it.Slot
+				rows = append(rows, inventory.EquipmentRow(eq))
+				continue
+			}
+		}
 		amt := it.Amount
 		if amt == 0 {
 			amt = 1
@@ -250,6 +258,29 @@ func (w *worldSession) guildCargoRows(g storage.Guild) [][protocol.CurrentItemRe
 		rows = append(rows, protocol.OrdinaryItem(it.Slot, it.Template, amt))
 	}
 	return rows
+}
+
+func isGuildMaster(m storage.GuildMember) bool {
+	return m.Grade == 0
+}
+
+func isGuildOfficer(m storage.GuildMember) bool {
+	return m.Grade <= 1
+}
+
+func canGuildManageMembers(g storage.Guild, m storage.GuildMember) bool {
+	return m.Grade <= 2
+}
+
+func canGuildUseCargoPop(g storage.Guild, m storage.GuildMember) bool {
+	return m.Grade <= 3
+}
+
+func (w *worldSession) guildEquipSlotRange() [2]uint16 {
+	if w != nil && w.loot != nil && w.loot.BagRules.EquipmentSlots[0] != 0 && w.loot.BagRules.EquipmentSlots[1] >= w.loot.BagRules.EquipmentSlots[0] {
+		return w.loot.BagRules.EquipmentSlots
+	}
+	return [2]uint16{9, 64}
 }
 
 func (w *worldSession) broadcastGuildPeers(g storage.Guild, pkts []outboundPacket) {
@@ -537,7 +568,7 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		}
 		out := w.guildStatusPackets(g, m)
 		if cmdID == protocol.CmdRequestGuildEnter {
-			out = append([]outboundPacket{{Name: "guild_enter_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, out...)
+			out = append([]outboundPacket{{Name: "guild_enter_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeRequestGuildEnterAck(w.socialChannelID(), g.ID, g.Name)}}, out...)
 		}
 		return out, nil
 
@@ -587,21 +618,36 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		all := st.ListGuilds(ctx)
 		for _, g := range all {
 			if query == "" || strings.Contains(strings.ToLower(g.Name), query) {
+				var weeklyVisitors uint32
+				for _, gm := range g.Members {
+					if gm.Online || gm.WeekPoint > 0 {
+						weeklyVisitors++
+					}
+				}
+				if weeklyVisitors < uint32(len(g.Members)) {
+					weeklyVisitors = uint32(len(g.Members))
+				}
+				maxMembers := uint32(g.MaxMembers)
+				if maxMembers == 0 {
+					maxMembers = uint32(storage.GuildDefaultMaxMember)
+				}
+				createUnix := uint64(g.CreateUnix)
+				if createUnix == 0 {
+					createUnix = uint64(time.Now().Unix())
+				}
 				return []outboundPacket{{
 					Name: "guild_search_join_ack", Kind: 1, ID: cmdID,
 					Payload: protocol.EncodeGuildSearchForJoinAck(protocol.GuildSearchDetailWire{
-						GuildID:     g.ID,
-						Name:        g.Name,
-						Level:       uint16(g.Level),
-						MasterName:  g.MasterName(),
-						MemberCount: uint32(len(g.Members)),
-						PromoteMsg:  g.PromoteMsg,
-						JoinMode:    g.JoinMode,
-						Mark:        g.Mark,
-						Score:       g.Score,
-						Exp:         g.Exp,
-						Fund:        g.Fund,
-						CreateUnix:  g.CreateUnix,
+						GuildID:        g.ID,
+						Name:           g.Name,
+						MemberCount:    uint16(len(g.Members)),
+						PromoteMsg:     g.PromoteMsg,
+						WeeklyVisitors: weeklyVisitors,
+						MasterName:     g.MasterName(),
+						Level:          g.Level,
+						Mark:           g.Mark,
+						CreateUnix:     createUnix,
+						MaxMembers:     maxMembers,
 					}),
 				}}, nil
 			}
@@ -619,13 +665,37 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		}
 		return []outboundPacket{{Name: "guild_recommend_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeRecommendGuildAck(rows)}}, nil
 
-	case protocol.CmdReqGuildInfoOfMyChars, protocol.CmdRequestAccountGuildList:
+	case protocol.CmdReqGuildInfoOfMyChars:
 		list := st.ListAccountGuilds(ctx, w.account)
 		rows := make([]protocol.MyCharGuildRowWire, 0, len(list))
 		for _, r := range list {
 			rows = append(rows, protocol.MyCharGuildRowWire{CharName: r.CharName, GuildName: r.GuildName, Grade: r.Grade})
 		}
 		return []outboundPacket{{Name: "guild_my_chars_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeGuildInfoOfMyCharsAck(rows)}}, nil
+
+	case protocol.CmdRequestAccountGuildList:
+		guilds, chars := st.ListAccountGuildDetails(ctx, w.account)
+		guildRows := make([]protocol.GuildSearchRowWire, 0, len(guilds))
+		for _, g := range guilds {
+			guildRows = append(guildRows, protocol.GuildSearchRowWire{
+				GuildID:     g.ID,
+				Level:       g.Level,
+				Mark:        g.Mark,
+				MemberCount: uint16(len(g.Members)),
+				JoinMode:    uint32(g.JoinMode),
+				Name:        g.Name,
+				MasterName:  g.MasterName(),
+				PromoteMsg:  g.PromoteMsg,
+			})
+		}
+		charRows := make([]protocol.AccountGuildCharRowWire, 0, len(chars))
+		for _, c := range chars {
+			charRows = append(charRows, protocol.AccountGuildCharRowWire{
+				GuildID:  c.GuildID,
+				CharName: c.CharName,
+			})
+		}
+		return []outboundPacket{{Name: "guild_account_list_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeAccountGuildListAck(guildRows, charRows)}}, nil
 
 	// --- Join / Pending / Approve / Deny / Invite ---
 	case protocol.CmdCheckJoinGuild:
@@ -764,9 +834,12 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if len(p) >= 5 {
 			srvID = p[4]
 		}
-		g, _, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
+		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
 		if !ok {
 			return []outboundPacket{{Name: "guild_approve_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		if !canGuildManageMembers(g, m) {
+			return []outboundPacket{{Name: "guild_approve_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
 		}
 		_, req, found, _ := st.RemoveJoinRequest(ctx, g.ID, charID)
 		if found {
@@ -813,10 +886,15 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 			srvID = p[4]
 		}
 		charName := ""
-		if g, _, ok, _ := st.GetGuildByChar(ctx, w.role.ID); ok {
-			if _, req, found, _ := st.RemoveJoinRequest(ctx, g.ID, charID); found {
-				charName = req.CharName
-			}
+		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
+		if !ok {
+			return []outboundPacket{{Name: "guild_deny_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		if !canGuildManageMembers(g, m) {
+			return []outboundPacket{{Name: "guild_deny_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+		}
+		if _, req, found, _ := st.RemoveJoinRequest(ctx, g.ID, charID); found {
+			charName = req.CharName
 		}
 		return []outboundPacket{{Name: "guild_deny_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeDenyJoinGuildAck(uint32(charID), srvID, charName)}}, nil
 
@@ -832,6 +910,9 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
 		if !ok {
 			return []outboundPacket{{Name: "guild_invite_noguild", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		if !canGuildManageMembers(g, m) {
+			return []outboundPacket{{Name: "guild_invite_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
 		}
 		// 1. Real online player invite via worldHub + NOTI 147
 		if target := w.worldHub().LookupByName(targetName); target != nil && target != w {
@@ -860,7 +941,7 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		// 2. Town AI fallback
 		ai, aiOK := w.lookupTownAIByName(targetName)
 		if !aiOK || ai == nil {
-			return []outboundPacket{{Name: "guild_invite_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
+			return []outboundPacket{{Name: "guild_invite_notfound", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x04)}}, nil
 		}
 		aiCharID := int64(-100000 - int64(ai.ActorID))
 		if _, existing := g.FindMember(aiCharID); existing == nil {
@@ -897,6 +978,16 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 			return []outboundPacket{{Name: "guild_reply_invite_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
 		}
 		if len(p) > 0 && p[0] == 0 {
+			if inv.CallerCharID > 0 && w.hub != nil {
+				if caller := w.hub.LookupByCharID(inv.CallerCharID); caller != nil && caller != w {
+					w.hub.pushPackets(caller, []outboundPacket{{
+						Name:    "guild_reply_invite_caller_noti",
+						Kind:    0,
+						ID:      protocol.NotiReplyGuildInviteToCaller,
+						Payload: protocol.EncodeReplyGuildInviteToCallerNoti(0, w.role.Name),
+					}})
+				}
+			}
 			return []outboundPacket{{Name: "guild_reply_invite_decline", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
 		}
 		snap := w.currentGuildMemberSnapshot()
@@ -904,6 +995,16 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		joined, err := st.JoinGuild(ctx, inv.GuildID, snap)
 		if err != nil {
 			return []outboundPacket{{Name: "guild_reply_invite_fail", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		if inv.CallerCharID > 0 && w.hub != nil {
+			if caller := w.hub.LookupByCharID(inv.CallerCharID); caller != nil && caller != w {
+				w.hub.pushPackets(caller, []outboundPacket{{
+					Name:    "guild_reply_invite_caller_noti",
+					Kind:    0,
+					ID:      protocol.NotiReplyGuildInviteToCaller,
+					Payload: protocol.EncodeReplyGuildInviteToCallerNoti(1, w.role.Name),
+				}})
+			}
 		}
 		enterNoti := outboundPacket{Name: "guild_enter_noti", Kind: 0, ID: protocol.NotiGuildEnter, Payload: protocol.EncodeGuildEnterNoti(joined.ID, uint32(w.role.ID), joined.Name, w.role.Name)}
 		w.broadcastGuildPeers(joined, []outboundPacket{enterNoti})
@@ -928,14 +1029,20 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		ch := w.socialChannelID()
 		for _, mm := range g.Members {
 			var online byte
+			memberCh := ch
 			if mm.Online {
 				online = 1
+				if !mm.IsAI && mm.CharID > 0 && w.hub != nil {
+					if peer := w.hub.LookupByCharID(mm.CharID); peer != nil {
+						memberCh = peer.socialChannelID()
+					}
+				}
 			}
 			rows = append(rows, protocol.GuildMemberRowWire{
 				CharID:        uint32(mm.CharID),
 				CharName:      mm.Name,
 				GradeName:     g.GradeName(mm.Grade),
-				ChannelID:     ch,
+				ChannelID:     memberCh,
 				ServerID:      srv,
 				Online:        online,
 				Job:           mm.Job,
@@ -1045,6 +1152,9 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if !ok {
 			return []outboundPacket{{Name: "guild_notice_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
+		if !isGuildOfficer(m) {
+			return []outboundPacket{{Name: "guild_notice_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+		}
 		g.Notice = strings.TrimSpace(notice)
 		_ = st.SaveGuild(ctx, g)
 		noticeNoti := outboundPacket{Name: "guild_notice_noti", Kind: 0, ID: protocol.NotiGuildMessageToMember, Payload: protocol.EncodeGuildNoticeNoti(g.Notice)}
@@ -1079,6 +1189,9 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if !ok {
 			return []outboundPacket{{Name: "guild_promote_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
+		if !isGuildOfficer(m) {
+			return []outboundPacket{{Name: "guild_promote_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+		}
 		if len(p) >= 8 {
 			if msg, rest, err := protocol.ReadGuildString(p[4:]); err == nil {
 				g.PromoteMsg = strings.TrimSpace(msg)
@@ -1101,45 +1214,133 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if !ok {
 			return []outboundPacket{{Name: "guild_grade_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
-		var newGrade byte = m.Grade
-		if cmdID == protocol.CmdChangeGuildGrade || cmdID == protocol.CmdSetSubGuildMaster {
+		if cmdID == protocol.CmdGuildMasterDelegate {
+			if !isGuildMaster(m) {
+				return []outboundPacket{{Name: "guild_delegate_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+			}
+			targetName, _, err := protocol.ReadGuildString(p)
+			if err != nil {
+				return []outboundPacket{{Name: "guild_delegate_bad", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+			}
+			idx, _ := g.FindMemberByName(targetName)
+			if idx < 0 {
+				return []outboundPacket{{Name: "guild_delegate_miss", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x04)}}, nil
+			}
+			newMasterID := g.Members[idx].CharID
+			newMasterName := g.Members[idx].Name
+			for i := range g.Members {
+				if g.Members[i].Grade == 0 {
+					g.Members[i].Grade = 1
+				}
+			}
+			g.Members[idx].Grade = 0
+			_ = st.SaveGuild(ctx, g)
+			if _, updated := g.FindMember(w.role.ID); updated != nil {
+				m = *updated
+			}
+			delNoti := outboundPacket{Name: "guild_delegate_noti", Kind: 0, ID: protocol.NotiGuildMasterDelegate, Payload: protocol.EncodeGuildMasterDelegateNoti(newMasterName)}
+			w.broadcastGuildPeers(g, []outboundPacket{delNoti})
+			if w.hub != nil && newMasterID > 0 {
+				if nm := w.hub.LookupByCharID(newMasterID); nm != nil && nm != w {
+					w.hub.pushPackets(nm, []outboundPacket{
+						{Name: "guild_grade_noti", Kind: 0, ID: protocol.NotiChangeGuildMemberGrade, Payload: protocol.EncodeGuildMemberGradeNoti(0)},
+						{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, 0))},
+					})
+				}
+			}
+			return []outboundPacket{
+				{Name: "guild_grade_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
+				delNoti,
+				{Name: "guild_grade_noti", Kind: 0, ID: protocol.NotiChangeGuildMemberGrade, Payload: protocol.EncodeGuildMemberGradeNoti(m.Grade)},
+				{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, m.Grade))},
+			}, nil
+		}
+		if cmdID == protocol.CmdSetSubGuildMaster {
+			if !isGuildMaster(m) {
+				return []outboundPacket{{Name: "guild_submaster_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+			}
+			var targetGrade byte = 1
+			var targetName string
+			var targetCharID int64
+			if len(p) >= 1 && p[0] > 0 && p[0] < 6 {
+				targetGrade = p[0]
+			}
+			if len(p) >= 5 {
+				if s, _, err := protocol.ReadGuildString(p[1:]); err == nil {
+					targetName = strings.TrimSpace(s)
+				}
+			}
+			if targetName != "" {
+				idx, _ := g.FindMemberByName(targetName)
+				if idx < 0 {
+					return []outboundPacket{{Name: "guild_submaster_miss", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x04)}}, nil
+				}
+				if g.Members[idx].Grade == 0 {
+					return []outboundPacket{{Name: "guild_submaster_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+				}
+				g.Members[idx].Grade = targetGrade
+				targetCharID = g.Members[idx].CharID
+				targetName = g.Members[idx].Name
+			}
+			_ = st.SaveGuild(ctx, g)
+			if w.hub != nil && targetCharID > 0 {
+				if tp := w.hub.LookupByCharID(targetCharID); tp != nil && tp != w {
+					w.hub.pushPackets(tp, []outboundPacket{
+						{Name: "guild_grade_noti", Kind: 0, ID: protocol.NotiChangeGuildMemberGrade, Payload: protocol.EncodeGuildMemberGradeNoti(targetGrade)},
+						{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, targetGrade))},
+					})
+				}
+			}
+			return []outboundPacket{
+				{Name: "guild_submaster_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeSetSubGuildMasterAck(1, targetGrade, targetName, targetGrade)},
+				{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, m.Grade))},
+			}, nil
+		}
+		if cmdID == protocol.CmdChangeGuildGrade {
+			if !isGuildOfficer(m) {
+				return []outboundPacket{{Name: "guild_grade_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+			}
+			var newGrade byte = m.Grade
+			var targetCharID int64
 			if len(p) >= 1 {
 				cand := p[0]
-				if cand < 6 {
-					newGrade = cand
+				if cand == 0 || cand <= m.Grade || cand >= 6 {
+					return []outboundPacket{{Name: "guild_grade_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
 				}
+				newGrade = cand
 				if len(p) >= 5 {
 					if targetName, _, err := protocol.ReadGuildString(p[1:]); err == nil {
-						if idx, _ := g.FindMemberByName(targetName); idx >= 0 {
-							g.Members[idx].Grade = newGrade
+						idx, _ := g.FindMemberByName(targetName)
+						if idx < 0 {
+							return []outboundPacket{{Name: "guild_grade_miss", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x04)}}, nil
 						}
+						if g.Members[idx].Grade <= m.Grade {
+							return []outboundPacket{{Name: "guild_grade_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+						}
+						g.Members[idx].Grade = newGrade
+						targetCharID = g.Members[idx].CharID
 					}
 				}
 			}
-		} else if cmdID == protocol.CmdGuildMasterDelegate {
-			if targetName, _, err := protocol.ReadGuildString(p); err == nil {
-				if idx, _ := g.FindMemberByName(targetName); idx >= 0 {
-					for i := range g.Members {
-						if g.Members[i].Grade == 0 {
-							g.Members[i].Grade = 1
-						}
-					}
-					g.Members[idx].Grade = 0
-					if g.Members[idx].CharID == w.role.ID {
-						newGrade = 0
-					} else {
-						newGrade = 1
-					}
+			_ = st.SaveGuild(ctx, g)
+			if w.hub != nil && targetCharID > 0 {
+				if tp := w.hub.LookupByCharID(targetCharID); tp != nil && tp != w {
+					w.hub.pushPackets(tp, []outboundPacket{
+						{Name: "guild_grade_noti", Kind: 0, ID: protocol.NotiChangeGuildMemberGrade, Payload: protocol.EncodeGuildMemberGradeNoti(newGrade)},
+						{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, newGrade))},
+					})
 				}
 			}
+			return []outboundPacket{
+				{Name: "guild_grade_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
+				{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, m.Grade))},
+			}, nil
 		}
-		_ = st.SaveGuild(ctx, g)
-		if _, updated := g.FindMember(w.role.ID); updated != nil {
-			m = *updated
+		if !isGuildOfficer(m) {
+			return []outboundPacket{{Name: "guild_naming_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
 		}
 		return []outboundPacket{
 			{Name: "guild_grade_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
-			{Name: "guild_grade_noti", Kind: 0, ID: protocol.NotiChangeGuildMemberGrade, Payload: protocol.EncodeGuildMemberGradeNoti(newGrade)},
 			{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, m.Grade))},
 		}, nil
 
@@ -1148,6 +1349,9 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
 		if !ok || len(p) < 5 {
 			return []outboundPacket{{Name: "guild_gradename_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		if !isGuildOfficer(m) {
+			return []outboundPacket{{Name: "guild_gradename_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
 		}
 		idx := p[0]
 		if idx < 6 {
@@ -1171,14 +1375,31 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if !ok {
 			return []outboundPacket{{Name: "guild_rename_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
+		if !isGuildMaster(m) {
+			return []outboundPacket{{Name: "guild_rename_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+		}
 		if existing, exists, _ := st.GetGuildByName(ctx, newName); exists && existing.ID != g.ID {
 			return []outboundPacket{{Name: "guild_rename_dup", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x6a)}}, nil
 		}
 		g.Name = newName
 		_ = st.SaveGuild(ctx, g)
+		renameNoti := outboundPacket{Name: "guild_rename_noti", Kind: 0, ID: protocol.NotiChangeGuildNameToMembers, Payload: protocol.EncodeGuildRenameNoti(g.Name)}
+		if w.hub != nil {
+			for _, gm := range g.Members {
+				if gm.IsAI || gm.CharID <= 0 || gm.CharID == w.role.ID {
+					continue
+				}
+				if peer := w.hub.LookupByCharID(gm.CharID); peer != nil {
+					ppkts := []outboundPacket{renameNoti}
+					ppkts = append(ppkts, peer.guildUserInfoRefreshPacket()...)
+					ppkts = append(ppkts, outboundPacket{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, gm.Grade))})
+					w.hub.pushPackets(peer, ppkts)
+				}
+			}
+		}
 		out := []outboundPacket{
 			{Name: "guild_rename_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
-			{Name: "guild_rename_noti", Kind: 0, ID: protocol.NotiChangeGuildNameToMembers, Payload: protocol.EncodeGuildRenameNoti(g.Name)},
+			renameNoti,
 		}
 		out = append(out, w.guildUserInfoRefreshPacket()...)
 		out = append(out, w.guildStatusPackets(g, m)...)
@@ -1190,13 +1411,30 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if !ok {
 			return []outboundPacket{{Name: "guild_mark_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
+		if !isGuildOfficer(m) {
+			return []outboundPacket{{Name: "guild_mark_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+		}
 		if len(p) >= 4 {
 			g.Mark = binary.LittleEndian.Uint32(p[:4])
 		}
 		_ = st.SaveGuild(ctx, g)
+		markNoti := outboundPacket{Name: "guild_mark_noti", Kind: 0, ID: protocol.NotiGuildMarkChange, Payload: protocol.EncodeGuildMarkChangeNoti(g.ID)}
+		if w.hub != nil {
+			for _, gm := range g.Members {
+				if gm.IsAI || gm.CharID <= 0 || gm.CharID == w.role.ID {
+					continue
+				}
+				if peer := w.hub.LookupByCharID(gm.CharID); peer != nil {
+					ppkts := []outboundPacket{markNoti}
+					ppkts = append(ppkts, peer.guildUserInfoRefreshPacket()...)
+					ppkts = append(ppkts, outboundPacket{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, gm.Grade))})
+					w.hub.pushPackets(peer, ppkts)
+				}
+			}
+		}
 		out := []outboundPacket{
 			{Name: "guild_mark_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
-			{Name: "guild_mark_noti", Kind: 0, ID: protocol.NotiGuildMarkChange, Payload: protocol.EncodeGuildMarkChangeNoti(g.ID)},
+			markNoti,
 		}
 		out = append(out, w.guildUserInfoRefreshPacket()...)
 		out = append(out, w.guildStatusPackets(g, m)...)
@@ -1206,6 +1444,9 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
 		if !ok {
 			return []outboundPacket{{Name: "guild_rec_ch_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		if !isGuildOfficer(m) {
+			return []outboundPacket{{Name: "guild_rec_ch_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
 		}
 		if len(p) >= 2 {
 			g.RecommendChannel = binary.LittleEndian.Uint16(p[:2])
@@ -1222,6 +1463,9 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
 		if !ok {
 			return []outboundPacket{{Name: "guild_aura_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		if !isGuildOfficer(m) {
+			return []outboundPacket{{Name: "guild_aura_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
 		}
 		if len(p) >= 4 {
 			g.FlagAura1 = binary.LittleEndian.Uint32(p[:4])
@@ -1251,22 +1495,42 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 
 	case protocol.CmdReqGuildSecede, protocol.CmdGuildMemberSecede:
 		// Sender 0x143f25539: u8 reason + str targetName  OR  0x143f255b1: u8 reason + u32 0 (self)
-		g, _, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
+		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
 		if !ok {
 			return []outboundPacket{{Name: "guild_secede_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
 		var reason byte
 		targetID := w.role.ID
 		targetName := w.role.Name
+		targetGrade := m.Grade
 		if len(p) >= 1 {
 			reason = p[0]
 		}
 		if len(p) >= 5 {
 			if name, _, err := protocol.ReadGuildString(p[1:]); err == nil && strings.TrimSpace(name) != "" {
-				if _, tm := g.FindMemberByName(name); tm != nil {
-					targetID = tm.CharID
-					targetName = tm.Name
+				_, tm := g.FindMemberByName(name)
+				if tm == nil {
+					return []outboundPacket{{Name: "guild_secede_miss", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x04)}}, nil
 				}
+				targetID = tm.CharID
+				targetName = tm.Name
+				targetGrade = tm.Grade
+			}
+		}
+		if targetID != w.role.ID {
+			if !isGuildOfficer(m) || targetGrade <= m.Grade {
+				return []outboundPacket{{Name: "guild_secede_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+			}
+		} else if isGuildMaster(m) {
+			otherReal := false
+			for _, gm := range g.Members {
+				if !gm.IsAI && gm.CharID != w.role.ID {
+					otherReal = true
+					break
+				}
+			}
+			if otherReal {
+				return []outboundPacket{{Name: "guild_secede_master_blocked", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 			}
 		}
 		guildName := g.Name
@@ -1297,17 +1561,35 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		return out, nil
 
 	case protocol.CmdBreakGuild:
-		g, _, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
+		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
 		if !ok {
 			return []outboundPacket{{Name: "guild_break_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
+		if !isGuildMaster(m) || g.IsAI {
+			return []outboundPacket{{Name: "guild_break_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+		}
+		snapshot := g
 		if err := st.DeleteGuild(ctx, g.ID); err != nil {
 			return []outboundPacket{{Name: "guild_break_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
+		dismissNoti := outboundPacket{Name: "guild_dismiss_noti", Kind: 0, ID: protocol.NotiGuildDismiss, Payload: protocol.GuildAckOK()}
+		breakNoti := outboundPacket{Name: "guild_break_noti", Kind: 0, ID: protocol.NotiBreakGuild, Payload: protocol.GuildAckOK()}
+		if w.hub != nil {
+			for _, gm := range snapshot.Members {
+				if gm.IsAI || gm.CharID <= 0 || gm.CharID == w.role.ID {
+					continue
+				}
+				if peer := w.hub.LookupByCharID(gm.CharID); peer != nil {
+					ppkts := []outboundPacket{dismissNoti, breakNoti}
+					ppkts = append(ppkts, peer.guildUserInfoRefreshPacket()...)
+					w.hub.pushPackets(peer, ppkts)
+				}
+			}
+		}
 		out := []outboundPacket{
 			{Name: "guild_break_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
-			{Name: "guild_dismiss_noti", Kind: 0, ID: protocol.NotiGuildDismiss, Payload: protocol.GuildAckOK()},
-			{Name: "guild_break_noti", Kind: 0, ID: protocol.NotiBreakGuild, Payload: protocol.GuildAckOK()},
+			dismissNoti,
+			breakNoti,
 		}
 		out = append(out, w.guildUserInfoRefreshPacket()...)
 		return out, nil
@@ -1318,10 +1600,36 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if !ok {
 			return []outboundPacket{{Name: "guild_lvup_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
-		if g.Level < storage.GuildMaxLevel {
-			g.Level++
-			g.Score += 500
-			_ = st.SaveGuild(ctx, g)
+		if !isGuildOfficer(m) {
+			return []outboundPacket{{Name: "guild_lvup_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+		}
+		if g.Level >= storage.GuildMaxLevel {
+			return []outboundPacket{{Name: "guild_lvup_max", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		needExp := g.ExpMax()
+		costFund := uint32(g.Level) * 50000
+		if g.Exp < needExp {
+			return []outboundPacket{{Name: "guild_lvup_noexp", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		if g.Fund < costFund {
+			return []outboundPacket{{Name: "guild_lvup_nofund", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x05)}}, nil
+		}
+		g.Exp -= needExp
+		g.Fund -= costFund
+		g.Level++
+		g.Score += 500
+		_ = st.SaveGuild(ctx, g)
+		if w.hub != nil {
+			for _, gm := range g.Members {
+				if gm.IsAI || gm.CharID <= 0 || gm.CharID == w.role.ID {
+					continue
+				}
+				if peer := w.hub.LookupByCharID(gm.CharID); peer != nil {
+					w.hub.pushPackets(peer, []outboundPacket{
+						{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, gm.Grade))},
+					})
+				}
+			}
 		}
 		return []outboundPacket{
 			{Name: "guild_lvup_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
@@ -1342,32 +1650,21 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if !ok {
 			return []outboundPacket{{Name: "guild_buy_noguild", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
+		isGuildWide := def.Type == 1 || def.Type == 2 || def.Type == 3 || def.Type == 4 || def.Type == 5 || def.Type == 6
+		if isGuildWide {
+			if !isGuildOfficer(m) {
+				return []outboundPacket{{Name: "guild_buy_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+			}
+		} else if m.Grade > 4 {
+			return []outboundPacket{{Name: "guild_buy_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+		}
 		if g.Mileage < def.Cost {
 			return []outboundPacket{{Name: "guild_buy_nomileage", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x07)}}, nil
 		}
-		g.Mileage -= def.Cost
 		now := uint32(time.Now().Unix())
 		out := make([]outboundPacket, 0, 5)
-		if def.AddCoins > 0 {
-			if idx, _ := g.FindMember(w.role.ID); idx >= 0 {
-				g.Members[idx].Coins += def.AddCoins
-				m = g.Members[idx]
-			}
-			out = append(out, outboundPacket{Name: "guild_buy_coin_noti", Kind: 0, ID: protocol.NotiGuildMemberCoin, Payload: protocol.EncodeGuildMemberCoinNoti(m.Coins)})
-		} else if def.AddCap > 0 {
-			g.MaxMembers += def.AddCap
-		} else if def.Type == 1 || def.Type == 2 || def.Type == 3 {
-			exp := uint32(0)
-			if def.Days > 0 {
-				exp = now + uint32(def.Days)*86400
-			}
-			g.ActiveContents = append(g.ActiveContents, storage.GuildActiveContent{
-				Type:       def.Type,
-				ID:         contentID,
-				Flag:       1,
-				ExpireUnix: exp,
-			})
-		} else if def.ItemID > 0 && w.characters != nil && w.loot != nil {
+		isBagItem := def.ItemID > 0 && def.Type != 1 && def.Type != 2 && def.Type != 3 && def.AddCoins == 0 && def.AddCap == 0
+		if isBagItem && w.characters != nil && w.loot != nil {
 			invPkts, ierr := w.mutateGuildBag(ctx, fmt.Sprintf("guild:buy:%d:%d:%d", w.role.ID, contentID, time.Now().UnixNano()), func(bag *inventory.Bag) error {
 				local := catalog.LootCatalog{
 					Source: w.loot.Catalog.Source,
@@ -1382,13 +1679,60 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 				*bag = next
 				return nil
 			})
-			if ierr == nil {
-				out = append(out, invPkts...)
+			if ierr != nil {
+				return []outboundPacket{{Name: "guild_buy_bagfull", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+			}
+			out = append(out, invPkts...)
+		}
+		g.Mileage -= def.Cost
+		storage.AppendMileageLog(&g, w.role.Name, 7, contentID, def.Cost)
+		if def.AddCoins > 0 {
+			if idx, _ := g.FindMember(w.role.ID); idx >= 0 {
+				g.Members[idx].Coins += def.AddCoins
+				m = g.Members[idx]
+			}
+			out = append(out, outboundPacket{Name: "guild_buy_coin_noti", Kind: 0, ID: protocol.NotiGuildMemberCoin, Payload: protocol.EncodeGuildMemberCoinNoti(m.Coins)})
+		} else if def.AddCap > 0 {
+			g.MaxMembers += def.AddCap
+		} else if def.Type == 1 || def.Type == 2 || def.Type == 3 {
+			addSec := uint32(0)
+			if def.Days > 0 {
+				addSec = uint32(def.Days) * 86400
+			}
+			merged := false
+			for i := range g.ActiveContents {
+				if g.ActiveContents[i].Type == def.Type {
+					baseExp := now
+					if g.ActiveContents[i].ExpireUnix > baseExp {
+						baseExp = g.ActiveContents[i].ExpireUnix
+					}
+					g.ActiveContents[i].ID = contentID
+					g.ActiveContents[i].Flag = 1
+					if addSec > 0 {
+						g.ActiveContents[i].ExpireUnix = baseExp + addSec
+					} else {
+						g.ActiveContents[i].ExpireUnix = 0
+					}
+					merged = true
+					break
+				}
+			}
+			if !merged {
+				exp := uint32(0)
+				if addSec > 0 {
+					exp = now + addSec
+				}
+				g.ActiveContents = append(g.ActiveContents, storage.GuildActiveContent{
+					Type:       def.Type,
+					ID:         contentID,
+					Flag:       1,
+					ExpireUnix: exp,
+				})
 			}
 		}
 		_ = st.SaveGuild(ctx, g)
 		res := []outboundPacket{
-			{Name: "guild_buy_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeBuyGuildContentsAck(byte(contentID), g.Mileage)},
+			{Name: "guild_buy_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeBuyGuildContentsAck(1, contentID)},
 			{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, m.Grade))},
 		}
 		res = append(res, out...)
@@ -1422,6 +1766,7 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		g.Fund += amount
 		g.Mileage += 1000
 		g.Score += 100
+		storage.AppendMileageLog(&g, w.role.Name, 5, 0, 1000)
 		if idx, _ := g.FindMember(w.role.ID); idx >= 0 {
 			g.Members[idx].Coins += 20
 			g.Members[idx].TotalPoint += 100
@@ -1452,7 +1797,24 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		}
 		return []outboundPacket{{Name: "guild_attend_detail_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeTodayAttendanceDetailAck(names)}}, nil
 
-	case protocol.CmdReqGuildMileageHistory, protocol.CmdGuildContributeHistory:
+	case protocol.CmdReqGuildMileageHistory:
+		g, _, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
+		var rows []protocol.GuildMileageHistoryRowWire
+		if ok {
+			rows = make([]protocol.GuildMileageHistoryRowWire, 0, len(g.MileageLogs))
+			for _, l := range g.MileageLogs {
+				rows = append(rows, protocol.GuildMileageHistoryRowWire{
+					Timestamp:    l.Timestamp,
+					CharName:     l.CharName,
+					Action:       l.Action,
+					ContentID:    l.ContentID,
+					MileageDelta: l.MileageDelta,
+				})
+			}
+		}
+		return []outboundPacket{{Name: "guild_mileage_hist_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeGuildMileageHistoryAck(rows)}}, nil
+
+	case protocol.CmdGuildContributeHistory:
 		return []outboundPacket{{Name: "guild_history_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
 
 	case protocol.CmdContractOfGuild:
@@ -1483,23 +1845,102 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if !ok {
 			return []outboundPacket{{Name: "guild_cargo_push_noguild", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
-		invPkts, err := w.mutateGuildBag(ctx, fmt.Sprintf("guild:cargo-push:%d:%d", w.role.ID, time.Now().UnixNano()), func(bag *inventory.Bag) error {
-			for i := range bag.Items {
-				if bag.Items[i].Slot == invSlot && bag.Items[i].Template == tmpl {
-					if bag.Items[i].Amount < amount {
-						return errors.New("not enough quantity")
+		var removedItem *inventory.BagItem
+		var removedEquip *inventory.BagEquipment
+		var equipJSON json.RawMessage
+		// Pre-check item presence and type based on invSpace so we can check cargo capacity first.
+		if w.characters != nil {
+			if preBag, rerr := inventory.ReadBag(w.role.State); rerr == nil {
+				checkEquip := invSpace == 0
+				isEquip := false
+				found := false
+				if checkEquip {
+					for _, eq := range preBag.Equipment {
+						if eq.Slot == invSlot && eq.Template == tmpl {
+							isEquip = true
+							found = true
+							break
+						}
 					}
-					bag.Items[i].Amount -= amount
-					if bag.Items[i].Amount == 0 {
-						bag.Items = append(bag.Items[:i], bag.Items[i+1:]...)
+					if !found {
+						for _, it := range preBag.Items {
+							if it.Slot == invSlot && it.Template == tmpl {
+								found = true
+								break
+							}
+						}
 					}
-					return nil
+				} else {
+					for _, it := range preBag.Items {
+						if it.Slot == invSlot && it.Template == tmpl {
+							found = true
+							break
+						}
+					}
+					if !found {
+						for _, eq := range preBag.Equipment {
+							if eq.Slot == invSlot && eq.Template == tmpl {
+								isEquip = true
+								found = true
+								break
+							}
+						}
+					}
+				}
+				if found {
+					if _, cerr := st.GuildCargoCanPush(ctx, g.ID, tmpl, isEquip, cargoSlot); cerr != nil {
+						return []outboundPacket{{Name: "guild_cargo_push_full", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+					}
 				}
 			}
-			for i := range bag.Equipment {
-				if bag.Equipment[i].Slot == invSlot && bag.Equipment[i].Template == tmpl {
-					bag.Equipment = append(bag.Equipment[:i], bag.Equipment[i+1:]...)
-					amount = 1
+		}
+		reqAmount := amount
+		invPkts, err := w.mutateGuildBag(ctx, fmt.Sprintf("guild:cargo-push:%d:%d", w.role.ID, time.Now().UnixNano()), func(bag *inventory.Bag) error {
+			removedItem = nil
+			removedEquip = nil
+			amount = reqAmount
+			takeEquip := func() bool {
+				for i := range bag.Equipment {
+					if bag.Equipment[i].Slot == invSlot && bag.Equipment[i].Template == tmpl {
+						cp := bag.Equipment[i]
+						removedEquip = &cp
+						bag.Equipment = append(bag.Equipment[:i], bag.Equipment[i+1:]...)
+						amount = 1
+						return true
+					}
+				}
+				return false
+			}
+			takeItem := func() (bool, error) {
+				for i := range bag.Items {
+					if bag.Items[i].Slot == invSlot && bag.Items[i].Template == tmpl {
+						if bag.Items[i].Amount < amount {
+							return true, errors.New("not enough quantity")
+						}
+						cp := bag.Items[i]
+						cp.Amount = amount
+						removedItem = &cp
+						bag.Items[i].Amount -= amount
+						if bag.Items[i].Amount == 0 {
+							bag.Items = append(bag.Items[:i], bag.Items[i+1:]...)
+						}
+						return true, nil
+					}
+				}
+				return false, nil
+			}
+			if invSpace == 0 {
+				if takeEquip() {
+					return nil
+				}
+				if ok, err := takeItem(); ok {
+					return err
+				}
+			} else {
+				if ok, err := takeItem(); ok {
+					return err
+				}
+				if takeEquip() {
 					return nil
 				}
 			}
@@ -1508,8 +1949,30 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if err != nil {
 			return []outboundPacket{{Name: "guild_cargo_push_fail", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
-		updated, finalSlot, perr := st.GuildCargoPush(ctx, g.ID, w.role.Name, tmpl, amount, cargoSlot)
+		if removedEquip != nil {
+			if raw, merr := json.Marshal(removedEquip); merr == nil {
+				equipJSON = raw
+			}
+		}
+		updated, finalSlot, perr := st.GuildCargoPushItem(ctx, g.ID, w.role.Name, tmpl, amount, cargoSlot, equipJSON)
 		if perr != nil {
+			// Rollback removed item/equipment back to player's bag so zero items are lost.
+			_, _ = w.mutateGuildBag(ctx, fmt.Sprintf("guild:cargo-push-rollback:%d:%d", w.role.ID, time.Now().UnixNano()), func(bag *inventory.Bag) error {
+				if removedEquip != nil {
+					bag.Equipment = append(bag.Equipment, *removedEquip)
+					return nil
+				}
+				if removedItem != nil {
+					for i := range bag.Items {
+						if bag.Items[i].Slot == removedItem.Slot && bag.Items[i].Template == removedItem.Template {
+							bag.Items[i].Amount += removedItem.Amount
+							return nil
+						}
+					}
+					bag.Items = append(bag.Items, *removedItem)
+				}
+				return nil
+			})
 			return []outboundPacket{{Name: "guild_cargo_push_full", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
 		out := []outboundPacket{{Name: "guild_cargo_push_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeGuildCargoPushAck(invSpace, invSlot, amount, finalSlot)}}
@@ -1525,9 +1988,12 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		cargoSlot := binary.LittleEndian.Uint16(p[0:2])
 		amount := binary.LittleEndian.Uint32(p[6:10])
 		invSpace := p[10]
-		g, _, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
+		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
 		if !ok {
 			return []outboundPacket{{Name: "guild_cargo_pop_noguild", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		if !canGuildUseCargoPop(g, m) {
+			return []outboundPacket{{Name: "guild_cargo_pop_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
 		}
 		updated, popped, err := st.GuildCargoPop(ctx, g.ID, w.role.Name, cargoSlot, amount)
 		if err != nil {
@@ -1535,6 +2001,36 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		}
 		var destSlot uint16
 		invPkts, ierr := w.mutateGuildBag(ctx, fmt.Sprintf("guild:cargo-pop:%d:%d", w.role.ID, time.Now().UnixNano()), func(bag *inventory.Bag) error {
+			if len(popped.EquipJSON) > 0 && string(popped.EquipJSON) != "null" {
+				var eq inventory.BagEquipment
+				if uerr := json.Unmarshal(popped.EquipJSON, &eq); uerr != nil || eq.Template == 0 {
+					return errors.New("corrupt cargo equipment record")
+				}
+				occupied := map[uint16]bool{}
+				for _, it := range bag.Items {
+					occupied[it.Slot] = true
+				}
+				for _, ex := range bag.Equipment {
+					occupied[ex.Slot] = true
+				}
+				eqRange := w.guildEquipSlotRange()
+				freeSlot := uint16(0)
+				found := false
+				for sl := eqRange[0]; sl <= eqRange[1]; sl++ {
+					if !occupied[sl] {
+						freeSlot = sl
+						found = true
+						break
+					}
+				}
+				if !found {
+					return errors.New("equipment bag is full")
+				}
+				eq.Slot = freeSlot
+				bag.Equipment = append(bag.Equipment, eq)
+				destSlot = freeSlot
+				return nil
+			}
 			if w.loot == nil {
 				return errors.New("loot catalog unavailable")
 			}
@@ -1553,7 +2049,7 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 			return nil
 		})
 		if ierr != nil {
-			_, _, _ = st.GuildCargoPush(ctx, g.ID, w.role.Name, popped.Template, popped.Amount, cargoSlot)
+			_, _, _ = st.GuildCargoPushItem(ctx, g.ID, w.role.Name, popped.Template, popped.Amount, cargoSlot, popped.EquipJSON)
 			return []outboundPacket{{Name: "guild_cargo_pop_bagfull", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
 		out := []outboundPacket{{Name: "guild_cargo_pop_ack", Kind: 1, ID: cmdID, Payload: protocol.EncodeGuildCargoPopAck(cargoSlot, invSpace, destSlot, popped.Amount)}}
@@ -1568,9 +2064,12 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		}
 		srcSlot := binary.LittleEndian.Uint16(p[0:2])
 		dstSlot := binary.LittleEndian.Uint16(p[6:8])
-		g, _, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
+		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
 		if !ok {
 			return []outboundPacket{{Name: "guild_cargo_move_noguild", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		if !canGuildUseCargoPop(g, m) {
+			return []outboundPacket{{Name: "guild_cargo_move_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
 		}
 		updated, err := st.GuildCargoMove(ctx, g.ID, w.role.Name, srcSlot, dstSlot)
 		if err != nil {
@@ -1603,35 +2102,86 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 		if !ok {
 			return []outboundPacket{{Name: "guild_cargo_upg_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
 		}
+		if !isGuildOfficer(m) {
+			return []outboundPacket{{Name: "guild_cargo_upg_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+		}
 		updated, err := st.GuildCargoUpgrade(ctx, g.ID, w.role.Name)
 		if err != nil {
-			return []outboundPacket{{Name: "guild_cargo_upg_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+			errCode := uint16(0x64)
+			if errors.Is(err, storage.ErrGuildInsufficient) {
+				errCode = 0x05
+			}
+			return []outboundPacket{{Name: "guild_cargo_upg_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(errCode)}}, nil
 		}
+		cargoNoti := outboundPacket{Name: "guild_cargo_noti", Kind: 0, ID: protocol.NotiGuildCargo, Payload: protocol.EncodeGuildCargoNoti(updated.CargoCapacity, w.guildCargoRows(updated))}
+		w.broadcastGuildPeers(updated, []outboundPacket{cargoNoti})
 		return []outboundPacket{
 			{Name: "guild_cargo_upg_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
-			{Name: "guild_cargo_noti", Kind: 0, ID: protocol.NotiGuildCargo, Payload: protocol.EncodeGuildCargoNoti(updated.CargoCapacity, w.guildCargoRows(updated))},
+			cargoNoti,
 			{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(updated, m.Grade))},
 		}, nil
 
 	// --- Guild Board & Agit ---
-	case protocol.CmdOpenGuildBoard, protocol.CmdRefreshGuildBoard, protocol.CmdWriteGuildBoard, protocol.CmdDeleteGuildBoardText:
+	case protocol.CmdOpenGuildBoard, protocol.CmdRefreshGuildBoard:
 		return []outboundPacket{{Name: "guild_board_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
+
+	case protocol.CmdWriteGuildBoard:
+		g, _, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
+		if !ok {
+			return []outboundPacket{{Name: "guild_board_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		title, rest, err := protocol.ReadGuildString(p)
+		if err != nil {
+			return []outboundPacket{{Name: "guild_board_bad", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		body := ""
+		if len(rest) >= 4 {
+			if b, _, berr := protocol.ReadGuildString(rest); berr == nil {
+				body = b
+			}
+		}
+		_, _, _ = st.AddGuildBoardPost(ctx, g.ID, w.role.Name, title, body)
+		return []outboundPacket{{Name: "guild_board_write_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
+
+	case protocol.CmdDeleteGuildBoardText:
+		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
+		if !ok || len(p) < 4 {
+			return []outboundPacket{{Name: "guild_board_del_err", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+		}
+		postID := binary.LittleEndian.Uint32(p[:4])
+		if _, _, err := st.DeleteGuildBoardPost(ctx, g.ID, postID, w.role.Name, isGuildOfficer(m)); err != nil {
+			return []outboundPacket{{Name: "guild_board_del_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+		}
+		return []outboundPacket{{Name: "guild_board_del_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()}}, nil
 
 	case protocol.CmdCheckCreateGuildAgit, protocol.CmdCreateGuildAgit, protocol.CmdDeleteGuildAgit, protocol.CmdUpgradeGuildAgit, protocol.CmdGuildUpgradePopupInfo:
 		g, m, ok, _ := st.GetGuildByChar(ctx, w.role.ID)
 		if ok {
 			switch cmdID {
 			case protocol.CmdCreateGuildAgit:
-				g.HasAgit = true
-				if g.AgitLevel == 0 {
-					g.AgitLevel = 1
+				if !isGuildOfficer(m) {
+					return []outboundPacket{{Name: "guild_agit_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
 				}
-				_ = st.SaveGuild(ctx, g)
+				const createCost uint32 = 100000
+				if !g.HasAgit {
+					if g.Fund < createCost {
+						return []outboundPacket{{Name: "guild_agit_nofund", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x05)}}, nil
+					}
+					g.Fund -= createCost
+					g.HasAgit = true
+					if g.AgitLevel == 0 {
+						g.AgitLevel = 1
+					}
+					_ = st.SaveGuild(ctx, g)
+				}
 				return []outboundPacket{
 					{Name: "guild_agit_create_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
 					{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, m.Grade))},
 				}, nil
 			case protocol.CmdDeleteGuildAgit:
+				if !isGuildMaster(m) {
+					return []outboundPacket{{Name: "guild_agit_del_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
+				}
 				g.HasAgit = false
 				_ = st.SaveGuild(ctx, g)
 				return []outboundPacket{
@@ -1639,10 +2189,23 @@ func (w *worldSession) handleGuildCommand(cmdID uint16, p []byte) ([]outboundPac
 					{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, m.Grade))},
 				}, nil
 			case protocol.CmdUpgradeGuildAgit:
-				if g.AgitLevel < 5 {
-					g.AgitLevel++
-					_ = st.SaveGuild(ctx, g)
+				if !isGuildOfficer(m) {
+					return []outboundPacket{{Name: "guild_agit_upg_perm", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x0c)}}, nil
 				}
+				if g.AgitLevel >= 5 {
+					return []outboundPacket{{Name: "guild_agit_max", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x64)}}, nil
+				}
+				lv := uint32(g.AgitLevel)
+				if lv == 0 {
+					lv = 1
+				}
+				costFund := lv * 100000
+				if g.Fund < costFund {
+					return []outboundPacket{{Name: "guild_agit_nofund", Kind: 1, ID: cmdID, Payload: protocol.GuildAckErr(0x05)}}, nil
+				}
+				g.Fund -= costFund
+				g.AgitLevel++
+				_ = st.SaveGuild(ctx, g)
 				return []outboundPacket{
 					{Name: "guild_agit_upg_ack", Kind: 1, ID: cmdID, Payload: protocol.GuildAckOK()},
 					{Name: "guild_info_noti", Kind: 0, ID: protocol.NotiGuildInfo, Payload: protocol.EncodeGuildInfoNoti(buildGuildInfoWire(g, m.Grade))},

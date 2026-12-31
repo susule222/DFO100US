@@ -9288,6 +9288,86 @@ static void pvp_diag_tick(void *ch)
     }
 }
 
+// Arena Practice Mode UI hygiene (DFO.exe v2.24.0.124 verified RVAs)
+#define PVP_GLOBAL_UIMGR_RVA       0x9788E00
+#define PVP_FN_IS_WIN_VISIBLE_RVA  0x47EF890
+#define PVP_FN_SHOW_WIN_RVA        0x47F6D80
+#define PVP_FN_HIDE_WIN_RVA        0x47FF3C0
+#define PVP_FN_STAGE_ON_LEAVE_RVA  0x4DF6020
+#define PVP_WIN_ARENA_LOBBY        0x3A
+#define PVP_WIN_PRACTICE           0x261
+
+typedef unsigned char (__fastcall *pvp_is_win_visible_fn)(void *ui_mgr, int win_id);
+typedef void (__fastcall *pvp_show_win_fn)(void *ui_mgr, int win_id, int a3, int a4);
+typedef void (__fastcall *pvp_hide_win_fn)(void *ui_mgr, int win_id, int a3, int a4);
+typedef unsigned char (__fastcall *pvp_stage_on_leave_fn)(void *stage);
+
+static volatile LONG g_pvp_hid_lobby_3a = 0;
+static pvp_stage_on_leave_fn g_pvp_orig_stage_on_leave = NULL;
+
+static void pvp_practice_ui_tick(void *ch)
+{
+    __try {
+        if (ch == NULL || g_uap_exe == NULL) {
+            return;
+        }
+        void *lp = ((uap_get_local_plr_fn)(g_uap_exe + UAP_FN_GET_LOCAL_PLR_RVA))();
+        if (ch != lp) {
+            return;
+        }
+        void *ui_mgr = *(void **)(g_uap_exe + PVP_GLOBAL_UIMGR_RVA);
+        if (ui_mgr == NULL) {
+            return;
+        }
+        pvp_is_win_visible_fn fn_vis  = (pvp_is_win_visible_fn)(g_uap_exe + PVP_FN_IS_WIN_VISIBLE_RVA);
+        pvp_show_win_fn       fn_show = (pvp_show_win_fn)(g_uap_exe + PVP_FN_SHOW_WIN_RVA);
+        pvp_hide_win_fn       fn_hide = (pvp_hide_win_fn)(g_uap_exe + PVP_FN_HIDE_WIN_RVA);
+
+        int scene = uap_get_scene_type();
+        void *gw = ((uap_get_game_mgr_fn)(g_uap_exe + UAP_FN_GET_GAME_MGR_RVA))();
+        int ch_type = gw ? *(int *)((BYTE *)gw + 0x1078) : -1;
+
+        if (scene == 4) {
+            if (fn_vis(ui_mgr, PVP_WIN_ARENA_LOBBY)) {
+                fn_hide(ui_mgr, PVP_WIN_ARENA_LOBBY, -1, 0);
+                InterlockedExchange(&g_pvp_hid_lobby_3a, 1);
+                uap_log("pvp-practice-ui: hid lobby 0x3A in PvPStage\n");
+            }
+        } else if (scene == 1 && ch_type == 8) {
+            if (fn_vis(ui_mgr, PVP_WIN_PRACTICE)) {
+                fn_hide(ui_mgr, PVP_WIN_PRACTICE, -1, 0);
+            }
+            if (InterlockedExchange(&g_pvp_hid_lobby_3a, 0) != 0) {
+                if (!fn_vis(ui_mgr, PVP_WIN_ARENA_LOBBY)) {
+                    fn_show(ui_mgr, PVP_WIN_ARENA_LOBBY, 0, 0);
+                    uap_log("pvp-practice-ui: restored lobby 0x3A in Arena town\n");
+                }
+            }
+        } else {
+            InterlockedExchange(&g_pvp_hid_lobby_3a, 0);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static unsigned char __fastcall hook_pvp_stage_on_leave(void *stage)
+{
+    __try {
+        if (g_uap_exe != NULL) {
+            void *ui_mgr = *(void **)(g_uap_exe + PVP_GLOBAL_UIMGR_RVA);
+            if (ui_mgr != NULL) {
+                pvp_is_win_visible_fn fn_vis  = (pvp_is_win_visible_fn)(g_uap_exe + PVP_FN_IS_WIN_VISIBLE_RVA);
+                pvp_hide_win_fn       fn_hide = (pvp_hide_win_fn)(g_uap_exe + PVP_FN_HIDE_WIN_RVA);
+                if (fn_vis(ui_mgr, PVP_WIN_PRACTICE)) {
+                    fn_hide(ui_mgr, PVP_WIN_PRACTICE, -1, 0);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return g_pvp_orig_stage_on_leave(stage);
+}
+
 static void __fastcall hook_uap_charac_proc(void *ch)
 {
     if (g_uap_in_dungeon && ch != NULL) {
@@ -9308,6 +9388,7 @@ static void __fastcall hook_uap_charac_proc(void *ch)
             }
         }
     }
+    pvp_practice_ui_tick(ch);
     pvp_diag_tick(ch);
     g_uap_orig_charac_proc(ch);
 }
@@ -9662,7 +9743,21 @@ static void install_ai_party_hooks(void)
             end_ok = 1;
         }
     }
-    uap_log("uap: player-identity party AI hooks installed ok=%d cin=%d sk=%d end=%d\n", ok, cin_ok, sk_ok, end_ok);
+    static const BYTE exp_pvp_leave[26] = {
+        0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10,
+        0x48,0x89,0x74,0x24,0x18,0x48,0x89,0x7C,0x24,0x20,
+        0x41,0x56,0x48,0x83,0xEC,0x20
+    };
+    BYTE *p_pvp_leave = g_uap_exe + PVP_FN_STAGE_ON_LEAVE_RVA;
+    int pvp_leave_ok = 0;
+    if (is_rva_in_exe_image(exe, PVP_FN_STAGE_ON_LEAVE_RVA, sizeof(exp_pvp_leave)) &&
+        memcmp(p_pvp_leave, exp_pvp_leave, sizeof(exp_pvp_leave)) == 0) {
+        g_pvp_orig_stage_on_leave = (pvp_stage_on_leave_fn)pf_trampoline(p_pvp_leave, sizeof(exp_pvp_leave));
+        if (g_pvp_orig_stage_on_leave != NULL) {
+            pvp_leave_ok = pf_patch_jmp(p_pvp_leave, (void *)hook_pvp_stage_on_leave, sizeof(exp_pvp_leave));
+        }
+    }
+    uap_log("uap: player-identity party AI hooks installed ok=%d cin=%d sk=%d end=%d pvp_leave=%d\n", ok, cin_ok, sk_ok, end_ok, pvp_leave_ok);
 }
 
 #include "ngs_plugin_host.inc"
