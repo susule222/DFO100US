@@ -177,8 +177,14 @@ def load_hero_illust(packs: Path, extra_packs: tuple[Path, ...] = ()) -> Image.I
     return None
 
 
-def make_scenic_backdrop(im: Image.Image, width: int, height: int, overscan: int = 0) -> Image.Image:
-    """Compose a rich, atmospheric dark-gold Lv.100 window backdrop with optional pan overscan."""
+def make_scenic_backdrop(
+    im: Image.Image,
+    width: int,
+    height: int,
+    overscan: int = 0,
+    clear: bool = False,
+) -> Image.Image:
+    """Compose a rich window backdrop with optional pan overscan (clear=True preserves crisp full-bleed key art)."""
     pad = max(0, int(overscan))
     w = max(320, int(width)) + pad * 2
     h = max(240, int(height)) + pad * 2
@@ -189,6 +195,9 @@ def make_scenic_backdrop(im: Image.Image, width: int, height: int, overscan: int
     x0 = (nw - w) // 2
     y0 = max(0, (nh - h) // 3)
     cropped = resized.crop((x0, y0, x0 + w, y0 + h)).convert('RGBA')
+    if clear:
+        # Preserve original crispness and bright daylight contrast for the official full-bleed edition
+        return ImageEnhance.Color(cropped).enhance(1.04)
     # Luminous richness and soft depth so animated aurora & foreground glass cards shine harmoniously
     cropped = ImageEnhance.Color(cropped).enhance(1.16)
     cropped = ImageEnhance.Brightness(cropped).enhance(0.60)

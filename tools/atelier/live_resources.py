@@ -62,7 +62,8 @@ def load_config(config_path: Path | None = None) -> dict:
         'npk_mode': 'auto',
         'npk_dir': '',
         'extra_npk_dirs': [],
-        'wallpaper': 'wisdom',
+        'wallpaper': 'edition_art',
+        'launcher_edition': 'official_cinematic',
         'auto_stop_server_on_exit': True,
         'animated_bg': True,
     }
@@ -86,7 +87,8 @@ def save_config(cfg: dict, config_path: Path | None = None) -> dict:
         'npk_mode': 'manual' if cfg.get('npk_mode') == 'manual' else 'auto',
         'npk_dir': str(cfg.get('npk_dir') or ''),
         'extra_npk_dirs': [str(x) for x in (cfg.get('extra_npk_dirs') or []) if x],
-        'wallpaper': str(cfg.get('wallpaper') or 'wisdom'),
+        'wallpaper': str(cfg.get('wallpaper') or 'edition_art'),
+        'launcher_edition': str(cfg.get('launcher_edition') or 'official_cinematic'),
         'auto_stop_server_on_exit': bool(cfg.get('auto_stop_server_on_exit', True)),
         'animated_bg': bool(cfg.get('animated_bg', True)),
     }

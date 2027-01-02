@@ -9662,7 +9662,14 @@ static void pvp_diag_tick(void *ch)
 #define PVP_FN_IS_WIN_VISIBLE_RVA  0x47EF890
 #define PVP_FN_SHOW_WIN_RVA        0x47F6D80
 #define PVP_FN_HIDE_WIN_RVA        0x47FF3C0
-#define PVP_FN_STAGE_ON_LEAVE_RVA  0x4DF6020
+#define PVP_FN_STAGE_ON_LEAVE_RVA     0x4DF6020
+#define PVP_FN_SM_SWITCH_TREE_RVA     0x3EF6B30
+#define PVP_FN_SM_UNREG_ALL_CMD_RVA   0x3EF7850
+#define PVP_FN_SM_GET_OWNER_RVA       0x3EF8650
+#define PVP_FN_SM_REG_ALL_CMD_RVA     0x3EF8FA0
+#define PVP_FN_SKILL_REG_CMD_RVA      0x3ECB880
+#define PVP_FN_SKILL_CAN_CUST_CMD_RVA 0x3EE8140
+#define PVP_FN_WEAK_PTR_GET_RVA       0x4F2B2B0
 #define PVP_WIN_ARENA_LOBBY        0x3A
 #define PVP_WIN_PRACTICE           0x261
 
@@ -9670,9 +9677,140 @@ typedef unsigned char (__fastcall *pvp_is_win_visible_fn)(void *ui_mgr, int win_
 typedef void (__fastcall *pvp_show_win_fn)(void *ui_mgr, int win_id, int a3, int a4);
 typedef void (__fastcall *pvp_hide_win_fn)(void *ui_mgr, int win_id, int a3, int a4);
 typedef unsigned char (__fastcall *pvp_stage_on_leave_fn)(void *stage);
+typedef void (__fastcall *pvp_sm_switch_tree_fn)(void *sm, int tree);
+typedef void (__fastcall *pvp_sm_unreg_all_cmd_fn)(void *sm, int tree);
+typedef void *(__fastcall *pvp_sm_get_owner_fn)(void *sm);
+typedef void (__fastcall *pvp_sm_reg_all_cmd_fn)(void *sm, int tree);
+typedef void (__fastcall *pvp_skill_reg_cmd_fn)(void *skill, void *cmd_checker, BYTE high_prio);
+typedef BYTE (__fastcall *pvp_skill_can_cust_cmd_fn)(void *skill);
+typedef void *(__fastcall *pvp_weak_ptr_get_fn)(void *weak_slot);
 
 static volatile LONG g_pvp_hid_lobby_3a = 0;
+static volatile LONG g_pvp_cmd_prio_logs = 0;
 static pvp_stage_on_leave_fn g_pvp_orig_stage_on_leave = NULL;
+static pvp_sm_switch_tree_fn g_pvp_orig_sm_switch_tree = NULL;
+static pvp_sm_reg_all_cmd_fn g_pvp_orig_sm_reg_all_cmds = NULL;
+
+static int pvp_sm_is_local_player(void *sm)
+{
+    if (g_uap_exe == NULL || sm == NULL) {
+        return 0;
+    }
+    __try {
+        pvp_sm_get_owner_fn fn_get_owner = (pvp_sm_get_owner_fn)(g_uap_exe + PVP_FN_SM_GET_OWNER_RVA);
+        uap_get_local_plr_fn fn_get_lp   = (uap_get_local_plr_fn)(g_uap_exe + UAP_FN_GET_LOCAL_PLR_RVA);
+        void *lp = fn_get_lp();
+        return (lp != NULL && fn_get_owner(sm) == lp) ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static void rebuild_sm_commands_priority(void *sm, int tree)
+{
+    if (g_uap_exe == NULL || sm == NULL || (tree != 0 && tree != 1)) {
+        return;
+    }
+    __try {
+        pvp_sm_get_owner_fn      fn_get_owner = (pvp_sm_get_owner_fn)(g_uap_exe + PVP_FN_SM_GET_OWNER_RVA);
+        uap_get_local_plr_fn     fn_get_lp    = (uap_get_local_plr_fn)(g_uap_exe + UAP_FN_GET_LOCAL_PLR_RVA);
+        pvp_sm_unreg_all_cmd_fn  fn_unreg_all = (pvp_sm_unreg_all_cmd_fn)(g_uap_exe + PVP_FN_SM_UNREG_ALL_CMD_RVA);
+        pvp_weak_ptr_get_fn      fn_weak_get  = (pvp_weak_ptr_get_fn)(g_uap_exe + PVP_FN_WEAK_PTR_GET_RVA);
+        pvp_skill_can_cust_cmd_fn fn_can_cust = (pvp_skill_can_cust_cmd_fn)(g_uap_exe + PVP_FN_SKILL_CAN_CUST_CMD_RVA);
+        pvp_skill_reg_cmd_fn     fn_reg_cmd   = (pvp_skill_reg_cmd_fn)(g_uap_exe + PVP_FN_SKILL_REG_CMD_RVA);
+
+        void *lp = fn_get_lp();
+        if (lp == NULL || fn_get_owner(sm) != lp) {
+            return;
+        }
+        void *cmd_checker = *(void **)((BYTE *)sm + 0x130);
+        if (cmd_checker == NULL) {
+            return;
+        }
+        BYTE *active_begin = *(BYTE **)((BYTE *)sm + 0x90);
+        BYTE *active_end   = *(BYTE **)((BYTE *)sm + 0x98);
+        if (active_begin == NULL || active_end < active_begin) {
+            return;
+        }
+        __int64 active_cnt = (active_end - active_begin) / 0x20;
+        BYTE *tree_begin = *(BYTE **)((BYTE *)sm + 0xD0 + (size_t)tree * 0x20);
+        BYTE *tree_end   = *(BYTE **)((BYTE *)sm + 0xD8 + (size_t)tree * 0x20);
+        if (tree_begin == NULL || tree_end < tree_begin) {
+            return;
+        }
+        __int64 tree_cnt = (tree_end - tree_begin) / 0x20;
+        __int64 n = (active_cnt < tree_cnt) ? active_cnt : tree_cnt;
+        if (n > 1024) {
+            n = 1024;
+        }
+        if (n <= 0) {
+            return;
+        }
+
+        // Unregister both trees' alive skill commands without touching non-skill
+        // CUserChar commands (such as dash) in CCommandChecker::m_commands.
+        BYTE *t0_begin = *(BYTE **)((BYTE *)sm + 0xD0);
+        BYTE *t0_end   = *(BYTE **)((BYTE *)sm + 0xD8);
+        if (t0_begin != NULL && t0_end >= t0_begin && (t0_end - t0_begin) / 0x20 >= active_cnt) {
+            fn_unreg_all(sm, 0);
+        }
+        BYTE *t1_begin = *(BYTE **)((BYTE *)sm + 0xF0);
+        BYTE *t1_end   = *(BYTE **)((BYTE *)sm + 0xF8);
+        if (t1_begin != NULL && t1_end >= t1_begin && (t1_end - t1_begin) / 0x20 >= active_cnt) {
+            fn_unreg_all(sm, 1);
+        }
+
+        int cust_cnt = 0;
+        int noncust_cnt = 0;
+        // Pass 1: reverse slot order + high_prio=1 puts all customizable primary skills
+        // ahead of equal-length non-customizable contextual skills and any leaked Level=0
+        // commands, while preserving forward slot order among primary skills.
+        for (int i = (int)n - 1; i >= 0; i--) {
+            void *raw = fn_weak_get(tree_begin + (size_t)i * 0x20);
+            if (raw == NULL || (uintptr_t)raw <= 0x10) {
+                continue;
+            }
+            void *sk = (BYTE *)raw - 0x10;
+            if (fn_can_cust(sk)) {
+                fn_reg_cmd(sk, cmd_checker, 1);
+                cust_cnt++;
+            }
+        }
+        // Pass 2: forward slot order + high_prio=0 appends non-customizable contextual skills.
+        for (int i = 0; i < (int)n; i++) {
+            void *raw = fn_weak_get(tree_begin + (size_t)i * 0x20);
+            if (raw == NULL || (uintptr_t)raw <= 0x10) {
+                continue;
+            }
+            void *sk = (BYTE *)raw - 0x10;
+            if (!fn_can_cust(sk)) {
+                fn_reg_cmd(sk, cmd_checker, 0);
+                noncust_cnt++;
+            }
+        }
+        if (InterlockedIncrement(&g_pvp_cmd_prio_logs) <= 8) {
+            uap_log("pvp-cmd-prio: rebuild sm=%p tree=%d cust=%d noncust=%d\n",
+                    sm, tree, cust_cnt, noncust_cnt);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        uap_log("pvp-cmd-prio: SEH exception code=0x%08lX\n", (unsigned long)GetExceptionCode());
+    }
+}
+
+static void __fastcall hook_pvp_sm_switch_tree(void *sm, int tree)
+{
+    g_pvp_orig_sm_switch_tree(sm, tree);
+    rebuild_sm_commands_priority(sm, tree);
+}
+
+static void __fastcall hook_pvp_sm_reg_all_cmds(void *sm, int tree)
+{
+    if (g_uap_exe != NULL && sm != NULL && (tree == 0 || tree == 1) && pvp_sm_is_local_player(sm)) {
+        rebuild_sm_commands_priority(sm, tree);
+        return;
+    }
+    g_pvp_orig_sm_reg_all_cmds(sm, tree);
+}
 
 static void pvp_practice_ui_tick(void *ch)
 {
@@ -10246,8 +10384,31 @@ static void install_ai_party_hooks(void)
             udp_ok = pf_patch_jmp(p_udp_send, (void *)hook_uap_udp_send_dispatch, sizeof(exp_udp_send_dispatch));
         }
     }
-    uap_log("uap: player-identity party AI hooks installed ok=%d cin=%d sk=%d end=%d pvp_leave=%d cast_sub_ok=%d udp_ok=%d\n",
-            ok, cin_ok, sk_ok, end_ok, pvp_leave_ok, cast_sub_ok, udp_ok);
+    static const BYTE exp_sm_switch_tree[19] = {
+        0x40,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,
+        0x48,0x8B,0xEC,0x48,0x83,0xEC,0x60
+    };
+    static const BYTE exp_sm_reg_all_cmds[17] = {
+        0x40,0x53,0x41,0x56,0x41,0x57,0x48,0x83,0xEC,0x20,
+        0x4C,0x8B,0xB1,0x98,0x00,0x00,0x00
+    };
+    BYTE *p_sm_switch = g_uap_exe + PVP_FN_SM_SWITCH_TREE_RVA;
+    BYTE *p_sm_regall = g_uap_exe + PVP_FN_SM_REG_ALL_CMD_RVA;
+    int sm_cmd_prio_ok = 0;
+    if (is_rva_in_exe_image(exe, PVP_FN_SM_SWITCH_TREE_RVA, sizeof(exp_sm_switch_tree)) &&
+        is_rva_in_exe_image(exe, PVP_FN_SM_REG_ALL_CMD_RVA, sizeof(exp_sm_reg_all_cmds)) &&
+        memcmp(p_sm_switch, exp_sm_switch_tree, sizeof(exp_sm_switch_tree)) == 0 &&
+        memcmp(p_sm_regall, exp_sm_reg_all_cmds, sizeof(exp_sm_reg_all_cmds)) == 0) {
+        g_pvp_orig_sm_switch_tree  = (pvp_sm_switch_tree_fn)pf_trampoline(p_sm_switch, sizeof(exp_sm_switch_tree));
+        g_pvp_orig_sm_reg_all_cmds = (pvp_sm_reg_all_cmd_fn)pf_trampoline(p_sm_regall, sizeof(exp_sm_reg_all_cmds));
+        if (g_pvp_orig_sm_switch_tree != NULL && g_pvp_orig_sm_reg_all_cmds != NULL) {
+            sm_cmd_prio_ok =
+                pf_patch_jmp(p_sm_switch, (void *)hook_pvp_sm_switch_tree, sizeof(exp_sm_switch_tree)) &&
+                pf_patch_jmp(p_sm_regall, (void *)hook_pvp_sm_reg_all_cmds, sizeof(exp_sm_reg_all_cmds));
+        }
+    }
+    uap_log("uap: player-identity party AI hooks installed ok=%d cin=%d sk=%d end=%d pvp_leave=%d cast_sub_ok=%d udp_ok=%d sm_cmd_prio=%d\n",
+            ok, cin_ok, sk_ok, end_ok, pvp_leave_ok, cast_sub_ok, udp_ok, sm_cmd_prio_ok);
 }
 
 #include "ngs_plugin_host.inc"

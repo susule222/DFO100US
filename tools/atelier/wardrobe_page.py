@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -412,7 +413,8 @@ class FittingRoom(QWidget):
 
         self.figure = QLabel()
         self.figure.setAlignment(Qt.AlignCenter)
-        self.figure.setMinimumSize(280, 225)
+        self.figure.setMinimumSize(220, 175)
+        self.figure.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.figure.setStyleSheet('background:#15131e;border:1px solid #67513a;border-radius:9px;')
         l_lay.addWidget(self.figure, 1)
 
@@ -1067,8 +1069,8 @@ class FittingRoom(QWidget):
                 aura_ms=use_ms,
             )
             zoom = float(self.zoom_combo.currentData() or 2.0)
-            target_w = max(290, self.figure.width() - 4)
-            target_h = max(270, self.figure.height() - 4)
+            target_w = max(180, self.figure.width() - 6)
+            target_h = max(140, self.figure.height() - 6)
             anchor = getattr(self.stage, 'last_anchor', None)
             outfit_rect = getattr(self.stage, 'last_outfit_rect', None)
             ol, ot, or_, ob = outfit_rect if outfit_rect is not None else (0, 0, im.width, im.height)

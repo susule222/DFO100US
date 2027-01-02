@@ -25,6 +25,8 @@ from epic_data import read_cards
 from epic_ui import GameItem, LauncherMainWindow, STYLESHEET, pix
 from item_icons import ItemIcons
 from font_panel import FontPanel
+import launcher_chrome
+import launcher_editions
 import live_resources as lr
 from mod_panel import ModWorkshopPanel
 from source_library import SourceLibrary
@@ -197,7 +199,17 @@ class EpicWindow(LauncherMainWindow):
         self.statusBar().showMessage(f'就绪 · 已登录账号 {acct}' if acct else '就绪 · 请先在主页创建账号及密码并登录')
         icon=self.client_exe.parent/'DFO.ico'
         if icon.is_file():self.setWindowIcon(QIcon(str(icon)))
-        saved_wp=self.res_cfg.get('wallpaper','wisdom')
+        saved_ed=self.res_cfg.get('launcher_edition','official_cinematic')
+        ed_idx=self.edition_combo.findData(saved_ed)
+        if ed_idx>=0:
+            with QSignalBlocker(self.edition_combo):
+                self.edition_combo.setCurrentIndex(ed_idx)
+        self.edition_combo.currentIndexChanged.connect(self._on_edition_changed)
+        if hasattr(self,'title_bar'):
+            self.title_bar.editionSelected.connect(lambda k: self.apply_edition(k, save=True))
+        if hasattr(self,'official_srv_btn'):
+            self.official_srv_btn.clicked.connect(self._show_official_server_menu)
+        saved_wp=self.res_cfg.get('wallpaper','edition_art')
         idx=self.wallpaper_combo.findData(saved_wp)
         if idx>=0:
             with QSignalBlocker(self.wallpaper_combo):
@@ -209,7 +221,7 @@ class EpicWindow(LauncherMainWindow):
                 self.anim_bg_chk.setChecked(anim_on)
             self.anim_bg_chk.toggled.connect(self._on_animated_bg_toggled)
         self.root_widget.set_animated(anim_on)
-        self._apply_lv100_artwork()
+        self.apply_edition(saved_ed, save=False)
         _enable_dark_titlebar(self)
         self._refresh_resource_ui()
         # Keep status bar and dynamic labels from ever forcing QMainWindow wider.
@@ -349,12 +361,81 @@ class EpicWindow(LauncherMainWindow):
         if self.isVisible():
             self._preferred_size = QSize(self.size())
 
+    def _on_edition_changed(self,*_):
+        key=self.edition_combo.currentData() or 'wisdom_mythic'
+        self.apply_edition(key, save=True)
+        ed=launcher_editions.get_edition(key)
+        self.statusBar().showMessage(f'已切换重构外观：{ed["label"]}')
+
+    def apply_edition(self, key: str, save: bool = False):
+        ed=launcher_editions.get_edition(key)
+        ek=ed['key']
+        self.res_cfg['launcher_edition']=ek
+        if save:
+            lr.save_config(self.res_cfg)
+        if hasattr(self,'edition_combo'):
+            eidx=self.edition_combo.findData(ek)
+            if eidx>=0 and self.edition_combo.currentIndex()!=eidx:
+                with QSignalBlocker(self.edition_combo):
+                    self.edition_combo.setCurrentIndex(eidx)
+        app=QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(launcher_editions.build_stylesheet(ek)+launcher_editions.build_extra_stylesheet(ek))
+        pal=ed['palette']
+        if hasattr(self,'emblem_box'):
+            self.emblem_box.setStyleSheet(ed['emblem_qss'])
+        if hasattr(self,'emblem_eyebrow_lbl'):
+            self.emblem_eyebrow_lbl.setText(ed['era_badge'])
+            self.emblem_eyebrow_lbl.setStyleSheet(
+                f"font-size:10px;font-weight:bold;color:{pal['eyebrow_hex']};letter-spacing:1.4px;border:none;background:transparent;"
+            )
+        if hasattr(self,'brand_lbl'):
+            self.brand_lbl.setText(ed['brand_title'])
+            self.brand_lbl.setStyleSheet(
+                f"font-size:19px;font-weight:bold;color:{pal['accent_hex']};border:none;background:transparent;"
+            )
+        if hasattr(self,'sub_brand_lbl'):
+            self.sub_brand_lbl.setText(ed['brand_sub'])
+        if hasattr(self,'hero_eyebrow_lbl'):
+            self.hero_eyebrow_lbl.setText(ed['hero_eyebrow'])
+        if hasattr(self,'hero_title_lbl'):
+            self.hero_title_lbl.setText(ed['hero_title'])
+            self.hero_title_lbl.setStyleSheet(
+                f"font-size:26px;font-weight:bold;color:{pal['title_hex']};background:transparent;border:none;"
+            )
+        if hasattr(self,'hero_sub_lbl'):
+            self.hero_sub_lbl.setText(ed['hero_sub'])
+            self.hero_sub_lbl.setStyleSheet(
+                f"font-size:12px;color:{pal['sub_hex']};background:transparent;border:none;"
+            )
+        if hasattr(self,'home_conn_box'):
+            self.home_conn_box.setObjectName('ClassicConnBox')
+            self.home_conn_box.setStyleSheet(
+                f"QFrame#ClassicConnBox{{background:{pal['conn_bg']};border:1px solid {pal['conn_border']};border-radius:10px;}}"
+            )
+        if hasattr(self,'home_launch_glow'):
+            self.home_launch_glow.setColor(QColor(*ed['glow_rgba']))
+        if hasattr(self,'title_bar'):
+            self.title_bar.set_edition(ek)
+        if hasattr(self,'hero_launch_btn'):
+            self.hero_launch_btn.set_edition(ek)
+        if hasattr(self,'feature_cards'):
+            for fc in self.feature_cards:
+                fc.set_edition(ek)
+        if hasattr(self,'apply_layout_mode'):
+            self.apply_layout_mode(ed.get('layout_mode','side_ornate'))
+        if hasattr(self,'root_widget'):
+            self.root_widget.set_edition(ek)
+        if hasattr(self,'hero_banner'):
+            self.hero_banner.set_edition(ek)
+        self._apply_lv100_artwork()
+
     def _on_wallpaper_changed(self,*_):
-        key=self.wallpaper_combo.currentData() or 'wisdom'
+        key=self.wallpaper_combo.currentData() or 'edition_art'
         self.res_cfg['wallpaper']=key
         lr.save_config(self.res_cfg)
         self._apply_lv100_artwork()
-        self.statusBar().showMessage(f'已切换 100 级场景背景：{self.wallpaper_combo.currentText()}')
+        self.statusBar().showMessage(f'已切换场景背景：{self.wallpaper_combo.currentText()}')
 
     def _on_animated_bg_toggled(self, checked: bool):
         self.res_cfg['animated_bg']=bool(checked)
@@ -364,13 +445,21 @@ class EpicWindow(LauncherMainWindow):
         self.statusBar().showMessage('已开启动态星穹背景。' if checked else '已切换为静态高清背景。')
 
     def _apply_lv100_artwork(self):
-        key=self.wallpaper_combo.currentData() or self.res_cfg.get('wallpaper','wisdom')
-        wp=theme_art.load_wallpaper(self.npk_dir, key, tuple(self.extra_npk_dirs))
+        ed_key=self.res_cfg.get('launcher_edition','wisdom_mythic')
+        key=self.wallpaper_combo.currentData() or self.res_cfg.get('wallpaper','edition_art')
+        wp=None
+        if key=='edition_art':
+            wp=launcher_editions.load_edition_backdrop(ed_key)
+        if wp is None:
+            wp_key='wisdom' if key=='edition_art' else key
+            wp=theme_art.load_wallpaper(self.npk_dir, wp_key, tuple(self.extra_npk_dirs))
         hero=theme_art.load_hero_illust(self.npk_dir, tuple(self.extra_npk_dirs))
         if hasattr(self,'root_widget'):
+            self.root_widget.set_edition(ed_key)
             self.root_widget.set_theme_key(key)
             self.root_widget.set_background_image(wp)
         if hasattr(self,'hero_banner'):
+            self.hero_banner.set_edition(ed_key)
             self.hero_banner.set_theme_key(key)
             self.hero_banner.set_art(wp, hero)
 
@@ -579,6 +668,13 @@ class EpicWindow(LauncherMainWindow):
         else:
             self.gateway_label.setText('网关离线\n可一键启动或仅启动网关')
             self.gateway_label.setToolTip('')
+        if hasattr(self,'title_bar'):
+            self.title_bar.set_gateway_online(bool(state), (state['address'] if state else ''))
+        if hasattr(self,'hero_launch_btn') and hasattr(self.hero_launch_btn,'set_online'):
+            self.hero_launch_btn.set_online(
+                bool(state),
+                f'网关 {state["address"]} 在线' if state else '本地服就绪 · 点击启动并登录',
+            )
         if hasattr(self,'home_srv_badge'):
             if state:
                 pid=state.get('pid','-')
@@ -734,6 +830,8 @@ class EpicWindow(LauncherMainWindow):
         if hasattr(self,'delete_db_btn'):
             self.delete_db_btn.setEnabled(bool(db_ok))
         self._set_confirm_password_visible(not bool(active))
+        if hasattr(self,'title_bar') and hasattr(self.title_bar,'set_account_badge'):
+            self.title_bar.set_account_badge(active)
         if active:
             role_cnt=len(core.roles(active))
             self.acc_status_lbl.setText(
@@ -891,68 +989,168 @@ class EpicWindow(LauncherMainWindow):
             self.resource_timer.stop()
             if hasattr(self,'root_widget') and hasattr(self.root_widget,'stop_animation'):
                 self.root_widget.stop_animation()
+            if hasattr(self,'_carousel_timer'):
+                self._carousel_timer.stop()
             super().closeEvent(event)
 
     def _on_launch_clicked(self):
         self.start_work('正在检查网关并启动 100US 客户端…',core.login)
 
+    def _show_official_server_menu(self):
+        from PySide6.QtWidgets import QMenu, QWidgetAction
+        menu=QMenu(self.official_srv_btn)
+        box=QWidget()
+        bl=QVBoxLayout(box);bl.setContentsMargins(12,10,12,10);bl.setSpacing(6)
+        t1=QLabel('区服线路');t1.setStyleSheet('font-size:11px;font-weight:bold;color:#ffffff;border:none;')
+        v1=QLabel(self.srv_combo.currentText());v1.setStyleSheet('font-size:12px;color:#86efac;border:none;')
+        t2=QLabel('客户端路径');t2.setStyleSheet('font-size:11px;font-weight:bold;color:#cbd5e1;border:none;')
+        v2=QLabel(self.exe_path_input.text());v2.setStyleSheet('font-size:11px;color:#94a3b8;border:none;')
+        v2.setWordWrap(True);v2.setMaximumWidth(320)
+        bl.addWidget(t1);bl.addWidget(v1);bl.addWidget(t2);bl.addWidget(v2)
+        wa=QWidgetAction(menu);wa.setDefaultWidget(box);menu.addAction(wa)
+        pos=self.official_srv_btn.mapToGlobal(self.official_srv_btn.rect().topLeft())
+        pos.setY(pos.y()-115)
+        menu.exec(pos)
+
+    def _mount_official_aux_tabs(self, is_official: bool):
+        if not hasattr(self,'_classic_srv_card') or not hasattr(self,'res_drawer'):
+            return
+        if is_official:
+            self.home_conn_box.setObjectName('OfficialConnBox')
+            self.home_conn_box.setStyleSheet('QFrame#OfficialConnBox{background:transparent;border:none;}')
+            self.home_conn_box.setMaximumWidth(424)
+            # Move 4 auth action buttons to their own dedicated spacious row inside V5 card
+            for b in (self.create_acc_btn, self.login_acc_btn, self.logout_acc_btn, self.delete_db_btn):
+                self._off_acc_btns_row.addWidget(b, 1)
+            # Compact sleek server status row inside Tab 1 (no vertical stretching!)
+            self.home_srv_badge.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            self._off_srv_hdr_row.insertWidget(1, self.home_srv_badge)
+            self._off_srv_host.insertWidget(1, self.home_srv_detail)
+            srv_btns_row=self._off_srv_btns_row
+            for b in (self.srv_start_btn, self.srv_restart_btn, self.srv_stop_btn):
+                srv_btns_row.addWidget(b, 1)
+            self._off_res_host.addWidget(self.res_drawer)
+            self.res_drawer.setVisible(True)
+            self.res_drawer.setStyleSheet('QFrame#PanelCard{background:transparent;border:none;}')
+            self.srv_combo.setVisible(False)
+            self.exe_path_input.setVisible(False)
+            self.acc_pick_combo.setMinimumWidth(86)
+            for lbl in self._classic_exe_labels:
+                lbl.setVisible(False)
+            self._classic_conn_host.setContentsMargins(2, 2, 2, 0)
+            self._classic_conn_host.setSpacing(5)
+        else:
+            ed=launcher_editions.get_edition(self.res_cfg.get('launcher_edition','wisdom_mythic'))
+            pal=ed['palette']
+            self.home_conn_box.setObjectName('ClassicConnBox')
+            self.home_conn_box.setStyleSheet(
+                f"QFrame#ClassicConnBox{{background:{pal['conn_bg']};border:1px solid {pal['conn_border']};border-radius:10px;}}"
+            )
+            self.home_conn_box.setMaximumWidth(640)
+            # Restore 4 auth buttons into classic auth_row right before auth_row_spacer
+            ar=self._classic_auth_row
+            for idx_b, b in enumerate((self.create_acc_btn, self.login_acc_btn, self.logout_acc_btn, self.delete_db_btn)):
+                ar.insertWidget(2 + idx_b, b)
+            self.home_srv_badge.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            sl=self._classic_srv_lay
+            sl.insertWidget(2, self.home_srv_badge)
+            sl.insertWidget(3, self.home_srv_detail, 1)
+            sl.insertWidget(4, self.auto_stop_srv_chk)
+            sl.insertWidget(5, self.srv_start_btn)
+            sl.insertWidget(6, self.srv_restart_btn)
+            sl.insertWidget(7, self.srv_stop_btn)
+            self._classic_home_lay.insertWidget(2, self.res_drawer)
+            self.res_drawer.setVisible(False)
+            self.res_drawer.setStyleSheet('')
+            self.srv_combo.setVisible(True)
+            self.exe_path_input.setVisible(True)
+            self.acc_pick_combo.setMinimumWidth(135)
+            for lbl in self._classic_exe_labels:
+                lbl.setVisible(True)
+            self._classic_conn_host.setContentsMargins(14, 10, 14, 10)
+            self._classic_conn_host.setSpacing(7)
+
+    def _toggle_res_drawer(self):
+        if not hasattr(self,'res_drawer'):
+            return
+        vis = not self.res_drawer.isVisible()
+        self.res_drawer.setVisible(vis)
+        if hasattr(self,'res_toggle_btn'):
+            self.res_toggle_btn.setText('收起资源' if vis else '资源源 ▼')
+
     def decorate_home(self,layout):
-        # 100 级服务端启停快捷控制条
-        srv_card=QFrame();srv_card.setObjectName('PanelCard')
-        sl=QHBoxLayout(srv_card);sl.setContentsMargins(18,10,18,10);sl.setSpacing(10)
-        s_ico=QLabel();s_ico.setPixmap(ui_icons.render_pixmap('server',18,active=True))
+        # 一体化 52px 服务端与资源快捷控制条（PVF/NPK 详情折叠入下方抽屉，让首页通透优雅）
+        self._classic_home_lay = layout
+        srv_card=self._classic_srv_card=QFrame();srv_card.setObjectName('PanelCard')
+        sl=self._classic_srv_lay=QHBoxLayout(srv_card);sl.setContentsMargins(16,9,16,9);sl.setSpacing(8)
+        self._classic_exe_labels = [lbl for lbl in self.home_conn_box.findChildren(QLabel) if lbl.text() in ('线路:','客户端:')]
+        self._off_srv_hdr_row = QHBoxLayout(); self._off_srv_hdr_row.setSpacing(8)
+        off_slbl = QLabel('100 级本地服务端'); off_slbl.setStyleSheet('font-size:13px;font-weight:bold;color:#f1f5f9;border:none;background:transparent;')
+        self._off_srv_hdr_row.addWidget(off_slbl)
+        self._off_srv_hdr_row.addStretch(1)
+        self._off_srv_host.addLayout(self._off_srv_hdr_row)
+        self._off_srv_btns_row = QHBoxLayout(); self._off_srv_btns_row.setSpacing(6)
+        self._off_srv_host.addLayout(self._off_srv_btns_row)
+        self._off_srv_host.addStretch(1)
+        s_ico=QLabel();s_ico.setPixmap(ui_icons.render_pixmap('server',17,active=True))
         s_ico.setStyleSheet('border:none;background:transparent;')
         sl.addWidget(s_ico)
-        s_title=QLabel('100 级服务端控制')
-        s_title.setStyleSheet('font-size:14px;font-weight:bold;color:#ffe285;border:none;background:transparent;')
+        s_title=QLabel('100 级服务端')
+        s_title.setStyleSheet('font-size:13px;font-weight:bold;color:#ffe285;border:none;background:transparent;')
         sl.addWidget(s_title)
         self.home_srv_badge=QLabel('● 检测中')
         sl.addWidget(self.home_srv_badge)
         self.home_srv_detail=ElidedLabel('正在检测本地网关状态…')
-        self.home_srv_detail.setStyleSheet('font-size:12px;color:#d6cbb7;border:none;background:transparent;')
+        self.home_srv_detail.setStyleSheet('font-size:11px;color:#d6cbb7;border:none;background:transparent;')
         sl.addWidget(self.home_srv_detail,1)
 
         self.auto_stop_srv_chk=QCheckBox('退游自动关服')
         self.auto_stop_srv_chk.setChecked(bool(self.res_cfg.get('auto_stop_server_on_exit',True)))
         self.auto_stop_srv_chk.setToolTip('退出游戏客户端（DFO.exe）后自动结束本地 100 级服务端；即使提前关闭登录器窗口也会在退出游戏后自动结束。')
-        self.auto_stop_srv_chk.setStyleSheet('color:#d6cbb7;font-size:12px;border:none;background:transparent;padding-right:4px;')
+        self.auto_stop_srv_chk.setStyleSheet('color:#d6cbb7;font-size:11px;border:none;background:transparent;padding-right:2px;')
         self.auto_stop_srv_chk.toggled.connect(self._on_auto_stop_server_toggled)
         sl.addWidget(self.auto_stop_srv_chk)
 
-        self.srv_start_btn=btn(' 启动服务端',self._on_start_server_clicked,True)
-        self.srv_start_btn.setIcon(ui_icons.vector_icon('server_start',15,active=True,dark_fg=True))
-        self.srv_start_btn.setIconSize(QSize(15,15))
+        self.srv_start_btn=btn('启动',self._on_start_server_clicked,True)
+        self.srv_start_btn.setIcon(ui_icons.vector_icon('server_start',14,active=True,dark_fg=True))
+        self.srv_start_btn.setIconSize(QSize(14,14))
         self.srv_start_btn.setCursor(Qt.PointingHandCursor)
 
-        self.srv_restart_btn=btn(' 重启服务端',self._on_restart_server_clicked)
-        self.srv_restart_btn.setIcon(ui_icons.vector_icon('refresh',15,active=True))
-        self.srv_restart_btn.setIconSize(QSize(15,15))
+        self.srv_restart_btn=btn('重启',self._on_restart_server_clicked)
+        self.srv_restart_btn.setIcon(ui_icons.vector_icon('refresh',14,active=True))
+        self.srv_restart_btn.setIconSize(QSize(14,14))
         self.srv_restart_btn.setCursor(Qt.PointingHandCursor)
 
-        self.srv_stop_btn=btn(' 关闭服务端',self._on_stop_server_clicked)
-        self.srv_stop_btn.setIcon(ui_icons.vector_icon('server_stop',15,active=True))
-        self.srv_stop_btn.setIconSize(QSize(15,15))
+        self.srv_stop_btn=btn('关闭',self._on_stop_server_clicked)
+        self.srv_stop_btn.setIcon(ui_icons.vector_icon('server_stop',14,active=True))
+        self.srv_stop_btn.setIconSize(QSize(14,14))
         self.srv_stop_btn.setCursor(Qt.PointingHandCursor)
         self.srv_stop_btn.setStyleSheet(
             "QPushButton{background:rgba(76,20,30,0.82);color:#fecaca;"
-            "border:1px solid rgba(248,113,113,0.52);border-radius:8px;padding:7px 14px;font-size:12px;font-weight:bold;}"
+            "border:1px solid rgba(248,113,113,0.52);border-radius:8px;padding:6px 11px;font-size:12px;font-weight:bold;}"
             "QPushButton:hover{background:rgba(153,27,27,0.92);border-color:#fca5a5;color:#ffffff;}"
             "QPushButton:disabled{background:rgba(28,22,34,0.45);color:#756b7d;border-color:rgba(160,145,170,0.22);}"
         )
 
+        self.res_toggle_btn=btn('资源源 ▼',self._toggle_res_drawer)
+        self.res_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.res_toggle_btn.setToolTip('展开/收起实时 PVF 脚本源与 NPK 资源包管理面板')
+
         sl.addWidget(self.srv_start_btn)
         sl.addWidget(self.srv_restart_btn)
         sl.addWidget(self.srv_stop_btn)
+        sl.addWidget(self.res_toggle_btn)
         layout.addWidget(srv_card)
 
-        res_card=QFrame();res_card.setObjectName('PanelCard')
-        rl=QVBoxLayout(res_card);rl.setContentsMargins(18,13,18,13);rl.setSpacing(7)
+        # 可折叠 PVF/NPK 实时资源抽屉（默认收起，保持大厅级通透构图）
+        res_card=self.res_drawer=QFrame();res_card.setObjectName('PanelCard')
+        rl=QVBoxLayout(res_card);rl.setContentsMargins(14,8,14,8);rl.setSpacing(4)
         r_hdr=QHBoxLayout();r_hdr.setSpacing(7)
-        r_ico=QLabel();r_ico.setPixmap(ui_icons.render_pixmap('refresh',16,active=True))
+        r_ico=QLabel();r_ico.setPixmap(ui_icons.render_pixmap('refresh',15,active=True))
         r_ico.setStyleSheet('border:none;background:transparent;')
         r_hdr.addWidget(r_ico)
         r_title=QLabel('实时资源源 · PVF 与 NPK 自动检测与切换')
-        r_title.setStyleSheet('font-size:14px;font-weight:bold;color:#ffe285;border:none;background:transparent;')
+        r_title.setStyleSheet('font-size:13px;font-weight:bold;color:#ffe285;border:none;background:transparent;')
         r_hdr.addWidget(r_title)
         r_sub=QLabel('实时追踪客户端文件变动 · 自动热重载')
         r_sub.setStyleSheet('font-size:11px;color:#92d6c8;border:none;background:transparent;')
@@ -967,7 +1165,7 @@ class EpicWindow(LauncherMainWindow):
         pvf_row.addWidget(btn('自动最新',self._use_auto_pvf))
         pvf_row.addWidget(btn('选择 PVF…',self._choose_pvf))
         sync_b=btn(' 立即同步',self._force_sync_pvf,True)
-        sync_b.setIcon(ui_icons.vector_icon('refresh',15,active=True,dark_fg=True));sync_b.setIconSize(QSize(15,15))
+        sync_b.setIcon(ui_icons.vector_icon('refresh',14,active=True,dark_fg=True));sync_b.setIconSize(QSize(14,14))
         pvf_row.addWidget(sync_b)
         rl.addLayout(pvf_row)
 
@@ -981,32 +1179,25 @@ class EpicWindow(LauncherMainWindow):
         npk_row.addWidget(btn('选择 NPK 目录…',self._choose_npk_dir))
         npk_row.addWidget(btn('刷新 NPK',lambda:self._refresh_npk_now(False)))
         rl.addLayout(npk_row)
+        res_card.setVisible(False)
         layout.addWidget(res_card)
 
-        # 三栏快捷功能殿堂卡片
+        # 三栏 Banana3 图文殿堂卡片（整卡可点击跳转，底部渐变文字清晰可读）
         tiles_row=QHBoxLayout();tiles_row.setSpacing(12)
+        self.feature_cards=[]
         feature_specs=[
-            ('wardrobe','可视化时装试衣间','11 部位人偶 · 武器装扮 · 动态光环 · 万套礼包',3,'进入试衣间'),
-            ('character','角色属性与背包','等级 / SP / TP / 转职 / 点券金币 / 任务一键管理',5,'管理角色'),
-            ('mods','Mod 工坊与字体','90JP 规范合并入 PVF · 字体定制 · 原版一键还原',4,'打开工坊'),
+            ('card_wardrobe.jpg','wardrobe','可视化时装试衣间','11 部位人偶 · 武器装扮 · 动态光环 · 万套礼包',3,'进入试衣间'),
+            ('card_character.jpg','character','角色属性与背包','等级 / SP / TP / 转职 / 点券金币 / 任务一键管理',5,'管理角色'),
+            ('card_mods.jpg','mods','Mod 工坊与字体','90JP 规范合并入 PVF · 字体定制 · 原版一键还原',4,'打开工坊'),
         ]
-        for icon_name,heading,desc,page_idx,cta in feature_specs:
-            tile=QFrame();tile.setObjectName('FeatureTile')
-            tl=QVBoxLayout(tile);tl.setContentsMargins(16,13,16,13);tl.setSpacing(6)
-            hrow=QHBoxLayout();hrow.setSpacing(7)
-            hi=QLabel();hi.setPixmap(ui_icons.render_pixmap(icon_name,18,active=True))
-            hi.setStyleSheet('border:none;background:transparent;')
-            ht=QLabel(heading)
-            ht.setStyleSheet('font-size:14px;font-weight:bold;color:#ffe285;border:none;background:transparent;')
-            hrow.addWidget(hi);hrow.addWidget(ht);hrow.addStretch()
-            dt=QLabel(desc);dt.setWordWrap(True)
-            dt.setStyleSheet('font-size:11px;color:#c4b8a2;border:none;background:transparent;')
-            tl.addLayout(hrow);tl.addWidget(dt);tl.addStretch()
-            act=btn(f'{cta}  →',lambda idx=page_idx:self.switch_page(idx))
-            act.setCursor(Qt.PointingHandCursor)
-            tl.addWidget(act,0,Qt.AlignLeft)
-            tiles_row.addWidget(tile,1)
-        layout.addLayout(tiles_row)
+        for art_file,icon_name,heading,desc,page_idx,cta in feature_specs:
+            fc=launcher_chrome.VisualFeatureCard(
+                art_file,icon_name,heading,desc,cta,
+                on_click=(lambda idx=page_idx:self.switch_page(idx)),
+            )
+            tiles_row.addWidget(fc,1)
+            self.feature_cards.append(fc)
+        layout.addLayout(tiles_row,2)
 
     def configure_recipient(self,layout):
         self.recipient=QComboBox();layout.addWidget(QLabel('接收角色  /  入队时锁定'));layout.addWidget(self.recipient)
@@ -1238,18 +1429,20 @@ class EpicWindow(LauncherMainWindow):
             self.mod_panel.refresh()
 
 
-def apply_theme(app):
+def apply_theme(app, edition_key='official_cinematic'):
     app.setStyle('Fusion')
     palette=app.palette()
     for role,value in [(QPalette.Window,'#100e15'),(QPalette.WindowText,'#efe7d8'),(QPalette.Base,'#191620'),
                        (QPalette.Text,'#efe7d8'),(QPalette.Button,'#292330'),(QPalette.ButtonText,'#efe7d8'),
                        (QPalette.Highlight,'#856b39'),(QPalette.HighlightedText,'#ffffff')]:
         palette.setColor(role,QColor(value))
-    app.setPalette(palette);app.setStyleSheet(STYLESHEET+EXTRA_STYLE)
+    app.setPalette(palette)
+    app.setStyleSheet(launcher_editions.build_stylesheet(edition_key)+launcher_editions.build_extra_stylesheet(edition_key))
 
 
 def main():
-    app=QApplication(sys.argv);apply_theme(app)
+    saved_ed=lr.load_config().get('launcher_edition','official_cinematic')
+    app=QApplication(sys.argv);apply_theme(app, saved_ed)
     core.DATA.mkdir(parents=True,exist_ok=True);lock=(core.DATA/'window.lock').open('a+b')
     try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
     except OSError:

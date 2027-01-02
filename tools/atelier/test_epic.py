@@ -590,9 +590,11 @@ class EpicChecks(unittest.TestCase):
             self.assertGreater(pm.width(),500)
             self.assertGreater(pm.height(),400)
         # Verify HeroBannerFrame scrim stays dark and right side never blacks out across phases
+        w.apply_edition('wisdom_mythic', save=False)
         w.switch_page(0)
         w.root_widget.set_theme_key('wisdom')
         w.hero_banner.set_theme_key('wisdom')
+        self.app.processEvents()
         from PySide6.QtGui import QColor, QImage
         for t in (0.0, 0.3, 1.8, 3.2):
             w.hero_banner.set_phase(t)
@@ -605,6 +607,76 @@ class EpicChecks(unittest.TestCase):
                             f'HeroBanner left scrim washed out at t={t}: {left.getRgb()}')
             self.assertGreater(max(right.red(), right.green(), right.blue()), 15,
                                f'HeroBanner right side blacked out at t={t}: {right.getRgb()}')
+
+    def test_launcher_editions_switch_persist_and_render(self):
+        import launcher_editions
+        w=self.w
+        w.resize(1180,760)
+        w.show()
+        self.app.processEvents()
+        from PySide6.QtGui import QColor, QImage
+        from PySide6.QtWidgets import QWidget
+        flags=QWidget.RenderFlag.DrawWindowBackground
+        for ed in launcher_editions.EDITIONS:
+            ek=ed['key']
+            w.apply_edition(ek, save=True)
+            self.app.processEvents()
+            self.assertEqual(core.read(self.data/'resource_sources.json')['launcher_edition'], ek)
+            self.assertIsNotNone(w.root_widget._raw_bg, f'Missing backdrop for {ek}')
+            self.assertGreaterEqual(w.root_widget._raw_bg.width, 1000)
+            self.assertEqual(w.size().width(), 1180)
+            # Verify true structural layout morphing per edition
+            mode=ed['layout_mode']
+            if mode=='icon_rail':
+                self.assertFalse(w.sidebar.isHidden())
+                self.assertLessEqual(w.sidebar.width(), 80)
+                self.assertTrue(w.top_nav_bar.isHidden())
+            elif mode=='top_ribbon':
+                self.assertTrue(w.sidebar.isHidden())
+                self.assertFalse(w.top_nav_bar.isHidden())
+            elif mode=='official_fullbleed':
+                self.assertFalse(w.sidebar.isHidden())
+                self.assertLessEqual(w.sidebar.width(), 60)
+                self.assertTrue(w.top_nav_bar.isHidden())
+                self.assertFalse(w.official_home_wrap.isHidden())
+                self.assertTrue(w.classic_home_wrap.isHidden())
+                for ti in range(4):
+                    w._switch_official_tab(ti)
+                    self.app.processEvents()
+                    self.assertEqual(w.official_tab_stack.currentIndex(), ti)
+                w._switch_official_tab(0)
+            else:
+                self.assertFalse(w.sidebar.isHidden())
+                self.assertGreaterEqual(w.sidebar.width(), 180)
+                self.assertTrue(w.top_nav_bar.isHidden())
+            if mode!='official_fullbleed':
+                for t in (0.0, 0.3, 1.8, 3.2):
+                    w.hero_banner.set_phase(t)
+                    w.root_widget.advance_animation(0.1)
+                    img=QImage(w.hero_banner.size(), QImage.Format_ARGB32_Premultiplied)
+                    img.fill(QColor(0,0,0,0))
+                    w.hero_banner.render(img, renderFlags=flags)
+                    left=img.pixelColor(60, 150)
+                    right=img.pixelColor(max(100, img.width()-160), 150)
+                    self.assertLess(max(left.red(), left.green(), left.blue()), 95,
+                                    f'{ek} left scrim washed out at t={t}: {left.getRgb()}')
+                    self.assertGreater(max(right.red(), right.green(), right.blue()), 15,
+                                       f'{ek} right side blacked out at t={t}: {right.getRgb()}')
+            pm=w.grab()
+            self.assertFalse(pm.isNull(), f'grab() failed for edition {ek}')
+        # Verify collapsible resource drawer defaults collapsed in classic edition and toggles without resizing window
+        w.apply_edition('wisdom_mythic', save=False)
+        self.app.processEvents()
+        self.assertTrue(w.res_drawer.isHidden())
+        w.res_toggle_btn.click()
+        self.app.processEvents()
+        self.assertFalse(w.res_drawer.isHidden())
+        self.assertEqual(w.size().width(), 1180)
+        w.res_toggle_btn.click()
+        self.app.processEvents()
+        self.assertTrue(w.res_drawer.isHidden())
+        # Restore default official_cinematic edition cleanly
+        w.apply_edition('official_cinematic', save=True)
 
 
 if __name__=='__main__':unittest.main()
