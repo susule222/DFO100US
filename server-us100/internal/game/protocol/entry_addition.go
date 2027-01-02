@@ -419,11 +419,22 @@ func UserInfoAdditionWithWornUS224(actorID uint16, block EntryAdditionBlock, blo
 // UserInfoAdditionWithWornAndRunesUS224 encodes NOTI 2 mode 1 including worn items
 // (avatars, equipment, insignia+gems, talismans) and up to 9 socketed rune IDs.
 func UserInfoAdditionWithWornAndRunesUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, equippedRunes []uint32) ([]byte, error) {
+	return UserInfoAdditionWithSwitchingUS224(actorID, block, blob, skills, worn, equippedRunes, nil)
+}
+
+// UserInfoAdditionWithSwitchingUS224 encodes NOTI 2 mode 1 with an optional
+// switching inventory block (0x143805c40). Passing nil or < 3 bytes emits the
+// empty 3-byte header (skillID=0, count=0).
+func UserInfoAdditionWithSwitchingUS224(actorID uint16, block EntryAdditionBlock, blob []byte, skills [2][]EntrySkill, worn []ActorWornUS224, equippedRunes []uint32, switchingBlock []byte) ([]byte, error) {
 	p, err := userInfoAdditionHeaderAndGearUS224(1, actorID, block.bytes(), block.Experience, blob, block.SlotExpansionMask, worn, equippedRunes)
 	if err != nil {
 		return nil, err
 	}
-	p = append(add16(p, 0), 0) // switching inventory ID and count (0x143805c40)
+	if len(switchingBlock) >= 3 {
+		p = append(p, switchingBlock...) // switching inventory ID, count, and entries (0x143805c40)
+	} else {
+		p = append(add16(p, 0), 0) // switching inventory ID and count (0x143805c40)
+	}
 	p = add32(add32(p, 0), 0)
 	p = append(p, 0xff) // unset selected skill tree
 	for _, tree := range skills {

@@ -453,9 +453,12 @@ func TestDNLFullAuditFixes(t *testing.T) {
 	st.SealPoints = 2000
 	st.PlayPoints = 100
 	st.TownLevel = 1
+	st.BuildingLevels[6] = 1  // farm built (required for CMD 1913 op=1)
 	st.BagItems[10332626] = 2 // strawberry seed
 	st.BagItems[10332523] = 20
-	st.BagItems[10332644] = 2 // fishing bait
+	st.BagItems[10332639] = 1                 // fishing rod
+	st.BagItems[10332644] = 2                 // fishing bait
+	st.Recipes = append(st.Recipes, 10333204) // learned recipe #1
 	_ = w.saveDNLState(st)
 
 	plantReq := make([]byte, 9)
@@ -474,6 +477,12 @@ func TestDNLFullAuditFixes(t *testing.T) {
 	if err != nil || !hasPacket(bPkts, 0, protocol.NotiDNLFarmCropSync) {
 		t.Fatalf("CMD 1913 speed boost failed: pkts=%+v err=%v", bPkts, err)
 	}
+	// Fast-forward crop maturity to test valid harvest.
+	st = w.loadDNLState()
+	c0 := st.FarmCrops[0]
+	c0.FinishAt = uint32(time.Now().Unix()) - 1
+	st.FarmCrops[0] = c0
+	_ = w.saveDNLState(st)
 	// Harvest slot 0
 	harvReq := make([]byte, 9)
 	harvReq[0] = 3
@@ -589,7 +598,7 @@ func TestDNLFullAuditFixes(t *testing.T) {
 	if err != nil || !hasPacket(sPkts, 0, protocol.NotiDNLLandmarkList) || !hasPacket(sPkts, 0, protocol.NotiDNLLandmarkState) {
 		t.Fatalf("CMD 1918 summon failed: pkts=%+v err=%v", sPkts, err)
 	}
-	lkPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLVisitAction, []byte{1, 1, 0, 1})
+	lkPkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLVisitAction, []byte{1, 2, 0, 1})
 	if err != nil || !hasPacket(lkPkts, 0, protocol.NotiDNLInventorySync) {
 		t.Fatalf("CMD 1917 like failed: pkts=%+v err=%v", lkPkts, err)
 	}
@@ -681,5 +690,291 @@ func TestDNLFullAuditFixes(t *testing.T) {
 	}
 	if got := w.loadDNLState(); got.BagItems[10332540] != 0 || got.BagItems[10333149] != 4 {
 		t.Fatalf("expected Q15353 to consume 10332540 & award 10333149 x3 (plus 1 from like = 4) in DNL bag, got %+v", got.BagItems)
+	}
+}
+
+func TestDNLComprehensiveFixes(t *testing.T) {
+	ctx := context.Background()
+	store, w := newTestDNLSession(t)
+	bc, err := catalog.LoadBoosters("../../configs/us100/boosters.generated.json.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, err := inventory.LoadBagRules("../../configs/us100/rules.bag.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.loot.Boosters = bc
+	w.loot.BagRules = rules
+	w.role.WireID = 10
+
+	assertRefuse := func(name string, pkts []outboundPacket) {
+		t.Helper()
+		if len(pkts) != 1 || len(pkts[0].Payload) != 3 || pkts[0].Payload[0] != 0 {
+			t.Fatalf("%s: expected 3-byte DNLRefuse, got %+v", name, pkts)
+		}
+	}
+
+	// 1. CMD 1923: unknown recipe refuses (no free item exploit), unlearned recipe refuses, learned recipe advances manufacture mission
+	badCraft := make([]byte, 8)
+	binary.LittleEndian.PutUint32(badCraft[0:4], 10332523)
+	binary.LittleEndian.PutUint32(badCraft[4:8], 99)
+	p, _ := w.handleDNLCommand(ctx, protocol.CmdDNLCraftAction, badCraft)
+	assertRefuse("unknown craft free-item exploit", p)
+	if got := w.loadDNLState(); got.BagItems[10332523] != 0 {
+		t.Fatalf("unknown craft must not grant free items: %+v", got.BagItems)
+	}
+
+	unlearnedCraft := make([]byte, 8)
+	binary.LittleEndian.PutUint32(unlearnedCraft[0:4], 1)
+	binary.LittleEndian.PutUint32(unlearnedCraft[4:8], 1)
+	st := w.loadDNLState()
+	st.BagItems[10332593] = 1
+	st.BagItems[10332585] = 1
+	st.BagItems[10332541] = 1
+	st.PlayPoints = 100
+	st.SealPoints = 1000
+	_ = w.saveDNLState(st)
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLCraftAction, unlearnedCraft)
+	assertRefuse("unlearned recipe", p)
+
+	// Find a manufacture recipe matching mission 11 (result 10333270) and verify mission advances
+	var m11No uint32
+	for no, rec := range bc.DNL.Recipes {
+		if rec.ResultID == 10333270 {
+			m11No = no
+			break
+		}
+	}
+	if m11No > 0 {
+		rec := bc.DNL.Recipes[m11No]
+		st = w.loadDNLState()
+		for itemID, no := range bc.DNL.RecipeItemToNo {
+			if no == m11No {
+				st.Recipes = append(st.Recipes, itemID)
+			}
+		}
+		for _, m := range rec.Materials {
+			if bc.DNL.IsSeal(m.ID) {
+				st.SealPoints += m.Count
+			} else {
+				st.BagItems[m.ID] += m.Count
+			}
+		}
+		st.Missions = []protocol.DNLMission{{ID: 11, Progress: 0, Target: 1, Rewarded: 0}}
+		_ = w.saveDNLState(st)
+		req := make([]byte, 8)
+		binary.LittleEndian.PutUint32(req[0:4], m11No)
+		binary.LittleEndian.PutUint32(req[4:8], 1)
+		pkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLCraftAction, req)
+		if err != nil || pkts[0].Payload[0] != 1 {
+			t.Fatalf("manufacture recipe %d failed: pkts=%+v err=%v", m11No, pkts, err)
+		}
+		if got := w.loadDNLState(); got.Missions[0].Rewarded != 1 {
+			t.Fatalf("expected manufacture mission 11 completed, got %+v", got.Missions)
+		}
+	}
+
+	// 2. CMD 1924: empty harvest refused, unripe harvest refused, overwrite plant refused, double water refused
+	emptyHarv := make([]byte, 9)
+	emptyHarv[0] = 3
+	binary.LittleEndian.PutUint32(emptyHarv[1:5], 0)
+	binary.LittleEndian.PutUint32(emptyHarv[5:9], 10332626)
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLFarmCropAction, emptyHarv)
+	assertRefuse("empty slot harvest", p)
+
+	st = w.loadDNLState()
+	st.BagItems[10332626] = 2
+	st.PlayPoints = 50
+	_ = w.saveDNLState(st)
+	plant0 := make([]byte, 9)
+	plant0[0] = 1
+	binary.LittleEndian.PutUint32(plant0[1:5], 0)
+	binary.LittleEndian.PutUint32(plant0[5:9], 10332626)
+	if pkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLFarmCropAction, plant0); err != nil || pkts[0].Payload[0] != 1 {
+		t.Fatalf("initial plant failed: pkts=%+v err=%v", pkts, err)
+	}
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLFarmCropAction, plant0)
+	assertRefuse("overwrite occupied slot", p)
+
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLFarmCropAction, emptyHarv)
+	assertRefuse("unripe harvest", p)
+
+	water0 := make([]byte, 9)
+	water0[0] = 2
+	binary.LittleEndian.PutUint32(water0[1:5], 0)
+	binary.LittleEndian.PutUint32(water0[5:9], 10332626)
+	if pkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLFarmCropAction, water0); err != nil || pkts[0].Payload[0] != 1 {
+		t.Fatalf("first water failed: pkts=%+v err=%v", pkts, err)
+	}
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLFarmCropAction, water0)
+	assertRefuse("double water", p)
+
+	// 3. CMD 1921: max level cap, unique building check, Op=2 missing refused, Op=4 unbuilt refused, (0,0) move
+	mkBuild := func(op uint32, cat byte, id, x, y, px, py uint32) []byte {
+		b := make([]byte, 37)
+		binary.LittleEndian.PutUint32(b[0:4], op)
+		b[4] = cat
+		binary.LittleEndian.PutUint32(b[17:21], id)
+		binary.LittleEndian.PutUint32(b[21:25], x)
+		binary.LittleEndian.PutUint32(b[25:29], y)
+		binary.LittleEndian.PutUint32(b[29:33], px)
+		binary.LittleEndian.PutUint32(b[33:37], py)
+		return b
+	}
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, mkBuild(4, 2, 7, 5, 5, 0, 0))
+	assertRefuse("Op=4 unbuilt building", p)
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, mkBuild(2, 2, 7, 5, 5, 0, 0))
+	assertRefuse("Op=2 missing building", p)
+
+	if pkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, mkBuild(1, 2, 1, 0, 0, 0, 0)); err != nil || pkts[0].Payload[0] != 1 {
+		t.Fatalf("place house 1 at (0,0) failed: pkts=%+v err=%v", pkts, err)
+	}
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, mkBuild(1, 2, 1, 5, 5, 0, 0))
+	assertRefuse("duplicate unique building", p)
+	// Move from (0,0) -> (3,4) must NOT be misclassified as upgrade
+	if pkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, mkBuild(2, 2, 1, 3, 4, 0, 0)); err != nil || pkts[0].Payload[0] != 1 {
+		t.Fatalf("move building from (0,0) failed: pkts=%+v err=%v", pkts, err)
+	}
+	if got := w.loadDNLState(); len(got.Buildings) != 1 || got.Buildings[0].X != 3 || got.Buildings[0].Y != 4 || got.Buildings[0].Level != 1 {
+		t.Fatalf("building at (0,0) should move without upgrading, got %+v", got.Buildings)
+	}
+	// Attempting to upgrade max-level Lv.1 house must be refused
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLBuildAction, mkBuild(2, 2, 1, 3, 4, 0, 0))
+	assertRefuse("upgrade beyond max level", p)
+
+	// 4. CMD 1909 out-of-bounds storage slot refused
+	oobMove := make([]byte, 10)
+	oobMove[0] = 30 // tier 0 only has 24 slots
+	binary.LittleEndian.PutUint32(oobMove[1:5], 10332523)
+	binary.LittleEndian.PutUint32(oobMove[5:9], 1)
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLProduceAction, oobMove)
+	assertRefuse("storage slot out of bounds", p)
+
+	// 5. CMD 1914 zero play points refused
+	st = w.loadDNLState()
+	st.PlayPoints = 0
+	_ = w.saveDNLState(st)
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLFarmHarvest, []byte{1, 2})
+	assertRefuse("gather with 0 PP", p)
+
+	// 6. CMD 1926 fishing: Mode=2 without Mode=1 refused, missing rod refused, success advances "fishing" mission
+	fCatchNoStart := make([]byte, 24)
+	binary.LittleEndian.PutUint32(fCatchNoStart[8:12], 1)
+	binary.LittleEndian.PutUint32(fCatchNoStart[20:24], 2)
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLFishingAction, fCatchNoStart)
+	assertRefuse("fishing Mode=2 without Mode=1", p)
+
+	st = w.loadDNLState()
+	st.PlayPoints = 20
+	st.Missions = []protocol.DNLMission{{ID: 18, Progress: 0, Target: 1, Rewarded: 0}}
+	_ = w.saveDNLState(st)
+	fStart := make([]byte, 24)
+	binary.LittleEndian.PutUint32(fStart[8:12], 10332639)
+	binary.LittleEndian.PutUint32(fStart[16:20], 10332644)
+	binary.LittleEndian.PutUint32(fStart[20:24], 1)
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLFishingAction, fStart)
+	assertRefuse("fishing without rod in bag", p)
+	// With rod + bait in bag, fishing Mode=1 -> Mode=2 completes mission 18 (kind: "fishing") when matching fish is caught
+	st = w.loadDNLState()
+	st.BagItems[10332639] = 1
+	st.BagItems[10332644] = 1
+	origPool := bc.DNL.FishPool
+	bc.DNL.FishPool = []uint32{10332595} // mission 18 target fish
+	_ = w.saveDNLState(st)
+	fsOk, err := w.handleDNLCommand(ctx, protocol.CmdDNLFishingAction, fStart)
+	if err != nil || fsOk[0].Payload[0] != 1 {
+		t.Fatalf("fishing Mode=1 with rod+bait failed: pkts=%+v err=%v", fsOk, err)
+	}
+	fCatch := make([]byte, 24)
+	binary.LittleEndian.PutUint32(fCatch[8:12], 1)
+	binary.LittleEndian.PutUint32(fCatch[12:16], 5)
+	binary.LittleEndian.PutUint32(fCatch[20:24], 2)
+	fcOk, err := w.handleDNLCommand(ctx, protocol.CmdDNLFishingAction, fCatch)
+	bc.DNL.FishPool = origPool
+	if err != nil || fcOk[0].Payload[0] != 1 {
+		t.Fatalf("fishing Mode=2 failed: pkts=%+v err=%v", fcOk, err)
+	}
+	if got := w.loadDNLState(); got.Missions[0].Rewarded != 1 {
+		t.Fatalf("expected fishing mission 18 completed, got %+v", got.Missions)
+	}
+
+	// 7. CMD 1919 prayer buff cycles 390 -> 391 -> 392 -> 390
+	st = w.loadDNLState()
+	st.SealPoints = 1000
+	st.PrayerBuff = 0
+	_ = w.saveDNLState(st)
+	for _, want := range []uint32{390, 391, 392, 390} {
+		pkts, err := w.handleDNLCommand(ctx, protocol.CmdDNLLikeTown, []byte{1})
+		if err != nil || pkts[0].Payload[0] != 1 {
+			t.Fatalf("prayer failed for want=%d: pkts=%+v err=%v", want, pkts, err)
+		}
+		if got := w.loadDNLState().PrayerBuff; got != want {
+			t.Fatalf("prayer buff mismatch: got=%d want=%d", got, want)
+		}
+	}
+
+	// 8. CMD 1917 self-like refused, duplicate same-day like gives no extra reward
+	selfLike := []byte{1, 10, 0, 1} // b = 10 == w.role.WireID
+	p, _ = w.handleDNLCommand(ctx, protocol.CmdDNLVisitAction, selfLike)
+	assertRefuse("self like", p)
+	peerLike := []byte{1, 20, 0, 1}
+	_, _ = w.handleDNLCommand(ctx, protocol.CmdDNLVisitAction, peerLike)
+	_, _ = w.handleDNLCommand(ctx, protocol.CmdDNLVisitAction, peerLike)
+	if got := w.loadDNLState(); got.BagItems[dnlLikeRewardItem] != 1 {
+		t.Fatalf("duplicate like must only reward once, got %d", got.BagItems[dnlLikeRewardItem])
+	}
+
+	// 9. CMD 1918 worldHub landmark broadcast & Unregister cleanup
+	hub := newWorldHub()
+	var peerGot []outboundPacket
+	peer := &worldSession{
+		account: 2,
+		role:    storage.Character{ID: 99, WireID: 20},
+		state:   storage.WorldState{Position: storage.WorldPosition{Town: 150, Area: 0}},
+		pushPacket: func(kind byte, id uint16, payload []byte) error {
+			peerGot = append(peerGot, outboundPacket{Kind: kind, ID: id, Payload: payload})
+			return nil
+		},
+	}
+	w.state.Position.Town = 150
+	hub.Register(w)
+	hub.Register(peer)
+	sumReq := make([]byte, 54)
+	sumReq[0] = 1
+	copy(sumReq[13:], "Party!")
+	if _, err := w.handleDNLCommand(ctx, protocol.CmdDNLTownList, sumReq); err != nil {
+		t.Fatal(err)
+	}
+	if !hasPacket(peerGot, 0, protocol.NotiDNLLandmarkList) || !hasPacket(peerGot, 0, protocol.NotiDNLLandmarkState) {
+		t.Fatalf("expected Town 150 peer to receive landmark broadcast, got %+v", peerGot)
+	}
+	hub.Unregister(w)
+	if entries, _ := hub.SnapshotDNLLandmarks(); len(entries) != 0 {
+		t.Fatalf("expected landmark cleaned up after Unregister, got %+v", entries)
+	}
+
+	// 10. dnlInitPackets must NOT migrate booster pouch 10333147 out of Space 0 bag
+	saved, _, err := store.CommitCharacterEvent(ctx, w.account, w.role.ID, w.role.ConfigVersion, "seed-10333147", "test-v1", func(cur storage.Character) (json.RawMessage, json.RawMessage, error) {
+		b, _ := inventory.ReadBag(cur.State)
+		b.Items = append(b.Items, inventory.BagItem{Slot: 80, Template: 10333147, Amount: 1})
+		upd, serr := inventory.SaveBag(cur.State, b)
+		return upd, json.RawMessage(`{}`), serr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.WireID = w.role.WireID
+	w.role = saved
+	_ = w.dnlInitPackets()
+	bagAfter, _ := inventory.ReadBag(w.role.State)
+	foundBox := false
+	for _, it := range bagAfter.Items {
+		if it.Template == 10333147 && it.Amount == 1 {
+			foundBox = true
+		}
+	}
+	if !foundBox {
+		t.Fatalf("booster pouch 10333147 must stay in Space 0 bag, got %+v", bagAfter.Items)
 	}
 }

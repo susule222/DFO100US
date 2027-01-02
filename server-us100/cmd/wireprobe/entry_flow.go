@@ -21,34 +21,35 @@ type preparedPacket struct {
 }
 type entryPayloads struct {
 	Select, Basic, Addition, Skills, DarkKnightCombos, Vault, Vault2, AccountVault, UserArea, Area, Fatigue, FatigueExpress, Complete []byte
-	Experience, CompletedQuests, Inventory                                                                          []byte
-	DanjiInventory                                                                                                  []byte
-	Avatars                                                                                                         []byte
-	CreatureInfo                                                                                                    []byte
-	Creatures                                                                                                       []byte
-	Insignias                                                                                                       []byte
-	Talismans                                                                                                       []byte
-	AvailableQuests                                                                                                 []byte
-	Worn                                                                                                            []byte
-	TitleBookSpaces                                                                                                 [protocol.TitleBookTabCount][]byte
-	TitleBookQuests                                                                                                 []byte
-	ExpertJobInfo                                                                                                   []byte
-	MonsterCollectionInfo                                                                                           []byte
-	MonsterCollectionGroupRewards                                                                                   []byte
-	ItemLocks                                                                                                       []byte
-	AccountMaterials                                                                                                []byte
-	GeneralOptions                                                                                                  []byte
-	CharacterOptions                                                                                                []byte
-	SeenCinematics                                                                                                  []byte
-	StoryDigestLevel                                                                                                []byte
-	GuideFlags                                                                                                      []byte
-	AccountOptions                                                                                                  []byte
-	TimeSync                                                                                                        []byte
-	Events                                                                                                          []byte
-	DanjiStatus                                                                                                     []byte
-	AuctionState                                                                                                    []byte
-	WornUpdate                                                                                                      []byte
-	Stat                                                                                                            []byte
+	Experience, CompletedQuests, Inventory                                                                                            []byte
+	DanjiInventory                                                                                                                    []byte
+	Avatars                                                                                                                           []byte
+	CreatureInfo                                                                                                                      []byte
+	Creatures                                                                                                                         []byte
+	Insignias                                                                                                                         []byte
+	Talismans                                                                                                                         []byte
+	AvailableQuests                                                                                                                   []byte
+	Worn                                                                                                                              []byte
+	BuffEnhancement                                                                                                                   []byte
+	TitleBookSpaces                                                                                                                   [protocol.TitleBookTabCount][]byte
+	TitleBookQuests                                                                                                                   []byte
+	ExpertJobInfo                                                                                                                     []byte
+	MonsterCollectionInfo                                                                                                             []byte
+	MonsterCollectionGroupRewards                                                                                                     []byte
+	ItemLocks                                                                                                                         []byte
+	AccountMaterials                                                                                                                  []byte
+	GeneralOptions                                                                                                                    []byte
+	CharacterOptions                                                                                                                  []byte
+	SeenCinematics                                                                                                                    []byte
+	StoryDigestLevel                                                                                                                  []byte
+	GuideFlags                                                                                                                        []byte
+	AccountOptions                                                                                                                    []byte
+	TimeSync                                                                                                                          []byte
+	Events                                                                                                                            []byte
+	DanjiStatus                                                                                                                       []byte
+	AuctionState                                                                                                                      []byte
+	WornUpdate                                                                                                                        []byte
+	Stat                                                                                                                              []byte
 	// StatResend is the end-of-sequence mode-6 copy. It must carry DIFFERENT
 	// marker values than Stat: the pair setters skip unchanged values, so an
 	// identical resend never runs the consumption chain — and that chain is the
@@ -98,6 +99,7 @@ func (p entryPayloads) packets() []outboundPacket {
 		{"insignia_inventory_restored", 0, 13, p.Insignias},
 		{"talisman_inventory_restored", 0, 13, p.Talismans},
 		{"worn_equipment_restored", 0, 13, p.Worn},
+		{"buff_enhancement_restored", 0, protocol.NotiBuffEnhancementRestore, p.BuffEnhancement},
 		{"titlebook_tab0_restored", 0, 13, p.TitleBookSpaces[0]},
 		{"titlebook_tab1_restored", 0, 13, p.TitleBookSpaces[1]},
 		{"titlebook_tab2_restored", 0, 13, p.TitleBookSpaces[2]},

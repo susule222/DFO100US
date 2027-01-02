@@ -2137,6 +2137,9 @@ func main() {
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				plan, code, err := worldState.handleNPCShopSell(ctx, wearService, frame.Raw, plaintext, time.Now())
+				if err == nil {
+					plan = append(plan, worldState.pruneBuffEnhancementAndNotify(ctx)...)
+				}
 				cancel()
 				if err != nil {
 					event(map[string]any{"kind": "npc_shop_sell_refused", "character_id": selectedCharacterID, "code": code, "reason": err.Error()})
@@ -2393,7 +2396,7 @@ func main() {
 				if err != nil {
 					event(map[string]any{"kind": "dnl_command_refused", "id": frame.ID, "character_id": selectedCharacterID, "reason": err.Error()})
 					if frame.ID != protocol.CmdDNLTutorialSave {
-						if sendPayload(1, frame.ID, protocol.DNLSimpleOK()) != nil {
+						if sendPayload(1, frame.ID, protocol.DNLRefuse(1)) != nil {
 							return
 						}
 					}
@@ -2439,6 +2442,9 @@ func main() {
 				}
 				worldState.role = saved
 				plan = append(plan, worldState.checkTitleBookAfterDelete(deletedItems, applied)...)
+				ctxPrune, cancelPrune := context.WithTimeout(context.Background(), 5*time.Second)
+				plan = append(plan, worldState.pruneBuffEnhancementAndNotify(ctxPrune)...)
+				cancelPrune()
 				if !sendPlanLogged(plan) {
 					return
 				}
@@ -2449,9 +2455,18 @@ func main() {
 					continue
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				prevSortState := worldState.role.State
+				var prevSortVaultItems []inventory.VaultItem
+				var sortSpace byte
+				if sortReq, serr := protocol.DecodeSortItems(plaintext); serr == nil {
+					sortSpace = sortReq.Space
+					if protocol.IsVaultSpace(sortSpace) && vaultService != nil {
+						prevSortVaultItems, _ = vaultService.VaultItemsInSpace(ctx, worldState.role, sortSpace)
+					}
+				}
 				saved, plan, space, err := sortInventoryWithVaults(ctx, characters.Store, vaultService, developmentAccount, worldState.role, frame.Raw, plaintext)
-				cancel()
 				if err != nil {
+					cancel()
 					event(map[string]any{"kind": "sort_items_refused", "character_id": selectedCharacterID, "space": space, "reason": err.Error()})
 					if sendPayload(1, 20, protocol.SortItemsRefused(space, 2)) != nil {
 						return
@@ -2459,6 +2474,8 @@ func main() {
 					continue
 				}
 				worldState.role = saved
+				plan = append(plan, worldState.syncBuffEnhancementAfterSort(ctx, prevSortState, prevSortVaultItems, sortSpace)...)
+				cancel()
 				if !sendPlanLogged(plan) {
 					return
 				}
@@ -2479,6 +2496,44 @@ func main() {
 					continue
 				}
 				worldState.role = saved
+				if !sendPlanLogged(plan) {
+					return
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdBuffEnhancementRegister {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleBuffEnhancementRegister(ctx, frame.Raw, plaintext)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "buff_enhancement_register_error", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdBuffEnhancementRegister, protocol.BuffEnhancementRegisterRefused(1)) != nil {
+						return
+					}
+					continue
+				}
+				if !sendPlanLogged(plan) {
+					return
+				}
+				continue
+			}
+			if frame.Type == 1 && frame.ID == protocol.CmdBuffEnhancementInspect {
+				if !verified || !bootstrapped || characters == nil || worldState == nil || selectedCharacterID == 0 || worldState.role.ID != selectedCharacterID || worldState.role.AccountID != developmentAccount {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				plan, err := worldState.handleBuffEnhancementInspect(ctx, plaintext)
+				cancel()
+				if err != nil {
+					event(map[string]any{"kind": "buff_enhancement_inspect_error", "character_id": selectedCharacterID, "reason": err.Error()})
+					if sendPayload(1, protocol.CmdBuffEnhancementInspect, protocol.BuffEnhancementInspectSuccess(0, 0, nil)) != nil {
+						return
+					}
+					continue
+				}
 				if !sendPlanLogged(plan) {
 					return
 				}
@@ -2631,6 +2686,11 @@ func main() {
 				}
 				if frame.ID == protocol.CmdPersonalEnchant && plan[0].ID == protocol.CmdPersonalEnchant && len(plan[0].Payload) >= 2 && plan[0].Payload[0] == 1 && plan[0].Payload[1] == 1 {
 					plan = append(plan, worldState.onInteractiveEventEquipUpgrade(time.Now())...)
+				}
+				if frame.ID == protocol.CmdPersonalDisassemble {
+					ctxPrune, cancelPrune := context.WithTimeout(context.Background(), 5*time.Second)
+					plan = append(plan, worldState.pruneBuffEnhancementAndNotify(ctxPrune)...)
+					cancelPrune()
 				}
 				prepared, e := preparePackets(keys, plan)
 				if e != nil {
@@ -5760,6 +5820,7 @@ func main() {
 				} else {
 					plan.ItemLocks = locksBody
 				}
+				role, plan.BuffEnhancement = buffEnhancementRestoreOnEntry(context.Background(), characters.Store, vaultService, role)
 				packets := plan.packets()
 				if worldState != nil {
 					var peerInfos []outboundPacket

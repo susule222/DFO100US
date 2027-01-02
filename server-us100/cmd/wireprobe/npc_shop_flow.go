@@ -915,7 +915,39 @@ func (w *worldSession) handleNPCShopBuy(ctx context.Context, wear *inventory.Wea
 	w.role = saved
 
 	if dnlSealChanged || len(dnlBagTouched) > 0 {
-		_ = w.saveDNLState(nextDNL)
+		mu := dnlAccountLock(w.account)
+		mu.Lock()
+		freshDNL := w.loadDNLState()
+		sealDelta := int64(nextDNL.SealPoints) - int64(baseDNL.SealPoints)
+		if sealDelta >= 0 {
+			freshDNL.addSealPoints(uint32(sealDelta))
+		} else {
+			sub := uint32(-sealDelta)
+			if freshDNL.SealPoints >= sub {
+				freshDNL.SealPoints -= sub
+			} else {
+				freshDNL.SealPoints = 0
+			}
+		}
+		for id := range dnlBagTouched {
+			delta := int64(nextDNL.BagItems[id]) - int64(baseDNL.BagItems[id])
+			if delta > 0 {
+				freshDNL.addBagItem(id, uint32(delta))
+			} else if delta < 0 {
+				sub := uint32(-delta)
+				if freshDNL.BagItems[id] > sub {
+					freshDNL.BagItems[id] -= sub
+				} else {
+					delete(freshDNL.BagItems, id)
+				}
+			}
+		}
+		serr := w.saveDNLState(freshDNL)
+		nextDNL = freshDNL
+		mu.Unlock()
+		if serr != nil {
+			return nil, 9, serr
+		}
 	}
 
 	if entry.Limit != nil && entry.Limit.Max > 0 {

@@ -1908,11 +1908,28 @@ static ULONGLONG g_wp_deadline = 0;
 // 修复：NOP 掉两处虚假的 WM_IME_SETCONTEXT(0) 调用；在主窗口过程拦截 IME 消息走原生
 // DefWindowProcW 展示候选框，并在 GCS_RESULTSTR 提交时用 ImmGetCompositionStringW 读取
 // UTF-16 字符串，逐字以 WM_CHAR 喂给游戏原窗口过程（0x4FCA500 原生接收任意 UTF-16 汉字）。
+#ifndef IACE_DEFAULT
+#define IACE_DEFAULT 0x0010
+#endif
+#ifndef NI_COMPOSITIONSTR
+#define NI_COMPOSITIONSTR 0x0015
+#endif
+#ifndef CPS_CANCEL
+#define CPS_CANCEL 0x0004
+#endif
+#ifndef MAPVK_VSC_TO_VK_EX
+#define MAPVK_VSC_TO_VK_EX 3
+#endif
+
 typedef HIMC (WINAPI *pfn_ImmGetContext)(HWND);
 typedef BOOL (WINAPI *pfn_ImmReleaseContext)(HWND, HIMC);
 typedef LONG (WINAPI *pfn_ImmGetCompositionStringW)(HIMC, DWORD, LPVOID, DWORD);
 typedef BOOL (WINAPI *pfn_ImmSetCompositionWindow)(HIMC, LPCOMPOSITIONFORM);
 typedef BOOL (WINAPI *pfn_ImmSetCandidateWindow)(HIMC, LPCANDIDATEFORM);
+typedef BOOL (WINAPI *pfn_ImmAssociateContextEx)(HWND, HIMC, DWORD);
+typedef HIMC (WINAPI *pfn_ImmAssociateContext)(HWND, HIMC);
+typedef BOOL (WINAPI *pfn_ImmNotifyIME)(HIMC, DWORD, DWORD, DWORD);
+typedef UINT (WINAPI *pfn_ImmGetVirtualKey)(HWND);
 
 static volatile LONG g_ime_fix_on = 1;
 static volatile LONG g_ime_api_ready = 0;
@@ -1921,6 +1938,10 @@ static pfn_ImmReleaseContext g_pImmReleaseContext = NULL;
 static pfn_ImmGetCompositionStringW g_pImmGetCompositionStringW = NULL;
 static pfn_ImmSetCompositionWindow g_pImmSetCompositionWindow = NULL;
 static pfn_ImmSetCandidateWindow g_pImmSetCandidateWindow = NULL;
+static pfn_ImmAssociateContextEx g_pImmAssociateContextEx = NULL;
+static pfn_ImmAssociateContext g_pImmAssociateContext = NULL;
+static pfn_ImmNotifyIME g_pImmNotifyIME = NULL;
+static pfn_ImmGetVirtualKey g_pImmGetVirtualKey = NULL;
 static int g_ime_anchor_x = 0;
 static int g_ime_anchor_y = 0;
 static int g_ime_anchor_valid = 0;
@@ -1942,6 +1963,10 @@ static int ime_ensure_api(void)
         g_pImmGetCompositionStringW = (pfn_ImmGetCompositionStringW)GetProcAddress(imm, "ImmGetCompositionStringW");
         g_pImmSetCompositionWindow = (pfn_ImmSetCompositionWindow)GetProcAddress(imm, "ImmSetCompositionWindow");
         g_pImmSetCandidateWindow = (pfn_ImmSetCandidateWindow)GetProcAddress(imm, "ImmSetCandidateWindow");
+        g_pImmAssociateContextEx = (pfn_ImmAssociateContextEx)GetProcAddress(imm, "ImmAssociateContextEx");
+        g_pImmAssociateContext = (pfn_ImmAssociateContext)GetProcAddress(imm, "ImmAssociateContext");
+        g_pImmNotifyIME = (pfn_ImmNotifyIME)GetProcAddress(imm, "ImmNotifyIME");
+        g_pImmGetVirtualKey = (pfn_ImmGetVirtualKey)GetProcAddress(imm, "ImmGetVirtualKey");
     }
     InterlockedExchange(&g_ime_api_ready, 1);
     return g_pImmGetContext != NULL && g_pImmReleaseContext != NULL && g_pImmGetCompositionStringW != NULL;
@@ -2033,6 +2058,161 @@ static void ime_commit_result_string(HWND hwnd)
     g_pImmReleaseContext(hwnd, himc);
 }
 
+// ---- 输入框焦点追踪与 IME 上下文动态绑定 ----
+// 全客户端仅有 3 类输入框（CEditBox / CMultiEditBox / 聊天输入框）会在获得焦点、可见且启用时
+// 每帧调用 CIME::GetCharBuf (RVA 0x4FC9B30)。主循环每帧在 0x143A706A0 调用一次
+// CEditBox::SetAnyEditFocused(0) (RVA 0x4F7AF20)。
+#define IME_GET_CHAR_BUF_RVA  0x4FC9B30
+#define IME_SET_EB8A_RVA      0x4F7AF20
+#define IME_CHAR_BUF_RVA      0xA8216F0
+#define IME_FOCUS_CTRL_ID_RVA 0x947A5D4
+#define IME_EB8A_RVA          0xA80EB8A
+
+static HWND g_ime_game_hwnd = NULL;
+static DWORD g_ime_ui_tid = 0;
+static volatile LONG g_ime_focus_hooks_ready = 0;
+static volatile LONG g_ime_edit_active = 0;
+static volatile LONG g_ime_edit_seen_this_frame = 0;
+static int g_ime_edit_miss_frames = 0;
+static volatile int g_ime_edit_focus_id = -1;
+static volatile ULONGLONG g_ime_edit_last_tick_ms = 0;
+static int g_ime_associated = -1;
+static int g_ime_in_sync = 0;
+static HIMC g_ime_saved_himc = NULL;
+static BYTE *g_ime_char_buf_ptr = NULL;
+static volatile int *g_ime_focus_id_ptr = NULL;
+static volatile unsigned char *g_ime_eb8a_ptr = NULL;
+static LONG g_ime_state_log_budget = 24;
+
+static void ime_apply_state(HWND hwnd, int enable, int force)
+{
+    int want = enable ? 1 : 0;
+    if (hwnd == NULL || !IsWindow(hwnd)) {
+        return;
+    }
+    if (g_ime_ui_tid != 0 && GetCurrentThreadId() != g_ime_ui_tid) {
+        return;
+    }
+    if (g_ime_in_sync) {
+        return;
+    }
+    if (!force && g_ime_associated == want) {
+        return;
+    }
+    if (!ime_ensure_api()) {
+        return;
+    }
+    g_ime_in_sync = 1;
+    if (!want) {
+        HIMC himc = g_pImmGetContext(hwnd);
+        if (himc != NULL) {
+            if (g_pImmNotifyIME != NULL) {
+                g_pImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            }
+            g_pImmReleaseContext(hwnd, himc);
+        }
+        g_ime_composing = 0;
+        if (g_pImmAssociateContextEx != NULL) {
+            g_pImmAssociateContextEx(hwnd, NULL, 0);
+        } else if (g_pImmAssociateContext != NULL) {
+            HIMC prev = g_pImmAssociateContext(hwnd, NULL);
+            if (prev != NULL) {
+                g_ime_saved_himc = prev;
+            }
+        }
+        g_ime_associated = 0;
+    } else {
+        if (g_pImmAssociateContextEx != NULL) {
+            g_pImmAssociateContextEx(hwnd, NULL, IACE_DEFAULT);
+        } else if (g_pImmAssociateContext != NULL && g_ime_saved_himc != NULL) {
+            g_pImmAssociateContext(hwnd, g_ime_saved_himc);
+        }
+        g_ime_associated = 1;
+    }
+    g_ime_in_sync = 0;
+    if (g_log != NULL && InterlockedDecrement(&g_ime_state_log_budget) >= 0) {
+        fprintf(g_log, "ime-fix: state -> %s (force=%d, hwnd=%p, focus=%d)\n",
+                want ? "ENABLED" : "DISABLED", force, (void *)hwnd,
+                g_ime_focus_id_ptr != NULL ? *g_ime_focus_id_ptr : -1);
+        fflush(g_log);
+    }
+}
+
+static void ime_on_editbox_poll(void)
+{
+    if (!g_ime_fix_on || !g_ime_focus_hooks_ready) {
+        return;
+    }
+    InterlockedExchange(&g_ime_edit_seen_this_frame, 1);
+    g_ime_edit_miss_frames = 0;
+    g_ime_edit_last_tick_ms = GetTickCount64();
+    if (g_ime_focus_id_ptr != NULL) {
+        g_ime_edit_focus_id = *g_ime_focus_id_ptr;
+    }
+    if (InterlockedExchange(&g_ime_edit_active, 1) == 0) {
+        ime_apply_state(g_ime_game_hwnd, 1, 0);
+    }
+}
+
+static void ime_on_frame_tick(void)
+{
+    if (!g_ime_fix_on || !g_ime_focus_hooks_ready) {
+        return;
+    }
+    if (InterlockedExchange(&g_ime_edit_seen_this_frame, 0) != 0) {
+        g_ime_edit_miss_frames = 0;
+        if (g_ime_associated != 1) {
+            ime_apply_state(g_ime_game_hwnd, 1, 0);
+        }
+        return;
+    }
+    g_ime_edit_miss_frames++;
+    int focus_changed = (g_ime_focus_id_ptr != NULL && *g_ime_focus_id_ptr != g_ime_edit_focus_id);
+    if (InterlockedCompareExchange(&g_ime_edit_active, 0, 0) != 0) {
+        if (focus_changed || g_ime_edit_miss_frames >= 2) {
+            InterlockedExchange(&g_ime_edit_active, 0);
+            ime_apply_state(g_ime_game_hwnd, 0, 0);
+        }
+    } else if (g_ime_associated != 0) {
+        ime_apply_state(g_ime_game_hwnd, 0, 0);
+    }
+}
+
+static void ime_refresh_focus_in_wndproc(HWND hwnd)
+{
+    if (!g_ime_focus_hooks_ready) {
+        return;
+    }
+    if (InterlockedCompareExchange(&g_ime_edit_active, 0, 0) != 0) {
+        int focus_changed = (g_ime_focus_id_ptr != NULL && *g_ime_focus_id_ptr != g_ime_edit_focus_id);
+        ULONGLONG age = GetTickCount64() - g_ime_edit_last_tick_ms;
+        if (focus_changed || age > 250) {
+            InterlockedExchange(&g_ime_edit_active, 0);
+            ime_apply_state(hwnd, 0, 0);
+        } else if (g_ime_associated != 1) {
+            ime_apply_state(hwnd, 1, 0);
+        }
+    } else if (g_ime_associated != 0) {
+        ime_apply_state(hwnd, 0, 0);
+    }
+}
+
+static void *__fastcall hook_cime_get_char_buf(void)
+{
+    ime_on_editbox_poll();
+    return (void *)g_ime_char_buf_ptr;
+}
+
+static void __fastcall hook_editbox_set_eb8a(unsigned char val)
+{
+    if (g_ime_eb8a_ptr != NULL) {
+        *g_ime_eb8a_ptr = val;
+    }
+    if (g_ime_fix_on && val == 0) {
+        ime_on_frame_tick();
+    }
+}
+
 static volatile ULONGLONG g_wep_last_lbtn_ms = 0;
 static volatile ULONGLONG g_wep_last_rbtn_ms = 0;
 static volatile int g_wep_last_click_x = 0;
@@ -2071,6 +2251,10 @@ static LRESULT WINAPI hook_game_wndproc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         break;
     }
     if (g_ime_fix_on) {
+        g_ime_game_hwnd = hwnd;
+        g_ime_ui_tid = GetCurrentThreadId();
+        ime_refresh_focus_in_wndproc(hwnd);
+        int ime_allow = (!g_ime_focus_hooks_ready || InterlockedCompareExchange(&g_ime_edit_active, 0, 0) != 0);
         switch (msg) {
         case WM_LBUTTONDOWN:
             g_ime_anchor_x = (int)(short)LOWORD(l);
@@ -2081,34 +2265,78 @@ static LRESULT WINAPI hook_game_wndproc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             g_ime_composing = 0;
             break;
         case WM_IME_SETCONTEXT:
-            if (w != 0) {
-                l |= (LPARAM)ISC_SHOWUIALL;
+            if (ime_allow) {
+                if (w != 0) {
+                    l |= (LPARAM)ISC_SHOWUIALL;
+                }
+                return DefWindowProcW(hwnd, msg, w, l);
             }
-            return DefWindowProcW(hwnd, msg, w, l);
+            if (!g_ime_in_sync) {
+                ime_apply_state(hwnd, 0, 1);
+            }
+            return DefWindowProcW(hwnd, msg, w, 0);
         case WM_IME_NOTIFY:
-            return DefWindowProcW(hwnd, msg, w, l);
-        case WM_IME_STARTCOMPOSITION:
-            g_ime_composing = 1;
-            ime_position_windows(hwnd);
-            return DefWindowProcW(hwnd, msg, w, l);
-        case WM_IME_COMPOSITION:
-            ime_position_windows(hwnd);
-            if ((l & (LPARAM)GCS_RESULTSTR) != 0) {
-                ime_commit_result_string(hwnd);
-                return DefWindowProcW(hwnd, msg, w, l & ~(LPARAM)GCS_RESULTSTR);
+        case WM_IME_REQUEST:
+            if (ime_allow) {
+                return DefWindowProcW(hwnd, msg, w, l);
             }
-            return DefWindowProcW(hwnd, msg, w, l);
+            return 0;
+        case WM_IME_STARTCOMPOSITION:
+            if (ime_allow) {
+                g_ime_composing = 1;
+                ime_position_windows(hwnd);
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            g_ime_composing = 0;
+            if (!g_ime_in_sync) {
+                ime_apply_state(hwnd, 0, 1);
+            }
+            return 0;
+        case WM_IME_COMPOSITION:
+            if (ime_allow) {
+                ime_position_windows(hwnd);
+                if ((l & (LPARAM)GCS_RESULTSTR) != 0) {
+                    ime_commit_result_string(hwnd);
+                    return DefWindowProcW(hwnd, msg, w, l & ~(LPARAM)GCS_RESULTSTR);
+                }
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            g_ime_composing = 0;
+            if (!g_ime_in_sync) {
+                ime_apply_state(hwnd, 0, 1);
+            }
+            return 0;
         case WM_IME_ENDCOMPOSITION:
             g_ime_composing = 0;
-            return DefWindowProcW(hwnd, msg, w, l);
+            if (ime_allow) {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            return 0;
         case WM_IME_CHAR:
-            if (w >= 0x20 && g_wp_original != NULL) {
+            if (ime_allow && w >= 0x20 && g_wp_original != NULL) {
                 g_wp_original(hwnd, WM_CHAR, w, 1);
             }
             return 0;
         case WM_KEYDOWN:
         case WM_KEYUP:
             if (w == VK_PROCESSKEY) {
+                if (ime_allow) {
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
+                UINT real_vk = 0;
+                if (ime_ensure_api() && g_pImmGetVirtualKey != NULL) {
+                    real_vk = g_pImmGetVirtualKey(hwnd);
+                }
+                if (real_vk == 0 || real_vk == VK_PROCESSKEY) {
+                    real_vk = MapVirtualKeyW((UINT)((l >> 16) & 0xFF), MAPVK_VSC_TO_VK_EX);
+                }
+                if (!g_ime_in_sync) {
+                    ime_apply_state(hwnd, 0, 1);
+                }
+                if (real_vk != 0 && real_vk != VK_PROCESSKEY) {
+                    w = (WPARAM)real_vk;
+                    break;
+                }
                 return DefWindowProcW(hwnd, msg, w, l);
             }
             break;
@@ -2121,6 +2349,13 @@ static LRESULT WINAPI hook_game_wndproc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         return plugin_res;
     }
     LRESULT res = g_wp_original != NULL ? g_wp_original(hwnd, msg, w, l) : 0;
+    if (g_ime_fix_on && g_ime_focus_hooks_ready &&
+        InterlockedCompareExchange(&g_ime_edit_active, 0, 0) == 0 && !g_ime_in_sync) {
+        if (msg == WM_INPUTLANGCHANGE || msg == WM_SETFOCUS ||
+            (msg == WM_ACTIVATE && LOWORD(w) != WA_INACTIVE)) {
+            ime_apply_state(hwnd, 0, 1);
+        }
+    }
     if (msg == WM_NCDESTROY) {
         // Gracefully shut down client plugins outside the OS loader lock before DllMain detach.
         plugin_host_shutdown();
@@ -2146,6 +2381,68 @@ static int is_rva_in_exe_image(HMODULE exe, DWORD rva, size_t len)
         return 0;
     }
     return 1;
+}
+
+static int patch_ime_jmp_stub16(HMODULE exe, DWORD rva, const BYTE expected[16], void *hook_fn)
+{
+    if (!is_rva_in_exe_image(exe, rva, 16)) {
+        return 0;
+    }
+    BYTE *p = (BYTE *)exe + rva;
+    if (memcmp(p, expected, 16) != 0) {
+        if (g_log != NULL) {
+            fprintf(g_log, "ime-fix: hook mismatch at %#x\n", rva);
+            fflush(g_log);
+        }
+        return 0;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(p, 16, PAGE_EXECUTE_READWRITE, &old)) {
+        return 0;
+    }
+    p[0] = 0x48; p[1] = 0xB8;
+    *(void **)(p + 2) = hook_fn;
+    p[10] = 0xFF; p[11] = 0xE0;
+    p[12] = 0x90; p[13] = 0x90; p[14] = 0x90; p[15] = 0x90;
+    VirtualProtect(p, 16, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 16);
+    return 1;
+}
+
+static void patch_ime_focus_hooks(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe == NULL) {
+        return;
+    }
+    if (!is_rva_in_exe_image(exe, IME_GET_CHAR_BUF_RVA, 16) ||
+        !is_rva_in_exe_image(exe, IME_SET_EB8A_RVA, 16) ||
+        !is_rva_in_exe_image(exe, IME_CHAR_BUF_RVA, 8) ||
+        !is_rva_in_exe_image(exe, IME_FOCUS_CTRL_ID_RVA, 4) ||
+        !is_rva_in_exe_image(exe, IME_EB8A_RVA, 1)) {
+        return;
+    }
+    g_ime_char_buf_ptr = (BYTE *)exe + IME_CHAR_BUF_RVA;
+    g_ime_focus_id_ptr = (volatile int *)((BYTE *)exe + IME_FOCUS_CTRL_ID_RVA);
+    g_ime_eb8a_ptr = (volatile unsigned char *)((BYTE *)exe + IME_EB8A_RVA);
+
+    static const BYTE expected_get_buf[16] = {
+        0x48, 0x8D, 0x05, 0xB9, 0x7B, 0x85, 0x05, 0xC3,
+        0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC
+    };
+    static const BYTE expected_set_eb8a[16] = {
+        0x88, 0x0D, 0x64, 0x3C, 0x89, 0x05, 0xC3, 0xCC,
+        0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC
+    };
+    int ok1 = patch_ime_jmp_stub16(exe, IME_GET_CHAR_BUF_RVA, expected_get_buf, (void *)hook_cime_get_char_buf);
+    int ok2 = patch_ime_jmp_stub16(exe, IME_SET_EB8A_RVA, expected_set_eb8a, (void *)hook_editbox_set_eb8a);
+    if (ok1 && ok2) {
+        InterlockedExchange(&g_ime_focus_hooks_ready, 1);
+        if (g_log != NULL) {
+            fprintf(g_log, "ime-fix: focus hooks installed\n");
+            fflush(g_log);
+        }
+    }
 }
 
 static void install_window_guard(void)
@@ -5069,6 +5366,7 @@ static void patch_game_startup_checks(int fast_channel_select, int skip_server_s
         static const BYTE nop6[]               = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
         patch_game_bytes(0x38B775D, focus_ime_expected, nop6, 6);
         patch_game_bytes(0x4FCB15C, key_ime_expected, nop6, 6);
+        patch_ime_focus_hooks();
     }
 
     patch_return_to_town_hooks();

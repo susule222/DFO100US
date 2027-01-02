@@ -209,8 +209,26 @@ func TestDNLNewProtocolsAndAckLayouts(t *testing.T) {
 	if got := NotiDNLLandmarkListPayload([]DNLLandmarkEntry{{ActorID: 1, F1: 48, Mode: 1}}); len(got) != 73 {
 		t.Fatalf("unexpected NOTI 2088 len=%d want=73", len(got))
 	}
-	v2091 := NotiDNLVisitTownPayload(DNLTownSnapshot{OwnerID: 48, BGID: 0xffff, TileID: 0xffff, Skin3ID: 0xffff, UnlockedBlocks: []byte{0}})
-	if len(v2091) != 30 {
-		t.Fatalf("unexpected NOTI 2091 len=%d want=30", len(v2091))
+	// DNLRefuse layout: u8 ok=0 + u16 errorCode
+	if ref := DNLRefuse(0x0102); !bytes.Equal(ref, []byte{0, 0x02, 0x01}) {
+		t.Fatalf("unexpected DNLRefuse: %x", ref)
+	}
+
+	visitSnap := DNLTownSnapshot{
+		OwnerID:        48,
+		BGID:           0xffff,
+		TileID:         0xffff,
+		Skin3ID:        0xffff,
+		UnlockedBlocks: []byte{0},
+		FarmTier:       1,
+		NPCs:           []DNLNPCInfo{{NPCID: 400001302, Level: 1, Intimacy: 10}},
+		SealPoints:     500,
+		TownLevel:      2,
+		Missions:       []DNLMission{{ID: 21, Progress: 1, Target: 1, Rewarded: 1}},
+	}
+	v2091 := NotiDNLVisitTownPayload(visitSnap)
+	ack1922 := DNLEnterTownAck(visitSnap)
+	if !bytes.Equal(v2091, ack1922[1:len(ack1922)-4]) {
+		t.Fatalf("NOTI 2091 must match ACK 1922 body: got len=%d want len=%d", len(v2091), len(ack1922)-5)
 	}
 }

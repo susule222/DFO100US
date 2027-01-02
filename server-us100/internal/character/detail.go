@@ -40,6 +40,12 @@ func (s *Service) EntryAdditionZeroBlockUS100(role storage.Character) ([]byte, e
 // EntryAdditionStatsUS100 uses the selected character's persisted attributes
 // and experience. On town entry the base-stat multiplier is neutral (100%).
 func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error) {
+	return s.EntryAdditionStatsWithSwitchingUS100(role, nil)
+}
+
+// EntryAdditionStatsWithSwitchingUS100 matches EntryAdditionStatsUS100 while
+// embedding an optional switching inventory block (0x143805c40) for peer broadcasts.
+func (s *Service) EntryAdditionStatsWithSwitchingUS100(role storage.Character, switchingBlock []byte) ([]byte, error) {
 	var state State
 	if e := json.Unmarshal(role.State, &state); e != nil {
 		return nil, e
@@ -174,7 +180,7 @@ func (s *Service) EntryAdditionStatsUS100(role storage.Character) ([]byte, error
 		})
 	}
 	sort.Slice(worn, func(i, j int) bool { return worn[i].Slot < worn[j].Slot })
-	return protocol.UserInfoAdditionWithWornUS224(role.WireID, block, blob.Bytes(), trees, worn)
+	return protocol.UserInfoAdditionWithSwitchingUS224(role.WireID, block, blob.Bytes(), trees, worn, nil, switchingBlock)
 }
 
 // Old saves may lack an individual maximum. Reconstruct only the missing

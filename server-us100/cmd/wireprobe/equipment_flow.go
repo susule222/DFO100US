@@ -85,6 +85,7 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 				}
 			}
 		}
+		plan = append(plan, w.syncBuffEnhancementAfterMove(ctx, r.SourceList, r.SourceSlot, r.DestinationList, r.DestinationSlot)...)
 		return plan, nil
 	}
 	// CMD19 carries every bag move, not only equipment. A stack moving,
@@ -259,6 +260,7 @@ func (s *equipmentSession) handle(service *inventory.WearService, w *worldSessio
 		}
 		plan = append(plan, outboundPacket{"town_appearance_updated", 0, 2, appearanceBody})
 	}
+	plan = append(plan, w.syncBuffEnhancementAfterMove(ctx, r.SourceList, r.SourceSlot, r.DestinationList, r.DestinationSlot)...)
 	plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 	return plan, nil
 }

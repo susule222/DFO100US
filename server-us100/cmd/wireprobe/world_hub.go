@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"dfolan/internal/dungeon"
 	"dfolan/internal/game/protocol"
 	"dfolan/internal/loot"
@@ -200,6 +201,7 @@ type worldHub struct {
 	pendingInvites      map[uint16]pendingPartyInvite
 	pendingGuildInvites map[int64]pendingGuildInvite
 	personalShops       map[uint16]*activePersonalShop
+	dnlLandmarks        map[uint32]protocol.DNLLandmarkEntry
 	nextPartyID         uint16
 }
 
@@ -211,6 +213,7 @@ func newWorldHub() *worldHub {
 		pendingInvites:      make(map[uint16]pendingPartyInvite),
 		pendingGuildInvites: make(map[int64]pendingGuildInvite),
 		personalShops:       make(map[uint16]*activePersonalShop),
+		dnlLandmarks:        make(map[uint32]protocol.DNLLandmarkEntry),
 		nextPartyID:         1,
 	}
 }
@@ -232,6 +235,15 @@ func (w *worldSession) worldHub() *worldHub {
 		return w.hub
 	}
 	return globalWorldHub()
+}
+
+func (h *worldHub) FindSessionByActor(actorID uint16) *worldSession {
+	if h == nil || actorID == 0 || actorID == 0xffff {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.byActor[actorID]
 }
 
 func parseIPv4OrLoopback(addr net.Addr) [4]byte {
@@ -747,12 +759,16 @@ func (h *worldHub) Unregister(w *worldSession) {
 		globalRaidLobby().leave(w.role.ID)
 	}
 	var (
-		actorID    uint16
-		oldTown    uint32
-		oldArea    uint32
-		oldCh      [2]byte
-		hasParty   bool
-		closedShop *activePersonalShop
+		actorID         uint16
+		oldTown         uint32
+		oldArea         uint32
+		oldCh           [2]byte
+		hasParty        bool
+		closedShop      *activePersonalShop
+		landmarkRemoved bool
+		landmarkEntries []protocol.DNLLandmarkEntry
+		landmarkIDs     []uint32
+		landmarkPeers   []*worldSession
 	)
 	h.mu.Lock()
 	id, ok := h.bySession[w]
@@ -781,8 +797,35 @@ func (h *worldHub) Unregister(w *worldSession) {
 			closedShop = &cp
 			delete(h.personalShops, actorID)
 		}
+		for ownerKey, lm := range h.dnlLandmarks {
+			if lm.ActorID == actorID || (w.role.ID > 0 && ownerKey == uint32(w.role.ID)) {
+				delete(h.dnlLandmarks, ownerKey)
+				landmarkRemoved = true
+			}
+		}
+		if landmarkRemoved {
+			landmarkEntries, landmarkIDs = h.snapshotDNLLandmarksLocked()
+			for _, other := range h.byActor {
+				if other == nil || other == w || other.role.ID == 0 {
+					continue
+				}
+				if other.state.Position.Town == 150 {
+					landmarkPeers = append(landmarkPeers, other)
+				}
+			}
+		}
 	}
 	h.mu.Unlock()
+
+	if landmarkRemoved && len(landmarkPeers) > 0 {
+		pkts := []outboundPacket{
+			{"dnl_landmark_list_sync", 0, protocol.NotiDNLLandmarkList, protocol.NotiDNLLandmarkListPayload(landmarkEntries)},
+			{"dnl_landmark_state_sync", 0, protocol.NotiDNLLandmarkState, protocol.NotiDNLLandmarkStatePayload(landmarkIDs, 1, 1)},
+		}
+		for _, peer := range landmarkPeers {
+			h.pushPackets(peer, pkts)
+		}
+	}
 
 	if closedShop != nil {
 		h.BroadcastTownPacket(w, closedShop.ChannelCtx, closedShop.TownID, closedShop.AreaID, outboundPacket{
@@ -799,6 +842,93 @@ func (h *worldHub) Unregister(w *worldSession) {
 		h.BroadcastAreaLeave(w, actorID, oldCh, oldTown, oldArea)
 	}
 	globalPartyP2P().RemoveSession(w)
+}
+
+func (h *worldHub) snapshotDNLLandmarksLocked() ([]protocol.DNLLandmarkEntry, []uint32) {
+	if len(h.dnlLandmarks) == 0 {
+		return nil, nil
+	}
+	ids := make([]uint32, 0, len(h.dnlLandmarks))
+	for ownerID := range h.dnlLandmarks {
+		ids = append(ids, ownerID)
+	}
+	// Deterministic ordering by ownerID.
+	for i := 1; i < len(ids); i++ {
+		for j := i; j > 0 && ids[j] < ids[j-1]; j-- {
+			ids[j], ids[j-1] = ids[j-1], ids[j]
+		}
+	}
+	entries := make([]protocol.DNLLandmarkEntry, 0, len(ids))
+	for _, ownerID := range ids {
+		entries = append(entries, h.dnlLandmarks[ownerID])
+	}
+	return entries, ids
+}
+
+// UpsertDNLLandmark records or updates an exchange-area (Town 150) landmark and returns the aggregated list.
+func (h *worldHub) UpsertDNLLandmark(ownerID uint32, entry protocol.DNLLandmarkEntry) ([]protocol.DNLLandmarkEntry, []uint32) {
+	if h == nil {
+		return []protocol.DNLLandmarkEntry{entry}, []uint32{ownerID}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.dnlLandmarks == nil {
+		h.dnlLandmarks = make(map[uint32]protocol.DNLLandmarkEntry)
+	}
+	h.dnlLandmarks[ownerID] = entry
+	return h.snapshotDNLLandmarksLocked()
+}
+
+// RemoveDNLLandmarkByActor removes any exchange-area landmark owned by actorID.
+func (h *worldHub) RemoveDNLLandmarkByActor(actorID uint16) ([]protocol.DNLLandmarkEntry, []uint32, bool) {
+	if h == nil || actorID == 0 {
+		return nil, nil, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	removed := false
+	for ownerID, entry := range h.dnlLandmarks {
+		if entry.ActorID == actorID {
+			delete(h.dnlLandmarks, ownerID)
+			removed = true
+		}
+	}
+	if !removed {
+		return nil, nil, false
+	}
+	entries, ids := h.snapshotDNLLandmarksLocked()
+	return entries, ids, true
+}
+
+// SnapshotDNLLandmarks returns all active Town 150 landmarks.
+func (h *worldHub) SnapshotDNLLandmarks() ([]protocol.DNLLandmarkEntry, []uint32) {
+	if h == nil {
+		return nil, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.snapshotDNLLandmarksLocked()
+}
+
+// BroadcastTown pushes packets to all sessions currently in townID (optionally excluding one session).
+func (h *worldHub) BroadcastTown(exclude *worldSession, townID uint32, pkts []outboundPacket) {
+	if h == nil || townID == 0 || len(pkts) == 0 {
+		return
+	}
+	h.mu.Lock()
+	var targets []*worldSession
+	for _, other := range h.byActor {
+		if other == nil || other == exclude || other.role.ID == 0 {
+			continue
+		}
+		if other.state.Position.Town == townID {
+			targets = append(targets, other)
+		}
+	}
+	h.mu.Unlock()
+	for _, t := range targets {
+		h.pushPackets(t, pkts)
+	}
 }
 
 func (h *worldHub) pushPackets(target *worldSession, pkts []outboundPacket) {
@@ -832,7 +962,8 @@ func (w *worldSession) realUserAdditionPacket() (outboundPacket, bool) {
 		return outboundPacket{}, false
 	}
 	if w.characters != nil {
-		if payload, err := w.characters.EntryAdditionStatsUS100(w.role); err == nil {
+		switchingBlock := w.buildBuffEnhancementSwitchingBlock(context.Background(), w.role, w.vaults)
+		if payload, err := w.characters.EntryAdditionStatsWithSwitchingUS100(w.role, switchingBlock); err == nil {
 			return outboundPacket{Name: "real_peer_addition", Kind: 0, ID: 2, Payload: payload}, true
 		}
 		if payload, err := w.characters.EntryAddition(w.role); err == nil {

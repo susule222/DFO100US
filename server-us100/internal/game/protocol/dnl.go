@@ -269,10 +269,7 @@ func NotiDNLOwnTownPayload(s DNLTownSnapshot) []byte {
 	return p
 }
 
-// DNLEnterTownAck encodes ACK 1922 (0x782, handler 0x1409ac8f0).
-func DNLEnterTownAck(s DNLTownSnapshot) []byte {
-	p := make([]byte, 0, 160)
-	p = append(p, 1)
+func appendTownBody(p []byte, s DNLTownSnapshot) []byte {
 	p = appendTownSharedHeader(p, s)
 
 	npcLen := len(s.NPCs)
@@ -300,6 +297,14 @@ func DNLEnterTownAck(s DNLTownSnapshot) []byte {
 		p = add32(p, m.Target)
 		p = append(p, m.Rewarded)
 	}
+	return p
+}
+
+// DNLEnterTownAck encodes ACK 1922 (0x782, handler 0x1409ac8f0).
+func DNLEnterTownAck(s DNLTownSnapshot) []byte {
+	p := make([]byte, 0, 160)
+	p = append(p, 1)
+	p = appendTownBody(p, s)
 	p = add32(p, s.Extra)
 	return p
 }
@@ -344,6 +349,11 @@ func NotiDNLTutorialSyncPayload(townLevel, param uint32) []byte {
 // Simple / action-specific ACKs verified from DFO_unpacked.exe:
 
 func DNLSimpleOK() []byte { return []byte{1} }
+
+// DNLRefuse encodes a standard DNL refusal ACK: u8 ok=0 + u16 errorCode.
+func DNLRefuse(code uint16) []byte {
+	return []byte{0, byte(code), byte(code >> 8)}
+}
 
 // DNLStorageActionAck encodes ACK 1893 (0x765, handler 0x1409bdf40): u8 ok=1 + 54 bytes (6*9 slots).
 func DNLStorageActionAck() []byte {
@@ -555,39 +565,9 @@ func NotiDNLLandmarkListPayload(entries []DNLLandmarkEntry) []byte {
 }
 
 // NotiDNLVisitTownPayload encodes NOTI 2091 (0x82b, handler 0x1409af4a0):
-// OwnerID..UnlockedBlocks (same layout as appendTownSharedHeader without FarmTier/FarmSlots/SealPoints).
+// full town body matching ACK 1922 without the leading ok byte and trailing Extra u32.
 func NotiDNLVisitTownPayload(s DNLTownSnapshot) []byte {
-	p := make([]byte, 0, 128)
-	p = add32(p, s.OwnerID)
-	p = add32(p, s.AreaID)
-	p = add32(p, s.BGID)
-	p = add32(p, s.TileID)
-	p = add32(p, s.Skin3ID)
-	p = add32(p, uint32(len(s.Buildings)))
-	for _, b := range s.Buildings {
-		p = add32(p, b.TypeID)
-		p = add32(p, b.X)
-		p = add32(p, b.Y)
-		p = add32(p, b.Level)
-		p = add32(p, b.Extra1)
-		p = add32(p, b.Extra2)
-		p = append(p, b.SealFlag)
-	}
-	p = add32(p, uint32(len(s.Decos)))
-	for _, d := range s.Decos {
-		p = add32(p, d.DecoID)
-		p = add32(p, d.X)
-		p = add32(p, d.Y)
-		p = add32(p, d.Flip)
-		p = add32(p, d.Extra)
-	}
-	blkLen := len(s.UnlockedBlocks)
-	if blkLen > 255 {
-		blkLen = 255
-	}
-	p = append(p, byte(blkLen))
-	p = append(p, s.UnlockedBlocks[:blkLen]...)
-	return p
+	return appendTownBody(make([]byte, 0, 160), s)
 }
 
 // DNLFarmHarvestAck encodes ACK 1914 (0x77a, handler 0x1409ad4b0).

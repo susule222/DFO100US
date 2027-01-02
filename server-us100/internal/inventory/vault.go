@@ -280,6 +280,62 @@ func VaultRows(items []VaultItem) [][protocol.CurrentItemRecordSize]byte {
 	return rows
 }
 
+// VaultItemWireRecord converts a VaultItem into its wire record plus avatar
+// flag and emblem sockets for Switching Inventory encoding (0x143805c40).
+func VaultItemWireRecord(item VaultItem) (record [protocol.CurrentItemRecordSize]byte, isAvatar bool, emblems protocol.AvatarEmblemSockets) {
+	if item.EmblemSockets != nil {
+		emblems = *item.EmblemSockets
+	}
+	return VaultItemRow(item), IsAvatarTemplate(item.Template), emblems
+}
+
+// VaultItemsInSpace returns all persisted VaultItems stored in vault space
+// 2 (Personal Safe I), 0x2d (Personal Safe II), or 0x0c (Account Vault).
+func (s *VaultService) VaultItemsInSpace(ctx context.Context, role storage.Character, space byte) ([]VaultItem, error) {
+	if s == nil || s.Store == nil {
+		return nil, nil
+	}
+	switch space {
+	case 2:
+		v, err := s.Store.LoadVault(ctx, role.AccountID, role.ID, s.Rules.InitialSlots, s.Rules.SourceSHA256)
+		if err != nil {
+			return nil, err
+		}
+		return ParseVaultItems(v.Items)
+	case 0x2d:
+		v, err := s.Store.LoadVault(ctx, role.AccountID, role.ID, s.Rules.InitialSlots, s.Rules.SourceSHA256)
+		if err != nil {
+			return nil, err
+		}
+		return ParseVaultItems(v.Items2)
+	case 0x0c:
+		av, err := s.Store.LoadAccountVault(ctx, role.AccountID)
+		if err != nil {
+			return nil, err
+		}
+		if av.Slots == 0 {
+			return nil, nil
+		}
+		return ParseVaultItems(av.Items)
+	default:
+		return nil, nil
+	}
+}
+
+// VaultItemAt looks up one item in vault space 2, 0x2d, or 0x0c by slot.
+func (s *VaultService) VaultItemAt(ctx context.Context, role storage.Character, space byte, slot uint16) (VaultItem, bool, error) {
+	items, err := s.VaultItemsInSpace(ctx, role, space)
+	if err != nil {
+		return VaultItem{}, false, err
+	}
+	for _, it := range items {
+		if it.Slot == slot && it.Template != 0 && it.Template != 0xffffffff {
+			return it, true, nil
+		}
+	}
+	return VaultItem{}, false, nil
+}
+
 type VaultService struct {
 	Store   *storage.Store
 	Rules   VaultRules
