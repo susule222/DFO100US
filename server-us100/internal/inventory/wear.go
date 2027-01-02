@@ -60,7 +60,7 @@ func (s *WearService) conquerorBonus(accountID int64) byte {
 func (s *WearService) wearable(role storage.Character, item BagEquipment, slot uint16, extraLevel byte) error {
 	d, ok := s.Catalog.index[item.Template]
 	if !ok {
-		if IsKnownOrdinaryEquipment(item.Template) && slot >= 12 && slot <= 25 {
+		if (IsKnownOrdinaryEquipment(item.Template) || s.Catalog.IsAbyssReward(item.Template)) && slot >= 12 && slot <= 25 {
 			return nil
 		}
 		return fmt.Errorf("equipment definition missing")

@@ -1374,8 +1374,8 @@ func (w *worldSession) advanceExtendedEventClear(st *persistedEventUIState, clea
 		}
 	}
 	out = append(out, ev502StatusPacket(st.Ext))
-	// 616 Epic Drop Buff: consume 1 charge on Wisdom's Guide (100000151) or Rift Observer (100002511) clear.
-	if (clear.DungeonID == catalog.WisdomDungeonID || clear.DungeonID == 100002511) &&
+	// 616 Epic Drop Buff: consume 1 charge on Wisdom's Guide (100000151), Rift Observer (100002511), or Guide of Extinction (100002512) clear.
+	if (clear.DungeonID == catalog.WisdomDungeonID || clear.DungeonID == 100002511 || clear.DungeonID == 100002512) &&
 		st.Ext.Ev616ActiveBuff >= 1 && st.Ext.Ev616ActiveBuff <= 5 &&
 		st.Ext.Ev616Counts[st.Ext.Ev616ActiveBuff] > 0 {
 		consumedBuff := st.Ext.Ev616ActiveBuff

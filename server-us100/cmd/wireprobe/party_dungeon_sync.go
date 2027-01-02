@@ -329,6 +329,7 @@ func (w *worldSession) partyBroadcastHellPillarDrops(entity uint16) {
 		if snap.Dungeon != nil {
 			snap.Dungeon.mu.Lock()
 		}
+		m.activeDungeon.MarkHellPillarBroken(m.activeDungeon.Room.Map)
 		if derr = m.ensureDropSession(); derr == nil {
 			if m.activeDungeon.Definition.IsGuidanceOfWisdom() {
 				rows, derr = m.drops.GuidancePillarBurst(m.activeDungeon)

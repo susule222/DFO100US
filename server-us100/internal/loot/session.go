@@ -99,28 +99,34 @@ func (s *Session) PlaceScriptedTerminalDrop(d *dungeon.Session, report uint16, a
 }
 
 // WishEpicReplaceChance is the percentage chance for a non-wished rarity-4
-// (epic) equipment drop to be replaced by one of the character's wished epics.
+// (epic) or rarity-7 (mythic) equipment drop to be replaced by one of the
+// character's wished items of the same rarity and level tier.
 const WishEpicReplaceChance = 25
 
 func (s *Session) applyWishBias(result *Outcome) {
 	if s.Equipment == nil || len(s.WishEpics) == 0 {
 		return
 	}
-	var cands []uint32
+	type wishCand struct {
+		id  uint32
+		lv  int32
+		rar int32
+	}
+	var cands []wishCand
 	inCands := make(map[uint32]bool, len(s.WishEpics))
 	for _, id := range s.WishEpics {
 		if id == 0 || inCands[id] {
 			continue
 		}
-		_, rar, ok := s.Equipment.Meta(id)
-		if !ok || rar != 4 {
+		lv, rar, ok := s.Equipment.Meta(id)
+		if !ok || (rar != 4 && rar != 7) {
 			continue
 		}
 		if _, err := s.Equipment.Reward(id); err != nil {
 			continue
 		}
 		inCands[id] = true
-		cands = append(cands, id)
+		cands = append(cands, wishCand{id: id, lv: lv, rar: rar})
 	}
 	if len(cands) == 0 {
 		return
@@ -130,12 +136,25 @@ func (s *Session) applyWishBias(result *Outcome) {
 		if s.stackable(a.Template) {
 			continue
 		}
-		_, rar, ok := s.Equipment.Meta(a.Template)
-		if !ok || rar != 4 || inCands[a.Template] {
+		awardLv, rar, ok := s.Equipment.Meta(a.Template)
+		if !ok || (rar != 4 && rar != 7) || inCands[a.Template] {
+			continue
+		}
+		var matching []uint32
+		for _, c := range cands {
+			if c.rar != rar {
+				continue
+			}
+			if rar == 4 && awardLv > 0 && c.lv > 0 && (c.lv >= 100) != (awardLv >= 100) {
+				continue
+			}
+			matching = append(matching, c.id)
+		}
+		if len(matching) == 0 {
 			continue
 		}
 		if rng.Next(100) < WishEpicReplaceChance {
-			result.Awards[i].Template = cands[rng.Next(uint32(len(cands)))]
+			result.Awards[i].Template = matching[rng.Next(uint32(len(matching)))]
 		}
 	}
 	result.NextSeed = rng.Seed
@@ -164,6 +183,23 @@ func NewSession(c catalog.LootCatalog, t Tables, r Rules, equipment *inventory.E
 		Skipped:         map[uint16][]string{},
 		extraStackables: map[uint32]catalog.LootItem{},
 		picked:          map[uint32]bool{},
+	}
+}
+
+func (s *Session) registerMaterialStackableLocked(id uint32) {
+	if id == 0 || s.Catalog.Items[id].Kind == "stackable" {
+		return
+	}
+	if s.extraStackables == nil {
+		s.extraStackables = map[uint32]catalog.LootItem{}
+	}
+	if _, ok := s.extraStackables[id]; !ok {
+		s.extraStackables[id] = catalog.LootItem{
+			ID:            id,
+			Kind:          "stackable",
+			StackableType: "[material]",
+			StackLimit:    10000,
+		}
 	}
 }
 
@@ -451,9 +487,8 @@ func (s *Session) HellPillarBreak(d *dungeon.Session, template uint32) ([]protoc
 		goldAmt = 1500
 	}
 	awards := []Award{{Template: 0, Amount: goldAmt}}
-	if s.Catalog.Items[3330].Kind == "stackable" {
-		awards = append(awards, Award{Template: 3330, Amount: 2 + rng.Next(3)})
-	}
+	s.registerMaterialStackableLocked(3330)
+	awards = append(awards, Award{Template: 3330, Amount: 2 + rng.Next(3)})
 	if s.Equipment != nil {
 		if pool := s.Equipment.RewardPool(); len(pool) > 0 {
 			if id := s.pickHellEquipment(&rng, byte(lv), pool, false); id != 0 {
@@ -462,11 +497,13 @@ func (s *Session) HellPillarBreak(d *dungeon.Session, template uint32) ([]protoc
 		}
 	}
 	awards = s.appendEpicPieceDrops(&rng, awards, 3)
-	rows, err := s.encodeAwardsLocked(d, awards)
+	out := Outcome{Awards: awards, NextSeed: rng.Seed}
+	s.applyWishBias(&out)
+	rows, err := s.encodeAwardsLocked(d, out.Awards)
 	if err != nil {
 		return nil, err
 	}
-	s.seeds[d.Room.Map] = rng.Seed
+	s.seeds[d.Room.Map] = out.NextSeed
 	return append([]protocol.SceneDrop(nil), rows...), nil
 }
 
@@ -540,13 +577,12 @@ func (s *Session) applyHellWaveEnemyDrop(d *dungeon.Session, monster *protocol.D
 		}
 		result.Awards = append(result.Awards, Award{Template: 0, Amount: goldAmt})
 	}
-	if s.Catalog.Items[3330].Kind == "stackable" {
-		amt := 1 + rng.Next(2)
-		if monster.Rank >= 5 {
-			amt = 2 + rng.Next(3)
-		}
-		result.Awards = append(result.Awards, Award{Template: 3330, Amount: amt})
+	s.registerMaterialStackableLocked(3330)
+	amt := 1 + rng.Next(2)
+	if monster.Rank >= 5 {
+		amt = 2 + rng.Next(3)
 	}
+	result.Awards = append(result.Awards, Award{Template: 3330, Amount: amt})
 	if monster.Rank >= 5 && !hasEquip && s.Equipment != nil {
 		if pool := s.Equipment.RewardPool(); len(pool) > 0 {
 			lv := monster.Level
@@ -684,10 +720,12 @@ func (s *Session) applyHellPartyDrop(d *dungeon.Session, monster *protocol.Dunge
 			result.Awards = append(result.Awards, Award{id, 1})
 		}
 	}
-	if (d.Definition.IsGuidanceOfWisdom() || lv >= 95) && s.Catalog.Items[catalog.WisdomCrystalFragment].Kind == "stackable" {
+	if d.Definition.IsGuidanceOfWisdom() || lv >= 95 {
+		s.registerMaterialStackableLocked(catalog.WisdomCrystalFragment)
 		result.Awards = append(result.Awards, Award{Template: catalog.WisdomCrystalFragment, Amount: 5 + rng.Next(6)})
 	}
-	if s.Catalog.Items[inventory.EpicSoulID].Kind == "stackable" && rng.Next(100) < 30 {
+	if rng.Next(100) < 30 {
+		s.registerMaterialStackableLocked(inventory.EpicSoulID)
 		result.Awards = append(result.Awards, Award{Template: inventory.EpicSoulID, Amount: 1})
 	}
 	result.Awards = s.appendEpicPieceDrops(&rng, result.Awards, 5)
@@ -737,10 +775,10 @@ func (s *Session) GuidancePillarBurst(d *dungeon.Session) ([]protocol.SceneDrop,
 			}
 		}
 	}
-	if s.Catalog.Items[catalog.WisdomCrystalFragment].Kind == "stackable" {
-		out.Awards = append(out.Awards, Award{Template: catalog.WisdomCrystalFragment, Amount: 6 + rng.Next(7)})
-	}
-	if s.Catalog.Items[inventory.EpicSoulID].Kind == "stackable" && rng.Next(100) < 30 {
+	s.registerMaterialStackableLocked(catalog.WisdomCrystalFragment)
+	out.Awards = append(out.Awards, Award{Template: catalog.WisdomCrystalFragment, Amount: 6 + rng.Next(7)})
+	if rng.Next(100) < 30 {
+		s.registerMaterialStackableLocked(inventory.EpicSoulID)
 		out.Awards = append(out.Awards, Award{Template: inventory.EpicSoulID, Amount: 1})
 	}
 	out.Awards = s.appendEpicPieceDrops(&rng, out.Awards, 5)

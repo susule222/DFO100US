@@ -362,6 +362,7 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 	var pending *dungeon.Session
 	var nextCatalog *catalog.DungeonCatalog
 	var nextRole storage.Character
+	var nextPeerTickets map[*worldSession][]outboundPacket
 	var route []outboundPacket
 	switch r.Option {
 	case 0:
@@ -384,6 +385,7 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 		}
 		nextCatalog = copy.activeDungeonCatalog
 		nextRole = copy.role
+		nextPeerTickets = copy.pendingPeerHellTickets
 	case 1:
 		copy := *w
 		copy.activeDungeon = nil
@@ -404,6 +406,7 @@ func (w *worldSession) settlementExit(p []byte) (*dungeon.Session, []outboundPac
 		w.role = nextRole
 		w.role.WireID = wireID
 		w.activeDungeonCatalog = nextCatalog
+		w.pendingPeerHellTickets = nextPeerTickets
 	}
 	var plan []outboundPacket
 	if w.cardReceipt == nil {

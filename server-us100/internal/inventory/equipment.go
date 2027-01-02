@@ -22,12 +22,13 @@ type EquipmentDefinition struct {
 	Fields       map[string][]pvf.Token
 }
 type EquipmentCatalog struct {
-	Source     pvf.ArchiveSnapshot   `json:"source"`
-	Rows       []EquipmentDefinition `json:"rows"`
-	index      map[uint32]EquipmentDefinition
-	fame       *FameCatalog
-	pool       []EquipmentDrop
-	rewardPool []RewardDrop
+	Source       pvf.ArchiveSnapshot   `json:"source"`
+	Rows         []EquipmentDefinition `json:"rows"`
+	index        map[uint32]EquipmentDefinition
+	abyssRewards map[uint32]RewardDrop
+	fame         *FameCatalog
+	pool         []EquipmentDrop
+	rewardPool   []RewardDrop
 }
 
 // EquipmentDrop is one piece of gear this build can actually place in a bag,
@@ -75,6 +76,12 @@ func (c *EquipmentCatalog) Durability(id uint32) (uint16, bool) {
 		if d.ID == id {
 			return d.Durability, true
 		}
+	}
+	if rd, ok := c.abyssRewards[id]; ok {
+		return rd.Durability, true
+	}
+	if dur, err := c.Reward(id); err == nil {
+		return dur, true
 	}
 	return 0, false
 }
@@ -254,6 +261,12 @@ func LoadEquipmentCatalog(path, source string) (*EquipmentCatalog, error) {
 		}
 		c.pool = append(c.pool, EquipmentDrop{r.ID, grade[0].Value, rarity[0].Value, durability})
 	}
+	if abyssPath := resolveAbyssPoolCatalogPath(path); abyssPath != "" {
+		requireMatch := filepath.Clean(filepath.Dir(abyssPath)) == filepath.Clean(filepath.Dir(path))
+		if aerr := c.loadAbyssPoolFile(abyssPath, requireMatch); aerr != nil {
+			return nil, aerr
+		}
+	}
 	sort.Slice(c.pool, func(i, j int) bool {
 		if c.pool[i].Grade != c.pool[j].Grade {
 			return c.pool[i].Grade < c.pool[j].Grade
@@ -296,6 +309,102 @@ func resolveFameCatalogPath(equipmentPath string) string {
 		}
 	}
 	return ""
+}
+
+type abyssPoolFile struct {
+	Source string `json:"source"`
+	Rows   []struct {
+		ID         uint32 `json:"id"`
+		MinLevel   int32  `json:"lv"`
+		Grade      int32  `json:"grd"`
+		Rarity     int32  `json:"rar"`
+		Durability uint16 `json:"dur"`
+		Kind       string `json:"et"`
+	} `json:"rows"`
+}
+
+func resolveAbyssPoolCatalogPath(equipmentPath string) string {
+	candidates := []string{
+		filepath.Join(filepath.Dir(equipmentPath), "abyss_pool.generated.json"),
+		filepath.Join("configs", "us100", "abyss_pool.generated.json"),
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		candidates = append(candidates,
+			filepath.Join(filepath.Dir(exe), "..", "configs", "us100", "abyss_pool.generated.json"),
+			filepath.Join(filepath.Dir(exe), "configs", "us100", "abyss_pool.generated.json"),
+		)
+	}
+	candidates = append(candidates,
+		filepath.Join("server-us100", "configs", "us100", "abyss_pool.generated.json"),
+		filepath.Join("..", "..", "configs", "us100", "abyss_pool.generated.json"),
+	)
+	for _, cand := range candidates {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func (c *EquipmentCatalog) loadAbyssPoolFile(path string, requireSourceMatch bool) error {
+	if c == nil || path == "" {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var pf abyssPoolFile
+	if err := json.Unmarshal(b, &pf); err != nil {
+		return err
+	}
+	if pf.Source != "" && pf.Source != c.Source.Checksum {
+		if requireSourceMatch {
+			return fmt.Errorf("abyss pool source mismatch")
+		}
+		return nil
+	}
+	if c.abyssRewards == nil {
+		c.abyssRewards = make(map[uint32]RewardDrop, len(pf.Rows))
+	}
+	for _, r := range pf.Rows {
+		if r.ID == 0 || r.Rarity < 0 || r.Kind == "" {
+			continue
+		}
+		if _, exists := c.index[r.ID]; exists {
+			continue
+		}
+		rd := RewardDrop{
+			ID:         r.ID,
+			Grade:      r.Grade,
+			MinLevel:   r.MinLevel,
+			Rarity:     r.Rarity,
+			Durability: r.Durability,
+			Kind:       r.Kind,
+		}
+		if rd.MinLevel == 0 {
+			rd.MinLevel = rd.Grade
+		}
+		if rd.Grade == 0 {
+			rd.Grade = rd.MinLevel
+		}
+		if _, dup := c.abyssRewards[r.ID]; !dup {
+			c.abyssRewards[r.ID] = rd
+			c.rewardPool = append(c.rewardPool, rd)
+		}
+	}
+	return nil
+}
+
+// IsAbyssReward reports whether template id is part of the PVF-backed Abyss
+// Epic/Mythic reward pool (kept out of c.index/DropPool so normal monsters do
+// not drop Epics or Mythics).
+func (c *EquipmentCatalog) IsAbyssReward(id uint32) bool {
+	if c == nil || id == 0 {
+		return false
+	}
+	_, ok := c.abyssRewards[id]
+	return ok
 }
 
 // LoadFameFile loads or overrides the FameCatalog backing CNFameSystem lookups.
@@ -448,6 +557,9 @@ func (c *EquipmentCatalog) Meta(id uint32) (minLevel, rarity int32, ok bool) {
 				return fm.MinLevel, fm.Rarity, true
 			}
 		}
+		if rd, aok := c.abyssRewards[id]; aok {
+			return rd.MinLevel, rd.Rarity, true
+		}
 		return 0, 0, false
 	}
 	if m := r.Fields["[minimum level]"]; len(m) == 1 && m[0].Type == 0 && m[0].Value > 0 {
@@ -492,6 +604,9 @@ func (c *EquipmentCatalog) EffectiveMeta(id uint32, charLevel byte) (minLevel, r
 func (c *EquipmentCatalog) Reward(id uint32) (uint16, error) {
 	r, ok := c.index[id]
 	if !ok {
+		if rd, aok := c.abyssRewards[id]; aok {
+			return rd.Durability, nil
+		}
 		return 0, fmt.Errorf("equipment absent from source")
 	}
 	attach, rarity, kind := r.Fields["[attach type]"], r.Fields["[rarity]"], r.Fields["[equipment type]"]

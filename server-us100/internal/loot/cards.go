@@ -313,28 +313,37 @@ func (s *Service) FreezeCardsAt(ctx context.Context, role storage.Character, d *
 	var freeItems, paidItems, neoItems []CardItem
 	var goldCardCost uint32
 	if s.Equipment != nil {
-		if pool := s.Equipment.RewardPool(); len(pool) > 0 {
-			freeRNG := RNG{Seed: seed ^ 0x27d4eb2d}
-			freeRar := rollCardRarity(&freeRNG, diff, false)
-			if id := pickCardEquipment(&freeRNG, pool, s.Catalog, level, freeRar); id != 0 {
-				freeItems = append(freeItems, CardItem{Template: id, Amount: 1, Equipment: true})
-			}
-
-			paidRNG := RNG{Seed: seed ^ 0x85ebca6b}
-			paidRar := rollCardRarity(&paidRNG, diff, true)
-			if id := pickCardEquipment(&paidRNG, pool, s.Catalog, level, paidRar); id != 0 {
-				paidItems = append(paidItems, CardItem{Template: id, Amount: 1, Equipment: true})
-				goldCardCost = cardGoldCost(gold)
-			}
-
-			if neoBonus > 0 || vipBonus > 0 {
-				neoRNG := RNG{Seed: seed ^ 0xc2b2ae35}
-				neoRar := rollCardRarity(&neoRNG, diff, false)
-				if neoRar == 0 {
-					neoRar = 1
+		if rawPool := s.Equipment.RewardPool(); len(rawPool) > 0 {
+			pool := make([]inventory.RewardDrop, 0, len(rawPool))
+			for _, rd := range rawPool {
+				if s.Equipment.IsAbyssReward(rd.ID) {
+					continue
 				}
-				if id := pickCardEquipment(&neoRNG, pool, s.Catalog, level, neoRar); id != 0 {
-					neoItems = append(neoItems, CardItem{Template: id, Amount: 1, Equipment: true})
+				pool = append(pool, rd)
+			}
+			if len(pool) > 0 {
+				freeRNG := RNG{Seed: seed ^ 0x27d4eb2d}
+				freeRar := rollCardRarity(&freeRNG, diff, false)
+				if id := pickCardEquipment(&freeRNG, pool, s.Catalog, level, freeRar); id != 0 {
+					freeItems = append(freeItems, CardItem{Template: id, Amount: 1, Equipment: true})
+				}
+
+				paidRNG := RNG{Seed: seed ^ 0x85ebca6b}
+				paidRar := rollCardRarity(&paidRNG, diff, true)
+				if id := pickCardEquipment(&paidRNG, pool, s.Catalog, level, paidRar); id != 0 {
+					paidItems = append(paidItems, CardItem{Template: id, Amount: 1, Equipment: true})
+					goldCardCost = cardGoldCost(gold)
+				}
+
+				if neoBonus > 0 || vipBonus > 0 {
+					neoRNG := RNG{Seed: seed ^ 0xc2b2ae35}
+					neoRar := rollCardRarity(&neoRNG, diff, false)
+					if neoRar == 0 {
+						neoRar = 1
+					}
+					if id := pickCardEquipment(&neoRNG, pool, s.Catalog, level, neoRar); id != 0 {
+						neoItems = append(neoItems, CardItem{Template: id, Amount: 1, Equipment: true})
+					}
 				}
 			}
 		}

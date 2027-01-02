@@ -308,6 +308,14 @@ func (w *worldSession) hellVIPActive(now time.Time) bool {
 	return false
 }
 
+type hellTicketInsufficientError struct {
+	slot byte
+	err  error
+}
+
+func (e *hellTicketInsufficientError) Error() string { return e.err.Error() }
+func (e *hellTicketInsufficientError) Unwrap() error { return e.err }
+
 // chargePartyHellEntryTickets preflights all real human party members before
 // deducting tickets from anyone, so a single member lacking materials refuses
 // entry for the entire party without partial charges.
@@ -315,41 +323,54 @@ func (w *worldSession) chargePartyHellEntryTickets(ctx context.Context, s *dunge
 	if w == nil || s == nil || !isHellTicketRequired(s, r.Mode2) {
 		return nil, nil, nil
 	}
-	var peers []*worldSession
+	type indexedPeer struct {
+		slot byte
+		sess *worldSession
+	}
+	var peers []indexedPeer
+	leaderSlot := byte(0)
 	if w.hub != nil {
 		if snap, ok := w.hub.PartySnapshotOf(w); ok {
-			for _, m := range snap.realSessions() {
-				if m != nil && m != w {
-					peers = append(peers, m)
+			for i, mem := range snap.Members {
+				if mem.IsAI || mem.Session == nil {
+					continue
 				}
+				if mem.Session == w || (w.role.WireID != 0 && mem.Session.role.WireID == w.role.WireID && mem.Session.role.AccountID == w.role.AccountID && mem.Session.role.ID == w.role.ID) {
+					leaderSlot = byte(i)
+					continue
+				}
+				peers = append(peers, indexedPeer{slot: byte(i), sess: mem.Session})
 			}
 		}
 	}
 	if len(peers) == 0 {
 		pkts, err := w.chargeHellEntryTickets(ctx, s, r, now)
-		return pkts, nil, err
+		if err != nil {
+			return nil, nil, &hellTicketInsufficientError{slot: leaderSlot, err: err}
+		}
+		return pkts, nil, nil
 	}
 	rules := w.dungeonPVF.LookupHellTicketRules(w.gateWorldmap())
 	if _, _, err := applyHellEntryTicketDebit(w.role.State, s, r.Mode2, rules, w.hellVIPActive(now)); err != nil {
-		return nil, nil, err
+		return nil, nil, &hellTicketInsufficientError{slot: leaderSlot, err: err}
 	}
-	for _, m := range peers {
-		if _, _, err := applyHellEntryTicketDebit(m.role.State, s, r.Mode2, rules, m.hellVIPActive(now)); err != nil {
-			return nil, nil, err
+	for _, p := range peers {
+		if _, _, err := applyHellEntryTicketDebit(p.sess.role.State, s, r.Mode2, rules, p.sess.hellVIPActive(now)); err != nil {
+			return nil, nil, &hellTicketInsufficientError{slot: p.slot, err: err}
 		}
 	}
 	leaderPkts, err := w.chargeHellEntryTickets(ctx, s, r, now)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, &hellTicketInsufficientError{slot: leaderSlot, err: err}
 	}
 	peerPkts := make(map[*worldSession][]outboundPacket, len(peers))
-	for _, m := range peers {
-		pkts, err := m.chargeHellEntryTickets(ctx, s, r, now)
+	for _, p := range peers {
+		pkts, err := p.sess.chargeHellEntryTickets(ctx, s, r, now)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, &hellTicketInsufficientError{slot: p.slot, err: err}
 		}
 		if len(pkts) > 0 {
-			peerPkts[m] = pkts
+			peerPkts[p.sess] = pkts
 		}
 	}
 	return leaderPkts, peerPkts, nil

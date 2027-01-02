@@ -1898,6 +1898,11 @@ func dungeonSelectRefusalCode(err error) uint16 {
 
 func (w *worldSession) dungeonSelectRefusalPlan(err error) []outboundPacket {
 	code := dungeonSelectRefusalCode(err)
+	slot := byte(0)
+	var ticketErr *hellTicketInsufficientError
+	if errors.As(err, &ticketErr) {
+		slot = ticketErr.slot
+	}
 	var plan []outboundPacket
 	needPartyBootstrap := code == protocol.DungeonSelectErrFatigue ||
 		(code == protocol.DungeonSelectErrMaterial && w != nil && !w.soloPartyReady && !w.hasAIParty())
@@ -1918,6 +1923,6 @@ func (w *worldSession) dungeonSelectRefusalPlan(err error) []outboundPacket {
 		Name:    "dungeon_select_refused",
 		Kind:    1,
 		ID:      16,
-		Payload: protocol.DungeonSelectRefused(code, 0),
+		Payload: protocol.DungeonSelectRefused(code, slot),
 	})
 }
