@@ -169,9 +169,13 @@ func (w *worldSession) finishQuest(r protocol.QuestSubmitRequest) ([]outboundPac
 	w.role, w.level = result.Role, experience[0]
 	if w.level > previousLevel {
 		plan = append(plan, w.onInteractiveEventLevelUp(time.Now())...)
+	}
+	if result.Receipt.Experience > 0 {
+		plan = append(plan, w.grantAdventureClubExp(ctx, uint64(result.Receipt.Experience), time.Now())...)
+	} else if w.level > previousLevel || result.Receipt.Awakening > 0 || result.Receipt.SlotExpansionMask != 0 {
 		plan = append(plan, w.adventureSyncOverviewAndAchievements(ctx, time.Now())...)
-	} else if result.Receipt.Awakening > 0 || result.Receipt.SlotExpansionMask != 0 {
-		plan = append(plan, w.adventureSyncOverviewAndAchievements(ctx, time.Now())...)
+	}
+	if w.level <= previousLevel && (result.Receipt.Awakening > 0 || result.Receipt.SlotExpansionMask != 0) {
 		plan = append(plan, w.levelUpStatusPackets()...)
 	}
 	plan = append(plan, w.onInteractiveEventQuestFinish(time.Now())...)

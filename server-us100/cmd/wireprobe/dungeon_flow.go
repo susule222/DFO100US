@@ -885,7 +885,7 @@ func (w *worldSession) selectDungeonAt(p []byte, now time.Time) (*dungeon.Sessio
 	}
 	var partyPkts []outboundPacket
 	if w.hasAIParty() || w.hasMultiplayerParty() {
-		partyPkts, e = w.townPartyRestorePackets()
+		partyPkts, e = w.dungeonEntryPartyRestorePackets()
 		if e != nil {
 			return nil, nil, e
 		}

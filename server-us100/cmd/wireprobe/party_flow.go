@@ -346,6 +346,75 @@ func (h *worldHub) broadcastPartyState(snap partySnapshot, name string, extraPkt
 	return callerOut
 }
 
+// broadcastPartyReorder safely updates party slots when members shift indices.
+//
+// In DFO_unpacked.exe, NOTI 9 (0x143501fb0) calls CParty::SetMember(slot, id)
+// in ascending order slot=0..7. When a surviving member moves from slot K to
+// slot J < K in a single NOTI 9, slot J binds the member and then slot K->0xffff
+// clears its party pointer AND calls CUser::DestroyDungeonCharacter(0x143f035a0),
+// leaving [CUser+0x698]==NULL and crashing CMD 41 (0x143d005c0) on dungeon clear.
+//
+// Fix: emit prePkts (e.g. NOTI 10 using pre-reorder slots) FIRST, then send an
+// intermediate clear/reset NOTI 9 for the displaced suffix (or full updateType=3
+// reset if the recipient itself shifted), re-send NOTI 2 Mode 0 + Mode 1 to
+// recreate CCharacter, and finally emit NOTI 11 + the compacted NOTI 9.
+func (h *worldHub) broadcastPartyReorder(snap partySnapshot, oldSlots map[uint16]byte, name string, prePkts []outboundPacket, postPkts []outboundPacket, exclude *worldSession) []outboundPacket {
+	partyPayload, err := h.buildPartyInfoPayload(snap)
+	if err != nil {
+		return nil
+	}
+	capVal := snap.Capacity
+	if capVal < byte(len(snap.Members)) {
+		capVal = byte(len(snap.Members))
+	}
+	if capVal == 0 || capVal > partyMaxMembers {
+		capVal = partyMaxMembers
+	}
+
+	moved := false
+	unchangedPrefixLen := len(snap.Members)
+	for i, m := range snap.Members {
+		old, ok := oldSlots[m.ActorID]
+		if !ok || old != byte(i) {
+			moved = true
+			if i < unchangedPrefixLen {
+				unchangedPrefixLen = i
+			}
+		}
+	}
+
+	var callerOut []outboundPacket
+	for _, sess := range snap.realSessions() {
+		var pkts []outboundPacket
+		pkts = append(pkts, prePkts...)
+		if moved {
+			sessSlot := snap.slotOf(sess.role.WireID)
+			if sessSlot >= 0 && sessSlot < unchangedPrefixLen {
+				if clearPayload, cerr := protocol.PartyInfoContext(snap.ID, snap.actorIDs()[:unchangedPrefixLen], capVal, snap.ChannelCtx); cerr == nil {
+					pkts = append(pkts, outboundPacket{Name: "party_slot_clear", Kind: 0, ID: 9, Payload: clearPayload})
+				}
+				pkts = append(pkts, sess.memberUserInfoPacketsFor(snap.Members[unchangedPrefixLen:], sess.role.WireID)...)
+			} else {
+				if disbandPayload, derr := protocol.PartyDisbandInfoContext(snap.ID, snap.ChannelCtx); derr == nil {
+					pkts = append(pkts, outboundPacket{Name: "party_slot_reset", Kind: 0, ID: 9, Payload: disbandPayload})
+				}
+				pkts = append(pkts, sess.memberUserInfoPackets(snap, sess.role.WireID)...)
+			}
+		}
+		if p2pPkt, hasP2P, perr := sess.syncAndBuildP2PForSnapshot(snap); perr == nil && hasP2P {
+			pkts = append(pkts, p2pPkt)
+		}
+		pkts = append(pkts, outboundPacket{Name: name, Kind: 0, ID: 9, Payload: partyPayload})
+		pkts = append(pkts, postPkts...)
+		if sess == exclude {
+			callerOut = pkts
+			continue
+		}
+		h.pushPackets(sess, pkts)
+	}
+	return callerOut
+}
+
 // syncAIPartyLevelPackets clamps any active AI teammate whose level differs
 // from the player by more than 8 levels and returns NOTI 2 packets so the
 // client's NOTI 27 check (0x14351ecda: maxLv - minLv <= 8) keeps the Hell
@@ -428,6 +497,44 @@ func (w *worldSession) townPartyRestorePackets() ([]outboundPacket, error) {
 	}
 	out = append(out, outboundPacket{Name: "party_info_restored", Kind: 0, ID: 9, Payload: payload})
 	return out, nil
+}
+
+// dungeonEntryPartyRestorePackets guarantees every remote party member has a
+// valid CUser + CCharacter ([CUser+0x698]) on the client before NOTI 28/29 by
+// emitting idempotent NOTI 2 Mode 0 + Mode 1 frames prior to NOTI 11 + NOTI 9.
+func (w *worldSession) dungeonEntryPartyRestorePackets() ([]outboundPacket, error) {
+	if w == nil {
+		return nil, nil
+	}
+	var infoPkts []outboundPacket
+	if snap, ok := w.partySnapshot(); ok && len(snap.Members) > 0 {
+		infoPkts = w.memberUserInfoPackets(snap, w.role.WireID)
+	} else {
+		st := w.aiState()
+		st.mu.Lock()
+		if len(st.party) > 0 {
+			mgr := w.ensureTownAILocked()
+			for _, aid := range st.party {
+				if ai, ok := mgr.Lookup(aid); ok && ai != nil {
+					if b, err := mgr.BasicPacket(ai, w.channelCtx); err == nil {
+						infoPkts = append(infoPkts, outboundPacket{Name: "party_ai_basic", Kind: 0, ID: 2, Payload: b})
+					}
+					if a, err := mgr.AdditionPacket(ai, w.channelCtx); err == nil {
+						infoPkts = append(infoPkts, a)
+					}
+				}
+			}
+		}
+		st.mu.Unlock()
+	}
+	restorePkts, err := w.townPartyRestorePackets()
+	if err != nil {
+		return nil, err
+	}
+	if len(infoPkts) == 0 {
+		return restorePkts, nil
+	}
+	return append(infoPkts, restorePkts...), nil
 }
 
 // promoteLegacyAIPartyLocked lifts legacy st.party / st.inParty state into the
@@ -876,6 +983,10 @@ func (h *worldHub) RemovePartyMember(requester *worldSession, targetActor uint16
 		return nil
 	}
 	removed := party.Members[targetIdx]
+	oldSlots := make(map[uint16]byte, len(party.Members))
+	for i, m := range party.Members {
+		oldSlots[m.ActorID] = byte(i)
+	}
 	partyID := party.ID
 	partyCh := party.ChannelCtx
 	party.Members = append(party.Members[:targetIdx], party.Members[targetIdx+1:]...)
@@ -986,7 +1097,7 @@ func (h *worldHub) RemovePartyMember(requester *worldSession, targetActor uint16
 	if reason == 1 {
 		eventPkt.Name = "party_member_kicked"
 	}
-	callerPkts := h.broadcastPartyState(snap, "party_info_updated", []outboundPacket{eventPkt}, requester)
+	callerPkts := h.broadcastPartyReorder(snap, oldSlots, "party_info_updated", []outboundPacket{eventPkt}, nil, requester)
 	if len(callerPkts) > 0 {
 		requesterOut = append(requesterOut, callerPkts...)
 	}
@@ -995,13 +1106,67 @@ func (h *worldHub) RemovePartyMember(requester *worldSession, targetActor uint16
 
 func (w *worldSession) removeAIPartyMemberLocked(idx int, slot byte, out []outboundPacket) ([]outboundPacket, error) {
 	st := w.aiState()
+	oldMembers := w.partyMembersLocked()
+	oldSlots := make(map[uint16]byte, len(oldMembers))
+	for i, aid := range oldMembers {
+		oldSlots[aid] = byte(i)
+	}
 	removed := st.party[idx]
 	st.party = append(st.party[:idx], st.party[idx+1:]...)
 	if st.leaderActor == removed {
 		st.leaderActor = 0
 	}
+	newMembers := w.partyMembersLocked()
 	out = append(out, outboundPacket{Name: "party_member_kicked", Kind: 0, ID: 10, Payload: protocol.PartyMemberEvent(slot, 1)})
-	partyPayload, err := protocol.PartyInfoContext(1, w.partyMembersLocked(), partyMaxMembers, w.channelCtx)
+
+	moved := false
+	unchangedPrefixLen := len(newMembers)
+	for i, aid := range newMembers {
+		old, ok := oldSlots[aid]
+		if !ok || old != byte(i) {
+			moved = true
+			if i < unchangedPrefixLen {
+				unchangedPrefixLen = i
+			}
+		}
+	}
+	if moved {
+		playerSlot := -1
+		for i, aid := range newMembers {
+			if aid == w.role.WireID {
+				playerSlot = i
+				break
+			}
+		}
+		var refreshMembers []uint16
+		if playerSlot >= 0 && playerSlot < unchangedPrefixLen {
+			if clearPayload, cerr := protocol.PartyInfoContext(1, newMembers[:unchangedPrefixLen], partyMaxMembers, w.channelCtx); cerr == nil {
+				out = append(out, outboundPacket{Name: "party_slot_clear", Kind: 0, ID: 9, Payload: clearPayload})
+			}
+			refreshMembers = newMembers[unchangedPrefixLen:]
+		} else {
+			if disbandPayload, derr := protocol.PartyDisbandInfoContext(1, w.channelCtx); derr == nil {
+				out = append(out, outboundPacket{Name: "party_slot_reset", Kind: 0, ID: 9, Payload: disbandPayload})
+			}
+			refreshMembers = newMembers
+		}
+		mgr := w.ensureTownAILocked()
+		for _, aid := range refreshMembers {
+			if aid == w.role.WireID {
+				continue
+			}
+			if ai, ok := mgr.Lookup(aid); ok && ai != nil {
+				if b, berr := mgr.BasicPacket(ai, w.channelCtx); berr == nil {
+					out = append(out, outboundPacket{Name: "party_ai_basic", Kind: 0, ID: 2, Payload: b})
+				}
+				if a, aerr := mgr.AdditionPacket(ai, w.channelCtx); aerr == nil {
+					out = append(out, a)
+				}
+			}
+		}
+	}
+
+	partyPayload, err := protocol.PartyInfoContext(1, newMembers, partyMaxMembers, w.channelCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -1148,6 +1313,10 @@ func (w *worldSession) handlePartyPromoteLeader(p []byte) ([]outboundPacket, err
 				w.sendPartySystemNotice("AI teammates cannot be promoted to party leader.")
 				return out, nil
 			}
+			oldSlots := make(map[uint16]byte, len(party.Members))
+			for i, m := range party.Members {
+				oldSlots[m.ActorID] = byte(i)
+			}
 			if target.ActorID != party.LeaderActor {
 				party.Members = append(party.Members[:slot], party.Members[slot+1:]...)
 				party.Members = append([]partyMember{target}, party.Members...)
@@ -1156,7 +1325,7 @@ func (w *worldSession) handlePartyPromoteLeader(p []byte) ([]outboundPacket, err
 			snap := snapshotPartyLocked(party)
 			w.hub.mu.Unlock()
 			w.hub.mirrorPartyAIToSessions(snap)
-			out = append(out, w.hub.broadcastPartyState(snap, "party_leader_updated", nil, w)...)
+			out = append(out, w.hub.broadcastPartyReorder(snap, oldSlots, "party_leader_updated", nil, nil, w)...)
 			return out, nil
 		}
 		w.hub.mu.Unlock()
@@ -1169,13 +1338,31 @@ func (w *worldSession) handlePartyPromoteLeader(p []byte) ([]outboundPacket, err
 	if int(slot) >= len(members) {
 		return out, nil
 	}
+	oldLeader := members[0]
 	target := members[slot]
 	if target == w.role.WireID {
 		st.leaderActor = 0
 	} else {
 		st.leaderActor = target
 	}
-	partyPayload, err := protocol.PartyInfoContext(1, w.partyMembersLocked(), partyMaxMembers, w.channelCtx)
+	newMembers := w.partyMembersLocked()
+	if target != oldLeader {
+		if disbandPayload, derr := protocol.PartyDisbandInfoContext(1, w.channelCtx); derr == nil {
+			out = append(out, outboundPacket{Name: "party_slot_reset", Kind: 0, ID: 9, Payload: disbandPayload})
+		}
+		mgr := w.ensureTownAILocked()
+		for _, aid := range st.party {
+			if ai, ok := mgr.Lookup(aid); ok && ai != nil {
+				if b, berr := mgr.BasicPacket(ai, w.channelCtx); berr == nil {
+					out = append(out, outboundPacket{Name: "party_ai_basic", Kind: 0, ID: 2, Payload: b})
+				}
+				if a, aerr := mgr.AdditionPacket(ai, w.channelCtx); aerr == nil {
+					out = append(out, a)
+				}
+			}
+		}
+	}
+	partyPayload, err := protocol.PartyInfoContext(1, newMembers, partyMaxMembers, w.channelCtx)
 	if err != nil {
 		return nil, err
 	}

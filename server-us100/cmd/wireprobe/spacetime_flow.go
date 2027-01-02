@@ -310,7 +310,7 @@ func (w *worldSession) selectSpacetimeDungeon(r protocol.DungeonSelection, now t
 	}
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
 	if w.hasAIParty() {
-		partyPkts, err := w.townPartyRestorePackets()
+		partyPkts, err := w.dungeonEntryPartyRestorePackets()
 		if err != nil {
 			return nil, nil, err
 		}

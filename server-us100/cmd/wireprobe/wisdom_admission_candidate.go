@@ -199,7 +199,7 @@ func (w *worldSession) selectWisdomEntry(r protocol.DungeonSelection, permit wis
 	}
 	plan := []outboundPacket{{"dungeon_select_ack", 1, 16, protocol.DungeonSelectAckUS100()}}
 	if w.hasAIParty() {
-		partyPkts, err := w.townPartyRestorePackets()
+		partyPkts, err := w.dungeonEntryPartyRestorePackets()
 		if err != nil {
 			return nil, nil, err
 		}

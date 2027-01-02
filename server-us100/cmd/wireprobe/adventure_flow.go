@@ -772,6 +772,28 @@ func buildAdventureCollection(ctx context.Context, store *storage.Store, account
 	return out, chars
 }
 
+// adventureClubLevelExpLess compares (level, exp) lexicographically.
+func adventureClubLevelExpLess(lvA uint32, expA uint64, lvB uint32, expB uint64) bool {
+	return lvA < lvB || (lvA == lvB && expA < expB)
+}
+
+// adventureClubLevelDeltaRawExp returns the cumulative raw Club EXP contribution
+// for character levels (oldLv+1..newLv), matching seedAdventureClubFromChars.
+func adventureClubLevelDeltaRawExp(oldLv, newLv byte) uint64 {
+	if newLv <= oldLv {
+		return 0
+	}
+	start := uint64(oldLv) + 1
+	if start < 2 {
+		start = 2
+	}
+	var sum uint64
+	for lv := start; lv <= uint64(newLv); lv++ {
+		sum += lv * lv * 20_000
+	}
+	return sum
+}
+
 // seedAdventureClubFromChars computes initial Explorer Club progress from
 // existing characters on first initialization so pre-existing high-level
 // accounts start with an authentic Club Level instead of Lv 1 / 0%.
@@ -1441,6 +1463,11 @@ func loadAdventureClub(ctx context.Context, store *storage.Store, account int64,
 		st.ClubLevel = 1
 		dirty = true
 	}
+	if floorLv, floorExp, _ := seedAdventureClubFromChars(chars); adventureClubLevelExpLess(st.ClubLevel, st.ClubExp, floorLv, floorExp) {
+		st.ClubLevel = floorLv
+		st.ClubExp = floorExp
+		dirty = true
+	}
 	if st.WeeklyDungeonCols == ([5]byte{}) {
 		st.WeeklyDungeonCols = defaultWeeklyDungeonCols
 		dirty = true
@@ -1461,6 +1488,29 @@ func loadAdventureClub(ctx context.Context, store *storage.Store, account int64,
 	}
 	if advanceAradAdventureTimers(&st, now) {
 		dirty = true
+	}
+	if len(st.AradCharOverrides) > 0 && len(chars) > 0 {
+		for _, ch := range chars {
+			cid := uint32(ch.ID)
+			ov, exists := st.AradCharOverrides[cid]
+			if !exists {
+				continue
+			}
+			var cs character.State
+			_ = json.Unmarshal(ch.State, &cs)
+			baseLv := aradClampLevel(uint32(cs.Level))
+			normLv := ov.Level
+			if normLv < baseLv {
+				normLv = baseLv
+			}
+			newLv, newExp := aradNormalizeLevelExp(aradAdvGradeAdventure, normLv, ov.Exp)
+			if newLv != ov.Level || newExp != ov.Exp {
+				ov.Level = newLv
+				ov.Exp = newExp
+				st.AradCharOverrides[cid] = ov
+				dirty = true
+			}
+		}
 	}
 	if updateConsecutiveLogin(&st, now) {
 		dirty = true
@@ -1878,7 +1928,7 @@ func (w *worldSession) deliverAdventureShopItem(ctx context.Context, template, a
 			out = append(out, outboundPacket{"adventure_shop_inventory", 0, 14, upd})
 		}
 		if isAccountEventSpace2AItem(template) {
-			if djUpd, djErr := aradAdventureSpace2AUpdatePayload(bag); djErr == nil {
+			if djUpd, djErr := aradAdventureSpace2AUpdatePayloadWithAccount(bag, w.accountSpace2A()); djErr == nil {
 				out = append(out, outboundPacket{"adventure_shop_space2a", 0, 14, djUpd})
 			}
 		}
@@ -2173,7 +2223,7 @@ func (w *worldSession) deductAradSummonCost(ctx context.Context, rawFrame []byte
 			out = append(out, outboundPacket{Name: "arad_summon_inventory_sync", Kind: 0, ID: 14, Payload: upd})
 		}
 		if usedSpace2A {
-			if djUpd, djErr := aradAdventureSpace2AUpdatePayload(bag); djErr == nil {
+			if djUpd, djErr := aradAdventureSpace2AUpdatePayloadWithAccount(bag, w.accountSpace2A()); djErr == nil {
 				out = append(out, outboundPacket{Name: "arad_summon_space2a_sync", Kind: 0, ID: 14, Payload: djUpd})
 			}
 		}
@@ -2892,6 +2942,7 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 						map[string]any{"char_id": charID, "reason": "adventure_coin_cap_reached"}, nil
 				}
 				oldCoins, newCoins = grantAdventureCoins(&st, rewardCoins)
+				ov.Level, ov.Exp = aradNormalizeLevelExp(aradAdvGradeAdventure, curLv, ov.Exp)
 				ov.PromoteTier = milestone
 				st.AradCharOverrides[charID] = ov
 				if err := saveAdventureClub(store, w.account, st); err != nil {
@@ -3007,8 +3058,9 @@ func (w *worldSession) handleAdventureCommandWithRaw(ctx context.Context, cmdID 
 			}
 			bagPackets = bp
 		}
+		chars, _ := store.Characters(ctx, w.account)
 		for _, slot := range matchedSlots {
-			grantAradPartyExp(&st, slot.Parties, 150)
+			grantAradPartyExp(&st, chars, slot.Parties, 150)
 			slot.State = 0
 			slot.StartTime = 0
 			slot.EndTime = 0

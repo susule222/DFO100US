@@ -222,10 +222,14 @@ func CharacterListV224(capacity uint16, roles []CharacterRow) ([]byte, error) {
 	if capacity == 0 || len(roles) > int(capacity) {
 		return nil, fmt.Errorf("invalid character capacity")
 	}
+	// Header verified in DFO_unpacked.exe (0x143801dda..0x143801e58):
+	// u16 capacity, u16 acknowledgedCapacity (diff -> 0x1410a9d10 popup/CMD 407),
+	// u16 totalCharacters ([SelectChar+0x4e4] via 0x1410ac310, rendered as %d/%d at 0x1410a3b18),
+	// u32 extra, u16 rowCount.
 	p := []byte{2, 0, 0}
 	p = add16(p, capacity)
-	p = add16(p, 0)
-	p = add16(p, 0)
+	p = add16(p, capacity)
+	p = add16(p, uint16(len(roles)))
 	p = add32(p, 0)
 	p = add16(p, uint16(len(roles)))
 	for index, r := range roles {

@@ -148,3 +148,35 @@ func TestCharacterListV224ShowAuraFlag(t *testing.T) {
 		t.Fatalf("HideAura roster row showAura = %d, want 0", got)
 	}
 }
+
+func TestCharacterListV224HeaderCountsAndCapacity(t *testing.T) {
+	roles := []CharacterRow{
+		{Slot: 0, Name: "charA", Level: 100},
+		{Slot: 1, Name: "charB", Level: 94},
+		{Slot: 2, Name: "charC", Level: 100},
+		{Slot: 3, Name: "charD", Level: 100},
+		{Slot: 4, Name: "charE", Level: 100},
+	}
+	p, err := CharacterListV224(26, roles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p[0] != 2 || p[1] != 0 || p[2] != 0 {
+		t.Fatalf("mode header = %x, want 020000", p[0:3])
+	}
+	if got := binary.LittleEndian.Uint16(p[3:5]); got != 26 {
+		t.Fatalf("capacity = %d, want 26", got)
+	}
+	if got := binary.LittleEndian.Uint16(p[5:7]); got != 26 {
+		t.Fatalf("acknowledgedCapacity = %d, want 26", got)
+	}
+	if got := binary.LittleEndian.Uint16(p[7:9]); got != 5 {
+		t.Fatalf("totalCharacters = %d, want 5", got)
+	}
+	if got := binary.LittleEndian.Uint32(p[9:13]); got != 0 {
+		t.Fatalf("extra u32 = %d, want 0", got)
+	}
+	if got := binary.LittleEndian.Uint16(p[13:15]); got != 5 {
+		t.Fatalf("rowCount = %d, want 5", got)
+	}
+}

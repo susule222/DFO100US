@@ -1130,6 +1130,12 @@ func (w *worldSession) useLevelUpTicket(p, rawFrame []byte) ([]outboundPacket, e
 		plan = append(plan, w.checkTitleBookServerConditions(ctx)...)
 		if rec.ExpGain > 0 {
 			plan = append(plan, w.grantAdventureClubExp(ctx, rec.ExpGain, time.Now())...)
+		} else if rec.NewLevel > rec.OldLevel {
+			if delta := adventureClubLevelDeltaRawExp(rec.OldLevel, rec.NewLevel); delta > 0 {
+				plan = append(plan, w.grantAdventureClubRawExp(ctx, delta, time.Now())...)
+			} else {
+				plan = append(plan, w.adventureSyncOverviewAndAchievements(ctx, time.Now())...)
+			}
 		} else {
 			plan = append(plan, w.adventureSyncOverviewAndAchievements(ctx, time.Now())...)
 		}

@@ -494,9 +494,15 @@ func computeAradPartyPower(st persistedAdventureClub, chars []storage.Character,
 	return total + abilityBonus + traitCount*100
 }
 
-func grantAradPartyExp(st *persistedAdventureClub, parties [protocol.AradAdventurePartyBlobSize]byte, expGain uint32) {
+func grantAradPartyExp(st *persistedAdventureClub, chars []storage.Character, parties [protocol.AradAdventurePartyBlobSize]byte, expGain uint32) {
 	if st == nil || expGain == 0 {
 		return
+	}
+	charLevelByID := make(map[uint32]uint32, len(chars))
+	for _, ch := range chars {
+		var cs character.State
+		_ = json.Unmarshal(ch.State, &cs)
+		charLevelByID[uint32(ch.ID)] = aradClampLevel(uint32(cs.Level))
 	}
 	for off := 0; off+8 <= len(parties); off += 8 {
 		kind := binary.LittleEndian.Uint32(parties[off : off+4])
@@ -505,10 +511,15 @@ func grantAradPartyExp(st *persistedAdventureClub, parties [protocol.AradAdventu
 			if st.AradCharOverrides == nil {
 				st.AradCharOverrides = map[uint32]persistedAradCharOverride{}
 			}
-			ov := st.AradCharOverrides[id]
-			if ov.Level == 0 {
-				ov.Level = 1
+			baseLv := charLevelByID[id]
+			if baseLv == 0 {
+				baseLv = 1
 			}
+			ov := st.AradCharOverrides[id]
+			if ov.Level < baseLv {
+				ov.Level = baseLv
+			}
+			ov.Level, ov.Exp = aradNormalizeLevelExp(aradAdvGradeAdventure, ov.Level, ov.Exp)
 			ov.Level, ov.Exp = aradNormalizeLevelExp(aradAdvGradeAdventure, ov.Level, ov.Exp+expGain)
 			st.AradCharOverrides[id] = ov
 		} else if kind == 2 && id != 0 {
@@ -555,15 +566,18 @@ func (w *worldSession) adventureSyncOverviewAndAchievements(ctx context.Context,
 }
 
 func (w *worldSession) grantAdventureClubExp(ctx context.Context, expGain uint64, now time.Time) []outboundPacket {
-	if w == nil || w.characters == nil || w.characters.Store == nil || w.role.ID == 0 || expGain == 0 {
+	if expGain == 0 {
+		return nil
+	}
+	return w.grantAdventureClubRawExp(ctx, uint64(float64(expGain)*adventureExpRate), now)
+}
+
+func (w *worldSession) grantAdventureClubRawExp(ctx context.Context, clubGain uint64, now time.Time) []outboundPacket {
+	if w == nil || w.characters == nil || w.characters.Store == nil || w.role.ID == 0 || clubGain == 0 {
 		return nil
 	}
 	st, collection, err := loadAdventureClub(ctx, w.characters.Store, w.account, now)
 	if err != nil {
-		return nil
-	}
-	clubGain := uint64(float64(expGain) * adventureExpRate)
-	if clubGain == 0 {
 		return nil
 	}
 	prevLv := st.ClubLevel

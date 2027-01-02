@@ -476,3 +476,248 @@ func TestAdventureAchievementsWeeklySquadSocialAndLotus(t *testing.T) {
 		t.Fatalf("LotusPublicRanking GBK mismatch: ranks=%+v err=%v", ranks, err)
 	}
 }
+
+func TestAdventureClubRosterFloorReconcilesLegacyLowLevelAccount(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	ctx := context.Background()
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	// Add 3 more Lv.100 characters and 1 Lv.94 character (mirroring Account 42).
+	for i, spec := range []struct {
+		name string
+		prof byte
+		lv   byte
+	}{
+		{"AltA", 12, 100},
+		{"AltB", 9, 100},
+		{"AltC", 10, 100},
+		{"AltD", 2, 94},
+	} {
+		raw, _ := json.Marshal(character.State{Level: spec.lv, Advancement: 1, Awakening: 2})
+		if _, err := store.CreateCharacter(ctx, storage.Character{
+			AccountID:     acctID,
+			Name:          spec.name,
+			Profession:    spec.prof,
+			ConfigVersion: ws.role.ConfigVersion,
+			State:         raw,
+		}, 20); err != nil {
+			t.Fatalf("create alt %d: %v", i, err)
+		}
+	}
+
+	chars, err := store.Characters(ctx, acctID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLv, wantExp, _ := seedAdventureClubFromChars(chars)
+	if wantLv <= 2 {
+		t.Fatalf("expected seeded roster level > 2, got lv=%d exp=%d", wantLv, wantExp)
+	}
+
+	// Simulate legacy account stuck at Club Level 2 / 98,213,180 EXP.
+	st, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.ClubName = "2233"
+	st.ClubLevel = 2
+	st.ClubExp = 98_213_180
+	if err := saveAdventureClub(store, acctID, st); err != nil {
+		t.Fatal(err)
+	}
+
+	reconciled, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reconciled.ClubLevel != wantLv || reconciled.ClubExp != wantExp {
+		t.Fatalf("reconciled club=(lv=%d, exp=%d), want (lv=%d, exp=%d)", reconciled.ClubLevel, reconciled.ClubExp, wantLv, wantExp)
+	}
+
+	selPkts := ws.characterSelectAdventurePackets(now)
+	if len(selPkts) < 1 || selPkts[0].ID != protocol.NotiAdventureOverview {
+		t.Fatalf("missing characterSelectAdventurePackets NOTI 1331: %+v", selPkts)
+	}
+
+	// Monotonic check: if ClubLevel is already higher than roster floor, never downgrade.
+	reconciled.ClubLevel = wantLv + 5
+	reconciled.ClubExp = 12345
+	if err := saveAdventureClub(store, acctID, reconciled); err != nil {
+		t.Fatal(err)
+	}
+	kept, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.ClubLevel != wantLv+5 || kept.ClubExp != 12345 {
+		t.Fatalf("loadAdventureClub downgraded club: got (lv=%d, exp=%d), want (lv=%d, exp=%d)", kept.ClubLevel, kept.ClubExp, wantLv+5, 12345)
+	}
+}
+
+func TestAdventureClubQuestAndLevelUpTicketGrantClubExp(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 50, 1)
+	ctx := context.Background()
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	before, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct grant via quest EXP rate helper (matches quest_flow.go).
+	questGain := uint64(50_000_000)
+	pkts := ws.grantAdventureClubExp(ctx, questGain, now)
+	var sawLevelExp, sawOverview bool
+	for _, p := range pkts {
+		if p.Kind == 0 && p.ID == protocol.NotiAdventureLevelExp {
+			sawLevelExp = true
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiAdventureOverview {
+			sawOverview = true
+		}
+	}
+	if !sawLevelExp || !sawOverview {
+		t.Fatalf("grantAdventureClubExp missing NOTI 1337/1331: %+v", pkts)
+	}
+	afterQuest, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantQuestDelta := uint64(float64(questGain) * adventureExpRate)
+	wantQLv, wantQExp := addAdventureClubExp(before.ClubLevel, before.ClubExp, wantQuestDelta)
+	if afterQuest.ClubLevel != wantQLv || afterQuest.ClubExp != wantQExp {
+		t.Fatalf("after quest grant=(lv=%d, exp=%d), want (lv=%d, exp=%d)", afterQuest.ClubLevel, afterQuest.ClubExp, wantQLv, wantQExp)
+	}
+
+	// Level-up ticket raw delta (ExpGain == 0, NewLevel > OldLevel path in consume_flow.go).
+	rawDelta := adventureClubLevelDeltaRawExp(50, 60)
+	if rawDelta == 0 {
+		t.Fatal("expected positive adventureClubLevelDeltaRawExp(50, 60)")
+	}
+	ticketPkts := ws.grantAdventureClubRawExp(ctx, rawDelta, now)
+	sawLevelExp, sawOverview = false, false
+	for _, p := range ticketPkts {
+		if p.Kind == 0 && p.ID == protocol.NotiAdventureLevelExp {
+			sawLevelExp = true
+		}
+		if p.Kind == 0 && p.ID == protocol.NotiAdventureOverview {
+			sawOverview = true
+		}
+	}
+	if !sawLevelExp || !sawOverview {
+		t.Fatalf("grantAdventureClubRawExp missing NOTI 1337/1331: %+v", ticketPkts)
+	}
+	afterTicket, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTLv, wantTExp := addAdventureClubExp(afterQuest.ClubLevel, afterQuest.ClubExp, rawDelta)
+	if afterTicket.ClubLevel != wantTLv || afterTicket.ClubExp != wantTExp {
+		t.Fatalf("after ticket raw grant=(lv=%d, exp=%d), want (lv=%d, exp=%d)", afterTicket.ClubLevel, afterTicket.ClubExp, wantTLv, wantTExp)
+	}
+}
+
+func TestAradPartyExpAndLegacyOverrideHealingPreserveRealLevel(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	ctx := context.Background()
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	st30, _ := json.Marshal(character.State{Level: 30, Advancement: 1})
+	ch30, err := store.CreateCharacter(ctx, storage.Character{
+		AccountID:     acctID,
+		Name:          "MidChar",
+		Profession:    0,
+		ConfigVersion: ws.role.ConfigVersion,
+		State:         st30,
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chars, err := store.Characters(ctx, acctID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Seed stale legacy override {level: 1, exp: 150, bonus_power: 4260, promote_tier: 50} on Lv.100 char.
+	st, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.AradCharOverrides = map[uint32]persistedAradCharOverride{
+		uint32(ws.role.ID): {Level: 1, Exp: 150, BonusPower: 4260, PromoteTier: 50},
+	}
+	if err := saveAdventureClub(store, acctID, st); err != nil {
+		t.Fatal(err)
+	}
+
+	healed, _, err := loadAdventureClub(ctx, store, acctID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ov100 := healed.AradCharOverrides[uint32(ws.role.ID)]
+	wantMaxExp := aradExpForLevel(aradAdvGradeAdventure, aradAdvMaxLevel)
+	if ov100.Level != aradAdvMaxLevel || ov100.Exp != wantMaxExp {
+		t.Fatalf("stale Lv.100 override not healed: got (lv=%d, exp=%d), want (lv=%d, exp=%d)", ov100.Level, ov100.Exp, aradAdvMaxLevel, wantMaxExp)
+	}
+	if ov100.BonusPower != 4260 || ov100.PromoteTier != 50 {
+		t.Fatalf("healing lost BonusPower/PromoteTier: got %+v", ov100)
+	}
+
+	// 2. grantAradPartyExp on a Lv.30 character without override adds EXP on top of Lv.30 base EXP.
+	var parties [protocol.AradAdventurePartyBlobSize]byte
+	binary.LittleEndian.PutUint32(parties[0:4], 1) // char
+	binary.LittleEndian.PutUint32(parties[4:8], uint32(ch30.ID))
+	grantAradPartyExp(&healed, chars, parties, 150)
+	ov30 := healed.AradCharOverrides[uint32(ch30.ID)]
+	wantExp30 := aradExpForLevel(aradAdvGradeAdventure, 30) + 150
+	if ov30.Level != 30 || ov30.Exp != wantExp30 {
+		t.Fatalf("grantAradPartyExp Lv.30 got (lv=%d, exp=%d), want (lv=30, exp=%d)", ov30.Level, ov30.Exp, wantExp30)
+	}
+}
+
+func TestAdventureShopSpace2APreservesAccountCurrencies(t *testing.T) {
+	ws, store, acctID := setupAdventureTestEnv(t, 100, 1)
+	ctx := context.Background()
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	// Pre-populate account-shared Space 0x2A balances (Arad Rubies).
+	// ev4189CoinItem is a per-character capsule coin stored in Bag, so granting 2 yields slot 1 = 2
+	// while the account-shared Arad Space 0x2A currencies at slots 2/3 must remain intact (6 and 4).
+	if _, err := store.UpdateAccountSpace2A(acctID, map[uint32]int64{
+		10316361: 6,
+		10316410: 4,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure ev4189CoinItem is routed through the non-Arad Space2A branch in deliverAdventureShopItem.
+	pkts, applied, err := ws.deliverAdventureShopItem(ctx, ev4189CoinItem, 2, nil, now)
+	if err != nil || !applied {
+		t.Fatalf("deliverAdventureShopItem(ev4189CoinItem) applied=%v err=%v", applied, err)
+	}
+	var space2APkt []byte
+	for _, p := range pkts {
+		if p.Name == "adventure_shop_space2a" && p.Kind == 0 && p.ID == 14 {
+			space2APkt = p.Payload
+			break
+		}
+	}
+	if len(space2APkt) == 0 {
+		t.Fatalf("missing adventure_shop_space2a packet: %+v", pkts)
+	}
+	rows := compatDecodeSpace2ARows(t, space2APkt)
+	var sawRuby1, sawRuby2, sawEvCoin bool
+	for _, row := range rows {
+		switch row[0] {
+		case 10316361:
+			sawRuby1 = row[1] == 6
+		case 10316410:
+			sawRuby2 = row[1] == 4
+		case ev4189CoinItem:
+			sawEvCoin = row[1] == 2
+		}
+	}
+	if !sawRuby1 || !sawRuby2 || !sawEvCoin {
+		t.Fatalf("adventure_shop_space2a wiped account currencies: rows=%+v", rows)
+	}
+}

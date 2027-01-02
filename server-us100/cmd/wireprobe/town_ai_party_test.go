@@ -502,22 +502,64 @@ func TestPartyLifecycleAndDungeonAICombat(t *testing.T) {
 		t.Fatalf("CMD 166 refresh unexpected: %+v err=%v", p2pRefresh, err)
 	}
 	promotePlan, err := w.handlePartyPromoteLeader([]byte{1})
-	if err != nil || len(promotePlan) < 3 || promotePlan[0].ID != protocol.CmdPartyLeaderChange || promotePlan[1].ID != protocol.NotiPartyP2PInfo || promotePlan[2].ID != 9 {
+	if err != nil {
 		t.Fatalf("CMD 121 promote unexpected: %+v err=%v", promotePlan, err)
 	}
-	if gotSlot0 := binary.LittleEndian.Uint16(promotePlan[2].Payload[53:55]); gotSlot0 != pop[0].ActorID {
+	var promoteFinal9 []byte
+	promoteResetIdx, promoteP2PIdx, promoteFinal9Idx := -1, -1, -1
+	promoteNoti2 := 0
+	for i, pkt := range promotePlan {
+		if pkt.Kind == 0 && pkt.ID == 9 && len(pkt.Payload) == 11 && pkt.Payload[9] == 3 {
+			promoteResetIdx = i
+		}
+		if pkt.Kind == 0 && pkt.ID == 2 {
+			promoteNoti2++
+		}
+		if pkt.Kind == 0 && pkt.ID == protocol.NotiPartyP2PInfo {
+			promoteP2PIdx = i
+		}
+		if pkt.Kind == 0 && pkt.ID == 9 && pkt.Name == "party_leader_updated" {
+			promoteFinal9Idx = i
+			promoteFinal9 = pkt.Payload
+		}
+	}
+	if promotePlan[0].ID != protocol.CmdPartyLeaderChange || promoteResetIdx < 0 || promoteNoti2 < 6 || promoteP2PIdx < promoteResetIdx || promoteFinal9Idx < promoteP2PIdx {
+		t.Fatalf("CMD 121 promote unexpected reorder sequence: reset=%d noti2=%d p2p=%d final9=%d pkts=%+v", promoteResetIdx, promoteNoti2, promoteP2PIdx, promoteFinal9Idx, promotePlan)
+	}
+	if gotSlot0 := binary.LittleEndian.Uint16(promoteFinal9[53:55]); gotSlot0 != pop[0].ActorID {
 		t.Fatalf("after promote slot 1, leader actor=%d want=%d", gotSlot0, pop[0].ActorID)
 	}
 	// Promote player back to slot 0 (player moved to slot 1).
 	promoteBack, err := w.handlePartyPromoteLeader([]byte{1})
-	if err != nil || binary.LittleEndian.Uint16(promoteBack[2].Payload[53:55]) != w.role.WireID {
+	if err != nil {
 		t.Fatalf("promote player back failed: %+v err=%v", promoteBack, err)
 	}
+	var promoteBack9 []byte
+	for _, pkt := range promoteBack {
+		if pkt.Kind == 0 && pkt.ID == 9 && pkt.Name == "party_leader_updated" {
+			promoteBack9 = pkt.Payload
+		}
+	}
+	if len(promoteBack9) < 55 || binary.LittleEndian.Uint16(promoteBack9[53:55]) != w.role.WireID {
+		t.Fatalf("promote player back failed: %+v", promoteBack)
+	}
 
-	// CMD 14: kick slot 2 (pop[1]).
+	// CMD 14: kick slot 2 (pop[1]) out of 4 members -> shifts pop[2] from slot 3 to slot 2!
+	// Must emit: ACK 14 -> NOTI 10 (slot=2, reason=1) -> party_slot_clear (NOTI 9 prefix [0:player, 1:pop[0]])
+	//            -> NOTI 2 Mode 0+1 for pop[2] -> NOTI 11 -> final NOTI 9 (3 members).
 	kickSlotPlan, err := w.handlePartyKick([]byte{2})
-	if err != nil || len(kickSlotPlan) != 4 || kickSlotPlan[0].ID != protocol.CmdPartyKick || kickSlotPlan[1].ID != 10 || kickSlotPlan[1].Payload[0] != 2 || kickSlotPlan[1].Payload[1] != 1 || kickSlotPlan[2].ID != protocol.NotiPartyP2PInfo || kickSlotPlan[3].ID != 9 || kickSlotPlan[3].Payload[51] != 3 {
-		t.Fatalf("CMD 14 kick unexpected: %+v err=%v", kickSlotPlan, err)
+	if err != nil {
+		t.Fatalf("CMD 14 kick unexpected err=%v", err)
+	}
+	if len(kickSlotPlan) != 7 ||
+		kickSlotPlan[0].ID != protocol.CmdPartyKick ||
+		kickSlotPlan[1].Kind != 0 || kickSlotPlan[1].ID != 10 || kickSlotPlan[1].Payload[0] != 2 || kickSlotPlan[1].Payload[1] != 1 ||
+		kickSlotPlan[2].Kind != 0 || kickSlotPlan[2].ID != 9 || kickSlotPlan[2].Name != "party_slot_clear" || kickSlotPlan[2].Payload[51] != 2 ||
+		kickSlotPlan[3].Kind != 0 || kickSlotPlan[3].ID != 2 || kickSlotPlan[3].Name != "party_ai_basic" ||
+		kickSlotPlan[4].Kind != 0 || kickSlotPlan[4].ID != 2 || kickSlotPlan[4].Name != "town_ai_addition" ||
+		kickSlotPlan[5].Kind != 0 || kickSlotPlan[5].ID != protocol.NotiPartyP2PInfo ||
+		kickSlotPlan[6].Kind != 0 || kickSlotPlan[6].ID != 9 || kickSlotPlan[6].Name != "party_info_updated" || kickSlotPlan[6].Payload[51] != 3 {
+		t.Fatalf("CMD 14 kick unexpected: %+v", kickSlotPlan)
 	}
 
 	// CMD 13: kick remaining pop[2] then self-leave disband.

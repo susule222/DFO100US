@@ -1077,22 +1077,34 @@ func (h *worldHub) BroadcastTownMove(w *worldSession, x, y uint16, motion byte, 
 }
 
 func (w *worldSession) memberUserInfoPackets(snap partySnapshot, excludeActor uint16) []outboundPacket {
+	return w.memberUserInfoPacketsFor(snap.Members, excludeActor)
+}
+
+func (w *worldSession) memberUserInfoPacketsFor(members []partyMemberSnapshot, excludeActor uint16) []outboundPacket {
 	var out []outboundPacket
-	for _, m := range snap.Members {
+	for _, m := range members {
 		if m.ActorID == excludeActor {
 			continue
 		}
 		if !m.IsAI && m.Session != nil {
 			out = append(out, m.Session.realUserInfoPackets()...)
-		} else if m.IsAI && m.AI != nil {
+		} else if m.IsAI {
 			st := w.aiState()
 			st.mu.Lock()
 			mgr := w.ensureTownAILocked()
-			if b, err := mgr.BasicPacket(m.AI, w.channelCtx); err == nil {
-				out = append(out, outboundPacket{Name: "party_ai_basic", Kind: 0, ID: 2, Payload: b})
+			ai := m.AI
+			if ai == nil {
+				if looked, ok := mgr.Lookup(m.ActorID); ok {
+					ai = looked
+				}
 			}
-			if a, err := mgr.AdditionPacket(m.AI, w.channelCtx); err == nil {
-				out = append(out, a)
+			if ai != nil {
+				if b, err := mgr.BasicPacket(ai, w.channelCtx); err == nil {
+					out = append(out, outboundPacket{Name: "party_ai_basic", Kind: 0, ID: 2, Payload: b})
+				}
+				if a, err := mgr.AdditionPacket(ai, w.channelCtx); err == nil {
+					out = append(out, a)
+				}
 			}
 			st.mu.Unlock()
 		}
