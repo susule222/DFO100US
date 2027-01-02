@@ -1040,4 +1040,19 @@ func TestTownAISkillTreesAndLinglongEmblems(t *testing.T) {
 		}
 		t.Logf("%s: skills=%d mastery=%d(lv=%d) fame=%d m1=%dB m3=%dB", tc.label, len(trees[0]), tc.wantMastery, have[tc.wantMastery], fame, len(m1.Payload), len(m3.Payload))
 	}
+
+	// Verify M.Crusader (job=4, adv=1) keeps party-buffer skills and excludes Holy Ghost Mace (sid=258).
+	mcTrees := learning.BuildAISkillTrees(4, 1, 3, 100)
+	mcHave := make(map[uint16]byte, len(mcTrees[0]))
+	for _, sk := range mcTrees[0] {
+		mcHave[sk.ID] = sk.Level
+	}
+	if mcHave[258] != 0 {
+		t.Fatalf("MCrusader unexpectedly included Holy Ghost Mace (sid=258) at lv=%d", mcHave[258])
+	}
+	for _, want := range []uint16{19, 20, 21, 22, 23, 45} {
+		if mcHave[want] == 0 {
+			t.Fatalf("MCrusader missing party buff skill %d (tree len=%d)", want, len(mcTrees[0]))
+		}
+	}
 }

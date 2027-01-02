@@ -363,6 +363,11 @@ func (c *LearningCatalog) BuildAISkillTrees(prof, adv, awk, level byte) [2][]pro
 		if id == 504 || id == 505 {
 			continue
 		}
+		// Exclude Holy Ghost Mace (sid=258) on M.Crusader (job=4, adv=1) because
+		// learning it disables Glorious Bless (sid=45) and party-buffer mode.
+		if prof == 4 && adv == 1 && id == 258 {
+			continue
+		}
 		if d.IsTechnique() {
 			continue
 		}

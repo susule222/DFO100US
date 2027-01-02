@@ -5640,6 +5640,8 @@ static void install_panel_fill(void)
 #define UAP_FN_NOTI9_HANDLER_RVA   0x3500D60
 #define UAP_FN_CINEMATIC_UPD_RVA   0x1F9B800
 #define UAP_FN_CINEMATIC_SYNC_RVA  0x1F98C20
+#define UAP_FN_SET_CAST_SUBSTATE_RVA 0x3CCD380
+#define UAP_FN_UDP_SEND_DISPATCH_RVA 0x47D5700
 
 #define UAP_FN_GET_GAME_MGR_RVA    0x347CF60
 #define UAP_FN_GET_SCENE_TYPE_RVA  0x3A538F0
@@ -5715,6 +5717,8 @@ typedef int (__fastcall *uap_obj_get_ctrl_slot_fn)(void *obj);
 typedef void (__fastcall *uap_add_party_users_fn)(void *stage, void *users_vec, void *prev_map, void *cur_map, void *arg5, int x, int y);
 typedef void (__fastcall *uap_charac_proc_fn)(void *ch);
 typedef __int64 (__fastcall *uap_noti9_fn)(__int64 a1, __int64 a2, __int64 a3, __int64 a4);
+typedef void (__fastcall *uap_set_cast_substate_fn)(void *ch, int substate, void *target);
+typedef void (__fastcall *uap_udp_send_dispatch_fn)(void *udp, unsigned char reliable, int target_slot, void *sender_obj, int flags);
 
 typedef void *(__fastcall *uap_party_get_mem_fn)(void *party, int slot);
 typedef int (__fastcall *uap_party_my_slot_fn)(void *party);
@@ -5945,9 +5949,13 @@ static uap_cinematic_sync_fn  g_uap_orig_cinematic_sync = NULL;
 static uap_get_sm_fn          g_uap_orig_get_sm = NULL;
 static uap_sm_use_skill_fn    g_uap_orig_sm_check_cmd = NULL;
 static uap_vtbl_use_skill_fn  g_uap_orig_use_skill = NULL;
+static uap_set_cast_substate_fn g_uap_orig_set_cast_substate = NULL;
+static uap_udp_send_dispatch_fn g_uap_orig_udp_send_dispatch = NULL;
 static volatile LONG          g_uap_cmd_diag_logs = 0;
 static volatile LONG          g_uap_unstuck_logs = 0;
 static volatile LONG          g_uap_dodge_logs = 0;
+static volatile LONG          g_uap_buff_target_logs = 0;
+static volatile LONG          g_uap_udp_fix_logs = 0;
 
 #define UAP_GUARD_MAX_TRACK 24
 typedef struct {
@@ -6542,6 +6550,8 @@ static void uap_build_buff_list(uap_slot_t *s, void *ch, int lv)
     if (job == 4 && grow == 1) { // M.Crusader
         uap_add_buff(s, ch, lv, 45,  55000u, UAP_BUFF_FLAG_PARTY);
         uap_add_buff(s, ch, lv, 20,  55000u, UAP_BUFF_FLAG_PARTY);
+        uap_add_buff(s, ch, lv, 19,  55000u, UAP_BUFF_FLAG_PARTY);
+        uap_add_buff(s, ch, lv, 21,  55000u, UAP_BUFF_FLAG_PARTY | UAP_BUFF_FLAG_ALLY_TARGET);
         uap_add_buff(s, ch, lv, 22,  30000u, UAP_BUFF_FLAG_PARTY);
         uap_add_buff(s, ch, lv, 23,  55000u, UAP_BUFF_FLAG_PARTY);
         uap_add_buff(s, ch, lv, 240, 25000u, UAP_BUFF_FLAG_PARTY | UAP_BUFF_FLAG_ALLY_TARGET);
@@ -6655,6 +6665,16 @@ static void uap_scale_and_collect_skills(uap_slot_t *s, void *ch)
         if (id == 504 || id == 505) {
             continue;
         }
+        // Exclude Holy Ghost Mace (sid=258) on M.Crusader (job=4, grow=1) so
+        // Glorious Bless (sid=45) and party-buffer mode remain enabled.
+        if (s->job == 4 && grow == 1 && id == 258) {
+            void *sk = fn_get_sk(ch, 258, 1);
+            if (sk != NULL) {
+                fn_set(sk, 0, 0);
+                fn_set(sk, 1, 0);
+            }
+            continue;
+        }
         void *sk = fn_get_sk(ch, id, 1);
         if (sk == NULL) {
             continue;
@@ -6727,6 +6747,14 @@ static void uap_scale_and_collect_skills(uap_slot_t *s, void *ch)
     // Safety fallback only if no skills matched above (e.g. unusual unadvanced character).
     if (s->off_count == 0) {
         for (int id = 1; id < 500; id++) {
+            if (s->job == 4 && grow == 1 && id == 258) {
+                void *sk = fn_get_sk(ch, 258, 1);
+                if (sk != NULL) {
+                    fn_set(sk, 0, 0);
+                    fn_set(sk, 1, 0);
+                }
+                continue;
+            }
             if (id == UAP_SKILL_QUICK_REBOUND || id == UAP_SKILL_BACKSTEP || id == 175 || id == 190 ||
                 id == UAP_SKILL_ANCIENT_MEMORY || id == UAP_SKILL_INDOMITABLE || uap_is_buff_sid(s, id) >= 0) {
                 continue;
@@ -8510,22 +8538,26 @@ static void uap_ai_tick(uap_slot_t *s, void *ch)
         }
         int is_cc = (state == UAP_STATE_DAMAGE || state == 9);
         int is_cast_buff = (state == 17);
+        int is_cast_bar_buff = (state == 13);
+        int is_active_buff_cast = (is_cast_buff || is_cast_bar_buff || uap_is_buff_sid(s, s->busy_last_sid) >= 0);
         int pulsed_once = (s->busy_confirm_tick != s->busy_state_since);
-        if (!is_cc && (now - s->busy_state_since) >= 750u && (now - s->busy_confirm_tick) >= 420u) {
+        if (!is_cc && !is_active_buff_cast && (now - s->busy_state_since) >= 750u && (now - s->busy_confirm_tick) >= 420u) {
             s->busy_confirm_tick = now;
             uap_press_key(s, (((now / 420u) & 1u) ? UAP_VKEY_ATTACK : UAP_VKEY_SKILL));
             pulsed_once = 1;
         }
         DWORD dur = now - s->busy_state_since;
         DWORD stall = now - s->busy_progress_tick;
-        int clean_end = (!is_cc && anim_end != 0 &&
-                         stall >= (is_cast_buff ? 220u : 750u) &&
-                         dur >= (is_cast_buff ? 300u : 650u));
+        DWORD clean_stall_ms = is_cast_bar_buff ? 650u : (is_cast_buff ? 220u : 750u);
+        DWORD clean_dur_ms   = is_cast_bar_buff ? 1600u : (is_cast_buff ? 300u : 650u);
+        int clean_end = (!is_cc && anim_end != 0 && stall >= clean_stall_ms && dur >= clean_dur_ms);
         int hard_stuck = is_cc
             ? (stall >= 4500u && dur >= 4500u)
-            : (is_cast_buff
-                ? (dur >= 2400u || stall >= 1500u)
-                : ((stall >= 3200u || dur >= 9000u) && (pulsed_once || dur >= 1500u)));
+            : (is_cast_bar_buff
+                ? (dur >= 3600u || stall >= 2200u)
+                : (is_cast_buff
+                    ? (dur >= 2400u || stall >= 1500u)
+                    : ((stall >= 3200u || dur >= 9000u) && (pulsed_once || dur >= 1500u))));
         if (clean_end) {
             uap_force_stand_state(ch, s);
             uap_flush_cinput(s);
@@ -9921,6 +9953,100 @@ static __int64 __fastcall hook_uap_noti9(__int64 a1, __int64 a2, __int64 a3, __i
     return ret;
 }
 
+static void __fastcall hook_uap_set_cast_substate(void *ch, int substate, void *target)
+{
+    if (g_uap_in_dungeon && ch != NULL && substate == 2 && uap_is_dungeon_ai(ch)) {
+        __try {
+            void *lp = ((uap_get_local_plr_fn)(g_uap_exe + UAP_FN_GET_LOCAL_PLR_RVA))();
+            void *chosen = ch;
+            int sidx = uap_find_slot_by_ch(ch);
+            if (lp != NULL) {
+                void **lpvt = *(void ***)lp;
+                int lp_dead = (int)((uap_vtbl_is_dead_fn)lpvt[0x0990 / sizeof(void *)])(lp);
+                __int64 lp_hp = ((uap_vtbl_get_hp_fn)lpvt[0x0AF0 / sizeof(void *)])(lp);
+                if (!lp_dead && lp_hp > 0) {
+                    chosen = lp;
+                    if (sidx >= 0) {
+                        int bidx = uap_is_buff_sid(&g_uap_slots[sidx], g_uap_slots[sidx].busy_last_sid);
+                        if (bidx >= 0 && (g_uap_slots[sidx].buffs[bidx].flags & UAP_BUFF_FLAG_HEAL)) {
+                            __int64 lp_max_hp = ((uap_vtbl_get_hp_fn)lpvt[0x0AF8 / sizeof(void *)])(lp);
+                            void **chvt = *(void ***)ch;
+                            __int64 ch_hp = ((uap_vtbl_get_hp_fn)chvt[0x0AF0 / sizeof(void *)])(ch);
+                            __int64 ch_max_hp = ((uap_vtbl_get_hp_fn)chvt[0x0AF8 / sizeof(void *)])(ch);
+                            __int64 lp_pct = (lp_max_hp > 0) ? (lp_hp * 100 / lp_max_hp) : 100;
+                            __int64 ch_pct = (ch_max_hp > 0) ? (ch_hp * 100 / ch_max_hp) : 100;
+                            if (lp_pct >= 85 && ch_pct < 75) {
+                                chosen = ch;
+                            }
+                        }
+                    }
+                }
+            }
+            if (InterlockedIncrement(&g_uap_buff_target_logs) <= 24) {
+                uap_log("uap: buff_target pslot=%d sid=%d sub=2->1 chosen=%p lp=%p\n",
+                        (sidx >= 0) ? g_uap_slots[sidx].party_slot : -1,
+                        (sidx >= 0) ? g_uap_slots[sidx].busy_last_sid : 0,
+                        chosen, lp);
+            }
+            g_uap_orig_set_cast_substate(ch, 1, chosen);
+            return;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    g_uap_orig_set_cast_substate(ch, substate, target);
+}
+
+static void __fastcall hook_uap_udp_send_dispatch(void *udp, unsigned char reliable, int target_slot, void *sender_obj, int flags)
+{
+    if (g_uap_in_dungeon && udp != NULL && target_slot == -1) {
+        unsigned short op = 0;
+        BYTE scope = 0;
+        __try {
+            op = *(unsigned short *)((BYTE *)udp + 0x69);
+            scope = ((BYTE *)udp)[0x68];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            op = 0;
+            scope = 0;
+        }
+        if (op == 0x001A && scope == 2) {
+            int saved_mask = 0;
+            int saved_val[8] = {0};
+            __try {
+                int *states = (int *)((BYTE *)udp + 0x10A0F4);
+                for (int sl = 0; sl < 8; sl++) {
+                    if (uap_is_ai_party_slot(sl)) {
+                        int st = states[sl];
+                        if (st != 0 && st != 3) {
+                            saved_val[sl] = st;
+                            saved_mask |= (1 << sl);
+                            states[sl] = 0;
+                            if (InterlockedIncrement(&g_uap_udp_fix_logs) <= 16) {
+                                uap_log("uap: udp_0x1a_unblock slot=%d old_st=%d sender=%p\n", sl, st, sender_obj);
+                            }
+                        }
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                saved_mask = 0;
+            }
+            g_uap_orig_udp_send_dispatch(udp, reliable, target_slot, sender_obj, flags);
+            if (saved_mask != 0) {
+                __try {
+                    int *states = (int *)((BYTE *)udp + 0x10A0F4);
+                    for (int sl = 0; sl < 8; sl++) {
+                        if (saved_mask & (1 << sl)) {
+                            states[sl] = saved_val[sl];
+                        }
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+            }
+            return;
+        }
+    }
+    g_uap_orig_udp_send_dispatch(udp, reliable, target_slot, sender_obj, flags);
+}
+
 static void install_ai_party_hooks(void)
 {
     if (InterlockedCompareExchange(&g_uap_installed, 1, 0) != 0) {
@@ -10094,7 +10220,34 @@ static void install_ai_party_hooks(void)
             pvp_leave_ok = pf_patch_jmp(p_pvp_leave, (void *)hook_pvp_stage_on_leave, sizeof(exp_pvp_leave));
         }
     }
-    uap_log("uap: player-identity party AI hooks installed ok=%d cin=%d sk=%d end=%d pvp_leave=%d\n", ok, cin_ok, sk_ok, end_ok, pvp_leave_ok);
+    static const BYTE exp_set_cast_substate[20] = {
+        0x48,0x8B,0xC4,0x89,0x50,0x10,0x55,0x57,0x41,0x56,
+        0x48,0x8B,0xEC,0x48,0x81,0xEC,0x80,0x00,0x00,0x00
+    };
+    static const BYTE exp_udp_send_dispatch[15] = {
+        0x48,0x8B,0xC4,0x4C,0x89,0x48,0x20,0x88,0x50,0x10,
+        0x55,0x56,0x57,0x41,0x54
+    };
+    BYTE *p_cast_sub = g_uap_exe + UAP_FN_SET_CAST_SUBSTATE_RVA;
+    BYTE *p_udp_send = g_uap_exe + UAP_FN_UDP_SEND_DISPATCH_RVA;
+    int cast_sub_ok = 0;
+    if (is_rva_in_exe_image(exe, UAP_FN_SET_CAST_SUBSTATE_RVA, sizeof(exp_set_cast_substate)) &&
+        memcmp(p_cast_sub, exp_set_cast_substate, sizeof(exp_set_cast_substate)) == 0) {
+        g_uap_orig_set_cast_substate = (uap_set_cast_substate_fn)pf_trampoline(p_cast_sub, sizeof(exp_set_cast_substate));
+        if (g_uap_orig_set_cast_substate != NULL) {
+            cast_sub_ok = pf_patch_jmp(p_cast_sub, (void *)hook_uap_set_cast_substate, sizeof(exp_set_cast_substate));
+        }
+    }
+    int udp_ok = 0;
+    if (is_rva_in_exe_image(exe, UAP_FN_UDP_SEND_DISPATCH_RVA, sizeof(exp_udp_send_dispatch)) &&
+        memcmp(p_udp_send, exp_udp_send_dispatch, sizeof(exp_udp_send_dispatch)) == 0) {
+        g_uap_orig_udp_send_dispatch = (uap_udp_send_dispatch_fn)pf_trampoline(p_udp_send, sizeof(exp_udp_send_dispatch));
+        if (g_uap_orig_udp_send_dispatch != NULL) {
+            udp_ok = pf_patch_jmp(p_udp_send, (void *)hook_uap_udp_send_dispatch, sizeof(exp_udp_send_dispatch));
+        }
+    }
+    uap_log("uap: player-identity party AI hooks installed ok=%d cin=%d sk=%d end=%d pvp_leave=%d cast_sub_ok=%d udp_ok=%d\n",
+            ok, cin_ok, sk_ok, end_ok, pvp_leave_ok, cast_sub_ok, udp_ok);
 }
 
 #include "ngs_plugin_host.inc"
